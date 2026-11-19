@@ -196,7 +196,7 @@ private:
     void close_exec_input(std::uint32_t stream_id);
     void cancel_exec_input(std::uint32_t stream_id);
     void fail_exec_input(std::uint32_t stream_id, const remote_exec::wire::Error& error);
-    void dispatch_exec(std::uint32_t stream_id, const remote_exec::wire::ExecStartRequest& start);
+    void dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecOpen start);
     void dispatch_exec_control(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,

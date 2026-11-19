@@ -109,9 +109,11 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
         remote_exec::wire::ExecStartRequest request;
         request.cmd = command;
         request.tty = false;
-        exec.start_async(request, broker, [done](const ExecRpcOutcome& outcome) {
-            done->set_value(outcome);
-        });
+        exec.start_async(
+            remote_exec::wire::ExecOpen::start(std::move(request)),
+            broker,
+            [done](const ExecRpcOutcome& outcome) { done->set_value(outcome); }
+        );
         TEST_ASSERT(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
         const auto outcome = result.get();
         TEST_ASSERT(!outcome.has_error);

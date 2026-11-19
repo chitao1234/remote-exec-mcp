@@ -223,7 +223,7 @@ bool decode(const Json& value, ProcessExit* out, std::string* error) {
         if (!decode_i32(*payload, &decoded, "ProcessExit", error)) {
             return false;
         }
-        *out = ProcessExit::code(decoded);
+        *out = ProcessExit::code(std::move(decoded));
         return true;
     }
     if (kind == "signal") {
@@ -231,7 +231,7 @@ bool decode(const Json& value, ProcessExit* out, std::string* error) {
         if (!decode_i32(*payload, &decoded, "ProcessExit", error)) {
             return false;
         }
-        *out = ProcessExit::signal(decoded);
+        *out = ProcessExit::signal(std::move(decoded));
         return true;
     }
     return fail("unknown ProcessExit kind", error);
@@ -557,7 +557,7 @@ bool decode(const Json& value, TransferOutcome* out, std::string* error) {
         if (!decode(*payload, &decoded, error)) {
             return false;
         }
-        *out = TransferOutcome::snapshot(decoded);
+        *out = TransferOutcome::snapshot(std::move(decoded));
         return true;
     }
     if (kind == "unconfirmed") {
@@ -565,7 +565,7 @@ bool decode(const Json& value, TransferOutcome* out, std::string* error) {
         if (!decode(*payload, &decoded, error)) {
             return false;
         }
-        *out = TransferOutcome::unconfirmed(decoded);
+        *out = TransferOutcome::unconfirmed(std::move(decoded));
         return true;
     }
     return fail("unknown TransferOutcome kind", error);
@@ -1132,7 +1132,7 @@ bool decode(const Json& value, SourceOutcome* out, std::string* error) {
         if (!decode(*payload, &decoded, error)) {
             return false;
         }
-        *out = SourceOutcome::exited(decoded);
+        *out = SourceOutcome::exited(std::move(decoded));
         return true;
     }
     if (kind == "capture_failed") {
@@ -1140,7 +1140,7 @@ bool decode(const Json& value, SourceOutcome* out, std::string* error) {
         if (!decode(*payload, &decoded, error)) {
             return false;
         }
-        *out = SourceOutcome::capture_failed(decoded);
+        *out = SourceOutcome::capture_failed(std::move(decoded));
         return true;
     }
     return fail("unknown SourceOutcome kind", error);
@@ -1308,7 +1308,7 @@ bool decode(const Json& value, BrokerCompletion* out, std::string* error) {
         if (!decode(*payload, &decoded, error)) {
             return false;
         }
-        *out = BrokerCompletion::captured(decoded);
+        *out = BrokerCompletion::captured(std::move(decoded));
         return true;
     }
     if (kind == "source_lost") {
@@ -1316,7 +1316,7 @@ bool decode(const Json& value, BrokerCompletion* out, std::string* error) {
         if (!decode(*payload, &decoded, error)) {
             return false;
         }
-        *out = BrokerCompletion::source_lost(decoded);
+        *out = BrokerCompletion::source_lost(std::move(decoded));
         return true;
     }
     return fail("unknown BrokerCompletion kind", error);
@@ -1803,7 +1803,7 @@ bool decode(const Json& value, ExecOpen* out, std::string* error) {
         if (!decode(*payload, &decoded, error)) {
             return false;
         }
-        *out = ExecOpen::start(decoded);
+        *out = ExecOpen::start(std::move(decoded));
         return true;
     }
     if (kind == "resume") {
@@ -1811,7 +1811,7 @@ bool decode(const Json& value, ExecOpen* out, std::string* error) {
         if (!decode(*payload, &decoded, error)) {
             return false;
         }
-        *out = ExecOpen::resume(decoded);
+        *out = ExecOpen::resume(std::move(decoded));
         return true;
     }
     return fail("unknown ExecOpen kind", error);
@@ -1967,7 +1967,7 @@ bool decode(const Json& value, ExecReleaseMode* out, std::string* error) {
         if (!decode_u64(*payload, &decoded, "ExecReleaseMode", error)) {
             return false;
         }
-        *out = ExecReleaseMode::committed(decoded);
+        *out = ExecReleaseMode::committed(std::move(decoded));
         return true;
     }
     if (kind == "abandon") {
@@ -1975,7 +1975,7 @@ bool decode(const Json& value, ExecReleaseMode* out, std::string* error) {
         if (!decode(*payload, &decoded, error)) {
             return false;
         }
-        *out = ExecReleaseMode::abandon(decoded);
+        *out = ExecReleaseMode::abandon(std::move(decoded));
         return true;
     }
     return fail("unknown ExecReleaseMode kind", error);

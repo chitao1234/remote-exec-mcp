@@ -66,9 +66,9 @@ public:
     );
     ~ExecService();
 
-    // Completion runs on the session loop.
+    // Consumes the request; completion runs on the session loop.
     std::shared_ptr<ExecRequestInterest> start_async(
-        const remote_exec::wire::ExecStartRequest& request,
+        remote_exec::wire::ExecOpen request,
         const ExecOwner& owner,
         const ExecCallback& done,
         const std::shared_ptr<MuxConnectionLease>& lease = {}
@@ -126,6 +126,14 @@ public:
     ) const;
     // Internal creation/test access; ordinary Resume uses authorized_output.
     std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
+#ifdef REMOTE_EXEC_CPP_TESTING
+    // Call on the session loop. Only waiting preparations are observable;
+    // workers own and may mutate a running start's payload.
+    std::weak_ptr<const ExecStartRequestSpec> waiting_start_for_testing(
+        const std::shared_ptr<ExecRequestInterest>& interest,
+        std::size_t* wire_bytes
+    ) const;
+#endif
 
     ExecService(const ExecService&) = delete;
     ExecService& operator=(const ExecService&) = delete;
@@ -155,7 +163,7 @@ private:
         remote_exec::wire::Error* error,
         const std::shared_ptr<MuxConnectionLease>& lease = {}
     ) const;
-    std::shared_ptr<ExecSession> spawn_session(const ExecStartRequestSpec& spec);
+    std::shared_ptr<ExecSession> spawn_session(ExecStartRequestSpec spec);
     void drain_session(const std::shared_ptr<ExecSession>& session);
     void capture_output(const std::shared_ptr<ExecSession>& session);
     void attach_output(const std::shared_ptr<ExecSession>& session);

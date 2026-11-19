@@ -36,14 +36,14 @@ public:
     };
     ProcessExit() : kind_(Kind::Code), payload_(std::make_shared<const std::int32_t>()) {}
     Kind kind() const { return kind_; }
-    static ProcessExit code(const std::int32_t& value) {
-        return ProcessExit(Kind::Code, std::make_shared<const std::int32_t>(value));
+    static ProcessExit code(std::int32_t value) {
+        return ProcessExit(Kind::Code, std::make_shared<const std::int32_t>(std::move(value)));
     }
     const std::int32_t* as_code() const {
         return kind_ == Kind::Code ? static_cast<const std::int32_t*>(payload_.get()) : nullptr;
     }
-    static ProcessExit signal(const std::int32_t& value) {
-        return ProcessExit(Kind::Signal, std::make_shared<const std::int32_t>(value));
+    static ProcessExit signal(std::int32_t value) {
+        return ProcessExit(Kind::Signal, std::make_shared<const std::int32_t>(std::move(value)));
     }
     const std::int32_t* as_signal() const {
         return kind_ == Kind::Signal ? static_cast<const std::int32_t*>(payload_.get()) : nullptr;
@@ -118,17 +118,20 @@ public:
     TransferOutcome()
         : kind_(Kind::Snapshot), payload_(std::make_shared<const TransferComplete>()) {}
     Kind kind() const { return kind_; }
-    static TransferOutcome snapshot(const TransferComplete& value) {
-        return TransferOutcome(Kind::Snapshot, std::make_shared<const TransferComplete>(value));
+    static TransferOutcome snapshot(TransferComplete value) {
+        return TransferOutcome(
+            Kind::Snapshot,
+            std::make_shared<const TransferComplete>(std::move(value))
+        );
     }
     const TransferComplete* as_snapshot() const {
         return kind_ == Kind::Snapshot ? static_cast<const TransferComplete*>(payload_.get())
                                        : nullptr;
     }
-    static TransferOutcome unconfirmed(const TransferUnconfirmed& value) {
+    static TransferOutcome unconfirmed(TransferUnconfirmed value) {
         return TransferOutcome(
             Kind::Unconfirmed,
-            std::make_shared<const TransferUnconfirmed>(value)
+            std::make_shared<const TransferUnconfirmed>(std::move(value))
         );
     }
     const TransferUnconfirmed* as_unconfirmed() const {
@@ -226,14 +229,17 @@ public:
     };
     SourceOutcome() : kind_(Kind::Exited), payload_(std::make_shared<const ProcessExit>()) {}
     Kind kind() const { return kind_; }
-    static SourceOutcome exited(const ProcessExit& value) {
-        return SourceOutcome(Kind::Exited, std::make_shared<const ProcessExit>(value));
+    static SourceOutcome exited(ProcessExit value) {
+        return SourceOutcome(Kind::Exited, std::make_shared<const ProcessExit>(std::move(value)));
     }
     const ProcessExit* as_exited() const {
         return kind_ == Kind::Exited ? static_cast<const ProcessExit*>(payload_.get()) : nullptr;
     }
-    static SourceOutcome capture_failed(const CaptureFailure& value) {
-        return SourceOutcome(Kind::CaptureFailed, std::make_shared<const CaptureFailure>(value));
+    static SourceOutcome capture_failed(CaptureFailure value) {
+        return SourceOutcome(
+            Kind::CaptureFailed,
+            std::make_shared<const CaptureFailure>(std::move(value))
+        );
     }
     const CaptureFailure* as_capture_failed() const {
         return kind_ == Kind::CaptureFailed ? static_cast<const CaptureFailure*>(payload_.get())
@@ -279,15 +285,21 @@ public:
     BrokerCompletion()
         : kind_(Kind::Captured), payload_(std::make_shared<const SourceTerminal>()) {}
     Kind kind() const { return kind_; }
-    static BrokerCompletion captured(const SourceTerminal& value) {
-        return BrokerCompletion(Kind::Captured, std::make_shared<const SourceTerminal>(value));
+    static BrokerCompletion captured(SourceTerminal value) {
+        return BrokerCompletion(
+            Kind::Captured,
+            std::make_shared<const SourceTerminal>(std::move(value))
+        );
     }
     const SourceTerminal* as_captured() const {
         return kind_ == Kind::Captured ? static_cast<const SourceTerminal*>(payload_.get())
                                        : nullptr;
     }
-    static BrokerCompletion source_lost(const ExecSourceLost& value) {
-        return BrokerCompletion(Kind::SourceLost, std::make_shared<const ExecSourceLost>(value));
+    static BrokerCompletion source_lost(ExecSourceLost value) {
+        return BrokerCompletion(
+            Kind::SourceLost,
+            std::make_shared<const ExecSourceLost>(std::move(value))
+        );
     }
     const ExecSourceLost* as_source_lost() const {
         return kind_ == Kind::SourceLost ? static_cast<const ExecSourceLost*>(payload_.get())
@@ -393,15 +405,15 @@ public:
     };
     ExecOpen() : kind_(Kind::Start), payload_(std::make_shared<const ExecStartRequest>()) {}
     Kind kind() const { return kind_; }
-    static ExecOpen start(const ExecStartRequest& value) {
-        return ExecOpen(Kind::Start, std::make_shared<const ExecStartRequest>(value));
+    static ExecOpen start(ExecStartRequest value) {
+        return ExecOpen(Kind::Start, std::make_shared<const ExecStartRequest>(std::move(value)));
     }
     const ExecStartRequest* as_start() const {
         return kind_ == Kind::Start ? static_cast<const ExecStartRequest*>(payload_.get())
                                     : nullptr;
     }
-    static ExecOpen resume(const ExecResume& value) {
-        return ExecOpen(Kind::Resume, std::make_shared<const ExecResume>(value));
+    static ExecOpen resume(ExecResume value) {
+        return ExecOpen(Kind::Resume, std::make_shared<const ExecResume>(std::move(value)));
     }
     const ExecResume* as_resume() const {
         return kind_ == Kind::Resume ? static_cast<const ExecResume*>(payload_.get()) : nullptr;
@@ -444,15 +456,21 @@ public:
     };
     ExecReleaseMode() : kind_(Kind::Committed), payload_(std::make_shared<const std::uint64_t>()) {}
     Kind kind() const { return kind_; }
-    static ExecReleaseMode committed(const std::uint64_t& value) {
-        return ExecReleaseMode(Kind::Committed, std::make_shared<const std::uint64_t>(value));
+    static ExecReleaseMode committed(std::uint64_t value) {
+        return ExecReleaseMode(
+            Kind::Committed,
+            std::make_shared<const std::uint64_t>(std::move(value))
+        );
     }
     const std::uint64_t* as_committed() const {
         return kind_ == Kind::Committed ? static_cast<const std::uint64_t*>(payload_.get())
                                         : nullptr;
     }
-    static ExecReleaseMode abandon(const ExecCloseCause& value) {
-        return ExecReleaseMode(Kind::Abandon, std::make_shared<const ExecCloseCause>(value));
+    static ExecReleaseMode abandon(ExecCloseCause value) {
+        return ExecReleaseMode(
+            Kind::Abandon,
+            std::make_shared<const ExecCloseCause>(std::move(value))
+        );
     }
     const ExecCloseCause* as_abandon() const {
         return kind_ == Kind::Abandon ? static_cast<const ExecCloseCause*>(payload_.get())

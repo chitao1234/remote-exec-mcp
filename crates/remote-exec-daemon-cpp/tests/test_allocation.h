@@ -13,11 +13,15 @@
 namespace allocation_probe {
 bool active = false;
 std::size_t largest = 0U;
+std::size_t minimum = 0U;
+std::size_t matching = 0U;
 class Capture {
 public:
-    Capture() {
+    explicit Capture(std::size_t minimum_bytes = 0U) {
         TEST_ASSERT(!active);
         largest = 0U;
+        minimum = minimum_bytes;
+        matching = 0U;
         active = true;
     }
     ~Capture() { active = false; }
@@ -25,8 +29,11 @@ public:
 } // namespace allocation_probe
 
 void* operator new(std::size_t size) {
-    if (allocation_probe::active)
+    if (allocation_probe::active) {
         allocation_probe::largest = std::max(allocation_probe::largest, size);
+        if (size >= allocation_probe::minimum)
+            ++allocation_probe::matching;
+    }
     if (void* pointer = std::malloc(size ? size : 1U))
         return pointer;
     throw std::bad_alloc();

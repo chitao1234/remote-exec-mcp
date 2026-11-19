@@ -129,7 +129,7 @@ struct ExecControlWork {
     EventLoop::Timer timer;
 };
 struct ExecStartWork {
-    remote_exec::wire::ExecStartRequest request;
+    remote_exec::wire::ExecOpen request;
     ExecOwner owner;
     std::shared_ptr<MuxConnectionLease> lease;
     std::shared_ptr<ExecStartRequestSpec> prepared;
@@ -313,13 +313,13 @@ bool ExecService::adopt_session(
     return true;
 }
 std::shared_ptr<ExecRequestInterest> ExecService::start_async(
-    const remote_exec::wire::ExecStartRequest& request,
+    remote_exec::wire::ExecOpen request,
     const ExecOwner& owner,
     const ExecCallback& done,
     const std::shared_ptr<MuxConnectionLease>& lease
 ) {
     const auto work = std::make_shared<ExecStartWork>();
-    work->request = request;
+    work->request = std::move(request);
     work->owner = owner;
     work->lease = lease;
     work->done = done;
@@ -344,6 +344,20 @@ std::shared_ptr<ExecRequestInterest> ExecService::start_async(
     });
     return work->interest;
 }
+#ifdef REMOTE_EXEC_CPP_TESTING
+std::weak_ptr<const ExecStartRequestSpec> ExecService::waiting_start_for_testing(
+    const std::shared_ptr<ExecRequestInterest>& interest,
+    std::size_t* wire_bytes
+) const {
+    for (const auto& work : starts_)
+        if (work->interest == interest && !work->running) {
+            const auto start = work->request.as_start();
+            *wire_bytes = start ? start->cmd.capacity() : 0U;
+            return work->prepared;
+        }
+    return {};
+}
+#endif
 void ExecService::admit_starts() {
     for (std::size_t index = 0U; index < starts_.size();) {
         const auto work = starts_[index];
@@ -463,12 +477,25 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
                 error = catalog_error("request_timeout", "exec creation was cancelled");
             // A queued pool job may outlive the connection which admitted it.
             if (!error.has_error) {
-                if (preparing)
+                if (preparing) {
+                    // Own the immutable wire payload only through preparation.
+                    // Capacity waits retain the validated spawn inputs alone.
+                    const auto request = std::move(work->request);
+                    const auto start = request.as_start();
+                    if (!start)
+                        throw ExecRequestFailure(
+                            remote_exec::contract::ErrorKind::InvalidInput,
+                            "bad_request",
+                            "exec start requires a Start payload"
+                        );
                     prepared = std::make_shared<ExecStartRequestSpec>(
-                        prepare_exec_start_request(request_, work->request)
+                        prepare_exec_start_request(request_, *start)
                     );
-                else
-                    session = spawn_session(*work->prepared);
+                } else {
+                    // Keep the nonempty prepared pointer as the existing spawn
+                    // reservation, but consume its strings on this worker.
+                    session = spawn_session(std::move(*work->prepared));
+                }
             }
         } catch (...) {
             error = outcome_from_exception("exec/start", std::current_exception());
@@ -485,6 +512,7 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
             const auto found = std::find(starts_.begin(), starts_.end(), work);
             if (found != starts_.end())
                 starts_.erase(found);
+            work->prepared.reset();
             if (!session)
                 work->done(error);
             else {
@@ -524,7 +552,7 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
         });
     }
 }
-std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSpec& spec) {
+std::shared_ptr<ExecSession> ExecService::spawn_session(ExecStartRequestSpec spec) {
     const auto session = std::make_shared<ExecSession>();
     session->id = make_session_id();
     session->process = ProcessSession::launch(
@@ -536,6 +564,8 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(const ExecStartRequestSp
         spec.tty_requested,
         stdin_write_timeout_ms_
     );
+    // Release shell input after process creation, before opening replay files.
+    std::string().swap(spec.cmd);
     session->output = replay_root_.open(session->id);
     session->output->configure_io(session_loop_, pool_);
     session->started_at_ms = platform::monotonic_ms();

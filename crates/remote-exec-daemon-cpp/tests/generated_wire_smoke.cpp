@@ -13,6 +13,7 @@
 #include "generated/wire_codecs.h"
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
+#include "test_allocation.h"
 #include "test_message_traits.h"
 #include "test_wire_fixture.h"
 
@@ -33,6 +34,32 @@ using remote_exec::wire::TransferAccept;
 using remote_exec::wire::Welcome;
 
 namespace {
+
+bool check_closed_union_moves_large_payloads() {
+    using namespace remote_exec;
+    wire::ExecStartRequest request;
+    request.cmd.assign(1024U * 1024U, 'x');
+    const auto pointer = request.cmd.data();
+    wire::ExecOpen open;
+    {
+        allocation_probe::Capture capture(1024U * 1024U);
+        open = wire::ExecOpen::start(std::move(request));
+        if (!open.as_start() || open.as_start()->cmd.data() != pointer
+            || allocation_probe::matching != 0U)
+            return false;
+    }
+    const auto bytes = id_tlv::encode(open, 0U);
+    wire::ExecOpen decoded;
+    std::string error;
+    {
+        allocation_probe::Capture capture(1024U * 1024U);
+        if (!id_tlv::decode(bytes, &decoded, 0U, &error) || allocation_probe::matching != 1U)
+            return false;
+    }
+    // The decoded command allocation moves through the immutable union. The
+    // factory can still copy an lvalue explicitly, preserving normal semantics.
+    return decoded.as_start() && decoded.as_start()->cmd == open.as_start()->cmd;
+}
 
 Json read_json(const std::string& path) {
     std::ifstream input(path.c_str());
@@ -927,6 +954,7 @@ int main(int argc, char** argv) {
         check_id_tlv_vectors(dir + "/id_tlv_vectors.txt")
     );
     checked("check_integer_boundaries()", check_integer_boundaries());
+    checked("check_closed_union_moves_large_payloads()", check_closed_union_moves_large_payloads());
     checked("check<Error>(wire + \"/error.json\")", check<Error>(wire + "/error.json"));
     checked("check<Hello>(wire + \"/hello.json\")", check<Hello>(wire + "/hello.json"));
     checked("check<Welcome>(wire + \"/welcome.json\")", check<Welcome>(wire + "/welcome.json"));

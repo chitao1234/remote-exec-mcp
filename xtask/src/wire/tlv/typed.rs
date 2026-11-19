@@ -890,7 +890,7 @@ fn render_cpp_enum(out: &mut String, item: &EnumDef, spec: &EnumSchema) {
         out.push_str(&format!("case {}U: {{\n", slot.id));
         minor_check(out, slot.since_minor, true);
         if let Some(ty) = &variant.payload {
-            out.push_str(&format!("{} value;\nif (!{}::read(View{{item.payload, item.length}}, &value, minor, error)) return false;\n*out = Type::{}(value);\n",cpp_qualified(ty),cpp_codec(ty),snake_case(&variant.rust)));
+            out.push_str(&format!("{} value;\nif (!{}::read(View{{item.payload, item.length}}, &value, minor, error)) return false;\n*out = Type::{}(std::move(value));\n",cpp_qualified(ty),cpp_codec(ty),snake_case(&variant.rust)));
         } else {
             out.push_str(&format!("*out = Type::{};\n", variant.rust));
         }

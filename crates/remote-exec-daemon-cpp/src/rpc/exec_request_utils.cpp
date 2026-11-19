@@ -46,7 +46,6 @@ ExecStartRequestSpec prepare_exec_start_request(
     const remote_exec::wire::ExecStartRequest& request
 ) {
     ExecStartRequestSpec parsed;
-    parsed.cmd = request.cmd;
     parsed.tty_requested = request.tty;
     if (parsed.tty_requested && !context.capabilities.supports_pty) {
         throw ExecRequestFailure(
@@ -65,16 +64,18 @@ ExecStartRequestSpec prepare_exec_start_request(
         );
     }
 
-    const std::string shell_override = request.shell.has ? request.shell.value : std::string();
+    const std::string empty;
+    const auto& shell_override = request.shell.has ? request.shell.value : empty;
     parsed.shell = platform::selected_shell(
         shell_override,
         context.default_shell,
         context.paths.windows_posix_root
     );
     parsed.windows_posix_root = context.paths.windows_posix_root;
-    const std::string raw_workdir = request.workdir.has ? request.workdir.value : std::string();
+    const auto& raw_workdir = request.workdir.has ? request.workdir.value : empty;
     parsed.workdir = resolve_typed_workdir(context.paths, raw_workdir);
     PathAuthority(context.paths).authorize(SANDBOX_EXEC_CWD, parsed.workdir);
+    parsed.cmd = request.cmd;
     return parsed;
 }
 

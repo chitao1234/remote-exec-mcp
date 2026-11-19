@@ -575,7 +575,7 @@ fn render_sum_type(out: &mut String, item: &EnumDef) {
         let ty = cpp_type(variant.payload.as_ref().expect("sum payload"));
         let factory = snake_case(&variant.rust);
         let kind = &variant.rust;
-        out.push_str(&format!("    static {name} {factory}(const {ty}& value) {{ return {name}(Kind::{kind}, std::make_shared<const {ty}>(value)); }}\n"));
+        out.push_str(&format!("    static {name} {factory}({ty} value) {{ return {name}(Kind::{kind}, std::make_shared<const {ty}>(std::move(value))); }}\n"));
         out.push_str(&format!("    const {ty}* as_{factory}() const {{ return kind_ == Kind::{kind} ? static_cast<const {ty}*>(payload_.get()) : nullptr; }}\n"));
     }
     out.push_str(&format!("private:\n    {name}(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(payload) {{}}\n    Kind kind_;\n    std::shared_ptr<const void> payload_;\n}};\n\n"));
@@ -863,7 +863,7 @@ fn render_sum_codec(out: &mut String, item: &EnumDef) {
     out.push_str(&format!("    if (!value.is_object()) return fail(\"{name} must be an object\", error);\n    const auto tag = value.find(\"{tag}\");\n    const auto payload = value.find(\"{content}\");\n    if (tag == value.end() || !tag->is_string() || payload == value.end()) return fail(\"{name} requires {tag} and {content}\", error);\n    const std::string kind = tag->get<std::string>();\n"));
     for variant in &item.variants {
         let ty = variant.payload.as_ref().expect("sum payload");
-        out.push_str(&format!("    if (kind == \"{}\") {{\n        {} decoded{{}};\n        {}\n        *out = {name}::{}(decoded);\n        return true;\n    }}\n",variant.wire, cpp_type(ty), decode_scalar(ty, "*payload", "decoded", name), snake_case(&variant.rust)));
+        out.push_str(&format!("    if (kind == \"{}\") {{\n        {} decoded{{}};\n        {}\n        *out = {name}::{}(std::move(decoded));\n        return true;\n    }}\n",variant.wire, cpp_type(ty), decode_scalar(ty, "*payload", "decoded", name), snake_case(&variant.rust)));
     }
     out.push_str(&format!("    return fail(\"unknown {name} kind\", error);\n}}\n\nJson encode(const {name}& value) {{\n    Json out = Json::object();\n    switch (value.kind()) {{\n"));
     for variant in &item.variants {

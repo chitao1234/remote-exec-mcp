@@ -3595,9 +3595,11 @@ void test_exec_global_cap_reports_daemon_details() {
         remote_exec::wire::ExecStartRequest request;
         request.cmd = command;
         request.tty = tty;
-        exec.start_async(request, owner, [promise](const ExecRpcOutcome& outcome) {
-            promise->set_value(outcome);
-        });
+        exec.start_async(
+            remote_exec::wire::ExecOpen::start(std::move(request)),
+            owner,
+            [promise](const ExecRpcOutcome& outcome) { promise->set_value(outcome); }
+        );
         TEST_ASSERT(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
         const auto result = future.get();
         if (!result.has_error)
@@ -3627,7 +3629,12 @@ void test_exec_global_cap_reports_daemon_details() {
         const auto provisional = control_result([&](const ExecCallback& done) {
             remote_exec::wire::ExecStartRequest request;
             request.cmd = "sleep 30";
-            exec.start_async(request, owner_a, done, lease);
+            exec.start_async(
+                remote_exec::wire::ExecOpen::start(std::move(request)),
+                owner_a,
+                done,
+                lease
+            );
         });
         TEST_ASSERT(!provisional.has_error);
         remote_exec::wire::Error error;
@@ -3655,7 +3662,7 @@ void test_exec_global_cap_reports_daemon_details() {
         remote_exec::wire::ExecStartRequest request;
         request.cmd = "touch replaced-pool-job-started";
         exec.start_async(
-            request,
+            remote_exec::wire::ExecOpen::start(std::move(request)),
             owner_a,
             [reply](const ExecRpcOutcome& result) { reply->set_value(result); },
             lease
@@ -3722,7 +3729,7 @@ void test_exec_global_cap_reports_daemon_details() {
             remote_exec::wire::ExecStartRequest request;
             request.cmd = "touch replaced-lease-started";
             exec.start_async(
-                request,
+                remote_exec::wire::ExecOpen::start(std::move(request)),
                 owner_a,
                 [replies](const ExecRpcOutcome& result) { replies[0]->set_value(result); },
                 lease
@@ -4153,6 +4160,7 @@ void test_transcript_quota_details_over_mux() {
 #include "test_exec_abandon.h"
 #endif
 #include "test_exec_input_stream.h"
+#include "test_exec_start_ownership.h"
 #include "test_file_limits.h"
 #include "test_file_write_stream.h"
 #include "test_forward_backpressure.h"
@@ -4171,6 +4179,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--exec-native") {
+        test_exec_start_payload_ownership();
         test_exec_native_lifecycle_over_mux();
         return 0;
     }
@@ -4226,6 +4235,7 @@ int main(int argc, char** argv) {
     test_transcript_rotation_releases_quota_over_mux();
     test_transfer_writer_terminal_ownership();
     test_transfer_roundtrip_over_mux();
+    test_exec_start_payload_ownership();
     test_exec_native_lifecycle_over_mux();
     test_finite_exec_input_over_mux();
 #ifndef _WIN32

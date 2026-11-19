@@ -172,14 +172,14 @@ template <> struct Codec<wire::ProcessExit> {
             std::int32_t value;
             if (!Codec<std::int32_t>::read(View{item.payload, item.length}, &value, minor, error))
                 return false;
-            *out = Type::code(value);
+            *out = Type::code(std::move(value));
             return true;
         }
         case 2U: {
             std::int32_t value;
             if (!Codec<std::int32_t>::read(View{item.payload, item.length}, &value, minor, error))
                 return false;
-            *out = Type::signal(value);
+            *out = Type::signal(std::move(value));
             return true;
         }
         default:
@@ -822,7 +822,7 @@ template <> struct Codec<wire::TransferOutcome> {
                     error
                 ))
                 return false;
-            *out = Type::snapshot(value);
+            *out = Type::snapshot(std::move(value));
             return true;
         }
         case 2U: {
@@ -834,7 +834,7 @@ template <> struct Codec<wire::TransferOutcome> {
                     error
                 ))
                 return false;
-            *out = Type::unconfirmed(value);
+            *out = Type::unconfirmed(std::move(value));
             return true;
         }
         default:
@@ -1946,7 +1946,7 @@ template <> struct Codec<wire::SourceOutcome> {
                     error
                 ))
                 return false;
-            *out = Type::exited(value);
+            *out = Type::exited(std::move(value));
             return true;
         }
         case 2U: {
@@ -1958,7 +1958,7 @@ template <> struct Codec<wire::SourceOutcome> {
                     error
                 ))
                 return false;
-            *out = Type::capture_failed(value);
+            *out = Type::capture_failed(std::move(value));
             return true;
         }
         default:
@@ -2311,7 +2311,7 @@ template <> struct Codec<wire::BrokerCompletion> {
                     error
                 ))
                 return false;
-            *out = Type::captured(value);
+            *out = Type::captured(std::move(value));
             return true;
         }
         case 2U: {
@@ -2323,7 +2323,7 @@ template <> struct Codec<wire::BrokerCompletion> {
                     error
                 ))
                 return false;
-            *out = Type::source_lost(value);
+            *out = Type::source_lost(std::move(value));
             return true;
         }
         default:
@@ -3322,7 +3322,7 @@ template <> struct Codec<wire::ExecOpen> {
                     error
                 ))
                 return false;
-            *out = Type::start(value);
+            *out = Type::start(std::move(value));
             return true;
         }
         case 2U: {
@@ -3334,7 +3334,7 @@ template <> struct Codec<wire::ExecOpen> {
                     error
                 ))
                 return false;
-            *out = Type::resume(value);
+            *out = Type::resume(std::move(value));
             return true;
         }
         default:
@@ -3754,7 +3754,7 @@ template <> struct Codec<wire::ExecReleaseMode> {
             std::uint64_t value;
             if (!Codec<std::uint64_t>::read(View{item.payload, item.length}, &value, minor, error))
                 return false;
-            *out = Type::committed(value);
+            *out = Type::committed(std::move(value));
             return true;
         }
         case 2U: {
@@ -3766,7 +3766,7 @@ template <> struct Codec<wire::ExecReleaseMode> {
                     error
                 ))
                 return false;
-            *out = Type::abandon(value);
+            *out = Type::abandon(std::move(value));
             return true;
         }
         default:

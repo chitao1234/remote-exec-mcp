@@ -1692,10 +1692,7 @@ void MuxSession::fail_exec_input(std::uint32_t id, const remote_exec::wire::Erro
     streams_.erase(id);
 }
 
-void MuxSession::dispatch_exec(
-    std::uint32_t stream_id,
-    const remote_exec::wire::ExecStartRequest& start
-) {
+void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecOpen start) {
     if (options_.exec == nullptr || options_.loop == nullptr) {
         send_error(
             stream_id,
@@ -1782,7 +1779,8 @@ void MuxSession::dispatch_exec(
     };
 
     streams_[stream_id].interest =
-        options_.exec->start_async(start, options_.broker_owner, done, options_.connection_lease);
+        options_.exec
+            ->start_async(std::move(start), options_.broker_owner, done, options_.connection_lease);
 }
 
 void MuxSession::dispatch_exec_open(std::uint32_t stream_id, const OwnedBytes& body) {
@@ -1802,8 +1800,8 @@ void MuxSession::dispatch_exec_open(std::uint32_t stream_id, const OwnedBytes& b
             false
         );
         streams_.erase(stream_id);
-    } else if (const auto start = open.as_start())
-        dispatch_exec(stream_id, *start);
+    } else if (open.as_start())
+        dispatch_exec(stream_id, std::move(open));
     else
         dispatch_exec_attach(stream_id, *open.as_resume());
 }
