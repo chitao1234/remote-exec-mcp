@@ -127,7 +127,8 @@ inline void run_tls_peer_policy_tests() {
     TEST_ASSERT(ip_rejected(dns_only, loopback4));
     TEST_ASSERT(ip_rejected(certificate(std::vector<std::string>()), loopback4));
     TEST_ASSERT(ip_rejected(ip_certificate, Bytes()));
-    const std::string broker = "urn:remote-exec:broker:broker-a";
+    const std::string prefix = "remote-exec://remote-exec.invalid/broker/";
+    const std::string broker = prefix + "broker-a";
     const Bytes good = certificate(std::vector<std::string>(1U, broker));
     const Bytes anonymous = certificate(std::vector<std::string>());
     TlsPeerPolicy policy;
@@ -142,8 +143,57 @@ inline void run_tls_peer_policy_tests() {
     TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(2U, broker))));
     TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(1U, broker), true)));
     TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(1U, "urn:other:broker-a"))));
+    const char* unrelated[] = {
+        "urn:remote-exec:broker:broker-a",
+        "remote-exec://other.invalid/broker/broker-a",
+        "remote-exec://remote-exec.invalid.evil/broker/broker-a",
+        "remote-exec://remote-exec.invalid:443/broker/broker-a",
+        "remote-exec://user@remote-exec.invalid/broker/broker-a",
+        "remote-exec://REMOTE-EXEC.INVALID/broker/broker-a",
+        "remote-exec://remote-exec.invalid/daemon/broker-a",
+        "remote-exec://remote-exec.invalid/broker-a",
+        "https://remote-exec.invalid/broker/broker-a"
+    };
+    for (const auto uri : unrelated)
+        TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(1U, uri))));
+    const char* invalid_ids[] = {
+        "",
+        ".",
+        "..",
+        "a/b",
+        "a?query",
+        "a#fragment",
+        "%61",
+        "a%2fb",
+        "a:b",
+        "a@b",
+        "a b",
+        "a\\b",
+        "a\tb",
+        "a\nb",
+        "a+b",
+        "a=b"
+    };
+    for (const auto id : invalid_ids) {
+        policy.expected_broker_id = id;
+        // Even a policy which happens to match malformed text cannot turn it
+        // into a principal. A valid companion must not conceal that error.
+        policy.allowed_broker_ids = {"broker-a"};
+        const auto malformed = prefix + id;
+        TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(1U, malformed))));
+        policy.expected_broker_id = "broker-a";
+        TEST_ASSERT(rejected(policy, certificate({broker, malformed})));
+    }
+    policy.allowed_broker_ids.clear();
+    const char* valid_ids[] = {"a", "A-Z_a.z~09-", ".a", "a.", "...", "~"};
+    for (const auto id : valid_ids) {
+        policy.expected_broker_id = id;
+        TEST_ASSERT(authorize_tls_peer(policy, certificate({prefix + id})) == id);
+    }
+    policy.expected_broker_id = "broker-a";
+    TEST_ASSERT(authorize_tls_peer(policy, certificate({broker, unrelated[6]})) == "broker-a");
     TEST_ASSERT(
-        rejected(policy, certificate(std::vector<std::string>(1U, "urn:remote-exec:broker:")))
+        rejected(policy, certificate({broker, "remote-exec://remote-exec.invalid/daemon/.."}))
     );
     std::string invalid = broker;
     invalid.push_back('\0');
@@ -161,9 +211,8 @@ inline void run_tls_peer_policy_tests() {
     TEST_ASSERT(rejected(policy, good));
     policy.allowed_broker_ids.clear();
     policy.expected_broker_id = std::string(200U, 'b');
-    const Bytes long_id = certificate(
-        std::vector<std::string>(1U, "urn:remote-exec:broker:" + policy.expected_broker_id)
-    );
+    const Bytes long_id =
+        certificate(std::vector<std::string>(1U, prefix + policy.expected_broker_id));
     TEST_ASSERT(authorize_tls_peer(policy, long_id) == policy.expected_broker_id);
     policy.expected_broker_id = "broker-a";
     // Every truncated certificate, including a partial long-form length, fails

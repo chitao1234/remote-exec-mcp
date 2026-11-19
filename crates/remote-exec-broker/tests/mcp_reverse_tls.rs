@@ -76,9 +76,26 @@ async fn rust_reverse_mtls_executes_and_reconnects_with_optional_identity_pins()
 
 #[tokio::test]
 async fn rust_reverse_mtls_rejects_wrong_broker_principal_and_tries_the_next_address() {
+    assert_rejected_broker_principal_falls_back(
+        "00000000-0000-4000-8000-0000000000c3",
+        "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000c3",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn rust_reverse_mtls_rejects_legacy_and_foreign_broker_uris_and_tries_the_next_address() {
+    for uri in [
+        "urn:remote-exec:broker:00000000-0000-4000-8000-0000000000a1",
+        "remote-exec://other.invalid/broker/00000000-0000-4000-8000-0000000000a1",
+    ] {
+        assert_rejected_broker_principal_falls_back(BROKER_ID, uri).await;
+    }
+}
+
+async fn assert_rejected_broker_principal_falls_back(wrong_broker_id: &str, uri: &str) {
     let root = tempfile::tempdir().unwrap();
     let certs = certificates(root.path(), Some(BROKER_ID));
-    let wrong_broker_id = "00000000-0000-4000-8000-0000000000c3";
     let ca = remote_exec_pki::load_ca_from_pem(
         &std::fs::read_to_string(&certs.ca_cert).unwrap(),
         &std::fs::read_to_string(
@@ -89,7 +106,7 @@ async fn rust_reverse_mtls_rejects_wrong_broker_principal_and_tries_the_next_add
         .unwrap(),
     )
     .unwrap();
-    // Same trusted CA and correct DNS name: only the broker principal is wrong.
+    // Same trusted CA and correct DNS name: only the broker principal is invalid.
     let pair = ca
         .issue_broker_cert_with_principal("localhost", Some(wrong_broker_id))
         .unwrap();
@@ -100,6 +117,7 @@ async fn rust_reverse_mtls_rejects_wrong_broker_principal_and_tries_the_next_add
         client_key: paths.key_pem,
         ..certs.clone()
     };
+    remote_exec_test_support::certs::replace_broker_uri_sans(&wrong_certs, &[uri]);
     let mut wrong = RustReverseBroker::spawn(
         &root.path().join("wrong-broker"),
         wrong_broker_id,

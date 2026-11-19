@@ -109,7 +109,7 @@ impl CertificateAuthority {
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         if let Some(broker_id) = broker_id {
             params.subject_alt_names.push(SanType::URI(
-                crate::Principal::broker(broker_id).uri().try_into()?,
+                crate::Principal::broker(broker_id).uri()?.try_into()?,
             ));
         }
         let cert = params.signed_by(&key, &self.issuer)?;
@@ -127,7 +127,7 @@ impl CertificateAuthority {
         let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::new())?;
         params.subject_alt_names.push(SanType::URI(
-            crate::Principal::daemon(daemon_id).uri().try_into()?,
+            crate::Principal::daemon(daemon_id).uri()?.try_into()?,
         ));
         params.distinguished_name.push(DnType::CommonName, target);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
@@ -240,7 +240,7 @@ fn broker_params(common_name: &str, broker_id: Option<&str>) -> anyhow::Result<C
     ];
     if let Some(broker_id) = broker_id {
         params.subject_alt_names.push(SanType::URI(
-            crate::Principal::broker(broker_id).uri().try_into()?,
+            crate::Principal::broker(broker_id).uri()?.try_into()?,
         ));
     }
     Ok(params)
@@ -271,7 +271,7 @@ fn daemon_params(daemon: &DaemonCertSpec) -> anyhow::Result<CertificateParams> {
                 .as_deref()
                 .unwrap_or(daemon.target.as_str()),
         )
-        .uri()
+        .uri()?
         .try_into()?,
     ));
 

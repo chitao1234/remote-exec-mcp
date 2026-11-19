@@ -84,11 +84,23 @@ struct SubjectAlternativeNames {
     std::vector<std::vector<unsigned char>> ip_addresses;
 };
 
+bool valid_principal_id(const std::string& id) {
+    if (id.empty() || id == "." || id == "..")
+        return false;
+    for (const unsigned char byte : id)
+        if (!((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+              || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' || byte == '.'
+              || byte == '~'))
+            return false;
+    return true;
+}
+
 void append_names(DerReader extensions, SubjectAlternativeNames& result) {
     DerReader sequence = extensions.expect(0x30U);
     extensions.end();
     const unsigned char san_oid[] = {0x55U, 0x1dU, 0x11U};
-    const std::string prefix = "urn:remote-exec:broker:";
+    const std::string broker_prefix = "remote-exec://remote-exec.invalid/broker/";
+    const std::string daemon_prefix = "remote-exec://remote-exec.invalid/daemon/";
     while (!sequence.empty()) {
         DerReader extension = sequence.expect(0x30U);
         const DerReader oid = extension.expect(0x06U);
@@ -115,8 +127,13 @@ void append_names(DerReader extensions, SubjectAlternativeNames& result) {
             if (tag != 0x86U)
                 continue;
             const std::string uri = name.uri();
-            if (uri.compare(0U, prefix.size(), prefix) == 0) {
-                result.principals.push_back(uri.substr(prefix.size()));
+            const bool broker = uri.compare(0U, broker_prefix.size(), broker_prefix) == 0;
+            if (broker || uri.compare(0U, daemon_prefix.size(), daemon_prefix) == 0) {
+                const auto id = uri.substr(broker ? broker_prefix.size() : daemon_prefix.size());
+                if (!valid_principal_id(id))
+                    throw std::runtime_error("invalid TLS principal id");
+                if (broker)
+                    result.principals.push_back(id);
             }
         }
     }
@@ -189,8 +206,6 @@ std::string authorize_tls_peer(
     if (principals.size() != 1U)
         throw std::runtime_error("TLS certificate must carry exactly one broker principal");
     const std::string& principal = principals.front();
-    if (principal.empty())
-        throw std::runtime_error("empty TLS broker principal");
     if (!policy.allowed_broker_ids.empty()
         && std::find(policy.allowed_broker_ids.begin(), policy.allowed_broker_ids.end(), principal)
                == policy.allowed_broker_ids.end())

@@ -11,6 +11,7 @@ pub use generate::{
 pub use manifest::{DaemonManifestEntry, DevInitManifest, KeyPairPaths};
 pub use principal::{
     BROKER_URI_PREFIX, DAEMON_URI_PREFIX, Principal, certificate_principals, required_principal_id,
+    validate_principal_id,
 };
 pub use spec::{DaemonCertSpec, DevInitSpec, SubjectAltName};
 pub use write::{

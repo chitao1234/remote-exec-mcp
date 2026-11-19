@@ -38,6 +38,7 @@ fn issue_broker_uses_existing_ca_and_writes_only_broker_files() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let ca_dir = tempdir.path().join("ca");
     let broker_dir = tempdir.path().join("broker");
+    let broker_id = "00000000-0000-4000-8000-0000000000A1";
 
     init_ca(&ca_dir);
 
@@ -48,13 +49,46 @@ fn issue_broker_uses_existing_ca_and_writes_only_broker_files() {
         .arg(ca_dir.join("ca.key"))
         .args(["--out-dir"])
         .arg(&broker_dir)
+        .args(["--broker-id", broker_id])
         .output()
         .expect("issue-broker runs");
 
     assert_success(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("Broker id: {broker_id}")));
     assert!(broker_dir.join("broker.pem").exists());
     assert!(broker_dir.join("broker.key").exists());
     assert!(!broker_dir.join("certs-manifest.json").exists());
+}
+
+#[test]
+fn issue_broker_rejects_uuid_spellings_that_require_uri_escaping() {
+    let tempdir = tempfile::tempdir().expect("tempdir");
+    let ca_dir = tempdir.path().join("ca");
+    let broker_dir = tempdir.path().join("broker");
+    init_ca(&ca_dir);
+    for broker_id in [
+        "urn:uuid:00000000-0000-4000-8000-0000000000a1",
+        "{00000000-0000-4000-8000-0000000000a1}",
+    ] {
+        let output = admin()
+            .args(["certs", "issue-broker", "--ca-cert-pem"])
+            .arg(ca_dir.join("ca.pem"))
+            .arg("--ca-key-pem")
+            .arg(ca_dir.join("ca.key"))
+            .arg("--out-dir")
+            .arg(&broker_dir)
+            .args(["--broker-id", broker_id])
+            .output()
+            .expect("issue-broker runs");
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid broker_id"), "{stderr}");
+        assert!(stderr.contains("URI path segment"), "{stderr}");
+        assert!(
+            !broker_dir.exists(),
+            "invalid identity must fail before writing leaf files"
+        );
+    }
 }
 
 #[test]

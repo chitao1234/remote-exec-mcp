@@ -33,6 +33,43 @@ pub fn write_test_certs_for_spec(dir: &Path, spec: &remote_exec_pki::DevInitSpec
     write_bundle(dir, spec, &bundle)
 }
 
+/// Re-sign a localhost broker leaf with arbitrary URI SANs under the same CA.
+/// This bypasses the production issuer's principal validation for rejection tests.
+pub fn replace_broker_uri_sans(certs: &TestCerts, uris: &[&str]) {
+    use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, Issuer, KeyPair, SanType};
+
+    let ca_key = KeyPair::from_pem(
+        &std::fs::read_to_string(
+            certs
+                .ca_cert
+                .with_file_name(remote_exec_pki::CA_KEY_FILENAME),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let issuer =
+        Issuer::from_ca_cert_pem(&std::fs::read_to_string(&certs.ca_cert).unwrap(), ca_key)
+            .unwrap();
+    let key = KeyPair::from_pem(&std::fs::read_to_string(&certs.client_key).unwrap()).unwrap();
+    let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "localhost");
+    params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ClientAuth,
+        ExtendedKeyUsagePurpose::ServerAuth,
+    ];
+    params.subject_alt_names.extend(
+        uris.iter()
+            .map(|uri| SanType::URI((*uri).try_into().unwrap())),
+    );
+    std::fs::write(
+        &certs.client_cert,
+        params.signed_by(&key, &issuer).unwrap().pem(),
+    )
+    .unwrap();
+}
+
 /// Sign fresh test certificates with supplied RSA keys, without requiring an
 /// OpenSSL executable or changing the production PKI's default key algorithm.
 pub fn write_rsa_test_certs_for_spec(
@@ -81,7 +118,7 @@ pub fn write_rsa_test_certs_for_spec(
     ];
     if let Some(id) = spec.broker_id.as_deref() {
         broker_params.subject_alt_names.push(SanType::URI(
-            Principal::broker(id).uri().try_into().unwrap(),
+            Principal::broker(id).uri().unwrap().try_into().unwrap(),
         ));
     }
     let broker = pair(
@@ -114,6 +151,7 @@ pub fn write_rsa_test_certs_for_spec(
                 .unwrap_or(&daemon_spec.target),
         )
         .uri()
+        .unwrap()
         .try_into()
         .unwrap(),
     ));

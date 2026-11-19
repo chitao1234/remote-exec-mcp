@@ -123,6 +123,8 @@ fn principal_id(value: Option<&str>, field: &str) -> anyhow::Result<String> {
     match value {
         Some(value) => {
             uuid::Uuid::parse_str(value).map_err(|_| anyhow::anyhow!("{field} must be a UUID"))?;
+            remote_exec_pki::validate_principal_id(value)
+                .with_context(|| format!("invalid {field}"))?;
             Ok(value.to_string())
         }
         None => Ok(uuid::Uuid::new_v4().to_string()),

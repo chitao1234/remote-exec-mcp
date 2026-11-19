@@ -7,6 +7,8 @@
 
 # Stable broker identity. Omit to generate a UUID and save it into this file.
 # Keep the same identity and state directory when restarting this broker.
+# Broker certificates carry URI SAN remote-exec://remote-exec.invalid/broker/<id>.
+# Reissue old URN certificates with the same IDs and update any exact leaf pins.
 #broker_id = "00000000-0000-4000-8000-000000000000"
 # State directory defaults to a path derived from broker_id.
 #state_dir = "/var/lib/remote-exec/broker-state"

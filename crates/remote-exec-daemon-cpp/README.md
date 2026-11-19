@@ -323,10 +323,18 @@ Use an existing OpenSSL, LibreSSL, or BoringSSL installation with `OPENSSL_ROOT`
 supported API-compatible libraries. OpenSSL 1.0.x remains available for legacy
 compatibility paths.
 
-The unmodified LibreSSL 2.5.0 release supports the project's principal
-certificates. Some later releases, including LibreSSL 3.5.x, reject the
-authority-less URI SANs in those certificates. LibreSSL 3.6.0 fixes this
-X.509 verification behavior.
+Principal certificates use URI SANs of the form
+`remote-exec://remote-exec.invalid/broker/<id>` or
+`remote-exec://remote-exec.invalid/daemon/<id>`. The fixed authority marks
+principal URIs; connections still verify their configured DNS name or IP
+address separately. IDs use ASCII letters, digits, `-`, `_`,
+`.`, and `~`; an ID must be nonempty and cannot be exactly `.` or `..`.
+
+Certificates carrying the former `urn:remote-exec:...` principals must be
+reissued before enabling an ID policy with this version. Update exact leaf
+certificate pins when replacing certificates. Do not retain the old URN as
+an additional SAN: LibreSSL 3.5.x rejects those authority-less URIs during
+native certificate verification, even when another principal SAN is present.
 
 The additional selectors separate the modern and legacy Mbed TLS API families:
 

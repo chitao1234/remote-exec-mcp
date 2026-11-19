@@ -10,6 +10,8 @@ default_workdir = "/srv/work"
 
 # Stable identity. Omit daemon_id to generate a UUID and save it into this file.
 # The state directory default is derived from daemon_id.
+# Daemon certificates carry URI SAN remote-exec://remote-exec.invalid/daemon/<id>.
+# Reissue old URN certificates with the same IDs and update any exact leaf pins.
 #daemon_id = "00000000-0000-4000-8000-0000000000a1"
 #state_dir = "/var/lib/remote-exec/daemon-state"
 
