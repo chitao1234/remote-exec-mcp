@@ -1,6 +1,5 @@
 #ifndef _WIN32
 
-#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
@@ -24,7 +23,6 @@
 #include "exec/process_environment.h"
 #include "exec/process_session.h"
 #include "exec/utf8_stream_decode.h"
-#include "platform/basic_mutex.h"
 #include "platform/platform.h"
 #include "platform/posix_fd.h"
 #include "platform/posix_process.h"
@@ -37,8 +35,6 @@ namespace {
 const unsigned short DEFAULT_PTY_ROWS = 24;
 const unsigned short DEFAULT_PTY_COLS = 120;
 
-// Grace period for cooperative shutdown before escalating from SIGTERM to SIGKILL.
-const int TERMINATE_GRACE_MS = 50;
 const unsigned long PTY_READ_POLL_INTERVAL_MS = 25UL;
 const std::size_t PROCESS_OUTPUT_READ_BUFFER_SIZE = 16U * 1024U;
 using posix_fd::UniqueFd;
@@ -79,12 +75,6 @@ UniqueFd open_dev_null_read() {
         throw std::runtime_error(errno_error::operation_failed("open(/dev/null)", errno));
     }
     return fd;
-}
-
-void kill_process_group(pid_t pid) {
-    (void)posix_process::signal_process_group(pid, SIGTERM);
-    platform::sleep_ms(TERMINATE_GRACE_MS);
-    (void)posix_process::signal_process_group(pid, SIGKILL);
 }
 
 PosixPtyPair create_posix_pty() {
@@ -297,34 +287,19 @@ void exec_shell_child(
     _exit(127);
 }
 
-void record_exit_status(int status, int* exit_code, int* signal) {
-    *signal = 0;
-    if (WIFEXITED(status)) {
-        *exit_code = WEXITSTATUS(status);
-    } else if (WIFSIGNALED(status)) {
-        *signal = WTERMSIG(status);
-        *exit_code = 128 + *signal;
-    } else {
-        *exit_code = 1;
-    }
-}
-
 class PosixProcessSession : public ProcessSession {
 public:
     PosixProcessSession(
-        pid_t pid,
+        PosixChild child,
         bool tty,
         UniqueFd input_write,
         UniqueFd output_read,
         unsigned long timeout_ms
     )
-        : pid_(pid), tty_(tty), input_write_(std::move(input_write)),
-          output_read_(std::move(output_read)), stdin_timeout_ms_(timeout_ms), reaped_(false),
-          exit_code_(0), signal_(0) {
-        register_posix_child(pid_);
-    }
+        : child_(std::move(child)), tty_(tty), input_write_(std::move(input_write)),
+          output_read_(std::move(output_read)), stdin_timeout_ms_(timeout_ms) {}
 
-    ~PosixProcessSession() override { terminate(); }
+    ~PosixProcessSession() override = default;
 
     int input_fd() const override { return input_write_.get(); }
     std::size_t write_stdin_some(const char* data, std::size_t size) override {
@@ -442,9 +417,8 @@ public:
                 break;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                if (tty_ && (drain_pty_after_exit || !output_may_resume())) {
-                    *eof = true;
-                }
+                // A root exit does not prove the PTY's other writers ended.
+                // The capture owner applies its finite post-exit drain window.
                 break;
             }
             if (errno == EIO) {
@@ -477,41 +451,32 @@ public:
     }
 
     bool has_exited(int* exit_code, int* signal) override {
-        BasicLockGuard lock(exit_status_mutex_);
-        return poll_exit_locked(exit_code, signal);
+        ProcessExitResult result;
+        if (!poll_posix_child_exit(child_, &result))
+            return false;
+        copy_exit_result(result, exit_code, signal);
+        return true;
     }
 
     void wait_for_exit(int* exit_code, int* signal) override {
-        int status = 0;
-        (void)wait_posix_child_exit_event(pid_, &status);
-        BasicLockGuard lock(exit_status_mutex_);
-        // Consume the reaper's status while holding the same lock used by PTY
-        // readers to publish their cached status. Until then it must remain
-        // available to a reader racing this waiter.
-        (void)wait_posix_child_exit(pid_, &status);
-        if (!reaped_) {
-            record_exit_status(status, &exit_code_, &signal_);
-            reaped_ = true;
-        }
-        *exit_code = exit_code_;
-        *signal = signal_;
+        copy_exit_result(wait_posix_child_exit(child_), exit_code, signal);
     }
 
-    void terminate() override {
-        if (pid_ <= 0 || group_terminated_.exchange(true))
-            return;
-        kill_process_group(pid_);
-    }
-    bool terminate_descendants() override {
-        terminate();
-        return pid_ > 0;
+    bool observe_exit(const std::function<void(const ProcessExitResult&)>& observer) override {
+        observe_posix_child_exit(child_, observer);
+        return true;
     }
 
-    void cancel_output() override {
-        // POSIX capture runs on the owner loop, which removes its registration
-        // before closing these handles. There is no concurrent blocking reader.
+    void terminate() override { stop_posix_child(child_); }
+
+    void cancel_output() override { close_io(); }
+
+    void close_io() override {
+        // Output readiness and control registrations are removed on the owner
+        // loop before closing. No blocking reader accesses these POSIX fds.
         output_read_.reset();
         input_write_.reset();
+        pending_terminal_response_.clear();
     }
 
     int output_fd() const override {
@@ -544,46 +509,78 @@ private:
     }
 
     bool output_may_resume() {
-        BasicLockGuard lock(exit_status_mutex_);
-        int ignored_exit_code = 0;
-        int ignored_signal = 0;
-        return !poll_exit_locked(&ignored_exit_code, &ignored_signal);
+        ProcessExitResult result;
+        return !poll_posix_child_exit(child_, &result);
     }
 
-    bool poll_exit_locked(int* exit_code, int* signal) {
-        // Consuming wait status and publishing the cache must be one operation.
-        // A competing PTY reader must not replace a real status with ECHILD's
-        // fallback after another observer has already reaped this process.
-        if (reaped_) {
-            *exit_code = exit_code_;
-            *signal = signal_;
-            return true;
-        }
-        int status = 0;
-        if (!poll_posix_child_exit(pid_, &status)) {
-            return false;
-        }
-        record_exit_status(status, &exit_code_, &signal_);
-        reaped_ = true;
-        *exit_code = exit_code_;
-        *signal = signal_;
-        return true;
+    static void copy_exit_result(const ProcessExitResult& result, int* exit_code, int* signal) {
+        if (!result.failure.empty())
+            throw std::runtime_error(result.failure);
+        *exit_code = result.exit_code;
+        *signal = result.signal;
     }
 
-    std::atomic<bool> group_terminated_{false};
-    pid_t pid_;
+    PosixChild child_;
     bool tty_;
     UniqueFd input_write_;
     UniqueFd output_read_;
-    BasicMutex exit_status_mutex_;
     CanonicalTextFilter canonical_filter_;
     ControlSequenceFilter terminal_filter_;
     std::string pending_terminal_response_;
     unsigned long stdin_timeout_ms_;
-    bool reaped_;
-    int exit_code_;
-    int signal_;
 };
+
+std::unique_ptr<ProcessSession> adopt_posix_process(
+    pid_t pid,
+    bool tty,
+    UniqueFd input_write,
+    UniqueFd output_read,
+    unsigned long timeout_ms
+) {
+    // This guard exists only between a successful fork and ownership handoff.
+    // Ordinary ProcessSession destruction never implies abnormal termination.
+    class LaunchGuard {
+    public:
+        explicit LaunchGuard(pid_t child_pid) : pid(child_pid) {}
+        ~LaunchGuard() {
+            if (pid <= 0)
+                return;
+            try {
+                if (child)
+                    stop_posix_child(child);
+                else {
+                    // Registration has not accepted the child, so no reaper
+                    // can consume this status. Its unreaped PID is still ours.
+                    (void)signal_owned_root_group();
+                    int ignored = 0;
+                    (void)posix_process::wait_pid(pid, &ignored, 0);
+                }
+            } catch (const std::exception& error) {
+                log_message(
+                    LOG_ERROR,
+                    "process_session",
+                    std::string("launch cleanup failed: ") + error.what()
+                );
+            }
+        }
+        int signal_owned_root_group() {
+            (void)posix_process::signal_process_group(pid, SIGKILL);
+            return posix_eintr::retry<int>([&]() { return ::kill(pid, SIGKILL); });
+        }
+        pid_t pid;
+        PosixChild child;
+    } guard(pid);
+    guard.child = register_posix_child(pid);
+    std::unique_ptr<ProcessSession> session(new PosixProcessSession(
+        guard.child,
+        tty,
+        std::move(input_write),
+        std::move(output_read),
+        timeout_ms
+    ));
+    guard.pid = 0;
+    return session;
+}
 
 } // namespace
 
@@ -614,6 +611,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     bool tty,
     unsigned long stdin_write_timeout_ms
 ) {
+    prepare_posix_child_reaper();
     const std::vector<std::string> argv = platform::shell_argv(shell, login, command);
     ExecEnvironment exec_environment = build_exec_environment_values(shell, windows_posix_root);
     exec_environment.refresh_pointers();
@@ -655,13 +653,13 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
             exec_shell_child(exec_argv, executable_path, exec_environment, workdir);
         }
 
-        return std::unique_ptr<ProcessSession>(new PosixProcessSession(
+        return adopt_posix_process(
             pid,
             true,
             std::move(pty.master),
             UniqueFd(),
             stdin_write_timeout_ms
-        ));
+        );
     }
 
     PosixPipePair stdout_pipe = create_posix_pipe("pipe(stdout)");
@@ -692,13 +690,13 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     stdin_null.reset();
     stdout_pipe.write_end.reset();
 
-    return std::unique_ptr<ProcessSession>(new PosixProcessSession(
+    return adopt_posix_process(
         pid,
         false,
         UniqueFd(),
         std::move(stdout_pipe.read_end),
         stdin_write_timeout_ms
-    ));
+    );
 }
 
 #endif

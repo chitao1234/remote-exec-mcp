@@ -3,6 +3,7 @@
 #include "platform/win32_process_tree.h"
 
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -181,42 +182,13 @@ void append_descendants(
     }
 }
 
-bool terminate_pid(DWORD pid) {
-    UniqueHandle process(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
-    if (!process.valid()) {
-        const DWORD error = GetLastError();
-        if (error == ERROR_INVALID_PARAMETER) {
-            return true;
-        }
-        log_message(
-            LOG_WARN,
-            "process_tree",
-            std::string("OpenProcess failed for pid ") + std::to_string(pid) + ": "
-                + error_message_from_code("OpenProcess", error)
-        );
-        return false;
-    }
-
-    if (TerminateProcess(process.get(), 1U) == 0) {
-        const DWORD error = GetLastError();
-        log_message(
-            LOG_WARN,
-            "process_tree",
-            std::string("TerminateProcess failed for pid ") + std::to_string(pid) + ": "
-                + error_message_from_code("TerminateProcess", error)
-        );
-        return false;
-    }
-    return true;
-}
-
 } // namespace
 
 namespace win32_process_tree {
 
 namespace {
 
-bool terminate_process_tree_impl(DWORD root_pid, bool include_root) {
+bool terminate_process_tree_impl(DWORD root_pid) {
     if (root_pid == 0U) {
         return false;
     }
@@ -237,29 +209,61 @@ bool terminate_process_tree_impl(DWORD root_pid, bool include_root) {
 
     std::vector<DWORD> process_ids;
     append_descendants(root_pid, children_by_parent, &process_ids);
-    if (include_root) {
-        process_ids.push_back(root_pid);
+    // Pin all discovered identities before terminating a parent or waiting on
+    // one child. No later action reopens a possibly reused descendant PID.
+    std::vector<UniqueHandle> targets;
+    std::string failure;
+    for (const DWORD pid : process_ids) {
+        UniqueHandle process(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
+        if (process.valid())
+            targets.push_back(std::move(process));
+        else {
+            const DWORD error = GetLastError();
+            if (error != ERROR_INVALID_PARAMETER && failure.empty())
+                failure = "OpenProcess for descendant " + std::to_string(pid) + ": "
+                          + error_message_from_code("OpenProcess", error);
+        }
     }
-
-    bool attempted = false;
-    for (std::size_t i = 0; i < process_ids.size(); ++i) {
-        attempted = terminate_pid(process_ids[i]) || attempted;
+    for (const auto& process : targets) {
+        try {
+            (void)win32_process_tree::terminate_and_wait(process.get());
+        } catch (const std::exception& error) {
+            if (failure.empty())
+                failure = error.what();
+        }
     }
-    return attempted;
+    if (!failure.empty())
+        throw std::runtime_error(failure);
+    return true;
 }
 
 } // namespace
+
+bool terminate_and_wait(HANDLE process) {
+    DWORD state = WaitForSingleObject(process, 0U);
+    if (state == WAIT_OBJECT_0)
+        return true;
+    if (state == WAIT_FAILED)
+        throw std::runtime_error(last_error_message("WaitForSingleObject(process)"));
+    if (!TerminateProcess(process, 1U)) {
+        const DWORD error = GetLastError();
+        // The process may have exited after our initial state check. Error 5
+        // for an already terminated process is a normal Win32 race.
+        if (WaitForSingleObject(process, 0U) == WAIT_OBJECT_0)
+            return true;
+        throw std::runtime_error(error_message_from_code("TerminateProcess", error));
+    }
+    if (WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0)
+        throw std::runtime_error(last_error_message("WaitForSingleObject(terminated process)"));
+    return true;
+}
 
 bool process_tree_snapshot_supported() {
     return toolhelp_api().loaded;
 }
 
 bool terminate_process_descendants(DWORD root_pid) {
-    return terminate_process_tree_impl(root_pid, false);
-}
-
-bool terminate_process_tree(DWORD root_pid) {
-    return terminate_process_tree_impl(root_pid, true);
+    return terminate_process_tree_impl(root_pid);
 }
 
 } // namespace win32_process_tree

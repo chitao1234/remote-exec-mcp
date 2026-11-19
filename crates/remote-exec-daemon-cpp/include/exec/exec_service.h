@@ -26,6 +26,7 @@ struct MuxConnectionLease;
 using ExecOwner = std::shared_ptr<MuxBrokerOwner>;
 struct ExecControlWork;
 struct ExecStartWork;
+struct ProcessExitResult;
 struct ExecRequestInterest {
     std::atomic<bool> cancelled{false};
     std::function<void()> wake;
@@ -170,6 +171,11 @@ private:
     void capture_output(const std::shared_ptr<ExecSession>& session);
     void attach_output(const std::shared_ptr<ExecSession>& session);
     void start_exit_waiter(const std::shared_ptr<ExecSession>& session);
+    void process_exited(
+        const std::shared_ptr<ExecSession>& session,
+        const ProcessExitResult& result
+    );
+    void finish_output(const std::shared_ptr<ExecSession>& session);
     void join_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void detach_output(const std::shared_ptr<ExecSession>& session);
     void check_owner_evictions();

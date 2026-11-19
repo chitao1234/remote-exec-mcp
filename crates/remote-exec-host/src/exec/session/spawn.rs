@@ -5,7 +5,6 @@ use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 #[cfg(not(any(unix, windows)))]
 use std::sync::Mutex as StdMutex;
 #[cfg(windows)]
@@ -274,6 +273,16 @@ pub(super) fn spawn_pty(
     super::environment::apply_overlay_builder(&mut builder, environment);
 
     let child = pty.slave.spawn_command(builder)?;
+    // Guard the setup between successful spawn and installation in the source.
+    let native = SessionChild::Pty(PtySession {
+        child,
+        master: pty.master,
+    });
+    let mut launch = super::process::LaunchGuard::new(&native)?;
+    #[cfg(not(windows))]
+    let SessionChild::Pty(pty) = &native else {
+        unreachable!()
+    };
     #[cfg(unix)]
     let (writer, reader) = {
         use std::os::fd::{FromRawFd, OwnedFd};
@@ -287,18 +296,12 @@ pub(super) fn spawn_pty(
         }
         let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
         let reader = super::reader::OutputReader::from_fd(owned)?;
-        (
-            SessionWriter::UnixPty(reader.shared_fd(), Arc::new(tokio::sync::Mutex::new(()))),
-            reader,
-        )
+        (SessionWriter::unix_pty(reader.shared_fd()), reader)
     };
     #[cfg(windows)]
-    let writer = SessionWriter::WindowsPty(Arc::new(input_writer));
+    let writer = SessionWriter::windows_pty(input_writer);
     #[cfg(not(any(unix, windows)))]
-    let writer = SessionWriter::Pty(
-        Arc::new(StdMutex::new(pty.master.take_writer()?)),
-        Arc::new(tokio::sync::Mutex::new(())),
-    );
+    let writer = SessionWriter::pty(pty.master.take_writer()?);
     #[cfg(not(any(unix, windows)))]
     let reader = pty.master.try_clone_reader()?;
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
@@ -311,16 +314,8 @@ pub(super) fn spawn_pty(
         reader_wake.clone(),
     )?;
 
-    let session = new_live_session(
-        true,
-        SessionChild::Pty(PtySession {
-            child,
-            master: pty.master,
-        }),
-        writer,
-        receiver,
-        replay,
-    );
+    launch.installed(); // new_live_session takes over launch-failure responsibility.
+    let session = new_live_session(true, native, writer, receiver, replay)?;
     session.output_handle().add_worker(reader);
     #[cfg(any(unix, windows))]
     session
@@ -386,7 +381,7 @@ fn spawn_pipe(
         SessionWriter::Closed,
         receiver,
         replay,
-    );
+    )?;
 
     #[cfg(unix)]
     let reader_wake = tokio_util::sync::CancellationToken::new();
@@ -440,8 +435,6 @@ fn spawn_decoded_reader<D>(
 where
     D: CaptureDecoder + Send + 'static,
 {
-    #[cfg(windows)]
-    let cancel = reader.cancellation();
     #[cfg(any(unix, windows))]
     return Ok(spawn_capture_task(async move {
         // Allocate when the task first runs; the suspended future only owns the
@@ -454,7 +447,7 @@ where
             #[cfg(unix)]
             let read = tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return,
+                _ = cancel.cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "exec output drain ended")),
                 read = reader.read(&mut buffer) => read,
             };
             let (chunk, eof) = match read {
@@ -462,10 +455,8 @@ where
                 Ok(count) => (decoder.push(&buffer[..count]), false),
             };
             if let Some(chunk) = chunk {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    result = sender.send(chunk) => if result.is_err() { return; },
+                if sender.send(chunk).await.is_err() {
+                    return;
                 }
             }
             if eof {

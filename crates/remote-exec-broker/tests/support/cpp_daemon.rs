@@ -367,6 +367,31 @@ pty = "none"
         }
     }
 
+    pub async fn wait_for_metadata(&self) {
+        tokio::time::timeout(CPP_READY_TIMEOUT, async {
+            loop {
+                let result = self
+                    .client
+                    .call_tool("list_targets", &serde_json::json!({}))
+                    .await
+                    .unwrap();
+                if result.structured_content["targets"]
+                    .as_array()
+                    .is_some_and(|targets| {
+                        targets
+                            .iter()
+                            .any(|target| target["name"] == CPP_TARGET && target["healthy"] == true)
+                    })
+                {
+                    return;
+                }
+                tokio::time::sleep(CPP_READY_POLL).await;
+            }
+        })
+        .await
+        .expect("C++ target metadata must finish background initialization");
+    }
+
     pub fn daemon_workdir(&self) -> &Path {
         &self.daemon_workdir
     }

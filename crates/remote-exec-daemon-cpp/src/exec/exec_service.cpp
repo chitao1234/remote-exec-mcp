@@ -24,7 +24,7 @@
 
 namespace {
 
-const unsigned long POST_EXIT_CLEANUP_DELAY_MS = 250UL;
+const unsigned long POST_EXIT_DRAIN_MS = 3000UL;
 const unsigned long RETIREMENT_MIN_RETRY_MS = 250UL;
 const unsigned long RETIREMENT_MAX_RETRY_MS = 5000UL;
 const std::size_t CONTROL_QUEUE_LIMIT = 32U;
@@ -148,15 +148,23 @@ struct ExecCleanupWork {
     enum class Phase { Running, Complete };
     Phase phase = Phase::Running;
     std::thread worker;
+    std::string failure;
 };
 struct ExecReaderWork {
-    std::atomic<bool> cancel{false};
+    enum class Interest { Capture, Finish, Abandon };
+    std::atomic<Interest> interest{Interest::Capture};
+    bool abandoned() const { return interest.load() == Interest::Abandon; }
+    bool finishing() const { return interest.load() == Interest::Finish; }
+    void request_finish() {
+        auto expected = Interest::Capture;
+        (void)interest.compare_exchange_strong(expected, Interest::Finish);
+    }
     std::thread worker;
     BasicMutex mutex;
     std::shared_ptr<ExecCaptureAcceptance> waiting;
     bool begin(const std::shared_ptr<ExecCaptureAcceptance>& acceptance) {
         BasicLockGuard lock(mutex);
-        if (cancel.load()) {
+        if (abandoned()) {
             acceptance->accept();
             return false;
         }
@@ -172,7 +180,7 @@ struct ExecReaderWork {
         std::shared_ptr<ExecCaptureAcceptance> acceptance;
         {
             BasicLockGuard lock(mutex);
-            cancel.store(true);
+            interest.store(Interest::Abandon);
             acceptance.swap(waiting);
         }
         if (acceptance)
@@ -208,11 +216,12 @@ struct ExecSession {
     std::atomic<std::uint64_t> last_touched{0U};
     std::uint64_t started_at_ms = 0U;
     bool accepts_stdin = false; // Immutable launch capability, not a lifecycle mirror.
-    bool output_eof = false;
-    std::shared_ptr<const remote_exec::wire::ProcessExit> process_exit;
+    bool output_finished = false;
+    std::shared_ptr<const ProcessExitResult> process_exit;
     std::shared_ptr<ExecCloseRequest> close;
     std::shared_ptr<ExecCaptureBatch> capture;
     std::shared_ptr<ExecCleanupWork> cleanup;
+    std::shared_ptr<ExecCleanupWork> output_finish;
     std::shared_ptr<ExecFinalizeWork> finalize;
     std::shared_ptr<ExecRetirementWork> retirement;
     std::shared_ptr<ExecReaderWork> reader;
@@ -569,14 +578,27 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(ExecStartRequestSpec spe
         spec.tty_requested,
         stdin_write_timeout_ms_
     );
-    // Release shell input after process creation, before opening replay files.
+    // A successfully spawned child remains launch-owned until replay/setup
+    // installs it in the source registry.
     std::string().swap(spec.cmd);
-    session->output = replay_root_.open(session->id);
-    session->output->configure_io(session_loop_, pool_);
-    session->started_at_ms = platform::monotonic_ms();
-    session->output_fd = session->process->output_fd();
-    session->accepts_stdin = spec.tty_requested;
-    session->last_touched.store(make_touch_order());
+    try {
+        session->output = replay_root_.open(session->id);
+        session->output->configure_io(session_loop_, pool_);
+        session->started_at_ms = platform::monotonic_ms();
+        session->output_fd = session->process->output_fd();
+        session->accepts_stdin = spec.tty_requested;
+        session->last_touched.store(make_touch_order());
+    } catch (...) {
+        const auto failure = std::current_exception();
+        session->process->cancel_output();
+        try {
+            session->process->terminate();
+        } catch (const std::exception& cleanup) {
+            log_message(LOG_WARN, "exec_cleanup", cleanup.what());
+        }
+        session->process->close_io();
+        std::rethrow_exception(failure);
+    }
     return session;
 }
 std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
@@ -952,6 +974,13 @@ void ExecService::stop_session(
     bool discard,
     remote_exec::wire::ExecCloseCause cause
 ) {
+    if (session->output->terminal()) {
+        if (discard && !session->retirement)
+            session->retirement = std::make_shared<ExecRetirementWork>();
+        if (session->retirement)
+            retire_session(session->id);
+        return;
+    }
     {
         BasicLockGuard lock(session->handoff_mutex);
         if (session->creation)
@@ -987,12 +1016,21 @@ void ExecService::cleanup_process(const std::shared_ptr<ExecSession>& session) {
     const auto work = std::make_shared<ExecCleanupWork>();
     session->cleanup = work;
     work->worker = std::thread([this, session, work]() {
-        session->process->terminate_descendants();
-        session->process->terminate();
+        try {
+            session->process->terminate();
+        } catch (const std::exception& error) {
+            work->failure = error.what();
+        }
         session_loop_->post([this, session, work]() {
             if (work->worker.joinable())
                 work->worker.join();
             work->phase = ExecCleanupWork::Phase::Complete;
+            if (!work->failure.empty()) {
+                auto error = catalog_error("internal_error", work->failure).error;
+                error.operation.has = true;
+                error.operation.value = "exec_cleanup";
+                session->capture_failure = std::make_shared<const remote_exec::wire::Error>(error);
+            }
             drain_session(session);
             maybe_complete(session);
         });
@@ -1006,12 +1044,13 @@ void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
     session->reader = reader;
     reader->worker = std::thread([this, session, reader]() {
         for (;;) {
-            if (reader->cancel.load())
+            if (reader->abandoned())
                 break;
             const auto batch = std::make_shared<ExecCaptureBatch>();
             try {
                 batch->bytes =
                     session->process->read_output(true, &batch->eof, &session->decode_carry);
+                batch->eof = batch->eof || reader->finishing();
                 if (batch->eof)
                     batch->bytes += session->process->flush_carry(&session->decode_carry);
             } catch (...) {
@@ -1027,7 +1066,7 @@ void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
             });
             batch->acceptance->wait();
             reader->finish(batch->acceptance);
-            if (batch->eof || reader->cancel.load())
+            if (batch->eof || reader->abandoned())
                 break;
         }
         session_loop_->post([this, session, reader]() {
@@ -1046,7 +1085,7 @@ void ExecService::update_output_interest(const std::shared_ptr<ExecSession>& ses
 #else
     if (session->output_fd < 0 || session->output->discarded())
         return;
-    int events = (session->output_eof || session->capture) ? 0 : IO_READ;
+    int events = (session->output_finished || session->capture) ? 0 : IO_READ;
     if (!session->controls.empty() && !session->close && !session->process_exit
         && !session->controls.front()->prepared->chars.empty())
         events |= IO_WRITE;
@@ -1081,8 +1120,10 @@ void ExecService::capture_output(const std::shared_ptr<ExecSession>& session) {
         }
         session_loop_->post([this, session, batch, ok]() {
             session->capture.reset();
-            if (batch->eof)
-                session->output_eof = true;
+            if (batch->eof) {
+                session->output_finished = true;
+                session->drain_timer.cancel();
+            }
             if (batch->acceptance)
                 batch->acceptance->accept();
             if (session->output->discarded()) {
@@ -1105,7 +1146,10 @@ void ExecService::capture_output(const std::shared_ptr<ExecSession>& session) {
                 stop_session(session, false);
             }
             update_output_interest(session);
-            maybe_complete(session);
+            if (session->output_finish && !session->output_finished)
+                drain_session(session);
+            else
+                maybe_complete(session);
         });
     });
     update_output_interest(session);
@@ -1118,11 +1162,12 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
         return;
     }
 #ifndef _WIN32
-    if (!session->output_eof && !session->capture) {
+    if (!session->output_finished && !session->capture) {
         const auto batch = std::make_shared<ExecCaptureBatch>();
         try {
             batch->bytes =
                 session->process->read_output(false, &batch->eof, &session->decode_carry);
+            batch->eof = batch->eof || bool(session->output_finish);
             if (batch->eof)
                 batch->bytes += session->process->flush_carry(&session->decode_carry);
         } catch (...) {
@@ -1139,27 +1184,88 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
     maybe_complete(session);
 }
 void ExecService::start_exit_waiter(const std::shared_ptr<ExecSession>& session) {
-    session->exit_waiter = std::thread([this, session]() {
-        int code = 1, signal = 0;
-        session->process->wait_for_exit(&code, &signal);
-        const auto result = signal ? remote_exec::wire::ProcessExit::signal(signal)
-                                   : remote_exec::wire::ProcessExit::code(code);
-        session_loop_->post([this, session, result]() {
-            session->process_exit = std::make_shared<const remote_exec::wire::ProcessExit>(result);
-            if (!session->output_eof && !session->output->discarded())
-                session->drain_timer = session_loop_->add_timer(
-                    platform::monotonic_ms() + POST_EXIT_CLEANUP_DELAY_MS,
-                    [this, session](EventLoop::TimerKey fired) {
-                        if (session->drain_timer.consume(fired))
-                            cleanup_process(session);
-                    }
-                );
-            else
-                cleanup_process(session);
-            pump_controls(session);
-            drain_session(session);
+    const std::weak_ptr<ExecSession> weak = session;
+    const auto observed = [this, weak](const ProcessExitResult& result) {
+        session_loop_->post([this, weak, result]() {
+            if (const auto held = weak.lock())
+                process_exited(held, result);
+        });
+    };
+    if (session->process->observe_exit(observed))
+        return;
+    session->exit_waiter = std::thread([session, observed]() {
+        ProcessExitResult result;
+        try {
+            session->process->wait_for_exit(&result.exit_code, &result.signal);
+        } catch (const std::exception& error) {
+            result.failure = error.what();
+        }
+        observed(result);
+    });
+}
+void ExecService::process_exited(
+    const std::shared_ptr<ExecSession>& session,
+    const ProcessExitResult& result
+) {
+    if (session->process_exit)
+        return;
+    session->process_exit = std::make_shared<const ProcessExitResult>(result);
+    if (!result.failure.empty()) {
+        auto error = catalog_error("internal_error", result.failure).error;
+        error.operation.has = true;
+        error.operation.value = "exec_wait";
+        session->capture_failure = std::make_shared<const remote_exec::wire::Error>(error);
+        stop_session(session, false);
+    }
+    if (!session->output_finished && !session->output->discarded()) {
+        session->drain_timer = session_loop_->add_timer(
+            platform::monotonic_ms() + POST_EXIT_DRAIN_MS,
+            [this, session](EventLoop::TimerKey fired) {
+                if (session->drain_timer.consume(fired))
+                    finish_output(session);
+            }
+        );
+    }
+    pump_controls(session);
+    drain_session(session);
+}
+void ExecService::finish_output(const std::shared_ptr<ExecSession>& session) {
+    if (session->output_finish || session->output_finished || session->output->discarded())
+        return;
+    const auto work = std::make_shared<ExecCleanupWork>();
+    session->output_finish = work;
+#ifdef _WIN32
+    // The backend's agent/control RPC can block. The existing reader continues
+    // accepting its final output while this owned finish work runs.
+    const auto reader = session->reader;
+    work->worker = std::thread([this, session, work, reader]() {
+        try {
+            session->process->finish_output();
+        } catch (const std::exception& error) {
+            work->failure = error.what();
+        }
+        if (reader)
+            reader->request_finish();
+        session->process->cancel_output();
+        session_loop_->post([this, session, work]() {
+            if (work->worker.joinable())
+                work->worker.join();
+            work->phase = ExecCleanupWork::Phase::Complete;
+            if (!work->failure.empty()) {
+                auto error = catalog_error("internal_error", work->failure).error;
+                error.operation.has = true;
+                error.operation.value = "exec_capture";
+                session->capture_failure = std::make_shared<const remote_exec::wire::Error>(error);
+            }
+            maybe_complete(session);
         });
     });
+#else
+    work->phase = ExecCleanupWork::Phase::Complete;
+    // One final bounded read uses the same physical reader and accepted batch.
+    detach_output(session);
+    drain_session(session);
+#endif
 }
 void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
     if (session->retirement && session->retirement->policy == ExecRetirementWork::Policy::Abandon) {
@@ -1167,7 +1273,9 @@ void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
         // not require a successful terminal or EOF from an escaped pipe writer.
         if (session->process_exit && session->cleanup
             && session->cleanup->phase == ExecCleanupWork::Phase::Complete && !session->capture
-            && !session->finalize && session->controls.empty() && !session->reader)
+            && !session->finalize && session->controls.empty() && !session->reader
+            && (!session->output_finish
+                || session->output_finish->phase == ExecCleanupWork::Phase::Complete))
             retire_session(session->id);
         return;
     }
@@ -1176,15 +1284,17 @@ void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
             retire_session(session->id);
         return;
     }
-    if (!session->process_exit || !session->output_eof || session->capture
+    if (!session->process_exit || !session->output_finished || session->capture
         || !session->controls.empty())
         return;
-    if (!session->cleanup) {
-        cleanup_process(session);
+    if (session->reader || session->finalize
+        || (session->cleanup && session->cleanup->phase != ExecCleanupWork::Phase::Complete)
+        || (session->output_finish
+            && session->output_finish->phase != ExecCleanupWork::Phase::Complete))
         return;
-    }
-    if (session->cleanup->phase != ExecCleanupWork::Phase::Complete || session->finalize)
-        return;
+    session->drain_timer.cancel();
+    detach_output(session);
+    session->process->close_io();
     const auto work = std::make_shared<ExecFinalizeWork>();
     session->finalize = work;
     work->terminal.final_offset = session->output->total_bytes();
@@ -1192,11 +1302,18 @@ void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
     if (session->capture_failure) {
         remote_exec::wire::CaptureFailure failure;
         failure.error = *session->capture_failure;
-        failure.process_exit.has = true;
-        failure.process_exit.value = *session->process_exit;
+        failure.process_exit.has = session->process_exit->failure.empty();
+        failure.process_exit.value =
+            session->process_exit->signal
+                ? remote_exec::wire::ProcessExit::signal(session->process_exit->signal)
+                : remote_exec::wire::ProcessExit::code(session->process_exit->exit_code);
         work->terminal.outcome = remote_exec::wire::SourceOutcome::capture_failed(failure);
     } else
-        work->terminal.outcome = remote_exec::wire::SourceOutcome::exited(*session->process_exit);
+        work->terminal.outcome = remote_exec::wire::SourceOutcome::exited(
+            session->process_exit->signal
+                ? remote_exec::wire::ProcessExit::signal(session->process_exit->signal)
+                : remote_exec::wire::ProcessExit::code(session->process_exit->exit_code)
+        );
     session->output->enqueue_io([this, session, work]() {
         bool written = false;
         try {
@@ -1210,8 +1327,11 @@ void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
                     catalog_error("internal_error", "failed to finalize exec output").error;
                 failure.error.operation.has = true;
                 failure.error.operation.value = "exec_capture";
-                failure.process_exit.has = true;
-                failure.process_exit.value = *session->process_exit;
+                failure.process_exit.has = session->process_exit->failure.empty();
+                failure.process_exit.value =
+                    session->process_exit->signal
+                        ? remote_exec::wire::ProcessExit::signal(session->process_exit->signal)
+                        : remote_exec::wire::ProcessExit::code(session->process_exit->exit_code);
                 work->terminal.outcome = remote_exec::wire::SourceOutcome::capture_failed(failure);
             }
             session->finalize.reset();
@@ -1229,6 +1349,18 @@ void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
 void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
     if (session->exit_waiter.joinable())
         session->exit_waiter.join();
+#ifndef _WIN32
+    else {
+        // The shared reaper also owns delivery of the source notification.
+        // Join that handoff before the service/loop can be destroyed.
+        int code = 1, signal = 0;
+        try {
+            session->process->wait_for_exit(&code, &signal);
+        } catch (const std::exception& error) {
+            log_message(LOG_WARN, "exec_wait", error.what());
+        }
+    }
+#endif
 }
 void ExecService::detach_output(const std::shared_ptr<ExecSession>& session) {
     if (session->output_registered) {
@@ -1410,12 +1542,21 @@ void ExecService::cancel_all() {
             session->reader->stop();
         session->process->cancel_output();
         session->output->stop_io();
-        session->process->terminate();
+        if (!session->output->terminal()) {
+            try {
+                session->process->terminate();
+            } catch (const std::exception& error) {
+                log_message(LOG_WARN, "exec_cleanup", error.what());
+            }
+        }
         join_exit_waiter(session);
         if (session->reader && session->reader->worker.joinable())
             session->reader->worker.join();
         if (session->cleanup && session->cleanup->worker.joinable())
             session->cleanup->worker.join();
+        if (session->output_finish && session->output_finish->worker.joinable())
+            session->output_finish->worker.join();
+        session->process->close_io();
         // Production stops loop threads before final teardown; pending reader
         // handoffs are released while the loop is still alive in normal stop.
         detach_output(session);

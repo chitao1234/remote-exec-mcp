@@ -76,6 +76,7 @@ async fn public_tools_smoke_against_real_cpp_daemon() {
 }
 
 async fn assert_list_targets_smoke(fixture: &CppDaemonBrokerFixture) -> bool {
+    fixture.wait_for_metadata().await;
     let result = fixture
         .client
         .call_tool("list_targets", &serde_json::json!({}))
@@ -197,7 +198,7 @@ async fn exec_drains_late_output_before_reporting_exit() {
             "exec_command",
             &serde_json::json!({
                 "target": CPP_TARGET,
-                "cmd": "printf 'before-exit\\n'; (sleep 0.15; printf 'after-exit\\n') & exit 7",
+                "cmd": "printf 'before-exit\\n'; (sleep 0.6; printf 'after-exit\\n') & exit 7",
                 "shell": test_shell(),
                 "login": false,
                 "tty": false,
@@ -232,6 +233,60 @@ async fn exec_drains_late_output_before_reporting_exit() {
             .unwrap();
     }
     assert_eq!(output, "before-exit\nafter-exit\n");
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn normal_exec_release_preserves_background_processes_and_bounds_drain() {
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
+    let directory = fixture.daemon_workdir();
+    // Both children have finite test-owned lifetimes. A redirected background
+    // child must survive result delivery, release, and daemon shutdown.
+    let script = "(sleep 1; printf alive > survived; sleep 4) </dev/null >/dev/null 2>&1 & exit 7";
+    let response = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": CPP_TARGET, "cmd": script, "shell": "/bin/sh", "login": false,
+                "tty": false, "yield_time_ms": 5000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&response, "normal background exec");
+    assert_eq!(response.structured_content["exit_code"], 7);
+    assert!(response.structured_content["session_id"].is_null());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !directory.join("survived").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("normal release must leave the redirected background child alive");
+    assert_eq!(std::fs::read(directory.join("survived")).unwrap(), b"alive");
+
+    let started = Instant::now();
+    let response = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": CPP_TARGET,
+                "cmd": "(printf early; sleep 0.6; printf late; sleep 5) & exit 17",
+                "shell": "/bin/sh", "login": false, "tty": false, "yield_time_ms": 5000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&response, "fixed post-exit drain");
+    assert_eq!(response.structured_content["exit_code"], 17);
+    assert!(response.structured_content["session_id"].is_null());
+    assert_eq!(response.structured_content["output"], "earlylate");
+    assert!(started.elapsed() >= Duration::from_millis(2700));
+    assert!(started.elapsed() < Duration::from_secs(5));
     fixture.shutdown().await;
 }
 
@@ -641,6 +696,7 @@ fn assert_tool_error(result: &ToolResponse, code: &str) {
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn hidden_file_tools_work_against_real_cpp_daemon() {
     let fixture = file_tools_fixture().await;
+    fixture.wait_for_metadata().await;
     let targets = fixture
         .client
         .call_tool("list_targets", &serde_json::json!({}))

@@ -1,8 +1,13 @@
 #pragma once
 
 #include "exec/exec_service.h"
+#include "exec/process_session.h"
 #include "test_commands.h"
 #include "test_mux_peer.h"
+
+#ifdef _WIN32
+#include "test_exec_background_windows.h"
+#endif
 
 // Exercise the same wire/session lifecycle with each platform's real process
 // backend. Shell/PTY and escaped-child cases remain separate platform tests.
@@ -96,6 +101,65 @@ inline void test_exec_native_lifecycle_over_mux() {
         TEST_ASSERT(output.output.find("native-mux-output") != std::string::npos);
         TEST_ASSERT(output.exit_code == 0);
         TEST_ASSERT(!exec.find_output(opened.daemon_session_id));
+
+#ifdef _WIN32
+        if ((GetVersion() & 0x80000000UL) == 0U) {
+            for (unsigned variant = 0U; variant < 3U; ++variant) {
+                const bool tty = variant == 1U;
+                if (tty && !process_session_supports_pty())
+                    continue;
+                const int code = variant == 2U ? 259 : 17;
+                const auto name = "background-" + std::to_string(variant) + ".pids";
+                start.cmd = "--exec-background-root " + name + " " + std::to_string(code);
+                if (variant == 2U) {
+                    start.shell.has = true;
+                    start.shell.value = test_commands::executable_path().string();
+                } else {
+                    start.cmd = test_commands::quote_shell_path(test_commands::executable_path())
+                                + " " + start.cmd;
+                }
+                start.tty = tty;
+                const auto before = platform::monotonic_ms();
+                const auto background =
+                    exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+                const auto pid_file = root / name;
+                const auto ready_deadline = platform::monotonic_ms() + 2000U;
+                while (!test_fs::exists(pid_file) && platform::monotonic_ms() < ready_deadline)
+                    platform::sleep_ms(1U);
+                DWORD root_pid = 0U, child_pid = 0U;
+                std::istringstream pids(test_fs::read_file_bytes(pid_file));
+                TEST_ASSERT(pids >> root_pid >> child_pid);
+                TEST_ASSERT(root_pid != 0U && child_pid != 0U);
+                // Pin this exact child before collecting the terminal, so a
+                // broken implementation cannot make a reused PID look alive.
+                test_exec_background_windows::ChildGuard remaining(child_pid);
+                TEST_ASSERT(remaining.alive());
+                const auto captured =
+                    collect_exec(client, peer.get(), background.daemon_session_id);
+                const auto elapsed = platform::monotonic_ms() - before;
+                if (captured.exit_code != code)
+                    TEST_FAIL_MESSAGE(
+                        "background variant " + std::to_string(variant) + " expected exit "
+                        + std::to_string(code) + ", received " + std::to_string(captured.exit_code)
+                        + "; output=" + captured.output
+                    );
+                // Terminal plus committed release must finish while the child
+                // still owns stdout/stderr; waiting for EOF would take >6s.
+                TEST_ASSERT(elapsed >= 2000U && elapsed < 5500U);
+                const char* markers[] = {"background-early", "background-late"};
+                for (const auto marker : markers) {
+                    const auto first = captured.output.find(marker);
+                    TEST_ASSERT(first != std::string::npos);
+                    TEST_ASSERT(captured.output.find(marker, first + 1U) == std::string::npos);
+                }
+                TEST_ASSERT(!exec.find_output(background.daemon_session_id));
+                TEST_ASSERT(remaining.alive());
+                remaining.stop();
+            }
+            start.tty = false;
+            start.shell.has = false;
+        }
+#endif
 
         // An explicit abandon releases a running source through the real
         // process/output owners, and its response proves capacity is reusable.

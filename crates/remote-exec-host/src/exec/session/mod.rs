@@ -1,8 +1,11 @@
 mod capability;
 mod child;
 mod environment;
+#[cfg(all(test, any(unix, windows)))]
+mod lifecycle_tests;
 mod live;
 pub(crate) mod output_pump;
+mod process;
 mod pty_filter;
 pub(crate) mod reader;
 mod session_tail;
@@ -106,7 +109,8 @@ mod tests {
             super::output_pump::SessionWriter::Closed,
             receiver,
             super::test_replay_log(),
-        );
+        )
+        .unwrap();
         session.exit_code = Some(0);
         session
     }

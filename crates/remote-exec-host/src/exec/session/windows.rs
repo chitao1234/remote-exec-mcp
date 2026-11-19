@@ -3,8 +3,6 @@ use std::collections::BTreeMap;
 #[cfg(feature = "winpty")]
 use std::ffi::OsString;
 use std::path::Path;
-#[cfg(feature = "winpty")]
-use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::bail;
@@ -100,10 +98,10 @@ fn spawn_compiled_winpty_session(
     let session = new_winpty_live_session(
         true,
         SessionChild::Winpty(spawned.session),
-        SessionWriter::WindowsPty(Arc::new(spawned.writer)),
+        SessionWriter::windows_pty(spawned.writer),
         spawned.receiver,
         replay,
-    );
+    )?;
     session.output_handle().add_worker(spawned.worker);
     session
         .output_handle()

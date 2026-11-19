@@ -375,7 +375,7 @@ async fn abandon_joins_reader_while_escaped_descendant_keeps_the_pipe_open() {
     let daemon_id = mux.welcome.metadata.daemon_id.clone();
     let (mut stream, response) = provisional(&mux, support::exec::ESCAPED_PIPE_WRITER, false).await;
     accept_start(&mut stream).await;
-    let escaped = support::exec::EscapedPipeWriter::observe(&mut stream).await;
+    let escaped = support::exec::TestBackgroundProcess::observe(&mut stream).await;
     // A leader exit cannot turn the still-open pipe into successful output EOF.
     assert!(
         tokio::time::timeout(Duration::from_millis(100), read_frame(&mut stream))
@@ -408,7 +408,7 @@ async fn shutdown_joins_reader_while_escaped_descendant_keeps_the_pipe_open() {
     let mux = fixture.connect_mux().await;
     let (mut stream, _) = provisional(&mux, support::exec::ESCAPED_PIPE_WRITER, false).await;
     accept_start(&mut stream).await;
-    let escaped = support::exec::EscapedPipeWriter::observe(&mut stream).await;
+    let escaped = support::exec::TestBackgroundProcess::observe(&mut stream).await;
     tokio::time::timeout(Duration::from_secs(3), fixture.shutdown())
         .await
         .expect("daemon shutdown must wake and join actual readers");
@@ -999,7 +999,7 @@ async fn output_eof_waits_for_actual_process_exit() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
-async fn terminal_waits_for_owned_descendants_even_after_they_close_stdio() {
+async fn normal_terminal_and_committed_release_preserve_redirected_descendants() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-group-finalize").await;
     let response = start_detached(
@@ -1014,21 +1014,8 @@ async fn terminal_waits_for_owned_descendants_even_after_they_close_stdio() {
         exit.code, 23,
         "normal cleanup preserves the real leader result"
     );
-    let child = text.parse::<u32>().unwrap();
-    if let Ok(status) = std::fs::read_to_string(format!("/proc/{child}/stat")) {
-        let state = status
-            .rsplit_once(')')
-            .unwrap()
-            .1
-            .trim()
-            .chars()
-            .next()
-            .unwrap();
-        assert_eq!(
-            state, 'Z',
-            "owned descendant must have exited before terminal is visible"
-        );
-    }
+    let child = support::exec::TestBackgroundProcess::from_pid(text.parse().unwrap());
+    child.assert_alive();
     release(
         &mux,
         &response.daemon_session_id,
@@ -1036,6 +1023,7 @@ async fn terminal_waits_for_owned_descendants_even_after_they_close_stdio() {
     )
     .await;
     gone(&mux, &response.daemon_session_id).await;
+    child.assert_alive();
 }
 
 #[cfg(unix)]

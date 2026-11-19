@@ -44,15 +44,7 @@ inline void test_windows_external_process_output() {
     // The creation flag fix applies to NT. Win9x keeps its existing backend.
     if ((GetVersion() & 0x80000000UL) != 0U)
         return;
-    remote_exec_win32::NativeChar module[MAX_PATH];
-    const DWORD length = remote_exec_win32::get_module_file_name_native(nullptr, module, MAX_PATH);
-    TEST_ASSERT(length > 0U && length < MAX_PATH);
-    const test_fs::path executable(
-        remote_exec_win32::utf8_from_native(
-            remote_exec_win32::NativeString(module, length),
-            "test executable"
-        )
-    );
+    const auto executable = test_commands::executable_path();
     const auto process = ProcessSession::launch(
         test_commands::quote_shell_path(executable) + " --emit-exec-output",
         executable.parent_path().string(),

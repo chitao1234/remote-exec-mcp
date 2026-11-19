@@ -3,6 +3,8 @@
 #include "test_console_shutdown_windows.h"
 #include "test_exec_output_cancel_windows.h"
 #include "test_exec_output_windows.h"
+#else
+#include "test_posix_child_reaper.h"
 #endif
 
 #include <atomic>
@@ -36,6 +38,9 @@ namespace {
 
 void test_socket_capacity_and_thread_configuration() {
     NetworkSession network;
+#ifndef _WIN32
+    test_posix_child_reaper();
+#endif
     EventLoop loop;
     TEST_ASSERT(loop.valid());
     std::vector<UniqueSocket> sockets;
@@ -455,6 +460,12 @@ void test_event_loop() {
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
+    if (argc == 2 && std::string(argv[1]) == "--exec-cancel-worker")
+        return run_windows_output_cancel_worker();
+    if (argc == 2 && std::string(argv[1]) == "--exec-cancel") {
+        test_windows_output_reader_cancel();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--emit-exec-output")
         return emit_windows_exec_output();
     if (argc == 2 && std::string(argv[1]) == "--exec-output") {

@@ -38,7 +38,7 @@ async fn owner_expiry_joins_reader_while_escaped_descendant_keeps_the_pipe_open(
         .await
         .unwrap();
     support::exec::accept_start(&mut output).await;
-    let escaped = support::exec::EscapedPipeWriter::observe(&mut output).await;
+    let escaped = support::exec::TestBackgroundProcess::observe(&mut output).await;
     first.client.close();
     drop(output);
     let other = fixture.connect_mux_as("next-reader-owner").await.unwrap();

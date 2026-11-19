@@ -4207,6 +4207,11 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 #include "test_transfer_lifecycle.h"
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+    int fixture_exit = 0;
+    if (run_windows_exec_background_fixture(argc, argv, &fixture_exit))
+        return fixture_exit;
+#endif
     NetworkSession network;
     if (argc == 2 && std::string(argv[1]) == "--transfer-roundtrip") {
         test_transfer_roundtrip_over_mux();

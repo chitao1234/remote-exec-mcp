@@ -204,7 +204,9 @@ impl<'a> PipeIo<'a> {
         };
         self.pending = false;
         if let Some(kind) = interrupted {
-            return Err(io::Error::new(kind, "exec pipe operation cancelled"));
+            if !(complete != 0 && matches!(self.buffer, IoBuffer::Read(_))) {
+                return Err(io::Error::new(kind, "exec pipe operation cancelled"));
+            }
         }
         if complete == 0 {
             return Err(io::Error::last_os_error());
@@ -247,10 +249,6 @@ impl OutputReader {
 
     pub(crate) fn clone_pipe(&self) -> io::Result<File> {
         self.pipe.try_clone()
-    }
-
-    pub(crate) fn cancellation(&self) -> CancellationToken {
-        self.cancel.clone()
     }
 
     pub(crate) async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {

@@ -444,7 +444,7 @@ async fn exec_output_drains_late_output_after_exit() {
         .exec_and_collect::<ExecStartRequest>(
             "/v1/exec/start",
             &unix_start_request(
-                "(sleep 0.08; printf 'late tail') &",
+                "(sleep 0.6; printf 'late tail') &",
                 false,
                 Some(COMPLETED_COMMAND_WAIT_MS),
             ),
@@ -454,6 +454,55 @@ async fn exec_output_drains_late_output_after_exit() {
     assert!(!response.running());
     assert_eq!(response.exit_code, Some(0));
     assert_eq!(response.output, "late tail");
+}
+
+#[tokio::test]
+async fn normal_nonzero_exec_result_does_not_sweep_redirected_background_work() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    // The child is finite and writes its own marker after result delivery.
+    let response = fixture
+        .exec_and_collect::<ExecStartRequest>(
+            "/v1/exec/start",
+            &unix_start_request(
+                "(sleep 1; printf survived > background-alive) </dev/null >/dev/null 2>&1 & exit 7",
+                false,
+                Some(COMPLETED_COMMAND_WAIT_MS),
+            ),
+        )
+        .await;
+    assert!(!response.running());
+    assert_eq!(response.exit_code, Some(7));
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if std::fs::read(fixture.workdir.join("background-alive")).is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("normal result collection must leave background work running");
+}
+
+#[tokio::test]
+async fn root_exit_drain_finishes_even_while_a_child_retains_output() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let started = std::time::Instant::now();
+    let response = fixture
+        .exec_and_collect::<ExecStartRequest>(
+            "/v1/exec/start",
+            &unix_start_request(
+                "(sleep 0.6; printf late; sleep 5) & exit 17",
+                false,
+                Some(COMPLETED_COMMAND_WAIT_MS),
+            ),
+        )
+        .await;
+    assert!(!response.running());
+    assert_eq!(response.exit_code, Some(17));
+    assert_eq!(response.output, "late");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(2800));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[tokio::test]

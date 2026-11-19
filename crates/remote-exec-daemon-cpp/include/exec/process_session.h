@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -20,6 +21,12 @@ class ProcessPtyResizeUnsupportedError : public std::runtime_error {
 public:
     explicit ProcessPtyResizeUnsupportedError(const std::string& message)
         : std::runtime_error(message) {}
+};
+
+struct ProcessExitResult {
+    int exit_code = 1;
+    int signal = 0;
+    std::string failure;
 };
 
 class ProcessSession {
@@ -51,11 +58,18 @@ public:
     virtual std::string flush_carry(std::string* carry) = 0;
     virtual bool has_exited(int* exit_code, int* signal) = 0;
     virtual void wait_for_exit(int* exit_code, int* signal) = 0;
+    // Backends with a shared reaper publish its immutable result directly.
+    // False selects the caller-owned blocking waiter on legacy Windows.
+    virtual bool observe_exit(const std::function<void(const ProcessExitResult&)>&) {
+        return false;
+    }
+    // Normal root-exit drain ends capture, without terminating descendants.
+    virtual void finish_output() {}
+    // Only called after physical readers and control work have ended.
+    virtual void close_io() { cancel_output(); }
     virtual void terminate() = 0;
-    virtual bool terminate_descendants() { return false; }
-    // Explicit abandonment only: wake a blocking reader without depending on
-    // EOF from inherited writers. The caller cancels its capture interest first
-    // and joins the actual reader before destroying this backend.
+    // Wake a blocking reader for abandonment or normal root-exit drain.
+    // Normal completion preserves accepted bytes before joining the reader.
     virtual void cancel_output() = 0;
     // Descriptor that becomes readable when output is available, or -1 when
     // the platform cannot expose a pollable descriptor (Windows pipes/winpty).

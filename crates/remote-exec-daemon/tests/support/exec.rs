@@ -249,10 +249,14 @@ pub const ESCAPED_PIPE_WRITER: &str =
     "setsid sh -c 'trap \"\" HUP TERM; printf \"escaped:%s\\n\" \"$$\"; exec sleep 30' &";
 
 #[cfg(target_os = "linux")]
-pub struct EscapedPipeWriter(u32);
+pub struct TestBackgroundProcess(u32);
 
 #[cfg(target_os = "linux")]
-impl EscapedPipeWriter {
+impl TestBackgroundProcess {
+    pub fn from_pid(pid: u32) -> Self {
+        Self(pid)
+    }
+
     pub async fn observe(stream: &mut remote_exec_mux::MuxStream) -> Self {
         let mut text = String::new();
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -287,13 +291,13 @@ impl EscapedPipeWriter {
                 .status()
                 .unwrap()
                 .success(),
-            "escaped writer must still own the pipe"
+            "test background process must remain alive"
         );
     }
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for EscapedPipeWriter {
+impl Drop for TestBackgroundProcess {
     fn drop(&mut self) {
         let _ = std::process::Command::new("kill")
             .args(["-KILL", &self.0.to_string()])

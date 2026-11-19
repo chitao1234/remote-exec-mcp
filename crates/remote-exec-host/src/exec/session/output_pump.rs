@@ -33,7 +33,7 @@ pub(crate) const STDIN_CLOSED_MESSAGE: &str =
 
 /// Write side of a session. Shared by stdin writes and filter replies.
 #[derive(Clone)]
-pub(crate) enum SessionWriter {
+pub(crate) enum WriterHandle {
     #[cfg(unix)]
     UnixPty(
         Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
@@ -46,20 +46,59 @@ pub(crate) enum SessionWriter {
     Closed,
 }
 
+/// All clones share closure of the native input endpoint.
+#[derive(Clone)]
+pub(crate) enum SessionWriter {
+    Native(Arc<StdMutex<WriterHandle>>),
+    Closed,
+}
+
 impl SessionWriter {
+    fn snapshot(&self) -> WriterHandle {
+        match self {
+            Self::Native(handle) => handle.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+            Self::Closed => WriterHandle::Closed,
+        }
+    }
+    pub(super) fn close(&self) {
+        if let Self::Native(handle) = self {
+            *handle.lock().unwrap_or_else(|p| p.into_inner()) = WriterHandle::Closed;
+        }
+    }
+    #[cfg(unix)]
+    pub(super) fn unix_pty(fd: Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>) -> Self {
+        Self::Native(Arc::new(StdMutex::new(WriterHandle::UnixPty(
+            fd,
+            Arc::new(Mutex::new(())),
+        ))))
+    }
+    #[cfg(windows)]
+    pub(super) fn windows_pty(writer: super::reader::InputWriter) -> Self {
+        Self::Native(Arc::new(StdMutex::new(WriterHandle::WindowsPty(Arc::new(
+            writer,
+        )))))
+    }
+    #[cfg(not(any(unix, windows)))]
+    pub(super) fn pty(writer: Box<dyn Write + Send>) -> Self {
+        Self::Native(Arc::new(StdMutex::new(WriterHandle::Pty(
+            Arc::new(StdMutex::new(writer)),
+            Arc::new(Mutex::new(())),
+        ))))
+    }
+
     pub(crate) async fn acquire(
         &self,
         deadline: tokio::time::Instant,
         output: &SessionOutput,
     ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
-        let serial = match self {
+        let serial = match self.snapshot() {
             #[cfg(unix)]
-            Self::UnixPty(_, serial) => serial.clone(),
+            WriterHandle::UnixPty(_, serial) => serial.clone(),
             #[cfg(windows)]
-            Self::WindowsPty(writer) => writer.serial(),
+            WriterHandle::WindowsPty(writer) => writer.serial(),
             #[cfg(not(any(unix, windows)))]
-            Self::Pty(_, serial) => serial.clone(),
-            Self::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
+            WriterHandle::Pty(_, serial) => serial.clone(),
+            WriterHandle::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
         };
         tokio::select! {
             biased;
@@ -93,8 +132,8 @@ impl SessionWriter {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
-            match self {
-                Self::UnixPty(fd, _) => {
+            match self.snapshot() {
+                WriterHandle::UnixPty(fd, _) => {
                     let work = async {
                         let mut bytes = chars.as_bytes();
                         while !bytes.is_empty() {
@@ -133,13 +172,13 @@ impl SessionWriter {
                         }
                     }
                 }
-                Self::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
+                WriterHandle::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
             }
         }
         #[cfg(windows)]
         {
-            match self {
-                Self::WindowsPty(writer) => {
+            match self.snapshot() {
+                WriterHandle::WindowsPty(writer) => {
                     let result = writer
                         .write_unserialized(
                             chars.as_bytes(),
@@ -157,20 +196,20 @@ impl SessionWriter {
                     }
                     result.map_err(Into::into)
                 }
-                Self::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
+                WriterHandle::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
             }
         }
         #[cfg(not(any(unix, windows)))]
         {
-            if matches!(self, Self::Closed) {
+            if matches!(self.snapshot(), WriterHandle::Closed) {
                 anyhow::bail!(STDIN_CLOSED_MESSAGE);
             }
-            let writer = self.clone();
+            let writer = self.snapshot();
             let text = chars.to_string();
             let (done, result) = tokio::sync::oneshot::channel();
             let worker = spawn_capture_worker("remote-exec-stdin", move || {
                 let result = match writer {
-                    Self::Pty(writer, _) => writer
+                    WriterHandle::Pty(writer, _) => writer
                         .lock()
                         .map_err(|_| anyhow::anyhow!("session stdin mutex poisoned"))
                         .and_then(|mut writer| {
@@ -178,7 +217,7 @@ impl SessionWriter {
                             writer.flush()?;
                             Ok(())
                         }),
-                    Self::Closed => unreachable!(),
+                    WriterHandle::Closed => unreachable!(),
                 };
                 let _ = done.send(result);
             })?;
@@ -275,7 +314,8 @@ struct Inner {
     cancel: CancellationToken,
     control_cancel: CancellationToken,
     reader_cancel: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    stopper: StdMutex<Option<super::child::SessionStopper>>,
+    process: Option<Arc<super::process::SessionProcess>>,
+    writer: SessionWriter,
     stop_job: Mutex<Option<StopJob>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
     workers: Mutex<Vec<CaptureWorker>>,
@@ -310,7 +350,7 @@ struct StopJob {
 pub(crate) enum CaptureWorker {
     #[cfg(any(unix, windows))]
     Task(tokio::task::JoinHandle<()>),
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     Thread {
         thread: Option<std::thread::JoinHandle<()>>,
         done: CancellationToken,
@@ -324,7 +364,7 @@ impl CaptureWorker {
             Self::Task(task) => {
                 let _ = task.await;
             }
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             Self::Thread { thread, done } => {
                 done.cancelled().await;
                 if let Some(thread) = thread.take() {
@@ -342,7 +382,7 @@ pub(crate) fn spawn_capture_task(
     CaptureWorker::Task(tokio::spawn(work))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn spawn_capture_worker(
     name: &str,
     work: impl FnOnce() + Send + 'static,
@@ -364,7 +404,8 @@ pub(crate) fn spawn_capture_worker(
 impl SessionOutput {
     fn open(
         replay: ReplayLog,
-        pid: Option<u32>,
+        process: Option<Arc<super::process::SessionProcess>>,
+        writer: SessionWriter,
         capture_failure: tokio::sync::mpsc::Sender<DomainError>,
     ) -> Self {
         let initial = OutputState {
@@ -375,21 +416,10 @@ impl SessionOutput {
         let session_dir = replay.session_dir().to_path_buf();
         let (state, _) = watch::channel(initial);
         let (exit, _) = watch::channel(None);
-        let mut workers = Vec::new();
-        #[cfg(unix)]
-        if let Some(pid) = pid {
-            if let Some(worker) = spawn_exit_waiter(pid, exit.clone()) {
-                workers.push(worker);
-            }
-        }
-        #[cfg(windows)]
-        if let Some(pid) = pid {
-            if let Some(worker) = spawn_windows_exit_waiter(pid, exit.clone()) {
-                workers.push(worker);
-            }
-        }
-        #[cfg(not(any(unix, windows)))]
-        let _ = pid;
+        let workers = process
+            .as_ref()
+            .map(|process| vec![process.observe(exit.clone())])
+            .unwrap_or_default();
         Self {
             inner: Arc::new(Inner {
                 state,
@@ -403,17 +433,14 @@ impl SessionOutput {
                 cancel: CancellationToken::new(),
                 control_cancel: CancellationToken::new(),
                 reader_cancel: StdMutex::new(None),
-                stopper: std::sync::Mutex::new(None),
+                process,
+                writer,
                 stop_job: Mutex::new(None),
                 pump: Mutex::new(None),
                 workers: Mutex::new(workers),
                 capture_failure,
             }),
         }
-    }
-
-    pub(super) fn set_stopper(&self, stopper: super::child::SessionStopper) {
-        *self.inner.stopper.lock().unwrap_or_else(|p| p.into_inner()) = Some(stopper);
     }
 
     pub fn request_stop(&self) {
@@ -430,33 +457,15 @@ impl SessionOutput {
         self.request_stop();
         let mut job = self.inner.stop_job.lock().await;
         if job.is_none() {
-            if self.state().finished()
-                && self
-                    .exit_status()
-                    .is_some_and(|exit| exit != SessionExit::Unknown)
-            {
-                return Ok(());
-            }
-            let stopper = self
-                .inner
-                .stopper
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
-            let Some(stopper) = stopper else {
+            let Some(process) = self.inner.process.clone() else {
                 return Ok(());
             };
             let (outcome, result) = watch::channel(None);
-            #[cfg(unix)]
             let worker = spawn_capture_task(async move {
                 outcome.send_replace(Some(
-                    stopper.stop().await.map_err(|error| error.to_string()),
+                    process.stop().await.map_err(|error| error.to_string()),
                 ));
             });
-            #[cfg(not(unix))]
-            let worker = spawn_capture_worker("remote-exec-stop", move || {
-                outcome.send_replace(Some(stopper.stop().map_err(|error| error.to_string())));
-            })?;
             *job = Some(StopJob {
                 worker: Some(worker),
                 outcome: result,
@@ -483,6 +492,24 @@ impl SessionOutput {
                 job.take();
                 Err(anyhow::anyhow!(error))
             }
+        }
+    }
+
+    fn finish_reader(&self) {
+        if let Some(wake) = self
+            .inner
+            .reader_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            wake();
+        }
+    }
+
+    pub(super) async fn close_process(&self) {
+        if let Some(process) = &self.inner.process {
+            process.close().await;
         }
     }
 
@@ -545,6 +572,8 @@ impl SessionOutput {
         pump.take();
         drop(pump);
         self.join_workers().await;
+        self.inner.writer.close();
+        self.close_process().await;
     }
 
     async fn join_workers(&self) {
@@ -687,7 +716,8 @@ impl SessionOutput {
 
     /// Report an exit status observed by the session owner.
     #[cfg_attr(unix, allow(dead_code))]
-    pub fn report_exit(&self, exit: SessionExit) {
+    #[cfg(test)]
+    pub(crate) fn report_exit(&self, exit: SessionExit) {
         let _ = self.inner.exit.send_replace(Some(exit));
     }
 
@@ -774,6 +804,17 @@ impl SessionOutput {
     ///
     /// The caller owns cleanup until all consumers detach and deletion succeeds.
     pub async fn cleanup(&self) -> std::io::Result<()> {
+        if self
+            .inner
+            .process
+            .as_ref()
+            .is_some_and(|process| process.has_pending_stop())
+        {
+            // A failed native stop owns its pinned targets even after the
+            // root exited. Retirement retries before removing this owner.
+            self.stop_process().await.map_err(std::io::Error::other)?;
+        }
+
         self.inner.discard_requested.store(true, Ordering::SeqCst);
         self.wait_detached().await;
         self.inner.replay.lock().await.remove_session_dir().await
@@ -797,17 +838,18 @@ pub(super) fn start_output_pump(
     terminal: Option<TerminalOutputState>,
     sanitizer: Option<TextSanitizer>,
     replay: ReplayLog,
-    pid: Option<u32>,
+    process: Option<Arc<super::process::SessionProcess>>,
 ) -> SessionOutput {
     let (failure, failures) = tokio::sync::mpsc::channel(1);
-    let output = SessionOutput::open(replay, pid, failure);
+    let has_process = process.is_some();
+    let output = SessionOutput::open(replay, process, writer.clone(), failure);
     let task = tokio::spawn(run_pump(
         receiver,
         writer,
         terminal,
         sanitizer,
         output.clone(),
-        pid.is_some(),
+        has_process,
         failures,
     ));
     *output.inner.pump.try_lock().expect("new output pump") = Some(task);
@@ -825,7 +867,23 @@ async fn run_pump(
 ) {
     let mut exit_rx = output.subscribe_exit();
     let mut ready_chunks = Vec::new();
+    let mut drain_deadline = None;
+    let mut finishing_reader = false;
+    let mut finish_failure = None;
     loop {
+        if has_process
+            && exit_rx.borrow().is_some()
+            && drain_deadline.is_none()
+            && !finishing_reader
+        {
+            drain_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(3));
+        }
+        let drain = async {
+            match drain_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
         let flush_delay = terminal
             .as_ref()
             .and_then(TerminalOutputState::next_flush_delay);
@@ -839,6 +897,29 @@ async fn run_pump(
             biased;
             _ = output.inner.cancel.cancelled() => return,
             Some(error) = failures.recv() => { output.fail_capture(error).await; return; },
+            _ = drain => {
+                drain_deadline = None;
+                finishing_reader = true;
+                output.request_stop();
+                let finish = match &output.inner.process {
+                    Some(process) => process.finish_output().await,
+                    None => Ok(false),
+                };
+                match finish {
+                    Ok(true) => {}, // winpty's final scrape ends in its real EOF.
+                    Ok(false) => output.finish_reader(),
+                    Err(error) => {
+                        finish_failure = Some(DomainError::internal(
+                            RpcErrorCode::Internal,
+                            format!("failed to finish native output: {error}"),
+                        ));
+                        output.finish_reader();
+                    }
+                }
+            }
+            changed = exit_rx.changed() => {
+                if changed.is_err() { break; }
+            }
             chunk = receiver.recv() => match chunk {
                 Some(chunk) => {
                     // Drain only data already available. Interactive output never
@@ -850,11 +931,6 @@ async fn run_pump(
                 }
                 None => break,
             },
-            changed = exit_rx.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-            }
             _ = flush => {
                 if let Some(terminal) = terminal.as_mut() {
                     let text = terminal.flush_due();
@@ -886,25 +962,19 @@ async fn run_pump(
         }
     }
     let exit = (*exit_rx.borrow_and_update()).unwrap_or(SessionExit::Unknown);
+    if let Some(error) = finish_failure {
+        output.fail_capture(error).await;
+        return;
+    }
     if let Ok(error) = failures.try_recv() {
         output.fail_capture(error).await;
         return;
     }
-    // The leader's real exit remains the result. Finish the process group this
-    // POSIX session owns even when descendants closed their output already.
-    // Windows pipe sessions do not own a Job; do not invent tree ownership or
-    // taskkill an already-exited PID during normal finalization.
-    #[cfg(unix)]
-    if let Err(error) = output.stop_process().await {
-        output
-            .fail_capture(DomainError::internal(
-                RpcErrorCode::Internal,
-                format!("failed to clean up exec process group: {error}"),
-            ))
-            .await;
-        return;
-    }
+    output.request_stop();
+    output.finish_reader();
     output.join_workers().await;
+    writer.close();
+    output.close_process().await;
     match output.finish(exit).await {
         Ok(terminal) => {
             if let Ok(error) = failures.try_recv() {
@@ -976,84 +1046,6 @@ async fn filter_chunk(
     chunk
 }
 
-#[cfg(unix)]
-fn spawn_exit_waiter(pid: u32, exit: watch::Sender<Option<SessionExit>>) -> Option<CaptureWorker> {
-    // Tokio owns the shared native SIGCHLD registration. Subscribe before the
-    // initial nonblocking check so an exit during registration cannot be lost.
-    let mut changes = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child()) {
-        Ok(changes) => changes,
-        Err(error) => {
-            tracing::error!(%error, pid, "failed to register exec process exit notification");
-            exit.send_replace(Some(SessionExit::Unknown));
-            return None;
-        }
-    };
-    Some(spawn_capture_task(async move {
-        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-        use nix::unistd::Pid;
-
-        let status = loop {
-            // Never reap unrelated std::process/Tokio children with waitpid(-1).
-            match waitpid(Pid::from_raw(pid as i32), Some(WaitPidFlag::WNOHANG)) {
-                Ok(WaitStatus::Exited(_, code)) => break SessionExit::Exited(code),
-                Ok(WaitStatus::Signaled(_, signal, _)) => {
-                    break SessionExit::Signaled(signal as i32);
-                }
-                Ok(WaitStatus::StillAlive) => {}
-                Ok(_) => break SessionExit::Unknown,
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(_) => break SessionExit::Unknown,
-            }
-            if changes.recv().await.is_none() {
-                break SessionExit::Unknown;
-            }
-        };
-        let _ = exit.send_replace(Some(status));
-    }))
-}
-
-#[cfg(windows)]
-fn spawn_windows_exit_waiter(
-    pid: u32,
-    exit: watch::Sender<Option<SessionExit>>,
-) -> Option<CaptureWorker> {
-    use std::os::windows::io::FromRawHandle;
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
-    };
-
-    let process = unsafe { OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
-    let waiter = if process.is_null() {
-        Err(std::io::Error::last_os_error())
-    } else {
-        super::reader::native_wait::NativeWait::new(unsafe {
-            std::os::windows::io::OwnedHandle::from_raw_handle(process)
-        })
-    };
-    let mut waiter = match waiter {
-        Ok(waiter) => waiter,
-        Err(error) => {
-            tracing::error!(%error, pid, "failed to register exec process exit notification");
-            exit.send_replace(Some(SessionExit::Unknown));
-            return None;
-        }
-    };
-    Some(spawn_capture_task(async move {
-        (&mut waiter).await;
-        let mut code = 0;
-        let status = if unsafe { GetExitCodeProcess(waiter.raw_handle(), &mut code) } != 0 {
-            SessionExit::Exited(code as i32)
-        } else {
-            tracing::error!(pid, "failed to read exec process exit status");
-            SessionExit::Unknown
-        };
-        // Join the one-shot callback before publishing completion or releasing
-        // the process handle; the registration is not a per-session thread.
-        drop(waiter);
-        exit.send_replace(Some(status));
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -1064,46 +1056,7 @@ mod tests {
     use crate::exec::replay_log::ReplayLog;
     use crate::exec::session::SessionEvent;
 
-    #[cfg(windows)]
-    use super::SessionExit;
     use super::{SessionWriter, start_output_pump};
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn exit_notification_handles_already_exited_children_without_reaping_other_pids() {
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 7"])
-            .spawn()
-            .unwrap();
-        // Observe exit without consuming it, before the notification is installed.
-        let mut status: nix::libc::siginfo_t = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            unsafe {
-                nix::libc::waitid(
-                    nix::libc::P_PID,
-                    child.id(),
-                    &mut status,
-                    nix::libc::WEXITED | nix::libc::WNOWAIT,
-                )
-            },
-            0
-        );
-        let mut unrelated = std::process::Command::new("/bin/sh")
-            .args(["-c", "exit 9"])
-            .spawn()
-            .unwrap();
-        let (exit, observed) = tokio::sync::watch::channel(None);
-        let mut worker = super::spawn_exit_waiter(child.id(), exit).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), worker.join())
-            .await
-            .unwrap();
-        assert_eq!(*observed.borrow(), Some(super::SessionExit::Exited(7)));
-        assert_eq!(
-            child.wait().unwrap_err().raw_os_error(),
-            Some(nix::libc::ECHILD)
-        );
-        assert_eq!(unrelated.wait().unwrap().code(), Some(9));
-    }
 
     #[tokio::test]
     async fn a_reader_waiting_for_replay_uses_the_actual_trimmed_offset() {
@@ -1254,50 +1207,6 @@ mod tests {
         assert_eq!(
             std::fs::read(root.path().join("daemon/instance/session/output.log")).unwrap()[..4],
             *b"red\n"
-        );
-    }
-
-    #[cfg(windows)]
-    #[tokio::test]
-    async fn windows_exit_waiter_reports_process_exit_without_exec_polling() {
-        let root = tempfile::tempdir().unwrap();
-        let child = std::process::Command::new("cmd.exe")
-            .args(["/C", "exit", "23"])
-            .spawn()
-            .unwrap();
-        let pid = child.id();
-        let (sender, receiver) = channel(64);
-        let output = start_output_pump(
-            receiver,
-            SessionWriter::Closed,
-            None,
-            Some(TextSanitizer::new()),
-            replay(root.path(), 1024),
-            Some(pid),
-        );
-        let mut exit = output.subscribe_exit();
-
-        let status = tokio::task::spawn_blocking(move || {
-            let mut child = child;
-            child.wait().unwrap()
-        })
-        .await
-        .unwrap();
-        assert_eq!(status.code(), Some(23));
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while exit.borrow().is_none() {
-                exit.changed().await.unwrap();
-            }
-        })
-        .await
-        .expect("the independent exit waiter should report the process status");
-        assert_eq!(*exit.borrow(), Some(SessionExit::Exited(23)));
-
-        drop(sender);
-        assert!(output.wait_finished(Duration::from_secs(5)).await);
-        assert_eq!(
-            output.state().terminal.unwrap().outcome,
-            super::SourceOutcome::Exited(super::ProcessExit::Code(23))
         );
     }
 

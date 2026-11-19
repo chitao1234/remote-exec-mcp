@@ -5,8 +5,6 @@ use std::time::Instant;
 use tokio::sync::mpsc::Receiver;
 
 use super::super::canonical::TextSanitizer;
-#[cfg(not(unix))]
-use super::child::ChildStatus;
 use super::child::SessionChild;
 use super::output_pump::{
     READ_CHUNK_BYTES, SessionExit, SessionOutput, SessionWriter, start_output_pump,
@@ -16,7 +14,7 @@ use crate::exec::replay_log::ReplayLog;
 pub struct LiveSession {
     pub tty: bool,
     pub started_at: Instant,
-    pub(crate) child: SessionChild,
+    process: std::sync::Arc<super::process::SessionProcess>,
     writer: SessionWriter,
     output: SessionOutput,
     read_offset: u64,
@@ -36,7 +34,7 @@ pub(super) fn new_live_session(
     writer: SessionWriter,
     receiver: Receiver<String>,
     replay: ReplayLog,
-) -> LiveSession {
+) -> anyhow::Result<LiveSession> {
     new_live_session_with_terminal_output_state(
         tty,
         child,
@@ -54,7 +52,7 @@ pub(super) fn new_winpty_live_session(
     writer: SessionWriter,
     receiver: Receiver<String>,
     replay: ReplayLog,
-) -> LiveSession {
+) -> anyhow::Result<LiveSession> {
     new_live_session_with_terminal_output_state(
         tty,
         child,
@@ -72,27 +70,27 @@ fn new_live_session_with_terminal_output_state(
     receiver: Receiver<String>,
     replay: ReplayLog,
     terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
-) -> LiveSession {
-    let pid = child.process_id();
-    let stopper = child.stopper();
+) -> anyhow::Result<LiveSession> {
+    let mut launch = super::process::LaunchGuard::new(&child)?;
+    let process = super::process::SessionProcess::new(child)?;
+    launch.installed();
     let output = start_output_pump(
         receiver,
         writer.clone(),
         terminal_output_state,
         (!tty).then(TextSanitizer::new),
         replay,
-        pid,
+        Some(process.clone()),
     );
-    output.set_stopper(stopper);
-    LiveSession {
+    Ok(LiveSession {
         tty,
         started_at: Instant::now(),
-        child,
+        process,
         writer,
         output,
         read_offset: 0,
         exit_code: None,
-    }
+    })
 }
 
 impl LiveSession {
@@ -172,30 +170,15 @@ impl LiveSession {
     }
 
     pub async fn has_exited(&mut self) -> anyhow::Result<bool> {
-        #[cfg(unix)]
-        {
-            if let Some(exit) = self.output.exit_status() {
-                if exit == SessionExit::Unknown {
-                    return Ok(false);
-                }
-                self.exit_code = exit.code();
-                return Ok(true);
-            }
-            Ok(false)
+        if let Some(exit) = self.output.exit_status() {
+            anyhow::ensure!(
+                exit != SessionExit::Unknown,
+                "the host could not collect the process exit status"
+            );
+            self.exit_code = exit.code();
+            return Ok(true);
         }
-        #[cfg(not(unix))]
-        match self.child.try_wait_status()? {
-            ChildStatus::Running => Ok(false),
-            ChildStatus::Exited(exit_code) => {
-                let exit = match exit_code {
-                    Some(code) => SessionExit::Exited(code),
-                    None => SessionExit::Unknown,
-                };
-                self.exit_code = exit.code();
-                self.output.report_exit(exit);
-                Ok(true)
-            }
-        }
+        Ok(false)
     }
 
     pub async fn terminate(&mut self) -> anyhow::Result<()> {
@@ -223,7 +206,7 @@ impl LiveSession {
         &mut self,
         size: remote_exec_proto::rpc::ExecPtySize,
     ) -> anyhow::Result<()> {
-        self.child.resize_pty(size)?;
+        self.process.resize(size)?;
         Ok(())
     }
 
@@ -250,13 +233,20 @@ impl LiveSession {
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
-        let finished = self.output.state().finished()
-            && self
-                .output
-                .exit_status()
-                .is_some_and(|exit| exit != SessionExit::Unknown);
-        if self.exit_code.is_none() && !finished {
-            let _ = self.child.terminate();
+        // The source's stop work retains physical ownership after this caller
+        // disappears. A normal result never submits another group/tree kill.
+        if self.output.exit_status().is_none() {
+            let output = self.output.clone();
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    let _ = output.stop_process().await;
+                    output.cancel_capture();
+                    output.join_capture().await;
+                    output.close_process().await;
+                });
+                return;
+            }
+            tracing::error!("live exec owner dropped outside its runtime");
         }
         self.output.cancel_capture();
     }

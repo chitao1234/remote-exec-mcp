@@ -42,7 +42,6 @@
 namespace {
 
 const unsigned long WINDOWS_PIPE_READ_POLL_MS = 25UL;
-const DWORD WINDOWS_PROCESS_TERMINATE_WAIT_MS = 2000UL;
 
 using platform_detail::is_windows_cmd_family;
 using platform_detail::is_windows_command_family;
@@ -399,8 +398,7 @@ public:
         if (!cancel_io_)
             throw std::runtime_error("overlapped output cancellation is unavailable");
         if (cancelled()) {
-            finish_cancel(pipe);
-            return "";
+            return finish_cancel(pipe);
         }
         if (!pending_) {
             ResetEvent(ready_.get());
@@ -423,8 +421,7 @@ public:
         if (ready == WAIT_TIMEOUT)
             return "";
         if (ready == WAIT_OBJECT_0) {
-            finish_cancel(pipe);
-            return "";
+            return finish_cancel(pipe);
         }
         if (ready != WAIT_OBJECT_0 + 1U) {
             finish_cancel(pipe);
@@ -446,14 +443,21 @@ public:
     }
 
 private:
-    void finish_cancel(HANDLE pipe) {
+    std::string finish_cancel(HANDLE pipe) {
         if (!pending_)
-            return;
-        cancel_io_(pipe); // Same thread which submitted this OVERLAPPED operation.
-        DWORD ignored = 0U;
-        (void)GetOverlappedResult(pipe, &operation_, &ignored, TRUE);
+            return "";
+        // A read may have succeeded before cancellation won the event wait.
+        // Collect its actual result rather than throwing those bytes away.
+        DWORD received = 0U;
+        BOOL completed = GetOverlappedResult(pipe, &operation_, &received, FALSE);
+        if (!completed && GetLastError() == ERROR_IO_INCOMPLETE) {
+            cancel_io_(pipe);
+            completed = GetOverlappedResult(pipe, &operation_, &received, TRUE);
+        }
         pending_ = false;
+        return completed ? std::string(buffer_, received) : std::string();
     }
+
     UniqueHandle ready_;
     UniqueHandle cancelled_;
     typedef BOOL(WINAPI* CancelIoFn)(HANDLE);
@@ -478,6 +482,20 @@ UniqueHandle duplicate_non_inheritable_handle(HANDLE handle, const char* label) 
         throw std::runtime_error(last_error_message(label));
     }
     return UniqueHandle(duplicate);
+}
+
+void stop_uninstalled_process(HANDLE process, DWORD pid) {
+    try {
+        if (pid && win32_process_tree::process_tree_snapshot_supported())
+            (void)win32_process_tree::terminate_process_descendants(pid);
+    } catch (const std::exception& error) {
+        log_message(LOG_WARN, "exec_launch_cleanup", error.what());
+    }
+    try {
+        (void)win32_process_tree::terminate_and_wait(process);
+    } catch (const std::exception& error) {
+        log_message(LOG_WARN, "exec_launch_cleanup", error.what());
+    }
 }
 
 void make_handle_non_inheritable(UniqueHandle* handle, const char* label) {
@@ -595,11 +613,15 @@ bool process_has_exited(const UniqueHandle& process_handle, int* exit_code) {
         *exit_code = 1;
         return true;
     }
-    if (WaitForSingleObject(process_handle.get(), 0) != WAIT_OBJECT_0) {
+    const DWORD waited = WaitForSingleObject(process_handle.get(), 0);
+    if (waited == WAIT_FAILED)
+        throw std::runtime_error(last_error_message("WaitForSingleObject(exec status)"));
+    if (waited != WAIT_OBJECT_0) {
         return false;
     }
     DWORD raw_exit_code = 0;
-    GetExitCodeProcess(process_handle.get(), &raw_exit_code);
+    if (!GetExitCodeProcess(process_handle.get(), &raw_exit_code))
+        throw std::runtime_error(last_error_message("GetExitCodeProcess(exec status)"));
     *exit_code = static_cast<int>(raw_exit_code);
     return true;
 }
@@ -629,22 +651,20 @@ public:
         : process_handle_(std::move(process_handle)), process_id_(process_id),
           stdin_write_(std::move(stdin_write)), stdout_read_(std::move(stdout_read)),
           stdin_write_timeout_ms_(stdin_write_timeout_ms),
-          needs_pipe_eof_fallback_(needs_pipe_eof_fallback()), output_drain_finished_(false),
-          output_drain_event_(
-              needs_pipe_eof_fallback_ ? CreateEvent(nullptr, TRUE, FALSE, nullptr) : nullptr
-          )
+          needs_pipe_eof_fallback_(needs_pipe_eof_fallback())
 #ifdef REMOTE_EXEC_CPP_TESTING
           ,
           simulate_missing_pipe_eof_(simulate_missing_pipe_eof)
 #endif
     {
-        if (needs_pipe_eof_fallback_ && !output_drain_event_.valid())
-            throw std::runtime_error(last_error_message("CreateEvent(legacy output drain)"));
     }
 
-    ~Win32ProcessSession() override {
+    ~Win32ProcessSession() override { close_io(); }
+    void close_io() override {
         output_reader_.finish(stdout_read_.get());
-        terminate();
+        stdin_write_.reset();
+        stdout_read_.reset();
+        process_handle_.reset();
     }
 
     void write_stdin(const std::string& chars) override {
@@ -687,16 +707,8 @@ public:
         if (simulate_missing_pipe_eof_)
             *eof = false;
 #endif
-        if (block && output.empty() && !*eof) {
-            HANDLE events[] = {output_reader_.cancellation_event(), output_drain_event_.get()};
-            WaitForMultipleObjects(2U, events, FALSE, WINDOWS_PIPE_READ_POLL_MS);
-        }
-        if (output_reader_.cancelled())
-            return "";
-        if (output.empty() && output_drain_finished_.load()) {
-            output = read_console_output(stdout_read_.get(), false, eof, carry);
-            *eof = output.empty();
-        }
+        if (block && output.empty() && !*eof)
+            WaitForSingleObject(output_reader_.cancellation_event(), WINDOWS_PIPE_READ_POLL_MS);
         return canonical_filter_.push(output);
     }
     void cancel_output() override { output_reader_.cancel(); }
@@ -716,13 +728,11 @@ public:
         *signal = 0;
         if (!process_handle_.valid()
             || WaitForSingleObject(process_handle_.get(), INFINITE) != WAIT_OBJECT_0) {
-            *exit_code = 1;
-            return;
+            throw std::runtime_error(last_error_message("WaitForSingleObject(exec exit)"));
         }
         DWORD raw_exit_code = 0;
         if (GetExitCodeProcess(process_handle_.get(), &raw_exit_code) == 0) {
-            *exit_code = 1;
-            return;
+            throw std::runtime_error(last_error_message("GetExitCodeProcess(exec exit)"));
         }
         *exit_code = static_cast<int>(raw_exit_code);
     }
@@ -730,59 +740,26 @@ public:
     void terminate() override {
         BasicLockGuard lock(stop_mutex_);
         stdin_write_.reset();
-        if (!process_handle_.valid()) {
-            process_id_ = 0U;
+        if (!process_handle_.valid()
+            || WaitForSingleObject(process_handle_.get(), 0U) == WAIT_OBJECT_0)
             return;
+        // The live root HANDLE pins its identity throughout discovery. Once it
+        // exits, normal release/destruction never starts another tree walk.
+        std::exception_ptr failure;
+        try {
+            if (process_id_ && win32_process_tree::process_tree_snapshot_supported())
+                (void)win32_process_tree::terminate_process_descendants(process_id_);
+        } catch (...) {
+            failure = std::current_exception();
         }
-
-        if (process_id_ != 0U && win32_process_tree::process_tree_snapshot_supported()) {
-            (void)win32_process_tree::terminate_process_tree(process_id_);
+        try {
+            (void)win32_process_tree::terminate_and_wait(process_handle_.get());
+        } catch (...) {
+            if (!failure)
+                failure = std::current_exception();
         }
-
-        if (WaitForSingleObject(process_handle_.get(), 0) != WAIT_OBJECT_0
-            && TerminateProcess(process_handle_.get(), 1U) == 0) {
-            log_message(
-                LOG_WARN,
-                "process_session",
-                std::string("TerminateProcess failed: ") + last_error_message("TerminateProcess")
-            );
-        }
-
-        const DWORD wait_result =
-            WaitForSingleObject(process_handle_.get(), WINDOWS_PROCESS_TERMINATE_WAIT_MS);
-        if (wait_result == WAIT_TIMEOUT) {
-            log_message(
-                LOG_WARN,
-                "process_session",
-                "process did not terminate within "
-                    + std::to_string(WINDOWS_PROCESS_TERMINATE_WAIT_MS)
-                    + " ms; releasing the process handle"
-            );
-        } else if (wait_result == WAIT_FAILED) {
-            log_message(
-                LOG_WARN,
-                "process_session",
-                std::string("process termination wait failed: ")
-                    + last_error_message("WaitForSingleObject")
-            );
-        }
-    }
-
-    bool terminate_descendants() override {
-        BasicLockGuard lock(stop_mutex_);
-        stdin_write_.reset();
-        const bool supported =
-            process_id_ != 0U && win32_process_tree::process_tree_snapshot_supported();
-        if (supported) {
-            (void)win32_process_tree::terminate_process_descendants(process_id_);
-        }
-        if (needs_pipe_eof_fallback_) {
-            output_drain_finished_.store(true);
-            if (output_drain_event_.valid()) {
-                SetEvent(output_drain_event_.get());
-            }
-        }
-        return supported || needs_pipe_eof_fallback_;
+        if (failure)
+            std::rethrow_exception(failure);
     }
 
 private:
@@ -795,8 +772,6 @@ private:
     UniqueHandle stdout_read_;
     unsigned long stdin_write_timeout_ms_;
     bool needs_pipe_eof_fallback_;
-    std::atomic<bool> output_drain_finished_;
-    UniqueHandle output_drain_event_;
 #ifdef REMOTE_EXEC_CPP_TESTING
     bool simulate_missing_pipe_eof_;
 #endif
@@ -999,7 +974,7 @@ SpawnedWinptyProcess spawn_winpty_process(
 
     WinptyErrorHandle error;
     UniqueWinptySpawnConfig spawn_config(winpty_spawn_config_new(
-        WINPTY_SPAWN_FLAG_AUTO_SHUTDOWN | WINPTY_SPAWN_FLAG_EXIT_AFTER_SHUTDOWN,
+        WINPTY_SPAWN_FLAG_EXIT_AFTER_SHUTDOWN,
         nullptr,
         wide_command_line.c_str(),
         workdir.empty() ? nullptr : wide_workdir.c_str(),
@@ -1046,20 +1021,42 @@ class WinptyProcessSession : public ProcessSession {
 public:
     WinptyProcessSession(
         UniqueWinpty winpty,
+        UniqueHandle agent_handle,
         UniqueHandle process_handle,
         DWORD process_id,
         UniqueHandle stdin_write,
         UniqueHandle stdout_read,
         unsigned long stdin_write_timeout_ms
     )
-        : winpty_(std::move(winpty)), process_handle_(std::move(process_handle)),
-          process_id_(process_id), stdin_write_(std::move(stdin_write)),
-          stdout_read_(std::move(stdout_read)), stdin_write_timeout_ms_(stdin_write_timeout_ms),
+        : winpty_(std::move(winpty)), agent_handle_(std::move(agent_handle)),
+          process_handle_(std::move(process_handle)), process_id_(process_id),
+          stdin_write_(std::move(stdin_write)), stdout_read_(std::move(stdout_read)),
+          stdin_write_timeout_ms_(stdin_write_timeout_ms),
           output_filter_(WINPTY_OUTPUT_DEBOUNCE_MS, WINPTY_OUTPUT_MAX_HOLD_MS) {}
 
-    ~WinptyProcessSession() override {
+    ~WinptyProcessSession() override { close_io(); }
+    void finish_output() override {
+        {
+            BasicLockGuard lock(stop_mutex_);
+            if (!winpty_.valid())
+                return;
+            WinptyErrorHandle error;
+            if (!winpty_finish_output(winpty_.get(), error.out_ptr()))
+                throw std::runtime_error(winpty_error_message("winpty_finish_output", &error));
+        }
+        // Its final scrape drains through the concurrent reader before EOF.
+        // Never hold the control lock while waiting: abandonment can interrupt
+        // a backpressured agent by closing its control connection.
+        if (WaitForSingleObject(agent_handle_.get(), INFINITE) != WAIT_OBJECT_0)
+            throw std::runtime_error(last_error_message("WaitForSingleObject(winpty agent)"));
+    }
+    void close_io() override {
         output_reader_.finish(stdout_read_.get());
-        terminate();
+        stdin_write_.reset();
+        stdout_read_.reset();
+        winpty_.reset();
+        agent_handle_.reset();
+        process_handle_.reset();
     }
 
     void write_stdin(const std::string& chars) override {
@@ -1111,7 +1108,7 @@ public:
             }
             output = filter_raw(output_reader_.read(stdout_read_.get(), wait, eof), carry);
             if (output_reader_.cancelled())
-                return "";
+                return output;
             if (*eof)
                 return output + flush_carry(carry);
             if (!output.empty() || !block)
@@ -1134,28 +1131,44 @@ public:
         *signal = 0;
         if (!process_handle_.valid()
             || WaitForSingleObject(process_handle_.get(), INFINITE) != WAIT_OBJECT_0) {
-            *exit_code = 1;
-            return;
+            throw std::runtime_error(last_error_message("WaitForSingleObject(exec exit)"));
         }
         DWORD raw_exit_code = 0;
         if (GetExitCodeProcess(process_handle_.get(), &raw_exit_code) == 0) {
-            *exit_code = 1;
-            return;
+            throw std::runtime_error(last_error_message("GetExitCodeProcess(exec exit)"));
         }
         *exit_code = static_cast<int>(raw_exit_code);
     }
 
     void terminate() override {
         BasicLockGuard lock(stop_mutex_);
-        close_console();
-        (void)attempt_process_tree_termination();
-        ensure_process_terminated();
-    }
-
-    bool terminate_descendants() override {
-        BasicLockGuard lock(stop_mutex_);
-        close_console();
-        return attempt_process_tree_termination();
+        std::exception_ptr failure;
+        if (process_handle_.valid()
+            && WaitForSingleObject(process_handle_.get(), 0U) != WAIT_OBJECT_0) {
+            try {
+                if (process_id_ && win32_process_tree::process_tree_snapshot_supported())
+                    (void)win32_process_tree::terminate_process_descendants(process_id_);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            try {
+                (void)win32_process_tree::terminate_and_wait(process_handle_.get());
+            } catch (...) {
+                if (!failure)
+                    failure = std::current_exception();
+            }
+        }
+        // Agent exit is a separate owned resource. A descendant failure must
+        // not skip terminating our root or releasing and joining our agent.
+        stdin_write_.reset();
+        winpty_.reset();
+        if (agent_handle_.valid()
+            && WaitForSingleObject(agent_handle_.get(), INFINITE) != WAIT_OBJECT_0 && !failure)
+            failure = std::make_exception_ptr(
+                std::runtime_error(last_error_message("WaitForSingleObject(winpty agent)"))
+            );
+        if (failure)
+            std::rethrow_exception(failure);
     }
 
 private:
@@ -1171,32 +1184,10 @@ private:
 
     std::string flush_due_output() { return output_filter_.flush_due(); }
 
-    void close_console() {
-        if (!winpty_.valid()) {
-            return;
-        }
-        stdin_write_.reset();
-        winpty_.reset();
-    }
-
-    bool attempt_process_tree_termination() {
-        if (!process_handle_.valid() || process_id_ == 0U) {
-            return false;
-        }
-        return win32_process_tree::terminate_process_descendants(process_id_);
-    }
-
-    void ensure_process_terminated() {
-        if (!process_handle_.valid()
-            || WaitForSingleObject(process_handle_.get(), 0) == WAIT_OBJECT_0) {
-            return;
-        }
-        TerminateProcess(process_handle_.get(), 1);
-    }
-
     CancellablePipeReader output_reader_;
     BasicMutex stop_mutex_;
     UniqueWinpty winpty_;
+    UniqueHandle agent_handle_;
     UniqueHandle process_handle_;
     DWORD process_id_;
     UniqueHandle stdin_write_;
@@ -1216,17 +1207,31 @@ std::unique_ptr<ProcessSession> launch_winpty_process_session(
     UniqueWinpty winpty = open_winpty_session();
     UniqueHandle stdin_write(open_winpty_pipe(winpty_conin_name(winpty.get()), GENERIC_WRITE));
     UniqueHandle stdout_read(open_winpty_pipe(winpty_conout_name(winpty.get()), GENERIC_READ));
+    UniqueHandle agent = duplicate_non_inheritable_handle(
+        winpty_agent_process(winpty.get()),
+        "DuplicateHandle(winpty agent)"
+    );
     SpawnedWinptyProcess process =
         spawn_winpty_process(winpty.get(), command, workdir, shell, windows_posix_root, login);
-
-    return std::unique_ptr<ProcessSession>(new WinptyProcessSession(
-        std::move(winpty),
-        std::move(process.process_handle),
-        process.process_id,
-        std::move(stdin_write),
-        std::move(stdout_read),
-        stdin_write_timeout_ms
-    ));
+    try {
+        return std::unique_ptr<ProcessSession>(new WinptyProcessSession(
+            std::move(winpty),
+            duplicate_non_inheritable_handle(agent.get(), "DuplicateHandle(agent owner)"),
+            duplicate_non_inheritable_handle(
+                process.process_handle.get(),
+                "DuplicateHandle(exec owner)"
+            ),
+            process.process_id,
+            std::move(stdin_write),
+            std::move(stdout_read),
+            stdin_write_timeout_ms
+        ));
+    } catch (...) {
+        stop_uninstalled_process(process.process_handle.get(), process.process_id);
+        winpty.reset();
+        (void)WaitForSingleObject(agent.get(), INFINITE);
+        throw;
+    }
 }
 #endif
 
@@ -1318,13 +1323,18 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     UniqueHandle thread_handle(process_info.hThread);
     thread_handle.reset();
 
-    return std::unique_ptr<ProcessSession>(new Win32ProcessSession(
-        std::move(process_handle),
-        process_info.dwProcessId,
-        std::move(stdin_pipe.write_end),
-        std::move(stdout_pipe.read_end),
-        stdin_write_timeout_ms
-    ));
+    try {
+        return std::unique_ptr<ProcessSession>(new Win32ProcessSession(
+            duplicate_non_inheritable_handle(process_handle.get(), "DuplicateHandle(exec owner)"),
+            process_info.dwProcessId,
+            std::move(stdin_pipe.write_end),
+            std::move(stdout_pipe.read_end),
+            stdin_write_timeout_ms
+        ));
+    } catch (...) {
+        stop_uninstalled_process(process_handle.get(), process_info.dwProcessId);
+        throw;
+    }
 }
 
 bool process_session_supports_pty() {

@@ -8,6 +8,21 @@
 
 namespace test_commands {
 
+#ifdef _WIN32
+inline test_fs::path executable_path() {
+    remote_exec_win32::NativeChar module[MAX_PATH];
+    const DWORD length = remote_exec_win32::get_module_file_name_native(nullptr, module, MAX_PATH);
+    if (length == 0U || length >= MAX_PATH)
+        throw std::runtime_error("unable to locate test executable");
+    return test_fs::path(
+        remote_exec_win32::utf8_from_native(
+            remote_exec_win32::NativeString(module, length),
+            "test executable"
+        )
+    );
+}
+#endif
+
 inline unsigned long seconds_for_delay(unsigned long milliseconds) {
     return milliseconds == 0UL ? 1UL : (milliseconds + 999UL) / 1000UL;
 }
