@@ -139,7 +139,9 @@ HANDLE open_lock_file(const std::string& path) {
     return remote_exec_win32::create_file_native(
         native.c_str(),
         GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        // Keep the lock inode stable while other loaders wait for it.
+        // FILE_SHARE_DELETE is also unsupported by Windows 95/98/Me.
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
         OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,

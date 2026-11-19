@@ -11,6 +11,7 @@
 
 #include "core/config.h"
 #include "core/state_lock.h"
+#include "platform/path_utils.h"
 #include "test_contract_fixtures.h"
 #include "test_filesystem.h"
 
@@ -780,6 +781,17 @@ int main() {
         {
             StateLock reacquired(nested_state_dir.string());
         }
+
+#ifdef _WIN32
+        const auto config_lock_path = root / "config.lck";
+        {
+            FileLock config_lock(config_lock_path.string());
+            TEST_ASSERT(!path_utils::remove_path(config_lock_path.string()));
+            TEST_ASSERT(GetLastError() == ERROR_SHARING_VIOLATION);
+            TEST_ASSERT(test_fs::exists(config_lock_path));
+        }
+        TEST_ASSERT(path_utils::remove_path(config_lock_path.string()));
+#endif
 
 #ifndef _WIN32
         if (geteuid() != 0) {
