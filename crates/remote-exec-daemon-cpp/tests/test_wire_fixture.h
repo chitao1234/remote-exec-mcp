@@ -119,8 +119,9 @@ inline std::vector<std::uint8_t> encode_wire_body(MessageKind kind, const std::s
 inline Json json(MessageKind kind, const std::vector<std::uint8_t>& body) {
     if (kind == MessageKind::Hello) {
         remote_exec::wire::Hello hello;
-        if (!remote_exec::mux::handshake_codec::decode_hello(body, &hello))
-            throw std::runtime_error("invalid Hello wire fixture");
+        std::string error;
+        if (!remote_exec::mux::handshake_codec::decode_hello(body, &hello, &error))
+            throw std::runtime_error("invalid Hello wire fixture: " + error);
         return remote_exec::wire::encode(hello);
     }
     if (kind == MessageKind::Welcome) {

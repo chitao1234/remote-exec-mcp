@@ -429,12 +429,6 @@ impl DaemonLink {
             ),
             other => transport_error(target_name, other.into()),
         })?;
-        if !(MIN_PROTOCOL_MINOR..=MAX_PROTOCOL_MINOR).contains(&welcome.protocol_minor) {
-            return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
-                "daemon `{target_name}` negotiated unsupported protocol minor {}",
-                welcome.protocol_minor
-            )));
-        }
         let info = &welcome.metadata;
         let checked = (|| -> anyhow::Result<()> {
             anyhow::ensure!(
@@ -1572,6 +1566,42 @@ mod tests {
     use super::*;
     use crate::config::{TargetConfig, TargetTimeoutConfig};
     use remote_exec_proto::wire_contract::{ForwardProtocol, ForwardRegister, ForwardRole};
+
+    #[tokio::test]
+    async fn handshake_rejection_reports_received_and_expected_major() {
+        use remote_exec_proto::generated::contract::PROTOCOL_MAJOR;
+        use remote_exec_proto::handshake::protocol_preface;
+
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (_handle, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server), mux_config());
+        let connecting = tokio::spawn(DaemonLink::connect_io(
+            "wrong-major",
+            Box::new(client),
+            "broker",
+        ));
+        let mut control = inbound.recv().await.unwrap();
+        remote_exec_mux::read_hello(&mut control).await.unwrap();
+        let mut preface = protocol_preface();
+        let major = PROTOCOL_MAJOR ^ 1;
+        preface[8..].copy_from_slice(&major.to_le_bytes());
+        remote_exec_mux::write_frame(&mut control, MessageKind::Welcome, &preface)
+            .await
+            .unwrap();
+
+        let Err(error @ DaemonClientError::ConnectionRejected(_)) = connecting.await.unwrap()
+        else {
+            panic!("broker must reject an incompatible Welcome");
+        };
+        let message = error.to_string();
+        assert!(message.contains("wrong-major"), "{message}");
+        assert!(
+            message.contains(&format!(
+                "unsupported protocol major: received {major}, expected {PROTOCOL_MAJOR}"
+            )),
+            "{message}"
+        );
+    }
 
     #[tokio::test]
     async fn silent_peer_cannot_hold_mux_handshake_open() {

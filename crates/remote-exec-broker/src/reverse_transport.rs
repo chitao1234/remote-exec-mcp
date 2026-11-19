@@ -283,7 +283,7 @@ impl ReverseTransportManager {
                         .context("reverse connection admission timed out")
                         .and_then(|value| value)
                     {
-                        tracing::warn!(peer = %peer, error = %err, "reverse registration failed");
+                        tracing::warn!(peer = %peer, error = %format_args!("{err:#}"), "reverse registration failed");
                     }
                 });
             }

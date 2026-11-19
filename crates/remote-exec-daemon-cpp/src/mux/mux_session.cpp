@@ -582,8 +582,9 @@ bool MuxSession::handle_hello(const OwnedBytes& body) {
     }
 
     remote_exec::wire::Hello hello;
-    if (!remote_exec::mux::handshake_codec::decode_hello(body.flatten(), &hello)) {
-        log_message(LOG_WARN, "mux", "invalid mux Hello preface or fields");
+    std::string error;
+    if (!remote_exec::mux::handshake_codec::decode_hello(body.flatten(), &hello, &error)) {
+        log_message(LOG_WARN, "mux", "invalid mux Hello: " + error);
         request_close();
         return false;
     }
@@ -593,7 +594,14 @@ bool MuxSession::handle_hello(const OwnedBytes& body) {
     const std::uint16_t maximum =
         std::min(hello.max_minor, remote_exec::contract::kMaxProtocolMinor);
     if (minimum > maximum) {
-        log_message(LOG_WARN, "mux", "mux hello has no supported protocol minor");
+        log_message(
+            LOG_WARN,
+            "mux",
+            "unsupported protocol minor range: received " + std::to_string(hello.min_minor)
+                + "..=" + std::to_string(hello.max_minor) + ", expected overlap with "
+                + std::to_string(remote_exec::contract::kMinProtocolMinor)
+                + "..=" + std::to_string(remote_exec::contract::kMaxProtocolMinor)
+        );
         request_close();
         return false;
     }

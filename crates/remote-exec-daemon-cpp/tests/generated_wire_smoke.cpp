@@ -178,8 +178,19 @@ bool check_handshake_vectors(const std::string& dir) {
         if (!hex_decode(bytes_text, &bytes))
             return false;
         Hello hello;
+        std::string error;
         if (name.compare(0U, 8U, "invalid_") == 0) {
-            if (codec::decode_hello(bytes, &hello))
+            if (codec::decode_hello(bytes, &hello, &error) || error.empty())
+                return false;
+            if (name == "invalid_previous_major"
+                && error
+                       != "unsupported protocol major: received 3, expected "
+                              + std::to_string(remote_exec::contract::kProtocolMajor))
+                return false;
+            if (name == "invalid_range"
+                && error
+                       != "invalid protocol minor range: received 2..=1, expected minimum <= "
+                          "maximum")
                 return false;
         } else if (name == "welcome") {
             Welcome welcome;
@@ -187,7 +198,7 @@ bool check_handshake_vectors(const std::string& dir) {
                 || remote_exec::wire::encode(welcome) != read_json(dir + "/wire/welcome.json"))
                 return false;
         } else {
-            if (!codec::decode_hello(bytes, &hello)
+            if (!codec::decode_hello(bytes, &hello, &error)
                 || remote_exec::wire::encode(hello) != read_json(dir + "/wire/hello.json"))
                 return false;
             if (name == "hello" && codec::encode_hello(hello) != bytes)
@@ -206,7 +217,9 @@ bool check_hello_bootstrap_range() {
     const auto expected =
         remote_exec::mux::handshake_codec::with_preface(remote_exec::id_tlv::encode(hello, 0U));
     remote_exec::wire::Hello decoded;
-    return encoded == expected && remote_exec::mux::handshake_codec::decode_hello(encoded, &decoded)
+    std::string error;
+    return encoded == expected
+           && remote_exec::mux::handshake_codec::decode_hello(encoded, &decoded, &error)
            && decoded.broker_id == hello.broker_id && decoded.min_minor == 2U
            && decoded.max_minor == 7U;
 }
@@ -233,7 +246,8 @@ bool check_fixture_dispatch(const std::string& dir) {
         const auto wire = test_wire_fixture::encode_wire_body(kind, fixture.dump());
         const std::uint8_t* body;
         std::size_t size;
-        if (!remote_exec::mux::handshake_codec::prefaced_body(wire, &body, &size)
+        std::string error;
+        if (!remote_exec::mux::handshake_codec::prefaced_body(wire, &body, &size, &error)
             || size != typed.size() || !std::equal(typed.begin(), typed.end(), body)
             || test_wire_fixture::decode_typed_body_json(kind, typed, 0U) != fixture
             || test_wire_fixture::json(kind, wire) != fixture)
