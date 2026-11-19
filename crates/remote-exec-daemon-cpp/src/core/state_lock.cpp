@@ -66,7 +66,7 @@ FileLock::FileLock(const std::string& path)
     }
 #if defined(_WIN32_WINDOWS)
     for (;;) {
-        if (LockFile(handle, 0, 0, MAXDWORD, MAXDWORD)) {
+        if (LockFile(handle, 0, 0, MAXDWORD, 0)) {
             break;
         }
         const DWORD error = GetLastError();
