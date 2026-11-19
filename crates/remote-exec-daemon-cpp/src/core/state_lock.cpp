@@ -30,53 +30,72 @@ HANDLE create_exclusive_file(const std::string& path);
 HANDLE open_lock_file(const std::string& path);
 
 #if defined(_WIN32_WINDOWS)
-void generate_win9x_random(BYTE* bytes, DWORD size) {
-    // This toolchain's std::random_device uses rand_s, which is unavailable on Win9x.
-    const HMODULE library = LoadLibraryA("advapi32.dll");
-    if (library == nullptr) {
-        const DWORD error = GetLastError();
-        throw std::runtime_error(
-            "loading advapi32.dll failed (error " + std::to_string(error) + ")"
+// Keep the legacy provider's RNG state across UUID requests. Reinitializing
+// it for each request can repeat the same bytes on Win98.
+class Win9xRandom {
+public:
+    Win9xRandom() : library_(LoadLibraryA("advapi32.dll")) {
+        if (library_ == nullptr) {
+            const DWORD error = GetLastError();
+            throw std::runtime_error(
+                "loading advapi32.dll failed (error " + std::to_string(error) + ")"
+            );
+        }
+        using remote_exec_win32::proc_address_as;
+        const auto acquire = proc_address_as<decltype(&CryptAcquireContextA)>(
+            GetProcAddress(library_, "CryptAcquireContextA")
         );
-    }
-    using remote_exec_win32::proc_address_as;
-    const auto acquire = proc_address_as<decltype(&CryptAcquireContextA)>(
-        GetProcAddress(library, "CryptAcquireContextA")
-    );
-    const auto generate =
-        proc_address_as<decltype(&CryptGenRandom)>(GetProcAddress(library, "CryptGenRandom"));
-    const auto release = proc_address_as<decltype(&CryptReleaseContext)>(
-        GetProcAddress(library, "CryptReleaseContext")
-    );
-    if (!acquire || !generate || !release) {
-        FreeLibrary(library);
-        throw std::runtime_error("CryptoAPI random number functions are unavailable");
+        generate_ =
+            proc_address_as<decltype(generate_)>(GetProcAddress(library_, "CryptGenRandom"));
+        release_ =
+            proc_address_as<decltype(release_)>(GetProcAddress(library_, "CryptReleaseContext"));
+        if (!acquire || !generate_ || !release_) {
+            FreeLibrary(library_);
+            throw std::runtime_error("CryptoAPI random number functions are unavailable");
+        }
+        if (!acquire(&provider_, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+            const DWORD error = GetLastError();
+            FreeLibrary(library_);
+            throw std::runtime_error(
+                "CryptAcquireContextA failed (error " + std::to_string(error) + ")"
+            );
+        }
+        InitializeCriticalSection(&mutex_);
     }
 
-    HCRYPTPROV provider = 0;
-    if (!acquire(&provider, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
-        const DWORD error = GetLastError();
-        FreeLibrary(library);
-        throw std::runtime_error(
-            "CryptAcquireContextA failed (error " + std::to_string(error) + ")"
-        );
+    ~Win9xRandom() {
+        DeleteCriticalSection(&mutex_);
+        release_(provider_, 0);
+        FreeLibrary(library_);
     }
-    const BOOL generated = generate(provider, size, bytes);
-    const DWORD error = generated ? ERROR_SUCCESS : GetLastError();
-    release(provider, 0);
-    FreeLibrary(library);
-    if (!generated) {
-        throw std::runtime_error("CryptGenRandom failed (error " + std::to_string(error) + ")");
+
+    void fill(BYTE* bytes, DWORD size) {
+        EnterCriticalSection(&mutex_);
+        const BOOL generated = generate_(provider_, size, bytes);
+        const DWORD error = generated ? ERROR_SUCCESS : GetLastError();
+        LeaveCriticalSection(&mutex_);
+        if (!generated) {
+            throw std::runtime_error("CryptGenRandom failed (error " + std::to_string(error) + ")");
+        }
     }
-}
+
+private:
+    const HMODULE library_;
+    HCRYPTPROV provider_ = 0;
+    decltype(&CryptGenRandom) generate_;
+    decltype(&CryptReleaseContext) release_;
+    CRITICAL_SECTION mutex_;
+};
 #endif
 } // namespace
 #endif
 
 std::string generate_uuid() {
 #if defined(_WIN32) && defined(_WIN32_WINDOWS)
+    // Win9x does not provide the rand_s backend used by std::random_device.
+    static Win9xRandom source;
     std::uint64_t words[2];
-    generate_win9x_random(reinterpret_cast<BYTE*>(words), sizeof(words));
+    source.fill(reinterpret_cast<BYTE*>(words), sizeof(words));
     std::uint64_t high = words[0];
     std::uint64_t low = words[1];
 #else
