@@ -9,6 +9,7 @@
 #include "core/encoding_detect.h"
 #include "core/text_file.h"
 #include "patch/patch_engine.h"
+#include "test_allocation.h"
 #include "test_filesystem.h"
 
 namespace fs = test_fs;
@@ -229,6 +230,85 @@ static void assert_lazy_patch_lines(const fs::path& root) {
     );
 }
 
+static void assert_borrowed_patch_control_lines(const fs::path& root) {
+    const std::string long_line(1024U * 1024U, 'x');
+    const auto add_patch =
+        "*** Begin Patch\n*** Add File: long-added-line.txt\n+" + long_line + "\n*** End Patch\n";
+    {
+        allocation_probe::Capture capture;
+        apply_patch(root.string(), add_patch);
+        // The request was built before capture. Parsing, preflight and streamed
+        // Add output need no line-sized copy; leave room for fixed I/O batches.
+        TEST_ASSERT(allocation_probe::largest <= 128U * 1024U);
+    }
+    TEST_ASSERT(read_text(root / "long-added-line.txt") == long_line + "\n");
+
+    // The first hunk may start with a body line instead of @@. Its full length
+    // must not become a temporary owning structural/header string.
+    write_text(root / "long-implicit-line.txt", long_line + "\n");
+    apply_patch(
+        root.string(),
+        "*** Begin Patch\n*** Update File: long-implicit-line.txt\n-" + long_line
+            + "\n+replacement\n*** End Patch\n"
+    );
+    TEST_ASSERT(read_text(root / "long-implicit-line.txt") == "replacement\n");
+
+    // All existing non-newline Unicode whitespace classes remain accepted
+    // around control lines. Content after +/- is preserved verbatim.
+    const std::string whitespace = "\t\v\f\r \xc2\x85\xc2\xa0\xe1\x9a\x80"
+                                   "\xe2\x80\x80\xe2\x80\x81\xe2\x80\x82\xe2\x80\x83\xe2\x80\x84"
+                                   "\xe2\x80\x85\xe2\x80\x86\xe2\x80\x87\xe2\x80\x88\xe2\x80\x89"
+                                   "\xe2\x80\x8a\xe2\x80\xa8\xe2\x80\xa9\xe2\x80\xaf\xe2\x81\x9f"
+                                   "\xe3\x80\x80";
+    write_text(root / "unicode-control-old.txt", "keep\nold\n");
+    const auto literal = whitespace + "*** End Patch" + whitespace;
+    const auto patch = whitespace + "*** Begin Patch" + whitespace + "\n" + whitespace
+                       + "*** Environment ID:" + whitespace + "borrowed-environment" + whitespace
+                       + "\n" + whitespace + "*** Update File: unicode-control-old.txt" + whitespace
+                       + "\n" + whitespace + "*** Move to: unicode-control-new.txt" + whitespace
+                       + "\n" + whitespace + "@@ keep" + whitespace + "\n-old\n+new\n" + whitespace
+                       + "*** End of File" + whitespace + "\n" + whitespace + "\n" + whitespace
+                       + "*** Add File: unicode-content.txt" + whitespace + "\n+" + literal + "\n"
+                       + whitespace + "*** End Patch" + whitespace + "\n";
+    const auto result = apply_patch(root.string(), patch);
+    TEST_ASSERT(result.environment_id == "borrowed-environment");
+    TEST_ASSERT(!fs::exists(root / "unicode-control-old.txt"));
+    TEST_ASSERT(read_text(root / "unicode-control-new.txt") == "keep\nnew\n");
+    TEST_ASSERT(read_text(root / "unicode-content.txt") == literal + "\n");
+
+    expect_patch_failure(
+        root,
+        "\xe2\x80\x8b*** Begin Patch\n*** Add File: zero-width-header.txt\n+x\n*** End Patch\n"
+    );
+    TEST_ASSERT(!fs::exists(root / "zero-width-header.txt"));
+    expect_patch_failure(
+        root,
+        "*** Begin Patch\n*** Environment ID:" + whitespace
+            + "\n*** Add File: empty-unicode-id.txt\n+x\n*** End Patch\n"
+    );
+    TEST_ASSERT(!fs::exists(root / "empty-unicode-id.txt"));
+
+    try {
+        apply_patch(
+            root.string(),
+            "*** Begin Patch\n*** Add File: whitespace-after-stars.txt\n+x\n*** " + whitespace
+                + "\n*** End Patch\n"
+        );
+        TEST_FAIL_MESSAGE("a whitespace-only suffix is not a structural patch line");
+    } catch (const std::runtime_error& error) {
+        TEST_ASSERT(std::string(error.what()) == "add file lines must start with +");
+    }
+    TEST_ASSERT(!fs::exists(root / "whitespace-after-stars.txt"));
+
+    // Complete syntax still precedes execution, including after large content.
+    expect_patch_failure(
+        root,
+        "*** Begin Patch\n*** Add File: malformed-long-footer.txt\n+" + long_line
+            + "\n*** End Patch\nunexpected trailer\n"
+    );
+    TEST_ASSERT(!fs::exists(root / "malformed-long-footer.txt"));
+}
+
 #ifndef _WIN32
 static void assert_patch_update_preserves_existing_mode(const fs::path& root) {
     const fs::path script = root / "script.sh";
@@ -391,6 +471,7 @@ int main() {
     assert_text_ownership_and_chunk_encoding();
     assert_streaming_encoding_detection(root);
     assert_lazy_patch_lines(root);
+    assert_borrowed_patch_control_lines(root);
     assert_patch_size_limits(root);
 
     write_text(root / "hello.txt", "hello\n");

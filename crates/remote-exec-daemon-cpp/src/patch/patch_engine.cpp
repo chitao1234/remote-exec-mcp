@@ -45,7 +45,7 @@ struct LineView {
     std::size_t size = 0U;
     std::size_t begin = 0U;
     std::size_t after = 0U;
-    std::string str() const { return std::string(data, size); }
+    TextView view() const { return TextView(data, size); }
     bool equals(const LineView& other) const {
         return size == other.size && (size == 0U || std::memcmp(data, other.data, size) == 0);
     }
@@ -370,12 +370,25 @@ const char* line_ending_text(LineEndingKind line_ending) {
     return line_ending == LineEndingKind::Crlf ? "\r\n" : "\n";
 }
 
-static bool starts_with(const std::string& line, const char* prefix) {
-    return line.rfind(prefix, 0) == 0;
+static bool starts_with(TextView line, const char* prefix) {
+    const auto length = std::strlen(prefix);
+    return line.size() >= length && std::memcmp(line.data(), prefix, length) == 0;
+}
+
+static bool equals(TextView line, const char* text) {
+    return line.size() == std::strlen(text) && starts_with(line, text);
+}
+
+static TextView suffix(TextView text, std::size_t offset) {
+    return TextView(text.data() + offset, text.size() - offset);
+}
+
+static std::string owned_text(TextView text) {
+    return std::string(text.data(), text.size());
 }
 
 static bool decode_utf8_code_point(
-    const std::string& value,
+    TextView value,
     std::size_t offset,
     std::uint32_t* code_point,
     std::size_t* width
@@ -431,7 +444,7 @@ static bool is_unicode_whitespace(std::uint32_t code_point) {
            || code_point == 0x3000U;
 }
 
-static std::string trim_patch_whitespace(const std::string& value) {
+static TextView trim_patch_start(TextView value) {
     std::size_t offset = 0;
     while (offset < value.size()) {
         std::uint32_t code_point = 0;
@@ -443,8 +456,13 @@ static std::string trim_patch_whitespace(const std::string& value) {
         offset += width;
     }
 
-    const std::size_t start = offset;
-    std::size_t end = start;
+    return suffix(value, offset);
+}
+
+static TextView trim_patch_whitespace(TextView value) {
+    value = trim_patch_start(value);
+    std::size_t offset = 0U;
+    std::size_t end = 0U;
     while (offset < value.size()) {
         std::uint32_t code_point = 0;
         std::size_t width = 0;
@@ -457,35 +475,41 @@ static std::string trim_patch_whitespace(const std::string& value) {
             end = offset;
         }
     }
-    return value.substr(start, end - start);
+    return TextView(value.data(), end);
 }
 
-static bool is_structural_line(const std::string& line) {
-    return starts_with(trim_patch_whitespace(line), "*** ");
+static bool is_structural_line(TextView line) {
+    const auto content = trim_patch_start(line);
+    if (!starts_with(content, "*** "))
+        return false;
+    // Trimming the entire line used to remove the prefix's final space when
+    // nothing but whitespace followed the stars. Preserve that distinction
+    // without scanning or allocating an ordinary +/-/context body line.
+    return !trim_patch_start(suffix(content, 4U)).empty();
 }
 
 ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_root) {
     LineCursor input(patch_text, 0U, patch_text.size());
     LineView current;
     bool present = input.next(&current);
-    if (!present || trim_patch_whitespace(current.str()) != "*** Begin Patch")
+    if (!present || !equals(trim_patch_whitespace(current.view()), "*** Begin Patch"))
         throw std::runtime_error("invalid patch header");
     const auto advance = [&]() { present = input.next(&current); };
     const auto position = [&]() { return present ? current.begin : patch_text.size(); };
     advance();
     ParsedPatch parsed;
-    const std::string environment_marker = "*** Environment ID:";
-    if (present && starts_with(trim_patch_whitespace(current.str()), environment_marker.c_str())) {
-        parsed.environment_id = trim_patch_whitespace(
-            trim_patch_whitespace(current.str()).substr(environment_marker.size())
-        );
+    const auto environment = present ? trim_patch_whitespace(current.view()) : TextView();
+    const char* environment_marker = "*** Environment ID:";
+    if (present && starts_with(environment, environment_marker)) {
+        parsed.environment_id =
+            owned_text(trim_patch_whitespace(suffix(environment, std::strlen(environment_marker))));
         if (parsed.environment_id.empty())
             throw std::runtime_error("patch environment ID cannot be empty");
         advance();
     }
     while (present) {
-        const auto control = trim_patch_whitespace(current.str());
-        if (control == "*** End Patch") {
+        const auto control = trim_patch_whitespace(current.view());
+        if (equals(control, "*** End Patch")) {
             advance();
             if (present)
                 throw std::runtime_error("invalid patch footer");
@@ -494,10 +518,11 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
         PatchAction action;
         if (starts_with(control, "*** Add File: ")) {
             action.kind = PatchKind::Add;
-            action.path = normalize_patch_path(control.substr(14U), windows_posix_root);
+            action.path =
+                normalize_patch_path(owned_text(suffix(control, 14U)), windows_posix_root);
             advance();
             const auto begin = position();
-            while (present && !is_structural_line(current.str())) {
+            while (present && !is_structural_line(current.view())) {
                 if (!current.size || current.data[0] != '+')
                     throw std::runtime_error("add file lines must start with +");
                 advance();
@@ -505,28 +530,29 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
             action.lines = LineRange(patch_text, begin, position(), LineSelection::New);
         } else if (starts_with(control, "*** Delete File: ")) {
             action.kind = PatchKind::Delete;
-            action.path = normalize_patch_path(control.substr(17U), windows_posix_root);
+            action.path =
+                normalize_patch_path(owned_text(suffix(control, 17U)), windows_posix_root);
             advance();
         } else if (starts_with(control, "*** Update File: ")) {
             action.kind = PatchKind::Update;
-            action.path = normalize_patch_path(control.substr(17U), windows_posix_root);
+            action.path =
+                normalize_patch_path(owned_text(suffix(control, 17U)), windows_posix_root);
             advance();
-            if (present && starts_with(trim_patch_whitespace(current.str()), "*** Move to: ")) {
-                action.move_to = normalize_patch_path(
-                    trim_patch_whitespace(current.str()).substr(13U),
-                    windows_posix_root
-                );
+            const auto move = present ? trim_patch_whitespace(current.view()) : TextView();
+            if (present && starts_with(move, "*** Move to: ")) {
+                action.move_to =
+                    normalize_patch_path(owned_text(suffix(move, 13U)), windows_posix_root);
                 advance();
             }
-            while (present && !is_structural_line(current.str())) {
+            while (present && !is_structural_line(current.view())) {
                 UpdateChunk chunk;
-                const auto header = trim_patch_whitespace(current.str());
+                const auto header = trim_patch_whitespace(current.view());
                 if (starts_with(header, "@@")) {
-                    if (header != "@@") {
+                    if (!equals(header, "@@")) {
                         if (!starts_with(header, "@@ "))
                             throw std::runtime_error("invalid update hunk header");
                         chunk.has_change_context = true;
-                        chunk.change_context = header.substr(3U);
+                        chunk.change_context = owned_text(suffix(header, 3U));
                     }
                     advance();
                 } else if (!action.chunks.empty()) {
@@ -539,10 +565,10 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                     advance();
                 chunk.old_lines = LineRange(patch_text, begin, position(), LineSelection::Old);
                 chunk.new_lines = LineRange(patch_text, begin, position(), LineSelection::New);
-                if (present && trim_patch_whitespace(current.str()) == "*** End of File") {
+                if (present && equals(trim_patch_whitespace(current.view()), "*** End of File")) {
                     chunk.is_end_of_file = true;
                     advance();
-                    while (present && trim_patch_whitespace(current.str()).empty())
+                    while (present && trim_patch_whitespace(current.view()).empty())
                         advance();
                 }
                 if (!chunk.old_lines.count && !chunk.new_lines.count)
