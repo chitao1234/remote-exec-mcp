@@ -6,11 +6,10 @@ use remote_exec_proto::{
     rpc::{FileReadResponse, FileWriteRequest, FileWriteResponse},
     wire_contract::{FileReadComplete, FileWriteStart},
 };
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::io::AsyncWrite;
 
 use crate::{
-    FrameError, FrameRead, FrameWrite, MuxStream, RpcError, read_frame, read_frame_piece,
-    write_message,
+    FrameError, FrameRead, FrameWrite, MuxStream, RpcError, read_frame_piece, write_message,
 };
 
 fn protocol(error: impl std::fmt::Display) -> RpcError {
@@ -28,6 +27,7 @@ pub async fn read_file_response(
     stream: &mut impl FrameRead,
     max_bytes: u64,
 ) -> Result<FileReadResponse, RpcError> {
+    stream.set_raw_data_limit(max_bytes);
     let minor = stream.protocol_minor();
     let mut output = Vec::new();
     loop {
@@ -66,51 +66,32 @@ pub async fn send_file_write(
     writer: &mut (impl FrameWrite + AsyncWrite),
     request: &FileWriteRequest,
 ) -> Result<(), FrameError> {
-    write_message::<message::FileWriteStart>(
+    crate::finite_input::send_input::<message::FileWriteStart>(
         writer,
-        &FileWriteStart {
-            path: request.path.clone(),
-            max_bytes: request.max_bytes,
-            content_bytes: request.content.len() as u64,
-        },
+        &write_start(request),
+        request.content.as_bytes(),
     )
-    .await?;
-    for bytes in request.content.as_bytes().chunks(64 * 1024) {
-        crate::write_frame(writer, MessageKind::RawData, bytes).await?;
+    .await
+}
+
+fn write_start(request: &FileWriteRequest) -> FileWriteStart {
+    FileWriteStart {
+        path: request.path.clone(),
+        max_bytes: request.max_bytes,
+        content_bytes: request.content.len() as u64,
     }
-    writer.shutdown().await.map_err(FrameError::Io)
 }
 
 pub async fn file_write(
     stream: MuxStream,
     request: &FileWriteRequest,
 ) -> Result<FileWriteResponse, RpcError> {
-    let minor = stream.protocol_minor();
-    let guard = stream.abort_guard();
-    let (mut reader, mut writer) = stream.into_split();
-    let mut input_finished = false;
-    let sending = async {
-        send_file_write(&mut writer, request)
-            .await
-            .map_err(RpcError::from)?;
-        input_finished = true;
-        Ok::<_, RpcError>(())
-    };
-    let receiving = async {
-        let (kind, body) = read_frame(&mut reader).await?;
-        if kind == MessageKind::Error {
-            return Err(remote_error(&body, minor)?);
-        }
-        if kind != MessageKind::FileWriteResponse {
-            return Err(protocol("unexpected file write response"));
-        }
-        message_codec::decode::<message::FileWriteResponse>(&body, minor).map_err(protocol)
-    };
-    let result = tokio::try_join!(sending, receiving).map(|(_, response)| response);
-    if result.is_ok() || (input_finished && matches!(&result, Err(RpcError::Remote(_)))) {
-        guard.disarm();
-    }
-    result
+    crate::finite_input::exchange::<message::FileWriteStart, message::FileWriteResponse>(
+        stream,
+        &write_start(request),
+        request.content.as_bytes(),
+    )
+    .await
 }
 
 /// Stubs use the same stream shape as production sources.

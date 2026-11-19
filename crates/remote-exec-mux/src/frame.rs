@@ -14,6 +14,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// A framing or stream-read failure.
 #[derive(Debug, thiserror::Error)]
 pub enum FrameError {
+    #[error("unexpected finite input frame")]
+    UnexpectedInput,
     #[error("stream closed")]
     Eof,
     #[error("truncated frame")]
@@ -39,12 +41,16 @@ pub enum FrameError {
 /// A bounded piece of RawData, or one complete metadata message.
 pub struct FramePiece {
     pub kind: MessageKind,
+    pub body_bytes: usize,
     pub body: Vec<u8>,
+    pub first: bool,
     pub end: bool,
 }
 
 /// A stream whose partial frame receive state outlives the waiting future.
 pub trait FrameRead: Unpin {
+    /// Apply a route's known RawData length limit before reading its body.
+    fn set_raw_data_limit(&mut self, max_bytes: u64);
     fn protocol_minor(&self) -> u16 {
         0
     }
@@ -59,7 +65,9 @@ pub trait FrameRead: Unpin {
         self.poll_frame(cx).map(|result| {
             result.map(|(kind, body)| FramePiece {
                 kind,
+                body_bytes: body.len(),
                 body,
+                first: true,
                 end: true,
             })
         })
@@ -160,6 +168,7 @@ struct ReceiveState {
     length: Option<usize>,
     kind: Option<MessageKind>,
     failed: bool,
+    raw_data_limit: Option<u64>,
 }
 
 impl ReceiveState {
@@ -251,6 +260,14 @@ impl ReceiveState {
             }
         }
         let delivered = self.received - self.body.len();
+        let body_bytes = self.length.unwrap() - 1;
+        if self.kind == Some(MessageKind::RawData)
+            && self
+                .raw_data_limit
+                .is_some_and(|limit| body_bytes as u64 > limit)
+        {
+            return Poll::Ready(Err(FrameError::TooLarge));
+        }
         let remaining = self.length.unwrap() - 1 - delivered;
         let count = if pieces && self.kind == Some(MessageKind::RawData) {
             remaining.min(64 * 1024)
@@ -288,7 +305,13 @@ impl ReceiveState {
             self.received = 0;
             self.length = None;
         }
-        Poll::Ready(Ok(FramePiece { kind, body, end }))
+        Poll::Ready(Ok(FramePiece {
+            kind,
+            body_bytes,
+            body,
+            first: delivered == 0,
+            end,
+        }))
     }
 }
 
@@ -528,6 +551,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
 macro_rules! frame_read_impl {
     ($name:ident) => {
         impl<R: AsyncRead + Unpin> FrameRead for $name<R> {
+            fn set_raw_data_limit(&mut self, max_bytes: u64) {
+                self.receive.raw_data_limit = Some(max_bytes);
+            }
             fn protocol_minor(&self) -> u16 {
                 self.protocol_minor
             }
@@ -536,11 +562,12 @@ macro_rules! frame_read_impl {
                 cx: &mut Context<'_>,
             ) -> Poll<Result<(MessageKind, Vec<u8>), FrameError>> {
                 let this = self.get_mut();
-                let FramePiece { kind, body, end } =
-                    ready!(
-                        this.receive
-                            .poll(&mut this.inner, cx, this.protocol_minor, false)
-                    )?;
+                let FramePiece {
+                    kind, body, end, ..
+                } = ready!(
+                    this.receive
+                        .poll(&mut this.inner, cx, this.protocol_minor, false)
+                )?;
                 if !end {
                     return Poll::Ready(Err(FrameError::Unusable));
                 }

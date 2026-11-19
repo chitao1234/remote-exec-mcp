@@ -6,11 +6,10 @@ use remote_exec_proto::message_codec;
 use remote_exec_test_support::wire_fixture::write_json;
 use std::collections::VecDeque;
 use std::future::Future;
-use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
-use remote_exec_mux::{FrameRead, FrameWrite, MuxStream, read_frame, write_message};
+use remote_exec_mux::{FrameWrite, MuxStream, read_frame, write_message};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
     GapInfo, TranscriptAppendHeader, TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
@@ -475,8 +474,7 @@ async fn append_pipeline(
                 return Ok(());
             }
             enum Event {
-                Frame(Result<(MessageKind, Vec<u8>), remote_exec_mux::FrameError>),
-                Flushed(Result<(), remote_exec_mux::FrameError>),
+                Progress(remote_exec_mux::duplex::DuplexProgress),
                 Request(Option<SinkRequest>),
                 Cancelled,
             }
@@ -487,14 +485,12 @@ async fn append_pipeline(
                     }
                 }
                 let stream = manager.stream.as_mut().unwrap();
-                if let Poll::Ready(frame) = Pin::new(&mut *stream).poll_frame(cx) {
-                    return Poll::Ready(Event::Frame(frame));
+                if let Poll::Ready(progress) =
+                    remote_exec_mux::duplex::poll_duplex(stream, cx, true)
+                {
+                    return Poll::Ready(Event::Progress(progress));
                 }
-                if sending.is_some() {
-                    if let Poll::Ready(result) = Pin::new(&mut *stream).poll_flush_frame(cx) {
-                        return Poll::Ready(Event::Flushed(result));
-                    }
-                } else if barrier.is_none() && replies.len() < SINK_QUEUE {
+                if sending.is_none() && barrier.is_none() && replies.len() < SINK_QUEUE {
                     if let Poll::Ready(request) = requests.poll_recv(cx) {
                         return Poll::Ready(Event::Request(request));
                     }
@@ -504,24 +500,27 @@ async fn append_pipeline(
             .await;
             match event {
                 Event::Cancelled => anyhow::bail!("transcript append waiter was cancelled"),
-                Event::Flushed(result) => {
-                    result?;
-                    let (mut bytes, payload) = sending.take().unwrap();
-                    if !payload {
-                        manager
-                            .stream
-                            .as_mut()
-                            .unwrap()
-                            .enqueue_owned_frame(MessageKind::RawData, &mut bytes)?;
-                        sending = Some((bytes, true));
-                    }
-                }
                 Event::Request(Some(request @ SinkRequest::Append { .. })) => {
                     next_request = Some(request)
                 }
                 Event::Request(Some(request)) => barrier = Some(request),
                 Event::Request(None) => anyhow::bail!("transcript sink is closed"),
-                Event::Frame(frame) => {
+                Event::Progress(progress) => {
+                    if let Some(result) = progress.flushed {
+                        result?;
+                        let (mut bytes, payload) = sending.take().unwrap();
+                        if !payload {
+                            manager
+                                .stream
+                                .as_mut()
+                                .unwrap()
+                                .enqueue_owned_frame(MessageKind::RawData, &mut bytes)?;
+                            sending = Some((bytes, true));
+                        }
+                    }
+                    let Some(frame) = progress.frame else {
+                        continue;
+                    };
                     let (kind, body) = frame?;
                     if kind == MessageKind::Error {
                         let error: remote_exec_proto::wire_contract::Error =

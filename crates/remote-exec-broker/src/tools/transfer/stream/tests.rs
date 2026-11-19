@@ -1,5 +1,6 @@
 use super::*;
 use remote_exec_test_support::wire_fixture::write_json;
+use std::pin::Pin;
 
 use remote_exec_mux::{Framed, read_frame, write_error, write_frame};
 use remote_exec_proto::wire_contract::{Roots, TransferWarning};

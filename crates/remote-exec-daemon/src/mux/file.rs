@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use remote_exec_mux::{MuxStream, read_frame_piece, write_message, write_owned_frame};
+use remote_exec_mux::{FrameRead, MuxStream, write_message, write_owned_frame};
 use remote_exec_proto::{
     error::Error,
     generated::{contract::MessageKind, messages::message},
@@ -69,6 +69,7 @@ pub(super) async fn serve_write(
     cancel: CancellationToken,
     timeout: Duration,
 ) {
+    stream.set_raw_data_limit(request.content_bytes);
     let deadline = tokio::time::Instant::now() + timeout;
     if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
         return;
@@ -109,18 +110,21 @@ pub(super) async fn serve_write(
     };
     let receiving = async {
         loop {
-            match read_frame_piece(&mut stream).await {
-                Ok(piece) if piece.kind == MessageKind::RawData => {
-                    destination
-                        .write_chunk(&piece.body)
-                        .await
-                        .map_err(Error::from)?;
+            match remote_exec_mux::finite_input::read_input(&mut stream).await {
+                Ok(Some(bytes)) => {
+                    destination.write_chunk(&bytes).await.map_err(Error::from)?;
                 }
-                Err(remote_exec_mux::FrameError::Eof) => return Ok::<_, Error>(()),
-                Ok(_) => {
+                Ok(None) => return Ok::<_, Error>(()),
+                Err(remote_exec_mux::FrameError::UnexpectedInput) => {
                     return Err(Error::new(
                         RpcErrorCode::BadRequest,
                         "unexpected file write frame",
+                    ));
+                }
+                Err(remote_exec_mux::FrameError::TooLarge) => {
+                    return Err(Error::new(
+                        RpcErrorCode::BadRequest,
+                        "file write frame exceeds its input limit",
                     ));
                 }
                 Err(error) => return Err(io_error(error)),

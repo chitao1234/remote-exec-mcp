@@ -14,9 +14,7 @@ use remote_exec_host::TransferError;
 use remote_exec_host::transfer::stream::{
     ExportEvent, TransferContext, prepare_export, prepare_import, stream_export,
 };
-use remote_exec_mux::{
-    FrameRead, FrameWrite, MuxStream, StreamAbortGuard, read_frame, write_message,
-};
+use remote_exec_mux::{FrameWrite, MuxStream, StreamAbortGuard, read_frame, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::id_tlv::value::CodecError;
@@ -120,9 +118,8 @@ pub(crate) async fn serve_export(
         Complete,
     }
     enum Step {
-        Input(Result<(MessageKind, Vec<u8>), remote_exec_mux::FrameError>),
+        Progress(remote_exec_mux::duplex::DuplexProgress),
         Event(Option<Result<ExportEvent, TransferError>>),
-        Flushed(Result<(), remote_exec_mux::FrameError>),
         Reset,
     }
     let mut sending = Sending::Idle;
@@ -135,54 +132,57 @@ pub(crate) async fn serve_export(
                 if stream.get_ref().get_ref().poll_closed(cx).is_ready() {
                     return Poll::Ready(Step::Reset);
                 }
-                if !peer_fin {
-                    if let Poll::Ready(frame) = std::pin::Pin::new(&mut stream).poll_frame(cx) {
-                        return Poll::Ready(Step::Input(frame));
-                    }
+                if let Poll::Ready(progress) = remote_exec_mux::duplex::poll_duplex(&mut stream, cx, !peer_fin) {
+                    return Poll::Ready(Step::Progress(progress));
                 }
-                if !matches!(sending, Sending::Idle) {
-                    return std::pin::Pin::new(&mut stream).poll_flush_frame(cx).map(Step::Flushed);
-                }
+                if !matches!(sending, Sending::Idle) { return Poll::Pending; }
                 events.poll_recv(cx).map(Step::Event)
             }) => step,
         };
         let event = match step {
-            Step::Reset | Step::Flushed(Err(_)) => break,
-            Step::Flushed(Ok(())) => {
-                if matches!(sending, Sending::Complete) {
-                    let _ = guard.finish_ref(&mut stream).await;
-                    return;
+            Step::Reset => break,
+            Step::Progress(progress) => {
+                if let Some(result) = progress.flushed {
+                    if result.is_err() {
+                        break;
+                    }
+                    if matches!(sending, Sending::Complete) {
+                        let _ = guard.finish_ref(&mut stream).await;
+                        return;
+                    }
+                    sending = Sending::Idle;
                 }
-                sending = Sending::Idle;
-                continue;
-            }
-            Step::Input(Err(remote_exec_mux::FrameError::Eof)) => {
-                // The request direction may FIN after Accept. The output
-                // direction remains available until our terminal result.
-                peer_fin = true;
-                continue;
-            }
-            Step::Input(Err(remote_exec_mux::FrameError::Io(_))) => break,
-            Step::Input(Ok((MessageKind::Error, body)))
-                if log_remote_error(&body, minor).is_ok() =>
-            {
-                events.stop().await;
-                let _ = guard.finish_ref(&mut stream).await;
-                return;
-            }
-            Step::Input(frame) => {
-                events.stop().await;
-                if !matches!(sending, Sending::Idle)
-                    && remote_exec_mux::flush_frame(&mut stream).await.is_err()
-                {
-                    return;
+                match progress.frame {
+                    None => continue,
+                    Some(Err(remote_exec_mux::FrameError::Eof)) => {
+                        peer_fin = true;
+                        continue;
+                    }
+                    Some(Err(remote_exec_mux::FrameError::Io(_))) => break,
+                    Some(Ok((MessageKind::Error, body)))
+                        if log_remote_error(&body, minor).is_ok() =>
+                    {
+                        events.stop().await;
+                        let _ = guard.finish_ref(&mut stream).await;
+                        return;
+                    }
+                    Some(frame) => {
+                        events.stop().await;
+                        if !matches!(sending, Sending::Idle)
+                            && remote_exec_mux::flush_frame(&mut stream).await.is_err()
+                        {
+                            return;
+                        }
+                        let reason = match frame {
+                            Ok((kind, _)) => {
+                                format!("unexpected transfer export frame {}", kind.name())
+                            }
+                            Err(error) => format!("invalid transfer export input: {error}"),
+                        };
+                        reject_invalid(&mut guard, &mut stream, &reason).await;
+                        return;
+                    }
                 }
-                let reason = match frame {
-                    Ok((kind, _)) => format!("unexpected transfer export frame {}", kind.name()),
-                    Err(error) => format!("invalid transfer export input: {error}"),
-                };
-                reject_invalid(&mut guard, &mut stream, &reason).await;
-                return;
             }
             Step::Event(Some(event)) => event,
             Step::Event(None) => {
@@ -294,10 +294,10 @@ pub(crate) async fn serve_import(
         let frame = tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            frame = read_frame(&mut stream) => frame,
+            frame = remote_exec_mux::read_frame_piece(&mut stream) => frame,
         };
-        let (kind, body) = match frame {
-            Ok(frame) => frame,
+        let piece = match frame {
+            Ok(piece) => piece,
             Err(remote_exec_mux::FrameError::Io(_)) => break,
             Err(error) => {
                 let error = writer
@@ -314,7 +314,7 @@ pub(crate) async fn serve_import(
             biased;
             _ = cancel.cancelled() => break,
             _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => break,
-            result = apply_import_frame(&writer, kind, body, minor) => result,
+            result = apply_import_frame(&writer, piece, minor) => result,
         };
         match result {
             Ok(Some(summary)) => {
@@ -341,8 +341,7 @@ pub(crate) async fn serve_import(
 
 async fn apply_import_frame(
     writer: &remote_exec_host::transfer::stream::ImportWriter,
-    kind: MessageKind,
-    body: Vec<u8>,
+    piece: remote_exec_mux::FramePiece,
     minor: u16,
 ) -> Result<Option<TransferComplete>, DomainError> {
     fn decode<M: remote_exec_proto::generated::messages::TlvMessage>(
@@ -356,6 +355,13 @@ async fn apply_import_frame(
             )
         })
     }
+    let remote_exec_mux::FramePiece {
+        kind,
+        body,
+        body_bytes,
+        first,
+        end,
+    } = piece;
     match kind {
         MessageKind::RootStart => {
             let frame = decode::<msg::RootStart>(&body, minor)?;
@@ -366,7 +372,11 @@ async fn apply_import_frame(
                 .begin_entry(decode::<msg::EntryStart>(&body, minor)?)
                 .await?
         }
-        MessageKind::RawData => writer.write_data(body).await?,
+        MessageKind::RawData => {
+            writer
+                .write_data_piece(body, body_bytes, first, end)
+                .await?
+        }
         MessageKind::EntryEnd => {
             let _: EntryEnd = decode::<msg::EntryEnd>(&body, minor)?;
             writer.end_entry().await?;

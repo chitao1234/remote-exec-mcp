@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use remote_exec_host::exec::session::SessionEvent;
 use remote_exec_mux::{
-    MuxError, MuxStream, StreamAbortGuard, flush_frame, read_frame, write_message,
+    FrameRead, MuxError, MuxStream, StreamAbortGuard, flush_frame, read_frame, write_message,
 };
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
@@ -32,6 +32,7 @@ pub(crate) async fn serve_write(
     broker_id: String,
     timeout: std::time::Duration,
 ) {
+    stream.set_raw_data_limit(start.content_bytes);
     let mut guard = stream.abort_guard();
     let started = tokio::time::Instant::now();
     let response_deadline = started + timeout;
@@ -74,13 +75,13 @@ pub(crate) async fn serve_write(
         let frame = tokio::select! {
             biased;
             error = input.cancelled() => break Err(error),
-            frame = remote_exec_mux::read_frame_piece(&mut stream) => frame,
+            frame = remote_exec_mux::finite_input::read_input(&mut stream) => frame,
         };
         match frame {
-            Ok(piece) if piece.kind == MessageKind::RawData => {
+            Ok(Some(bytes)) => {
                 let closed = stream.abort_handle();
                 let result = {
-                    let writing = input.write_chunk(&piece.body);
+                    let writing = input.write_chunk(&bytes);
                     tokio::pin!(writing);
                     tokio::select! {
                         biased;
@@ -95,8 +96,8 @@ pub(crate) async fn serve_write(
                     break Err(error);
                 }
             }
-            Err(remote_exec_mux::FrameError::Eof) => break Ok(()),
-            Ok(_) => {
+            Ok(None) => break Ok(()),
+            Err(remote_exec_mux::FrameError::UnexpectedInput) => {
                 break Err(DomainError::new(
                     RpcErrorCode::BadRequest,
                     "unexpected stdin data frame",

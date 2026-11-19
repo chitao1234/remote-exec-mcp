@@ -42,7 +42,12 @@ pub struct ImportPlan {
 enum WriterOperation {
     BeginRoot(u32, String),
     BeginEntry(EntryStart),
-    Data(Vec<u8>),
+    Data {
+        bytes: Vec<u8>,
+        body_bytes: usize,
+        first: bool,
+        end: bool,
+    },
     EndEntry,
     Finish,
     Stop(DomainError),
@@ -78,7 +83,23 @@ impl ImportWriter {
         self.command(WriterOperation::BeginEntry(entry)).await
     }
     pub async fn write_data(&self, bytes: Vec<u8>) -> Result<(), DomainError> {
-        self.command(WriterOperation::Data(bytes)).await
+        let body_bytes = bytes.len();
+        self.write_data_piece(bytes, body_bytes, true, true).await
+    }
+    pub async fn write_data_piece(
+        &self,
+        bytes: Vec<u8>,
+        body_bytes: usize,
+        first: bool,
+        end: bool,
+    ) -> Result<(), DomainError> {
+        self.command(WriterOperation::Data {
+            bytes,
+            body_bytes,
+            first,
+            end,
+        })
+        .await
     }
     pub async fn end_entry(&self) -> Result<(), DomainError> {
         self.command(WriterOperation::EndEntry).await
@@ -485,6 +506,13 @@ struct Writer {
 struct ChunkDecoder {
     context: zstd::stream::raw::Decoder<'static>,
     output: Vec<u8>,
+    active: Option<DecodeProgress>,
+}
+
+struct DecodeProgress {
+    limit: usize,
+    written: usize,
+    remaining: Option<usize>,
 }
 
 impl ChunkDecoder {
@@ -496,44 +524,77 @@ impl ChunkDecoder {
         Ok(Self {
             context,
             output: Vec::new(),
+            active: None,
         })
     }
 
-    fn decode(&mut self, bytes: &[u8], limit: usize) -> Result<&[u8], TransferError> {
+    fn decode_piece(
+        &mut self,
+        bytes: &[u8],
+        limit: usize,
+        first: bool,
+        end: bool,
+    ) -> Result<Option<&[u8]>, TransferError> {
         use zstd::stream::raw::Operation;
-
-        self.context.reinit().map_err(decompression_error)?;
-        let capacity = limit + 1;
-        if self.output.len() < capacity {
-            self.output.resize(capacity, 0);
+        if first {
+            if self.active.is_some() {
+                return Err(TransferError::invalid_sequence(
+                    "compressed RawData overlaps a pending message",
+                ));
+            }
+            self.context.reinit().map_err(decompression_error)?;
+            self.output.resize(limit + 1, 0);
+            self.active = Some(DecodeProgress {
+                limit,
+                written: 0,
+                remaining: None,
+            });
         }
+        let active = self.active.as_mut().ok_or_else(|| {
+            TransferError::invalid_sequence("compressed RawData continuation has no start")
+        })?;
         let mut read = 0;
-        let mut written = 0;
         loop {
+            if active.remaining == Some(0) {
+                if read == bytes.len() {
+                    break;
+                }
+                self.context.reinit().map_err(decompression_error)?;
+            }
             let status = self
                 .context
-                .run_on_buffers(&bytes[read..], &mut self.output[written..capacity])
+                .run_on_buffers(
+                    &bytes[read..],
+                    &mut self.output[active.written..active.limit + 1],
+                )
                 .map_err(decompression_error)?;
             read += status.bytes_read;
-            written += status.bytes_written;
-            if written > limit {
+            active.written += status.bytes_written;
+            active.remaining = Some(status.remaining);
+            if active.written > active.limit {
                 return Err(TransferError::limit_exceeded(
                     "decompressed transfer data exceeds its local byte budget",
                 ));
             }
-            if status.remaining == 0 {
-                if read == bytes.len() {
-                    return Ok(&self.output[..written]);
+            if status.bytes_read == 0 && status.bytes_written == 0 {
+                if read != bytes.len() {
+                    return Err(TransferError::invalid_sequence(
+                        "transfer decompressor made no progress",
+                    ));
                 }
-                // Preserve acceptance of concatenated frames while applying one
-                // output budget to the whole RawData message.
-                self.context.reinit().map_err(decompression_error)?;
-            } else if status.bytes_read == 0 && status.bytes_written == 0 {
-                return Err(TransferError::invalid_sequence(
-                    "transfer decompression failed: incomplete frame",
-                ));
+                break;
             }
         }
+        if !end {
+            return Ok(None);
+        }
+        let active = self.active.take().unwrap();
+        if active.remaining != Some(0) {
+            return Err(TransferError::invalid_sequence(
+                "transfer decompression failed: incomplete frame",
+            ));
+        }
+        Ok(Some(&self.output[..active.written]))
     }
 }
 
@@ -589,7 +650,12 @@ impl Writer {
             let result = match command.operation {
                 WriterOperation::BeginRoot(index, name) => self.begin_root(index, &name),
                 WriterOperation::BeginEntry(entry) => self.begin_entry(entry),
-                WriterOperation::Data(bytes) => self.write_data(&bytes),
+                WriterOperation::Data {
+                    bytes,
+                    body_bytes,
+                    first,
+                    end,
+                } => self.write_data(&bytes, body_bytes, first, end),
                 WriterOperation::EndEntry => self.end_entry(),
                 WriterOperation::Finish => {
                     let result = self.finish().map_err(|error| self.failure(error.into()));
@@ -805,7 +871,13 @@ impl Writer {
             })
     }
 
-    fn write_data(&mut self, bytes: &[u8]) -> Result<(), TransferError> {
+    fn write_data(
+        &mut self,
+        bytes: &[u8],
+        body_bytes: usize,
+        first: bool,
+        end: bool,
+    ) -> Result<(), TransferError> {
         check_cancel(&self.stop)?;
         let Some(CurrentEntry::File(current)) = self.current.as_mut() else {
             return Err(TransferError::invalid_sequence(
@@ -823,7 +895,19 @@ impl Writer {
             .checked_sub(self.bytes)
             .ok_or_else(|| TransferError::limit_exceeded("transfer byte budget exhausted"))?;
         let data = match self.plan.compression {
-            TransferCompression::None => bytes,
+            TransferCompression::None => {
+                if first && body_bytes as u64 > entry_remaining {
+                    return Err(TransferError::invalid_sequence(
+                        "transfer entry received more bytes than declared",
+                    ));
+                }
+                if first && body_bytes as u64 > total_remaining {
+                    return Err(TransferError::limit_exceeded(
+                        "transfer exceeds transfer_limits.max_archive_bytes",
+                    ));
+                }
+                bytes
+            }
             TransferCompression::Zstd => {
                 let limit = entry_remaining
                     .min(total_remaining)
@@ -831,10 +915,15 @@ impl Writer {
                 if self.decoder.is_none() {
                     self.decoder = Some(ChunkDecoder::new()?);
                 }
-                self.decoder
-                    .as_mut()
-                    .unwrap()
-                    .decode(bytes, limit as usize)?
+                match self.decoder.as_mut().unwrap().decode_piece(
+                    bytes,
+                    limit as usize,
+                    first,
+                    end,
+                )? {
+                    Some(decoded) => decoded,
+                    None => return Ok(()),
+                }
             }
         };
         if data.len() as u64 > entry_remaining {
@@ -1218,4 +1307,108 @@ fn create_symlink(_target: &str, path: &Path) -> Result<(), TransferError> {
         "destination symlink `{}` is not supported on this host",
         path.display()
     )))
+}
+
+#[cfg(test)]
+mod decoder_tests {
+    use super::*;
+
+    fn compressed(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+        encoder.include_checksum(true).unwrap();
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    fn payload(length: usize) -> Vec<u8> {
+        let mut state = 0x9e3779b9u32;
+        (0..length)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compressed_unit_spans_pieces_and_concatenated_frames_without_early_output() {
+        let original = payload(remote_exec_proto::transfer::TRANSFER_CHUNK_BYTES);
+        let mut encoded = compressed(&original[..100_000]);
+        encoded.extend(compressed(&original[100_000..]));
+        let mut decoder = ChunkDecoder::new().unwrap();
+        let count = encoded.chunks(64 * 1024).count();
+        for (index, piece) in encoded.chunks(64 * 1024).enumerate() {
+            let decoded = decoder
+                .decode_piece(piece, original.len(), index == 0, index + 1 == count)
+                .unwrap();
+            if index + 1 == count {
+                assert_eq!(decoded.unwrap(), original);
+            } else {
+                assert!(decoded.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn checksum_truncation_and_cumulative_output_budget_reject_the_entire_unit() {
+        let original = payload(remote_exec_proto::transfer::TRANSFER_CHUNK_BYTES);
+        let encoded = compressed(&original);
+        for truncate in [false, true] {
+            let mut bad = encoded.clone();
+            if truncate {
+                bad.pop();
+            } else {
+                *bad.last_mut().unwrap() ^= 1;
+            }
+            let mut decoder = ChunkDecoder::new().unwrap();
+            assert!(
+                decoder
+                    .decode_piece(&bad[..bad.len() - 8], original.len(), true, false)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                decoder
+                    .decode_piece(&bad[bad.len() - 8..], original.len(), false, true)
+                    .is_err()
+            );
+        }
+        let mut decoder = ChunkDecoder::new().unwrap();
+        let half = compressed(&original[..original.len() / 2]);
+        assert!(
+            decoder
+                .decode_piece(&half, original.len() - 1, true, false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            decoder
+                .decode_piece(&half, original.len() - 1, false, true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn every_compressed_byte_boundary_can_suspend_the_same_decoder() {
+        let original = b"small compressed input with a checksum";
+        let encoded = compressed(original);
+        for cut in 0..encoded.len() {
+            let mut decoder = ChunkDecoder::new().unwrap();
+            assert!(
+                decoder
+                    .decode_piece(&encoded[..cut], original.len(), true, false)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                decoder
+                    .decode_piece(&encoded[cut..], original.len(), false, true)
+                    .unwrap()
+                    .unwrap(),
+                original
+            );
+        }
+    }
 }

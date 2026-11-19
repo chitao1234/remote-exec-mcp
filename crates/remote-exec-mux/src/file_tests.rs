@@ -1,4 +1,4 @@
-use crate::{FrameError, Framed, FramedRead, read_frame_piece};
+use crate::{FrameError, FrameRead, Framed, FramedRead, read_frame_piece};
 use remote_exec_proto::{
     generated::{contract::MessageKind, messages::message},
     message_codec,
@@ -32,6 +32,8 @@ async fn raw_pieces_keep_every_cancelled_byte_and_bound_each_allocation() {
         writer.write_all(&chunk[chunk.len() - 1..]).await.unwrap();
         let piece = read_frame_piece(&mut reader).await.unwrap();
         assert_eq!(piece.kind, MessageKind::RawData);
+        assert_eq!(piece.body_bytes, payload.len());
+        assert_eq!(piece.first, index == 0);
         assert_eq!(piece.end, index == 2);
         assert!(piece.body.capacity() <= 64 * 1024);
         received.extend(piece.body);
@@ -202,4 +204,26 @@ async fn early_write_rejection_aborts_pending_body_and_preserves_other_streams()
     .unwrap();
     client.close();
     server.close();
+}
+
+#[tokio::test]
+async fn route_length_limit_rejects_before_body_arrives_for_both_read_apis() {
+    for pieces in [false, true] {
+        let (mut writer, reader) = duplex(128);
+        let mut reader = FramedRead::new(reader);
+        reader.set_raw_data_limit(1024);
+        let header =
+            remote_exec_proto::envelope::encode_header(MessageKind::RawData, 1024 * 1024).unwrap();
+        writer.write_all(&header).await.unwrap();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            if pieces {
+                read_frame_piece(&mut reader).await.map(|_| ())
+            } else {
+                crate::read_frame(&mut reader).await.map(|_| ())
+            }
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(FrameError::TooLarge)));
+    }
 }

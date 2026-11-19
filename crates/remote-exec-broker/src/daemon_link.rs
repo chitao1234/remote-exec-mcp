@@ -156,6 +156,9 @@ impl AsyncWrite for TrackedMuxStream {
 }
 
 impl FrameRead for TrackedMuxStream {
+    fn set_raw_data_limit(&mut self, max_bytes: u64) {
+        self.inner.set_raw_data_limit(max_bytes);
+    }
     fn protocol_minor(&self) -> u16 {
         self.inner.protocol_minor()
     }

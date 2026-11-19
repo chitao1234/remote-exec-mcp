@@ -2,7 +2,6 @@
 
 use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
@@ -150,23 +149,33 @@ async fn next_event<S: FrameRead + FrameWrite, D: FrameRead + FrameWrite>(
     destination: &mut D,
 ) -> Event {
     std::future::poll_fn(|cx| {
-        if let Poll::Ready(frame) = Pin::new(&mut *destination).poll_frame(cx) {
-            return Poll::Ready(Event::Destination(frame));
-        }
-        if destination.frame_pending() {
-            if let Poll::Ready(result) = Pin::new(&mut *destination).poll_flush_frame(cx) {
-                return Poll::Ready(Event::DestinationFlushed(result));
+        if let Poll::Ready(progress) = remote_exec_mux::duplex::poll_duplex(destination, cx, true) {
+            // A destination terminal fixes its outcome even if its request
+            // direction failed in the same poll.
+            if matches!(
+                &progress.frame,
+                Some(Ok((MessageKind::TransferComplete | MessageKind::Error, _)))
+            ) {
+                return Poll::Ready(Event::Destination(progress.frame.unwrap()));
             }
+            if let Some(Err(error)) = progress.flushed {
+                return Poll::Ready(Event::DestinationFlushed(Err(error)));
+            }
+            if let Some(frame) = progress.frame {
+                return Poll::Ready(Event::Destination(frame));
+            }
+            return Poll::Ready(Event::DestinationFlushed(Ok(())));
         }
         if let Some(source) = source {
-            if source.frame_pending() {
-                if let Poll::Ready(result) = Pin::new(source).poll_flush_frame(cx) {
-                    return Poll::Ready(Event::SourceFlushed(result));
+            let read = !source.frame_pending() && !destination.frame_pending();
+            if let Poll::Ready(progress) = remote_exec_mux::duplex::poll_duplex(source, cx, read) {
+                if let Some(Err(error)) = progress.flushed {
+                    return Poll::Ready(Event::SourceFlushed(Err(error)));
                 }
-            } else if !destination.frame_pending() {
-                if let Poll::Ready(frame) = Pin::new(source).poll_frame(cx) {
+                if let Some(frame) = progress.frame {
                     return Poll::Ready(Event::Source(frame));
                 }
+                return Poll::Ready(Event::SourceFlushed(Ok(())));
             }
         }
         Poll::Pending

@@ -327,7 +327,8 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
 async fn open_single_root_import(
     mux: &support::mux_client::TestMux,
     destination: &Path,
-) -> remote_exec_mux::MuxStream {
+    compression: TransferCompression,
+) -> (remote_exec_mux::MuxStream, TransferAccept) {
     use remote_exec_proto::wire_contract::{Root, RootKind};
     let mut stream = mux.client.open_stream().await.unwrap();
     write_json(
@@ -345,16 +346,17 @@ async fn open_single_root_import(
                 source_path: None,
             }],
             source_endpoint_id: "another-endpoint".into(),
-            compression: TransferCompression::None,
+            compression,
         },
     )
     .await
     .unwrap();
-    assert_eq!(
-        read_frame(&mut stream).await.unwrap().0,
-        MessageKind::TransferAccept
-    );
-    stream
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::TransferAccept);
+    (
+        stream,
+        remote_exec_test_support::wire_fixture::decode(&body).unwrap(),
+    )
 }
 
 #[tokio::test]
@@ -382,7 +384,9 @@ async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success
     .enumerate()
     {
         let destination = fixture.workdir.join(format!("invalid-{index}"));
-        let mut stream = open_single_root_import(&mux, &destination).await;
+        let mut stream = open_single_root_import(&mux, &destination, TransferCompression::None)
+            .await
+            .0;
         write_frame(&mut stream, kind, &body).await.unwrap();
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
@@ -411,7 +415,9 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
         Error::new(RpcErrorCode::RequestTimeout, "source timed out"),
         unknown,
     ] {
-        let mut stream = open_single_root_import(&mux, &destination).await;
+        let mut stream = open_single_root_import(&mux, &destination, TransferCompression::None)
+            .await
+            .0;
         cause.details = remote_exec_proto::id_tlv::extensions::Extensions::from_json_object(
             &serde_json::json!({"origin": "source", "retry_context": 7}),
         )
@@ -498,5 +504,133 @@ async fn export_rejects_a_second_accept_but_keeps_legal_request_half_close() {
                 _ => {}
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn compressed_import_keeps_original_raw_boundaries_across_native_pieces() {
+    use remote_exec_proto::wire_contract::{EntryEnd, EntryKind, EntryStart, RootStart};
+    use std::io::Write;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-compressed-pieces").await;
+    for case in ["valid", "checksum", "overflow"] {
+        let destination = fixture.workdir.join(case);
+        let (mut stream, accept) =
+            open_single_root_import(&mux, &destination, TransferCompression::Zstd).await;
+        let length =
+            remote_exec_proto::transfer::TRANSFER_CHUNK_BYTES + usize::from(case == "overflow");
+        let mut state = 0x9e3779b9u32;
+        let original: Vec<u8> = (0..length)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        write_json(
+            &mut stream,
+            MessageKind::RootStart,
+            &RootStart {
+                root_index: 0,
+                name: accept.root_plan[0].clone(),
+            },
+        )
+        .await
+        .unwrap();
+        write_json(
+            &mut stream,
+            MessageKind::EntryStart,
+            &EntryStart {
+                root_index: 0,
+                rel_path: String::new(),
+                kind: EntryKind::File,
+                size: length as u64,
+                mode: None,
+                symlink_target: None,
+            },
+        )
+        .await
+        .unwrap();
+        let mut encoded = Vec::new();
+        for half in original.chunks(128 * 1024) {
+            let mut compressor = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
+            compressor.include_checksum(true).unwrap();
+            compressor.write_all(half).unwrap();
+            encoded.extend(compressor.finish().unwrap());
+        }
+        assert!(encoded.len() > 64 * 1024);
+        if case == "checksum" {
+            *encoded.last_mut().unwrap() ^= 1;
+        }
+        stream
+            .write_all(
+                &remote_exec_proto::envelope::encode_header(MessageKind::RawData, encoded.len())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        stream
+            .write_all(&encoded[..encoded.len() - 8])
+            .await
+            .unwrap();
+        let ready = remote_exec_test_support::test_helpers::poll_until_ready(
+            Duration::from_secs(2),
+            Duration::from_millis(5),
+            || async { destination.exists() },
+            || false,
+        )
+        .await;
+        assert_eq!(
+            ready,
+            remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready
+        );
+        assert_eq!(
+            std::fs::metadata(&destination).unwrap().len(),
+            0,
+            "compressed input cannot write before its original RawData end"
+        );
+        mux.assert_alive().await;
+        stream
+            .write_all(&encoded[encoded.len() - 8..])
+            .await
+            .unwrap();
+        if case == "valid" {
+            write_json(&mut stream, MessageKind::EntryEnd, &EntryEnd {})
+                .await
+                .unwrap();
+            write_json(
+                &mut stream,
+                MessageKind::TransferComplete,
+                &TransferComplete {
+                    entries: 0,
+                    files: 0,
+                    directories: 0,
+                    bytes: 0,
+                    destination_state: DestinationState::Merged,
+                    committed_roots: Vec::new(),
+                    warnings: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        let (kind, body) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut stream))
+            .await
+            .unwrap()
+            .unwrap();
+        if case == "valid" {
+            assert_eq!(kind, MessageKind::TransferComplete);
+            assert_eq!(std::fs::read(&destination).unwrap(), original);
+        } else {
+            assert_eq!(kind, MessageKind::Error);
+            let error: remote_exec_proto::wire_contract::Error =
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            assert_eq!(destination_snapshot(&error).bytes, 0);
+            assert_eq!(std::fs::metadata(&destination).unwrap().len(), 0);
+        }
+        mux.assert_alive().await;
     }
 }

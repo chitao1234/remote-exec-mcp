@@ -486,7 +486,11 @@ fn send_file(
     let mut buffer = Vec::new();
     let mut entry_read = 0u64;
     loop {
-        check_receiver(sender)?;
+        // Reserve the existing queue slot before reading or compressing. A
+        // blocked consumer therefore owns the only produced in-flight batch.
+        let permit = tokio::runtime::Handle::current()
+            .block_on(sender.reserve())
+            .map_err(|_| TransferError::failed("transfer export cancelled"))?;
         // An owned tail or tiny file must not pin a full transfer chunk. Keep
         // probing EOF after the declared size so concurrent source growth still
         // reaches the existing import validation instead of being hidden.
@@ -533,7 +537,7 @@ fn send_file(
             buffer.truncate(read);
             std::mem::take(&mut buffer)
         };
-        send(sender, ExportEvent::Data(chunk))?;
+        permit.send(Ok(ExportEvent::Data(chunk)));
     }
     send(sender, ExportEvent::EntryEnd)?;
     Ok(())

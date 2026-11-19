@@ -726,3 +726,61 @@ async fn replace_prune_failure_keeps_completed_bytes_but_does_not_commit_the_roo
         assert!(stale.join("old").exists());
     }
 }
+
+#[tokio::test]
+async fn raw_pieces_validate_plain_length_before_write_and_wait_for_compressed_end() {
+    for compression in [TransferCompression::None, TransferCompression::Zstd] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("pieces");
+        let mut open = request(&destination, 1);
+        open.compression = compression;
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        writer.begin_entry(file(11)).await.unwrap();
+        let bytes = match compression {
+            TransferCompression::None => b"first part!".to_vec(),
+            TransferCompression::Zstd => {
+                let mut encoded = zstd::bulk::compress(b"first", 1).unwrap();
+                encoded.extend(zstd::bulk::compress(b" part!", 1).unwrap());
+                encoded
+            }
+        };
+        for (index, byte) in bytes.iter().enumerate() {
+            writer
+                .write_data_piece(
+                    vec![*byte],
+                    bytes.len(),
+                    index == 0,
+                    index + 1 == bytes.len(),
+                )
+                .await
+                .unwrap();
+            if matches!(compression, TransferCompression::Zstd) && index + 1 != bytes.len() {
+                assert_eq!(std::fs::metadata(&destination).unwrap().len(), 0);
+            }
+        }
+        writer.end_entry().await.unwrap();
+        assert_eq!(writer.finish().await.unwrap().bytes, 11);
+        assert_eq!(std::fs::read(destination).unwrap(), b"first part!");
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("length");
+    let (accept, writer) = prepare_import(&context(), request(&destination, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(3)).await.unwrap();
+    assert!(
+        writer
+            .write_data_piece(b"x".to_vec(), 1024 * 1024, true, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::metadata(destination).unwrap().len(), 0);
+}
