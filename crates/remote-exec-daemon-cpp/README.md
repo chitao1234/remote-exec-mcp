@@ -295,7 +295,7 @@ source-tree development.
 
 `TLS=auto` is the default:
 
-- POSIX enables TLS when it detects OpenSSL 1.0.2 or newer, LibreSSL 2.7.1 or
+- POSIX enables TLS when it detects OpenSSL 1.0.2 or newer, LibreSSL 2.5.0 or
   newer, or BoringSSL at commit `e4706906` (2016-09-21) or newer;
 - Windows XP and newer GNU/MSVC paths resolve `auto` to OpenSSL;
 - older Windows compatibility paths resolve `auto` to TLS off.
@@ -322,6 +322,11 @@ Use an existing OpenSSL, LibreSSL, or BoringSSL installation with `OPENSSL_ROOT`
 `OPENSSL_CPPFLAGS`, and `OPENSSL_LDLIBS`. `TLS=openssl` selects any of those
 supported API-compatible libraries. OpenSSL 1.0.x remains available for legacy
 compatibility paths.
+
+The unmodified LibreSSL 2.5.0 release supports the project's principal
+certificates. Some later releases, including LibreSSL 3.5.x, reject the
+authority-less URI SANs in those certificates. LibreSSL 3.6.0 fixes this
+X.509 verification behavior.
 
 The additional selectors separate the modern and legacy Mbed TLS API families:
 
