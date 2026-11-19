@@ -64,6 +64,7 @@ public:
         return false;
     }
     // Normal root-exit drain ends capture, without terminating descendants.
+    virtual unsigned long post_exit_drain_ms() const { return 3000UL; }
     virtual void finish_output() {}
     // Only called after physical readers and control work have ended.
     virtual void close_io() { cancel_output(); }

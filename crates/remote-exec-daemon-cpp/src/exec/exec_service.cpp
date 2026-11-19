@@ -24,7 +24,6 @@
 
 namespace {
 
-const unsigned long POST_EXIT_DRAIN_MS = 3000UL;
 const unsigned long RETIREMENT_MIN_RETRY_MS = 250UL;
 const unsigned long RETIREMENT_MAX_RETRY_MS = 5000UL;
 const std::size_t CONTROL_QUEUE_LIMIT = 32U;
@@ -1237,7 +1236,7 @@ void ExecService::process_exited(
     }
     if (!session->output_finished && !session->output->discarded()) {
         session->drain_timer = session_loop_->add_timer(
-            platform::monotonic_ms() + POST_EXIT_DRAIN_MS,
+            platform::monotonic_ms() + session->process->post_exit_drain_ms(),
             [this, session](EventLoop::TimerKey fired) {
                 if (session->drain_timer.consume(fired))
                     finish_output(session);

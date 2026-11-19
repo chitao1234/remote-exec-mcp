@@ -713,6 +713,11 @@ public:
     }
     void cancel_output() override { output_reader_.cancel(); }
 
+    unsigned long post_exit_drain_ms() const override {
+        // A detached Win9x shell can leave an empty pipe open after root exit.
+        return needs_pipe_eof_fallback_ ? 250UL : ProcessSession::post_exit_drain_ms();
+    }
+
     std::string flush_carry(std::string* carry) override {
         std::string output = canonical_filter_.push(flush_console_output_carry(carry));
         output += canonical_filter_.finish();
