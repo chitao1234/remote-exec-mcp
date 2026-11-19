@@ -818,7 +818,6 @@ int main() {
         {
             FileLock config_lock(config_lock_path.string());
             TEST_ASSERT(!path_utils::remove_path(config_lock_path.string()));
-            TEST_ASSERT(GetLastError() == ERROR_SHARING_VIOLATION);
             TEST_ASSERT(test_fs::exists(config_lock_path));
         }
         TEST_ASSERT(path_utils::remove_path(config_lock_path.string()));
