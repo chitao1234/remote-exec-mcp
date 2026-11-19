@@ -8,6 +8,32 @@ fn toml_string(value: impl fmt::Display) -> String {
 
 pub(crate) fn render_dev_init_output(manifest: &DevInitManifest) -> String {
     let mut output = String::new();
+    let broker_server_name = manifest
+        .broker_sans
+        .iter()
+        .find_map(|san| match san {
+            SubjectAltName::Dns(name) if !name.contains('*') => Some(name.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            manifest.broker_sans.iter().find_map(|san| match san {
+                SubjectAltName::Ip(ip) => Some(ip.to_string()),
+                SubjectAltName::Dns(_) => None,
+            })
+        })
+        .or_else(|| {
+            manifest
+                .broker_sans
+                .is_empty()
+                .then(|| manifest.broker_common_name.clone())
+        });
+    let broker_server_name_comment = if broker_server_name.is_none() {
+        "# Replace this placeholder with a concrete broker hostname matching its wildcard SAN.\n"
+    } else {
+        ""
+    };
+    let broker_server_name =
+        broker_server_name.unwrap_or_else(|| "<broker-hostname-matching-SAN>".to_string());
 
     writeln!(output, "Generated files:").unwrap();
     writeln!(output, "- CA cert: {}", manifest.ca.cert_pem.display()).unwrap();
@@ -16,6 +42,13 @@ pub(crate) fn render_dev_init_output(manifest: &DevInitManifest) -> String {
         output,
         "- Broker cert: {} (direct client and reverse listener)",
         manifest.broker.cert_pem.display()
+    )
+    .unwrap();
+
+    writeln!(
+        output,
+        "- Broker SANs: {}",
+        format_sans(&manifest.broker_sans)
     )
     .unwrap();
     writeln!(
@@ -118,12 +151,10 @@ ca_pem = {ca_pem}
 
 # Reverse daemon config snippet for `{target}` using the same daemon cert/key:
 # connection_mode = "reverse"
-# [reverse]
 # expected_broker_id = {broker_id}
+# [reverse]
 # broker_addr = "broker.example.com:9555"
 # transport = "tls"
-# min_idle_connections = 4
-# max_connections = 128
 # reconnect_min_ms = 250
 # reconnect_max_ms = 10000
 # registration_timeout_ms = 5000
@@ -132,7 +163,7 @@ ca_pem = {ca_pem}
 # cert_pem = {daemon_cert}
 # key_pem = {daemon_key}
 # ca_pem = {ca_pem}
-# server_name = {broker_common_name}
+{broker_server_name_comment}# server_name = {broker_server_name}
 
 "#,
             target = toml_string(target),
@@ -144,7 +175,7 @@ ca_pem = {ca_pem}
             daemon_key = toml_string(daemon.key_pem().display()),
             ca_pem = toml_string(manifest.ca.cert_pem.display()),
             broker_cert = toml_string(manifest.broker.cert_pem.display()),
-            broker_common_name = toml_string(&manifest.broker_common_name),
+            broker_server_name = toml_string(&broker_server_name),
         )
         .unwrap();
     }
@@ -202,6 +233,7 @@ mod tests {
                 key_pem: PathBuf::from(r"C:\remote-exec\fixtures\broker-key.pem"),
             },
             broker_common_name: "remote-exec-broker".to_string(),
+            broker_sans: vec![SubjectAltName::Dns("remote-exec-broker".to_string())],
             broker_id: "broker-a".to_string(),
             daemons,
             reverse_broker: KeyPairPaths {
@@ -279,6 +311,38 @@ mod tests {
         assert!(snippets.contains("# listen = \"0.0.0.0:9443\""));
         assert!(!snippets.contains("\nbase_url = \"https://builder-a.example.com:9443\""));
         assert!(!snippets.contains("\nlisten = \"0.0.0.0:9443\""));
+        assert!(!snippets.contains("min_idle_connections"));
+        assert!(!snippets.contains("max_connections"));
+        let reverse = snippets
+            .split("# connection_mode = \"reverse\"")
+            .nth(1)
+            .unwrap();
+        let (root_options, _) = reverse.split_once("# [reverse]").unwrap();
+        assert!(root_options.contains("# expected_broker_id = \"broker-a\""));
+    }
+
+    #[test]
+    fn reverse_server_name_uses_certificate_sans_and_old_manifest_fallback() {
+        let mut manifest = sample_manifest();
+        manifest.broker_sans = vec![
+            SubjectAltName::Ip("192.0.2.7".parse().unwrap()),
+            SubjectAltName::Dns("*.example.net".to_string()),
+            SubjectAltName::Dns("broker.example.net".to_string()),
+        ];
+        let output = render_dev_init_output(&manifest);
+        assert!(output.contains("# server_name = \"broker.example.net\""));
+        manifest.broker_sans.truncate(2);
+        let output = render_dev_init_output(&manifest);
+        assert!(output.contains("# server_name = \"192.0.2.7\""));
+        manifest.broker_sans.remove(0);
+        let output = render_dev_init_output(&manifest);
+        assert!(output.contains("# server_name = \"<broker-hostname-matching-SAN>\""));
+        assert!(output.contains("concrete broker hostname matching its wildcard SAN"));
+        assert!(!output.contains("# server_name = \"*.example.net\""));
+        assert!(!output.contains("# server_name = \"remote-exec-broker\""));
+        manifest.broker_sans.clear();
+        let output = render_dev_init_output(&manifest);
+        assert!(output.contains("# server_name = \"remote-exec-broker\""));
     }
 
     fn uncomment_placeholder_lines(input: &str) -> String {

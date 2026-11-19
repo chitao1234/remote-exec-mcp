@@ -1,15 +1,16 @@
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Cursor;
 
 use anyhow::{Context, ensure};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
-    PublicKeyData, SanType,
+    KeyUsagePurpose, PublicKeyData, SanType,
 };
+use time::OffsetDateTime;
 use zeroize::Zeroizing;
 
 use crate::spec::{DaemonCertSpec, DevInitSpec, SubjectAltName};
+use crate::{CertificateOptions, DEFAULT_CA_VALIDITY_DAYS, inspect::certificate_der};
 
 #[derive(Debug, Clone)]
 pub struct GeneratedPemPair {
@@ -48,11 +49,13 @@ pub struct GeneratedDevInitBundle {
     pub daemons: BTreeMap<String, GeneratedPemPair>,
     pub reverse_broker: GeneratedPemPair,
     pub reverse_daemons: BTreeMap<String, GeneratedPemPair>,
+    pub broker_sans: Vec<SubjectAltName>,
 }
 
 pub struct CertificateAuthority {
     issuer: Issuer<'static, KeyPair>,
     pem_pair: GeneratedPemPair,
+    validity: (OffsetDateTime, OffsetDateTime),
 }
 
 impl CertificateAuthority {
@@ -77,23 +80,43 @@ impl CertificateAuthority {
         common_name: &str,
         broker_id: Option<&str>,
     ) -> anyhow::Result<GeneratedPemPair> {
-        let key = KeyPair::generate()?;
-        let params = broker_params(common_name, broker_id)?;
-        let cert = params.signed_by(&key, &self.issuer)?;
-        Ok(GeneratedPemPair {
-            cert_pem: cert.pem(),
-            key_pem: PrivateKeyPem::new(key.serialize_pem()),
-        })
+        self.issue_broker_cert_with_options(
+            common_name,
+            broker_id,
+            &[],
+            &CertificateOptions::default(),
+        )
+    }
+
+    pub fn issue_broker_cert_with_options(
+        &self,
+        common_name: &str,
+        broker_id: Option<&str>,
+        sans: &[SubjectAltName],
+        options: &CertificateOptions<'_>,
+    ) -> anyhow::Result<GeneratedPemPair> {
+        let mut params = broker_params(common_name, broker_id)?;
+        if !sans.is_empty() {
+            // Keep the automatically added principal; replace only endpoint names.
+            params
+                .subject_alt_names
+                .retain(|name| matches!(name, SanType::URI(_)));
+            append_endpoint_sans(&mut params, sans)?;
+        }
+        self.issue(params, options)
     }
 
     pub fn issue_daemon_cert(&self, daemon: &DaemonCertSpec) -> anyhow::Result<GeneratedPemPair> {
-        let key = KeyPair::generate()?;
-        let params = daemon_params(daemon)?;
-        let cert = params.signed_by(&key, &self.issuer)?;
-        Ok(GeneratedPemPair {
-            cert_pem: cert.pem(),
-            key_pem: PrivateKeyPem::new(key.serialize_pem()),
-        })
+        self.issue_daemon_cert_with_options(daemon, &CertificateOptions::default())
+    }
+
+    pub fn issue_daemon_cert_with_options(
+        &self,
+        daemon: &DaemonCertSpec,
+        options: &CertificateOptions<'_>,
+    ) -> anyhow::Result<GeneratedPemPair> {
+        daemon.validate()?;
+        self.issue(daemon_params(daemon)?, options)
     }
 
     pub fn issue_reverse_broker_cert_with_principal(
@@ -101,7 +124,6 @@ impl CertificateAuthority {
         common_name: &str,
         broker_id: Option<&str>,
     ) -> anyhow::Result<GeneratedPemPair> {
-        let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(vec![common_name.to_string()])?;
         params
             .distinguished_name
@@ -112,11 +134,7 @@ impl CertificateAuthority {
                 crate::Principal::broker(broker_id).uri()?.try_into()?,
             ));
         }
-        let cert = params.signed_by(&key, &self.issuer)?;
-        Ok(GeneratedPemPair {
-            cert_pem: cert.pem(),
-            key_pem: PrivateKeyPem::new(key.serialize_pem()),
-        })
+        self.issue(params, &CertificateOptions::default())
     }
 
     pub fn issue_reverse_daemon_cert_with_principal(
@@ -124,13 +142,27 @@ impl CertificateAuthority {
         target: &str,
         daemon_id: &str,
     ) -> anyhow::Result<GeneratedPemPair> {
-        let key = KeyPair::generate()?;
         let mut params = CertificateParams::new(Vec::new())?;
         params.subject_alt_names.push(SanType::URI(
             crate::Principal::daemon(daemon_id).uri()?.try_into()?,
         ));
         params.distinguished_name.push(DnType::CommonName, target);
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        self.issue(params, &CertificateOptions::default())
+    }
+
+    fn issue(
+        &self,
+        mut params: CertificateParams,
+        options: &CertificateOptions<'_>,
+    ) -> anyhow::Result<GeneratedPemPair> {
+        options.prepare(&mut params, Some(self.validity))?;
+        let key = options.key_pair()?;
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        if key.algorithm() == &rcgen::PKCS_RSA_SHA256 {
+            params.key_usages.push(KeyUsagePurpose::KeyEncipherment);
+        }
+        params.use_authority_key_identifier_extension = true;
         let cert = params.signed_by(&key, &self.issuer)?;
         Ok(GeneratedPemPair {
             cert_pem: cert.pem(),
@@ -156,16 +188,33 @@ pub fn build_dev_init_bundle_from_ca(
     spec: &DevInitSpec,
     ca: &CertificateAuthority,
 ) -> anyhow::Result<GeneratedDevInitBundle> {
-    spec.validate()?;
+    build_dev_init_bundle_from_ca_with_options(spec, ca, &[], &CertificateOptions::default())
+}
 
-    let broker =
-        ca.issue_broker_cert_with_principal(&spec.broker_common_name, spec.broker_id.as_deref())?;
+pub fn build_dev_init_bundle_from_ca_with_options(
+    spec: &DevInitSpec,
+    ca: &CertificateAuthority,
+    broker_sans: &[SubjectAltName],
+    options: &CertificateOptions<'_>,
+) -> anyhow::Result<GeneratedDevInitBundle> {
+    spec.validate()?;
+    ensure!(
+        options.key_pem.is_none(),
+        "dev-init requires independent generated leaf keys"
+    );
+
+    let broker = ca.issue_broker_cert_with_options(
+        &spec.broker_common_name,
+        spec.broker_id.as_deref(),
+        broker_sans,
+        options,
+    )?;
     let reverse_broker = broker.clone();
     let mut daemons = BTreeMap::new();
     let mut reverse_daemons = BTreeMap::new();
 
     for daemon in &spec.daemon_specs {
-        let pair = ca.issue_daemon_cert(daemon)?;
+        let pair = ca.issue_daemon_cert_with_options(daemon, options)?;
         daemons.insert(daemon.target.clone(), pair.clone());
         reverse_daemons.insert(daemon.target.clone(), pair);
     }
@@ -176,22 +225,51 @@ pub fn build_dev_init_bundle_from_ca(
         daemons,
         reverse_broker,
         reverse_daemons,
+        broker_sans: if broker_sans.is_empty() {
+            vec![match spec.broker_common_name.parse() {
+                Ok(ip) => SubjectAltName::Ip(ip),
+                Err(_) => SubjectAltName::Dns(spec.broker_common_name.clone()),
+            }]
+        } else {
+            broker_sans.to_vec()
+        },
     })
 }
 
 pub fn generate_ca(common_name: &str) -> anyhow::Result<CertificateAuthority> {
+    generate_ca_with_options(
+        common_name,
+        &CertificateOptions {
+            validity_days: DEFAULT_CA_VALIDITY_DAYS,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn generate_ca_with_options(
+    common_name: &str,
+    options: &CertificateOptions<'_>,
+) -> anyhow::Result<CertificateAuthority> {
+    ensure!(
+        !common_name.trim().is_empty(),
+        "CA common name cannot be empty"
+    );
     let mut params = CertificateParams::new(Vec::new())?;
     params
         .distinguished_name
         .push(DnType::CommonName, common_name);
     params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    options.prepare(&mut params, None)?;
 
-    let key = KeyPair::generate()?;
+    let key = options.key_pair()?;
     let cert = params.self_signed(&key)?;
     let key_pem = key.serialize_pem();
+    let validity = (params.not_before, params.not_after);
     let issuer: Issuer<'static, KeyPair> = Issuer::new(params, key);
     Ok(CertificateAuthority {
         issuer,
+        validity,
         pem_pair: GeneratedPemPair {
             cert_pem: cert.pem(),
             key_pem: PrivateKeyPem::new(key_pem),
@@ -201,15 +279,30 @@ pub fn generate_ca(common_name: &str) -> anyhow::Result<CertificateAuthority> {
 
 pub fn load_ca_from_pem(cert_pem: &str, key_pem: &str) -> anyhow::Result<CertificateAuthority> {
     let key = KeyPair::from_pem(key_pem).context("parsing CA key PEM")?;
+    let der = certificate_der(cert_pem)?;
+    let (_, certificate) = x509_parser::parse_x509_certificate(&der)
+        .map_err(|error| anyhow::anyhow!("parsing CA certificate DER: {error}"))?;
     ensure!(
-        certificate_public_key_der(cert_pem)? == key.subject_public_key_info(),
+        certificate.public_key().raw == key.subject_public_key_info(),
         "CA certificate and key do not match"
+    );
+    ensure!(certificate.is_ca(), "issuer certificate is not a CA");
+    if let Some(usage) = certificate.key_usage()? {
+        ensure!(
+            usage.value.key_cert_sign(),
+            "CA key usage does not permit certificate signing"
+        );
+    }
+    let validity = (
+        certificate.validity().not_before.to_datetime(),
+        certificate.validity().not_after.to_datetime(),
     );
     let issuer: Issuer<'static, KeyPair> =
         Issuer::from_ca_cert_pem(cert_pem, key).context("parsing CA certificate PEM")?;
 
     Ok(CertificateAuthority {
         issuer,
+        validity,
         pem_pair: GeneratedPemPair {
             cert_pem: cert_pem.to_string(),
             key_pem: PrivateKeyPem::new(key_pem.to_string()),
@@ -217,19 +310,27 @@ pub fn load_ca_from_pem(cert_pem: &str, key_pem: &str) -> anyhow::Result<Certifi
     })
 }
 
-fn certificate_public_key_der(cert_pem: &str) -> anyhow::Result<Vec<u8>> {
-    let mut reader = Cursor::new(cert_pem.as_bytes());
-    let cert = rustls_pemfile::certs(&mut reader)
-        .next()
-        .transpose()
-        .context("reading CA certificate PEM")?
-        .context("missing CA certificate PEM block")?;
-    let (_, parsed) = x509_parser::parse_x509_certificate(cert.as_ref())
-        .map_err(|err| anyhow::anyhow!("parsing CA certificate DER: {err}"))?;
-    Ok(parsed.public_key().raw.to_vec())
+fn append_endpoint_sans(
+    params: &mut CertificateParams,
+    sans: &[SubjectAltName],
+) -> anyhow::Result<()> {
+    for san in sans {
+        params.subject_alt_names.push(match san {
+            SubjectAltName::Dns(name) => {
+                ensure!(!name.trim().is_empty(), "DNS SAN cannot be empty");
+                SanType::DnsName(name.clone().try_into()?)
+            }
+            SubjectAltName::Ip(ip) => SanType::IpAddress(*ip),
+        });
+    }
+    Ok(())
 }
 
 fn broker_params(common_name: &str, broker_id: Option<&str>) -> anyhow::Result<CertificateParams> {
+    ensure!(
+        !common_name.trim().is_empty(),
+        "broker common name cannot be empty"
+    );
     let mut params = CertificateParams::new(vec![common_name.to_string()])?;
     params
         .distinguished_name

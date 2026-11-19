@@ -79,94 +79,52 @@ pub fn write_rsa_test_certs_for_spec(
     broker_key_pem: &str,
     daemon_key_pem: &str,
 ) -> TestCerts {
-    use rcgen::{
-        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
-        KeyPair, SanType,
+    use remote_exec_pki::{
+        CertificateOptions, DEFAULT_CA_VALIDITY_DAYS, GeneratedDevInitBundle, KeyAlgorithm,
+        SubjectAltName, generate_ca_with_options,
     };
-    use remote_exec_pki::{GeneratedDevInitBundle, GeneratedPemPair, Principal, PrivateKeyPem};
 
     spec.validate().unwrap();
     assert_eq!(spec.daemon_specs.len(), 1, "RSA fixture has one daemon key");
-    let rsa_key = |pem| {
-        let key = KeyPair::from_pem_and_sign_algo(pem, &rcgen::PKCS_RSA_SHA256).unwrap();
-        assert_eq!(key.algorithm(), &rcgen::PKCS_RSA_SHA256);
-        key
-    };
-    let ca_key = rsa_key(ca_key_pem);
-    let broker_key = rsa_key(broker_key_pem);
-    let daemon_key = rsa_key(daemon_key_pem);
-    let pair = |certificate: rcgen::Certificate, key: &KeyPair| GeneratedPemPair {
-        cert_pem: certificate.pem(),
-        key_pem: PrivateKeyPem::new(key.serialize_pem()),
-    };
-
-    let mut ca_params = CertificateParams::default();
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, &spec.ca_common_name);
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-    let ca = pair(ca_params.self_signed(&ca_key).unwrap(), &ca_key);
-    let issuer = Issuer::new(ca_params, ca_key);
-
-    let mut broker_params = CertificateParams::new(vec![spec.broker_common_name.clone()]).unwrap();
-    broker_params
-        .distinguished_name
-        .push(DnType::CommonName, &spec.broker_common_name);
-    broker_params.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ClientAuth,
-        ExtendedKeyUsagePurpose::ServerAuth,
-    ];
-    if let Some(id) = spec.broker_id.as_deref() {
-        broker_params.subject_alt_names.push(SanType::URI(
-            Principal::broker(id).uri().unwrap().try_into().unwrap(),
-        ));
-    }
-    let broker = pair(
-        broker_params.signed_by(&broker_key, &issuer).unwrap(),
-        &broker_key,
-    );
-
-    let daemon_spec = &spec.daemon_specs[0];
-    let mut daemon_params = CertificateParams::default();
-    daemon_params
-        .distinguished_name
-        .push(DnType::CommonName, &daemon_spec.target);
-    daemon_params.extended_key_usages = vec![
-        ExtendedKeyUsagePurpose::ServerAuth,
-        ExtendedKeyUsagePurpose::ClientAuth,
-    ];
-    for san in &daemon_spec.sans {
-        daemon_params.subject_alt_names.push(match san {
-            remote_exec_pki::SubjectAltName::Dns(name) => {
-                SanType::DnsName(name.clone().try_into().unwrap())
-            }
-            remote_exec_pki::SubjectAltName::Ip(address) => SanType::IpAddress(*address),
-        });
-    }
-    daemon_params.subject_alt_names.push(SanType::URI(
-        Principal::daemon(
-            daemon_spec
-                .daemon_id
-                .as_deref()
-                .unwrap_or(&daemon_spec.target),
+    let ca = generate_ca_with_options(
+        &spec.ca_common_name,
+        &CertificateOptions {
+            algorithm: KeyAlgorithm::Rsa2048,
+            validity_days: DEFAULT_CA_VALIDITY_DAYS,
+            key_pem: Some(ca_key_pem),
+        },
+    )
+    .unwrap();
+    let broker = ca
+        .issue_broker_cert_with_options(
+            &spec.broker_common_name,
+            spec.broker_id.as_deref(),
+            &[],
+            &CertificateOptions {
+                key_pem: Some(broker_key_pem),
+                ..Default::default()
+            },
         )
-        .uri()
-        .unwrap()
-        .try_into()
-        .unwrap(),
-    ));
-    let daemon = pair(
-        daemon_params.signed_by(&daemon_key, &issuer).unwrap(),
-        &daemon_key,
-    );
+        .unwrap();
+    let daemon_spec = &spec.daemon_specs[0];
+    let daemon = ca
+        .issue_daemon_cert_with_options(
+            daemon_spec,
+            &CertificateOptions {
+                key_pem: Some(daemon_key_pem),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let daemons: std::collections::BTreeMap<_, _> =
         [(daemon_spec.target.clone(), daemon)].into_iter().collect();
     let bundle = GeneratedDevInitBundle {
-        ca,
+        ca: ca.pem_pair().clone(),
         broker: broker.clone(),
         reverse_broker: broker,
         reverse_daemons: daemons.clone(),
         daemons,
+        broker_sans: vec![SubjectAltName::Dns(spec.broker_common_name.clone())],
     };
     write_bundle(dir, spec, &bundle)
 }

@@ -1,26 +1,8 @@
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
-fn admin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_remote-exec-admin"))
-}
-
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn assert_failure_contains(output: &Output, expected: &str) {
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains(expected),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
+mod support;
+use support::*;
 
 fn run_dev_init(out_dir: &Path, target: &str) -> Output {
     admin()
@@ -127,7 +109,13 @@ fn dev_init_reuses_ca_from_previous_bundle_directory() {
     let second = admin()
         .args(["certs", "dev-init", "--out-dir"])
         .arg(&reused_dir)
-        .args(["--target", "builder-b", "--reuse-ca-from-dir"])
+        .args([
+            "--target",
+            "builder-b",
+            "--key-algorithm",
+            "ecdsa-p384",
+            "--reuse-ca-from-dir",
+        ])
         .arg(&source_dir)
         .output()
         .expect("reused dev-init");
@@ -143,6 +131,14 @@ fn dev_init_reuses_ca_from_previous_bundle_directory() {
     );
     assert!(reused_dir.join("broker.pem").exists());
     assert!(reused_dir.join("daemons").join("builder-b.pem").exists());
+    assert_eq!(
+        certificate(&reused_dir.join("ca.pem")).key_algorithm,
+        "ecdsa-p256"
+    );
+    assert_eq!(
+        certificate(&reused_dir.join("broker.pem")).key_algorithm,
+        "ecdsa-p384"
+    );
 }
 
 #[test]

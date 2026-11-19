@@ -55,10 +55,8 @@ pub fn write_dev_init_bundle(
 
     let ca = named_pair_paths(CA_PAIR_NAME, out_dir);
     let broker = named_pair_paths(BROKER_PAIR_NAME, out_dir);
-    let reverse_broker = broker.clone();
     let manifest_path = out_dir.join("certs-manifest.json");
     let daemon_paths = build_daemon_paths(spec, &daemon_out_dir);
-    let reverse_daemon_paths = daemon_paths.clone();
     validate_dev_init_output_paths(&ca, &broker, &daemon_paths, &manifest_path, force)?;
 
     let mut written_paths = Vec::new();
@@ -72,8 +70,7 @@ pub fn write_dev_init_bundle(
         ca,
         broker,
         daemon_paths,
-        reverse_broker,
-        reverse_daemon_paths,
+        bundle.broker_sans.clone(),
     )?;
     write_tracked_text_file(
         &manifest_path,

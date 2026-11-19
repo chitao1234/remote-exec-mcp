@@ -40,6 +40,8 @@ pub struct DevInitManifest {
     pub ca: KeyPairPaths,
     pub broker: KeyPairPaths,
     pub broker_common_name: String,
+    #[serde(default)]
+    pub broker_sans: Vec<SubjectAltName>,
     pub broker_id: String,
     pub daemons: BTreeMap<String, DaemonManifestEntry>,
     pub reverse_broker: KeyPairPaths,
@@ -52,8 +54,7 @@ pub fn build_manifest(
     ca: KeyPairPaths,
     broker: KeyPairPaths,
     daemons: BTreeMap<String, KeyPairPaths>,
-    reverse_broker: KeyPairPaths,
-    reverse_daemons: BTreeMap<String, KeyPairPaths>,
+    broker_sans: Vec<SubjectAltName>,
 ) -> anyhow::Result<DevInitManifest> {
     let daemon_entries = spec
         .daemon_specs
@@ -85,12 +86,13 @@ pub fn build_manifest(
         created_unix_seconds,
         out_dir,
         ca,
+        reverse_broker: broker.clone(),
         broker,
         broker_common_name: spec.broker_common_name.clone(),
         broker_id: spec.broker_id.clone().unwrap_or_default(),
         daemons: daemon_entries,
-        reverse_broker,
-        reverse_daemons,
+        reverse_daemons: daemons.clone(),
+        broker_sans,
     })
 }
 

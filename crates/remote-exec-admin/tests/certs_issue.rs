@@ -1,25 +1,5 @@
-use std::process::{Command, Output};
-
-fn admin() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_remote-exec-admin"))
-}
-
-fn assert_success(output: &Output) {
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-}
-
-fn init_ca(out_dir: &std::path::Path) {
-    let output = admin()
-        .args(["certs", "init-ca", "--out-dir"])
-        .arg(out_dir)
-        .output()
-        .expect("init-ca runs");
-    assert_success(&output);
-}
+mod support;
+use support::*;
 
 #[test]
 fn init_ca_writes_only_ca_files() {
@@ -31,6 +11,9 @@ fn init_ca_writes_only_ca_files() {
     assert!(out_dir.join("ca.key").exists());
     assert!(!out_dir.join("broker.pem").exists());
     assert!(!out_dir.join("certs-manifest.json").exists());
+    let ca = certificate(&out_dir.join("ca.pem"));
+    assert_eq!(ca.key_algorithm, "ecdsa-p256");
+    assert_validity_days(&ca, 3650);
 }
 
 #[test]
@@ -58,6 +41,10 @@ fn issue_broker_uses_existing_ca_and_writes_only_broker_files() {
     assert!(broker_dir.join("broker.pem").exists());
     assert!(broker_dir.join("broker.key").exists());
     assert!(!broker_dir.join("certs-manifest.json").exists());
+    let broker = certificate(&broker_dir.join("broker.pem"));
+    assert_eq!(broker.key_algorithm, "ecdsa-p256");
+    assert_validity_days(&broker, 365);
+    assert_eq!(broker.sans, ["dns:remote-exec-broker"]);
 }
 
 #[test]
@@ -106,7 +93,7 @@ fn issue_daemon_writes_target_named_leaf_files() {
         .arg(ca_dir.join("ca.key"))
         .args(["--out-dir"])
         .arg(&daemon_dir)
-        .args(["--target", "builder-a"])
+        .args(["--target", "builder-a", "--key-algorithm", "ecdsa-p384"])
         .output()
         .expect("issue-daemon runs");
 
@@ -114,4 +101,7 @@ fn issue_daemon_writes_target_named_leaf_files() {
     assert!(daemon_dir.join("builder-a.pem").exists());
     assert!(daemon_dir.join("builder-a.key").exists());
     assert!(!daemon_dir.join("certs-manifest.json").exists());
+    let daemon = certificate(&daemon_dir.join("builder-a.pem"));
+    assert_eq!(daemon.key_algorithm, "ecdsa-p384");
+    assert_validity_days(&daemon, 365);
 }

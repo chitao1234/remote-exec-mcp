@@ -11,7 +11,10 @@ uuid = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 remote-exec-pki = { path = "../remote-exec-pki" }
+serde_json = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+rustls-pemfile = { workspace = true }
+x509-parser = { workspace = true }
