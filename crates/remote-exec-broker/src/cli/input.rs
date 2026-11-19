@@ -33,7 +33,7 @@ pub async fn build_write_stdin_input(args: WriteStdinCliInput) -> anyhow::Result
             .context("write-stdin requires `<SESSION_ID>` or `<TARGET> <SESSION_ID>`")?;
         anyhow::ensure!(
             is_public_session_id(&session_id),
-            "`{session_id}` is not a public session id (expected `sess_` followed by 32 hex characters)"
+            "`{session_id}` is not a public session id (expected a returned `sess_` identifier)"
         );
         (Some(args.first), session_id, args.chars)
     };
@@ -59,7 +59,7 @@ pub async fn build_write_stdin_input(args: WriteStdinCliInput) -> anyhow::Result
 
 pub fn is_public_session_id(value: &str) -> bool {
     value.strip_prefix("sess_").is_some_and(|suffix| {
-        suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+        matches!(suffix.len(), 16 | 32) && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
 }
 

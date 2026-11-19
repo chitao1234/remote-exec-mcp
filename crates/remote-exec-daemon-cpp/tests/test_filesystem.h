@@ -519,6 +519,68 @@ private:
 
 #endif
 
+#ifndef _WIN32
+inline std::vector<path> files_with_extension(const path& root, const std::string& extension) {
+    std::vector<path> pending(1U, root);
+    std::vector<path> found;
+    while (!pending.empty()) {
+        const path dir = pending.back();
+        pending.pop_back();
+        for (directory_iterator it(dir), end; it != end; ++it) {
+            const auto file = it->path();
+            if (is_directory(file)) {
+                pending.push_back(file);
+            } else {
+                auto name = file.filename().string();
+                for (char& byte : name) {
+                    if (byte >= 'A' && byte <= 'Z')
+                        byte = static_cast<char>(byte - 'A' + 'a');
+                }
+                if (name.size() >= extension.size()
+                    && name.compare(name.size() - extension.size(), extension.size(), extension)
+                           == 0)
+                    found.push_back(file);
+            }
+        }
+    }
+    return found;
+}
+
+// Hold physical cleanup on a file after its public release waiter disappears.
+// A renamed backing file keeps existing I/O valid while a nonempty directory
+// at the original pathname makes file removal fail. Unwinding restores it.
+class FileCleanupFault {
+public:
+    explicit FileCleanupFault(const path& target)
+        : target_(target), saved_(target.string() + ".saved") {
+        if (std::rename(target_.c_str(), saved_.c_str()) != 0)
+            throw_errno("rename cleanup backing", target_, errno);
+        create_directories(target_);
+        write_file_bytes(target_ / "blocker", "keep");
+    }
+    ~FileCleanupFault() {
+        try {
+            restore();
+        } catch (...) {
+        }
+    }
+    void restore() {
+        if (saved_.string().empty())
+            return;
+        remove_all(target_);
+        if (std::rename(saved_.c_str(), target_.c_str()) != 0)
+            throw_errno("restore cleanup backing", target_, errno);
+        saved_ = path();
+    }
+
+private:
+    FileCleanupFault(const FileCleanupFault&);
+    FileCleanupFault& operator=(const FileCleanupFault&);
+    path target_;
+    path saved_;
+};
+#endif
+
 inline path unique_test_root(const std::string& name) {
     static std::atomic<unsigned long> sequence(0UL);
     const path temporary = temp_directory_path();

@@ -1814,7 +1814,7 @@ async fn replay_window_gap_is_reported_after_an_outage() {
             .unwrap()
             .to_string();
         let sessions_path = cluster.broker._tempdir.path().join("state/sessions.tlv");
-        let record = wait_for_value(
+        wait_for_value(
             IO_TIMEOUT,
             "initial output archived before disconnect",
             || async {
@@ -1836,16 +1836,9 @@ async fn replay_window_gap_is_reported_after_an_outage() {
                 .unwrap()
                 .contains("start")
         );
-        let replay_path = cluster
-            .daemon_a
-            .workdir
-            .parent()
-            .unwrap()
-            .join("exec-replay")
-            .join(record["daemon_id"].as_str().unwrap())
-            .join(record["daemon_instance_id"].as_str().unwrap())
-            .join(record["daemon_session_id"].as_str().unwrap())
-            .join("output.log");
+        let replay_path = remote_exec_test_support::replay::only_file(
+            &cluster.daemon_a.workdir.parent().unwrap().join("exec-replay"),
+        );
 
         cluster.daemon_a.stop_proxy();
         std::fs::write(emit, b"emit").unwrap();

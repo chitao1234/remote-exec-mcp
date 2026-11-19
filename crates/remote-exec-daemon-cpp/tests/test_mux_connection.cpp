@@ -2394,7 +2394,7 @@ void test_exec_rpc_over_mux() {
         });
     }
     // The request disappears while spawn is queued. A late successful spawn
-    // must still be terminated, with its unpublished replay directory removed.
+    // must still be terminated, with its unpublished replay file removed.
     {
         PoolGate blocked(pool, 1U);
         std::uint32_t starting = 0U;
@@ -2415,13 +2415,11 @@ void test_exec_rpc_over_mux() {
         auto ready = worker_done->get_future();
         TEST_ASSERT(pool.post([worker_done]() { worker_done->set_value(); }));
         TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-        const test_fs::path replay_dir =
-            test_fs::path(config.exec_replay.dir) / config.daemon_id / metadata.daemon_instance_id;
         bool empty = false;
         const auto deadline = platform::monotonic_ms() + 3000U;
         do {
-            test_fs::directory_iterator it(replay_dir), end;
-            empty = it == end;
+            empty = test_fs::files_with_extension(test_fs::path(config.exec_replay.dir), ".bin")
+                        .empty();
             if (!empty)
                 platform::sleep_ms(1UL);
         } while (!empty && platform::monotonic_ms() < deadline);
@@ -2634,7 +2632,7 @@ void test_exec_rpc_over_mux() {
     collect_exec(client, client_fd, terminate.daemon_session_id);
 
     // Completion publishes one typed source terminal. A foreign nonempty
-    // directory keeps physical cleanup owned until a later release retry.
+    // directory entry keeps physical cleanup owned until a later release retry.
     const auto capture_gate = root / "capture-release";
     remote_exec::wire::ExecStartRequest capture_request;
     capture_request.cmd = "while [ ! -f capture-release ]; do sleep 0.01; done";
@@ -2646,9 +2644,8 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(read_one(client, client_fd, capture_stream, &kind, &body));
     TEST_ASSERT(kind == MessageKind::ReplayInfo);
     const auto capture_output = exec.find_output(capture_session.daemon_session_id);
-    const test_fs::path capture_path(capture_output->session_dir());
-    test_fs::create_directories(capture_path / "cleanup-blocker");
-    test_fs::write_file_bytes(capture_path / "cleanup-blocker" / "blocker", "keep");
+    const test_fs::path capture_path(capture_output->path());
+    test_fs::FileCleanupFault capture_fault(capture_path);
     test_fs::write_file_bytes(capture_gate, "ready");
     TEST_ASSERT(read_one(client, client_fd, capture_stream, &kind, &body));
     TEST_ASSERT(kind == MessageKind::ExecTerminal);
@@ -2684,10 +2681,8 @@ void test_exec_rpc_over_mux() {
         MessageKind::ExecRelease,
         remote_exec::wire::encode(abandoned).dump()
     );
-    const auto attempt = platform::monotonic_ms() + 3000U;
-    while (test_fs::exists(capture_path / "output.log") && platform::monotonic_ms() < attempt)
-        platform::sleep_ms(1UL);
-    TEST_ASSERT(!test_fs::exists(capture_path / "output.log"));
+    native_ping(client, client_fd, 403U);
+    TEST_ASSERT(test_fs::is_directory(capture_path));
     TEST_ASSERT(exec.find_output(capture_session.daemon_session_id));
     TEST_ASSERT(client.reset_stream(cancelled_release));
     pump(client, client_fd);
@@ -2701,7 +2696,7 @@ void test_exec_rpc_over_mux() {
         MessageKind::ExecRelease,
         remote_exec::wire::encode(abandoned).dump()
     );
-    test_fs::remove_all(capture_path / "cleanup-blocker");
+    capture_fault.restore();
     TEST_ASSERT(read_one(client, client_fd, resumed_release, &kind, &body));
     TEST_ASSERT(kind == MessageKind::ExecReleased);
     TEST_ASSERT(!exec.find_output(capture_session.daemon_session_id));
@@ -3906,10 +3901,8 @@ void test_exec_global_cap_reports_daemon_details() {
     while (!cleanup_replay->terminal() && platform::monotonic_ms() < cleanup_deadline)
         platform::sleep_ms(1UL);
     TEST_ASSERT(cleanup_replay->terminal());
-    const test_fs::path replay_path(cleanup_replay->session_dir());
-    test_fs::remove_all(replay_path / "cleanup-blocker");
-    test_fs::create_directories(replay_path / "cleanup-blocker");
-    test_fs::write_file_bytes(replay_path / "cleanup-blocker" / "blocker", "keep");
+    const test_fs::path replay_path(cleanup_replay->path());
+    test_fs::FileCleanupFault replay_fault(replay_path);
     const auto retirement = std::make_shared<std::promise<bool>>();
     auto retirement_ready = retirement->get_future();
     const auto cleanup_lease = std::make_shared<MuxConnectionLease>(78U, new_owner);
@@ -3920,11 +3913,7 @@ void test_exec_global_cap_reports_daemon_details() {
         [retirement](const ExecRpcOutcome& result) { retirement->set_value(!result.has_error); },
         cleanup_lease
     );
-    const auto attempt_deadline = platform::monotonic_ms() + 3000U;
-    while (test_fs::exists(replay_path / "output.log")
-           && platform::monotonic_ms() < attempt_deadline)
-        platform::sleep_ms(1UL);
-    TEST_ASSERT(!test_fs::exists(replay_path / "output.log"));
+    TEST_ASSERT(test_fs::is_directory(replay_path));
     TEST_ASSERT(
         retirement_ready.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout
     );
@@ -3937,7 +3926,7 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto unrelated_owner = std::make_shared<MuxBrokerOwner>("owner-c");
     const auto still_full = start("true", unrelated_owner);
     TEST_ASSERT(still_full.has_error && still_full.error.code == "exec_session_limit_exceeded");
-    test_fs::remove_all(replay_path / "cleanup-blocker");
+    replay_fault.restore();
     TEST_ASSERT(retirement_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     TEST_ASSERT(retirement_ready.get());
     TEST_ASSERT(!test_fs::exists(replay_path));

@@ -513,6 +513,9 @@ presence = "required"
 [struct.TranscriptOpen.fields.public_session_id]
 id = 1
 presence = "required"
+[struct.TranscriptOpen.fields.create_new]
+id = 2
+presence = "defaulted"
 
 [struct.TranscriptOpenResult]
 [struct.TranscriptOpenResult.fields.path]

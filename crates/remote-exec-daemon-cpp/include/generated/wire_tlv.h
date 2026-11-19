@@ -8302,6 +8302,10 @@ template <> struct Codec<wire::TranscriptOpen> {
         (void)error;
         if (!Codec<std::string>::check(value.public_session_id, minor, error))
             return false;
+        if (value.create_new) {
+            if (!Codec<bool>::check(value.create_new, minor, error))
+                return false;
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -8309,6 +8313,9 @@ template <> struct Codec<wire::TranscriptOpen> {
         (void)value;
         std::size_t length = 0U;
         length += field_size(1U, value.public_session_id, minor);
+        if (value.create_new) {
+            length += field_size(2U, value.create_new, minor);
+        }
         return length;
     }
     static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
@@ -8316,11 +8323,14 @@ template <> struct Codec<wire::TranscriptOpen> {
         (void)value;
         (void)out;
         field(out, 1U, value.public_session_id, minor);
+        if (value.create_new) {
+            field(out, 2U, value.create_new, minor);
+        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[1] = {};
+        bool seen[2] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -8337,6 +8347,18 @@ template <> struct Codec<wire::TranscriptOpen> {
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
                         &value.public_session_id,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate TranscriptOpen.create_new");
+                seen[1] = true;
+                if (!Codec<bool>::read(
+                        View{item.payload, item.length},
+                        &value.create_new,
                         minor,
                         error
                     ))

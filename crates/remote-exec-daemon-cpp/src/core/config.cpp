@@ -19,44 +19,6 @@
 
 typedef std::map<std::string, std::string> ConfigValues;
 
-ExecReplayConfig default_exec_replay_config() {
-    ExecReplayConfig config;
-    std::string root;
-#ifdef _WIN32
-    const char* local = std::getenv("LOCALAPPDATA");
-    if (local == nullptr) {
-        local = std::getenv("APPDATA");
-    }
-    if (local != nullptr && local[0] != '\0') {
-        root = path_utils::join_path(local, "remote-exec");
-    } else {
-        const char* temp = std::getenv("TEMP");
-        if (temp == nullptr) {
-            temp = std::getenv("TMP");
-        }
-        root = temp != nullptr && temp[0] != '\0' ? temp : ".";
-    }
-#else
-    const char* state = std::getenv("XDG_STATE_HOME");
-    if (state != nullptr && state[0] != '\0') {
-        root = path_utils::join_path(state, "remote-exec");
-    } else {
-        const char* home = std::getenv("HOME");
-        if (home != nullptr && home[0] != '\0') {
-            root = path_utils::join_path(home, ".local/state/remote-exec");
-        } else {
-            const char* temp = std::getenv("TMPDIR");
-            root = path_utils::join_path(
-                temp != nullptr && temp[0] != '\0' ? temp : "/tmp",
-                "remote-exec"
-            );
-        }
-    }
-#endif
-    config.dir = path_utils::join_path(root, "exec-replay");
-    return config;
-}
-
 static std::string unquote(const std::string& raw) {
     if (raw.size() >= 2 && raw.front() == '"' && raw.back() == '"') {
         return raw.substr(1, raw.size() - 2);

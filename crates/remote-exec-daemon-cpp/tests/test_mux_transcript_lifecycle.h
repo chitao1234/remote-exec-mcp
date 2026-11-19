@@ -98,12 +98,20 @@ public:
     void feed(std::uint32_t stream, const std::vector<std::uint8_t>& data) {
         on_loop(loop, [&]() { session->on_stream_data(stream, data); });
     }
-    void open(std::uint32_t stream, const std::string& id, bool wait = true) {
+    void open(
+        std::uint32_t stream,
+        const std::string& id,
+        bool wait = true,
+        bool create_new = false
+    ) {
         on_loop(loop, [&]() {
             session->on_stream_opened(stream);
             session->on_stream_data(
                 stream,
-                request_frame(MessageKind::TranscriptOpen, Json{{"public_session_id", id}}.dump())
+                request_frame(
+                    MessageKind::TranscriptOpen,
+                    Json{{"public_session_id", id}, {"create_new", create_new}}.dump()
+                )
             );
         });
         if (wait)
@@ -153,11 +161,11 @@ void test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect() 
         TEST_ASSERT(weak.expired());
         gate.release();
         fixture.drain();
+        TEST_ASSERT(
+            !test_fs::exists(fixture.root / "@7472616e7363726970742d6f776e6572" / "reset-open.log")
+        );
         TEST_ASSERT(!test_fs::exists(
-            fixture.root / "broker-7472616e7363726970742d6f776e6572" / "session-reset-open.log"
-        ));
-        TEST_ASSERT(!test_fs::exists(
-            fixture.root / "broker-7472616e7363726970742d6f776e6572" / "session-replaced-open.log"
+            fixture.root / "@7472616e7363726970742d6f776e6572" / "replaced-open.log"
         ));
     }
     {
@@ -182,9 +190,9 @@ void test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect() 
         release.set_value();
         holder.join();
         fixture.drain();
-        TEST_ASSERT(!test_fs::exists(
-            fixture.root / "broker-7472616e7363726970742d6f776e6572" / "session-store-wait.log"
-        ));
+        TEST_ASSERT(
+            !test_fs::exists(fixture.root / "@7472616e7363726970742d6f776e6572" / "store-wait.log")
+        );
     }
 }
 
@@ -205,10 +213,7 @@ void test_transcript_replay_uses_store_cursor_and_cancelled_append_is_fenced() {
     }
     fixture.drain();
     TEST_ASSERT(
-        read_text_file(
-            fixture.root / "broker-7472616e7363726970742d6f776e6572" / "session-shared.log"
-        )
-        == "data"
+        read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "shared.log") == "data"
     );
     TEST_ASSERT(fixture.store->retained_bytes_for_broker(fixture.broker->principal) == 4U);
     fixture.ownership->expire_owner(fixture.broker);
@@ -219,8 +224,7 @@ void test_transcript_replay_uses_store_cursor_and_cancelled_append_is_fenced() {
 void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() {
     TranscriptHarness fixture;
     fixture.open(3U, "persist");
-    const auto blocker =
-        fixture.root / "broker-7472616e7363726970742d6f776e6572" / "session-persist.tlv.tmp";
+    const auto blocker = fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.tlv.tmp";
     test_fs::create_directories(blocker); // deterministic even for a privileged test runner
     fixture.append(3U, 0U, "saved");
     TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
@@ -234,9 +238,7 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     const auto failure = fixture.reply(3U);
     TEST_ASSERT(failure.kind == MessageKind::Error && failure.finish);
     TEST_ASSERT(
-        read_text_file(
-            fixture.root / "broker-7472616e7363726970742d6f776e6572" / "session-persist.log"
-        )
+        read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.log")
         == "saved"
     );
     TEST_ASSERT(fixture.store->retained_bytes_for_broker(fixture.broker->principal) == 5U);
@@ -245,9 +247,7 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     fixture.append(5U, 0U, "saved");
     TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TranscriptAck);
     TEST_ASSERT(
-        read_text_file(
-            fixture.root / "broker-7472616e7363726970742d6f776e6572" / "session-persist.log"
-        )
+        read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.log")
         == "saved"
     );
     TEST_ASSERT(fixture.store->retained_bytes_for_broker(fixture.broker->principal) == 5U);
@@ -259,9 +259,8 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
         )
     );
     TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TranscriptAck);
-    const auto metadata = read_text_file(
-        fixture.root / "broker-7472616e7363726970742d6f776e6572" / "session-persist.tlv"
-    );
+    const auto metadata =
+        read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.tlv");
     TEST_ASSERT(metadata.find("sink_outage") != std::string::npos);
 }
 
@@ -433,25 +432,18 @@ void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file(
     {
         TranscriptStore store(config);
         TEST_ASSERT(store.open_session("test-broker", "append", &opened, &error));
-        const auto metadata =
-            read_text_file(root / "broker-746573742d62726f6b6572" / "session-append.tlv");
+        const auto metadata = read_text_file(root / "@746573742d62726f6b6572" / "append.tlv");
         TEST_ASSERT(store.append("test-broker", "append", 0U, "abc", &error));
         TEST_ASSERT(store.append("test-broker", "append", 3U, "def", &error));
-        TEST_ASSERT(
-            read_text_file(root / "broker-746573742d62726f6b6572" / "session-append.tlv")
-            == metadata
-        );
-        TEST_ASSERT(
-            read_text_file(root / "broker-746573742d62726f6b6572" / "session-append.log")
-            == "abcdef"
-        );
+        TEST_ASSERT(read_text_file(root / "@746573742d62726f6b6572" / "append.tlv") == metadata);
+        TEST_ASSERT(read_text_file(root / "@746573742d62726f6b6572" / "append.log") == "abcdef");
         TEST_ASSERT(store.record_gap("test-broker", "append", 6U, 10U, "sink_outage", &error));
         TEST_ASSERT(store.append("test-broker", "append", 10U, "ghij", &error));
         // A killed writer can leave only a partial UTF-8 character beyond the
         // checkpoint. Recovery discards that suffix, never acknowledged text.
         {
             std::ofstream partial(
-                (root / "broker-746573742d62726f6b6572" / "session-append.log").string().c_str(),
+                (root / "@746573742d62726f6b6572" / "append.log").string().c_str(),
                 std::ios::binary | std::ios::app
             );
             partial << "\xE2\x82";
@@ -463,19 +455,13 @@ void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file(
         TEST_ASSERT(store.offsets("test-broker", "trim", &earliest, &total, &error));
         TEST_ASSERT(earliest == 5U && total == 17U);
         TEST_ASSERT(
-            read_text_file(root / "broker-746573742d62726f6b6572" / "session-trim.log")
-            == "56789abcdefg"
+            read_text_file(root / "@746573742d62726f6b6572" / "trim.log") == "56789abcdefg"
         );
-        const auto checkpoint =
-            read_text_file(root / "broker-746573742d62726f6b6572" / "session-trim.tlv");
+        const auto checkpoint = read_text_file(root / "@746573742d62726f6b6572" / "trim.tlv");
         TEST_ASSERT(store.append("test-broker", "trim", 17U, "hij", &error));
+        TEST_ASSERT(read_text_file(root / "@746573742d62726f6b6572" / "trim.tlv") == checkpoint);
         TEST_ASSERT(
-            read_text_file(root / "broker-746573742d62726f6b6572" / "session-trim.tlv")
-            == checkpoint
-        );
-        TEST_ASSERT(
-            read_text_file(root / "broker-746573742d62726f6b6572" / "session-trim.log")
-            == "56789abcdefghij"
+            read_text_file(root / "@746573742d62726f6b6572" / "trim.log") == "56789abcdefghij"
         );
     }
     {
@@ -508,10 +494,10 @@ void test_transcript_cleanup_failure_does_not_block_other_archive_operations() {
         TEST_ASSERT(store.open_session("test-broker", "bad", &opened, &error));
         TEST_ASSERT(store.append("test-broker", "bad", 0U, "old", &error));
         TEST_ASSERT(store.seal("test-broker", "bad", test_exec::seal(3U), &error));
-        test_fs::remove_all(root / "broker-746573742d62726f6b6572" / "session-bad.tlv");
-        test_fs::create_directories(root / "broker-746573742d62726f6b6572" / "session-bad.tlv");
+        test_fs::remove_all(root / "@746573742d62726f6b6572" / "bad.tlv");
+        test_fs::create_directories(root / "@746573742d62726f6b6572" / "bad.tlv");
         test_fs::write_file_bytes(
-            root / "broker-746573742d62726f6b6572" / "session-bad.tlv" / "blocker",
+            root / "@746573742d62726f6b6572" / "bad.tlv" / "blocker",
             "cannot unlink a nonempty directory"
         );
         TEST_ASSERT(store.open_session("test-broker", "active", &opened, &error));
@@ -526,14 +512,10 @@ void test_transcript_cleanup_failure_does_not_block_other_archive_operations() {
         );
         TEST_ASSERT(text == "live");
         TEST_ASSERT(store.seal("test-broker", "good", test_exec::seal(7U), &error));
-        TEST_ASSERT(!test_fs::exists(root / "broker-746573742d62726f6b6572" / "session-good.log"));
-        TEST_ASSERT(
-            test_fs::exists(root / "broker-746573742d62726f6b6572" / "session-bad.tlv" / "blocker")
-        );
+        TEST_ASSERT(!test_fs::exists(root / "@746573742d62726f6b6572" / "good.log"));
+        TEST_ASSERT(test_fs::exists(root / "@746573742d62726f6b6572" / "bad.tlv" / "blocker"));
         TEST_ASSERT(store.seal("test-broker", "active", test_exec::seal(4U), &error));
-        TEST_ASSERT(
-            read_text_file(root / "broker-746573742d62726f6b6572" / "session-active.log") == "live"
-        );
+        TEST_ASSERT(read_text_file(root / "@746573742d62726f6b6572" / "active.log") == "live");
     }
     test_fs::remove_all(root);
 }
@@ -551,15 +533,10 @@ void test_transcript_failed_rotation_removes_its_temporary_file() {
         TEST_ASSERT(store.append("test-broker", "broken", 0U, "abcdef", &error));
         // Simulate an external truncation after the owner recorded the data. The
         // rotation creates a temporary output, then encounters a real short read.
-        test_fs::write_file_bytes(
-            root / "broker-746573742d62726f6b6572" / "session-broken.log",
-            "abc"
-        );
+        test_fs::write_file_bytes(root / "@746573742d62726f6b6572" / "broken.log", "abc");
         std::uint64_t freed = 0U;
         TEST_ASSERT(!store.rotate_for_quota("test-broker", "broken", 2U, &freed, &error));
-        TEST_ASSERT(
-            !test_fs::exists(root / "broker-746573742d62726f6b6572" / "session-broken.log.tmp")
-        );
+        TEST_ASSERT(!test_fs::exists(root / "@746573742d62726f6b6572" / "broken.log.tmp"));
     }
     test_fs::remove_all(root);
 }
@@ -580,8 +557,8 @@ void test_transcript_broker_namespaces_and_soft_quota_survive_restart() {
         TEST_ASSERT(store.open_session("broker-a", "same", &a, &error));
         TEST_ASSERT(store.open_session("broker-b", "same", &b, &error));
         TEST_ASSERT(a.path != b.path);
-        TEST_ASSERT(a.path.find("broker-62726f6b65722d61") != std::string::npos);
-        TEST_ASSERT(b.path.find("broker-62726f6b65722d62") != std::string::npos);
+        TEST_ASSERT(a.path.find("@62726f6b65722d61") != std::string::npos);
+        TEST_ASSERT(b.path.find("@62726f6b65722d62") != std::string::npos);
         a_path = a.path;
         b_path = b.path;
         TEST_ASSERT(store.append("broker-a", "same", 0U, std::string(60U, 'a'), &error));
@@ -618,7 +595,7 @@ void test_transcript_broker_namespaces_and_soft_quota_survive_restart() {
         TEST_ASSERT(reopened.total_bytes == 140U && reopened.earliest_offset == 65U);
         TEST_ASSERT(read_text_file(test_fs::path(reopened.path)).size() == 75U);
         TEST_ASSERT(store.open_session("../broker-a", "same", &reopened, &error));
-        TEST_ASSERT(reopened.path.find("broker-2e2e2f62726f6b65722d61") != std::string::npos);
+        TEST_ASSERT(reopened.path.find("@2e2e2f62726f6b65722d61") != std::string::npos);
         TEST_ASSERT(reopened.total_bytes == 0U);
     }
     test_fs::remove_all(root);
@@ -708,7 +685,145 @@ void test_transcript_flat_layout_is_rejected_without_deleting_old_output() {
     test_fs::remove_all(root);
 }
 
+void test_transcript_create_new_rejects_occupied_names_without_touching_output() {
+    const auto root = test_fs::unique_test_root("cpp-transcript-create-new");
+    test_fs::create_directories(root);
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    const std::string broker = "00000000-0000-4000-8000-0000000000a1";
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        std::string error;
+        bool exists = false;
+        const std::string id = "sess_0123456789abcdef";
+        TEST_ASSERT(store.open_session(broker, id, &opened, &error, true, &exists));
+        TEST_ASSERT(!exists);
+        TEST_ASSERT(opened.path == (root / broker / (id + ".log")).string());
+        TEST_ASSERT(!store.open_session(broker, id, &opened, &error, true, &exists));
+        TEST_ASSERT(exists); // Empty, already claimed archives still collide.
+        TEST_ASSERT(store.append(broker, id, 0U, "kept", &error));
+        TEST_ASSERT(store.open_session(broker, id, &opened, &error));
+        TEST_ASSERT(opened.total_bytes == 4U);
+        TEST_ASSERT(read_text_file(test_fs::path(opened.path)) == "kept");
+
+        const auto orphan = root / broker / "orphan.log";
+        test_fs::write_file_bytes(orphan, "unmapped");
+        TEST_ASSERT(!store.open_session(broker, "orphan", &opened, &error, true, &exists));
+        TEST_ASSERT(exists && read_text_file(orphan) == "unmapped");
+        test_fs::remove_all(orphan);
+        const auto orphan_metadata = root / broker / "orphan.tlv";
+        test_fs::write_file_bytes(orphan_metadata, "unmapped metadata");
+        TEST_ASSERT(!store.open_session(broker, "orphan", &opened, &error, true, &exists));
+        TEST_ASSERT(exists && !test_fs::exists(orphan));
+        TEST_ASSERT(read_text_file(orphan_metadata) == "unmapped metadata");
+        test_fs::remove_all(orphan_metadata);
+
+        std::atomic<unsigned> created{0U}, collisions{0U};
+        const auto create = [&]() {
+            TranscriptOpenResult value;
+            std::string failure;
+            bool occupied = false;
+            if (store.open_session(broker, "racing", &value, &failure, true, &occupied))
+                ++created;
+            else if (occupied)
+                ++collisions;
+            else
+                TEST_ASSERT(false);
+        };
+        std::thread one(create), two(create);
+        one.join();
+        two.join();
+        TEST_ASSERT(created.load() == 1U && collisions.load() == 1U);
+        // Prefix-shaped IDs remain distinct from the old layout's prefix.
+        for (const std::string id : {"x", "session-x"}) {
+            TEST_ASSERT(store.open_session(broker, id, &opened, &error, true));
+            TEST_ASSERT(store.append(broker, id, 0U, id, &error));
+        }
+    }
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        std::string error;
+        bool exists = false;
+        TEST_ASSERT(!store.open_session(broker, "racing", &opened, &error, true, &exists));
+        TEST_ASSERT(exists);
+        TEST_ASSERT(store.open_session(broker, "sess_0123456789abcdef", &opened, &error));
+        TEST_ASSERT(opened.total_bytes == 4U);
+        for (const std::string id : {"x", "session-x"}) {
+            TEST_ASSERT(store.open_session(broker, id, &opened, &error));
+            TEST_ASSERT(read_text_file(test_fs::path(opened.path)) == id);
+        }
+    }
+    test_fs::remove_all(root);
+}
+
+void test_transcript_old_paths_migrate_and_resume_a_partial_rename() {
+    const auto root = test_fs::unique_test_root("cpp-transcript-short-migration");
+    test_fs::create_directories(root);
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    const auto current = root / "@746573742d62726f6b6572";
+    const auto legacy = root / "broker-746573742d62726f6b6572";
+    std::string error;
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        for (const std::string id : {"kept", "partial"}) {
+            TEST_ASSERT(store.open_session("test-broker", id, &opened, &error));
+            TEST_ASSERT(store.append("test-broker", id, 0U, "data", &error));
+        }
+    }
+    TEST_ASSERT(path_utils::rename_path(current.string(), legacy.string()));
+    for (const std::string id : {"kept", "partial"}) {
+        TEST_ASSERT(
+            path_utils::rename_path(
+                (legacy / (id + ".tlv")).string(),
+                (legacy / ("session-" + id + ".tlv")).string()
+            )
+        );
+    }
+    TEST_ASSERT(
+        path_utils::rename_path(
+            (legacy / "kept.log").string(),
+            (legacy / "session-kept.log").string()
+        )
+    );
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(!test_fs::exists(legacy));
+        TEST_ASSERT(store.retained_bytes_for_broker("test-broker") == 8U);
+        for (const std::string id : {"kept", "partial"}) {
+            TranscriptOpenResult opened;
+            TEST_ASSERT(store.open_session("test-broker", id, &opened, &error));
+            TEST_ASSERT(opened.path == (current / (id + ".log")).string());
+            TEST_ASSERT(
+                opened.total_bytes == 4U && read_text_file(test_fs::path(opened.path)) == "data"
+            );
+            TEST_ASSERT(test_fs::exists(current / (id + ".tlv")));
+            TEST_ASSERT(!test_fs::exists(current / ("session-" + id + ".tlv")));
+        }
+    }
+    test_fs::remove_all(root);
+}
+
+void test_transcript_create_conflict_is_a_stream_error_and_resume_remains_usable() {
+    TranscriptHarness fixture;
+    fixture.open(3U, "collision", true, true);
+    fixture.open(5U, "collision", false, true);
+    const auto rejected = fixture.reply(5U);
+    TEST_ASSERT(rejected.kind == MessageKind::Error);
+    const auto error = test_wire_fixture::json(rejected.kind, rejected.body);
+    TEST_ASSERT(error["code"] == "transcript_exists" && error["kind"] == "conflict");
+    fixture.append(3U, 0U, "kept");
+    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
+    fixture.open(7U, "collision");
+}
+
 void test_mux_transcript_lifecycle() {
+    test_transcript_create_new_rejects_occupied_names_without_touching_output();
+    test_transcript_old_paths_migrate_and_resume_a_partial_rename();
+    test_transcript_create_conflict_is_a_stream_error_and_resume_remains_usable();
     test_transcript_broker_namespaces_and_soft_quota_survive_restart();
     test_transcript_broker_quota_counts_physical_bytes_and_keeps_global_cap();
     test_transcript_flat_layout_is_rejected_without_deleting_old_output();

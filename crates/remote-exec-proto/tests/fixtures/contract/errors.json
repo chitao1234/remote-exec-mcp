@@ -355,6 +355,12 @@
       "wire": "file_write_failed"
     },
     {
+      "kind": "conflict",
+      "retryable": false,
+      "variant": "TranscriptExists",
+      "wire": "transcript_exists"
+    },
+    {
       "kind": "internal",
       "retryable": false,
       "variant": "Internal",

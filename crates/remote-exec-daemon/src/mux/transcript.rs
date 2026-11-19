@@ -63,14 +63,18 @@ pub(crate) async fn serve(
         _ = cancel.cancelled() => return,
         _ = ownership.owner_expired() => return,
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
-        result = store.open_session(&session_id) => result,
+        result = async { if open.create_new { store.create_session(&session_id).await } else { store.open_session(&session_id).await } } => result,
     } {
         Ok(opened) => opened,
         Err(error) => {
             reject(
                 &mut guard,
                 &mut stream,
-                RpcErrorCode::Internal,
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    RpcErrorCode::TranscriptExists
+                } else {
+                    RpcErrorCode::Internal
+                },
                 &format!("failed to open transcript: {error}"),
             )
             .await;
@@ -393,6 +397,7 @@ mod tests {
             &mut request,
             &TranscriptOpen {
                 public_session_id: "same-session".into(),
+                create_new: false,
             },
         )
         .await

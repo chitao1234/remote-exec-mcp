@@ -102,13 +102,13 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # restart. At startup, window_bytes * max_open_sessions must fit total_bytes.
 # This output budget excludes metadata and filesystem overhead.
 #[exec_replay]
-#dir = "/var/lib/remote-exec/exec-replay"
+#dir = "/var/lib/remote-exec/replay"
 #window_bytes = 16777216
 #total_bytes = 1073741824
 
 # Agent-facing transcript store when this daemon backs the broker's local relay.
 # output_path then refers to a file on this daemon. This is separate from replay.
-# dir is a store root; broker-<hex authenticated broker ID> directories isolate files.
+# dir is a store root; readable broker UUID directories isolate <session_id>.log files.
 # Each daemon or broker process needs its own root; an in-use root is rejected.
 # Old flat session files are unsupported; select an empty root or move them out first.
 # One store maintains both max_transcript_bytes_per_broker and global total_bytes,

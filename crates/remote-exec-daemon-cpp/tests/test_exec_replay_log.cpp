@@ -16,6 +16,7 @@
 #include "exec/exec_types.h"
 #include "exec/transcript_store.h"
 #include "generated/store_layouts.h"
+#include "platform/path_utils.h"
 #include "test_exec_wire.h"
 #include "test_filesystem.h"
 
@@ -56,7 +57,7 @@ remote_exec::id_tlv::store::Record read_disk_record(
 
 void test_window_trims_and_reads_absolute_offsets() {
     const test_fs::path root = make_root("cpp-replay-window");
-    ExecReplayLog log((root / "session").string(), 8U);
+    ExecReplayLog log((root / "00000000.bin").string(), 8U);
     TEST_ASSERT(log.append("abcdefgh"));
     TEST_ASSERT(log.append("ijkl"));
 
@@ -74,12 +75,12 @@ void test_window_trims_and_reads_absolute_offsets() {
     TEST_ASSERT(tail.bytes == "ijkl");
 
     // The private replay file is circular, not the agent-facing transcript.
-    TEST_ASSERT(test_fs::read_file_bytes(root / "session" / "output.log").size() <= 11U);
+    TEST_ASSERT(test_fs::read_file_bytes(root / "00000000.bin").size() <= 11U);
 }
 
 void test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting() {
     const auto root = make_root("cpp-replay-circular");
-    ExecReplayLog log((root / "session").string(), 17U);
+    ExecReplayLog log((root / "00000000.bin").string(), 17U);
     std::string produced;
     for (unsigned i = 0U; i < 100U; ++i) {
         const std::string text = std::to_string(i) + "\xc3\xa9\xf0\x9f\x99\x82";
@@ -91,13 +92,13 @@ void test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting() {
         );
         TEST_ASSERT(snapshot.total_bytes - snapshot.earliest_offset <= 20U);
     }
-    const auto path = root / "session" / "output.log";
+    const auto path = root / "00000000.bin";
     const auto before = test_fs::read_file_bytes(path);
     TEST_ASSERT(before.size() <= 20U);
     TEST_ASSERT(log.trim_to(log.total_bytes()));
     TEST_ASSERT(log.read(0U, 100U).bytes.empty());
     TEST_ASSERT(test_fs::read_file_bytes(path) == before);
-    TEST_ASSERT(!test_fs::exists(root / "session" / "output.log.tmp"));
+    TEST_ASSERT(!test_fs::exists(root / "00000000.tmp"));
     TEST_ASSERT(log.append("after-ack"));
     TEST_ASSERT(log.read(produced.size(), 100U).bytes == "after-ack");
 }
@@ -108,7 +109,7 @@ void test_tiny_replay_windows_keep_complete_unicode_characters() {
     for (unsigned i = 0U; i < 100U; ++i)
         text += "a\xc3\xa9\xf0\x9f\x99\x82";
     for (unsigned window = 1U; window < 16U; ++window) {
-        ExecReplayLog log((root / std::to_string(window)).string(), window);
+        ExecReplayLog log((root / (std::to_string(window) + ".bin")).string(), window);
         TEST_ASSERT(log.append(text));
         const auto snapshot = log.snapshot();
         TEST_ASSERT((static_cast<unsigned char>(text[snapshot.earliest_offset]) & 0xC0U) != 0x80U);
@@ -119,18 +120,18 @@ void test_tiny_replay_windows_keep_complete_unicode_characters() {
 
 void test_large_appends_keep_a_small_private_file() {
     const auto root = make_root("cpp-replay-large-append");
-    ExecReplayLog log((root / "session").string(), 8U);
+    ExecReplayLog log((root / "00000000.bin").string(), 8U);
     for (unsigned i = 0U; i < 100U; ++i) {
         TEST_ASSERT(log.append(std::string(65536U, 'x')));
         TEST_ASSERT(log.read(0U, 100U).bytes == "xxxxxxxx");
         TEST_ASSERT(log.trim_to(log.total_bytes()));
     }
-    TEST_ASSERT(test_fs::read_file_bytes(root / "session" / "output.log").size() <= 11U);
+    TEST_ASSERT(test_fs::read_file_bytes(root / "00000000.bin").size() <= 11U);
 }
 
 void test_ack_trim_moves_the_earliest_offset() {
     const test_fs::path root = make_root("cpp-replay-ack");
-    ExecReplayLog log((root / "session").string(), 1024U);
+    ExecReplayLog log((root / "00000000.bin").string(), 1024U);
     TEST_ASSERT(log.append("hello world"));
     TEST_ASSERT(log.trim_to(6U));
 
@@ -145,7 +146,7 @@ void test_ack_trim_moves_the_earliest_offset() {
 
 void test_utf8_trim_never_splits_a_character() {
     const test_fs::path root = make_root("cpp-replay-utf8");
-    ExecReplayLog log((root / "session").string(), 2U);
+    ExecReplayLog log((root / "00000000.bin").string(), 2U);
     TEST_ASSERT(log.append("a\xc3\xa9"));
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
@@ -162,7 +163,7 @@ void test_utf8_trim_never_splits_a_character() {
 
 void test_replay_chunk_boundaries_preserve_unicode() {
     const auto root = make_root("cpp-replay-chunk-utf8");
-    ExecReplayLog log((root / "session").string(), 512U * 1024U);
+    ExecReplayLog log((root / "00000000.bin").string(), 512U * 1024U);
     const std::string text = "a\xc3\xa9\xf0\x9f\x99\x82\xe4\xb8\xadtail";
     TEST_ASSERT(log.append(text));
     for (std::size_t limit = 1U; limit <= 5U; ++limit) {
@@ -198,7 +199,7 @@ void test_replay_chunk_boundaries_preserve_unicode() {
 
 void test_finish_publishes_terminal_without_a_disk_shadow() {
     const test_fs::path root = make_root("cpp-replay-exit");
-    ExecReplayLog log((root / "session").string(), 1024U);
+    ExecReplayLog log((root / "00000000.bin").string(), 1024U);
     TEST_ASSERT(log.append("done"));
     const auto terminal = test_exec::terminal(4U, 7, 1250U);
     TEST_ASSERT(log.finish_capture());
@@ -211,13 +212,13 @@ void test_finish_publishes_terminal_without_a_disk_shadow() {
     TEST_ASSERT(!snapshot.terminal->outcome.as_exited()->as_signal());
     TEST_ASSERT(snapshot.terminal->wall_time_ms == 1250U);
 
-    TEST_ASSERT(!test_fs::exists(root / "session" / "exit.json"));
-    TEST_ASSERT(test_fs::read_file_bytes(root / "session" / "output.log") == "done");
+    TEST_ASSERT(!test_fs::exists(root / "exit.json"));
+    TEST_ASSERT(test_fs::read_file_bytes(root / "00000000.bin") == "done");
 }
 
 void test_finish_records_a_signal() {
     const test_fs::path root = make_root("cpp-replay-signal");
-    ExecReplayLog log((root / "session").string(), 1024U);
+    ExecReplayLog log((root / "00000000.bin").string(), 1024U);
     auto terminal = test_exec::terminal(0U, 137, 20U);
     terminal.outcome =
         remote_exec::wire::SourceOutcome::exited(remote_exec::wire::ProcessExit::signal(9));
@@ -228,12 +229,12 @@ void test_finish_records_a_signal() {
     TEST_ASSERT(snapshot.terminal);
     TEST_ASSERT(*snapshot.terminal->outcome.as_exited()->as_signal() == 9);
 
-    TEST_ASSERT(!test_fs::exists(root / "session" / "exit.json"));
+    TEST_ASSERT(!test_fs::exists(root / "exit.json"));
 }
 
 void test_retention_floor_blocks_ack_trim() {
     const test_fs::path root = make_root("cpp-replay-retention");
-    ExecReplayLog log((root / "session").string(), 1024U);
+    ExecReplayLog log((root / "00000000.bin").string(), 1024U);
     TEST_ASSERT(log.append("abcdefgh"));
     log.set_retention_floor(0U);
     TEST_ASSERT(log.trim_to(4U));
@@ -248,7 +249,7 @@ void test_retention_floor_blocks_ack_trim() {
 
 void test_retention_floor_does_not_block_overflow() {
     const test_fs::path root = make_root("cpp-replay-overflow");
-    ExecReplayLog log((root / "session").string(), 4U);
+    ExecReplayLog log((root / "00000000.bin").string(), 4U);
     TEST_ASSERT(log.append("abcd"));
     log.set_retention_floor(0U);
     TEST_ASSERT(log.append("efgh"));
@@ -257,32 +258,98 @@ void test_retention_floor_does_not_block_overflow() {
     TEST_ASSERT(snapshot.total_bytes == 8U);
 }
 
-void test_discard_removes_the_session_directory() {
+void test_discard_removes_only_its_capture_file() {
     const test_fs::path root = make_root("cpp-replay-discard");
     {
-        std::shared_ptr<ExecReplayLog> log(new ExecReplayLog((root / "session").string(), 16U));
+        std::shared_ptr<ExecReplayLog> log(
+            new ExecReplayLog((root / "00000000.bin").string(), 16U)
+        );
         TEST_ASSERT(log->append("temporary"));
         log->mark_discard();
     }
-    TEST_ASSERT(!test_fs::exists(root / "session"));
+    TEST_ASSERT(!test_fs::exists(root / "00000000.bin"));
+}
+
+bool fits_short_paths(const std::string& root, const std::string& path) {
+    std::string component;
+    const auto valid = [](const std::string& name) {
+        const auto dot = name.find('.');
+        return !name.empty()
+               && (dot == std::string::npos ? name.size() <= 8U
+                                            : dot > 0U && dot <= 8U && name.size() - dot - 1U <= 3U
+                                                  && name.find('.', dot + 1U) == std::string::npos);
+    };
+    for (std::size_t i = root.size(); i <= path.size(); ++i) {
+        const char byte = i == path.size() ? '/' : path[i];
+        if (byte == '/' || byte == '\\') {
+            if (!component.empty() && !valid(component))
+                return false;
+            component.clear();
+        } else {
+            component.push_back(byte);
+        }
+    }
+    return true;
 }
 
 void test_replay_root_cleans_other_instances() {
-    const test_fs::path root = make_root("cpp-replay-root");
-    test_fs::create_directories(root / "daemon" / "inst_stale" / "session");
+    const auto root = make_root("cpp-replay-root");
     ExecReplayConfig config;
     config.dir = root.string();
     config.window_bytes = 1024U;
     config.total_bytes = 4096U;
-    ExecReplayRoot replay_root(config, "daemon", "inst_current");
-    std::shared_ptr<ExecReplayLog> log = replay_root.open("session");
-    TEST_ASSERT(log->append("ok"));
+    ExecReplayRoot unrelated(config, "../escape");
+    const auto separate = unrelated.open();
+    TEST_ASSERT(separate->append("other daemon"));
+    TEST_ASSERT(fits_short_paths(root.string(), separate->path()));
+    ExecReplayRoot distinct(config, ".._escape");
+    const auto distinct_log = distinct.open();
+    TEST_ASSERT(distinct.daemon_dir() != unrelated.daemon_dir());
+    TEST_ASSERT(separate->read(0U, 100U).bytes == "other daemon");
+    const auto legacy = root / "9d2fd858-1907-477d-a284-91847613dd84";
+    const auto foreign = root / "00000000-0000-4000-8000-000000000001";
+    test_fs::create_directories(legacy / "inst_old" / "sess_old");
+    test_fs::write_file_bytes(legacy / "inst_old" / "sess_old" / "output.log", "stale");
+    test_fs::create_directories(foreign);
+    std::string stale;
+    {
+        ExecReplayRoot replay(config, "9d2fd858-1907-477d-a284-91847613dd84");
+        const auto one = replay.open();
+        TEST_ASSERT(!test_fs::exists(legacy));
+        TEST_ASSERT(test_fs::exists(foreign));
+        const auto two = replay.open();
+        TEST_ASSERT(one->path() != two->path());
+        TEST_ASSERT(fits_short_paths(root.string(), one->path()));
+        TEST_ASSERT(fits_short_paths(root.string(), two->path()));
+        TEST_ASSERT(one->append("released"));
+        TEST_ASSERT(two->append("kept"));
+        one->mark_discard();
+        TEST_ASSERT(one->discard_files());
+        TEST_ASSERT(!test_fs::exists(test_fs::path(one->path())));
+        TEST_ASSERT(two->read(0U, 100U).bytes == "kept");
+        stale = two->path();
+    }
+    ExecReplayRoot restarted(config, "9d2fd858-1907-477d-a284-91847613dd84");
+    const auto current = restarted.open();
+    TEST_ASSERT(!test_fs::exists(test_fs::path(stale)));
+    TEST_ASSERT(current->append("fresh"));
+    TEST_ASSERT(current->read(0U, 100U).bytes == "fresh");
+    TEST_ASSERT(separate->read(0U, 100U).bytes == "other daemon");
+}
 
-    TEST_ASSERT(!test_fs::exists(root / "daemon" / "inst_stale"));
-    TEST_ASSERT(
-        test_fs::read_file_bytes(root / "daemon" / "inst_current" / "session" / "output.log")
-        == "ok"
-    );
+void test_new_replay_never_truncates_an_existing_capture() {
+    const auto root = make_root("cpp-replay-exclusive");
+    const auto path = (root / "00000000.bin").string();
+    ExecReplayLog retained(path, 1024U);
+    TEST_ASSERT(retained.append("kept"));
+    bool rejected = false;
+    try {
+        ExecReplayLog conflict(path, 1024U);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    TEST_ASSERT(rejected);
+    TEST_ASSERT(retained.read(0U, 100U).bytes == "kept");
 }
 
 void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status() {
@@ -360,7 +427,7 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
         TEST_ASSERT(store.append("test-broker", "future", 8U, "END", &error));
         TEST_ASSERT(store.seal("test-broker", "future", seal, &error));
     }
-    const auto path = root / "broker-746573742d62726f6b6572" / "session-future.tlv";
+    const auto path = root / "@746573742d62726f6b6572" / "future.tlv";
     auto fields = read_disk_record(path);
     const std::vector<std::uint8_t> future{0U, 255U, 128U, 7U};
     fields.set_raw(901U, future);
@@ -421,7 +488,7 @@ void test_transcript_unknown_major_and_legacy_metadata_are_rejected() {
         std::string error;
         TEST_ASSERT(store.open_session("test-broker", "major", &opened, &error));
     }
-    const auto path = root / "broker-746573742d62726f6b6572" / "session-major.tlv";
+    const auto path = root / "@746573742d62726f6b6572" / "major.tlv";
     auto bytes = test_fs::read_file_bytes(path);
     bytes[8] = 2;
     test_fs::write_file_bytes(path, bytes);
@@ -433,7 +500,7 @@ void test_transcript_unknown_major_and_legacy_metadata_are_rejected() {
     }
     TEST_ASSERT(rejected && test_fs::read_file_bytes(path) == bytes);
     test_fs::remove_all(path);
-    const auto legacy = root / "broker-746573742d62726f6b6572" / "session-old.json";
+    const auto legacy = root / "@746573742d62726f6b6572" / "session-old.json";
     test_fs::write_file_bytes(legacy, "{}");
     rejected = false;
     try {
@@ -442,7 +509,7 @@ void test_transcript_unknown_major_and_legacy_metadata_are_rejected() {
         rejected = std::string(error.what()).find("explicit migration") != std::string::npos;
     }
     TEST_ASSERT(rejected && test_fs::read_file_bytes(legacy) == "{}");
-    TEST_ASSERT(!test_fs::exists(root / "broker-746573742d62726f6b6572" / "session-old.tlv"));
+    TEST_ASSERT(!test_fs::exists(root / "@746573742d62726f6b6572" / "old.tlv"));
 }
 
 void test_transcript_control_characters_survive_metadata_reopen() {
@@ -536,16 +603,14 @@ void test_transcript_invalid_utf8_does_not_publish_a_seal() {
     // Native directory bytes do not belong in UTF-8 metadata: the path is derived.
     TEST_ASSERT(invalid_path.open_session("test-broker", "source", &opened, &error));
     TEST_ASSERT(
-        test_fs::exists(
-            test_fs::path(config.dir) / "broker-746573742d62726f6b6572" / "session-source.tlv"
-        )
+        test_fs::exists(test_fs::path(config.dir) / "@746573742d62726f6b6572" / "source.tlv")
     );
 #endif
 }
 
 void test_replay_changes_notify_only_on_real_progress() {
     const auto root = make_root("cpp-replay-notifications");
-    ExecReplayLog log((root / "session").string(), 1024U);
+    ExecReplayLog log((root / "00000000.bin").string(), 1024U);
     unsigned changed = 0U;
     const auto subscription = log.subscribe([&changed]() { ++changed; });
     TEST_ASSERT(log.version() == 0U && changed == 0U);
@@ -561,20 +626,27 @@ void test_replay_changes_notify_only_on_real_progress() {
 
 void test_discard_requires_actual_file_removal_and_can_retry() {
     const auto root = make_root("cpp-replay-cleanup-retry");
-    const auto session = root / "session";
-    ExecReplayLog log(session.string(), 1024U);
+    const auto source = root / "source.bin";
+    const auto destination = root / "blocked.bin";
+    // Model a directory entry replaced by a nonempty directory. Adopt the
+    // actual opened backend so this failure works on Windows as well as POSIX.
+    test_fs::create_directories(destination);
+    test_fs::write_file_bytes(destination / "blocker", "keep");
+    ExecReplayLog log(
+        destination.string(),
+        1024U,
+        ScopedFile(path_utils::open_file_exclusive(source.string()))
+    );
     TEST_ASSERT(log.append("data"));
     TEST_ASSERT(log.finish_capture());
     log.publish_terminal(test_exec::terminal(4U));
-    test_fs::remove_all(session / "blocker-dir");
-    test_fs::create_directories(session / "blocker-dir");
-    test_fs::write_file_bytes(session / "blocker-dir" / "blocker", "keep");
     log.mark_discard();
     TEST_ASSERT(!log.discard_files());
-    TEST_ASSERT(test_fs::exists(session / "blocker-dir" / "blocker"));
-    test_fs::remove_all(session / "blocker-dir");
+    TEST_ASSERT(test_fs::exists(destination / "blocker"));
+    test_fs::remove_all(destination);
+    TEST_ASSERT(path_utils::rename_path(source.string(), destination.string()));
     TEST_ASSERT(log.discard_files());
-    TEST_ASSERT(!test_fs::exists(session));
+    TEST_ASSERT(!test_fs::exists(destination));
     TEST_ASSERT(log.discard_files());
 }
 
@@ -640,7 +712,7 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
     );
     // Failure to persist never publishes a seal or acknowledges it as saved.
     TEST_ASSERT(reopened.open_session("test-broker", "blocked", &opened, &error));
-    const auto temporary = root / "broker-746573742d62726f6b6572" / "session-blocked.tlv.tmp";
+    const auto temporary = root / "@746573742d62726f6b6572" / "blocked.tlv.tmp";
     test_fs::create_directories(temporary);
     test_fs::write_file_bytes(temporary / "blocker", "keep");
     TEST_ASSERT(!reopened.seal("test-broker", "blocked", test_exec::seal(0U), &error));
@@ -654,8 +726,7 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
 #ifndef _WIN32
     if (test_fs::exists(test_fs::path("/dev/full"))) {
         TEST_ASSERT(reopened.open_session("test-broker", "close-failure", &opened, &error));
-        const auto temporary =
-            root / "broker-746573742d62726f6b6572" / "session-close-failure.tlv.tmp";
+        const auto temporary = root / "@746573742d62726f6b6572" / "close-failure.tlv.tmp";
         test_fs::create_symlink(test_fs::path("/dev/full"), temporary);
         TEST_ASSERT(!reopened.seal("test-broker", "close-failure", test_exec::seal(0U), &error));
         test_fs::remove_all(temporary);
@@ -671,9 +742,9 @@ void test_failed_replay_write_does_not_publish_or_read_invalid_output() {
     if (!test_fs::exists(test_fs::path("/dev/full")))
         return;
     const auto root = make_root("cpp-replay-write-failure");
-    test_fs::create_directories(root / "session");
-    test_fs::create_symlink(test_fs::path("/dev/full"), root / "session" / "output.log");
-    ExecReplayLog log((root / "session").string(), 8U);
+    const auto path = root / "00000000.bin";
+    test_fs::create_symlink(test_fs::path("/dev/full"), path);
+    ExecReplayLog log(path.string(), 8U, ScopedFile(path_utils::open_file(path.string(), "w+b")));
     TEST_ASSERT(!log.append("unwritten"));
     TEST_ASSERT(log.total_bytes() == 0U);
     TEST_ASSERT(log.read(0U, 100U).bytes.empty());
@@ -697,7 +768,7 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
     }));
     TEST_ASSERT(entered_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     TEST_ASSERT(pool.post([]() {})); // Fill the worker queue as well.
-    const auto output = std::make_shared<ExecReplayLog>((root / "session").string(), 1024U);
+    const auto output = std::make_shared<ExecReplayLog>((root / "00000000.bin").string(), 1024U);
     output->configure_io(&loop, &pool);
     std::atomic<unsigned> completed(0U);
     std::thread owner([&loop]() { loop.run(); });
@@ -766,7 +837,8 @@ int main() {
     test_finish_records_a_signal();
     test_retention_floor_blocks_ack_trim();
     test_retention_floor_does_not_block_overflow();
-    test_discard_removes_the_session_directory();
+    test_discard_removes_only_its_capture_file();
     test_replay_root_cleans_other_instances();
+    test_new_replay_never_truncates_an_existing_capture();
     return 0;
 }

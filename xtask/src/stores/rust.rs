@@ -7,9 +7,22 @@ pub(super) fn render(schema: &Schema) -> String {
     );
     for store in schema.store.values() {
         writeln!(out, "pub mod {} {{", store.module).unwrap();
-        out.push_str(
-            "use std::io;\nuse crate::id_tlv::{store::{self, Record}, value::{self, Binary}};\n",
-        );
+        out.push_str("use std::io;\nuse crate::id_tlv::store::{self, Record};\n");
+        let nested = store
+            .records
+            .iter()
+            .flat_map(|record| &record.fields)
+            .any(|field| field.ty.ends_with("[]"));
+        let raw = store
+            .records
+            .iter()
+            .flat_map(|record| &record.fields)
+            .any(|field| field.preserve_raw);
+        if nested {
+            out.push_str("use crate::id_tlv::value::{self, Binary};\n");
+        } else if raw {
+            out.push_str("use crate::id_tlv::value::Binary;\n");
+        }
         if !store.enums.is_empty() {
             out.push_str("use crate::id_tlv::value::{Value, CodecError};\n");
         }

@@ -211,7 +211,9 @@ bool check_handshake_vectors(const std::string& dir) {
                 return false;
             if (name == "invalid_previous_major"
                 && error
-                       != "unsupported protocol major: received 3, expected "
+                       != "unsupported protocol major: received "
+                              + std::to_string(remote_exec::contract::kProtocolMajor - 1U)
+                              + ", expected "
                               + std::to_string(remote_exec::contract::kProtocolMajor))
                 return false;
             if (name == "invalid_range"

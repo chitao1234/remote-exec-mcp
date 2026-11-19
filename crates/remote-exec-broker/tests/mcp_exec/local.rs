@@ -178,6 +178,16 @@ async fn exec_output_is_archived_and_reports_offsets() {
         .as_str()
         .expect("transcript path")
         .to_string();
+    assert_eq!(session_id.len(), 21);
+    assert_eq!(
+        std::path::Path::new(&output_path)
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        session_id,
+        "the transcript filename must match its public session ID"
+    );
     assert!(
         std::path::Path::new(&output_path).exists(),
         "transcript should exist at {output_path}"

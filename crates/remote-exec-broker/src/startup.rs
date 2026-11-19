@@ -398,16 +398,9 @@ mod tests {
                 let store = opening.unwrap();
                 let opened = store.open_session("same-session").await.unwrap();
                 store.append("same-session", 0, text).await.unwrap();
-                assert!(opened.path.starts_with(archive_root));
-                let owner_dir = opened
-                    .path
-                    .parent()
-                    .unwrap()
-                    .file_name()
-                    .unwrap()
-                    .to_str()
-                    .unwrap();
-                assert!(owner_dir.starts_with("broker-"), "{owner_dir}");
+                assert!(opened.path.starts_with(&archive_root));
+                assert_eq!(opened.path.parent().unwrap(), archive_root);
+                assert_eq!(opened.path.file_name().unwrap(), "same-session.log");
                 paths.push(opened.path);
                 states.push(state);
             }

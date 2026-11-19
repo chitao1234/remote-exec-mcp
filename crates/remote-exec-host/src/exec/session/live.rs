@@ -218,12 +218,12 @@ impl LiveSession {
         self.output.clone()
     }
 
-    /// Directory holding this session's replay log.
-    pub fn replay_dir(&self) -> &std::path::Path {
-        self.output.session_dir()
+    /// Private circular replay file owned by this session.
+    pub fn replay_path(&self) -> &std::path::Path {
+        self.output.replay_path()
     }
 
-    /// Remove this session's replay directory once it is no longer needed.
+    /// Remove this session's replay file once it is no longer needed.
     pub async fn discard_capture(&mut self) {
         if let Err(error) = self.output.cleanup().await {
             tracing::error!(%error, "failed to discard unstored exec replay capture");

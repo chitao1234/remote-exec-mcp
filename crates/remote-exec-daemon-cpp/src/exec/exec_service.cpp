@@ -249,8 +249,7 @@ ExecService::ExecService(
 )
     : request_(request), target_(target), daemon_instance_id_(instance),
       stdin_write_timeout_ms_(stdin_timeout), max_open_sessions_(max_sessions),
-      allow_exec_(enabled), session_loop_(loop), pool_(pool),
-      replay_root_(replay, replay_id, instance),
+      allow_exec_(enabled), session_loop_(loop), pool_(pool), replay_root_(replay, replay_id),
       owner_capacity_(max_owner_sessions ? max_owner_sessions : max_sessions), cancelled_(false) {
 }
 ExecService::~ExecService() {
@@ -582,7 +581,7 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(ExecStartRequestSpec spe
     // installs it in the source registry.
     std::string().swap(spec.cmd);
     try {
-        session->output = replay_root_.open(session->id);
+        session->output = replay_root_.open();
         session->output->configure_io(session_loop_, pool_);
         session->started_at_ms = platform::monotonic_ms();
         session->output_fd = session->process->output_fd();

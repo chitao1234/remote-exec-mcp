@@ -188,8 +188,7 @@ mod tests {
     #[tokio::test]
     async fn truncated_replay_emits_a_terminal_error_and_stops_capture() {
         let root = tempfile::tempdir().unwrap();
-        let log =
-            ReplayLog::open_blocking(root.path(), "daemon", "instance", "session", 1024).unwrap();
+        let log = ReplayLog::create_blocking(&root.path().join("00000000.bin"), 1024).unwrap();
         let (sender, receiver) = channel(64);
         let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
         let mut changes = output.subscribe();
@@ -210,7 +209,7 @@ mod tests {
         );
         std::fs::OpenOptions::new()
             .write(true)
-            .open(output.session_dir().join("output.log"))
+            .open(output.replay_path())
             .unwrap()
             .set_len(0)
             .unwrap();
@@ -236,8 +235,7 @@ mod tests {
     #[tokio::test]
     async fn tail_replays_then_streams_until_exit() {
         let root = tempfile::tempdir().unwrap();
-        let log =
-            ReplayLog::open_blocking(root.path(), "daemon", "instance", "session", 1024).unwrap();
+        let log = ReplayLog::create_blocking(&root.path().join("00000000.bin"), 1024).unwrap();
         let (sender, receiver) = channel(64);
         let output = start_output_pump(
             receiver,
@@ -285,14 +283,8 @@ mod tests {
     #[tokio::test]
     async fn tail_streams_small_live_output_then_drains_a_large_unicode_backlog() {
         let root = tempfile::tempdir().unwrap();
-        let log = ReplayLog::open_blocking(
-            root.path(),
-            "daemon",
-            "instance",
-            "session",
-            8 * 1024 * 1024,
-        )
-        .unwrap();
+        let log =
+            ReplayLog::create_blocking(&root.path().join("00000000.bin"), 8 * 1024 * 1024).unwrap();
         let (sender, receiver) = channel(super::super::output_pump::CAPTURE_QUEUE_CHUNKS);
         let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
         let mut tail = output.tail(output.attach().unwrap(), 0);
@@ -362,8 +354,7 @@ mod tests {
     #[tokio::test]
     async fn tail_reports_a_late_gap() {
         let root = tempfile::tempdir().unwrap();
-        let log =
-            ReplayLog::open_blocking(root.path(), "daemon", "instance", "session", 4).unwrap();
+        let log = ReplayLog::create_blocking(&root.path().join("00000000.bin"), 4).unwrap();
         let (sender, receiver) = channel(64);
         let output = start_output_pump(
             receiver,
@@ -392,8 +383,7 @@ mod tests {
     #[tokio::test]
     async fn reattachment_reports_only_the_range_missing_from_its_cursor() {
         let root = tempfile::tempdir().unwrap();
-        let log =
-            ReplayLog::open_blocking(root.path(), "daemon", "instance", "session", 4).unwrap();
+        let log = ReplayLog::create_blocking(&root.path().join("00000000.bin"), 4).unwrap();
         let (sender, receiver) = channel(64);
         let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
         sender.send("abcdefgh".into()).await.unwrap();

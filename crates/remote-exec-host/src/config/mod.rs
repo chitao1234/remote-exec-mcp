@@ -68,8 +68,8 @@ impl ExecReplayConfig {
 
 fn default_exec_replay_dir() -> PathBuf {
     state_root()
-        .map(|root| root.join("exec-replay"))
-        .unwrap_or_else(|| std::env::temp_dir().join("remote-exec").join("exec-replay"))
+        .map(|root| root.join("replay"))
+        .unwrap_or_else(|| std::env::temp_dir().join("remote-exec").join("replay"))
 }
 
 #[derive(Deserialize)]

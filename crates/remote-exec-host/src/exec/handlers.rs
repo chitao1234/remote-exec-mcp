@@ -46,7 +46,6 @@ pub async fn exec_start_prepared_local_for_owner(
         state.windows_pty_backend_override,
         &prepared.process_environment,
         &state.replay_root,
-        &daemon_session_id,
     )
     .map_err(internal_error)?;
     let creation = session.output_handle().creation_interest();

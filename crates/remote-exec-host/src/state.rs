@@ -357,7 +357,6 @@ pub fn build_runtime_state(config: HostRuntimeConfig) -> anyhow::Result<HostRunt
     let replay_root = crate::exec::replay_root::ReplayRoot::new(
         config.exec_replay.clone(),
         config.daemon_id.clone(),
-        daemon_instance_id.clone(),
     );
 
     Ok(HostRuntimeState {

@@ -185,6 +185,7 @@ async fn list_targets_reports_version_checked_port_forward_support_for_real_cpp_
         "list_targets_reports_version_checked_port_forward_support_for_real_cpp_daemon",
         async {
             let fixture = CppDaemonBrokerFixture::spawn().await;
+            fixture.wait_for_metadata().await;
             let result = fixture
                 .client
                 .call_tool("list_targets", &serde_json::json!({}))
@@ -1255,6 +1256,7 @@ async fn real_cpp_daemon_releases_listener_after_broker_crash() {
 async fn cpp_forward_capability_and_tcp_smoke() {
     within(Duration::from_secs(60), "cpp_forward_capability_and_tcp_smoke", async {
         let fixture = CppDaemonBrokerFixture::spawn().await;
+        fixture.wait_for_metadata().await;
 
         let target_info = fixture
             .client

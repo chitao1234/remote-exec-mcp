@@ -144,7 +144,6 @@ async fn fixture_session(
         backend,
         &environment,
         &super::spawn::test_replay_root(),
-        &crate::ids::new_exec_session_id(),
     )
     .unwrap()
 }

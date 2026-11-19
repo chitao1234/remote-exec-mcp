@@ -306,7 +306,7 @@ struct Inner {
     state: watch::Sender<OutputState>,
     exit: watch::Sender<Option<SessionExit>>,
     replay: Mutex<ReplayLog>,
-    session_dir: PathBuf,
+    replay_path: PathBuf,
     started_at: Instant,
     attachments: AtomicUsize,
     creation_interests: AtomicUsize,
@@ -413,7 +413,7 @@ impl SessionOutput {
             earliest_offset: replay.earliest_offset(),
             terminal: None,
         };
-        let session_dir = replay.session_dir().to_path_buf();
+        let replay_path = replay.path().to_path_buf();
         let (state, _) = watch::channel(initial);
         let (exit, _) = watch::channel(None);
         let workers = process
@@ -425,7 +425,7 @@ impl SessionOutput {
                 state,
                 exit,
                 replay: Mutex::new(replay),
-                session_dir,
+                replay_path,
                 started_at: Instant::now(),
                 attachments: AtomicUsize::new(0),
                 creation_interests: AtomicUsize::new(0),
@@ -693,8 +693,8 @@ impl SessionOutput {
         self.inner.started_at.elapsed().as_millis() as u64
     }
 
-    pub fn session_dir(&self) -> &Path {
-        &self.inner.session_dir
+    pub fn replay_path(&self) -> &Path {
+        &self.inner.replay_path
     }
 
     /// Keep the replay log alive until the returned guard is dropped.
@@ -817,7 +817,7 @@ impl SessionOutput {
 
         self.inner.discard_requested.store(true, Ordering::SeqCst);
         self.wait_detached().await;
-        self.inner.replay.lock().await.remove_session_dir().await
+        self.inner.replay.lock().await.remove_file().await
     }
 }
 
@@ -1112,7 +1112,7 @@ mod tests {
             .replay
             .lock()
             .await
-            .remove_session_dir()
+            .remove_file()
             .await
             .unwrap();
         sender
@@ -1153,7 +1153,7 @@ mod tests {
             .replay
             .lock()
             .await
-            .remove_session_dir()
+            .remove_file()
             .await
             .unwrap();
         output.report_exit(super::SessionExit::Exited(0));
@@ -1166,7 +1166,7 @@ mod tests {
         output.cleanup().await.unwrap();
     }
     fn replay(root: &std::path::Path, window_bytes: u64) -> ReplayLog {
-        ReplayLog::open_blocking(root, "daemon", "instance", "session", window_bytes).unwrap()
+        ReplayLog::create_blocking(&root.join("00000000.bin"), window_bytes).unwrap()
     }
 
     async fn wait_finished(output: &super::SessionOutput) {
@@ -1204,10 +1204,7 @@ mod tests {
         assert_eq!(state.total_bytes, 4);
         assert_eq!(output.read(0, 64).await.unwrap().text.as_bytes(), b"red\n");
         assert_eq!(state.exit_code(), Some(0));
-        assert_eq!(
-            std::fs::read(root.path().join("daemon/instance/session/output.log")).unwrap()[..4],
-            *b"red\n"
-        );
+        assert_eq!(std::fs::read(output.replay_path()).unwrap()[..4], *b"red\n");
     }
 
     #[tokio::test]
@@ -1255,7 +1252,7 @@ mod tests {
         wait_finished(&output).await;
 
         let attachment = output.attach().expect("attach before cleanup");
-        let dir = output.session_dir().to_path_buf();
+        let dir = output.replay_path().to_path_buf();
         let cleanup_output = output.clone();
         let cleanup = tokio::spawn(async move { cleanup_output.cleanup().await });
         while !output

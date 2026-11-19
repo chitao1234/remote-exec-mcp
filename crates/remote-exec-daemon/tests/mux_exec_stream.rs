@@ -372,7 +372,6 @@ async fn abandon_joins_reader_while_escaped_descendant_keeps_the_pipe_open() {
     let fixture =
         spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, "max_open_sessions = 1\n").await;
     let mux = fixture.connect_mux().await;
-    let daemon_id = mux.welcome.metadata.daemon_id.clone();
     let (mut stream, response) = provisional(&mux, support::exec::ESCAPED_PIPE_WRITER, false).await;
     accept_start(&mut stream).await;
     let escaped = support::exec::TestBackgroundProcess::observe(&mut stream).await;
@@ -382,6 +381,7 @@ async fn abandon_joins_reader_while_escaped_descendant_keeps_the_pipe_open() {
             .await
             .is_err()
     );
+    let replay_path = source_file(&fixture);
     drop(stream);
     tokio::time::timeout(
         Duration::from_secs(3),
@@ -394,7 +394,7 @@ async fn abandon_joins_reader_while_escaped_descendant_keeps_the_pipe_open() {
     .await
     .expect("Abandon must wake and join the actual output reader");
     escaped.assert_alive();
-    assert!(!source_dir(&fixture, &daemon_id, &response).exists());
+    assert!(!replay_path.exists());
     gone(&mux, &response.daemon_session_id).await;
     let (mut next, _) = provisional(&mux, "printf reclaimed", false).await;
     accept_start(&mut next).await;
@@ -416,19 +416,10 @@ async fn shutdown_joins_reader_while_escaped_descendant_keeps_the_pipe_open() {
 }
 
 #[cfg(unix)]
-fn source_dir(
-    fixture: &support::fixture::DaemonFixture,
-    daemon_id: &str,
-    response: &ExecControlResponse,
-) -> std::path::PathBuf {
-    fixture
-        .workdir
-        .parent()
-        .unwrap()
-        .join("exec-replay")
-        .join(daemon_id)
-        .join(&response.daemon_instance_id)
-        .join(&response.daemon_session_id)
+fn source_file(fixture: &support::fixture::DaemonFixture) -> std::path::PathBuf {
+    remote_exec_test_support::replay::only_file(
+        &fixture.workdir.parent().unwrap().join("exec-replay"),
+    )
 }
 
 #[tokio::test]
@@ -836,12 +827,11 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
     )
     .await;
     let mux = support::mux_client::connect(fixture.addr, "broker-delete").await;
-    let daemon_id = mux.welcome.metadata.daemon_id.clone();
     let response = start_detached(&mux, "printf retained", false).await;
     let mut output = attach(&mux, &response.daemon_session_id, 0).await;
     let (_, exit) = collect_to_exit(&mut output).await;
-    let path = source_dir(&fixture, &daemon_id, &response);
-    let fault = support::DirectoryCleanupFault::new(&path);
+    let path = source_file(&fixture);
+    let fault = support::FileCleanupFault::new(&path);
     let mut first = mux
         .write_request(
             MessageKind::ExecRelease,
@@ -907,15 +897,14 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
 async fn replay_read_failure_after_terminal_keeps_the_committed_process_result() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-read-failure").await;
-    let daemon_id = mux.welcome.metadata.daemon_id.clone();
     let response = start_detached(&mux, "printf retained; exit 23", false).await;
     let mut output = attach(&mux, &response.daemon_session_id, 0).await;
     let (_, exit) = collect_to_exit(&mut output).await;
     assert_eq!(exit.code, 23);
-    let path = source_dir(&fixture, &daemon_id, &response);
+    let path = source_file(&fixture);
     std::fs::OpenOptions::new()
         .write(true)
-        .open(path.join("output.log"))
+        .open(&path)
         .unwrap()
         .set_len(0)
         .unwrap();

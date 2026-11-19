@@ -705,7 +705,12 @@ impl BrokerState {
         let state = self.owned_worker_state();
         self.run_owned_work(async move {
             state
-                .start_exec_command_owned(target, request, startup_cancel)
+                .start_exec_command_owned(
+                    target,
+                    request,
+                    startup_cancel,
+                    remote_exec_host::ids::new_public_session_id,
+                )
                 .await
         })
         .await
@@ -716,6 +721,7 @@ impl BrokerState {
         target_name: String,
         request: ExecStartRequest,
         startup_cancel: tokio_util::sync::CancellationToken,
+        mut new_session_id: impl FnMut() -> String + Send,
     ) -> anyhow::Result<StartedExecStream> {
         let _setup = self.begin_non_resumable_operation();
         anyhow::ensure!(
@@ -742,7 +748,7 @@ impl BrokerState {
             .context("exec transcripts are disabled")?;
         let mut record = SessionRecord {
             persistent_fields: Default::default(),
-            session_id: remote_exec_host::ids::new_public_session_id(),
+            session_id: new_session_id(),
             target: target_name.clone(),
             daemon_id: info.daemon_id.clone(),
             daemon_session_id: String::new(),
@@ -758,17 +764,39 @@ impl BrokerState {
                 endpoint = self.transcript_endpoint_for(target.deadline()) => endpoint?,
             },
         };
-        // Prepare the sink before creating a process. A local disk/path failure
-        // cannot leave a daemon session with no mapping or transcript owner.
-        let transcript = tokio::select! {
-            biased;
-            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-            transcript = tokio::time::timeout_at(target.deadline(), self.view_transcript_for(&record)) => transcript.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript endpoint setup timed out"))??,
-        };
-        let view = tokio::select! {
-            biased;
-            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-            result = tokio::time::timeout_at(target.deadline(), transcripts.open_view(&record,self.sessions.clone(),transcript)) => result.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript setup timed out"))??,
+        // Claim the actual archive before creating a process or evicting a
+        // live mapping. History can outlive that mapping, so its owner must
+        // distinguish new creation from reopening an earlier command.
+        let view = loop {
+            anyhow::ensure!(
+                !startup_cancel.is_cancelled(),
+                "exec creation was cancelled"
+            );
+            if self.sessions.get(&record.session_id).await.is_some() {
+                record.session_id = new_session_id();
+                continue;
+            }
+            let transcript = tokio::select! {
+                biased;
+                _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+                transcript = tokio::time::timeout_at(target.deadline(), self.view_transcript_for(&record)) => transcript.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript endpoint setup timed out"))??,
+            };
+            let created = tokio::select! {
+                biased;
+                _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+                result = tokio::time::timeout_at(target.deadline(), transcripts.create_view(&record, self.sessions.clone(), transcript)) => result.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript setup timed out"))?,
+            };
+            match created {
+                Ok(view) => break view,
+                Err(error)
+                    if error.downcast_ref::<Error>().is_some_and(|error| {
+                        error.code.as_str() == RpcErrorCode::TranscriptExists.wire_value()
+                    }) =>
+                {
+                    record.session_id = new_session_id();
+                }
+                Err(error) => return Err(error),
+            }
         };
         let unpublished_view = view.clone();
         let result = async {
@@ -1192,6 +1220,70 @@ mod recovery_tests {
     use crate::config::BrokerConfig;
     use crate::exec_transcripts::ExecViewStatus;
     use crate::session_store::TranscriptEndpoint;
+
+    #[tokio::test]
+    async fn new_exec_retries_a_retained_archive_name_before_starting_a_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
+            "exec_output":{"dir":dir.path().join("transcripts")},
+            "local": {"default_workdir":dir.path(), "allow_login_shell":false, "pty":"none"}
+        })).unwrap();
+        let state = crate::build_state(config.into_validated().unwrap())
+            .await
+            .unwrap();
+        let store = state
+            .exec_transcripts
+            .as_ref()
+            .unwrap()
+            .local_store()
+            .await
+            .unwrap();
+        let occupied = "sess_0123456789abcdef";
+        let old = store.create_session(occupied).await.unwrap();
+        store
+            .append(occupied, 0, b"previous command")
+            .await
+            .unwrap();
+        let available = "sess_fedcba9876543210";
+        let mut ids = [occupied, available].into_iter();
+        let started = state
+            .start_exec_command_owned(
+                "local".into(),
+                remote_exec_proto::rpc::ExecStartRequest {
+                    cmd: if cfg!(windows) {
+                        "echo fresh"
+                    } else {
+                        "printf fresh"
+                    }
+                    .into(),
+                    workdir: None,
+                    shell: None,
+                    tty: false,
+                    login: Some(false),
+                },
+                tokio_util::sync::CancellationToken::new(),
+                || {
+                    ids.next()
+                        .expect("a collision must retry before spawning")
+                        .to_string()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(started.public_session_id, available);
+        assert!(state.sessions.get(occupied).await.is_none());
+        assert!(state.sessions.get(available).await.is_some());
+        assert_eq!(std::fs::read(old.path).unwrap(), b"previous command");
+        started
+            .view
+            .wait_until_finished(std::time::Duration::from_secs(5))
+            .await;
+        let fetch = started.view.prepare_fetch(Some(100)).await.unwrap();
+        assert!(fetch.fetch().text.contains("fresh"));
+        fetch.accept();
+        state.shutdown_connections().await;
+    }
 
     #[tokio::test]
     async fn cancelled_waiter_retains_rotation_guard_until_owned_cleanup_finishes() {

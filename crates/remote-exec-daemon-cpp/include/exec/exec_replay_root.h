@@ -8,30 +8,26 @@
 #include "exec/exec_replay_log.h"
 #include "platform/basic_mutex.h"
 
-// Per-daemon root for session replay logs:
-// <dir>/<daemon>/<instance>/<session>/output.log.
-// The first exec session prepares the root and removes instance directories
-// left by earlier daemon runs.
+// Full daemon identities select disjoint directories using 8.3 components.
+// One short directory owns a process run; numbered .bin files belong to the
+// individual capture owners. Replay is never restored after a daemon restart.
 class ExecReplayRoot {
 public:
-    ExecReplayRoot(
-        const ExecReplayConfig& config,
-        const std::string& daemon_id,
-        const std::string& instance_id
-    );
+    ExecReplayRoot(const ExecReplayConfig& config, const std::string& daemon_id);
 
-    std::shared_ptr<ExecReplayLog> open(const std::string& session_id);
+    std::shared_ptr<ExecReplayLog> open();
 
     const ExecReplayConfig& config() const { return config_; }
     const std::string& daemon_dir() const { return daemon_dir_; }
-    const std::string& instance_id() const { return instance_id_; }
 
 private:
     void prepare();
+    void cleanup_legacy();
 
     ExecReplayConfig config_;
+    std::string daemon_id_;
     std::string daemon_dir_;
-    std::string instance_id_;
+    std::string run_dir_;
+    std::uint64_t next_file_;
     BasicMutex mutex_;
-    bool prepared_;
 };

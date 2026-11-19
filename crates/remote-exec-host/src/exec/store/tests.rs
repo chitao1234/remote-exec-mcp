@@ -67,14 +67,15 @@ async fn replay_cleanup_failure_keeps_the_real_source_slot_reserved() {
     store.insert_for_test("cleanup-fault".into(), session).await;
     assert!(output.wait_finished(Duration::from_secs(3)).await);
     output.join_capture().await;
-    let path = output.session_dir().to_path_buf();
+    let path = output.replay_path().to_path_buf();
     let saved = path.with_extension("saved");
     std::fs::rename(&path, &saved).unwrap();
-    std::fs::write(&path, b"not a directory").unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("blocker"), b"hold file cleanup").unwrap();
     assert!(store.retire_if_finished("cleanup-fault").await.is_err());
     assert!(store.output("cleanup-fault").await.is_some());
     assert!(store.reserve_slot("test").await.is_err());
-    std::fs::remove_file(&path).unwrap();
+    std::fs::remove_dir_all(&path).unwrap();
     std::fs::rename(&saved, &path).unwrap();
     assert!(
         store
@@ -329,12 +330,15 @@ async fn limit_rejection_discards_the_new_replay_capture() {
         .await;
 
     let rejected = spawn_pipe_session(&sleep_script(2));
-    let replay_dir = rejected.replay_dir().to_path_buf();
-    assert!(replay_dir.exists());
+    let replay_path = rejected.replay_path().to_path_buf();
+    assert!(replay_path.exists());
 
     let result = store.insert("session-2".to_string(), rejected).await;
     assert!(matches!(result, Err(super::SessionLimitReached)));
-    assert!(!replay_dir.exists(), "rejected session kept its replay dir");
+    assert!(
+        !replay_path.exists(),
+        "rejected session kept its replay dir"
+    );
 }
 
 #[tokio::test]
@@ -488,7 +492,7 @@ async fn source_owner_eviction_stops_capture_and_unacked_attachments_before_rele
         reservation,
     );
     let output = store.output("expired").await.unwrap();
-    let replay = output.session_dir().to_path_buf();
+    let replay = output.replay_path().to_path_buf();
     let mut tail = output.tail(output.attach().unwrap(), 0);
     let attached = tokio::spawn(async move { while tail.recv().await.is_some() {} });
     assert_eq!(store.ids_for_owner("owner-record").await, vec!["expired"]);

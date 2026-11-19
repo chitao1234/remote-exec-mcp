@@ -4055,12 +4055,23 @@ bool decode(const Json& value, TranscriptOpen* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("create_new");
+        if (it != value.end()) {
+            if (!decode_bool(*it, &out->create_new, "TranscriptOpen.create_new", error)) {
+                return false;
+            }
+        } else {
+            out->create_new = {};
+        }
+    }
     return true;
 }
 
 Json encode(const TranscriptOpen& value) {
     Json out = Json::object();
     out["public_session_id"] = value.public_session_id;
+    out["create_new"] = value.create_new;
     return out;
 }
 

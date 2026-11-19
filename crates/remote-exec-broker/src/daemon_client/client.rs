@@ -225,6 +225,7 @@ impl DaemonClient {
     pub(crate) async fn open_transcript_sink(
         &self,
         public_session_id: &str,
+        create_new: bool,
     ) -> Result<
         Option<(
             remote_exec_mux::MuxStream,
@@ -234,7 +235,8 @@ impl DaemonClient {
     > {
         let link = self.rpc_link()?;
         if link.supports_transcript_sink() {
-            link.open_transcript_sink(public_session_id).await
+            link.open_transcript_sink(public_session_id, create_new)
+                .await
         } else {
             Ok(None)
         }

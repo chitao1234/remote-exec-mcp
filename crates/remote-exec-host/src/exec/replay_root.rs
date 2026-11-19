@@ -1,14 +1,15 @@
-//! Per-daemon root for session replay logs.
+//! Per-daemon ownership of private replay files.
 //!
-//! Layout: `<dir>/<daemon>/<instance>/<session>/output.log`. The first exec
-//! session of a process initializes the root and removes instance directories
-//! left by earlier daemon runs, so stale sessions never accumulate.
+//! Every generated component below the configured root fits 8.3. A full daemon
+//! identity selects a directory, an exclusively created short directory owns
+//! this run, and short numbered files belong to individual capture owners.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::config::ExecReplayConfig;
 
-use super::replay_log::{ReplayLog, cleanup_other_instances_blocking};
+use super::replay_log::ReplayLog;
 
 #[derive(Clone)]
 pub(crate) struct ReplayRoot {
@@ -17,89 +18,154 @@ pub(crate) struct ReplayRoot {
 
 struct Inner {
     config: ExecReplayConfig,
-    daemon_dir: String,
-    instance_id: String,
-    prepared: Mutex<bool>,
+    daemon_id: String,
+    run: Mutex<Option<Run>>,
+}
+
+struct Run {
+    path: PathBuf,
+    next_file: u64,
 }
 
 impl ReplayRoot {
-    pub(crate) fn new(config: ExecReplayConfig, daemon_id: String, instance_id: String) -> Self {
+    pub(crate) fn new(config: ExecReplayConfig, daemon_id: String) -> Self {
         Self {
             inner: Arc::new(Inner {
+                daemon_id,
                 config,
-                daemon_dir: sanitize_component(&daemon_id),
-                instance_id,
-                prepared: Mutex::new(false),
+                run: Mutex::new(None),
             }),
         }
     }
 
-    pub(crate) fn open(&self, session_id: &str) -> std::io::Result<ReplayLog> {
-        self.prepare()?;
-        ReplayLog::open_blocking(
-            &self.inner.config.dir,
-            &self.inner.daemon_dir,
-            &self.inner.instance_id,
-            session_id,
-            self.inner.config.window_bytes,
-        )
+    pub(crate) fn open(&self) -> std::io::Result<ReplayLog> {
+        let mut run = self.inner.run.lock().unwrap_or_else(|p| p.into_inner());
+        if run.is_none() {
+            *run = Some(self.prepare()?);
+        }
+        let run = run.as_mut().expect("prepared replay run");
+        while run.next_file <= u64::from(u32::MAX) {
+            let path = run.path.join(format!("{:08x}.bin", run.next_file));
+            run.next_file += 1;
+            match ReplayLog::create_blocking(&path, self.inner.config.window_bytes) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => return result,
+            }
+        }
+        Err(std::io::Error::other("replay file namespace is exhausted"))
     }
 
-    fn prepare(&self) -> std::io::Result<()> {
-        let mut prepared = self
-            .inner
-            .prepared
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if *prepared {
+    fn cleanup_legacy(&self) -> std::io::Result<()> {
+        // Only canonical UUIDs have an unambiguous old directory spelling.
+        // Do not reproduce the legacy sanitizer's aliases for arbitrary names.
+        if !uuid::Uuid::parse_str(&self.inner.daemon_id)
+            .is_ok_and(|id| id.to_string() == self.inner.daemon_id)
+        {
             return Ok(());
         }
-        let daemon_dir = self.inner.config.dir.join(&self.inner.daemon_dir);
+        let mut roots = vec![self.inner.config.dir.clone()];
+        let default = ExecReplayConfig::default().dir;
+        if self.inner.config.dir == default {
+            if let Some(parent) = default.parent() {
+                roots.push(parent.join("exec-replay"));
+            }
+        }
+        for root in roots {
+            let old = root.join(&self.inner.daemon_id);
+            match std::fs::symlink_metadata(&old) {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                    std::fs::remove_dir_all(old)?;
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare(&self) -> std::io::Result<Run> {
+        self.cleanup_legacy()?;
+        let daemon_dir = daemon_directory(&self.inner.config.dir, &self.inner.daemon_id);
         std::fs::create_dir_all(&daemon_dir)?;
         restrict_to_owner(&daemon_dir);
-        cleanup_other_instances_blocking(
-            &self.inner.config.dir,
-            &self.inner.daemon_dir,
-            &self.inner.instance_id,
-        )?;
-        *prepared = true;
-        Ok(())
+        // The process-lifetime daemon owner serializes restarts. Directory
+        // creation still claims this run exclusively instead of truncating a
+        // previous run merely because a short candidate name happened to match.
+        let start = uuid::Uuid::new_v4().as_u128() as u32;
+        let mut slot = start;
+        let path = loop {
+            let path = daemon_dir.join(format!("{slot:08x}"));
+            match std::fs::create_dir(&path) {
+                Ok(()) => break path,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    slot = slot.wrapping_add(1);
+                    if slot == start {
+                        return Err(std::io::Error::other("replay run namespace is exhausted"));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        restrict_to_owner(&path);
+        for item in std::fs::read_dir(&daemon_dir)? {
+            let item = item?;
+            let current = item.file_name().to_string_lossy().eq_ignore_ascii_case(
+                path.file_name()
+                    .expect("run directory name")
+                    .to_str()
+                    .expect("hexadecimal run name"),
+            );
+            if !current && item.file_type()?.is_dir() {
+                std::fs::remove_dir_all(item.path())?;
+            }
+        }
+        Ok(Run { path, next_file: 0 })
     }
 }
 
-#[cfg(unix)]
-pub(super) fn restrict_to_owner(path: &std::path::Path) {
-    use std::os::unix::fs::PermissionsExt;
+/// UUIDs retain all 128 identity bits. The raw-string branch is injective too:
+/// its terminal directory keeps one identity from being another's ancestor.
+fn daemon_directory(root: &Path, daemon_id: &str) -> PathBuf {
+    let canonical = uuid::Uuid::parse_str(daemon_id)
+        .ok()
+        .filter(|id| id.to_string() == daemon_id);
+    let mut path;
+    let encoded;
+    if let Some(id) = canonical {
+        path = root.join("u");
+        encoded = id.simple().to_string();
+    } else {
+        use std::fmt::Write;
+        path = root.join("x");
+        let mut raw = String::with_capacity(daemon_id.len() * 2);
+        for byte in daemon_id.as_bytes() {
+            write!(&mut raw, "{byte:02x}").expect("String write");
+        }
+        encoded = raw;
+    }
+    for chunk in encoded.as_bytes().chunks(8) {
+        path.push(std::str::from_utf8(chunk).expect("hexadecimal component"));
+    }
+    if canonical.is_none() {
+        path.push("r");
+    }
+    path
+}
 
+#[cfg(unix)]
+pub(super) fn restrict_to_owner(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
 }
 
 #[cfg(not(unix))]
-pub(super) fn restrict_to_owner(_path: &std::path::Path) {}
-
-fn sanitize_component(value: &str) -> String {
-    let sanitized: String = value
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
-        "daemon".to_string()
-    } else {
-        sanitized
-    }
-}
+pub(super) fn restrict_to_owner(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {
+    use super::{ReplayRoot, daemon_directory};
     use crate::config::ExecReplayConfig;
-
-    use super::{ReplayRoot, sanitize_component};
 
     fn config(root: &std::path::Path) -> ExecReplayConfig {
         ExecReplayConfig {
@@ -110,29 +176,83 @@ mod tests {
     }
 
     #[test]
-    fn daemon_names_are_sanitized_for_the_filesystem() {
-        assert_eq!(sanitize_component("builder-a"), "builder-a");
-        assert_eq!(sanitize_component("../escape"), ".._escape");
-        assert_eq!(sanitize_component(""), "daemon");
-        assert_eq!(sanitize_component(".."), "daemon");
+    fn generated_paths_fit_8_3_and_preserve_identity() {
+        let root = tempfile::tempdir().unwrap();
+        for id in [
+            "9d2fd858-1907-477d-a284-91847613dd84",
+            "../escape",
+            ".._escape",
+            "abcd",
+            "abcde",
+            "",
+            "é",
+        ] {
+            let replay = ReplayRoot::new(config(root.path()), id.to_string());
+            let log = replay.open().unwrap();
+            for component in log.path().strip_prefix(root.path()).unwrap().components() {
+                let name = component.as_os_str().to_str().unwrap();
+                let mut parts = name.split('.');
+                let stem = parts.next().unwrap();
+                assert!(!stem.is_empty() && stem.len() <= 8, "{name}");
+                assert!(stem.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+                if let Some(extension) = parts.next() {
+                    assert!(!extension.is_empty() && extension.len() <= 3, "{name}");
+                }
+                assert!(parts.next().is_none(), "{name}");
+            }
+        }
+        assert_ne!(
+            daemon_directory(root.path(), "../escape"),
+            daemon_directory(root.path(), ".._escape"),
+        );
+        let short = daemon_directory(root.path(), "abcd");
+        let long = daemon_directory(root.path(), "abcde");
+        assert!(!long.starts_with(short));
     }
 
     #[test]
-    fn open_removes_stale_instance_directories() {
+    fn legacy_cleanup_is_limited_to_the_exact_uuid_owner() {
         let root = tempfile::tempdir().unwrap();
-        let stale = root.path().join("daemon/inst_stale/sess_one");
-        std::fs::create_dir_all(&stale).unwrap();
-        let replay = ReplayRoot::new(
-            config(root.path()),
-            "daemon".to_string(),
-            "inst_current".to_string(),
-        );
-        replay.open("sess_new").unwrap();
-        assert!(!root.path().join("daemon/inst_stale").exists());
-        assert!(
-            root.path()
-                .join("daemon/inst_current/sess_new/output.log")
-                .exists()
-        );
+        let id = "9d2fd858-1907-477d-a284-91847613dd84";
+        let old = root.path().join(id).join("inst_old/sess_old");
+        let other = root.path().join("00000000-0000-4000-8000-000000000001");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("output.log"), b"stale").unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        ReplayRoot::new(config(root.path()), id.into())
+            .open()
+            .unwrap();
+        assert!(!root.path().join(id).exists());
+        assert!(other.exists());
+        let ambiguous = root.path().join(".._escape");
+        std::fs::create_dir_all(&ambiguous).unwrap();
+        ReplayRoot::new(config(root.path()), "../escape".into())
+            .open()
+            .unwrap();
+        assert!(ambiguous.exists());
+    }
+
+    #[tokio::test]
+    async fn cleanup_releases_one_file_and_restart_only_cleans_its_daemon() {
+        let root = tempfile::tempdir().unwrap();
+        let first = ReplayRoot::new(config(root.path()), "daemon-a".into());
+        let other = ReplayRoot::new(config(root.path()), "daemon-b".into());
+        let mut one = first.open().unwrap();
+        let mut two = first.open().unwrap();
+        let mut separate = other.open().unwrap();
+        two.append("kept").await.unwrap();
+        separate.append("other daemon").await.unwrap();
+        let one_path = one.path().to_path_buf();
+        one.remove_file().await.unwrap();
+        assert!(!one_path.exists());
+        assert_eq!(two.read(0, 100).await.unwrap().text, "kept");
+        let old = two.path().to_path_buf();
+        drop(two);
+        drop(first);
+        let restarted = ReplayRoot::new(config(root.path()), "daemon-a".into());
+        let new = restarted.open().unwrap();
+        assert!(!old.exists());
+        assert!(new.path().exists());
+        assert_eq!(separate.read(0, 100).await.unwrap().text, "other daemon");
     }
 }

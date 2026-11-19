@@ -13,7 +13,14 @@ pub fn new_exec_session_id() -> String {
 }
 
 pub fn new_public_session_id() -> String {
-    new_id("sess")
+    let uuid = uuid::Uuid::new_v4();
+    let bytes = uuid.as_bytes();
+    // UUID bytes 6 and 8 contain fixed version/variant bits. Select eight
+    // untouched bytes so the compact public ID keeps 64 random bits.
+    let random = u64::from_be_bytes([
+        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[10], bytes[11],
+    ]);
+    format!("sess_{random:016x}")
 }
 
 pub fn new_forward_id() -> ForwardId {
@@ -34,16 +41,17 @@ mod tests {
 #[cfg(test)]
 mod format_tests {
     #[test]
-    fn public_session_ids_are_37_byte_lowercase_uuid4_keys() {
+    fn public_session_ids_are_21_byte_lowercase_hex_keys() {
         let id = super::new_public_session_id();
-        assert_eq!(id.len(), 37);
+        assert_eq!(id.len(), 21);
         assert!(id.starts_with("sess_"));
-        let uuid = &id[5..];
+        let random = &id[5..];
         assert!(
-            uuid.chars()
+            random
+                .chars()
                 .all(|ch| ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase())
         );
-        assert_eq!(uuid::Uuid::parse_str(uuid).unwrap().get_version_num(), 4);
+        u64::from_str_radix(random, 16).unwrap();
     }
 
     #[test]

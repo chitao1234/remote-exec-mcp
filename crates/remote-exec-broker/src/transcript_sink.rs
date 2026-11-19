@@ -61,6 +61,7 @@ impl PendingTranscriptAppend {
 
 enum SinkRequest {
     Open {
+        create_new: bool,
         reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
     },
     Append {
@@ -129,8 +130,17 @@ impl RemoteTranscriptSink {
         })?
     }
 
+    #[cfg(test)]
     pub(crate) async fn open(&self) -> anyhow::Result<TranscriptLocation> {
-        self.request(|reply| SinkRequest::Open { reply }).await
+        self.open_with_mode(false).await
+    }
+
+    pub(crate) async fn open_with_mode(
+        &self,
+        create_new: bool,
+    ) -> anyhow::Result<TranscriptLocation> {
+        self.request(|reply| SinkRequest::Open { create_new, reply })
+            .await
     }
 
     pub(crate) async fn append(
@@ -210,8 +220,12 @@ async fn run(
         None => requests.recv().await,
     } {
         match request {
-            SinkRequest::Open { mut reply } => {
-                let result = serve_request(&mut reply, ensure_open(&mut manager)).await;
+            SinkRequest::Open {
+                create_new,
+                mut reply,
+            } => {
+                let result =
+                    serve_request(&mut reply, open_with_mode(&mut manager, create_new)).await;
                 manager.complete(reply, result);
             }
             request @ SinkRequest::Append { .. } => {
@@ -377,12 +391,19 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
 }
 
 async fn ensure_open(manager: &mut Manager) -> anyhow::Result<TranscriptLocation> {
+    open_with_mode(manager, false).await
+}
+
+async fn open_with_mode(
+    manager: &mut Manager,
+    create_new: bool,
+) -> anyhow::Result<TranscriptLocation> {
     if let Some(location) = &manager.location {
         return Ok(location.clone());
     }
     let opened = manager
         .backend
-        .open_transcript_sink(&manager.public_session_id)
+        .open_transcript_sink(&manager.public_session_id, create_new)
         .await
         .map_err(crate::daemon_client::DaemonClientError::into_anyhow)?
         .ok_or_else(|| anyhow::anyhow!("local endpoint does not support transcript sinks"))?;

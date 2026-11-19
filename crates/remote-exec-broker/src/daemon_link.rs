@@ -647,6 +647,7 @@ impl DaemonLink {
     pub(crate) async fn open_transcript_sink(
         &self,
         public_session_id: &str,
+        create_new: bool,
     ) -> Result<Option<(MuxStream, TranscriptOpenResult)>, DaemonClientError> {
         let minor = self.protocol_minor;
         if !self.supports_transcript_sink() {
@@ -665,6 +666,7 @@ impl DaemonLink {
             &mut stream,
             &TranscriptOpen {
                 public_session_id: public_session_id.to_string(),
+                create_new,
             },
         )
         .await

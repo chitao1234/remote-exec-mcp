@@ -257,6 +257,7 @@ impl std::fmt::Display for TranscriptKey {
 
 struct TranscriptRoot {
     _directory_lock: crate::state_lock::StateLock,
+    single_broker: Option<String>,
     config: TranscriptConfig,
     // Lock order: look up/clone an Archive, release the catalog, then acquire
     // its operation mutex. Never hold two archive mutexes or catalog + archive.
@@ -281,6 +282,24 @@ impl TranscriptStore {
         config: TranscriptConfig,
         max_bytes_per_broker: u64,
     ) -> std::io::Result<Self> {
+        Self::open_root(config, max_bytes_per_broker, None).await
+    }
+
+    /// A broker owns this root directly; its identity is bound once in owner.tlv.
+    pub async fn open_for_broker(
+        config: TranscriptConfig,
+        broker_id: &str,
+    ) -> std::io::Result<Self> {
+        validate_broker_id(broker_id)?;
+        let root = Self::open_root(config, u64::MAX, Some(broker_id.to_string())).await?;
+        root.for_broker(broker_id)
+    }
+
+    async fn open_root(
+        config: TranscriptConfig,
+        max_bytes_per_broker: u64,
+        single_broker: Option<String>,
+    ) -> std::io::Result<Self> {
         config
             .validate()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
@@ -304,6 +323,7 @@ impl TranscriptStore {
             owner_total: owner_total.clone(),
             root: Arc::new(TranscriptRoot {
                 _directory_lock: directory_lock,
+                single_broker,
                 config,
                 entries: Mutex::new(HashMap::new()),
                 owners: std::sync::Mutex::new(HashMap::from([(String::new(), owner_total)])),
@@ -323,10 +343,16 @@ impl TranscriptStore {
     }
 
     pub fn for_broker(&self, broker_id: &str) -> std::io::Result<Self> {
-        if broker_id.is_empty() || broker_id.len() > 120 {
+        validate_broker_id(broker_id)?;
+        if self
+            .root
+            .single_broker
+            .as_deref()
+            .is_some_and(|owner| owner != broker_id)
+        {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "transcript broker ID must contain 1 to 120 UTF-8 bytes",
+                std::io::ErrorKind::PermissionDenied,
+                "transcript root belongs to another broker",
             ));
         }
         Ok(Self {
@@ -363,9 +389,20 @@ impl TranscriptStore {
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "unknown transcript"))
     }
 
-    async fn archive(&self, id: &str) -> Arc<Archive> {
+    fn directory(&self) -> PathBuf {
+        if self.root.single_broker.is_some() {
+            self.root.config.dir.clone()
+        } else {
+            broker_directory(&self.root.config.dir, &self.broker_id)
+        }
+    }
+
+    async fn archive(&self, id: &str, create_new: bool) -> std::io::Result<Arc<Archive>> {
         let mut entries = self.root.entries.lock().await;
-        entries
+        if create_new && entries.contains_key(&self.key(id)) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        Ok(entries
             .entry(self.key(id))
             .or_insert_with(|| {
                 self.root
@@ -375,8 +412,7 @@ impl TranscriptStore {
                 Arc::new(Archive::new(
                     Entry {
                         id: id.to_string(),
-                        path: broker_directory(&self.root.config.dir, &self.broker_id)
-                            .join(format!("session-{id}.log")),
+                        path: self.directory().join(format!("{id}.log")),
                         total_bytes: 0,
                         earliest_offset: 0,
                         seal: None,
@@ -394,13 +430,14 @@ impl TranscriptStore {
                     self.owner_total.clone(),
                 ))
             })
-            .clone()
+            .clone())
     }
 
     async fn ensure_open(
         &self,
         archive: Arc<Archive>,
         mut entry: tokio::sync::OwnedMutexGuard<Entry>,
+        create_new: bool,
     ) -> std::io::Result<tokio::sync::OwnedMutexGuard<Entry>> {
         if entry.removed {
             return Err(std::io::Error::new(
@@ -412,7 +449,8 @@ impl TranscriptStore {
         if entry.output.is_none() && entry.seal.is_none() {
             tokio::fs::create_dir_all(entry.path.parent().expect("broker directory")).await?;
             let file = tokio::fs::OpenOptions::new()
-                .create(true)
+                .create(!create_new)
+                .create_new(create_new)
                 .read(true)
                 .append(true)
                 .open(&entry.path)
@@ -436,12 +474,33 @@ impl TranscriptStore {
 
     pub async fn open_session(&self, id: &str) -> std::io::Result<TranscriptOpenResult> {
         validate_session_id(id)?;
-        let archive = self.archive(id).await;
+        let archive = self.archive(id, false).await?;
         let mut entry = archive.operation.clone().lock_owned().await;
         entry.last_touched_ms = now_ms();
         entry.checkpoint_pending = true;
-        let entry = self.ensure_open(archive, entry).await?;
+        let entry = self.ensure_open(archive, entry, false).await?;
         Ok(open_result(&entry))
+    }
+
+    /// Reserve an unused name before a process is created. Recovery uses
+    /// open_session; it must never make an existing archive a new command.
+    pub async fn create_session(&self, id: &str) -> std::io::Result<TranscriptOpenResult> {
+        validate_session_id(id)?;
+        let path = self.directory().join(format!("{id}.log"));
+        if tokio::fs::try_exists(&record_metadata_path(&path)).await? {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let archive = self.archive(id, true).await?;
+        let entry = archive.operation.clone().lock_owned().await;
+        match self.ensure_open(archive.clone(), entry, true).await {
+            Ok(entry) => Ok(open_result(&entry)),
+            Err(error) => {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    self.remove_from_catalog(&self.key(id), &archive).await;
+                }
+                Err(error)
+            }
+        }
     }
 
     pub async fn append(
@@ -450,12 +509,12 @@ impl TranscriptStore {
         from_offset: u64,
         bytes: &[u8],
     ) -> std::io::Result<TranscriptAppendResult> {
-        let archive = self.archive(id).await;
+        let archive = self.archive(id, false).await?;
         let mut rotations = Vec::new();
         let through_offset;
         {
             let entry = archive.operation.clone().lock_owned().await;
-            let mut entry = self.ensure_open(archive.clone(), entry).await?;
+            let mut entry = self.ensure_open(archive.clone(), entry, false).await?;
             if entry.seal.is_some() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -1073,32 +1132,14 @@ impl TranscriptStore {
     }
 
     async fn load_existing(&self) -> std::io::Result<()> {
-        let mut root = tokio::fs::read_dir(&self.root.config.dir).await?;
-        while let Some(item) = root.next_entry().await? {
-            let name = item.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.starts_with("session-")
-                && matches!(
-                    item.path().extension().and_then(|e| e.to_str()),
-                    Some("log" | "tlv" | "json")
-                )
-            {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "legacy flat transcript layout is unsupported; move old records out of exec_output.dir or select an empty directory",
-                ));
-            }
-            if !name.starts_with("broker-") {
-                continue;
-            }
-            let broker_id = decode_broker_directory(name)?;
-            if !item.file_type().await?.is_dir() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "transcript broker entry is not a directory",
-                ));
-            }
-            self.load_broker_directory(&item.path(), &broker_id).await?;
+        let root = self.root.clone();
+        let scopes = tokio::task::spawn_blocking(move || {
+            prepare_layout(&root.config.dir, root.single_broker.as_deref())
+        })
+        .await
+        .map_err(std::io::Error::other)??;
+        for (directory, broker_id) in scopes {
+            self.load_broker_directory(&directory, &broker_id).await?;
         }
         Ok(())
     }
@@ -1126,7 +1167,8 @@ impl TranscriptStore {
                     ),
                 ));
             }
-            if extension != Some("tlv") {
+            if extension != Some("tlv") || path.file_name().is_some_and(|name| name == "owner.tlv")
+            {
                 continue;
             }
             let read_path = path.clone();
@@ -1204,11 +1246,7 @@ impl TranscriptStore {
         let mut dir = tokio::fs::read_dir(broker_dir).await?;
         while let Some(file) = dir.next_entry().await? {
             let name = file.file_name();
-            let Some(id) = name
-                .to_str()
-                .and_then(|name| name.strip_prefix("session-"))
-                .and_then(|name| name.strip_suffix(".log"))
-            else {
+            let Some(id) = name.to_str().and_then(|name| name.strip_suffix(".log")) else {
                 continue;
             };
             let key = TranscriptKey {
@@ -1431,7 +1469,7 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
         })
         .collect();
     Ok(Entry {
-        path: dir.join(format!("session-{}.log", record.id)),
+        path: dir.join(format!("{}.log", record.id)),
         id: record.id,
         total_bytes: record.total_bytes,
         earliest_offset: record.earliest_offset,
@@ -1555,11 +1593,149 @@ fn record_metadata_path(path: &Path) -> PathBuf {
 
 #[cfg(test)]
 fn metadata_path(dir: &Path, id: &str) -> PathBuf {
-    broker_directory(dir, "").join(format!("session-{id}.tlv"))
+    broker_directory(dir, "").join(format!("{id}.tlv"))
+}
+
+fn invalid_layout(message: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message.into())
+}
+
+// Transitional rename-only migration. Keeping the old metadata filename until
+// its payload has moved makes an interrupted rename discoverable on next open.
+fn migrate_session_names(directory: &Path) -> std::io::Result<()> {
+    for file in std::fs::read_dir(directory)? {
+        let file = file?;
+        let path = file.path();
+        let name = file.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("session-") || path.extension().is_none_or(|ext| ext != "tlv") {
+            continue;
+        }
+        let (_, record) = layout::Root::decode_file(&store::read_file(&path)?)?;
+        validate_session_id(&record.id)?;
+        if name != format!("session-{}.tlv", record.id) {
+            // A new session ID is allowed to begin with the old prefix.
+            if name == format!("{}.tlv", record.id) {
+                continue;
+            }
+            return Err(invalid_layout(
+                "legacy transcript metadata filename does not match its ID",
+            ));
+        }
+        for extension in ["log", "log.tmp", "tlv.tmp", "tlv"] {
+            let source = directory.join(format!("session-{}.{}", record.id, extension));
+            let destination = directory.join(format!("{}.{}", record.id, extension));
+            if source.try_exists()? {
+                if destination.try_exists()? {
+                    return Err(invalid_layout(
+                        "duplicate transcript files during layout migration",
+                    ));
+                }
+                std::fs::rename(source, destination)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn prepare_layout(
+    root: &Path,
+    single_broker: Option<&str>,
+) -> std::io::Result<Vec<(PathBuf, String)>> {
+    use remote_exec_proto::generated::store_layouts::transcript_owner as owner_layout;
+    let owner_path = root.join("owner.tlv");
+    if owner_path.try_exists()? {
+        let (_, owner) = owner_layout::Root::decode_file(&store::read_file(&owner_path)?)?;
+        if single_broker != Some(owner.broker_id.as_str()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "transcript root belongs to another broker or store mode",
+            ));
+        }
+    }
+    let mut scopes = Vec::new();
+    for item in std::fs::read_dir(root)? {
+        let item = item?;
+        let name = item.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !item.file_type()?.is_dir()
+            && single_broker.is_none()
+            && item
+                .path()
+                .extension()
+                .is_some_and(|ext| matches!(ext.to_str(), Some("log" | "tlv" | "json")))
+        {
+            return Err(invalid_layout(
+                "legacy flat transcript layout is unsupported in a shared store",
+            ));
+        }
+        let is_scope = name.starts_with("broker-")
+            || name.starts_with('@')
+            || uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name);
+        if !is_scope {
+            continue;
+        }
+        if !item.file_type()?.is_dir() {
+            return Err(invalid_layout("transcript broker entry is not a directory"));
+        }
+        let broker_id = decode_broker_directory(name)?;
+        if single_broker.is_some_and(|owner| owner != broker_id) {
+            return Err(invalid_layout(
+                "broker transcript root contains another broker's archives",
+            ));
+        }
+        scopes.push((item.path(), broker_id));
+    }
+    if let Some(broker_id) = single_broker {
+        if !owner_path.try_exists()? {
+            let bytes = owner_layout::RootRef {
+                broker_id: &broker_id.to_string(),
+                persistent_fields: &Record::default(),
+            }
+            .encode_file(owner_layout::CURRENT_MINOR)?;
+            crate::state_lock::write_atomic(&owner_path, &bytes)?;
+        }
+        for (directory, _) in scopes {
+            migrate_session_names(&directory)?;
+            for file in std::fs::read_dir(&directory)? {
+                let file = file?;
+                let destination = root.join(file.file_name());
+                if destination.try_exists()? {
+                    return Err(invalid_layout(
+                        "duplicate transcript during broker layout migration",
+                    ));
+                }
+                std::fs::rename(file.path(), destination)?;
+            }
+            std::fs::remove_dir(directory)?;
+        }
+        migrate_session_names(root)?;
+        return Ok(vec![(root.to_path_buf(), broker_id.to_string())]);
+    }
+    let mut migrated = Vec::new();
+    for (directory, broker_id) in scopes {
+        let destination = broker_directory(root, &broker_id);
+        if directory != destination {
+            if destination.try_exists()? {
+                return Err(invalid_layout("duplicate transcript broker directories"));
+            }
+            std::fs::rename(directory, &destination)?;
+        }
+        migrate_session_names(&destination)?;
+        migrated.push((destination, broker_id));
+    }
+    Ok(migrated)
 }
 
 fn broker_directory(root: &Path, broker_id: &str) -> PathBuf {
-    let mut name = String::from("broker-");
+    if uuid::Uuid::parse_str(broker_id).is_ok_and(|id| id.to_string() == broker_id) {
+        return root.join(broker_id);
+    }
+    let mut name = String::from("@");
     use std::fmt::Write;
     for byte in broker_id.as_bytes() {
         write!(&mut name, "{byte:02x}").expect("String write");
@@ -1568,7 +1744,18 @@ fn broker_directory(root: &Path, broker_id: &str) -> PathBuf {
 }
 
 fn decode_broker_directory(name: &str) -> std::io::Result<String> {
-    let hex = name.strip_prefix("broker-").unwrap_or("");
+    if uuid::Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name) {
+        return Ok(name.to_string());
+    }
+    let hex = name
+        .strip_prefix("broker-")
+        .or_else(|| name.strip_prefix('@'))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid transcript broker directory",
+            )
+        })?;
     let invalid = || {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1588,6 +1775,16 @@ fn decode_broker_directory(name: &str) -> std::io::Result<String> {
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
         .collect();
     String::from_utf8(bytes.map_err(|_| invalid())?).map_err(|_| invalid())
+}
+
+fn validate_broker_id(broker_id: &str) -> std::io::Result<()> {
+    if broker_id.is_empty() || broker_id.len() > 120 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "transcript broker ID must contain 1 to 120 UTF-8 bytes",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_session_id(id: &str) -> std::io::Result<()> {
@@ -1617,6 +1814,106 @@ mod tests {
     use super::{TranscriptConfig, TranscriptGapReason, TranscriptStore};
     use remote_exec_proto::generated::store_layouts::rust_transcript as layout;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn dedicated_broker_root_is_flat_bound_and_migrates_legacy_paths() {
+        let root = tempfile::tempdir().unwrap();
+        let config = TranscriptConfig {
+            dir: root.path().to_path_buf(),
+            ..Default::default()
+        };
+        let id = "sess_0123456789abcdef0123456789abcdef";
+        let legacy_directory = root.path().join("broker-62726f6b65722d61");
+        {
+            let shared = TranscriptStore::open(config.clone()).await.unwrap();
+            let scoped = shared.for_broker("broker-a").unwrap();
+            scoped.open_session(id).await.unwrap();
+            scoped.append(id, 0, b"saved").await.unwrap();
+        }
+        let directory = super::broker_directory(root.path(), "broker-a");
+        std::fs::rename(&directory, &legacy_directory).unwrap();
+        for extension in ["log", "tlv"] {
+            std::fs::rename(
+                legacy_directory.join(format!("{id}.{extension}")),
+                legacy_directory.join(format!("session-{id}.{extension}")),
+            )
+            .unwrap();
+        }
+        // Reproduce an interruption between the old payload and metadata renames.
+        std::fs::rename(
+            legacy_directory.join(format!("session-{id}.log")),
+            legacy_directory.join(format!("{id}.log")),
+        )
+        .unwrap();
+        {
+            let dedicated = TranscriptStore::open_for_broker(config.clone(), "broker-a")
+                .await
+                .unwrap();
+            assert_eq!(
+                dedicated.open_session(id).await.unwrap().path,
+                root.path().join(format!("{id}.log"))
+            );
+            assert_eq!(dedicated.read(id, 0, 100).await.unwrap(), b"saved");
+            assert!(root.path().join("owner.tlv").exists());
+            assert!(!legacy_directory.exists());
+            assert!(dedicated.for_broker("broker-b").is_err());
+        }
+        assert!(
+            TranscriptStore::open_for_broker(config.clone(), "broker-b")
+                .await
+                .is_err()
+        );
+        assert!(TranscriptStore::open(config.clone()).await.is_err());
+        let dedicated = TranscriptStore::open_for_broker(config, "broker-a")
+            .await
+            .unwrap();
+        assert_eq!(dedicated.read(id, 0, 100).await.unwrap(), b"saved");
+    }
+
+    #[tokio::test]
+    async fn exclusive_creation_rejects_empty_populated_and_orphan_archives() {
+        let root = tempfile::tempdir().unwrap();
+        let config = TranscriptConfig {
+            dir: root.path().to_path_buf(),
+            ..Default::default()
+        };
+        {
+            let store = TranscriptStore::open_for_broker(config.clone(), "broker-a")
+                .await
+                .unwrap();
+            let (one, two) =
+                tokio::join!(store.create_session("same"), store.create_session("same"));
+            assert_eq!(usize::from(one.is_ok()) + usize::from(two.is_ok()), 1);
+            assert_eq!(
+                one.err().or_else(|| two.err()).unwrap().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            store.append("same", 0, b"kept").await.unwrap();
+            assert_eq!(
+                store.create_session("same").await.unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(store.read("same", 0, 100).await.unwrap(), b"kept");
+            std::fs::write(root.path().join("orphan.log"), b"foreign").unwrap();
+            assert_eq!(
+                store.create_session("orphan").await.unwrap_err().kind(),
+                std::io::ErrorKind::AlreadyExists
+            );
+            assert_eq!(
+                std::fs::read(root.path().join("orphan.log")).unwrap(),
+                b"foreign"
+            );
+            std::fs::remove_file(root.path().join("orphan.log")).unwrap();
+        }
+        let store = TranscriptStore::open_for_broker(config, "broker-a")
+            .await
+            .unwrap();
+        assert_eq!(
+            store.create_session("same").await.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(store.open_session("same").await.unwrap().received_offset, 4);
+    }
 
     #[tokio::test]
     async fn a_store_root_has_one_lifetime_owner_but_scopes_share_it() {
@@ -1681,7 +1978,7 @@ mod tests {
             let a_path = a.open_session("same-session").await.unwrap().path;
             let b_path = b.open_session("same-session").await.unwrap().path;
             assert_ne!(a_path, b_path);
-            assert!(a_path.starts_with(root.path().join("broker-62726f6b65722d61")));
+            assert!(a_path.starts_with(root.path().join("@62726f6b65722d61")));
             assert!(b_path.starts_with(root.path()));
             a.append("same-session", 0, b"12345678").await.unwrap();
             a.record_gap("same-session", 8, 108, TranscriptGapReason::SinkOutage)
@@ -2289,7 +2586,7 @@ mod tests {
         let entries = store.entries().await;
         assert_eq!(entries[0].total_bytes, 11);
         assert_eq!(store.read("s1", 6, 16).await.unwrap(), b"world");
-        assert_eq!(opened.path.file_name().unwrap(), "session-s1.log");
+        assert_eq!(opened.path.file_name().unwrap(), "s1.log");
     }
 
     #[tokio::test]

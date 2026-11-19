@@ -82,9 +82,11 @@ disable_structured_content = true
 # In local relay mode the selected daemon's exec_output store is used instead.
 # A relay opens this local store only when restoring older broker-host archives.
 # dir defaults to state_dir/transcripts; an explicit dir remains the store root.
-# Output files live in broker-<hex broker ID> subdirectories of that root.
+# Output files are named <session_id>.log directly under that root.
+# The root is bound to this broker identity.
 # Each running broker/daemon needs its own store root; an in-use root is rejected.
-# Old flat session files are unsupported; select an empty root or move them out first.
+# Existing TLV archives are renamed to the shorter layout on first open.
+# Legacy JSON archives require explicit migration.
 # Retention is independent of durable session mappings; ttl accepts e.g. "24h".
 # Byte quotas are soft thresholds: an append may cross them before bulk cleanup.
 # Output stays one text file; per-session pressure trims an older prefix once,
@@ -154,7 +156,7 @@ disable_structured_content = true
 # Replay does not survive broker restart. At startup, window_bytes * 64 must fit
 # total_bytes. This output budget excludes metadata and filesystem overhead.
 #[local.exec_replay]
-#dir = "/var/lib/remote-exec/exec-replay"
+#dir = "/var/lib/remote-exec/replay"
 #window_bytes = 16777216
 #total_bytes = 1073741824
 

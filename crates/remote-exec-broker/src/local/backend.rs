@@ -290,7 +290,7 @@ mod tests {
         .await
         .unwrap();
         let output = retained_state.session_output(&session_id).await.unwrap();
-        let replay = output.session_dir().to_path_buf();
+        let replay = output.replay_path().to_path_buf();
         assert!(!output.state().finished());
         assert!(output.attachment_count() > 0);
         assert!(replay.exists());

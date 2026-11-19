@@ -88,10 +88,9 @@ fn spawn_compiled_winpty_session(
     cwd: &Path,
     environment: &ProcessEnvironment,
     replay_root: &ReplayRoot,
-    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
     let replay = replay_root
-        .open(session_id)
+        .open()
         .map_err(|error| anyhow::anyhow!("failed to open exec replay log: {error}"))?;
     let spawned =
         super::super::winpty::spawn_winpty(cmd, cwd, winpty_environment_block(environment))?;
@@ -115,9 +114,8 @@ fn spawn_compiled_winpty_session(
     cwd: &Path,
     environment: &ProcessEnvironment,
     replay_root: &ReplayRoot,
-    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
-    let _ = (cmd, cwd, environment, replay_root, session_id);
+    let _ = (cmd, cwd, environment, replay_root);
     bail!("{}", winpty_feature_disabled_message())
 }
 
@@ -156,16 +154,15 @@ pub(super) fn spawn_tty_session(
     windows_pty_backend_override: Option<WindowsPtyBackendOverride>,
     environment: &ProcessEnvironment,
     replay_root: &ReplayRoot,
-    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
     match select_pty_backend_with_override(
         windows_pty_backend_override,
         portable_pty_probe,
         compiled_winpty_probe,
     ) {
-        Some(PtyBackend::PortablePty) => spawn_pty(cmd, cwd, environment, replay_root, session_id),
+        Some(PtyBackend::PortablePty) => spawn_pty(cmd, cwd, environment, replay_root),
         Some(PtyBackend::Winpty) => {
-            spawn_compiled_winpty_session(cmd, cwd, environment, replay_root, session_id)
+            spawn_compiled_winpty_session(cmd, cwd, environment, replay_root)
         }
         None => bail!("tty is not supported on this host"),
     }
@@ -324,19 +321,15 @@ async fn smoke_test_windows_backend(
             dir: std::env::temp_dir().join("remote-exec-pty-debug"),
             ..Default::default()
         },
-        "pty-debug".to_string(),
-        crate::ids::new_instance_id(),
+        uuid::Uuid::new_v4().to_string(),
     );
-    let session_id = crate::ids::new_exec_session_id();
     match backend {
-        PtyBackend::PortablePty => {
-            match spawn_pty(cmd, cwd, environment, &replay_root, &session_id) {
-                Ok(session) => summarize_windows_backend_session(session, backend).await,
-                Err(err) => format!("{} smoke test: spawn failed: {err}", backend.debug_name()),
-            }
-        }
+        PtyBackend::PortablePty => match spawn_pty(cmd, cwd, environment, &replay_root) {
+            Ok(session) => summarize_windows_backend_session(session, backend).await,
+            Err(err) => format!("{} smoke test: spawn failed: {err}", backend.debug_name()),
+        },
         PtyBackend::Winpty => {
-            match spawn_compiled_winpty_session(cmd, cwd, environment, &replay_root, &session_id) {
+            match spawn_compiled_winpty_session(cmd, cwd, environment, &replay_root) {
                 Ok(session) => summarize_windows_backend_session(session, backend).await,
                 Err(err) => format!("{} smoke test: spawn failed: {err}", backend.debug_name()),
             }
@@ -407,7 +400,6 @@ mod tests {
             &std::env::current_dir().unwrap(),
             &ProcessEnvironment::capture_current(),
             &super::super::spawn::test_replay_root(),
-            &crate::ids::new_exec_session_id(),
         )
         .unwrap();
         let output = session.output_handle();

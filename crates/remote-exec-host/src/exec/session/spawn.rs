@@ -132,7 +132,6 @@ pub fn spawn_with_windows_pty_backend_override(
     windows_pty_backend_override: Option<WindowsPtyBackendOverride>,
     environment: &ProcessEnvironment,
     replay_root: &ReplayRoot,
-    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
     if tty {
         #[cfg(windows)]
@@ -143,7 +142,6 @@ pub fn spawn_with_windows_pty_backend_override(
                 windows_pty_backend_override,
                 environment,
                 replay_root,
-                session_id,
             )
         }
 
@@ -151,10 +149,10 @@ pub fn spawn_with_windows_pty_backend_override(
         {
             let _ = windows_pty_backend_override;
             anyhow::ensure!(supports_pty(), "tty is not supported on this host");
-            spawn_pty(cmd, cwd, environment, replay_root, session_id)
+            spawn_pty(cmd, cwd, environment, replay_root)
         }
     } else {
-        spawn_pipe(cmd, cwd, environment, replay_root, session_id)
+        spawn_pipe(cmd, cwd, environment, replay_root)
     }
 }
 
@@ -165,18 +163,9 @@ pub fn spawn(
     tty: bool,
     environment: &ProcessEnvironment,
     replay_root: &ReplayRoot,
-    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
     let cmd = SpawnCommand::from_argv(cmd)?;
-    spawn_with_windows_pty_backend_override(
-        &cmd,
-        cwd,
-        tty,
-        None,
-        environment,
-        replay_root,
-        session_id,
-    )
+    spawn_with_windows_pty_backend_override(&cmd, cwd, tty, None, environment, replay_root)
 }
 
 #[cfg(test)]
@@ -186,42 +175,37 @@ pub(crate) fn spawn_test_session(
     tty: bool,
     environment: &ProcessEnvironment,
 ) -> anyhow::Result<LiveSession> {
-    spawn(
-        cmd,
-        cwd,
-        tty,
-        environment,
-        &test_replay_root(),
-        &crate::ids::new_exec_session_id(),
-    )
+    spawn(cmd, cwd, tty, environment, &test_replay_root())
 }
 
 #[cfg(test)]
 pub(crate) fn test_replay_root() -> ReplayRoot {
     use std::sync::OnceLock;
 
-    static ROOT: OnceLock<tempfile::TempDir> = OnceLock::new();
-    let tempdir = ROOT.get_or_init(|| tempfile::tempdir().expect("test replay root"));
-    ReplayRoot::new(
-        crate::config::ExecReplayConfig {
-            dir: tempdir.path().to_path_buf(),
-            ..Default::default()
-        },
-        "test-daemon".to_string(),
-        "inst_test".to_string(),
-    )
+    static ROOT: OnceLock<(tempfile::TempDir, ReplayRoot)> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let tempdir = tempfile::tempdir().expect("test replay root");
+        let replay = ReplayRoot::new(
+            crate::config::ExecReplayConfig {
+                dir: tempdir.path().to_path_buf(),
+                ..Default::default()
+            },
+            "test-daemon".to_string(),
+        );
+        (tempdir, replay)
+    })
+    .1
+    .clone()
 }
 
 #[cfg(test)]
 pub(crate) fn test_replay_log() -> ReplayLog {
-    test_replay_root()
-        .open(&crate::ids::new_exec_session_id())
-        .expect("test replay log")
+    test_replay_root().open().expect("test replay log")
 }
 
-fn open_replay(replay_root: &ReplayRoot, session_id: &str) -> anyhow::Result<ReplayLog> {
+fn open_replay(replay_root: &ReplayRoot) -> anyhow::Result<ReplayLog> {
     replay_root
-        .open(session_id)
+        .open()
         .map_err(|error| anyhow::anyhow!("failed to open exec replay log: {error}"))
 }
 
@@ -235,9 +219,8 @@ pub(super) fn spawn_pty(
     cwd: &std::path::Path,
     environment: &ProcessEnvironment,
     replay_root: &ReplayRoot,
-    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
-    let replay = open_replay(replay_root, session_id)?;
+    let replay = open_replay(replay_root)?;
     #[cfg(not(windows))]
     let pty = NativePtySystem::default().openpty(default_pty_size())?;
     #[cfg(windows)]
@@ -329,9 +312,8 @@ fn spawn_pipe(
     cwd: &std::path::Path,
     environment: &ProcessEnvironment,
     replay_root: &ReplayRoot,
-    session_id: &str,
 ) -> anyhow::Result<LiveSession> {
-    let replay = open_replay(replay_root, session_id)?;
+    let replay = open_replay(replay_root)?;
     #[cfg(not(windows))]
     let (reader, writer) = os_pipe::pipe()?;
     #[cfg(windows)]

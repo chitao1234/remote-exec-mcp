@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <fcntl.h>
 #include <stdexcept>
 #include <vector>
 
@@ -10,6 +11,7 @@
 #include "platform/win32_native_string.h"
 #include <direct.h>
 #include <io.h>
+#include <sys/stat.h>
 #include <windows.h>
 #else
 #include <dirent.h>
@@ -352,6 +354,26 @@ void create_parent_directories(const std::string& path) {
     make_directory_if_missing(parent);
 }
 
+bool create_directory_exclusive(const std::string& path) {
+#ifdef _WIN32
+    const auto native = remote_exec_win32::native_from_utf8(path, "CreateDirectory");
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    const BOOL created = CreateDirectoryA(native.c_str(), nullptr);
+#else
+    const BOOL created = CreateDirectoryW(native.c_str(), nullptr);
+#endif
+    if (created)
+        return true;
+    const DWORD error = GetLastError();
+    errno = error == ERROR_ALREADY_EXISTS || error == ERROR_FILE_EXISTS
+                ? EEXIST
+                : last_error_to_errno(error);
+    return false;
+#else
+    return posix_eintr::retry<int>([&]() { return ::mkdir(path.c_str(), 0700); }) == 0;
+#endif
+}
+
 FILE* open_file(const std::string& path, const char* mode) {
 #ifdef _WIN32
     const remote_exec_win32::NativeString native_path =
@@ -364,6 +386,42 @@ FILE* open_file(const std::string& path, const char* mode) {
 #endif
 #else
     return posix_eintr::retry_null<FILE*>([&]() { return std::fopen(path.c_str(), mode); });
+#endif
+}
+
+FILE* open_file_exclusive(const std::string& path) {
+#ifdef _WIN32
+    const auto native = remote_exec_win32::native_from_utf8(path, "open exclusive file");
+    const int flags = _O_CREAT | _O_EXCL | _O_RDWR | _O_BINARY | _O_NOINHERIT;
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    const int fd = _open(native.c_str(), flags, _S_IREAD | _S_IWRITE);
+#else
+    const int fd = _wopen(native.c_str(), flags, _S_IREAD | _S_IWRITE);
+#endif
+    if (fd < 0)
+        return nullptr;
+    FILE* file = _fdopen(fd, "w+b");
+    if (!file) {
+        const int error = errno;
+        _close(fd);
+        remove_path(path);
+        errno = error;
+    }
+    return file;
+#else
+    const int fd = posix_eintr::retry<int>([&]() {
+        return ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    });
+    if (fd < 0)
+        return nullptr;
+    FILE* file = fdopen(fd, "w+b");
+    if (!file) {
+        const int error = errno;
+        ::close(fd);
+        remove_path(path);
+        errno = error;
+    }
+    return file;
 #endif
 }
 

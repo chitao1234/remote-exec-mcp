@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "core/blocking_pool.h"
@@ -25,32 +26,25 @@ bool seek_file(FILE* file, std::uint64_t offset) {
 
 } // namespace
 
-ExecReplayLog::ExecReplayLog(const std::string& session_dir, std::uint64_t window_bytes)
-    : mutex_(), session_dir_(session_dir),
-      output_path_(path_utils::join_path(session_dir, "output.log")), file_(),
-      window_bytes_(window_bytes), capacity_(window_bytes + 3U), earliest_offset_(0U),
-      total_bytes_(0U), terminal_(), retention_active_(false), retention_floor_(0U),
-      discard_(false) {
+ExecReplayLog::ExecReplayLog(const std::string& path, std::uint64_t window_bytes)
+    : ExecReplayLog(path, window_bytes, ScopedFile(path_utils::open_file_exclusive(path))) {
+}
+
+ExecReplayLog::ExecReplayLog(const std::string& path, std::uint64_t window_bytes, ScopedFile file)
+    : mutex_(), output_path_(path), file_(std::move(file)), window_bytes_(window_bytes),
+      capacity_(window_bytes + 3U), earliest_offset_(0U), total_bytes_(0U), terminal_(),
+      retention_active_(false), retention_floor_(0U), discard_(false) {
     if (window_bytes_ == 0U || capacity_ < window_bytes_
         || capacity_ > static_cast<std::uint64_t>(std::numeric_limits<long>::max()))
         throw std::runtime_error("exec replay window is too large for this platform");
-    path_utils::create_parent_directories(output_path_);
-    if (!open_file()) {
-        throw std::runtime_error("failed to open exec replay log `" + output_path_ + "`");
-    }
-    path_utils::set_path_mode(session_dir_, 0700U);
+    if (!file_.valid())
+        throw std::runtime_error("failed to create exec replay log `" + output_path_ + "`");
 }
 
 ExecReplayLog::~ExecReplayLog() {
     close_file();
-    if (discard_) {
-        remove_session_dir();
-    }
-}
-
-bool ExecReplayLog::open_file() {
-    file_.reset(path_utils::open_file(output_path_, "w+b"));
-    return file_.valid();
+    if (discard_)
+        remove_file();
 }
 
 void ExecReplayLog::close_file() {
@@ -341,14 +335,12 @@ bool ExecReplayLog::read_at(std::uint64_t offset, char* bytes, std::size_t size)
     return true;
 }
 
-bool ExecReplayLog::remove_session_dir() {
+bool ExecReplayLog::remove_file() {
     bool removed = file_.close() == 0;
     // A previous attempt can already have removed a subset of these paths.
     // Missing is success; ordinary permission/type/nonempty failures retain
     // the service's cleanup ownership for a later bounded retry.
     if (!path_utils::remove_path(output_path_) && errno != ENOENT)
-        removed = false;
-    if (!path_utils::remove_directory(session_dir_) && errno != ENOENT)
         removed = false;
     return removed;
 }
@@ -361,7 +353,7 @@ void ExecReplayLog::mark_discard() {
 
 bool ExecReplayLog::discard_files() {
     BasicLockGuard lock(mutex_);
-    return remove_session_dir();
+    return remove_file();
 }
 
 void ExecReplayLog::changed_locked() {

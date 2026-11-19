@@ -218,22 +218,16 @@ async fn an_expired_owner_cannot_turn_a_still_physical_source_into_released() {
     )
     .await;
     let first = support::mux_client::connect(fixture.addr, "retained-owner").await;
-    let daemon_id = first.welcome.metadata.daemon_id.clone();
     let mut output = create(&first, "printf retained").await;
     let response: ExecControlResponse = read_response_json(&mut output, MessageKind::ExecOpen)
         .await
         .unwrap();
     support::exec::accept_start(&mut output).await;
     support::exec::collect_to_exit(&mut output).await;
-    let path = fixture
-        .workdir
-        .parent()
-        .unwrap()
-        .join("exec-replay")
-        .join(daemon_id)
-        .join(&response.daemon_instance_id)
-        .join(&response.daemon_session_id);
-    let fault = support::DirectoryCleanupFault::new(&path);
+    let path = remote_exec_test_support::replay::only_file(
+        &fixture.workdir.parent().unwrap().join("exec-replay"),
+    );
+    let fault = support::FileCleanupFault::new(&path);
     first.client.close();
     drop(output);
     // This is the configured owner-expiry deadline, not a cleanup grace.

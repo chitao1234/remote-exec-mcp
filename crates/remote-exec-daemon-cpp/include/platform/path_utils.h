@@ -65,8 +65,12 @@ std::string leaf_name(PathStyle style, const std::string& path);
 std::string parent_directory(const std::string& path);
 std::string join_path(const std::string& base, const std::string& child);
 void make_directory_if_missing(const std::string& path);
+bool create_directory_exclusive(const std::string& path);
 void create_parent_directories(const std::string& path);
 FILE* open_file(const std::string& path, const char* mode);
+// Create a binary read/write file without following an existing leaf. EEXIST
+// distinguishes an occupied name from an I/O failure on supported CRTs.
+FILE* open_file_exclusive(const std::string& path);
 bool path_metadata(const std::string& path, PathMetadata* metadata);
 bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata);
 bool file_identity(const std::string& path, FileIdentity* identity);

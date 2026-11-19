@@ -5422,31 +5422,54 @@ impl Value for crate::wire_contract::TranscriptOpen {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         let value = &self.public_session_id;
         value.check_minor(_minor)?;
+        if self.create_new {
+            let value = &self.create_new;
+            value.check_minor(_minor)?;
+        }
         Ok(())
     }
     fn value_len(&self, _minor: u16) -> usize {
         let mut length = 0;
         let value = &self.public_session_id;
         length += field_len(1, value, _minor);
+        if self.create_new {
+            let value = &self.create_new;
+            length += field_len(2, value, _minor);
+        }
         length
     }
     fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
         let value = &self.public_session_id;
         field(_output, 1, value, _minor);
+        if self.create_new {
+            let value = &self.create_new;
+            field(_output, 2, value, _minor);
+        }
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
         let mut public_session_id = None;
+        let mut create_new = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
-            if item.id == 1 {
-                if public_session_id.is_some() {
-                    return Err(CodecError::DuplicateField(1));
+            match item.id {
+                1 => {
+                    if public_session_id.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    public_session_id = Some(Value::read_value(item.payload, _minor)?);
                 }
-                public_session_id = Some(Value::read_value(item.payload, _minor)?);
+                2 => {
+                    if create_new.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    create_new = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
             }
         }
         Ok(Self {
             public_session_id: public_session_id.ok_or(CodecError::MissingField(1))?,
+            create_new: create_new.unwrap_or_default(),
         })
     }
 }

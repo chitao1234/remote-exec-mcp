@@ -30,6 +30,105 @@ fn shared_handshake_vectors_match_and_reject_malformed_fields() {
     }
 }
 
+#[test]
+fn transcript_open_vectors_keep_creation_explicit_and_default_to_resume() {
+    use remote_exec_proto::generated::messages::message;
+    use remote_exec_proto::{message_codec, wire_contract::TranscriptOpen};
+
+    // Field 1 has a 21-byte UTF-8 ID. Field 2 is a one-byte boolean,
+    // omitted when false. These bytes are independent of the generated writer.
+    let resume_bytes = b"\x01\x15sess_0123456789abcdef";
+    let create_bytes = b"\x01\x15sess_0123456789abcdef\x02\x01\x01";
+    let resume = TranscriptOpen {
+        public_session_id: "sess_0123456789abcdef".into(),
+        create_new: false,
+    };
+    let create = TranscriptOpen {
+        create_new: true,
+        ..resume.clone()
+    };
+    for (expected, bytes) in [
+        (&resume, resume_bytes.as_slice()),
+        (&create, create_bytes.as_slice()),
+    ] {
+        assert_eq!(
+            message_codec::encode::<message::TranscriptOpen>(expected, 0)
+                .unwrap()
+                .body(),
+            bytes
+        );
+        assert_eq!(
+            message_codec::decode::<message::TranscriptOpen>(bytes, 0).unwrap(),
+            *expected
+        );
+    }
+    assert_eq!(
+        message_codec::decode::<message::TranscriptOpen>(
+            b"\x01\x15sess_0123456789abcdef\x02\x01\x00",
+            0
+        )
+        .unwrap(),
+        resume
+    );
+}
+
+#[test]
+fn transcript_open_rejects_malformed_or_duplicate_creation_flags() {
+    use remote_exec_proto::generated::messages::message;
+    use remote_exec_proto::id_tlv::value::CodecError;
+    use remote_exec_proto::message_codec;
+
+    for bytes in [
+        b"\x01\x15sess_0123456789abcdef\x02\x00".as_slice(),
+        b"\x01\x15sess_0123456789abcdef\x02\x01\x02".as_slice(),
+        b"\x01\x15sess_0123456789abcdef\x02\x02\x01\x00".as_slice(),
+    ] {
+        assert_eq!(
+            message_codec::decode::<message::TranscriptOpen>(bytes, 0),
+            Err(CodecError::InvalidValue)
+        );
+    }
+    assert_eq!(
+        message_codec::decode::<message::TranscriptOpen>(
+            b"\x01\x15sess_0123456789abcdef\x02\x01\x00\x02\x01\x01",
+            0
+        ),
+        Err(CodecError::DuplicateField(2))
+    );
+    assert_eq!(
+        message_codec::decode::<message::TranscriptOpen>(
+            b"\x01\x15sess_0123456789abcdef\x02\x01",
+            0
+        ),
+        Err(CodecError::Framing(Error::Truncated))
+    );
+    assert_eq!(
+        message_codec::decode::<message::TranscriptOpen>(b"\x02\x01\x01", 0),
+        Err(CodecError::MissingField(1))
+    );
+}
+
+#[test]
+fn transcript_owner_store_matches_its_private_file_vector() {
+    use remote_exec_proto::generated::store_layouts::transcript_owner::Root;
+    use remote_exec_proto::id_tlv::store::Record;
+
+    // Eight-byte magic, little-endian major 1/minor 0, then field 1's
+    // eight-byte broker identity. This fixture does not use the store writer.
+    let bytes = b"REXTOWN\0\x01\x00\x00\x00\x01\x08broker-a";
+    let owner = Root {
+        broker_id: "broker-a".into(),
+        persistent_fields: Record::default(),
+    };
+    assert_eq!(owner.encode_file(0).unwrap(), bytes);
+    assert_eq!(Root::decode_file(bytes).unwrap(), (0, owner));
+
+    let wrong_major = b"REXTOWN\0\x02\x00\x00\x00\x01\x08broker-a";
+    let error = Root::decode_file(wrong_major).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(error.to_string().contains("major 2"));
+}
+
 fn decode_hex(text: &str) -> Vec<u8> {
     text.split_whitespace()
         .map(|byte| u8::from_str_radix(byte, 16).unwrap())

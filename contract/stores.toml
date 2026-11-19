@@ -2,6 +2,19 @@
 # IDs and enum values are explicit. Keep existing bytes when editing a layout.
 # No filesystem paths, runtime state or transaction policies belong here.
 
+[store.TranscriptOwner]
+module = "transcript_owner"
+magic = "REXTOWN\u0000"
+major = 1
+minor = 0
+root = "Root"
+
+[[store.TranscriptOwner.record]]
+name = "Root"
+fields = [
+  { name = "broker_id", id = 1, type = "string", presence = "required" },
+]
+
 [store.BrokerSessions]
 module = "broker_sessions"
 magic = "REXSESS\u0000"

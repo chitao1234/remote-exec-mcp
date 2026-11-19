@@ -67,7 +67,9 @@ public:
         const std::string& broker_id,
         const std::string& id,
         TranscriptOpenResult* result,
-        std::string* error
+        std::string* error,
+        bool create_new = false,
+        bool* already_exists = nullptr
     );
     bool append(
         const std::string& broker_id,
@@ -120,7 +122,13 @@ public:
 
     class Locked {
     public:
-        bool open_session(const std::string& id, TranscriptOpenResult* result, std::string* error);
+        bool open_session(
+            const std::string& id,
+            TranscriptOpenResult* result,
+            std::string* error,
+            bool create_new = false,
+            bool* already_exists = nullptr
+        );
         bool append(
             const std::string& id,
             std::uint64_t from_offset,
@@ -227,7 +235,13 @@ private:
         bool checkpoint_pending;
     };
 
-    bool open_session_locked(Entry& entry, TranscriptOpenResult* result, std::string* error);
+    bool open_session_locked(
+        Entry& entry,
+        TranscriptOpenResult* result,
+        std::string* error,
+        bool create_new,
+        bool* already_exists
+    );
     bool append_locked(
         Entry& entry,
         std::uint64_t from_offset,

@@ -861,9 +861,7 @@ impl ExecTranscripts {
             let result = store
                 .get_or_try_init(|| async {
                     Ok::<_, std::io::Error>(Arc::new(
-                        TranscriptStore::open(config)
-                            .await?
-                            .for_broker(&broker_id)?,
+                        TranscriptStore::open_for_broker(config, &broker_id).await?,
                     ))
                 })
                 .await
@@ -917,19 +915,49 @@ impl ExecTranscripts {
         sessions: SessionStore,
         transcript: ViewTranscript,
     ) -> anyhow::Result<Arc<ExecView>> {
+        self.open_view_with_mode(record, sessions, transcript, false)
+            .await
+    }
+
+    pub(crate) async fn create_view(
+        &self,
+        record: &SessionRecord,
+        sessions: SessionStore,
+        transcript: ViewTranscript,
+    ) -> anyhow::Result<Arc<ExecView>> {
+        self.open_view_with_mode(record, sessions, transcript, true)
+            .await
+    }
+
+    async fn open_view_with_mode(
+        &self,
+        record: &SessionRecord,
+        sessions: SessionStore,
+        transcript: ViewTranscript,
+        create_new: bool,
+    ) -> anyhow::Result<Arc<ExecView>> {
         let opened = match &transcript {
             ViewTranscript::Local(store) => {
-                let opened = store
-                    .open_session(&record.session_id)
-                    .await
-                    .map_err(|error| {
-                        archive_operation_error(
-                            &transcript,
-                            error.into(),
-                            None,
-                            RpcErrorCode::FileReadFailed,
+                let opened = if create_new {
+                    store.create_session(&record.session_id).await
+                } else {
+                    store.open_session(&record.session_id).await
+                }
+                .map_err(|error| {
+                    if create_new && error.kind() == std::io::ErrorKind::AlreadyExists {
+                        return DomainError::new(
+                            RpcErrorCode::TranscriptExists,
+                            "transcript name is already in use",
                         )
-                    })?;
+                        .into();
+                    }
+                    archive_operation_error(
+                        &transcript,
+                        error.into(),
+                        None,
+                        RpcErrorCode::FileReadFailed,
+                    )
+                })?;
                 ArchiveOpen {
                     path: opened.path.display().to_string(),
                     received: opened.received_offset,
@@ -939,7 +967,12 @@ impl ExecTranscripts {
                 }
             }
             ViewTranscript::Remote(sink) => {
-                let opened = sink.open().await.map_err(|error| {
+                let opened = sink.open_with_mode(create_new).await.map_err(|error| {
+                    if error.downcast_ref::<DomainError>().is_some_and(|error| {
+                        error.code.as_str() == RpcErrorCode::TranscriptExists.wire_value()
+                    }) {
+                        return error;
+                    }
                     archive_operation_error(&transcript, error, None, RpcErrorCode::FileReadFailed)
                 })?;
                 ArchiveOpen {

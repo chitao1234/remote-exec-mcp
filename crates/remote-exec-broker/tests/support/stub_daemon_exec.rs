@@ -471,7 +471,26 @@ pub(super) async fn transcript(
             })
         })
         .await?;
-    let opened = store.open_session(&open.public_session_id).await?;
+    let opened = if open.create_new {
+        store.create_session(&open.public_session_id).await
+    } else {
+        store.open_session(&open.public_session_id).await
+    };
+    let opened = match opened {
+        Ok(opened) => opened,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            remote_exec_mux::write_error(
+                stream,
+                &DomainError::new(
+                    RpcErrorCode::TranscriptExists,
+                    "transcript session already exists",
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(error) => return Err(error.into()),
+    };
     state
         .transcript_open_calls
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);

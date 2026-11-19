@@ -870,6 +870,9 @@ struct TranscriptAppendHeader {
 struct TranscriptOpen {
     // Public session identifier.
     std::string public_session_id{};
+    // Reject an existing archive, including an empty one. Reconnects resume
+    // with this unset after the initial creation was acknowledged.
+    bool create_new{};
 };
 
 // Seal archive data and the exact captured result without inventing an exit.

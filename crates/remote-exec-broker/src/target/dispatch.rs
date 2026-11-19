@@ -22,6 +22,7 @@ trait TargetBackendClient: Send + Sync {
     fn open_transcript_sink<'a>(
         &'a self,
         public_session_id: &'a str,
+        create_new: bool,
     ) -> BoxFuture<
         'a,
         Result<
@@ -32,7 +33,7 @@ trait TargetBackendClient: Send + Sync {
             DaemonClientError,
         >,
     > {
-        let _ = public_session_id;
+        let _ = (public_session_id, create_new);
         Box::pin(async { Ok(None) })
     }
 
@@ -96,6 +97,7 @@ impl TargetBackend {
     pub(crate) async fn open_transcript_sink(
         &self,
         public_session_id: &str,
+        create_new: bool,
     ) -> Result<
         Option<(
             remote_exec_mux::MuxStream,
@@ -103,7 +105,9 @@ impl TargetBackend {
         )>,
         DaemonClientError,
     > {
-        self.client.open_transcript_sink(public_session_id).await
+        self.client
+            .open_transcript_sink(public_session_id, create_new)
+            .await
     }
 
     pub(crate) fn rotate_connection_if_idle(&self, min_age: std::time::Duration) -> bool {
@@ -168,6 +172,7 @@ impl TargetBackendClient for DaemonClient {
     fn open_transcript_sink<'a>(
         &'a self,
         public_session_id: &'a str,
+        create_new: bool,
     ) -> BoxFuture<
         'a,
         Result<
@@ -178,7 +183,11 @@ impl TargetBackendClient for DaemonClient {
             DaemonClientError,
         >,
     > {
-        Box::pin(DaemonClient::open_transcript_sink(self, public_session_id))
+        Box::pin(DaemonClient::open_transcript_sink(
+            self,
+            public_session_id,
+            create_new,
+        ))
     }
 
     fn patch_apply(

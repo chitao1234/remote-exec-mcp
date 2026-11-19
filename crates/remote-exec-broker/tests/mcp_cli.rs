@@ -151,6 +151,8 @@ async fn remote_exec_cli_exec_and_stdin_do_not_echo_the_command_in_text_or_json(
     );
     assert!(!String::from_utf8_lossy(&started.stdout).contains("original-command-metadata-marker"));
     let session_id = json["structured_content"]["session_id"].as_str().unwrap();
+    assert_eq!(session_id.len(), 21);
+    assert!(session_id.starts_with("sess_"));
     let completed = run_cli(&[
         "--broker-url",
         &fixture.url,
@@ -842,24 +844,27 @@ async fn remote_exec_cli_list_and_cp_aliases_work() {
 async fn remote_exec_cli_write_stdin_accepts_session_first_and_target_first_forms() {
     let fixture = support::spawners::spawn_broker_config_local_only().await;
     let config_path = fixture.config_path.to_str().unwrap();
-    let session_id = "sess_00000000000000000000000000000000";
-
-    for args in [
-        vec!["write-stdin", session_id],
-        vec!["write-stdin", session_id, "input"],
-        vec!["write-stdin", "local", session_id],
-        vec!["write-stdin", "local", session_id, "input"],
+    for session_id in [
+        "sess_0000000000000000",
+        "sess_00000000000000000000000000000000",
     ] {
-        let mut command = vec!["--broker-config", config_path];
-        command.extend(args.iter().copied());
-        let output = run_cli(&command).await;
-        assert_exit_code(&output, 5);
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(session_id),
-            "args={args:?}\nstdout:\n{}\n\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        for args in [
+            vec!["write-stdin", session_id],
+            vec!["write-stdin", session_id, "input"],
+            vec!["write-stdin", "local", session_id],
+            vec!["write-stdin", "local", session_id, "input"],
+        ] {
+            let mut command = vec!["--broker-config", config_path];
+            command.extend(args.iter().copied());
+            let output = run_cli(&command).await;
+            assert_exit_code(&output, 5);
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains(session_id),
+                "args={args:?}\nstdout:\n{}\n\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }
 

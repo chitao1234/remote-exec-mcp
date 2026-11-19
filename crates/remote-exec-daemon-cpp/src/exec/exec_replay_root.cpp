@@ -1,73 +1,140 @@
 #include "exec/exec_replay_root.h"
 
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
+#include "core/state_lock.h"
 #include "platform/path_utils.h"
 
 namespace {
 
-std::string sanitize_component(const std::string& value) {
-    std::string sanitized;
-    sanitized.reserve(value.size());
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        const char ch = value[i];
-        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')
-            || ch == '-' || ch == '_' || ch == '.') {
-            sanitized.push_back(ch);
+std::string daemon_directory(const std::string& root, const std::string& id) {
+    std::string hex;
+    bool uuid = id.size() == 36U;
+    for (std::size_t i = 0U; uuid && i < id.size(); ++i) {
+        if (i == 8U || i == 13U || i == 18U || i == 23U) {
+            uuid = id[i] == '-';
         } else {
-            sanitized.push_back('_');
+            const char byte = id[i];
+            uuid = (byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f');
+            hex.push_back(byte);
         }
     }
-    if (sanitized.empty() || sanitized == "." || sanitized == "..") {
-        return "daemon";
+    if (!uuid) {
+        const char digits[] = "0123456789abcdef";
+        hex.clear();
+        for (const unsigned char byte : id) {
+            hex.push_back(digits[byte >> 4U]);
+            hex.push_back(digits[byte & 15U]);
+        }
     }
-    return sanitized;
+    std::string path = path_utils::join_path(root, uuid ? "u" : "x");
+    for (std::size_t i = 0U; i < hex.size(); i += 8U)
+        path = path_utils::join_path(path, hex.substr(i, 8U));
+    // A terminal component keeps arbitrary identities with common encoded
+    // prefixes out of each other's restart-cleanup subtree.
+    if (!uuid)
+        path = path_utils::join_path(path, "r");
+    return path;
+}
+
+std::string short_name(std::uint32_t value) {
+    char name[9];
+    std::snprintf(name, sizeof(name), "%08lx", static_cast<unsigned long>(value));
+    return name;
 }
 
 } // namespace
 
-ExecReplayRoot::ExecReplayRoot(
-    const ExecReplayConfig& config,
-    const std::string& daemon_id,
-    const std::string& instance_id
-)
-    : config_(config), daemon_dir_(sanitize_component(daemon_id)), instance_id_(instance_id),
-      mutex_(), prepared_(false) {
+ExecReplayRoot::ExecReplayRoot(const ExecReplayConfig& config, const std::string& daemon_id)
+    : config_(config), daemon_id_(daemon_id), daemon_dir_(daemon_directory(config.dir, daemon_id)),
+      run_dir_(), next_file_(0U), mutex_() {
 }
 
-std::shared_ptr<ExecReplayLog> ExecReplayRoot::open(const std::string& session_id) {
+std::shared_ptr<ExecReplayLog> ExecReplayRoot::open() {
+    BasicLockGuard lock(mutex_);
     prepare();
-    const std::string instance_dir =
-        path_utils::join_path(path_utils::join_path(config_.dir, daemon_dir_), instance_id_);
-    const std::string session_dir = path_utils::join_path(instance_dir, session_id);
-    path_utils::create_parent_directories(path_utils::join_path(session_dir, "output.log"));
-    path_utils::set_path_mode(session_dir, 0700U);
-    return std::make_shared<ExecReplayLog>(session_dir, config_.window_bytes);
+    while (next_file_ <= std::numeric_limits<std::uint32_t>::max()) {
+        const auto path = path_utils::join_path(
+            run_dir_,
+            short_name(static_cast<std::uint32_t>(next_file_++)) + ".bin"
+        );
+        ScopedFile file(path_utils::open_file_exclusive(path));
+        if (!file.valid() && errno == EEXIST)
+            continue;
+        return std::make_shared<ExecReplayLog>(path, config_.window_bytes, std::move(file));
+    }
+    throw std::runtime_error("replay file namespace is exhausted");
+}
+
+void ExecReplayRoot::cleanup_legacy() {
+    // Only exact canonical UUID spellings were injective in the old layout.
+    if (daemon_id_.size() != 36U)
+        return;
+    for (std::size_t i = 0U; i < daemon_id_.size(); ++i) {
+        const char byte = daemon_id_[i];
+        const bool separator = i == 8U || i == 13U || i == 18U || i == 23U;
+        if (separator ? byte != '-'
+                      : !((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f')))
+            return;
+    }
+    std::vector<std::string> roots(1U, config_.dir);
+    if (config_.dir == default_exec_replay_config().dir)
+        roots.push_back(
+            path_utils::join_path(path_utils::parent_directory(config_.dir), "exec-replay")
+        );
+    for (const auto& root : roots) {
+        const auto old = path_utils::join_path(root, daemon_id_);
+        path_utils::PathMetadata metadata;
+        if (!path_utils::path_metadata_no_follow(old, &metadata)) {
+            if (errno == ENOENT)
+                continue;
+            throw std::runtime_error("failed to inspect old exec replay directory `" + old + "`");
+        }
+        if (metadata.is_directory && !metadata.is_symlink && !path_utils::remove_tree(old))
+            throw std::runtime_error("failed to remove old exec replay directory `" + old + "`");
+    }
 }
 
 void ExecReplayRoot::prepare() {
-    BasicLockGuard lock(mutex_);
-    if (prepared_) {
+    if (!run_dir_.empty())
         return;
+    cleanup_legacy();
+    path_utils::create_parent_directories(path_utils::join_path(daemon_dir_, "prepare"));
+    path_utils::set_path_mode(daemon_dir_, 0700U);
+    const auto candidate = static_cast<std::uint32_t>(
+        std::strtoul(generate_uuid().substr(0U, 8U).c_str(), nullptr, 16)
+    );
+    auto slot = candidate;
+    std::string run;
+    for (;;) {
+        run = path_utils::join_path(daemon_dir_, short_name(slot));
+        if (path_utils::create_directory_exclusive(run))
+            break;
+        if (errno != EEXIST)
+            throw std::runtime_error("failed to create exec replay run `" + run + "`");
+        ++slot;
+        if (slot == candidate)
+            throw std::runtime_error("replay run namespace is exhausted");
     }
-    const std::string daemon_dir = path_utils::join_path(config_.dir, daemon_dir_);
-    path_utils::create_parent_directories(path_utils::join_path(daemon_dir, "instance"));
-    path_utils::make_directory_if_missing(daemon_dir);
-    path_utils::set_path_mode(daemon_dir, 0700U);
-
-    const std::vector<path_utils::DirectoryEntryInfo> entries =
-        path_utils::read_directory_entries(daemon_dir);
-    for (std::size_t i = 0; i < entries.size(); ++i) {
-        if (entries[i].name == instance_id_) {
+    path_utils::set_path_mode(run, 0700U);
+    const auto entries = path_utils::read_directory_entries(daemon_dir_);
+    for (const auto& entry : entries) {
+        const auto path = path_utils::join_path(daemon_dir_, entry.name);
+        std::string observed = entry.name;
+        for (char& byte : observed) {
+            if (byte >= 'A' && byte <= 'F')
+                byte = static_cast<char>(byte - 'A' + 'a');
+        }
+        if (observed == short_name(slot) || !entry.is_directory || entry.is_symlink)
             continue;
-        }
-        if (!path_utils::remove_tree(path_utils::join_path(daemon_dir, entries[i].name))) {
-            throw std::runtime_error(
-                "failed to remove stale exec replay directory `"
-                + path_utils::join_path(daemon_dir, entries[i].name) + "`"
-            );
-        }
+        if (!path_utils::remove_tree(path))
+            throw std::runtime_error("failed to remove stale exec replay directory `" + path + "`");
     }
-    prepared_ = true;
+    run_dir_ = run;
 }

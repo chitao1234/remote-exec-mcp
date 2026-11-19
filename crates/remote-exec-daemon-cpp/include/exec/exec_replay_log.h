@@ -18,12 +18,15 @@ class EventLoop;
 #include "platform/scoped_file.h"
 
 // Bounded, offset-addressable replay log for one exec session. Output is
-// stored in a private circular file under the session directory; attach streams
+// stored in one private circular file; attach streams
 // read absolute offsets and acknowledge bytes by advancing the logical head.
 // Replay has no restart reader; its terminal result lives in the source owner.
 class ExecReplayLog : public std::enable_shared_from_this<ExecReplayLog> {
 public:
-    ExecReplayLog(const std::string& session_dir, std::uint64_t window_bytes);
+    ExecReplayLog(const std::string& path, std::uint64_t window_bytes);
+    // Adopts a file already opened by the resource allocator, including on
+    // construction failure. The allocator is responsible for exclusive create.
+    ExecReplayLog(const std::string& path, std::uint64_t window_bytes, ScopedFile file);
     ~ExecReplayLog();
 
     ExecReplayLog(const ExecReplayLog&) = delete;
@@ -75,13 +78,12 @@ public:
     // returns that character so a reader can always advance.
     ReadResult read(std::uint64_t from_offset, std::size_t max_bytes) const;
 
-    const std::string& session_dir() const { return session_dir_; }
+    const std::string& path() const { return output_path_; }
     void mark_discard();
     bool discard_files();
 
 private:
     void changed_locked();
-    bool open_file();
     void close_file();
     bool trim_to_locked(std::uint64_t through_offset);
     bool seek_to(std::uint64_t offset);
@@ -89,7 +91,7 @@ private:
     bool read_at(std::uint64_t offset, char* bytes, std::size_t size) const;
     struct IoWork;
     void dispatch_io(const std::shared_ptr<IoWork>& work);
-    bool remove_session_dir();
+    bool remove_file();
 
     mutable BasicMutex mutex_;
     std::map<std::uint64_t, std::function<void()>> subscribers_;
@@ -100,7 +102,6 @@ private:
     BasicMutex io_mutex_;
     std::deque<std::shared_ptr<IoWork>> io_queue_;
     std::shared_ptr<IoWork> io_active_;
-    std::string session_dir_;
     std::string output_path_;
     ScopedFile file_;
     std::uint64_t window_bytes_;

@@ -14,21 +14,31 @@ async fn open_sink(
     mux: &support::mux_client::TestMux,
     session_id: &str,
 ) -> (remote_exec_mux::MuxStream, TranscriptOpenResult) {
+    let mut stream = open_sink_stream(mux, session_id, false).await;
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::TranscriptOpenResult);
+    let result: TranscriptOpenResult =
+        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    (stream, result)
+}
+
+async fn open_sink_stream(
+    mux: &support::mux_client::TestMux,
+    session_id: &str,
+    create_new: bool,
+) -> remote_exec_mux::MuxStream {
     let mut stream = mux.client.open_stream().await.unwrap();
     write_json(
         &mut stream,
         MessageKind::TranscriptOpen,
         &TranscriptOpen {
             public_session_id: session_id.to_string(),
+            create_new,
         },
     )
     .await
     .unwrap();
-    let (kind, body) = read_frame(&mut stream).await.unwrap();
-    assert_eq!(kind, MessageKind::TranscriptOpenResult);
-    let result: TranscriptOpenResult =
-        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-    (stream, result)
+    stream
 }
 
 async fn append(stream: &mut remote_exec_mux::MuxStream, from_offset: u64, bytes: &[u8]) -> u64 {
@@ -55,6 +65,55 @@ async fn append(stream: &mut remote_exec_mux::MuxStream, from_offset: u64, bytes
     assert_eq!(kind, MessageKind::TranscriptAck);
     let ack: TranscriptAck = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     ack.through_offset
+}
+
+#[tokio::test]
+async fn new_transcript_rejects_existing_names_without_changing_the_archive() {
+    within(
+        Duration::from_secs(15),
+        "new_transcript_rejects_existing_names_without_changing_the_archive",
+        async {
+            let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+            let broker_id = "00000000-0000-4000-8000-0000000000a1";
+            let mux = support::mux_client::connect(fixture.addr, broker_id).await;
+            for (session_id, payload) in
+                [("empty", b"".as_slice()), ("occupied", b"kept".as_slice())]
+            {
+                let mut original = open_sink_stream(&mux, session_id, true).await;
+                let (kind, body) = read_frame(&mut original).await.unwrap();
+                assert_eq!(kind, MessageKind::TranscriptOpenResult);
+                let opened: TranscriptOpenResult =
+                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                let path = std::path::Path::new(&opened.path);
+                assert_eq!(
+                    path.file_name().unwrap(),
+                    format!("{session_id}.log").as_str()
+                );
+                assert_eq!(path.parent().unwrap().file_name().unwrap(), broker_id);
+                if !payload.is_empty() {
+                    assert_eq!(
+                        append(&mut original, 0, payload).await,
+                        payload.len() as u64
+                    );
+                }
+
+                let mut collision = open_sink_stream(&mux, session_id, true).await;
+                let (kind, body) = read_frame(&mut collision).await.unwrap();
+                assert_eq!(kind, MessageKind::Error);
+                let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                assert_eq!(error.code, "transcript_exists");
+                assert!(!error.retryable);
+                assert_eq!(std::fs::read(&opened.path).unwrap(), payload);
+
+                let (mut resumed, reopened) = open_sink(&mux, session_id).await;
+                assert_eq!(reopened.path, opened.path);
+                assert_eq!(reopened.received_offset, payload.len() as u64);
+                assert_eq!(read_sink(&mut resumed, 0).await.1, payload);
+            }
+            mux.assert_alive().await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]

@@ -58,6 +58,23 @@ fn write_broker_config(path: &Path, body: String) -> std::io::Result<()> {
     )
 }
 
+fn merge_broker_config(base: &mut toml::Table, overrides: toml::Table) {
+    for (key, value) in overrides {
+        match value {
+            toml::Value::Table(overrides) => {
+                if let Some(toml::Value::Table(existing)) = base.get_mut(&key) {
+                    merge_broker_config(existing, overrides);
+                } else {
+                    base.insert(key, toml::Value::Table(overrides));
+                }
+            }
+            value => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
 pub struct CppDaemonBrokerFixture {
     _tempdir: TempDir,
     #[cfg(feature = "broker-tls")]
@@ -87,8 +104,8 @@ impl CppDaemonBrokerFixture {
         Self::spawn_mux_with_daemon_config(extra_daemon_config).await
     }
 
-    /// Spawns with extra broker config appended after `[local]`, which is where
-    /// `[tools.file]` belongs when a test needs the hidden file tools.
+    /// Merge extra broker TOML from the root, including local relay selection
+    /// or nested overrides such as `[local.transfer_limits]`.
     pub async fn spawn_with_daemon_and_broker_config(
         extra_daemon_config: &str,
         extra_broker_config: &str,
@@ -321,33 +338,32 @@ impl CppDaemonBrokerFixture {
             "base_url = \"http://{daemon_addr}\"\nallow_insecure_http = true\nexpected_daemon_name = \"{CPP_TARGET}\""
         );
 
-        write_broker_config(
-            &broker_config,
-            format!(
-                r#"{broker_id_line}state_dir = {state_dir}
+        let broker_config_body = format!(
+            r#"{broker_id_line}state_dir = {state_dir}
 [targets.{target}]
 {broker_target}
 
 [local]
 default_workdir = {local_workdir}
 pty = "none"
-{extra_broker_config}
 "#,
-                target = CPP_TARGET,
-                broker_target = broker_target,
-                // state_dir is emitted at top level below
-                local_workdir =
-                    super::test_helpers::toml_string(&local_workdir.display().to_string()),
-                state_dir = super::test_helpers::toml_string(
-                    &tempdir.path().join("broker-state").display().to_string()
-                ),
-                broker_id_line = broker_id
-                    .map(|id| format!("broker_id = \"{id}\"\n"))
-                    .unwrap_or_default(),
-                extra_broker_config = extra_broker_config,
+            target = CPP_TARGET,
+            broker_target = broker_target,
+            // state_dir is emitted at top level below
+            local_workdir = super::test_helpers::toml_string(&local_workdir.display().to_string()),
+            state_dir = super::test_helpers::toml_string(
+                &tempdir.path().join("broker-state").display().to_string()
             ),
-        )
-        .unwrap();
+            broker_id_line = broker_id
+                .map(|id| format!("broker_id = \"{id}\"\n"))
+                .unwrap_or_default(),
+        );
+        let mut broker_options: toml::Table = toml::from_str(&broker_config_body).unwrap();
+        merge_broker_config(
+            &mut broker_options,
+            toml::from_str(extra_broker_config).unwrap(),
+        );
+        write_broker_config(&broker_config, toml::to_string(&broker_options).unwrap()).unwrap();
 
         let client = RemoteExecClient::connect(Connection::Config {
             config_path: broker_config,

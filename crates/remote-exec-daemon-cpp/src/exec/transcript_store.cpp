@@ -54,12 +54,27 @@ std::string sanitize_component(const std::string& value) {
     return output;
 }
 
+bool canonical_uuid(const std::string& value) {
+    if (value.size() != 36U)
+        return false;
+    for (std::size_t i = 0U; i < value.size(); ++i) {
+        if (i == 8U || i == 13U || i == 18U || i == 23U) {
+            if (value[i] != '-')
+                return false;
+        } else if (!((value[i] >= '0' && value[i] <= '9') || (value[i] >= 'a' && value[i] <= 'f')))
+            return false;
+    }
+    return true;
+}
+
 std::string owner_component(const std::string& owner) {
     if (owner.empty() || owner.size() > 120U)
         throw std::invalid_argument("transcript broker ID must contain 1 to 120 bytes");
+    if (canonical_uuid(owner))
+        return owner;
     const char hex[] = "0123456789abcdef";
-    std::string value = "broker-";
-    value.reserve(7U + owner.size() * 2U);
+    std::string value = "@";
+    value.reserve(1U + owner.size() * 2U);
     for (const unsigned char byte : owner) {
         value.push_back(hex[byte >> 4U]);
         value.push_back(hex[byte & 15U]);
@@ -68,8 +83,13 @@ std::string owner_component(const std::string& owner) {
 }
 
 bool decode_owner_component(const std::string& component, std::string* owner) {
-    if (component.compare(0U, 7U, "broker-") != 0 || component.size() <= 7U
-        || component.size() > 247U || (component.size() - 7U) % 2U)
+    if (canonical_uuid(component)) {
+        *owner = component;
+        return true;
+    }
+    const std::size_t prefix = component.compare(0U, 7U, "broker-") == 0U ? 7U : 1U;
+    if ((prefix == 1U && (component.empty() || component[0] != '@')) || component.size() <= prefix
+        || component.size() > prefix + 240U || (component.size() - prefix) % 2U)
         return false;
     owner->clear();
     const auto digit = [](char byte) -> int {
@@ -79,7 +99,7 @@ bool decode_owner_component(const std::string& component, std::string* owner) {
             return byte - 'a' + 10;
         return -1;
     };
-    for (std::size_t i = 7U; i < component.size(); i += 2U) {
+    for (std::size_t i = prefix; i < component.size(); i += 2U) {
         const int hi = digit(component[i]), lo = digit(component[i + 1U]);
         if (hi < 0 || lo < 0)
             return false;
@@ -97,10 +117,7 @@ std::string session_path(
     const std::string& owner,
     const std::string& id
 ) {
-    return path_utils::join_path(
-        owner_path(config, owner),
-        "session-" + sanitize_component(id) + LOG_SUFFIX
-    );
+    return path_utils::join_path(owner_path(config, owner), sanitize_component(id) + LOG_SUFFIX);
 }
 
 std::string metadata_path(
@@ -110,8 +127,29 @@ std::string metadata_path(
 ) {
     return path_utils::join_path(
         owner_path(config, owner),
-        "session-" + sanitize_component(id) + METADATA_SUFFIX
+        sanitize_component(id) + METADATA_SUFFIX
     );
+}
+
+// Root locking excludes another store while startup shortens the old layout.
+// Each rename keeps its source until it succeeds. If interrupted between a
+// payload and sidecar rename, the next load accepts that intermediate spelling.
+void move_legacy_path(const std::string& source, const std::string& destination) {
+    if (source == destination)
+        return;
+    path_utils::PathMetadata metadata;
+    if (!path_utils::path_metadata_no_follow(source, &metadata)) {
+        if (errno == ENOENT)
+            return;
+        throw std::runtime_error("failed to inspect legacy transcript `" + source + "`");
+    }
+    if (path_utils::path_metadata_no_follow(destination, &metadata))
+        throw std::runtime_error(
+            "both legacy and current transcript paths exist: `" + source + "` and `" + destination
+            + "`"
+        );
+    if (errno != ENOENT || !path_utils::rename_path(source, destination))
+        throw std::runtime_error("failed to migrate transcript `" + source + "`");
 }
 
 bool read_file_size(const std::string& path, std::uint64_t* size) {
@@ -541,8 +579,23 @@ bool TranscriptStore::maintenance(std::string* error) {
 bool TranscriptStore::open_session_locked(
     Entry& entry,
     TranscriptOpenResult* result,
-    std::string* error
+    std::string* error,
+    bool create_new,
+    bool* already_exists
 ) {
+    if (already_exists)
+        *already_exists = false;
+    const auto occupied = [&]() {
+        if (already_exists)
+            *already_exists = true;
+        if (error)
+            *error = "transcript already exists";
+        return false;
+    };
+    // This check and physical creation share the archive's operation lock.
+    // Even an empty archive claimed by another caller is an occupied name.
+    if (create_new && entry.initialized)
+        return occupied();
     if (config_.dir.empty()) {
         if (error)
             *error = "exec_output_dir is not configured";
@@ -552,8 +605,26 @@ bool TranscriptStore::open_session_locked(
         return false;
     if (!entry.initialized) {
         path_utils::create_parent_directories(entry.path);
-        entry.output.reset(path_utils::open_file(entry.path, "ab"));
+        if (create_new) {
+            path_utils::PathMetadata metadata;
+            if (path_utils::path_metadata_no_follow(
+                    metadata_path(config_, entry.broker_id, entry.id),
+                    &metadata
+                ))
+                return occupied();
+            if (errno != ENOENT) {
+                if (error)
+                    *error = "failed to inspect transcript metadata";
+                return false;
+            }
+        }
+        entry.output.reset(
+            create_new ? path_utils::open_file_exclusive(entry.path)
+                       : path_utils::open_file(entry.path, "ab")
+        );
         if (!entry.output.valid()) {
+            if (create_new && errno == EEXIST)
+                return occupied();
             if (error)
                 *error = "failed to create transcript";
             return false;
@@ -817,17 +888,25 @@ bool TranscriptStore::offsets_locked(
 
 void TranscriptStore::load_existing() {
     for (const auto& owner : path_utils::read_directory_entries(config_.dir)) {
-        if (owner.is_regular_file && owner.name.compare(0U, 8U, "session-") == 0U)
+        if (owner.is_regular_file
+            && (owner.name.compare(0U, 8U, "session-") == 0U
+                || (owner.name.size() > 4U
+                    && (owner.name.compare(owner.name.size() - 4U, 4U, ".log") == 0U
+                        || owner.name.compare(owner.name.size() - 4U, 4U, ".tlv") == 0U))))
             throw std::runtime_error(
                 "flat transcript layout is no longer supported; move or remove old transcript "
                 "files before starting"
             );
-        if (!owner.is_directory || owner.is_symlink || owner.name.compare(0U, 7U, "broker-") != 0U)
+        if (!owner.is_directory || owner.is_symlink)
+            continue;
+        if (!canonical_uuid(owner.name) && owner.name.compare(0U, 7U, "broker-") != 0U
+            && (owner.name.empty() || owner.name[0] != '@'))
             continue;
         std::string broker_id;
         if (!decode_owner_component(owner.name, &broker_id))
             throw std::runtime_error("invalid transcript broker directory `" + owner.name + "`");
-        const auto dir = path_utils::join_path(config_.dir, owner.name);
+        const auto dir = owner_path(config_, broker_id);
+        move_legacy_path(path_utils::join_path(config_.dir, owner.name), dir);
         const auto files = path_utils::read_directory_entries(dir);
         for (const auto& info : files) {
             if (!info.is_regular_file || info.is_symlink)
@@ -867,8 +946,18 @@ void TranscriptStore::load_existing() {
             entry.last_touched_ms = std::min(saved.last_touched_ms, platform::monotonic_ms());
             entry.persistent_fields = std::move(saved.persistent_fields);
             entry.path = session_path(config_, broker_id, entry.id);
-            if (metadata_path(config_, entry.broker_id, entry.id) != path)
+            const auto current_metadata = metadata_path(config_, entry.broker_id, entry.id);
+            const auto legacy_metadata =
+                path_utils::join_path(dir, "session-" + entry.id + METADATA_SUFFIX);
+            if (current_metadata != path && legacy_metadata != path)
                 throw std::runtime_error("transcript metadata ID does not match its filename");
+            if (path == legacy_metadata) {
+                move_legacy_path(
+                    path_utils::join_path(dir, "session-" + entry.id + LOG_SUFFIX),
+                    entry.path
+                );
+                move_legacy_path(legacy_metadata, current_metadata);
+            }
             if (saved.seal.has)
                 entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(
                     std::move(saved.seal.value)
@@ -912,23 +1001,24 @@ void TranscriptStore::load_existing() {
             entry.inactive.store(bool(entry.seal) || !entry.io_error.empty());
             retained_bytes_.fetch_add(entry.retained.load());
             entry.owner_stats->retained.fetch_add(entry.retained.load());
-            entries_[std::make_pair(broker_id, entry.id)] = holder;
+            if (!entries_.emplace(std::make_pair(broker_id, entry.id), holder).second)
+                throw std::runtime_error("duplicate transcript metadata session ID");
             entry_count_.fetch_add(1U);
         }
         // Every payload needs its offset/gap metadata to be resumable. Never
         // ignore an unaccounted payload merely because its sidecar is missing.
-        for (const auto& info : files) {
-            if (!info.is_regular_file || info.is_symlink
-                || info.name.compare(0U, 8U, "session-") != 0U
-                || info.name.size() <= 8U + LOG_SUFFIX.size()
+        for (const auto& info : path_utils::read_directory_entries(dir)) {
+            if (!info.is_regular_file || info.is_symlink || info.name.size() <= LOG_SUFFIX.size()
                 || info.name.compare(
                        info.name.size() - LOG_SUFFIX.size(),
                        LOG_SUFFIX.size(),
                        LOG_SUFFIX
                    ) != 0U)
                 continue;
-            const auto id = info.name.substr(8U, info.name.size() - 8U - LOG_SUFFIX.size());
-            if (entries_.find(std::make_pair(broker_id, id)) == entries_.end())
+            const auto id = info.name.substr(0U, info.name.size() - LOG_SUFFIX.size());
+            const auto found = entries_.find(std::make_pair(broker_id, id));
+            if (found == entries_.end()
+                || found->second->path != path_utils::join_path(dir, info.name))
                 throw std::runtime_error(
                     "transcript payload has no readable metadata `"
                     + path_utils::join_path(dir, info.name) + "`"
@@ -1215,11 +1305,13 @@ bool TranscriptStore::perform(
 bool TranscriptStore::Locked::open_session(
     const std::string& id,
     TranscriptOpenResult* result,
-    std::string* error
+    std::string* error,
+    bool create_new,
+    bool* already_exists
 ) {
     if (id != entry_.id)
         throw std::logic_error("transcript operation crossed archive ownership");
-    return store_.open_session_locked(entry_, result, error);
+    return store_.open_session_locked(entry_, result, error, create_new, already_exists);
 }
 bool TranscriptStore::Locked::append(
     const std::string& id,
@@ -1318,14 +1410,18 @@ bool TranscriptStore::open_session(
     const std::string& broker_id,
     const std::string& id,
     TranscriptOpenResult* result,
-    std::string* error
+    std::string* error,
+    bool create_new,
+    bool* already_exists
 ) {
     bool ok = false;
     const bool maintained = perform(
         broker_id,
         id,
         {},
-        [&](Locked& view) { ok = view.open_session(id, result, error); },
+        [&](Locked& view) {
+            ok = view.open_session(id, result, error, create_new, already_exists);
+        },
         error
     );
     return maintained && ok;

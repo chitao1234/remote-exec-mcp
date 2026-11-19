@@ -156,7 +156,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
             });
         TEST_ASSERT(drain.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
         TEST_ASSERT(!output->terminal());
-        const auto replay_path = test_fs::path(output->session_dir());
+        const auto replay_path = test_fs::path(output->path());
         TEST_ASSERT(test_fs::exists(replay_path));
         const auto released = std::make_shared<std::promise<void>>();
         auto release = released->get_future();

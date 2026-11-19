@@ -27,75 +27,58 @@ pub struct ReplayRead {
 }
 
 impl ReplayLog {
-    pub async fn open(
-        root: &Path,
-        daemon_id: &str,
-        instance_id: &str,
-        session_id: &str,
-        window_bytes: u64,
-    ) -> std::io::Result<Self> {
-        let dir = root.join(daemon_id).join(instance_id).join(session_id);
-        tokio::fs::create_dir_all(&dir).await?;
-        super::replay_root::restrict_to_owner(&dir);
-        let path = dir.join("output.log");
+    pub async fn create(path: &Path, window_bytes: u64) -> std::io::Result<Self> {
+        let capacity = Self::capacity(window_bytes)?;
         let file = tokio::fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .read(true)
             .write(true)
-            .truncate(true)
-            .open(&path)
+            .open(path)
             .await?;
-        let capacity = window_bytes.checked_add(3).ok_or_else(|| {
+        Ok(Self::from_file(path, file, window_bytes, capacity))
+    }
+
+    /// Small file creation happens before source output starts. Existing files
+    /// are never truncated or adopted as a new capture.
+    pub fn create_blocking(path: &Path, window_bytes: u64) -> std::io::Result<Self> {
+        let capacity = Self::capacity(window_bytes)?;
+        let file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        Ok(Self::from_file(
+            path,
+            tokio::fs::File::from_std(file),
+            window_bytes,
+            capacity,
+        ))
+    }
+
+    fn capacity(window_bytes: u64) -> std::io::Result<u64> {
+        if window_bytes == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "replay window must be positive",
+            ));
+        }
+        window_bytes.checked_add(3).ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "replay window is too large",
             )
-        })?;
-        Ok(Self {
-            path,
+        })
+    }
+
+    fn from_file(path: &Path, file: tokio::fs::File, window_bytes: u64, capacity: u64) -> Self {
+        Self {
+            path: path.to_path_buf(),
             file: Some(file),
             earliest_offset: 0,
             total_bytes: 0,
             window_bytes,
             capacity,
-        })
-    }
-
-    /// Open a replay log without an async runtime.
-    ///
-    /// Session spawn happens before any output exists, so the small blocking
-    /// directory and file setup is acceptable here.
-    pub fn open_blocking(
-        root: &Path,
-        daemon_id: &str,
-        instance_id: &str,
-        session_id: &str,
-        window_bytes: u64,
-    ) -> std::io::Result<Self> {
-        let dir = root.join(daemon_id).join(instance_id).join(session_id);
-        std::fs::create_dir_all(&dir)?;
-        super::replay_root::restrict_to_owner(&dir);
-        let path = dir.join("output.log");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(true)
-            .open(&path)?;
-        let capacity = window_bytes.checked_add(3).ok_or_else(|| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "replay window is too large",
-            )
-        })?;
-        Ok(Self {
-            path,
-            file: Some(tokio::fs::File::from_std(file)),
-            earliest_offset: 0,
-            total_bytes: 0,
-            window_bytes,
-            capacity,
-        })
+        }
     }
 
     pub fn earliest_offset(&self) -> u64 {
@@ -227,8 +210,8 @@ impl ReplayLog {
         self.file_mut()?.flush().await
     }
 
-    pub fn session_dir(&self) -> &Path {
-        self.path.parent().unwrap_or_else(|| Path::new("."))
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     fn file_mut(&mut self) -> std::io::Result<&mut tokio::fs::File> {
@@ -237,11 +220,11 @@ impl ReplayLog {
             .ok_or_else(|| std::io::Error::other("replay log is closed"))
     }
 
-    /// Release the file handle before removing the directory so Windows can
-    /// delete it.
-    pub async fn remove_session_dir(&mut self) -> std::io::Result<()> {
+    /// Release the file handle before deleting only this capture's file. Other
+    /// captures share its run directory and retain their own cleanup owners.
+    pub async fn remove_file(&mut self) -> std::io::Result<()> {
         self.file = None;
-        match tokio::fs::remove_dir_all(self.session_dir()).await {
+        match tokio::fs::remove_file(&self.path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
@@ -283,65 +266,19 @@ impl ReplayLog {
     }
 }
 
-pub async fn cleanup_other_instances(
-    root: &Path,
-    daemon_id: &str,
-    instance_id: &str,
-) -> std::io::Result<()> {
-    let daemon_dir = root.join(daemon_id);
-    let mut entries = match tokio::fs::read_dir(&daemon_dir).await {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    while let Some(entry) = entries.next_entry().await? {
-        if entry.file_name() == instance_id {
-            continue;
-        }
-        if entry.file_type().await?.is_dir() {
-            tokio::fs::remove_dir_all(entry.path()).await?;
-        }
-    }
-    Ok(())
-}
-
-/// Remove instance directories left behind by earlier daemon processes.
-pub fn cleanup_other_instances_blocking(
-    root: &Path,
-    daemon_id: &str,
-    instance_id: &str,
-) -> std::io::Result<()> {
-    let daemon_dir = root.join(daemon_id);
-    let entries = match std::fs::read_dir(&daemon_dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name() == instance_id {
-            continue;
-        }
-        if entry.file_type()?.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-        }
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-    use super::{ReplayLog, cleanup_other_instances};
+    use super::ReplayLog;
 
     #[tokio::test]
     async fn capture_completion_waits_for_the_actual_output_write_result() {
         let root = tempfile::tempdir().unwrap();
-        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 1024)
+        let mut log = ReplayLog::create(&root.path().join("00000000.bin"), 1024)
             .await
             .unwrap();
-        let output_path = log.session_dir().join("output.log");
+        let output_path = log.path().to_path_buf();
         // Tokio accepts this small write into its buffer, but the actual OS
         // write must fail on this real read-only descriptor.
         log.file = Some(tokio::fs::File::from_std(
@@ -350,13 +287,13 @@ mod tests {
         log.append("not written").await.unwrap();
         assert!(log.finish_capture().await.is_err());
         assert_eq!(std::fs::metadata(&output_path).unwrap().len(), 0);
-        assert!(!log.session_dir().join("exit.json").exists());
+        assert!(!log.path().with_extension("json").exists());
     }
 
     #[tokio::test]
     async fn appends_and_reads_at_absolute_offsets() {
         let root = tempfile::tempdir().unwrap();
-        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 1024)
+        let mut log = ReplayLog::create(&root.path().join("00000000.bin"), 1024)
             .await
             .unwrap();
         log.append("hello").await.unwrap();
@@ -368,7 +305,7 @@ mod tests {
     #[tokio::test]
     async fn window_overflow_advances_earliest_offset() {
         let root = tempfile::tempdir().unwrap();
-        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 5)
+        let mut log = ReplayLog::create(&root.path().join("00000000.bin"), 5)
             .await
             .unwrap();
         log.append("abc").await.unwrap();
@@ -383,7 +320,7 @@ mod tests {
     #[tokio::test]
     async fn chunk_limits_preserve_characters_and_absolute_offsets() {
         let root = tempfile::tempdir().unwrap();
-        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 512 * 1024)
+        let mut log = ReplayLog::create(&root.path().join("00000000.bin"), 512 * 1024)
             .await
             .unwrap();
         let text = "aé🙂中tail";
@@ -424,7 +361,7 @@ mod tests {
             ("interior", b"valid\xfftail".as_slice()),
             ("end", b"valid\xe2"),
         ] {
-            let mut log = ReplayLog::open(root.path(), "daemon", "instance", id, 1024)
+            let mut log = ReplayLog::create(&root.path().join(format!("{id}.bin")), 1024)
                 .await
                 .unwrap();
             log.append(&"x".repeat(damaged.len())).await.unwrap();
@@ -439,7 +376,7 @@ mod tests {
     #[tokio::test]
     async fn trim_keeps_utf8_boundaries() {
         let root = tempfile::tempdir().unwrap();
-        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 1024)
+        let mut log = ReplayLog::create(&root.path().join("00000000.bin"), 1024)
             .await
             .unwrap();
         log.append("aé").await.unwrap();
@@ -454,27 +391,27 @@ mod tests {
     #[tokio::test]
     async fn a_failed_circular_write_cannot_be_read_as_valid_retained_output() {
         let root = tempfile::tempdir().unwrap();
-        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 4)
+        let mut log = ReplayLog::create(&root.path().join("00000000.bin"), 4)
             .await
             .unwrap();
         log.append("abcd").await.unwrap();
         assert_eq!(log.read(0, 4).await.unwrap().text.as_bytes(), b"abcd");
         log.file = Some(tokio::fs::File::from_std(
-            std::fs::File::open(log.session_dir().join("output.log")).unwrap(),
+            std::fs::File::open(log.path()).unwrap(),
         ));
         // Overflow observes the deferred write result while finding the new
         // UTF-8 head. The failed ring must not serve its old logical range.
         assert!(log.append("efgh").await.is_err());
         assert!(log.read(0, 4).await.is_err());
         assert!(log.append("later").await.is_err());
-        log.remove_session_dir().await.unwrap();
-        assert!(!log.session_dir().exists());
+        log.remove_file().await.unwrap();
+        assert!(!log.path().exists());
     }
 
     #[tokio::test]
     async fn circular_replay_retains_wrapped_utf8_without_rewriting_acknowledged_bytes() {
         let root = tempfile::tempdir().unwrap();
-        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 17)
+        let mut log = ReplayLog::create(&root.path().join("00000000.bin"), 17)
             .await
             .unwrap();
         // Force short reads, including inside four-byte UTF-8 characters and
@@ -493,7 +430,7 @@ mod tests {
             );
             assert!(log.total_bytes() - log.earliest_offset() <= 20);
         }
-        let path = log.session_dir().join("output.log");
+        let path = log.path().to_path_buf();
         let before = tokio::fs::read(&path).await.unwrap();
         assert!(before.len() <= 20);
         #[cfg(unix)]
@@ -526,15 +463,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let text = "aé🙂".repeat(100);
         for window in 1..16 {
-            let mut log = ReplayLog::open(
-                root.path(),
-                "daemon",
-                "instance",
-                &window.to_string(),
-                window,
-            )
-            .await
-            .unwrap();
+            let mut log = ReplayLog::create(&root.path().join(format!("{window:08x}.bin")), window)
+                .await
+                .unwrap();
             log.append(&text).await.unwrap();
             let start = log.earliest_offset() as usize;
             assert!(text.is_char_boundary(start));
@@ -549,7 +480,7 @@ mod tests {
     #[tokio::test]
     async fn a_large_append_writes_only_the_retained_tail() {
         let root = tempfile::tempdir().unwrap();
-        let mut log = ReplayLog::open(root.path(), "daemon", "instance", "session", 8)
+        let mut log = ReplayLog::create(&root.path().join("00000000.bin"), 8)
             .await
             .unwrap();
         for _ in 0..100 {
@@ -557,28 +488,19 @@ mod tests {
             assert_eq!(log.read(0, 100).await.unwrap().text.as_bytes(), b"xxxxxxxx");
             log.trim_to_offset(log.total_bytes()).await.unwrap();
         }
-        assert!(
-            tokio::fs::metadata(log.session_dir().join("output.log"))
-                .await
-                .unwrap()
-                .len()
-                <= 11
-        );
+        assert!(tokio::fs::metadata(log.path()).await.unwrap().len() <= 11);
     }
 
     #[tokio::test]
-    async fn cleanup_removes_other_instance_directories() {
+    async fn creating_a_second_capture_never_truncates_an_existing_file() {
         let root = tempfile::tempdir().unwrap();
-        tokio::fs::create_dir_all(root.path().join("daemon/old"))
-            .await
-            .unwrap();
-        tokio::fs::create_dir_all(root.path().join("daemon/current"))
-            .await
-            .unwrap();
-        cleanup_other_instances(root.path(), "daemon", "current")
-            .await
-            .unwrap();
-        assert!(!root.path().join("daemon/old").exists());
-        assert!(root.path().join("daemon/current").exists());
+        let path = root.path().join("00000000.bin");
+        let mut log = ReplayLog::create(&path, 1024).await.unwrap();
+        log.append("kept").await.unwrap();
+        assert_eq!(
+            ReplayLog::create(&path, 1024).await.unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(log.read(0, 100).await.unwrap().text, "kept");
     }
 }

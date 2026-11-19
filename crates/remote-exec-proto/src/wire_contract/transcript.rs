@@ -10,6 +10,10 @@ use super::TranscriptSeal;
 pub struct TranscriptOpen {
     /// Public session identifier.
     pub public_session_id: String,
+    /// Reject an existing archive, including an empty one. Reconnects resume
+    /// with this unset after the initial creation was acknowledged.
+    #[serde(default)]
+    pub create_new: bool,
 }
 
 /// Result of opening a transcript.

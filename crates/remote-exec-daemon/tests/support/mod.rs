@@ -5,22 +5,23 @@ pub mod fixture;
 pub mod mux_client;
 pub mod spawn;
 
-/// A real directory-removal fault that is undone before fixture shutdown even
+/// A real file-removal fault that is undone before fixture shutdown even
 /// when an assertion fails while the source cleanup owner is waiting on it.
 #[cfg(unix)]
 #[allow(dead_code, reason = "shared by source release and owner-expiry tests")]
-pub struct DirectoryCleanupFault {
+pub struct FileCleanupFault {
     path: std::path::PathBuf,
     saved: Option<std::path::PathBuf>,
 }
 
 #[cfg(unix)]
 #[allow(dead_code, reason = "shared by source release and owner-expiry tests")]
-impl DirectoryCleanupFault {
+impl FileCleanupFault {
     pub fn new(path: &std::path::Path) -> Self {
         let saved = path.with_extension("cleanup-fault-saved");
         std::fs::rename(path, &saved).unwrap();
-        std::fs::write(path, b"hold actual directory cleanup").unwrap();
+        std::fs::create_dir(path).unwrap();
+        std::fs::write(path.join("blocker"), b"hold actual file cleanup").unwrap();
         Self {
             path: path.to_path_buf(),
             saved: Some(saved),
@@ -33,7 +34,7 @@ impl DirectoryCleanupFault {
 
     fn restore_inner(&mut self) -> std::io::Result<()> {
         if let Some(saved) = &self.saved {
-            std::fs::remove_file(&self.path)?;
+            std::fs::remove_dir_all(&self.path)?;
             std::fs::rename(saved, &self.path)?;
             self.saved.take();
         }
@@ -42,7 +43,7 @@ impl DirectoryCleanupFault {
 }
 
 #[cfg(unix)]
-impl Drop for DirectoryCleanupFault {
+impl Drop for FileCleanupFault {
     fn drop(&mut self) {
         let _ = self.restore_inner();
     }

@@ -86,7 +86,7 @@ inline void test_exec_native_lifecycle_over_mux() {
             if (const auto retained = exec.find_output(opened.daemon_session_id)) {
                 TEST_FAIL_MESSAGE(
                     "unclaimed exec remained after reset at Takeover byte " + std::to_string(cut)
-                    + "; replay=" + retained->session_dir()
+                    + "; replay=" + retained->path()
                     + "; discarded=" + std::to_string(retained->discarded())
                     + "; terminal=" + std::to_string(bool(retained->terminal()))
                 );
