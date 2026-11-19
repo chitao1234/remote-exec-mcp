@@ -180,13 +180,98 @@ async fn stdin_fragmented_utf8_and_crlf_finish_with_one_control_response() {
             .await
             .unwrap();
     }
+    // Let the consumed input finish the process before FIN reaches its control
+    // stream. Natural process-group cleanup must not invalidate that write.
+    let (text, exit) = collect_to_exit(&mut output).await;
+    assert_eq!(text, "received:<中>");
+    assert_eq!(exit.code, 0);
     input.shutdown().await.unwrap();
     let written: ExecControlResponse = read_response_json(&mut input, MessageKind::ExecWriteStart)
         .await
         .unwrap();
     assert_eq!(written.daemon_session_id, response.daemon_session_id);
-    let (text, exit) = collect_to_exit(&mut output).await;
-    assert_eq!(text, "received:<中>");
+    let mut late_input = mux
+        .write_request(
+            MessageKind::ExecWriteStart,
+            &ExecWriteStart {
+                daemon_session_id: response.daemon_session_id.clone(),
+                content_bytes: 1,
+                pty_size: None,
+            },
+        )
+        .await;
+    let error =
+        read_response_json::<ExecControlResponse>(&mut late_input, MessageKind::ExecWriteStart)
+            .await
+            .unwrap_err();
+    assert!(
+        matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "stdin_closed")
+    );
+    release(
+        &mux,
+        &response.daemon_session_id,
+        ExecReleaseMode::Committed(exit.final_offset),
+    )
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stopped_source_rejects_input_that_still_has_unwritten_bytes() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let response = start_detached(
+        &mux,
+        "stty raw -echo; printf ready; dd bs=1 count=1 2>/dev/null >/dev/null; printf consumed; sleep 30",
+        true,
+    )
+    .await;
+    let mut output = attach(&mux, &response.daemon_session_id, 0).await;
+    replay_info(&mut output).await;
+    assert_eq!(
+        read_frame(&mut output).await.unwrap().0,
+        MessageKind::ExecOutputChunk
+    );
+    let mut input = mux
+        .write_request(
+            MessageKind::ExecWriteStart,
+            &ExecWriteStart {
+                daemon_session_id: response.daemon_session_id.clone(),
+                content_bytes: 2,
+                pty_size: None,
+            },
+        )
+        .await;
+    remote_exec_mux::write_frame(&mut input, MessageKind::RawData, b"x")
+        .await
+        .unwrap();
+    let (kind, body) = read_frame(&mut output).await.unwrap();
+    assert_eq!(kind, MessageKind::ExecOutputChunk);
+    assert_eq!(
+        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
+            .unwrap()
+            .text,
+        "consumed"
+    );
+    let mut stop = mux
+        .write_request(
+            MessageKind::ExecStop,
+            &ExecStop {
+                daemon_session_id: response.daemon_session_id.clone(),
+                cause: ExecCloseCause::Stopped,
+            },
+        )
+        .await;
+    let _: ExecStopped = read_response_json(&mut stop, MessageKind::ExecStop)
+        .await
+        .unwrap();
+    let error = read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "stdin_closed")
+    );
+    let (_, exit) = collect_to_exit(&mut output).await;
     release(
         &mux,
         &response.daemon_session_id,

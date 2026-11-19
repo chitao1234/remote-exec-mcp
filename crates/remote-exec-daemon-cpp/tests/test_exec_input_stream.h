@@ -103,16 +103,28 @@ inline void test_finite_exec_input_over_mux() {
         native_ping(client, peer.get(), 301U);
         TEST_ASSERT(!exec.find_output(running.daemon_session_id)->terminal());
 #ifndef _WIN32
+        const auto wait_text = [&](const std::shared_ptr<ExecReplayLog>& output,
+                                   const std::string& text) {
+            const auto deadline = platform::monotonic_ms() + 3000U;
+            while (output->read(0U, 4096U).bytes.find(text) == std::string::npos
+                   && platform::monotonic_ms() < deadline)
+                platform::sleep_ms(1U);
+            TEST_ASSERT(output->read(0U, 4096U).bytes.find(text) != std::string::npos);
+        };
+        const auto stop = [&](const std::string& id) {
+            std::uint32_t stream;
+            TEST_ASSERT(client.open_stream(&stream));
+            remote_exec::wire::ExecStop request;
+            request.daemon_session_id = id;
+            send_tlv(client, peer.get(), stream, MessageKind::ExecStop, request);
+            response(stream, MessageKind::ExecStopped);
+        };
         start.tty = true;
         start.cmd = "stty -echo; printf 'READY\\n'; IFS= read -r a; IFS= read -r b; printf 'A:%s "
                     "B:%s\\n' \"$a\" \"$b\"";
         const auto tty = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
         const auto log = exec.find_output(tty.daemon_session_id);
-        const auto ready = platform::monotonic_ms() + 3000U;
-        while (log->read(0U, 4096U).bytes.find("READY") == std::string::npos
-               && platform::monotonic_ms() < ready)
-            platform::sleep_ms(1U);
-        TEST_ASSERT(log->read(0U, 4096U).bytes.find("READY") != std::string::npos);
+        wait_text(log, "READY");
         const auto empty_cancel = begin(tty.daemon_session_id, 4U);
         native_ping(client, peer.get(), 305U);
         TEST_ASSERT(client.reset_stream(empty_cancel));
@@ -139,29 +151,73 @@ inline void test_finite_exec_input_over_mux() {
         TEST_ASSERT(result.exit_code == 0);
         TEST_ASSERT(result.output.find("A:one B:two") != std::string::npos);
 
-        // A completed write block is observable before request FIN. Cancelling
-        // then must stop and join the process instead of admitting later input.
-        start.cmd = "stty raw -echo; printf 'READY\\n'; head -c 3 >/dev/null; printf "
-                    "'CONSUMED\\n'; sleep 30";
-        const auto partial = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
-        const auto partial_log = exec.find_output(partial.daemon_session_id);
-        const auto ready_partial = platform::monotonic_ms() + 3000U;
-        while (partial_log->read(0U, 4096U).bytes.find("READY") == std::string::npos
-               && platform::monotonic_ms() < ready_partial)
-            platform::sleep_ms(1U);
-        const auto partial_input = begin(partial.daemon_session_id, 100U);
-        write_data(partial_input, "abc");
-        const auto consumed = platform::monotonic_ms() + 3000U;
-        while (partial_log->read(0U, 4096U).bytes.find("CONSUMED") == std::string::npos
-               && platform::monotonic_ms() < consumed)
-            platform::sleep_ms(1U);
-        TEST_ASSERT(partial_log->read(0U, 4096U).bytes.find("CONSUMED") != std::string::npos);
-        TEST_ASSERT(client.reset_stream(partial_input));
-        pump(client, peer.get());
-        const auto stopped = platform::monotonic_ms() + 3000U;
-        while (!partial_log->terminal() && platform::monotonic_ms() < stopped)
-            platform::sleep_ms(1U);
-        TEST_ASSERT(partial_log->terminal());
+        for (const bool explicit_stop : {false, true}) {
+            start.cmd =
+                "stty -echo; printf 'READY\\n'; IFS= read -r value; printf 'DONE:%s\\n' \"$value\"";
+            if (explicit_stop)
+                start.cmd += "; sleep 30";
+            const auto completed = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+            const auto completed_log = exec.find_output(completed.daemon_session_id);
+            wait_text(completed_log, "READY");
+            const auto input = begin(completed.daemon_session_id, 5U);
+            write_data(input, "done\n");
+            wait_text(completed_log, "DONE:done");
+            if (explicit_stop)
+                stop(completed.daemon_session_id);
+            // The C++ source publishes terminal after its controls end. Observe
+            // the actual exit waiter instead of letting request FIN win a race.
+            bool exited = false;
+            const auto deadline = platform::monotonic_ms() + 3000U;
+            while (!exited && platform::monotonic_ms() < deadline) {
+                on_loop(loop, [&]() {
+                    exited = exec.process_exited_for_testing(completed.daemon_session_id);
+                });
+                if (!exited)
+                    platform::sleep_ms(1U);
+            }
+            TEST_ASSERT(exited);
+            finish(input);
+            response(input, MessageKind::ExecWriteResponse);
+            const auto late_input = begin(completed.daemon_session_id, 1U);
+            response(late_input, MessageKind::Error);
+            const auto captured = collect_exec(client, peer.get(), completed.daemon_session_id);
+            TEST_ASSERT(captured.output.find("DONE:done") != std::string::npos);
+            if (!explicit_stop)
+                TEST_ASSERT(captured.exit_code == 0);
+        }
+
+        start.cmd = "stty raw -echo; printf 'READY\\n'; head -c 1 >/dev/null; "
+                    "printf 'CONSUMED\\n'; sleep 30";
+        const auto unfinished = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+        const auto unfinished_log = exec.find_output(unfinished.daemon_session_id);
+        wait_text(unfinished_log, "READY");
+        const auto unfinished_input = begin(unfinished.daemon_session_id, 2U);
+        write_data(unfinished_input, "x");
+        wait_text(unfinished_log, "CONSUMED");
+        stop(unfinished.daemon_session_id);
+        response(unfinished_input, MessageKind::Error);
+        const auto after_stop = begin(unfinished.daemon_session_id, 1U);
+        response(after_stop, MessageKind::Error);
+        (void)collect_exec(client, peer.get(), unfinished.daemon_session_id);
+
+        // Cancellation remains active both before and after all declared bytes
+        // reach the process, while the finite request still lacks its FIN.
+        for (const std::uint64_t length : {3U, 100U}) {
+            start.cmd = "stty raw -echo; printf 'READY\\n'; head -c 3 >/dev/null; printf "
+                        "'CONSUMED\\n'; sleep 30";
+            const auto partial = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+            const auto partial_log = exec.find_output(partial.daemon_session_id);
+            wait_text(partial_log, "READY");
+            const auto partial_input = begin(partial.daemon_session_id, length);
+            write_data(partial_input, "abc");
+            wait_text(partial_log, "CONSUMED");
+            TEST_ASSERT(client.reset_stream(partial_input));
+            pump(client, peer.get());
+            const auto stopped = platform::monotonic_ms() + 3000U;
+            while (!partial_log->terminal() && platform::monotonic_ms() < stopped)
+                platform::sleep_ms(1U);
+            TEST_ASSERT(partial_log->terminal());
+        }
 #endif
         // An empty poll does not retain physical source capacity. If release
         // wins before its FIN, its eventual error must also release callbacks.

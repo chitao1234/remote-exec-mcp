@@ -345,6 +345,11 @@ std::shared_ptr<ExecRequestInterest> ExecService::start_async(
     return work->interest;
 }
 #ifdef REMOTE_EXEC_CPP_TESTING
+bool ExecService::process_exited_for_testing(const std::string& id) const {
+    const auto session = find_session(id);
+    return session && session->process_exit;
+}
+
 std::weak_ptr<const ExecStartRequestSpec> ExecService::waiting_start_for_testing(
     const std::shared_ptr<ExecRequestInterest>& interest,
     std::size_t* wire_bytes
@@ -800,7 +805,7 @@ void ExecService::complete_input_chunk(const std::shared_ptr<ExecSession>& sessi
     work->offset = 0U;
     work->phase = ExecControlWork::Phase::Active;
     if (work->input_finished) {
-        finish_control(session, acknowledgement(session));
+        pump_controls(session);
         return;
     }
     auto consumed = std::move(work->consumed);
@@ -808,16 +813,25 @@ void ExecService::complete_input_chunk(const std::shared_ptr<ExecSession>& sessi
     update_output_interest(session);
     if (consumed)
         consumed(acknowledgement(session));
+    pump_controls(session);
 }
 void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
     if (session->controls.empty())
         return;
     const auto work = session->controls.front();
     const auto available = request_availability(session->owner, work->lease);
-    const bool cancelled = work->interest->cancelled.load() || available.has_error || session->close
-                           || session->process_exit;
+    const bool request_cancelled = work->interest->cancelled.load() || available.has_error;
+    // Active means resize completed. Empty pending bytes then distinguish a
+    // physically completed finite input from one still waiting to be written.
+    const bool applied = work->phase == ExecControlWork::Phase::Active
+                         && work->received == work->expected && work->carry.empty()
+                         && work->prepared->chars.empty();
+    const bool cancelled =
+        request_cancelled || (!applied && (session->close || session->process_exit));
     if (work->phase == ExecControlWork::Phase::Running) {
-        if (cancelled && work->input_started.load() && !session->close)
+        // A source exit cannot tell whether an in-flight native write completed.
+        // Its physical result returns first, then completion reconciles this loop.
+        if (request_cancelled && work->input_started.load() && !session->close)
             stop_session(session, false, remote_exec::wire::ExecCloseCause::Cancelled);
         return;
     }

@@ -149,6 +149,10 @@ pub struct ExecInput {
 }
 
 impl ExecInput {
+    fn pending_input(&self) -> bool {
+        self.received != self.expected || !self.carry.is_empty()
+    }
+
     fn interruption_error(&self, queued: bool) -> HostRpcError {
         if let Err(error) = check_execution(&self.owner, &self.connection) {
             return error;
@@ -156,7 +160,7 @@ impl ExecInput {
         if self.request.is_cancelled() {
             return logged_bad_request(RpcErrorCode::RequestTimeout, "session input was cancelled");
         }
-        if (self.expected != 0 || self._permit.is_some()) && self.output.control_is_closed() {
+        if (queued || self.pending_input()) && self.output.control_is_closed() {
             return logged_bad_request(RpcErrorCode::StdinClosed, "session input is closed");
         }
         logged_bad_request(
@@ -175,7 +179,7 @@ impl ExecInput {
             _ = self.connection.cancelled() => {},
             _ = self.owner.expired() => {},
             _ = async {
-                if self.expected != 0 || self._permit.is_some() { self.output.control_cancelled().await }
+                if self.pending_input() { self.output.control_cancelled().await }
                 else { std::future::pending().await }
             } => {},
             _ = tokio::time::sleep_until(self.deadline) => {},
@@ -186,7 +190,7 @@ impl ExecInput {
     pub async fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), HostRpcError> {
         check_execution(&self.owner, &self.connection)?;
         if self.request.is_cancelled()
-            || ((self.expected != 0 || self._permit.is_some()) && self.output.control_is_closed())
+            || (self.pending_input() && self.output.control_is_closed())
             || tokio::time::Instant::now() >= self.deadline
         {
             return Err(self.interruption_error(false));
@@ -315,13 +319,9 @@ impl ExecInput {
                 "Unknown daemon session",
             ));
         }
-        if self._permit.is_some() && self.output.control_is_closed() {
-            self.abort().await;
-            return Err(logged_bad_request(
-                RpcErrorCode::StdinClosed,
-                "session input is closed",
-            ));
-        }
+        // Every declared byte and resize has already succeeded. Process exit
+        // or stop may close later input while FIN is in flight; it cannot undo
+        // that completed write. Caller/owner/deadline cancellation still fails.
         if self.request.is_cancelled() || tokio::time::Instant::now() >= self.deadline {
             let error = self.interruption_error(false);
             self.abort().await;
@@ -432,6 +432,7 @@ pub async fn prepare_exec_input(
     };
     let (writer, serial) = tokio::select! {
         biased;
+        _ = input.output.control_cancelled() => return Err(input.interruption_error(true)),
         _ = input.cancelled() => return Err(input.interruption_error(true)),
         result = prepare => result?,
     };

@@ -127,6 +127,8 @@ public:
     // Internal creation/test access; ordinary Resume uses authorized_output.
     std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
 #ifdef REMOTE_EXEC_CPP_TESTING
+    // Call on the session loop, after the real exit waiter publishes its result.
+    bool process_exited_for_testing(const std::string& id) const;
     // Call on the session loop. Only waiting preparations are observable;
     // workers own and may mutate a running start's payload.
     std::weak_ptr<const ExecStartRequestSpec> waiting_start_for_testing(
