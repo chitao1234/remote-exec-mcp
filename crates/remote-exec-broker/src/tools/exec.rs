@@ -40,9 +40,9 @@ pub async fn exec_command(
 
     let creation = crate::exec_transcripts::ExecCreationInterest::new();
     let request = ExecStartRequest {
-        cmd: input.cmd.clone(),
-        workdir: input.workdir.clone(),
-        shell: input.shell.clone(),
+        cmd: input.cmd,
+        workdir: input.workdir,
+        shell: input.shell,
         tty: input.tty,
         login: input.login,
     };
@@ -64,7 +64,6 @@ pub async fn exec_command(
     let (fetch, receipt) = handoff.with_creation(creation).into_parts();
     let output = push_output(
         input.target,
-        input.cmd,
         Some(&started.public_session_id),
         fetch,
         started.warnings,
@@ -170,7 +169,6 @@ async fn write_stdin_inner(
     let exit_code = fetch.exit_code;
     let output = push_output(
         view.target.clone(),
-        view.session_command.clone(),
         Some(&input.session_id),
         fetch,
         warnings,
@@ -186,7 +184,6 @@ async fn write_stdin_inner(
 
 fn push_output(
     target: String,
-    session_command: String,
     session_id: Option<&str>,
     fetch: ExecFetch,
     warnings: Vec<ExecWarning>,
@@ -200,7 +197,6 @@ fn push_output(
         session_id: fetch
             .running
             .then(|| session_id.unwrap_or_default().to_string()),
-        session_command: Some(session_command),
         original_token_count: Some(u32::try_from(fetch.delta_token_count).unwrap_or(u32::MAX)),
         output: fetch.text,
         status: fetch.status.wire_value().to_string(),

@@ -84,6 +84,8 @@ depending on those capabilities.
   input.
 - Treat `session_id: null` as completion. Otherwise, continue with
   `remote_write_stdin`.
+- Keep your own association between a session ID and its command when running
+  several commands; results do not echo the original command.
 - Check `exit_code`, `output`, and `warnings` before deciding that the command
   succeeded.
 - Expect long output to be truncated when `max_output_tokens` is set.

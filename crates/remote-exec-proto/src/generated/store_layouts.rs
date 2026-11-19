@@ -59,7 +59,6 @@ pub mod broker_sessions {
         pub daemon_id: String,
         pub daemon_session_id: String,
         pub daemon_instance_id: String,
-        pub session_command: String,
         pub captured_through: u64,
         pub completion: Option<crate::wire_contract::BrokerCompletion>,
         pub delivery_kind: DeliveryKind,
@@ -78,7 +77,6 @@ pub mod broker_sessions {
         pub daemon_id: &'a String,
         pub daemon_session_id: &'a String,
         pub daemon_instance_id: &'a String,
-        pub session_command: &'a String,
         pub captured_through: u64,
         pub completion: Option<&'a crate::wire_contract::BrokerCompletion>,
         pub delivery_kind: DeliveryKind,
@@ -90,14 +88,13 @@ pub mod broker_sessions {
         pub persistent_fields: &'a Record,
     }
     impl Session {
-        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14];
         pub const RAW_FIELDS: &'static [u32] = &[8];
         pub const SESSION_ID: u32 = 1;
         pub const TARGET: u32 = 2;
         pub const DAEMON_ID: u32 = 3;
         pub const DAEMON_SESSION_ID: u32 = 4;
         pub const DAEMON_INSTANCE_ID: u32 = 5;
-        pub const SESSION_COMMAND: u32 = 6;
         pub const CAPTURED_THROUGH: u32 = 7;
         pub const COMPLETION: u32 = 8;
         pub const DELIVERY_KIND: u32 = 9;
@@ -114,7 +111,6 @@ pub mod broker_sessions {
                 daemon_id: fields.required(3)?,
                 daemon_session_id: fields.required(4)?,
                 daemon_instance_id: fields.required(5)?,
-                session_command: fields.required(6)?,
                 captured_through: fields.required(7)?,
                 completion: fields.optional(8)?,
                 delivery_kind: fields.required(9)?,
@@ -139,7 +135,6 @@ pub mod broker_sessions {
                 daemon_id: &self.daemon_id,
                 daemon_session_id: &self.daemon_session_id,
                 daemon_instance_id: &self.daemon_instance_id,
-                session_command: &self.session_command,
                 captured_through: self.captured_through,
                 completion: self.completion.as_ref(),
                 delivery_kind: self.delivery_kind,
@@ -163,7 +158,6 @@ pub mod broker_sessions {
             fields.set(3, self.daemon_id)?;
             fields.set(4, self.daemon_session_id)?;
             fields.set(5, self.daemon_instance_id)?;
-            fields.set(6, self.session_command)?;
             fields.set(7, &self.captured_through)?;
             if let Some(value) = self.completion {
                 fields.set(8, value)?;
@@ -673,7 +667,7 @@ mod baseline_tests {
     use crate::id_tlv::store::Record;
 
     #[test]
-    fn broker_sessions_matches_the_pre_generation_counted_array_bytes() {
+    fn broker_sessions_keep_field_ids_and_accept_pre_command_removal_bytes() {
         use broker_sessions::*;
         let session = Session {
             session_id: "s".into(),
@@ -681,7 +675,6 @@ mod baseline_tests {
             daemon_id: "d".into(),
             daemon_session_id: "p".into(),
             daemon_instance_id: "i".into(),
-            session_command: "c".into(),
             captured_through: 0,
             completion: None,
             delivery_kind: DeliveryKind::Pending,
@@ -698,11 +691,23 @@ mod baseline_tests {
             next_use_order: 1,
             persistent_fields: Record::default(),
         };
-        let expected = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x06\x01c\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
+        let expected = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x20\x01\x1e\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
         assert_eq!(root.encode_file(0).unwrap(), expected);
         let (minor, decoded) = Root::decode_file(expected).unwrap();
         assert_eq!(minor, 0);
         assert_eq!(decoded, root);
+        // The passive codec still preserves unknown field 6 from old bytes.
+        // Only the broker restore adapter owns discarding obsolete command text.
+        let legacy = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x06\x01c\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
+        let (minor, decoded) = Root::decode_file(legacy).unwrap();
+        assert_eq!(minor, 0);
+        let mut preserved = root;
+        preserved.sessions[0]
+            .persistent_fields
+            .set(6, &"c".to_owned())
+            .unwrap();
+        assert_eq!(decoded, preserved);
+        assert_eq!(decoded.encode_file(minor).unwrap(), legacy);
     }
 
     #[test]

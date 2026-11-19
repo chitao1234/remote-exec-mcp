@@ -38,22 +38,31 @@ mod baseline_tests {
     use crate::id_tlv::store::Record;
 
     #[test]
-    fn broker_sessions_matches_the_pre_generation_counted_array_bytes() {
+    fn broker_sessions_keep_field_ids_and_accept_pre_command_removal_bytes() {
         use broker_sessions::*;
         let session = Session {
             session_id: "s".into(), target: "t".into(), daemon_id: "d".into(),
-            daemon_session_id: "p".into(), daemon_instance_id: "i".into(), session_command: "c".into(),
+            daemon_session_id: "p".into(), daemon_instance_id: "i".into(),
             captured_through: 0, completion: None, delivery_kind: DeliveryKind::Pending,
             delivered_through: 0, intent: None, last_used_order: 1,
             endpoint_kind: EndpointKind::EmbeddedLocal, endpoint_daemon_id: None,
             persistent_fields: Record::default(),
         };
         let root = Root {broker_id: "b".into(), sessions: vec![session], next_use_order: 1, persistent_fields: Record::default()};
-        let expected = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x06\x01c\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
+        let expected = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x20\x01\x1e\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
         assert_eq!(root.encode_file(0).unwrap(), expected);
         let (minor, decoded) = Root::decode_file(expected).unwrap();
         assert_eq!(minor, 0);
         assert_eq!(decoded, root);
+        // The passive codec still preserves unknown field 6 from old bytes.
+        // Only the broker restore adapter owns discarding obsolete command text.
+        let legacy = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x06\x01c\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
+        let (minor, decoded) = Root::decode_file(legacy).unwrap();
+        assert_eq!(minor, 0);
+        let mut preserved = root;
+        preserved.sessions[0].persistent_fields.set(6, &"c".to_owned()).unwrap();
+        assert_eq!(decoded, preserved);
+        assert_eq!(decoded.encode_file(minor).unwrap(), legacy);
     }
 
     #[test]

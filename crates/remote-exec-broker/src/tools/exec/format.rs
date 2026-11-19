@@ -23,11 +23,6 @@ pub(super) fn prepend_warning_text(text: String, warnings: &[ExecWarning]) -> St
 }
 
 pub(super) fn format_exec_text(result: &CommandToolResult) -> String {
-    let command = result
-        .session_command
-        .as_deref()
-        .map(|cmd| format!("Command: {cmd}\n"))
-        .unwrap_or_default();
     let original = result
         .original_token_count
         .map(|count| format!("\nOriginal token count: {count}"))
@@ -47,7 +42,7 @@ pub(super) fn format_exec_text(result: &CommandToolResult) -> String {
         ),
     };
     format!(
-        "{command}Chunk ID: {}\nWall time: {:.3} seconds\n{status}{original}\nOutput:\n{}",
+        "Chunk ID: {}\nWall time: {:.3} seconds\n{status}{original}\nOutput:\n{}",
         result.chunk_id.as_deref().unwrap_or("n/a"),
         result.wall_time_seconds,
         result.output
@@ -61,24 +56,18 @@ mod tests {
     use remote_exec_proto::rpc::ExecWarning;
 
     #[test]
-    fn format_command_text_includes_original_token_count_when_present() {
+    fn format_exec_text_starts_at_chunk_metadata_and_includes_token_count() {
         let text = format_exec_text(&completed_response());
 
+        assert!(text.starts_with("Chunk ID: abc123\n"));
         assert!(text.contains("Original token count: 6"));
     }
 
     #[test]
-    fn format_poll_text_includes_original_token_count_when_present() {
-        let text = format_exec_text(&completed_response());
-
-        assert!(text.contains("Original token count: 6"));
-    }
-
-    #[test]
-    fn format_poll_text_includes_command_when_present() {
-        let text = format_exec_text(&completed_response());
-
-        assert!(text.starts_with("Command: printf hi\n"));
+    fn format_exec_text_preserves_program_output_verbatim() {
+        let mut result = completed_response();
+        result.output = "Command: printed by the program\nnext line\n".into();
+        assert!(format_exec_text(&result).ends_with(&format!("Output:\n{}", result.output)));
     }
 
     #[test]
@@ -113,7 +102,6 @@ mod tests {
             wall_time_seconds: 0.25,
             exit_code: Some(0),
             session_id: None,
-            session_command: Some("printf hi".to_string()),
             original_token_count: Some(6),
             output: "one two three".to_string(),
             status: "exited".to_string(),

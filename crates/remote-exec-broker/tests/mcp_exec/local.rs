@@ -36,10 +36,8 @@ async fn exec_command_and_write_stdin_work_for_enabled_local_target() {
         .expect("running local session")
         .to_string();
     assert_eq!(started.structured_content["target"], "local");
-    assert_eq!(
-        started.structured_content["session_command"],
-        serde_json::Value::String(LOCAL_LONG_RUNNING_CMD.to_string())
-    );
+    assert!(started.structured_content.get("session_command").is_none());
+    assert!(started.text_output().starts_with("Chunk ID:"));
 
     let polled = fixture
         .call_tool(
@@ -53,10 +51,35 @@ async fn exec_command_and_write_stdin_work_for_enabled_local_target() {
         .await;
 
     assert_eq!(polled.structured_content["target"], "local");
-    assert!(polled.text_output().contains("Command:"));
+    assert!(polled.text_output().starts_with("Chunk ID:"));
+    assert!(polled.structured_content.get("session_command").is_none());
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_command_metadata_preserves_a_command_header_printed_by_the_process() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    #[cfg(unix)]
+    let cmd = "printf 'Command: printed by the process\\n'";
+    #[cfg(windows)]
+    let cmd = "echo Command: printed by the process";
+    let result = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target":"local", "cmd":cmd, "shell":LOCAL_TEST_SHELL,
+            "login":false, "yield_time_ms":5000}),
+        )
+        .await;
     assert_eq!(
-        polled.structured_content["session_command"],
-        serde_json::Value::String(LOCAL_LONG_RUNNING_CMD.to_string())
+        result.structured_content["output"],
+        "Command: printed by the process\n"
+    );
+    assert!(result.structured_content.get("session_command").is_none());
+    assert!(result.text_output().starts_with("Chunk ID:"));
+    assert!(
+        result
+            .text_output()
+            .ends_with("Output:\nCommand: printed by the process\n")
     );
     fixture.shutdown().await;
 }

@@ -154,7 +154,6 @@ pub(crate) struct ExecFetch {
 pub(crate) struct ExecView {
     pub(crate) public_session_id: String,
     pub(crate) target: String,
-    pub(crate) session_command: String,
     sessions: SessionStore,
     transcript: ViewTranscript,
     transcript_path: String,
@@ -958,7 +957,6 @@ impl ExecTranscripts {
         let view = Arc::new(ExecView {
             public_session_id: record.session_id.clone(),
             target: record.target.clone(),
-            session_command: record.session_command.clone(),
             sessions,
             transcript,
             transcript_path: opened.path,
@@ -1741,7 +1739,6 @@ mod tests {
                 "daemon-a".into(),
                 "private".into(),
                 "instance".into(),
-                "command".into(),
                 TranscriptEndpoint::EmbeddedLocal,
             )
             .await

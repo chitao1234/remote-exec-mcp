@@ -690,7 +690,6 @@ impl BrokerState {
             daemon_id: info.daemon_id.clone(),
             daemon_session_id: String::new(),
             daemon_instance_id: info.daemon_instance_id.clone(),
-            session_command: request.cmd.clone(),
             captured_through: 0,
             completion: None,
             delivery: SessionDelivery::Pending(0),
@@ -717,7 +716,7 @@ impl BrokerState {
         let starting = tokio::select! {
             biased;
             _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-            result = target.start_exec(&request) => result,
+            result = target.start_exec(request) => result,
         };
         let pending = starting.map_err(DaemonClientError::into_anyhow)?;
         let acknowledged_at = tokio::time::Instant::now();
@@ -1175,7 +1174,6 @@ mod recovery_tests {
                 "missing-daemon".to_string(),
                 "missing-session".to_string(),
                 "old-instance".to_string(),
-                "sleep 30".to_string(),
                 TranscriptEndpoint::EmbeddedLocal,
             )
             .await
@@ -1333,7 +1331,6 @@ mod recovery_tests {
                 "removed-daemon".into(),
                 "private".into(),
                 "old-instance".into(),
-                "sleep 30".into(),
                 TranscriptEndpoint::EmbeddedLocal,
             )
             .await
@@ -1384,7 +1381,6 @@ mod recovery_tests {
                     "retired-daemon".to_string(),
                     "retired-daemon-session".to_string(),
                     "old-instance".to_string(),
-                    "printf seen:tail; exit 23".to_string(),
                     TranscriptEndpoint::EmbeddedLocal,
                 )
                 .await
@@ -1467,7 +1463,6 @@ mod recovery_tests {
                 "missing-daemon".into(),
                 "private".into(),
                 "instance".into(),
-                "live".into(),
                 TranscriptEndpoint::EmbeddedLocal,
             )
             .await
@@ -1511,7 +1506,6 @@ mod recovery_tests {
                 "missing-daemon".into(),
                 "private".into(),
                 "instance".into(),
-                "live".into(),
                 TranscriptEndpoint::EmbeddedLocal,
             )
             .await

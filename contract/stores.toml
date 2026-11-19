@@ -25,7 +25,7 @@ fields = [
   { name = "daemon_id", id = 3, type = "string", presence = "required" },
   { name = "daemon_session_id", id = 4, type = "string", presence = "required" },
   { name = "daemon_instance_id", id = 5, type = "string", presence = "required" },
-  { name = "session_command", id = 6, type = "string", presence = "required" },
+  # Field 6 held original command text. It is no longer retained; do not reuse.
   { name = "captured_through", id = 7, type = "u64", presence = "required" },
   { name = "completion", id = 8, type = "BrokerCompletion", presence = "optional", preserve_raw = true },
   { name = "delivery_kind", id = 9, type = "DeliveryKind", presence = "required" },

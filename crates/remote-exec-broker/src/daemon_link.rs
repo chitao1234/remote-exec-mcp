@@ -955,7 +955,7 @@ impl DaemonLink {
 
     pub(crate) async fn start_exec(
         &self,
-        request: &remote_exec_proto::rpc::ExecStartRequest,
+        request: remote_exec_proto::rpc::ExecStartRequest,
         timeout: Duration,
     ) -> Result<PendingExecStart, DaemonClientError> {
         let activity = StreamActivity::new(self.active_streams.clone());
@@ -968,7 +968,7 @@ impl DaemonLink {
                 .map_err(|error| DaemonClientError::Transport(error.into()))?
                 .with_protocol_minor(self.protocol_minor);
             let abort = stream.abort_guard();
-            write_message::<msg::ExecOpen>(&mut stream, &ExecOpen::Start(request.clone()))
+            write_message::<msg::ExecOpen>(&mut stream, &ExecOpen::Start(request))
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
             let response = read_exec_opened(&mut stream).await?;
@@ -2008,7 +2008,7 @@ mod tests {
 
         let pending = link
             .start_exec(
-                &remote_exec_proto::rpc::ExecStartRequest {
+                remote_exec_proto::rpc::ExecStartRequest {
                     cmd: "printf mux-link".to_string(),
                     workdir: None,
                     shell: None,

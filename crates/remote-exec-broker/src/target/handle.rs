@@ -139,7 +139,7 @@ impl<'a> VerifiedTarget<'a> {
     }
     pub(crate) async fn start_exec(
         &self,
-        req: &ExecStartRequest,
+        req: ExecStartRequest,
     ) -> Result<crate::daemon_link::PendingExecStart, DaemonClientError> {
         self.link.start_exec(req, self.request_timeout()).await
     }

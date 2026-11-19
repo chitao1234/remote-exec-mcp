@@ -1,6 +1,17 @@
 use std::path::Path;
 
 #[test]
+fn command_result_schema_has_no_original_command_metadata() {
+    let schema = schemars::schema_for!(remote_exec_proto::public::CommandToolResult);
+    let schema = serde_json::to_value(schema).unwrap();
+    let properties = schema["properties"].as_object().unwrap();
+    assert!(!properties.contains_key("session_command"));
+    for name in ["target", "session_id", "output", "status", "next_offset"] {
+        assert!(properties.contains_key(name));
+    }
+}
+
+#[test]
 fn generated_tool_schemas_are_standalone_objects() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("schemas");
     let mut names = std::collections::BTreeSet::new();

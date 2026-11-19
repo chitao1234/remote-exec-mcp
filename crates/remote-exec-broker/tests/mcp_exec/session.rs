@@ -2,7 +2,7 @@ use super::*;
 use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 
 #[tokio::test]
-async fn write_stdin_routes_by_public_session_id_and_preserves_original_command_metadata() {
+async fn write_stdin_routes_by_public_session_id_without_echoing_the_original_command() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let started = fixture
         .call_tool(
@@ -15,6 +15,9 @@ async fn write_stdin_routes_by_public_session_id_and_preserves_original_command_
             }),
         )
         .await;
+    assert!(started.text_output().starts_with("Chunk ID:"));
+    assert!(started.structured_content.get("session_command").is_none());
+    assert!(!started.text_output().contains("printf ready; sleep 2"));
     let session_id = started.structured_content["session_id"]
         .as_str()
         .expect("running session")
@@ -39,14 +42,51 @@ async fn write_stdin_routes_by_public_session_id_and_preserves_original_command_
             .contains("poll output")
     );
 
+    assert!(result.text_output().starts_with("Chunk ID:"));
+    assert!(!result.text_output().contains("printf ready; sleep 2"));
+    assert!(result.structured_content.get("session_command").is_none());
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn exec_and_stdin_text_results_omit_command_metadata_when_structure_is_disabled() {
+    let fixture =
+        support::spawners::spawn_broker_with_stub_daemon_and_structured_content_disabled().await;
+    let started = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET,
+                "cmd": "original-command-metadata-marker",
+                "tty": true,
+                "yield_time_ms": 10,
+            }),
+        )
+        .await;
+    assert!(started.structured_content.is_null());
+    let text = started.text_output();
+    assert!(text.starts_with("Chunk ID:"));
+    assert!(!text.contains("original-command-metadata-marker"));
+    let id = text
+        .split("Process running with session ID ")
+        .nth(1)
+        .unwrap()
+        .lines()
+        .next()
+        .unwrap();
+    let result = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id": id, "chars":"finish", "yield_time_ms":5000}),
+        )
+        .await;
+    assert!(result.structured_content.is_null());
+    assert!(result.text_output().starts_with("Chunk ID:"));
+    assert!(result.text_output().contains("poll output"));
     assert!(
-        result
+        !result
             .text_output()
-            .contains("Command: printf ready; sleep 2")
-    );
-    assert_eq!(
-        result.structured_content["session_command"],
-        serde_json::Value::String("printf ready; sleep 2".to_string())
+            .contains("original-command-metadata-marker")
     );
     fixture.shutdown().await;
 }

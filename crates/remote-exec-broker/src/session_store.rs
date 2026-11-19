@@ -50,7 +50,6 @@ pub struct SessionRecord {
     pub daemon_id: String,
     pub daemon_session_id: String,
     pub daemon_instance_id: String,
-    pub session_command: String,
     pub captured_through: u64,
     pub completion: Option<BrokerCompletion>,
     pub delivery: SessionDelivery,
@@ -571,7 +570,6 @@ impl SessionStore {
         daemon_id: String,
         daemon_session_id: String,
         daemon_instance_id: String,
-        session_command: String,
         transcript_endpoint: TranscriptEndpoint,
     ) -> anyhow::Result<SessionRecord> {
         self.insert_allocated(SessionRecord {
@@ -580,7 +578,6 @@ impl SessionStore {
             daemon_id,
             daemon_session_id,
             daemon_instance_id,
-            session_command,
             captured_through: 0,
             completion: None,
             delivery: SessionDelivery::Pending(0),
@@ -605,7 +602,6 @@ fn session_view(session: &SessionRecord) -> layout::SessionRef<'_> {
         daemon_id: &session.daemon_id,
         daemon_session_id: &session.daemon_session_id,
         daemon_instance_id: &session.daemon_instance_id,
-        session_command: &session.session_command,
         captured_through: session.captured_through,
         completion: session.completion.as_ref(),
         delivery_kind: if session.delivery.terminal_delivered() {
@@ -621,7 +617,11 @@ fn session_view(session: &SessionRecord) -> layout::SessionRef<'_> {
         persistent_fields: &session.persistent_fields,
     }
 }
-fn restore_session(session: layout::Session) -> std::io::Result<SessionRecord> {
+fn restore_session(mut session: layout::Session) -> std::io::Result<SessionRecord> {
+    // Previous broker stores retained original command text in field 6. The
+    // passive codec preserves unknown fields; this runtime no longer owns or
+    // writes that obsolete metadata, including after a progress checkpoint.
+    session.persistent_fields.remove(6);
     let delivery = match session.delivery_kind {
         DeliveryKind::Pending => SessionDelivery::Pending(session.delivered_through),
         DeliveryKind::TerminalDelivered => {
@@ -645,7 +645,6 @@ fn restore_session(session: layout::Session) -> std::io::Result<SessionRecord> {
         daemon_id: session.daemon_id,
         daemon_session_id: session.daemon_session_id,
         daemon_instance_id: session.daemon_instance_id,
-        session_command: session.session_command,
         captured_through: session.captured_through,
         completion: session.completion,
         delivery,
@@ -712,7 +711,6 @@ mod tests {
                 "daemon".into(),
                 "private".into(),
                 "instance".into(),
-                "command".into(),
                 TranscriptEndpoint::EmbeddedLocal,
             )
             .await
@@ -872,7 +870,6 @@ mod tests {
                 "daemon".into(),
                 "second".into(),
                 "instance".into(),
-                "command".into(),
                 TranscriptEndpoint::EmbeddedLocal,
             )
             .await
@@ -947,12 +944,22 @@ mod tests {
         assert_eq!(tokio::fs::read(path).await.unwrap(), legacy);
     }
     #[tokio::test]
-    async fn future_minor_metadata_survives_rewriting_known_progress() {
+    async fn old_command_is_discarded_while_result_delivery_and_unknown_fields_survive() {
         let (_dir, store, record) = store().await;
+        let completion = BrokerCompletion::Captured(SourceTerminal {
+            final_offset: 9,
+            outcome: SourceOutcome::Exited(ProcessExit::Code(23)),
+            wall_time_ms: 12,
+        });
         store
-            .complete(&record.session_id, 0, completion())
+            .complete(&record.session_id, 9, completion.clone())
             .await
             .unwrap();
+        store
+            .set_delivered_offset(&record.session_id, 4)
+            .await
+            .unwrap();
+        store.shutdown().await.unwrap();
         let path = store.path.as_ref().clone();
         let bytes = std::fs::read(&path).unwrap();
         let (_, body) = store::decode_file(&bytes, STORE_MAGIC, STORE_MAJOR).unwrap();
@@ -966,6 +973,11 @@ mod tests {
         result.set_raw(1, terminal.encode().unwrap());
         let result_bytes = result.encode().unwrap();
         saved.set_raw(8, result_bytes.clone());
+        // Recreate an older store containing the removed command field without
+        // teaching the passive codec about this runtime-specific cleanup.
+        saved
+            .set(6, &"private original command".to_owned())
+            .unwrap();
         saved.set_raw(902, future.clone());
         records[0] = Binary(saved.encode().unwrap());
         root.set_raw(2, value::encode(&records, 0).unwrap());
@@ -978,10 +990,30 @@ mod tests {
         let restored = SessionStore::load(path.clone(), "broker-a", 64)
             .await
             .unwrap();
+        let snapshot = restored.snapshot(&record.session_id).unwrap();
+        assert_eq!(snapshot.captured_through, 9);
+        assert_eq!(snapshot.delivery, SessionDelivery::Pending(4));
+        assert_eq!(snapshot.completion, Some(completion.clone()));
+        assert!(
+            snapshot
+                .persistent_fields
+                .optional::<Binary>(6)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            snapshot
+                .persistent_fields
+                .required::<Binary>(902)
+                .unwrap()
+                .0,
+            future
+        );
         restored
             .set_intent(&record.session_id, ExecCloseCause::Abandoned)
             .await
             .unwrap();
+        restored.publish_delivered(&record.session_id, 9, true);
         restored.shutdown().await.unwrap();
         let bytes = std::fs::read(&path).unwrap();
         let (minor, body) = store::decode_file(&bytes, STORE_MAGIC, STORE_MAJOR).unwrap();
@@ -990,12 +1022,20 @@ mod tests {
         assert_eq!(root.required::<Binary>(903).unwrap().0, future);
         let records: Vec<Binary> = root.required(2).unwrap();
         let saved = Record::decode(&records[0].0).unwrap();
+        assert!(saved.optional::<Binary>(6).unwrap().is_none());
         assert_eq!(saved.required::<Binary>(902).unwrap().0, future);
         assert_eq!(saved.required::<Binary>(8).unwrap().0, result_bytes);
-        assert_eq!(
-            restored.snapshot(&record.session_id).unwrap().completion,
-            Some(completion())
-        );
+        let reloaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
+        let snapshot = reloaded.snapshot(&record.session_id).unwrap();
+        assert_eq!(snapshot.target, record.target);
+        assert_eq!(snapshot.daemon_id, record.daemon_id);
+        assert_eq!(snapshot.daemon_session_id, record.daemon_session_id);
+        assert_eq!(snapshot.daemon_instance_id, record.daemon_instance_id);
+        assert_eq!(snapshot.transcript_endpoint, record.transcript_endpoint);
+        assert_eq!(snapshot.captured_through, 9);
+        assert_eq!(snapshot.completion, Some(completion));
+        assert_eq!(snapshot.delivery, SessionDelivery::TerminalDelivered(9));
+        assert_eq!(snapshot.intent, Some(ExecCloseCause::Abandoned));
     }
 
     #[tokio::test]

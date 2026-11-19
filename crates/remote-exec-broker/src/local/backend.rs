@@ -261,7 +261,7 @@ mod tests {
         let link = client.daemon_link();
         let pending = link
             .start_exec(
-                &ExecStartRequest {
+                ExecStartRequest {
                     cmd: cmd.into(),
                     workdir: None,
                     shell: None,

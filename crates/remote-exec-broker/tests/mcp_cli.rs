@@ -125,6 +125,66 @@ async fn remote_exec_cli_lists_targets_from_broker_config() {
 }
 
 #[tokio::test]
+async fn remote_exec_cli_exec_and_stdin_do_not_echo_the_command_in_text_or_json() {
+    let fixture = support::spawners::spawn_streamable_http_broker_with_stub_daemon().await;
+    let started = run_cli(&[
+        "--broker-url",
+        &fixture.url,
+        "--json",
+        "exec-command",
+        DEFAULT_TEST_TARGET,
+        "original-command-metadata-marker",
+        "--tty",
+        "--yield-time-ms",
+        "10",
+    ])
+    .await;
+    assert_exit_code(&started, 0);
+    let json: serde_json::Value = serde_json::from_slice(&started.stdout).unwrap();
+    assert!(json["structured_content"].get("session_command").is_none());
+    assert_eq!(json["structured_content"]["output"], "ready");
+    assert!(
+        json["text_output"]
+            .as_str()
+            .unwrap()
+            .starts_with("Chunk ID:")
+    );
+    assert!(!String::from_utf8_lossy(&started.stdout).contains("original-command-metadata-marker"));
+    let session_id = json["structured_content"]["session_id"].as_str().unwrap();
+    let completed = run_cli(&[
+        "--broker-url",
+        &fixture.url,
+        "--json",
+        "write-stdin",
+        session_id,
+        "finish",
+        "--yield-time-ms",
+        "5000",
+    ])
+    .await;
+    assert_exit_code(&completed, 0);
+    let json: serde_json::Value = serde_json::from_slice(&completed.stdout).unwrap();
+    assert!(json["structured_content"].get("session_command").is_none());
+    assert_eq!(json["structured_content"]["exit_code"], 0);
+    assert!(
+        json["structured_content"]["output"]
+            .as_str()
+            .unwrap()
+            .contains("poll output")
+    );
+    assert!(
+        json["text_output"]
+            .as_str()
+            .unwrap()
+            .starts_with("Chunk ID:")
+    );
+    assert!(
+        !String::from_utf8_lossy(&completed.stdout).contains("original-command-metadata-marker")
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn remote_exec_cli_rejects_removed_broker_bin_flag() {
     let fixture = support::spawners::spawn_broker_config_with_stub_daemon().await;
     let output = run_cli(&[
