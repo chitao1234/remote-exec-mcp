@@ -45,6 +45,38 @@ async fn transfer_files_streams_directory_over_cpp_mux() {
     );
     assert_eq!(result.structured_content["files_copied"], 2);
     assert_eq!(result.structured_content["directories_copied"], 2);
+
+    // Cross the implementation boundary too: a C++ -> C++ roundtrip can hide
+    // incorrect platform metadata that only the Rust importer applies.
+    let downloaded = fixture.local_workdir().join("downloaded-tree");
+    let result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &support::transfer::exact_transfer(
+                CPP_TARGET,
+                &destination,
+                "local",
+                &downloaded,
+                "fail",
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "transfer_files from C++ to Rust");
+    assert_eq!(std::fs::read(downloaded.join("top.txt")).unwrap(), b"top\n");
+    assert_eq!(
+        std::fs::read(downloaded.join("nested/child.txt")).unwrap(),
+        b"child\n"
+    );
+    assert_eq!(std::fs::read_dir(&downloaded).unwrap().count(), 2);
+    assert_eq!(
+        std::fs::read_dir(downloaded.join("nested"))
+            .unwrap()
+            .count(),
+        1
+    );
     fixture.shutdown().await;
 }
 

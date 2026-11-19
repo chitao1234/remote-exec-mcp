@@ -1794,6 +1794,18 @@ void test_transfer_roundtrip_over_mux() {
         if (kind == MessageKind::TransferComplete) {
             export_complete = true;
         } else {
+            if (kind == MessageKind::EntryStart) {
+                const auto entry = decode_tlv<remote_exec::wire::EntryStart>(body);
+                if (entry.kind != remote_exec::wire::EntryKind::Symlink) {
+#ifdef _WIN32
+                    // A Windows-to-Windows roundtrip would hide bogus 0666
+                    // directory modes. Check what a POSIX importer receives.
+                    TEST_ASSERT(!entry.mode.has);
+#else
+                    TEST_ASSERT(entry.mode.has);
+#endif
+                }
+            }
             exported_frames.push_back(std::make_pair(kind, body));
         }
     }
@@ -4196,6 +4208,10 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 
 int main(int argc, char** argv) {
     NetworkSession network;
+    if (argc == 2 && std::string(argv[1]) == "--transfer-roundtrip") {
+        test_transfer_roundtrip_over_mux();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--receive-input") {
         test_transcript_sink_over_mux();
         run_file_write_stream_tests();

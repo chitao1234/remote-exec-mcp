@@ -53,6 +53,18 @@ int main() {
     TEST_ASSERT(authority.stat(source, &metadata));
     TEST_ASSERT(metadata.is_regular_file);
     TEST_ASSERT(metadata.size == 5U);
+#ifdef _WIN32
+    TEST_ASSERT(!metadata.has_mode_bits);
+    TEST_ASSERT(authority.stat(root.string(), &metadata));
+    TEST_ASSERT(metadata.is_directory);
+    TEST_ASSERT(!metadata.has_mode_bits);
+    TEST_ASSERT(path_utils::set_path_mode(root.string(), 0444U));
+    TEST_ASSERT(authority.stat(root.string(), &metadata));
+    TEST_ASSERT(!metadata.has_mode_bits);
+    TEST_ASSERT(path_utils::set_path_mode(root.string(), 0666U));
+#else
+    TEST_ASSERT(metadata.has_mode_bits);
+#endif
 
     {
         ScopedFile input = authority.open_read(source);

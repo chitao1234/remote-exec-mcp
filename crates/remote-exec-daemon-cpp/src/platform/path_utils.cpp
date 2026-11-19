@@ -117,8 +117,9 @@ void fill_metadata_from_win32_attributes(
     metadata->is_directory = !metadata->is_symlink && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     metadata->is_regular_file = !metadata->is_directory && !metadata->is_symlink;
     metadata->size = (static_cast<std::uint64_t>(file_size_high) << 32) | file_size_low;
-    metadata->mode_bits = (attributes & FILE_ATTRIBUTE_READONLY) != 0 ? 0444U : 0666U;
-    metadata->has_mode_bits = true;
+    // Windows attributes are not POSIX permissions. In particular, mapping a
+    // directory to 0666 makes it untraversable after import on POSIX. Like the
+    // Rust Windows exporter, leave optional mode bits absent on this platform.
 }
 
 class ScopedFindHandle {
