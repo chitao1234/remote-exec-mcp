@@ -1226,7 +1226,8 @@ mod recovery_tests {
         let config: BrokerConfig = serde_json::from_value(serde_json::json!({
             "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
             "exec_output":{"dir":dir.path().join("transcripts")},
-            "local": {"default_workdir":dir.path(), "allow_login_shell":false, "pty":"none"}
+            "local": {"default_workdir":dir.path(), "allow_login_shell":false, "pty":"none",
+                "exec_replay":{"dir":dir.path().join("replay")}}
         })).unwrap();
         let state = crate::build_state(config.into_validated().unwrap())
             .await

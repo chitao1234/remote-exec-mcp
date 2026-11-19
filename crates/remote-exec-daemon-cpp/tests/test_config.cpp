@@ -732,10 +732,10 @@ int main() {
         TEST_ASSERT(explicit_config.daemon_id == "00000000-0000-4000-8000-000000000001");
         TEST_ASSERT(daemon_state_dir(explicit_config) == (root / "custom-state").string());
 
-        StateLock first_lock(daemon_state_dir(first));
+        StateLock first_lock(daemon_state_dir(explicit_config));
         bool locked = false;
         try {
-            StateLock second_lock(daemon_state_dir(first));
+            StateLock second_lock(daemon_state_dir(explicit_config));
         } catch (...) {
             locked = true;
         }

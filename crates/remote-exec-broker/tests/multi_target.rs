@@ -1150,9 +1150,14 @@ async fn embedded_restart_publishes_lost_before_retiring_the_mapping() {
         Duration::from_secs(90),
         "embedded_restart_publishes_lost_before_retiring_the_mapping",
         async {
-            let mut cluster = support::spawn_mux_cluster_with_extra_config(
-                "[local]\ndefault_workdir = \"/tmp\"\n",
-            )
+            use remote_exec_test_support::test_helpers::toml_string;
+
+            let local = tempfile::tempdir().unwrap();
+            let mut cluster = support::spawn_mux_cluster_with_extra_config(&format!(
+                "[local]\ndefault_workdir = {}\nexec_replay = {{ dir = {} }}\n",
+                toml_string(&local.path().display().to_string()),
+                toml_string(&local.path().join("replay").display().to_string()),
+            ))
             .await;
             let started = cluster
                 .broker
