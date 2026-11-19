@@ -85,12 +85,15 @@ async fn open_forwards(
         "port forwards open requested"
     );
 
-    let listen_side = state.port_forward_side(&listen_side_name).await?;
-    let connect_side = if listen_side_name == connect_side_name {
+    let (listen_side, connect_side) = if listen_side_name == connect_side_name {
         // One target must use one verified identity snapshot for both roles.
-        listen_side.clone()
+        let side = state.port_forward_side(&listen_side_name).await?;
+        (side.clone(), side)
     } else {
-        state.port_forward_side(&connect_side_name).await?
+        tokio::try_join!(
+            state.port_forward_side(&listen_side_name),
+            state.port_forward_side(&connect_side_name),
+        )?
     };
     let forwards = forwards
         .iter()

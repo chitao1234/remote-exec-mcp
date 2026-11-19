@@ -65,26 +65,6 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     let state_lock = std::sync::Arc::new(remote_exec_host::state_lock::StateLock::acquire(
         &config.state_dir(),
     )?);
-    let directory = crate::daemon_client::DaemonIdentityDirectory::default();
-    let bindings: BTreeMap<_, _> = config
-        .targets
-        .keys()
-        .map(|name| (name.clone(), directory.target(name)))
-        .collect();
-    let reverse_transport =
-        ReverseTransportManager::start(&config, &identity.broker_id, &bindings).await?;
-    let mut targets = BTreeMap::new();
-
-    insert_remote_targets(
-        &config.targets,
-        reverse_transport.as_ref(),
-        &identity.broker_id,
-        config.liveness,
-        &bindings,
-        &mut targets,
-    )
-    .await?;
-    insert_local_target(&config, &identity.local_daemon_id, &mut targets).await?;
     let exec_transcripts = crate::exec_transcripts::ExecTranscripts::open(
         config.exec_output.resolve(&config.state_dir()),
         &identity.broker_id,
@@ -100,6 +80,41 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     )
     .await
     .context("failed to load broker session state")?;
+
+    // Complete fallible local preparation before launching remote supervisors.
+    // No remote handshake participates in broker readiness.
+    let mut targets = BTreeMap::new();
+    if !matches!(config.local, Some(config::LocalConfig::Remote(_))) {
+        insert_local_target(&config, &identity.local_daemon_id, &mut targets).await?;
+    }
+    let directory = crate::daemon_client::DaemonIdentityDirectory::default();
+    let bindings: BTreeMap<_, _> = config
+        .targets
+        .keys()
+        .map(|name| (name.clone(), directory.target(name)))
+        .collect();
+    let reverse_transport =
+        ReverseTransportManager::start(&config, &identity.broker_id, &bindings).await?;
+    let configured = insert_remote_targets(
+        &config.targets,
+        reverse_transport.as_ref(),
+        &identity.broker_id,
+        config.liveness,
+        &bindings,
+        &mut targets,
+    );
+    if let Err(error) = configured {
+        let backends: Vec<_> = targets.values().map(TargetHandle::backend).collect();
+        futures_util::future::join_all(backends.iter().map(TargetBackend::shutdown)).await;
+        if let Some(reverse) = &reverse_transport {
+            reverse.shutdown().await;
+        }
+        return Err(error);
+    }
+    if matches!(config.local, Some(config::LocalConfig::Remote(_))) {
+        // Validation already established that the relay target exists.
+        insert_local_target(&config, &identity.local_daemon_id, &mut targets).await?;
+    }
 
     let state = BrokerState::new(BrokerStateInit {
         enable_transfer_compression: config.enable_transfer_compression,
@@ -205,7 +220,7 @@ fn default_local_target_config(_config: &config::BrokerConfig) -> config::LocalT
     }
 }
 
-async fn insert_remote_targets(
+fn insert_remote_targets(
     target_configs: &BTreeMap<String, config::TargetConfig>,
     reverse_transport: Option<&ReverseTransportManager>,
     broker_id: &str,
@@ -213,31 +228,21 @@ async fn insert_remote_targets(
     bindings: &BTreeMap<String, crate::daemon_client::TargetIdentityBinding>,
     targets: &mut BTreeMap<String, TargetHandle>,
 ) -> anyhow::Result<()> {
-    let probes = target_configs
-        .iter()
-        .map(|(name, target_config)| async move {
-            (
-                name.clone(),
-                build_remote_target_handle(
-                    name,
-                    target_config,
-                    reverse_transport,
-                    broker_id,
-                    liveness,
-                    bindings[name].clone(),
-                )
-                .await,
-            )
-        });
-
-    for (name, handle) in futures_util::future::join_all(probes).await {
-        let handle = handle?;
-        targets.insert(name, handle);
+    for (name, target_config) in target_configs {
+        let handle = build_remote_target_handle(
+            name,
+            target_config,
+            reverse_transport,
+            broker_id,
+            liveness,
+            bindings[name].clone(),
+        )?;
+        targets.insert(name.clone(), handle);
     }
     Ok(())
 }
 
-async fn build_remote_target_handle(
+fn build_remote_target_handle(
     name: &str,
     target_config: &config::TargetConfig,
     reverse_transport: Option<&ReverseTransportManager>,
@@ -252,8 +257,7 @@ async fn build_remote_target_handle(
         broker_id,
         liveness,
         identity,
-    )
-    .await?;
+    )?;
     Ok(TargetHandle::unavailable(
         TargetBackend::remote(client),
         target_config.expected_daemon_id.clone(),
@@ -578,8 +582,8 @@ mod tests {
 
         let source = tempdir.path().join("source.txt");
         std::fs::write(&source, b"local source").unwrap();
-        let (first, _) = state.transfer_endpoint("local").await.unwrap();
-        let (second, _) = state.transfer_endpoint("local").await.unwrap();
+        let (first, _, _) = state.transfer_endpoint("local").await.unwrap();
+        let (second, _, _) = state.transfer_endpoint("local").await.unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &second));
         let open = remote_exec_proto::wire_contract::ExportOpen {
             transfer_id: "stable-local".into(),

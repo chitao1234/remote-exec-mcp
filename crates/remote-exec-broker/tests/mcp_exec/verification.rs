@@ -234,13 +234,13 @@ async fn local_relay_routes_exec_and_replaces_backing_target_name() {
 #[tokio::test]
 async fn request_failure_does_not_probe_for_daemon_instance_changes() {
     let fixture = support::spawners::spawn_broker_with_retryable_exec_write_error().await;
+    let session_id = fixture.start_running_session().await;
 
     let before = fixture
         .call_tool("list_targets", serde_json::json!({}))
         .await;
     assert!(before.structured_content["targets"][0]["daemon_info"].is_object());
 
-    let session_id = fixture.start_running_session().await;
     fixture
         .set_stub_daemon_instance_id("daemon-instance-2")
         .await;

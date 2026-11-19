@@ -381,8 +381,8 @@ impl BrokerState {
             .with_context(|| format!("unknown target `{name}`"))
     }
 
-    fn verified_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
-        self.configured_target(name)?.resolve()
+    async fn verified_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
+        self.configured_target(name)?.resolve_ready().await
     }
 
     fn normalize_target_result<T>(
@@ -420,9 +420,14 @@ impl BrokerState {
         })?;
         crate::request_context::set_current_target(&record.target);
         if let Some(target) = requested_target {
-            let info = self.configured_target(target)?.cached_daemon_info().await;
+            let handle = self.configured_target(target)?;
+            let daemon_id = if let Some(info) = handle.cached_daemon_info().await {
+                info.daemon_id.clone()
+            } else {
+                handle.resolve_ready().await?.info().daemon_id.clone()
+            };
             anyhow::ensure!(
-                info.is_some_and(|info| info.daemon_id == record.daemon_id),
+                daemon_id == record.daemon_id,
                 "session does not belong to target `{target}`"
             );
         }
@@ -438,7 +443,12 @@ impl BrokerState {
     }
 
     pub(crate) async fn notify_exec_poll(&self, record: &SessionRecord) -> anyhow::Result<()> {
-        if let Ok(Some(name)) = self.resolve_session_target(record).await {
+        // Polling already captured output must not wait for an unavailable
+        // execution source. This notification is best effort on a live link.
+        if record.completion.is_some() {
+            return Ok(());
+        }
+        if let Some(name) = self.target_for_daemon_id(&record.daemon_id).await {
             if let Ok(target) = self.configured_target(&name) {
                 let backend = target.backend();
                 let identity = (record.daemon_id.clone(), record.daemon_instance_id.clone());
@@ -468,7 +478,7 @@ impl BrokerState {
         name: &str,
         req: PatchApplyRequest,
     ) -> anyhow::Result<PatchApplyResponse> {
-        let target = self.verified_target(name)?;
+        let target = self.verified_target(name).await?;
         let info = target.info();
         if !info.capabilities.supports_apply_patch {
             return Err(Error::new(
@@ -485,7 +495,7 @@ impl BrokerState {
         name: &str,
         req: &ImageReadRequest,
     ) -> anyhow::Result<crate::image_data::ImageData> {
-        let target = self.verified_target(name)?;
+        let target = self.verified_target(name).await?;
         let info = target.info();
         if !info.supports_image_read {
             return Err(Error::new(
@@ -507,11 +517,10 @@ impl BrokerState {
             .context("exec transcripts are disabled")?;
         match &record.transcript_endpoint {
             TranscriptEndpoint::Daemon { daemon_id } => {
-                let name = self
-                    .target_for_daemon_id(daemon_id)
-                    .await
+                let (_, local) = self
+                    .ready_target_for_daemon(daemon_id)
+                    .await?
                     .context("transcript endpoint daemon is not configured")?;
-                let local = self.verified_target(&name)?;
                 Ok(crate::exec_transcripts::ViewTranscript::Remote(
                     transcripts.remote_sink(local.backend(), record.session_id.clone())?,
                 ))
@@ -536,6 +545,47 @@ impl BrokerState {
         None
     }
 
+    /// Resolve a saved principal during cold startup. Unknown candidates are
+    /// observed concurrently and the matching identity releases the caller
+    /// immediately; unrelated slow endpoints do not form another startup barrier.
+    async fn ready_target_for_daemon(
+        &self,
+        daemon_id: &str,
+    ) -> anyhow::Result<Option<(String, VerifiedTarget<'_>)>> {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        if let Some(name) = self.target_for_daemon_id(daemon_id).await {
+            let target = self.verified_target(&name).await?;
+            anyhow::ensure!(
+                target.info().daemon_id == daemon_id,
+                "daemon binding changed while connecting"
+            );
+            return Ok(Some((name, target)));
+        }
+        let candidates = FuturesUnordered::new();
+        for (name, target) in &self.targets {
+            if target.cached_daemon_info().await.is_none() && target.could_resolve_daemon(daemon_id)
+            {
+                candidates.push(async move { (name, target.resolve_ready().await) });
+            }
+        }
+        tokio::pin!(candidates);
+        let mut unavailable = None;
+        while let Some((name, resolved)) = candidates.next().await {
+            match resolved {
+                Ok(target) if target.info().daemon_id == daemon_id => {
+                    return Ok(Some((name.clone(), target)));
+                }
+                Ok(_) => {}
+                Err(error) => unavailable = Some(error),
+            }
+        }
+        if let Some(error) = unavailable {
+            return Err(error
+                .context("saved daemon identity is not verified yet; recovery remains pending"));
+        }
+        Ok(None)
+    }
+
     async fn exec_endpoint(&self, daemon_id: &str) -> ExecEndpoint {
         let mut awaiting_identity = false;
         for (name, target) in &self.targets {
@@ -558,7 +608,7 @@ impl BrokerState {
         &self,
         name: &str,
     ) -> anyhow::Result<(String, String)> {
-        let target = self.verified_target(name)?;
+        let target = self.verified_target(name).await?;
         let info = target.info();
         Ok((info.daemon_id.clone(), info.daemon_instance_id.clone()))
     }
@@ -569,40 +619,43 @@ impl BrokerState {
         &self,
         record: &SessionRecord,
     ) -> anyhow::Result<Option<String>> {
-        let name = self
-            .target_for_daemon_id(&record.daemon_id)
-            .await
+        let (name, target) = self
+            .ready_target_for_daemon(&record.daemon_id)
+            .await?
             .with_context(|| {
                 format!(
                     "session `{}` is bound to daemon `{}`, which is not configured",
                     record.session_id, record.daemon_id
                 )
             })?;
-        let (daemon_id, daemon_instance_id) = self.target_daemon_identity(&name).await?;
-        if daemon_id != record.daemon_id {
+        let info = target.info();
+        let (daemon_id, daemon_instance_id) = (&info.daemon_id, &info.daemon_instance_id);
+        if daemon_id != &record.daemon_id {
             anyhow::bail!(
                 "session `{}` daemon binding changed from `{}` to `{daemon_id}`",
                 record.session_id,
                 record.daemon_id
             );
         }
-        if daemon_instance_id != record.daemon_instance_id {
+        if daemon_instance_id != &record.daemon_instance_id {
             return Ok(None);
         }
         Ok(Some(name))
     }
 
-    pub(crate) async fn transcript_endpoint_for(&self) -> anyhow::Result<TranscriptEndpoint> {
+    async fn transcript_endpoint_for(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<TranscriptEndpoint> {
         match &self.local_endpoint {
             LocalEndpoint::Relay(_) => {
-                let daemon_id = self
+                let relay = self
                     .configured_target("local")?
-                    .cached_daemon_info()
-                    .await
-                    .context("local endpoint metadata is unavailable")?
-                    .daemon_id
-                    .clone();
-                Ok(TranscriptEndpoint::Daemon { daemon_id })
+                    .resolve_until(deadline)
+                    .await?;
+                Ok(TranscriptEndpoint::Daemon {
+                    daemon_id: relay.info().daemon_id.clone(),
+                })
             }
             LocalEndpoint::None | LocalEndpoint::Embedded => Ok(TranscriptEndpoint::EmbeddedLocal),
         }
@@ -669,7 +722,11 @@ impl BrokerState {
             !startup_cancel.is_cancelled(),
             "exec creation was cancelled"
         );
-        let target = self.verified_target(&target_name)?;
+        let target = tokio::select! {
+            biased;
+            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+            target = self.verified_target(&target_name) => target?,
+        };
         let info = target.info();
         let yield_policy = info.exec_yield_policy;
         if !info.capabilities.supports_exec {
@@ -695,15 +752,23 @@ impl BrokerState {
             delivery: SessionDelivery::Pending(0),
             intent: None,
             last_used_order: 0,
-            transcript_endpoint: self.transcript_endpoint_for().await?,
+            transcript_endpoint: tokio::select! {
+                biased;
+                _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+                endpoint = self.transcript_endpoint_for(target.deadline()) => endpoint?,
+            },
         };
         // Prepare the sink before creating a process. A local disk/path failure
         // cannot leave a daemon session with no mapping or transcript owner.
-        let transcript = self.view_transcript_for(&record).await?;
+        let transcript = tokio::select! {
+            biased;
+            _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
+            transcript = tokio::time::timeout_at(target.deadline(), self.view_transcript_for(&record)) => transcript.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript endpoint setup timed out"))??,
+        };
         let view = tokio::select! {
             biased;
             _ = startup_cancel.cancelled() => anyhow::bail!("exec creation was cancelled"),
-            result = transcripts.open_view(&record,self.sessions.clone(),transcript) => result?,
+            result = tokio::time::timeout_at(target.deadline(), transcripts.open_view(&record,self.sessions.clone(),transcript)) => result.map_err(|_| Error::new(RpcErrorCode::RequestTimeout, "exec transcript setup timed out"))??,
         };
         let unpublished_view = view.clone();
         let result = async {
@@ -862,6 +927,18 @@ impl BrokerState {
             .exec_transcripts
             .as_ref()
             .ok_or_else(|| unavailable("exec transcript recovery is unavailable"))?;
+        if record.completion.is_none()
+            && matches!(
+                self.exec_endpoint(&record.daemon_id).await,
+                ExecEndpoint::AwaitingIdentity
+            )
+        {
+            self.ready_target_for_daemon(&record.daemon_id)
+                .await
+                .map_err(|error| {
+                    unavailable(&format!("execution endpoint is unavailable: {error:#}"))
+                })?;
+        }
         let endpoint = self.exec_endpoint(&record.daemon_id).await;
         let backend = match endpoint {
             ExecEndpoint::Configured(name) => {
@@ -876,6 +953,7 @@ impl BrokerState {
                 }
                 Some(self.targets[&name].backend())
             }
+            ExecEndpoint::AwaitingIdentity if record.completion.is_some() => None,
             ExecEndpoint::AwaitingIdentity => {
                 return Err(unavailable(
                     "execution endpoint identity is not verified yet; recovery remains pending",
@@ -950,7 +1028,7 @@ impl BrokerState {
             );
         }
 
-        let target = self.verified_target(&target_name)?;
+        let target = self.verified_target(&target_name).await?;
         let info = target.info();
         if !info.capabilities.supports_exec {
             return Err(Error::new(
@@ -1000,8 +1078,8 @@ impl BrokerState {
         Ok(ExecSessionWrite { response })
     }
 
-    fn file_tool_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
-        let target = self.verified_target(name)?;
+    async fn file_tool_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
+        let target = self.verified_target(name).await?;
         let info = target.info();
         if !info.capabilities.supports_file_tools {
             return Err(Error::new(
@@ -1018,7 +1096,7 @@ impl BrokerState {
         name: &str,
         req: &FileReadRequest,
     ) -> anyhow::Result<FileReadResponse> {
-        let target = self.file_tool_target(name)?;
+        let target = self.file_tool_target(name).await?;
         self.normalize_target_result(name, target.file_read(req).await)
     }
 
@@ -1027,7 +1105,7 @@ impl BrokerState {
         name: &str,
         req: FileWriteRequest,
     ) -> anyhow::Result<FileWriteResponse> {
-        let target = self.file_tool_target(name)?;
+        let target = self.file_tool_target(name).await?;
         self.normalize_target_result(name, target.file_write(req).await)
     }
 
@@ -1036,7 +1114,7 @@ impl BrokerState {
         name: &str,
         req: FileEditRequest,
     ) -> anyhow::Result<FileEditResponse> {
-        let target = self.file_tool_target(name)?;
+        let target = self.file_tool_target(name).await?;
         self.normalize_target_result(name, target.file_edit(req).await)
     }
 
@@ -1067,18 +1145,25 @@ impl BrokerState {
     pub(crate) async fn transfer_endpoint(
         &self,
         name: &str,
-    ) -> anyhow::Result<(Arc<crate::daemon_link::DaemonLink>, Duration)> {
-        let target = self.verified_target(name)?;
-        let timeout = target.request_timeout();
+    ) -> anyhow::Result<(
+        Arc<crate::daemon_link::DaemonLink>,
+        tokio::time::Instant,
+        Duration,
+    )> {
+        let target = self.verified_target(name).await?;
+        let timeout = target.backend().remote_client().map_or_else(
+            || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
+            crate::daemon_client::DaemonClient::request_timeout,
+        );
         let link = target.link();
-        Ok((link, timeout))
+        Ok((link, target.deadline(), timeout))
     }
 
     pub(crate) async fn port_forward_side(
         &self,
         name: &str,
     ) -> anyhow::Result<port_forward::SideHandle> {
-        let handle = self.verified_target(name)?;
+        let handle = self.verified_target(name).await?;
         let info = handle.info();
         if !info.capabilities.supports_compatible_port_forward() {
             return Err(Error::new(

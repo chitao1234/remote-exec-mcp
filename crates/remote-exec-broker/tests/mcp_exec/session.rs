@@ -347,7 +347,7 @@ async fn write_stdin_keeps_session_after_retryable_daemon_error() {
 #[tokio::test]
 async fn broker_waits_beyond_normal_rpc_timeout_without_holding_an_rpc_open() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_target_config(
-        "[targets.builder-a.timeouts]\nrequest_ms = 150",
+        "[targets.builder-a.timeouts]\nrequest_ms = 500",
         None,
     )
     .await;
@@ -356,11 +356,11 @@ async fn broker_waits_beyond_normal_rpc_timeout_without_holding_an_rpc_open() {
         .call_tool(
             "exec_command",
             serde_json::json!({
-                "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 600
+                "target": DEFAULT_TEST_TARGET, "cmd": "stub", "yield_time_ms": 1000
             }),
         )
         .await;
-    assert!(began.elapsed() >= std::time::Duration::from_millis(550));
+    assert!(began.elapsed() >= std::time::Duration::from_millis(950));
     assert_eq!(started.structured_content["output"], "ready");
     let id = started.structured_content["session_id"].as_str().unwrap();
     let before = fixture.last_exec_write_request().await;

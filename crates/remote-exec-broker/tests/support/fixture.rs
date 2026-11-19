@@ -108,16 +108,7 @@ impl BrokerFixture {
         name: &str,
         arguments: serde_json::Value,
     ) -> rmcp::service::RequestHandle<RoleClient> {
-        self.client
-            .send_cancellable_request(
-                rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
-                    CallToolRequestParams::new(mcp_tool_name(name))
-                        .with_arguments(arguments.as_object().unwrap().clone()),
-                )),
-                rmcp::service::PeerRequestOptions::no_options(),
-            )
-            .await
-            .unwrap()
+        cancellable_tool_call(&self.client, name, arguments).await
     }
 
     /// The following MCP ping is an ordered transport barrier: the server has
@@ -129,17 +120,7 @@ impl BrokerFixture {
         request: rmcp::service::RequestHandle<RoleClient>,
         reason: &str,
     ) {
-        request.cancel(Some(reason.to_owned())).await.unwrap();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            self.client
-                .send_request(rmcp::model::ClientRequest::PingRequest(
-                    rmcp::model::PingRequest::default(),
-                )),
-        )
-        .await
-        .expect("server did not process the cancellation barrier")
-        .unwrap();
+        cancel_tool_call_and_wait(&self.client, request, reason).await;
     }
 
     pub fn block_exec_attach(&self, blocked: bool) {
@@ -185,6 +166,41 @@ impl BrokerFixture {
 
         ToolResult::from_call_tool_result(result)
     }
+}
+
+pub async fn cancellable_tool_call(
+    client: &RunningService<RoleClient, DummyClientHandler>,
+    name: &str,
+    arguments: serde_json::Value,
+) -> rmcp::service::RequestHandle<RoleClient> {
+    client
+        .send_cancellable_request(
+            rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(
+                CallToolRequestParams::new(mcp_tool_name(name))
+                    .with_arguments(arguments.as_object().unwrap().clone()),
+            )),
+            rmcp::service::PeerRequestOptions::no_options(),
+        )
+        .await
+        .unwrap()
+}
+
+/// Wait for the server to process cancellation using an ordered MCP ping.
+pub async fn cancel_tool_call_and_wait(
+    client: &RunningService<RoleClient, DummyClientHandler>,
+    request: rmcp::service::RequestHandle<RoleClient>,
+    reason: &str,
+) {
+    request.cancel(Some(reason.to_owned())).await.unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        client.send_request(rmcp::model::ClientRequest::PingRequest(
+            rmcp::model::PingRequest::default(),
+        )),
+    )
+    .await
+    .expect("server did not process the cancellation barrier")
+    .unwrap();
 }
 
 pub fn mcp_tool_name(name: &str) -> String {

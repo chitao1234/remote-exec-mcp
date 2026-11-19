@@ -31,9 +31,11 @@ pub(super) struct StreamTransferOutcome {
     pub(super) accept: TransferAccept,
 }
 
+#[derive(Clone)]
 struct Endpoint {
     link: Arc<DaemonLink>,
-    timeout: Duration,
+    deadline: Instant,
+    cleanup_timeout: Duration,
 }
 
 pub(super) async fn execute_stream_transfer(
@@ -67,7 +69,12 @@ pub(super) async fn execute_stream_transfer(
     let (source_endpoint, destination_endpoint) = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled().into()),
         endpoints = async {
-            Ok::<_, anyhow::Error>((endpoint(state, source_target).await?, endpoint(state, destination_target).await?))
+            if source_target == destination_target {
+                let endpoint = endpoint(state, source_target).await?;
+                Ok((endpoint.clone(), endpoint))
+            } else {
+                tokio::try_join!(endpoint(state, source_target), endpoint(state, destination_target))
+            }
         } => endpoints?,
     };
     let compression = if state.enable_transfer_compression
@@ -91,7 +98,7 @@ pub(super) async fn execute_stream_transfer(
     };
     let (mut source, roots) = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled().into()),
-        result = source_endpoint.link.open_transfer_export(&export_open, Instant::now() + source_endpoint.timeout) => {
+        result = source_endpoint.link.open_transfer_export(&export_open, source_endpoint.deadline) => {
             result.map_err(client_error)?
         }
     };
@@ -109,7 +116,7 @@ pub(super) async fn execute_stream_transfer(
     };
     let (mut destination, accept) = tokio::select! {
         _ = cancel.cancelled() => return Err(unconfirmed(cancelled(), None).into()),
-        result = destination_endpoint.link.open_transfer_import(&import_open, Instant::now() + destination_endpoint.timeout) => {
+        result = destination_endpoint.link.open_transfer_import(&import_open, destination_endpoint.deadline) => {
             result.map_err(|error| {
                 let authoritative = matches!(&error, DaemonClientError::Rpc { .. });
                 let error = client_error(error);
@@ -123,7 +130,7 @@ pub(super) async fn execute_stream_transfer(
         destination,
         &accept,
         cancel,
-        destination_endpoint.timeout,
+        destination_endpoint.cleanup_timeout,
     )
     .await?;
     source_abort.disarm();
@@ -415,8 +422,12 @@ fn unconfirmed(error: DomainError, cleanup_error: Option<DomainError>) -> Domain
 }
 
 async fn endpoint(state: &crate::BrokerState, target: &str) -> anyhow::Result<Endpoint> {
-    let (link, timeout) = state.transfer_endpoint(target).await?;
-    Ok(Endpoint { link, timeout })
+    let (link, deadline, cleanup_timeout) = state.transfer_endpoint(target).await?;
+    Ok(Endpoint {
+        link,
+        deadline,
+        cleanup_timeout,
+    })
 }
 
 fn source_type(sources: &[TransferEndpoint], roots: &[Root]) -> TransferSourceType {

@@ -15,7 +15,7 @@ use super::fixture::{DummyClientHandler, ToolResult, mcp_tool_name};
 const PROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct BrokerProcess {
-    client: RunningService<RoleClient, DummyClientHandler>,
+    pub client: RunningService<RoleClient, DummyClientHandler>,
     log_path: PathBuf,
 }
 

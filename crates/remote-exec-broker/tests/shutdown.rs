@@ -23,6 +23,10 @@ struct StdioBroker {
 impl StdioBroker {
     async fn spawn() -> Self {
         let config = support::spawners::spawn_broker_config_local_only().await;
+        Self::spawn_with_config(config).await
+    }
+
+    async fn spawn_with_config(config: support::spawners::BrokerConfigFixture) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_remote-exec-broker"))
             .arg(&config.config_path)
             .env("REMOTE_EXEC_LOG", "warn,remote_exec_broker=info")
@@ -144,6 +148,29 @@ async fn stdio_eof_before_initialize_is_a_normal_exit() {
     let mut broker = StdioBroker::spawn().await;
     broker.stdin.take();
     broker.assert_clean_exit().await;
+}
+
+#[tokio::test]
+async fn stdio_shutdown_cancels_a_pending_first_target_connection() {
+    for initialize in [false, true] {
+        let (addr, daemon) = support::stub_daemon::spawn_named_plain_mux_stub_daemon("slow").await;
+        daemon.block_handshake(true);
+        let config =
+            support::spawners::spawn_broker_config_local_with_targets(&[("slow", addr)]).await;
+        let mut broker = StdioBroker::spawn_with_config(config).await;
+        tokio::time::timeout(TIMEOUT, daemon.wait_for_handshakes(1))
+            .await
+            .expect("initial target handshake started");
+        if initialize {
+            broker.initialize().await;
+        }
+        broker.stdin.take();
+        broker.assert_clean_exit().await;
+        tokio::time::timeout(TIMEOUT, daemon.wait_for_closed_handshakes(1))
+            .await
+            .expect("shutdown must close the pending target connection");
+        assert_eq!(daemon.handshake_counts(), (1, 1));
+    }
 }
 
 #[tokio::test]

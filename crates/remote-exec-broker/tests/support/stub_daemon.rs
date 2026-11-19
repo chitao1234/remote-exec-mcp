@@ -32,6 +32,9 @@ pub(crate) use stub_daemon_image::set_image_read_response;
 
 #[derive(Clone)]
 pub(crate) struct StubDaemonState {
+    handshake_blocked: tokio::sync::watch::Sender<bool>,
+    handshakes_started: tokio::sync::watch::Sender<usize>,
+    handshakes_closed: tokio::sync::watch::Sender<usize>,
     pub(super) forward: Arc<super::forward_stub::ForwardStub>,
     pub(super) transcript_dir: Arc<tempfile::TempDir>,
     pub(super) transcript_blocked: tokio::sync::watch::Sender<Option<MessageKind>>,
@@ -82,8 +85,39 @@ pub(crate) struct StubDaemonState {
 }
 
 impl StubDaemonState {
+    pub(crate) fn block_handshake(&self, blocked: bool) {
+        self.handshake_blocked.send_replace(blocked);
+    }
+
+    pub(crate) async fn wait_for_handshakes(&self, count: usize) {
+        self.handshakes_started
+            .subscribe()
+            .wait_for(|started| *started >= count)
+            .await
+            .unwrap();
+    }
+
+    pub(crate) async fn wait_for_closed_handshakes(&self, count: usize) {
+        self.handshakes_closed
+            .subscribe()
+            .wait_for(|closed| *closed >= count)
+            .await
+            .unwrap();
+    }
+
+    pub(crate) fn handshake_counts(&self) -> (usize, usize) {
+        (
+            *self.handshakes_started.borrow(),
+            *self.handshakes_closed.borrow(),
+        )
+    }
+
     pub(crate) async fn metadata_calls(&self) -> usize {
         *self.target_info_calls.lock().await
+    }
+
+    pub(crate) async fn exec_start_count(&self) -> usize {
+        *self.exec_start_calls.lock().await
     }
 
     pub(crate) async fn set_welcome_identity(&self, identity: &str) {
@@ -98,6 +132,9 @@ pub(super) fn stub_daemon_state(
     supports_pty: bool,
 ) -> StubDaemonState {
     StubDaemonState {
+        handshake_blocked: tokio::sync::watch::channel(false).0,
+        handshakes_started: tokio::sync::watch::channel(0).0,
+        handshakes_closed: tokio::sync::watch::channel(0).0,
         forward: Arc::new(super::forward_stub::ForwardStub::default()),
         transcript_dir: Arc::new(tempfile::tempdir().unwrap()),
         transcript_blocked: tokio::sync::watch::channel(None).0,
@@ -206,6 +243,16 @@ pub(crate) async fn assert_no_stub_task_panics(state: &StubDaemonState) {
 
 pub(crate) async fn spawn_plain_mux_stub_daemon() -> (std::net::SocketAddr, StubDaemonState) {
     spawn_plain_mux_daemon(ExecWriteBehavior::Success).await
+}
+
+pub(crate) async fn spawn_named_plain_mux_stub_daemon(
+    target: &str,
+) -> (std::net::SocketAddr, StubDaemonState) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = stub_daemon_state(target, ExecWriteBehavior::Success, "linux", true);
+    spawn_named_plain_mux_daemon_on_listener(listener, state.clone()).await;
+    (addr, state)
 }
 
 pub(super) async fn spawn_plain_mux_retryable_exec_write_daemon()
@@ -349,6 +396,30 @@ async fn serve_mux_connection(
         return Ok(());
     };
     let _hello = remote_exec_mux::read_hello(&mut control).await?;
+    state
+        .handshakes_started
+        .send_modify(|started| *started += 1);
+    let mut blocked = state.handshake_blocked.subscribe();
+    while *blocked.borrow_and_update() {
+        if matches!(
+            &*connection_state.borrow(),
+            remote_exec_mux::MuxState::Closed(_)
+        ) {
+            state.handshakes_closed.send_modify(|closed| *closed += 1);
+            return Ok(());
+        }
+        tokio::select! {
+            changed = blocked.changed() => changed?,
+            changed = connection_state.changed() => {
+                if changed.is_err()
+                    || matches!(&*connection_state.borrow(), remote_exec_mux::MuxState::Closed(_))
+                {
+                    state.handshakes_closed.send_modify(|closed| *closed += 1);
+                    return Ok(());
+                }
+            }
+        }
+    }
     let welcome = stub_welcome(&state).await;
     remote_exec_mux::write_welcome(&mut control, &welcome).await?;
     let (kind, body) = remote_exec_mux::read_frame(&mut control).await?;

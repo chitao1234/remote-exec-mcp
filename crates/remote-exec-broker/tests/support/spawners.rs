@@ -388,6 +388,23 @@ pub async fn spawn_broker_config_local_only() -> BrokerConfigFixture {
     )
 }
 
+pub async fn spawn_broker_config_local_with_targets(
+    targets: &[(&str, std::net::SocketAddr)],
+) -> BrokerConfigFixture {
+    let fixture = spawn_broker_config_local_only().await;
+    let mut config = std::fs::read_to_string(&fixture.config_path).unwrap();
+    for &(name, addr) in targets {
+        config.push('\n');
+        config.push_str(&render_broker_target(&BrokerConfigTarget {
+            name,
+            addr,
+            extra_config: None,
+        }));
+    }
+    std::fs::write(&fixture.config_path, config).unwrap();
+    fixture
+}
+
 pub async fn spawn_broker_local_only() -> BrokerFixture {
     let fixture = spawn_broker_config_local_only().await;
     let client = spawn_broker_child(&fixture.config_path).await;

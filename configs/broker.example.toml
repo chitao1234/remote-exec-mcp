@@ -194,7 +194,12 @@ client_key_pem = "/etc/remote-exec/broker.key"
 
 # Remote operation timeouts, in ms. startup_probe_ms bounds metadata setup when
 # connecting; list_targets uses cached metadata and does not probe at read time.
-# request_ms bounds ordinary RPCs and transcript requests. Exec output waits use
+# Remote targets connect in the background; broker startup does not wait for them.
+# A request waits only for its required targets, for at most one address scan's
+# connect + startup_probe budget and within request_ms. Cancellation ends this
+# wait without stopping the shared connector.
+# request_ms bounds ordinary RPCs (including connection wait) and transcript
+# requests. Exec output waits use
 # the daemon's yield_time policy and do not extend this deadline.
 #[targets.builder-a.timeouts]
 #connect_ms = 5000

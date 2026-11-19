@@ -46,11 +46,12 @@ pub struct DaemonClient {
     reverse: bool,
     target_name: String,
     request_timeout: Duration,
+    admission_timeout: Duration,
     _lifetime: Arc<ConnectionLifetime>,
 }
 
 impl DaemonClient {
-    pub(crate) async fn new(
+    pub(crate) fn new(
         target_name: impl Into<String>,
         config: &TargetConfig,
         reverse_connection: Option<ReverseTargetConnection>,
@@ -79,22 +80,6 @@ impl DaemonClient {
                 cancel.clone(),
             )
         } else {
-            let mut diagnostics = ReconnectLog::new(config.alternative_addresses.len() + 1);
-            match crate::daemon_link::DaemonLink::connect_bound(
-                &target_name,
-                config,
-                broker_id,
-                &identity,
-                &mut diagnostics,
-            )
-            .await
-            {
-                Ok(link) => slot.install(Arc::new(link)),
-                Err(error) => {
-                    tracing::debug!(target = %target_name, %error, "daemon unavailable; reconnecting");
-                    slot.unavailable();
-                }
-            }
             spawn_forward_reconnect(
                 slot.clone(),
                 target_name.clone(),
@@ -103,7 +88,6 @@ impl DaemonClient {
                 liveness,
                 cancel.clone(),
                 identity.clone(),
-                diagnostics,
             )
         };
         let (cleanup, cleanup_worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
@@ -113,6 +97,14 @@ impl DaemonClient {
             reverse,
             target_name,
             request_timeout: config.timeouts.request_timeout(),
+            admission_timeout: config
+                .timeouts
+                .connect_timeout()
+                .saturating_add(config.timeouts.startup_probe_timeout())
+                .saturating_mul(
+                    u32::try_from(config.alternative_addresses.len().saturating_add(1))
+                        .unwrap_or(u32::MAX),
+                ),
             _lifetime: Arc::new(ConnectionLifetime {
                 cancel,
                 slot: slot.clone(),
@@ -158,6 +150,57 @@ impl DaemonClient {
 
     pub(crate) fn request_timeout(&self) -> Duration {
         self.request_timeout
+    }
+
+    pub(crate) fn admission_timeout(&self) -> Duration {
+        self.admission_timeout
+    }
+
+    /// Wait for the connection supervisor's verified link. A caller abandoning
+    /// this wait does not cancel the shared connection attempt or replay work.
+    pub(crate) async fn wait_link_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Arc<crate::daemon_link::DaemonLink>, DaemonClientError> {
+        let mut changes = self.link.subscribe();
+        let timeout = || {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!(
+                "waiting for daemon `{}` connection timed out",
+                self.target_name
+            ))
+        };
+        tokio::time::timeout_at(deadline, async {
+            loop {
+                if self._lifetime.cancel.is_cancelled() {
+                    return Err(DaemonClientError::Transport(anyhow::anyhow!(
+                        "daemon connection to `{}` is shutting down",
+                        self.target_name
+                    )));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(timeout());
+                }
+                // Mark the snapshot observed before checking it so installation
+                // between this check and changed() cannot lose its wakeup.
+                let link = changes.borrow_and_update().link.clone();
+                if let Some(link) = link.filter(|link| !link.is_closed()) {
+                    return Ok(link);
+                }
+                tokio::select! {
+                    biased;
+                    _ = self._lifetime.cancel.cancelled() => {},
+                    changed = changes.changed() => {
+                        if changed.is_err() {
+                            return Err(DaemonClientError::Transport(anyhow::anyhow!(
+                                "daemon connection supervisor stopped"
+                            )));
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| timeout())?
     }
 
     pub(crate) fn connection_snapshot(&self) -> ConnectionSnapshot {
@@ -255,10 +298,6 @@ impl DaemonClient {
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Reconnect owns its existing connection context and diagnostics from the initial attempt"
-)]
 fn spawn_forward_reconnect(
     slot: DaemonLinkSlot,
     target_name: String,
@@ -267,17 +306,15 @@ fn spawn_forward_reconnect(
     liveness: LivenessConfig,
     cancel: CancellationToken,
     identity: super::TargetIdentityBinding,
-    mut diagnostics: ReconnectLog,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        let mut diagnostics = ReconnectLog::new(config.alternative_addresses.len() + 1);
         let mut backoff = Duration::from_millis(200);
         loop {
             let work = async {
-                if let Some(link) = slot.snapshot().link {
-                    supervise_link(&slot, &link, &target_name, liveness).await;
-                }
-                tokio::time::sleep(jittered(backoff)).await;
-                match crate::daemon_link::DaemonLink::connect_bound(
+                // The first attempt and every reconnect have the same owner.
+                // Only retries sleep; construction and first use need no probe.
+                let delay = match crate::daemon_link::DaemonLink::connect_bound(
                     &target_name,
                     &config,
                     &broker_id,
@@ -287,17 +324,23 @@ fn spawn_forward_reconnect(
                 .await
                 {
                     Ok(link) => {
-                        slot.install(Arc::new(link));
+                        let link = Arc::new(link);
+                        slot.install(link.clone());
                         backoff = Duration::from_millis(200);
+                        supervise_link(&slot, &link, &target_name, liveness).await;
+                        backoff
                     }
                     Err(error) => {
                         slot.unavailable();
                         tracing::debug!(target = %target_name, %error, "daemon reconnect failed");
+                        let delay = backoff;
                         backoff = (backoff * 2).min(Duration::from_secs(10));
+                        delay
                     }
-                }
+                };
+                tokio::time::sleep(jittered(delay)).await;
             };
-            tokio::select! { _ = cancel.cancelled() => break, _ = work => {} }
+            tokio::select! { biased; _ = cancel.cancelled() => break, _ = work => {} }
         }
         let link = slot.close_current();
         if let Some(link) = link {
@@ -407,6 +450,108 @@ fn jittered(backoff: Duration) -> Duration {
 mod tests {
     use super::*;
 
+    fn connecting_client(addr: std::net::SocketAddr) -> DaemonClient {
+        let config: TargetConfig = serde_json::from_value(serde_json::json!({
+            "base_url": format!("http://{addr}"),
+            "allow_insecure_http": true,
+            "timeouts": {"connect_ms": 30000, "startup_probe_ms": 30000}
+        }))
+        .unwrap();
+        DaemonClient::new(
+            "pending",
+            &config,
+            None,
+            "broker",
+            LivenessConfig::default(),
+            super::super::DaemonIdentityDirectory::default().target("pending"),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn construction_returns_before_the_background_handshake_completes() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = connecting_client(listener.local_addr().unwrap());
+        assert!(client.daemon_link().is_none());
+        assert_eq!(client.admission_timeout(), Duration::from_secs(60));
+        let (mut peer, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+            .await
+            .expect("the supervisor must start connecting in the background")
+            .unwrap();
+        let mut header = [0u8; 12];
+        peer.read_exact(&mut header).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), client.shutdown())
+            .await
+            .expect("shutdown must cancel and join a pending first handshake");
+        let mut remaining = Vec::new();
+        tokio::time::timeout(Duration::from_secs(1), peer.read_to_end(&mut remaining))
+            .await
+            .expect("candidate transport must close when its supervisor stops")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn timed_out_and_cancelled_waiters_do_not_cancel_the_shared_candidate() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = connecting_client(listener.local_addr().unwrap());
+        let (mut peer, _) = listener.accept().await.unwrap();
+        let mut header = [0u8; 12];
+        peer.read_exact(&mut header).await.unwrap();
+        let result = client
+            .wait_link_until(tokio::time::Instant::now() + Duration::from_millis(10))
+            .await;
+        assert!(matches!(result, Err(DaemonClientError::RequestTimeout(_))));
+        let waiting = client.clone();
+        let waiter = tokio::spawn(async move {
+            waiting
+                .wait_link_until(tokio::time::Instant::now() + Duration::from_secs(30))
+                .await
+        });
+        tokio::task::yield_now().await;
+        waiter.abort();
+        assert!(matches!(waiter.await, Err(error) if error.is_cancelled()));
+        let mut bytes = [0u8; 1024];
+        loop {
+            match tokio::time::timeout(Duration::from_millis(10), peer.read(&mut bytes)).await {
+                Err(_) => break,
+                Ok(Ok(0)) => panic!("an abandoned caller must not close the shared candidate"),
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => panic!("candidate transport failed: {error}"),
+            }
+        }
+        let (link, _handle, _inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
+        client.link.install(link.clone());
+        let received = client
+            .wait_link_until(tokio::time::Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&received, &link));
+        client.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_a_waiter_before_its_connection_deadline() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = connecting_client(listener.local_addr().unwrap());
+        let (_peer, _) = listener.accept().await.unwrap();
+        let waiting = client.clone();
+        let waiter = tokio::spawn(async move {
+            waiting
+                .wait_link_until(tokio::time::Instant::now() + Duration::from_secs(30))
+                .await
+        });
+        tokio::task::yield_now().await;
+        client.shutdown().await;
+        let result = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("shutdown must wake connection admission")
+            .unwrap();
+        assert!(matches!(result, Err(DaemonClientError::Transport(_))));
+        assert!(client.daemon_link().is_none());
+    }
+
     #[tokio::test]
     async fn slot_shares_metadata_and_retains_it_when_the_connection_closes() {
         let (link, _handle, _inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
@@ -438,6 +583,7 @@ mod tests {
             reverse: true,
             target_name: "test".into(),
             request_timeout: Duration::from_secs(1),
+            admission_timeout: Duration::from_secs(1),
             _lifetime: Arc::new(ConnectionLifetime {
                 cancel,
                 slot: slot.clone(),
@@ -449,7 +595,7 @@ mod tests {
         };
         let target =
             crate::TargetHandle::unavailable(crate::target::TargetBackend::remote(client), None);
-        let resolved = target.resolve().unwrap();
+        let resolved = target.resolve_ready().await.unwrap();
         assert!(Arc::ptr_eq(&resolved.link(), &old));
         assert!(std::ptr::eq(resolved.info(), old.cached_info().as_ref()));
         slot.install(new.clone());
@@ -461,7 +607,10 @@ mod tests {
             max_bytes: 1024,
         };
         assert!(resolved.file_read(&request).await.is_err());
-        assert!(Arc::ptr_eq(&target.resolve().unwrap().link(), &new));
+        assert!(Arc::ptr_eq(
+            &target.resolve_ready().await.unwrap().link(),
+            &new
+        ));
         assert!(
             tokio::time::timeout(Duration::from_millis(30), new_inbound.recv())
                 .await

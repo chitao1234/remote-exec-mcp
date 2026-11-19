@@ -85,17 +85,43 @@ impl TargetHandle {
             daemon_info: self.local_info.clone(),
         }
     }
-    /// Resolve one operation against the exact connection whose metadata it
-    /// checks. Reconnection may close it, but cannot redirect this operation.
-    pub(crate) fn resolve(&self) -> anyhow::Result<VerifiedTarget<'_>> {
+    pub(crate) fn request_deadline(&self) -> tokio::time::Instant {
+        let timeout = self.backend.remote_client().map_or_else(
+            || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
+            crate::daemon_client::DaemonClient::request_timeout,
+        );
+        tokio::time::Instant::now() + timeout
+    }
+
+    pub(crate) async fn resolve_ready(&self) -> anyhow::Result<VerifiedTarget<'_>> {
+        self.resolve_until(self.request_deadline()).await
+    }
+
+    /// Resolve against the exact connection whose metadata the request checks.
+    /// Waiting consumes the operation's existing RPC budget. Reconnection may
+    /// close the chosen link, but cannot redirect or replay dispatched work.
+    /// The supervisor continues independently if this particular caller leaves.
+    pub(crate) async fn resolve_until(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> anyhow::Result<VerifiedTarget<'_>> {
         let link = if let Some(client) = self.backend.remote_client() {
-            client.rpc_link().map_err(DaemonClientError::into_anyhow)?
+            let admission =
+                (tokio::time::Instant::now() + client.admission_timeout()).min(deadline);
+            client
+                .wait_link_until(admission)
+                .await
+                .map_err(DaemonClientError::into_anyhow)?
         } else {
             self.backend
                 .daemon_link()
                 .ok_or_else(|| anyhow::anyhow!("embedded daemon mux connection is unavailable"))?
         };
-        Ok(VerifiedTarget { handle: self, link })
+        Ok(VerifiedTarget {
+            handle: self,
+            link,
+            deadline,
+        })
     }
 
     pub(crate) fn rotate_connection_if_idle(&self, min_age: Duration) -> bool {
@@ -112,6 +138,7 @@ impl TargetHandle {
 pub(crate) struct VerifiedTarget<'a> {
     handle: &'a TargetHandle,
     link: Arc<crate::daemon_link::DaemonLink>,
+    deadline: tokio::time::Instant,
 }
 
 impl<'a> VerifiedTarget<'a> {
@@ -132,10 +159,11 @@ impl<'a> VerifiedTarget<'a> {
         self.link.clone()
     }
     pub(crate) fn request_timeout(&self) -> Duration {
-        self.handle.backend.remote_client().map_or_else(
-            || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
-            crate::daemon_client::DaemonClient::request_timeout,
-        )
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+    pub(crate) fn deadline(&self) -> tokio::time::Instant {
+        self.deadline
     }
     pub(crate) async fn start_exec(
         &self,

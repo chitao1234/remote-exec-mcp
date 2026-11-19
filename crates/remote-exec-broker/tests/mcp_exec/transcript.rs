@@ -46,7 +46,7 @@ async fn polling_captured_output_does_not_require_a_session_metadata_write() {
 
 #[tokio::test]
 async fn transcript_open_timeout_keeps_the_endpoint_usable_without_starting_a_process() {
-    let fixture = fixture(100).await;
+    let fixture = fixture(500).await;
     fixture.block_transcript(Some(MessageKind::TranscriptOpen));
     let failed = tokio::time::timeout(
         Duration::from_secs(2),
@@ -127,7 +127,7 @@ async fn cancelling_transcript_setup_releases_admission_before_the_request_deadl
 
 #[tokio::test]
 async fn transcript_append_timeout_reattaches_without_duplicate_output() {
-    let fixture = fixture(100).await;
+    let fixture = fixture(500).await;
     fixture.block_transcript(Some(MessageKind::TranscriptAppendHeader));
     let started = fixture
         .call_tool(
@@ -138,7 +138,7 @@ async fn transcript_append_timeout_reattaches_without_duplicate_output() {
     let session_id = started.structured_content["session_id"].as_str().unwrap();
     let path = started.structured_content["output_path"].as_str().unwrap();
     let retried = support::test_helpers::poll_until_ready(
-        Duration::from_secs(1),
+        Duration::from_secs(3),
         Duration::from_millis(10),
         // Reopening can prove the first write committed even though its ACK
         // was lost. That range need not be sent or written a second time.

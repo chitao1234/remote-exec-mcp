@@ -8,6 +8,28 @@ use remote_exec_test_support::test_helpers::{
 };
 use rmcp::model::PaginatedRequestParams;
 
+async fn list_targets_after_connection(
+    fixture: &support::fixture::BrokerFixture,
+    target: &str,
+) -> support::fixture::ToolResult {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let listed = fixture
+                .call_tool("list_targets", serde_json::json!({}))
+                .await;
+            if listed
+                .text_output()
+                .contains(&format!("- {target}: healthy"))
+            {
+                return listed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("target connection must publish its cached metadata")
+}
+
 #[tokio::test]
 async fn apply_patch_returns_plain_text_without_structured_output() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
@@ -85,9 +107,7 @@ async fn malformed_patch_footer_is_rejected_by_stub_daemon() {
 #[tokio::test]
 async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_targets() {
     let fixture = support::spawners::spawn_broker_with_reverse_ordered_targets().await;
-    let result = fixture
-        .call_tool("list_targets", serde_json::json!({}))
-        .await;
+    let result = list_targets_after_connection(&fixture, DEFAULT_TEST_TARGET).await;
 
     assert!(result.text_output().contains("- builder-a: healthy"));
     assert!(result.text_output().contains("- builder-b: unavailable"));
@@ -141,9 +161,7 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
 async fn list_targets_omits_structured_content_when_broker_disables_it() {
     let fixture =
         support::spawners::spawn_broker_with_stub_daemon_and_structured_content_disabled().await;
-    let result = fixture
-        .call_tool("list_targets", serde_json::json!({}))
-        .await;
+    let result = list_targets_after_connection(&fixture, DEFAULT_TEST_TARGET).await;
 
     assert!(
         result
@@ -158,9 +176,7 @@ async fn list_targets_omits_structured_content_when_broker_disables_it() {
 #[tokio::test]
 async fn list_targets_formats_windows_metadata_and_truthful_pty_support() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon_platform("windows", false).await;
-    let result = fixture
-        .call_tool("list_targets", serde_json::json!({}))
-        .await;
+    let result = list_targets_after_connection(&fixture, DEFAULT_TEST_TARGET).await;
 
     assert!(result.text_output().contains(
         "- builder-a: healthy, windows/x86_64, host=builder-a-host, version=0.1.0, exec=yes, apply_patch=yes, pty=no, forward_ports=no"
@@ -172,9 +188,7 @@ async fn list_targets_formats_windows_metadata_and_truthful_pty_support() {
 #[tokio::test]
 async fn list_targets_reports_port_forward_support() {
     let fixture = support::spawners::spawn_broker_with_forward_stub().await;
-    let result = fixture
-        .call_tool("list_targets", serde_json::json!({}))
-        .await;
+    let result = list_targets_after_connection(&fixture, DEFAULT_TEST_TARGET).await;
 
     assert_eq!(
         result.structured_content["targets"][0]["daemon_info"]["supports_port_forward"],
@@ -253,9 +267,7 @@ async fn local_relay_routes_patch_and_image_to_backing_remote() {
         support::spawners::spawn_broker_with_stub_daemon_and_extra_config("local = \"builder-a\"")
             .await;
 
-    let listed = fixture
-        .call_tool("list_targets", serde_json::json!({}))
-        .await;
+    let listed = list_targets_after_connection(&fixture, "local").await;
     assert_eq!(listed.structured_content["targets"][0]["name"], "local");
     assert_eq!(
         listed.structured_content["targets"][0]["daemon_info"]["supports_image_read"],
@@ -647,6 +659,7 @@ async fn local_target_reports_unsupported_exec_patch_and_image_without_a_local_s
 #[tokio::test]
 async fn list_targets_reads_connection_snapshot_without_network_requests() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    list_targets_after_connection(&fixture, DEFAULT_TEST_TARGET).await;
     let metadata_before = fixture.target_info_call_count().await;
     for _ in 0..3 {
         let listed = fixture
