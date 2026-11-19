@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <future>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -33,19 +34,39 @@ inline DaemonConfig configuration() {
     return config;
 }
 
-inline bool exchange(const std::shared_ptr<Stream>& stream, char sent, char expected) {
+inline const char* status_name(IoStatus status) {
+    switch (status) {
+    case IoStatus::Ok:
+        return "ok";
+    case IoStatus::WouldBlock:
+        return "would-block";
+    case IoStatus::Eof:
+        return "eof";
+    case IoStatus::Error:
+        return "error";
+    }
+    return "unknown";
+}
+
+inline std::string exchange(const std::shared_ptr<Stream>& stream, char sent, char expected) {
     const std::string payload(32U * 1024U, sent);
     std::size_t written = 0U;
     std::size_t received = 0U;
     std::size_t attempt = 4096U;
     const std::uint64_t deadline = platform::monotonic_ms() + 5000U;
     char buffer[4096];
+    const auto failure = [&](const char* stage, IoStatus status) {
+        std::ostringstream message;
+        message << stage << " status=" << status_name(status) << " written=" << written
+                << " received=" << received;
+        return message.str();
+    };
     while ((written < payload.size() || received < payload.size())
            && platform::monotonic_ms() < deadline) {
         if (written < payload.size() && stream->write_events()) {
             const WriteResult result = stream->write(payload.data() + written, attempt);
             if (result.status != IoStatus::Ok && result.status != IoStatus::WouldBlock)
-                return false;
+                return failure("TLS write", result.status);
             if (result.status == IoStatus::Ok) {
                 written += result.bytes;
                 attempt = std::min<std::size_t>(4096U, payload.size() - written);
@@ -53,19 +74,45 @@ inline bool exchange(const std::shared_ptr<Stream>& stream, char sent, char expe
         }
         const WriteResult transport = stream->progress_transport(IO_READ | IO_WRITE);
         if (transport.status == IoStatus::Error || transport.status == IoStatus::Eof)
-            return false;
+            return failure("TLS transport", transport.status);
         if (stream->read_events() || stream->buffered_read()) {
             const ReadResult result = stream->read(buffer, sizeof(buffer));
             if (result.status != IoStatus::Ok && result.status != IoStatus::WouldBlock)
-                return false;
+                return failure("TLS read", result.status);
             for (std::size_t i = 0U; i < result.bytes; ++i)
-                if (buffer[i] != expected)
-                    return false;
+                if (buffer[i] != expected) {
+                    std::ostringstream message;
+                    message << "TLS data mismatch offset=" << (received + i) << " expected="
+                            << static_cast<unsigned>(static_cast<unsigned char>(expected))
+                            << " actual="
+                            << static_cast<unsigned>(static_cast<unsigned char>(buffer[i]))
+                            << " written=" << written << " received=" << received;
+                    return message.str();
+                }
             received += result.bytes;
         }
         std::this_thread::yield();
     }
-    return written == payload.size() && received == payload.size();
+    if (written != payload.size() || received != payload.size())
+        return failure("TLS exchange deadline", IoStatus::WouldBlock);
+
+    // SSL_write may accept plaintext while the final ciphertext is still in
+    // the bounded BIO/socket queue. The real connection loop keeps servicing
+    // transport_events; do the same before closing this test stream.
+    while (stream->transport_events() & IO_WRITE) {
+        if (platform::monotonic_ms() >= deadline)
+            return failure("TLS transport drain deadline", IoStatus::WouldBlock);
+        const WriteResult result = stream->progress_transport(IO_WRITE);
+        if (result.status == IoStatus::Error || result.status == IoStatus::Eof)
+            return failure("TLS transport drain", result.status);
+        if (!result.bytes && (stream->transport_events() & IO_WRITE)) {
+            const auto remaining = deadline - platform::monotonic_ms();
+            if (wait_socket_writable(stream->native_fd(), static_cast<unsigned long>(remaining))
+                <= 0)
+                return failure("TLS transport drain wait", IoStatus::WouldBlock);
+        }
+    }
+    return std::string();
 }
 
 } // namespace tls_shared_test
@@ -111,23 +158,28 @@ inline void test_tls_context_shared_across_connection_threads() {
     std::condition_variable ready;
     unsigned waiting = 0U;
     bool start = false;
-    std::vector<std::future<bool>> workers;
+    std::vector<std::future<std::string>> workers;
     for (unsigned i = 0U; i < servers.size(); ++i) {
         const std::shared_ptr<Stream> streams[] = {servers[i], clients[i]};
         for (unsigned side = 0U; side < 2U; ++side) {
             const std::shared_ptr<Stream> stream = streams[side];
-            workers.push_back(std::async(std::launch::async, [&, stream, side]() {
+            workers.push_back(std::async(std::launch::async, [&, stream, side, i]() {
                 {
                     std::unique_lock<std::mutex> lock(mutex);
                     ++waiting;
                     ready.notify_all();
                     ready.wait(lock, [&]() { return start; });
                 }
-                const bool result = exchange(stream, side ? 'c' : 's', side ? 's' : 'c');
+                const std::string result = exchange(stream, side ? 'c' : 's', side ? 's' : 'c');
                 // Teardown, including native SSL/key/RNG ownership, also occurs
                 // on the thread that ran this connection, not the listener.
                 stream->close();
-                return result;
+                if (result.empty())
+                    return result;
+                std::ostringstream message;
+                message << "pair=" << i << " side=" << (side ? "client" : "server") << ' '
+                        << result;
+                return message.str();
             }));
         }
     }
@@ -137,7 +189,16 @@ inline void test_tls_context_shared_across_connection_threads() {
         start = true;
         ready.notify_all();
     }
-    for (std::size_t i = 0U; i < workers.size(); ++i)
-        TEST_ASSERT(workers[i].get());
+    std::string failures;
+    for (std::size_t i = 0U; i < workers.size(); ++i) {
+        const std::string failure = workers[i].get();
+        if (!failure.empty()) {
+            if (!failures.empty())
+                failures += "; ";
+            failures += failure;
+        }
+    }
+    if (!failures.empty())
+        TEST_FAIL_MESSAGE("shared TLS contexts failed: " + failures);
 }
 #endif
