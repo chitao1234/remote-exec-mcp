@@ -1865,7 +1865,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml",
- "toml_edit",
  "tracing",
  "uuid",
  "x509-parser",
@@ -1902,7 +1901,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "toml",
- "toml_edit",
  "tracing",
  "uuid",
  "yamux",
@@ -2014,7 +2012,9 @@ dependencies = [
 name = "remote-exec-util"
 version = "0.2.0"
 dependencies = [
+ "anyhow",
  "tokio",
+ "toml_edit",
  "tracing-subscriber",
  "windows-sys 0.61.2",
 ]

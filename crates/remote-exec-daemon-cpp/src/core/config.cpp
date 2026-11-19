@@ -535,40 +535,6 @@ unsigned long resolve_yield_time_ms(
 
 namespace {
 
-std::string trim_value(const std::string& value) {
-    std::size_t begin = 0;
-    std::size_t end = value.size();
-    while (begin < end && (value[begin] == ' ' || value[begin] == '\t')) {
-        ++begin;
-    }
-    while (end > begin
-           && (value[end - 1] == ' ' || value[end - 1] == '\t' || value[end - 1] == '\r')) {
-        --end;
-    }
-    return value.substr(begin, end - begin);
-}
-
-std::string daemon_id_from_text(const std::string& text) {
-    std::size_t start = 0;
-    while (start <= text.size()) {
-        const std::size_t end = text.find('\n', start);
-        const std::string line = trim_value(
-            text.substr(start, end == std::string::npos ? std::string::npos : end - start)
-        );
-        if (line.compare(0, 9, "daemon_id") == 0) {
-            const std::size_t equals = line.find('=');
-            if (equals != std::string::npos) {
-                return trim_value(line.substr(equals + 1));
-            }
-        }
-        if (end == std::string::npos) {
-            break;
-        }
-        start = end + 1;
-    }
-    return std::string();
-}
-
 std::string read_text(const std::string& path) {
     FILE* file = path_utils::open_file(path, "rb");
     if (file == nullptr) {
@@ -627,39 +593,56 @@ void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
     if (!config->daemon_id.empty()) {
         return;
     }
-    const std::string text = read_text(path);
-    const std::string existing = daemon_id_from_text(text);
-    if (!existing.empty()) {
-        config->daemon_id = existing;
-        return;
-    }
-
-    const std::string daemon_id = generate_uuid();
-    std::string updated;
-    bool replaced = false;
-    std::size_t start = 0;
-    while (start <= text.size()) {
-        const std::size_t end = text.find('\n', start);
-        const std::size_t length = end == std::string::npos ? std::string::npos : end - start;
-        const std::string line = text.substr(start, length);
-        if (!replaced && trim_value(line).compare(0, 9, "daemon_id") == 0) {
-            updated += "daemon_id = " + daemon_id + "\n";
-            replaced = true;
-        } else {
-            updated += line;
-            if (end != std::string::npos) {
-                updated += "\n";
+    // load_config holds the identity lock and already applied the parser's
+    // last-key-wins rule. Edit that exact original value without rebuilding
+    // unrelated lines or changing any of their line terminators.
+    std::string text = read_text(path);
+    std::size_t value_at = std::string::npos;
+    std::size_t insertion_at = text.size();
+    bool leading = true;
+    std::string newline = "\n";
+    const auto first_lf = text.find('\n');
+    if (first_lf != std::string::npos && first_lf && text[first_lf - 1U] == '\r')
+        newline = "\r\n";
+    for (std::size_t start = 0U; start < text.size();) {
+        const auto lf = text.find('\n', start);
+        const auto end = lf == std::string::npos ? text.size() : lf;
+        const auto line = text.substr(start, end - start);
+        const auto trimmed = trim_ascii(line);
+        if (!trimmed.empty() && trimmed[0] != '#' && trimmed[0] != ';') {
+            if (leading) {
+                insertion_at = start;
+                leading = false;
+            }
+            const auto equals = line.find('=');
+            if (equals != std::string::npos && trim_ascii(line.substr(0U, equals)) == "daemon_id") {
+                const auto raw_value = line.substr(equals + 1U);
+                const auto value = trim_ascii(raw_value);
+                // The last occurrence is the one read_config_values used.
+                value_at = std::string::npos;
+                if (unquote(value).empty()) {
+                    const auto content = raw_value.find_first_not_of(" \t\r\n");
+                    value_at = start + equals + 1U;
+                    if (content != std::string::npos)
+                        value_at += content + (value == "\"\"" ? 1U : 0U);
+                    else {
+                        // Keep all whitespace after '=' and exclude the CR of
+                        // a CRLF terminator from the insertion position.
+                        value_at = end - (end > start && text[end - 1U] == '\r' ? 1U : 0U);
+                    }
+                }
             }
         }
-        if (end == std::string::npos) {
+        if (lf == std::string::npos)
             break;
-        }
-        start = end + 1;
+        start = lf + 1U;
     }
-    if (!replaced) {
-        updated = "daemon_id = " + daemon_id + "\n" + updated;
-    }
-    write_text(path, updated);
+    const std::string daemon_id = generate_uuid();
+    if (value_at != std::string::npos)
+        text.insert(value_at, daemon_id);
+    else
+        text.insert(insertion_at, "daemon_id = " + daemon_id + newline);
+    write_text(path, text);
     config->daemon_id = daemon_id;
 }
 

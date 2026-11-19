@@ -7,6 +7,7 @@ use remote_exec_host::HostRuntimeConfig;
 use remote_exec_host::config::HostRuntimeConfigSource;
 use remote_exec_proto::sandbox::FilesystemSandbox;
 use remote_exec_proto::transfer::TransferLimits;
+use remote_exec_util::toml_config::set_top_level_string;
 use serde::Deserialize;
 
 #[cfg(test)]
@@ -345,22 +346,6 @@ impl DaemonConfig {
         }
         config.into_validated()
     }
-}
-
-fn set_top_level_string(text: &str, key: &str, value: &str) -> anyhow::Result<String> {
-    let mut document: toml_edit::DocumentMut = text
-        .parse()
-        .map_err(|error| anyhow::anyhow!("parsing config: {error}"))?;
-    let decor = document
-        .get(key)
-        .and_then(|item| item.as_value())
-        .map(|value| value.decor().clone());
-    let mut generated = toml_edit::Value::from(value);
-    if let Some(decor) = decor {
-        *generated.decor_mut() = decor;
-    }
-    document[key] = toml_edit::Item::Value(generated);
-    Ok(document.to_string())
 }
 
 struct ConfigIdentityLock {

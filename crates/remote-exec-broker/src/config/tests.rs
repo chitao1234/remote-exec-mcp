@@ -824,6 +824,38 @@ async fn generated_broker_id_is_written_once_and_reused() {
 }
 
 #[tokio::test]
+async fn generated_broker_id_preserves_config_bytes_and_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.toml");
+    let body = valid_target_config(DEFAULT_TEST_TARGET).replace('\n', "\r\n");
+    for empty in [false, true] {
+        let root = if empty {
+            "\"broker_id\" = '' # keep\r\n"
+        } else {
+            ""
+        };
+        let text = format!(
+            "# header\r\n{root}{body}[extra]\r\nbroker_id = 'nested'\ncontent = '''\r\nkeep\r\n'''"
+        );
+        std::fs::write(&path, &text).unwrap();
+        let config = BrokerConfig::load(&path).await.unwrap();
+        let expected = if empty {
+            text.replacen("''", &format!("\"{}\"", config.broker_id), 1)
+        } else {
+            text.replacen(
+                "# header\r\n",
+                &format!("# header\r\nbroker_id = \"{}\"\r\n", config.broker_id),
+                1,
+            )
+        };
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let reloaded = BrokerConfig::load(&path).await.unwrap();
+        assert_eq!(reloaded.broker_id, config.broker_id);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    }
+}
+
+#[tokio::test]
 async fn explicit_state_dir_wins_over_the_id_derived_default() {
     let dir = tempfile::tempdir().unwrap();
     let explicit = dir.path().join("custom-state");

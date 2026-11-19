@@ -726,6 +726,41 @@ async fn generated_daemon_id_is_written_once_and_reused() {
 }
 
 #[tokio::test]
+async fn generated_daemon_id_preserves_config_bytes_and_line_endings() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("daemon.toml");
+    let body = http_config(neutral_workdir(&dir), "")
+        .trim_start_matches('\n')
+        .replace('\n', "\r\n");
+    for empty in [false, true] {
+        let root = if empty {
+            "\"daemon_id\" = '' # keep\r\n"
+        } else {
+            ""
+        };
+        let text = format!(
+            "# header\r\n{root}{body}[extra]\r\ndaemon_id = 'nested'\ncontent = '''\r\nkeep\r\n'''"
+        );
+        std::fs::write(&path, &text).unwrap();
+        let config = DaemonConfig::load(&path).await.unwrap();
+        let id = config.daemon_id.as_deref().unwrap();
+        let expected = if empty {
+            text.replacen("''", &format!("\"{id}\""), 1)
+        } else {
+            text.replacen(
+                "# header\r\n",
+                &format!("# header\r\ndaemon_id = \"{id}\"\r\n"),
+                1,
+            )
+        };
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+        let reloaded = DaemonConfig::load(&path).await.unwrap();
+        assert_eq!(reloaded.daemon_id, config.daemon_id);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    }
+}
+
+#[tokio::test]
 async fn empty_allowed_brokers_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let error = load_http_config_error(&dir, "allowed_brokers = []\n").await;

@@ -2,6 +2,8 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <utility>
+#include <vector>
 #ifndef _WIN32
 #include <unistd.h>
 #endif
@@ -28,6 +30,61 @@ static std::string minimal_config_text(const fs::path& default_workdir) {
            "listen_port = 8181\n"
            "default_workdir = "
            + quote_config_value(default_workdir.string()) + "\n";
+}
+
+static void assert_identity_writeback_preserves_original_bytes(
+    const fs::path& root,
+    const fs::path& default_workdir
+) {
+    const auto lf = minimal_config_text(default_workdir);
+    std::string crlf;
+    for (const char ch : lf)
+        crlf += ch == '\n' ? "\r\n" : std::string(1U, ch);
+    const std::string marker = "@generated-id@";
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"# heading\r\n; comment\r\n\r\n" + crlf,
+         "# heading\r\n; comment\r\n\r\ndaemon_id = " + marker + "\r\n" + crlf},
+        {"# heading\n\r\n" + crlf.substr(0U, crlf.size() - 2U),
+         "# heading\n\r\ndaemon_id = " + marker + "\n" + crlf.substr(0U, crlf.size() - 2U)},
+        {crlf + "  daemon_id \t= \t\r\n", crlf + "  daemon_id \t= \t" + marker + "\r\n"},
+        {lf + "\tdaemon_id=\"\" \t", lf + "\tdaemon_id=\"" + marker + "\" \t"},
+        {crlf + "daemon_id = \t\"\"  \r\n", crlf + "daemon_id = \t\"" + marker + "\"  \r\n"},
+        {"daemon_id_backup = preserved\r\n" + lf + "daemon_id=",
+         "daemon_id_backup = preserved\r\n" + lf + "daemon_id=" + marker},
+        {"# daemon_id = comment\n\n" + lf + "daemon_id_backup = preserved",
+         "# daemon_id = comment\n\ndaemon_id = " + marker + "\n" + lf
+             + "daemon_id_backup = preserved"},
+        {lf + "daemon_id =\n; between\r\ndaemon_id=\"\"",
+         lf + "daemon_id =\n; between\r\ndaemon_id=\"" + marker + "\""},
+        {lf + "daemon_id = earlier-id\r\ndaemon_id = \r\n",
+         lf + "daemon_id = earlier-id\r\ndaemon_id = " + marker + "\r\n"},
+        {lf + "daemon_id =\n; trailing comment without newline",
+         lf + "daemon_id =" + marker + "\n; trailing comment without newline"},
+    };
+    unsigned index = 0U;
+    for (const auto& sample : cases) {
+        const auto path = root / ("identity-format-" + std::to_string(index++) + ".ini");
+        write_text(path, sample.first);
+        const auto config = load_config(path.string());
+        TEST_ASSERT(!config.daemon_id.empty() && config.daemon_id != "earlier-id");
+        auto expected = sample.second;
+        const auto at = expected.find(marker);
+        TEST_ASSERT(at != std::string::npos);
+        expected.replace(at, marker.size(), config.daemon_id);
+        TEST_ASSERT(fs::read_file_bytes(path) == expected);
+        TEST_ASSERT(load_config(path.string()).daemon_id == config.daemon_id);
+        TEST_ASSERT(fs::read_file_bytes(path) == expected);
+    }
+    const auto duplicate = root / "identity-last-explicit.ini";
+    // An explicit final key wins without changing either earlier empty values
+    // or similarly named keys, exactly as the ordinary config parser behaves.
+    const auto explicit_text = lf
+                               + "daemon_id = \"\"\r\n"
+                                 "daemon_id_backup = ignored\n"
+                                 "daemon_id = explicit-final";
+    write_text(duplicate, explicit_text);
+    TEST_ASSERT(load_config(duplicate.string()).daemon_id == "explicit-final");
+    TEST_ASSERT(fs::read_file_bytes(duplicate) == explicit_text);
 }
 
 static bool config_rejected(const fs::path& path) {
@@ -227,6 +284,7 @@ int main() {
     fs::create_directories(default_workdir);
     fs::create_directories(spaced_workdir);
 
+    assert_identity_writeback_preserves_original_bytes(root, default_workdir);
     assert_bundled_example_loads(root, default_workdir);
     assert_output_config_validation(root, default_workdir);
     assert_yield_operation_bounds(root, default_workdir);
