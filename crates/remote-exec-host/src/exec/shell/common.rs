@@ -23,17 +23,17 @@ pub fn apply_session_environment_overrides(
     }
 }
 
-pub fn shell_command(shell: &str, login: bool, cmd: &str) -> SpawnCommand {
+pub fn shell_command(shell: &str, login: bool, cmd: impl Into<String>) -> SpawnCommand {
     shell_command_for_platform(cfg!(windows), shell, login, cmd)
 }
 
-fn shell_command_with_login_flag(shell: &str, login: bool, cmd: &str) -> SpawnCommand {
+fn shell_command_with_login_flag(shell: &str, login: bool, cmd: String) -> SpawnCommand {
     let mut args = Vec::new();
     if login {
         args.push("-l".to_string());
     }
     args.push("-c".to_string());
-    args.push(cmd.to_string());
+    args.push(cmd);
     SpawnCommand {
         program: shell.to_string(),
         argv0: None,
@@ -43,7 +43,7 @@ fn shell_command_with_login_flag(shell: &str, login: bool, cmd: &str) -> SpawnCo
 }
 
 #[cfg(target_os = "haiku")]
-fn unix_shell_command(shell: &str, login: bool, cmd: &str) -> SpawnCommand {
+fn unix_shell_command(shell: &str, login: bool, cmd: String) -> SpawnCommand {
     let mut args = Vec::new();
     if login {
         // Haiku's Bash does not treat a synthetic `argv[0]` beginning with `-`
@@ -52,7 +52,7 @@ fn unix_shell_command(shell: &str, login: bool, cmd: &str) -> SpawnCommand {
         args.push("-l".to_string());
     }
     args.push("-c".to_string());
-    args.push(cmd.to_string());
+    args.push(cmd);
     SpawnCommand {
         program: shell.to_string(),
         argv0: None,
@@ -62,7 +62,7 @@ fn unix_shell_command(shell: &str, login: bool, cmd: &str) -> SpawnCommand {
 }
 
 #[cfg(not(target_os = "haiku"))]
-fn unix_shell_command(shell: &str, login: bool, cmd: &str) -> SpawnCommand {
+fn unix_shell_command(shell: &str, login: bool, cmd: String) -> SpawnCommand {
     let mut args = Vec::new();
     // Some Bash builds (including Apple's) only read profiles for a
     // noninteractive login shell when -l is explicit. macOS also ships Bash
@@ -74,7 +74,7 @@ fn unix_shell_command(shell: &str, login: bool, cmd: &str) -> SpawnCommand {
         args.push("-l".to_string());
     }
     args.push("-c".to_string());
-    args.push(cmd.to_string());
+    args.push(cmd);
     SpawnCommand {
         program: shell.to_string(),
         argv0: login.then(|| format!("-{}", shell_basename(shell))),
@@ -87,8 +87,9 @@ pub(super) fn shell_command_for_platform(
     is_windows: bool,
     shell: &str,
     login: bool,
-    cmd: &str,
+    cmd: impl Into<String>,
 ) -> SpawnCommand {
+    let cmd = cmd.into();
     let lower = shell_basename_lower(shell);
 
     if is_windows_powershell_family(&lower) {
@@ -97,7 +98,7 @@ pub(super) fn shell_command_for_platform(
             args.push("-NoProfile".to_string());
         }
         args.push("-Command".to_string());
-        args.push(cmd.to_string());
+        args.push(cmd);
         return SpawnCommand {
             program: shell.to_string(),
             argv0: None,
@@ -121,9 +122,9 @@ pub(super) fn shell_command_for_platform(
             args.push("/S".to_string());
             args.push("/C".to_string());
             raw_arg_tail.push_str("/S /C \"");
-            raw_arg_tail.push_str(cmd);
+            raw_arg_tail.push_str(&cmd);
             raw_arg_tail.push('"');
-            args.push(cmd.to_string());
+            args.push(cmd);
             return SpawnCommand {
                 program: shell.to_string(),
                 argv0: None,
@@ -132,7 +133,7 @@ pub(super) fn shell_command_for_platform(
             };
         }
         args.push("/C".to_string());
-        args.push(cmd.to_string());
+        args.push(cmd);
         return SpawnCommand {
             program: shell.to_string(),
             argv0: None,
@@ -269,6 +270,21 @@ mod tests {
                 windows_raw_arg_tail: None,
             }
         );
+    }
+
+    #[test]
+    fn shell_preparation_moves_an_owned_command_into_its_argument() {
+        for (windows, shell) in [
+            (false, "/bin/sh"),
+            (true, "bash.exe"),
+            (true, "pwsh.exe"),
+            (true, "cmd.exe"),
+        ] {
+            let cmd = "owned shell command ".repeat(8192);
+            let address = cmd.as_ptr();
+            let prepared = shell_command_for_platform(windows, shell, false, cmd);
+            assert_eq!(prepared.args.last().unwrap().as_ptr(), address, "{shell}");
+        }
     }
 
     #[test]

@@ -313,7 +313,9 @@ pub(crate) async fn serve_stream(
                                     }
                                 }
                                 Ok((MessageKind::ExecOpen, body)) => {
-                                    match message_codec::decode::<msg::ExecOpen>(&body, minor) {
+                                    let decoded = message_codec::decode::<msg::ExecOpen>(&body, minor);
+                                    drop(body);
+                                    match decoded {
                                         Ok(open) => {
                                             let worker_state = state.clone();
                                             state.spawn_background_task("exec-output-stream", async move {

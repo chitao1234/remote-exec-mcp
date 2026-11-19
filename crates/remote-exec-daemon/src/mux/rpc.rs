@@ -172,7 +172,7 @@ pub(crate) async fn start_session(
     ),
     DomainError,
 > {
-    let prepared = remote_exec_host::exec::prepare_exec_start(state, &request)?;
+    let prepared = remote_exec_host::exec::prepare_exec_start(state, request)?;
     let owner = ownership.exec_owner(broker_id)?;
     remote_exec_host::exec::exec_start_prepared_local_for_owner(
         state.clone(),

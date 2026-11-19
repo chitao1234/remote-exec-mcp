@@ -22,7 +22,7 @@ pub async fn exec_start_local(
     req: ExecStartRequest,
 ) -> Result<ExecControlResponse, HostRpcError> {
     let owner = local_owner(&state);
-    let prepared = prepare_exec_start(&state, &req)?;
+    let prepared = prepare_exec_start(&state, req)?;
     let (response, _creation) =
         exec_start_prepared_local_for_owner(state, prepared, &owner, &CancellationToken::new())
             .await?;
@@ -574,7 +574,7 @@ pub struct PreparedExecStart {
 /// paths, shell selection, and environment consumed by process creation.
 pub fn prepare_exec_start(
     state: &Arc<AppState>,
-    req: &ExecStartRequest,
+    req: ExecStartRequest,
 ) -> Result<PreparedExecStart, HostRpcError> {
     if !state.config.allow_exec {
         return Err(logged_bad_request(
@@ -582,7 +582,7 @@ pub fn prepare_exec_start(
             "command execution is disabled by daemon config",
         ));
     }
-    log_exec_start_request(state, req);
+    log_exec_start_request(state, &req);
     let resolved_cwd =
         resolve_workdir_for_operation(state, req.workdir.as_deref()).map_err(internal_error)?;
     ensure_resolved_sandbox_access(state, SandboxAccess::ExecCwd, &resolved_cwd)
@@ -625,7 +625,7 @@ pub fn prepare_exec_start(
 
     Ok(PreparedExecStart {
         cwd,
-        command: shell::shell_command(&shell, login, &req.cmd),
+        command: shell::shell_command(&shell, login, req.cmd),
         process_environment,
         tty: req.tty,
     })
