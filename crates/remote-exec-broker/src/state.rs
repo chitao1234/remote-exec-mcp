@@ -515,15 +515,24 @@ impl BrokerState {
             .exec_transcripts
             .as_ref()
             .context("exec transcripts are disabled")?;
+        if !transcripts.output_enabled() {
+            return Ok(crate::exec_transcripts::ViewTranscript::Memory);
+        }
         match &record.transcript_endpoint {
             TranscriptEndpoint::Daemon { daemon_id } => {
                 let (_, local) = self
                     .ready_target_for_daemon(daemon_id)
                     .await?
                     .context("transcript endpoint daemon is not configured")?;
-                Ok(crate::exec_transcripts::ViewTranscript::Remote(
-                    transcripts.remote_sink(local.backend(), record.session_id.clone())?,
-                ))
+                if local.info().supports_transcript_sink {
+                    Ok(crate::exec_transcripts::ViewTranscript::Remote(
+                        transcripts.remote_sink(local.backend(), record.session_id.clone())?,
+                    ))
+                } else {
+                    Ok(crate::exec_transcripts::ViewTranscript::Local(
+                        transcripts.local_store().await?,
+                    ))
+                }
             }
             TranscriptEndpoint::EmbeddedLocal => Ok(
                 crate::exec_transcripts::ViewTranscript::Local(transcripts.local_store().await?),
@@ -647,14 +656,26 @@ impl BrokerState {
         &self,
         deadline: tokio::time::Instant,
     ) -> anyhow::Result<TranscriptEndpoint> {
+        if self
+            .exec_transcripts
+            .as_ref()
+            .is_some_and(|transcripts| !transcripts.output_enabled())
+        {
+            return Ok(TranscriptEndpoint::EmbeddedLocal);
+        }
         match &self.local_endpoint {
             LocalEndpoint::Relay(_) => {
                 let relay = self
                     .configured_target("local")?
                     .resolve_until(deadline)
                     .await?;
-                Ok(TranscriptEndpoint::Daemon {
-                    daemon_id: relay.info().daemon_id.clone(),
+                let info = relay.info();
+                Ok(if info.supports_transcript_sink {
+                    TranscriptEndpoint::Daemon {
+                        daemon_id: info.daemon_id.clone(),
+                    }
+                } else {
+                    TranscriptEndpoint::EmbeddedLocal
                 })
             }
             LocalEndpoint::None | LocalEndpoint::Embedded => Ok(TranscriptEndpoint::EmbeddedLocal),

@@ -121,7 +121,8 @@ impl HostRuntimeState {
         self.transcript_config
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .is_some()
+            .as_ref()
+            .is_some_and(|(config, _)| config.enabled)
     }
 
     /// Lazily open the daemon-side transcript sink store.
@@ -134,6 +135,9 @@ impl HostRuntimeState {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
             .ok_or_else(|| std::io::Error::other("exec transcript store is not configured"))?;
+        if !config.enabled {
+            return Err(std::io::Error::other("exec transcript store is disabled"));
+        }
         self.transcript_store
             .get_or_try_init(|| async move {
                 crate::exec::transcript_store::TranscriptStore::open_with_owner_limit(
@@ -408,6 +412,49 @@ mod tests {
     use tokio::sync::oneshot;
 
     use super::BackgroundTasks;
+
+    #[tokio::test]
+    async fn disabled_transcript_store_is_not_advertised_or_initialized() {
+        let root = tempfile::tempdir().unwrap();
+        let state = super::build_runtime_state(crate::HostRuntimeConfig {
+            target: "memory-daemon".into(),
+            daemon_id: "memory-daemon".into(),
+            default_workdir: root.path().to_path_buf(),
+            windows_posix_root: None,
+            sandbox: None,
+            enable_transfer_compression: false,
+            transfer_limits: Default::default(),
+            max_open_sessions: 4,
+            allow_login_shell: false,
+            allow_exec: true,
+            allow_apply_patch: true,
+            pty: crate::PtyMode::None,
+            default_shell: None,
+            yield_time: Default::default(),
+            exec_replay: crate::ExecReplayConfig {
+                storage: crate::ExecReplayStorage::Memory,
+                dir: root.path().join("replay-must-not-exist"),
+                window_bytes: crate::config::DEFAULT_MEMORY_EXEC_REPLAY_WINDOW_BYTES,
+                total_bytes: 4 * crate::config::DEFAULT_MEMORY_EXEC_REPLAY_WINDOW_BYTES,
+            },
+            port_forward_limits: Default::default(),
+            experimental_apply_patch_target_encoding_autodetect: false,
+            process_environment: crate::ProcessEnvironment::capture_current(),
+        })
+        .unwrap();
+        let output_dir = root.path().join("output-must-not-exist");
+        state.set_transcript_config(crate::exec::transcript_store::TranscriptConfig {
+            enabled: false,
+            dir: output_dir.clone(),
+            ..Default::default()
+        });
+
+        let metadata = super::target_info_response(&state, "test-version");
+        assert!(!metadata.supports_transcript_sink);
+        assert!(state.transcript_store().await.is_err());
+        assert!(!output_dir.exists());
+        assert!(!root.path().join("replay-must-not-exist").exists());
+    }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "current_thread")]

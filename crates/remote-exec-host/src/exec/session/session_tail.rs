@@ -209,7 +209,7 @@ mod tests {
         );
         std::fs::OpenOptions::new()
             .write(true)
-            .open(output.replay_path())
+            .open(output.replay_path().unwrap())
             .unwrap()
             .set_len(0)
             .unwrap();

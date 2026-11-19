@@ -434,7 +434,7 @@ static void validate_daemon_config(const DaemonConfig& config) {
     if (config.max_open_sessions == 0) {
         throw std::runtime_error("max_open_sessions must be greater than zero");
     }
-    if (config.exec_replay.dir.empty()) {
+    if (config.exec_replay.storage == ExecReplayStorage::File && config.exec_replay.dir.empty()) {
         throw std::runtime_error("exec_replay_dir must not be empty");
     }
     if (config.exec_replay.window_bytes == 0UL) {
@@ -451,6 +451,12 @@ static void validate_daemon_config(const DaemonConfig& config) {
         throw std::runtime_error(
             "exec_replay_window_bytes * max_open_sessions must not exceed "
             "exec_replay_total_bytes"
+        );
+    }
+    if (config.exec_replay.storage == ExecReplayStorage::Memory
+        && !config.exec_output_dir.empty()) {
+        throw std::runtime_error(
+            "memory exec replay cannot be combined with the daemon exec output store"
         );
     }
     if (!config.exec_output_dir.empty()) {
@@ -722,12 +728,20 @@ DaemonConfig load_config(const std::string& path) {
     config.max_open_sessions =
         read_optional_unsigned_long(values, "max_open_sessions", DEFAULT_MAX_OPEN_SESSIONS);
     config.exec_replay = default_exec_replay_config();
+    const std::string replay_storage = read_optional_string(values, "exec_replay_storage", "file");
+    if (replay_storage == "memory") {
+        config.exec_replay.storage = ExecReplayStorage::Memory;
+    } else if (replay_storage != "file") {
+        throw std::runtime_error("exec_replay_storage must be `file` or `memory`");
+    }
     config.exec_replay.dir =
         read_optional_string(values, "exec_replay_dir", config.exec_replay.dir);
     config.exec_replay.window_bytes = read_optional_unsigned_long(
         values,
         "exec_replay_window_bytes",
-        DEFAULT_EXEC_REPLAY_WINDOW_BYTES
+        config.exec_replay.storage == ExecReplayStorage::Memory
+            ? DEFAULT_MEMORY_EXEC_REPLAY_WINDOW_BYTES
+            : DEFAULT_EXEC_REPLAY_WINDOW_BYTES
     );
     config.exec_replay.total_bytes = read_optional_unsigned_long(
         values,

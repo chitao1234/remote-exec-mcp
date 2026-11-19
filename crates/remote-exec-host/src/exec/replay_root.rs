@@ -1,13 +1,12 @@
-//! Per-daemon ownership of private replay files.
+//! Per-daemon ownership of replay storage.
 //!
-//! Every generated component below the configured root fits 8.3. A full daemon
-//! identity selects a directory, an exclusively created short directory owns
-//! this run, and short numbered files belong to individual capture owners.
+//! The file backend uses short, exclusive capture paths beneath the configured
+//! root. Memory storage does not access that root.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::config::ExecReplayConfig;
+use crate::config::{ExecReplayConfig, ExecReplayStorage};
 
 use super::replay_log::ReplayLog;
 
@@ -39,6 +38,9 @@ impl ReplayRoot {
     }
 
     pub(crate) fn open(&self) -> std::io::Result<ReplayLog> {
+        if self.inner.config.storage == ExecReplayStorage::Memory {
+            return ReplayLog::create_memory(self.inner.config.window_bytes);
+        }
         let mut run = self.inner.run.lock().unwrap_or_else(|p| p.into_inner());
         if run.is_none() {
             *run = Some(self.prepare()?);
@@ -165,13 +167,14 @@ pub(super) fn restrict_to_owner(_path: &Path) {}
 #[cfg(test)]
 mod tests {
     use super::{ReplayRoot, daemon_directory};
-    use crate::config::ExecReplayConfig;
+    use crate::config::{ExecReplayConfig, ExecReplayStorage};
 
     fn config(root: &std::path::Path) -> ExecReplayConfig {
         ExecReplayConfig {
             dir: root.to_path_buf(),
             window_bytes: 1024,
             total_bytes: 4096,
+            ..ExecReplayConfig::default()
         }
     }
 
@@ -189,7 +192,13 @@ mod tests {
         ] {
             let replay = ReplayRoot::new(config(root.path()), id.to_string());
             let log = replay.open().unwrap();
-            for component in log.path().strip_prefix(root.path()).unwrap().components() {
+            for component in log
+                .path()
+                .unwrap()
+                .strip_prefix(root.path())
+                .unwrap()
+                .components()
+            {
                 let name = component.as_os_str().to_str().unwrap();
                 let mut parts = name.split('.');
                 let stem = parts.next().unwrap();
@@ -208,6 +217,23 @@ mod tests {
         let short = daemon_directory(root.path(), "abcd");
         let long = daemon_directory(root.path(), "abcde");
         assert!(!long.starts_with(short));
+    }
+
+    #[test]
+    fn memory_replay_does_not_create_or_touch_the_configured_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let replay_root = ReplayRoot::new(
+            ExecReplayConfig {
+                storage: ExecReplayStorage::Memory,
+                dir: root.path().join("must-not-exist"),
+                window_bytes: 1024,
+                total_bytes: 4096,
+            },
+            "daemon-memory".into(),
+        );
+        let log = replay_root.open().unwrap();
+        assert!(log.path().is_none());
+        assert!(!root.path().join("must-not-exist").exists());
     }
 
     #[test]
@@ -242,18 +268,18 @@ mod tests {
         let mut separate = other.open().unwrap();
         two.append("kept").await.unwrap();
         separate.append("other daemon").await.unwrap();
-        let one_path = one.path().to_path_buf();
+        let one_path = one.path().unwrap().to_path_buf();
         one.remove_file().await.unwrap();
         assert!(!one_path.exists());
         assert_eq!(two.read(0, 100).await.unwrap().text, "kept");
-        let old = two.path().to_path_buf();
+        let old = two.path().unwrap().to_path_buf();
         drop(two);
         drop(first);
         std::fs::write(&old, b"left by interrupted process").unwrap();
         let restarted = ReplayRoot::new(config(root.path()), "daemon-a".into());
         let new = restarted.open().unwrap();
         assert!(!old.exists());
-        assert!(new.path().exists());
+        assert!(new.path().unwrap().exists());
         assert_eq!(separate.read(0, 100).await.unwrap().text, "other daemon");
     }
 }

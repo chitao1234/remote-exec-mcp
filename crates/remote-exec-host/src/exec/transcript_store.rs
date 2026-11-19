@@ -18,6 +18,7 @@ use tokio::sync::Mutex;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(default)]
 pub struct TranscriptConfig {
+    pub enabled: bool,
     pub dir: PathBuf,
     pub per_session_bytes: u64,
     pub max_entries: usize,
@@ -29,6 +30,7 @@ pub struct TranscriptConfig {
 impl Default for TranscriptConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             dir: crate::config::state_root()
                 .map(|root| root.join("transcripts"))
                 .unwrap_or_else(|| std::env::temp_dir().join("remote-exec").join("transcripts")),
@@ -42,6 +44,9 @@ impl Default for TranscriptConfig {
 
 impl TranscriptConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
         anyhow::ensure!(
             !self.dir.as_os_str().is_empty(),
             "exec_output.dir must not be empty"
@@ -299,6 +304,12 @@ impl TranscriptStore {
         config
             .validate()
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        if !config.enabled {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "exec output storage is disabled",
+            ));
+        }
         tokio::fs::create_dir_all(&config.dir).await?;
         let lock_dir = config.dir.clone();
         let directory_lock = tokio::task::spawn_blocking(move || {
@@ -2491,6 +2502,7 @@ mod tests {
 
     fn config(root: &std::path::Path) -> TranscriptConfig {
         TranscriptConfig {
+            enabled: true,
             dir: root.to_path_buf(),
             per_session_bytes: 32,
             max_entries: 2,

@@ -306,7 +306,7 @@ struct Inner {
     state: watch::Sender<OutputState>,
     exit: watch::Sender<Option<SessionExit>>,
     replay: Mutex<ReplayLog>,
-    replay_path: PathBuf,
+    replay_path: Option<PathBuf>,
     started_at: Instant,
     attachments: AtomicUsize,
     creation_interests: AtomicUsize,
@@ -413,7 +413,7 @@ impl SessionOutput {
             earliest_offset: replay.earliest_offset(),
             terminal: None,
         };
-        let replay_path = replay.path().to_path_buf();
+        let replay_path = replay.path().map(Path::to_path_buf);
         let (state, _) = watch::channel(initial);
         let (exit, _) = watch::channel(None);
         let workers = process
@@ -693,8 +693,8 @@ impl SessionOutput {
         self.inner.started_at.elapsed().as_millis() as u64
     }
 
-    pub fn replay_path(&self) -> &Path {
-        &self.inner.replay_path
+    pub fn replay_path(&self) -> Option<&Path> {
+        self.inner.replay_path.as_deref()
     }
 
     /// Keep the replay log alive until the returned guard is dropped.
@@ -752,7 +752,7 @@ impl SessionOutput {
         });
     }
 
-    async fn append(&self, text: &str) -> std::io::Result<()> {
+    async fn append(&self, text: String) -> std::io::Result<()> {
         if self.capture_error().is_some() {
             return Err(std::io::Error::other("session capture has failed"));
         }
@@ -760,7 +760,7 @@ impl SessionOutput {
             return Ok(());
         }
         let mut replay = self.inner.replay.lock().await;
-        replay.append(text).await?;
+        replay.append_owned(text).await?;
         let current = self.state();
         let _ = self.inner.state.send_replace(OutputState {
             total_bytes: replay.total_bytes(),
@@ -770,7 +770,7 @@ impl SessionOutput {
         Ok(())
     }
 
-    async fn capture_text(&self, text: &str) -> bool {
+    async fn capture_text(&self, text: String) -> bool {
         match self.append(text).await {
             Ok(()) => true,
             Err(error) => {
@@ -927,14 +927,14 @@ async fn run_pump(
                     // chunk can cross the target; the queue itself stays bounded.
                     let chunk = ready_capture_batch(chunk, &mut receiver, &mut ready_chunks);
                     let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, chunk).await;
-                    if !output.capture_text(&text).await { return; }
+                    if !output.capture_text(text).await { return; }
                 }
                 None => break,
             },
             _ = flush => {
                 if let Some(terminal) = terminal.as_mut() {
                     let text = terminal.flush_due();
-                    if !output.capture_text(&text).await { return; }
+                    if !output.capture_text(text).await { return; }
                 }
             }
         }
@@ -942,13 +942,13 @@ async fn run_pump(
 
     if let Some(terminal) = terminal.as_mut() {
         let text = terminal.drain_pending();
-        if !output.capture_text(&text).await {
+        if !output.capture_text(text).await {
             return;
         }
     }
     if let Some(sanitizer) = sanitizer.as_mut() {
         let text = sanitizer.finish();
-        if !output.capture_text(&text).await {
+        if !output.capture_text(text).await {
             return;
         }
     }
@@ -1204,7 +1204,10 @@ mod tests {
         assert_eq!(state.total_bytes, 4);
         assert_eq!(output.read(0, 64).await.unwrap().text.as_bytes(), b"red\n");
         assert_eq!(state.exit_code(), Some(0));
-        assert_eq!(std::fs::read(output.replay_path()).unwrap()[..4], *b"red\n");
+        assert_eq!(
+            std::fs::read(output.replay_path().unwrap()).unwrap()[..4],
+            *b"red\n"
+        );
     }
 
     #[tokio::test]
@@ -1252,7 +1255,7 @@ mod tests {
         wait_finished(&output).await;
 
         let attachment = output.attach().expect("attach before cleanup");
-        let dir = output.replay_path().to_path_buf();
+        let dir = output.replay_path().unwrap().to_path_buf();
         let cleanup_output = output.clone();
         let cleanup = tokio::spawn(async move { cleanup_output.cleanup().await });
         while !output

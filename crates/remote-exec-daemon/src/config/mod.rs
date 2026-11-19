@@ -214,6 +214,11 @@ impl DaemonConfig {
         self.host_runtime_config_source()
             .validate_with(Default::default())?;
         self.exec_output.validate()?;
+        anyhow::ensure!(
+            self.exec_replay.storage != remote_exec_host::ExecReplayStorage::Memory
+                || !self.exec_output.enabled,
+            "exec_replay.storage = `memory` requires exec_output.enabled = false"
+        );
         self.liveness.validate()?;
         anyhow::ensure!(
             self.broker_disconnect_ttl_seconds > 0

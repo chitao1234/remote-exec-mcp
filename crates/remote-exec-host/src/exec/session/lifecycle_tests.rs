@@ -63,7 +63,7 @@ async fn repeated_spawn_failures_leave_no_replay_files() {
 async fn dropping_an_unstored_source_removes_replay_while_a_snapshot_is_retained() {
     let session = fixture_session("root-running", false, None).await;
     let output = session.output_handle();
-    let path = output.replay_path().to_path_buf();
+    let path = output.replay_path().unwrap().to_path_buf();
     assert!(path.exists());
     drop(session);
     tokio::time::timeout(Duration::from_secs(5), async {

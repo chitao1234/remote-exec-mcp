@@ -14,6 +14,7 @@ pub use yield_time::{YieldTimeConfig, YieldTimeOperation, YieldTimeOperationConf
 
 pub const DEFAULT_MAX_OPEN_SESSIONS: usize = 64;
 pub const DEFAULT_EXEC_REPLAY_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+pub const DEFAULT_MEMORY_EXEC_REPLAY_WINDOW_BYTES: u64 = 256 * 1024;
 pub const DEFAULT_EXEC_REPLAY_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 pub const DEFAULT_TRANSCRIPT_PER_SESSION_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_TRANSCRIPT_MAX_ENTRIES: usize = 64;
@@ -25,9 +26,17 @@ pub const DEFAULT_TRANSCRIPT_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 /// bounded by the per-source window and source capacity, and it is not durable
 /// across a daemon restart. `total_bytes` checks that configuration's output
 /// budget at startup; it excludes metadata and filesystem overhead.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExecReplayStorage {
+    #[default]
+    File,
+    Memory,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecReplayConfig {
+    pub storage: ExecReplayStorage,
     pub dir: PathBuf,
     pub window_bytes: u64,
     pub total_bytes: u64,
@@ -36,6 +45,7 @@ pub struct ExecReplayConfig {
 impl Default for ExecReplayConfig {
     fn default() -> Self {
         Self {
+            storage: ExecReplayStorage::File,
             dir: default_exec_replay_dir(),
             window_bytes: DEFAULT_EXEC_REPLAY_WINDOW_BYTES,
             total_bytes: DEFAULT_EXEC_REPLAY_TOTAL_BYTES,
@@ -45,10 +55,12 @@ impl Default for ExecReplayConfig {
 
 impl ExecReplayConfig {
     pub fn validate(&self, max_open_sessions: usize) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.dir.as_os_str().is_empty(),
-            "exec_replay.dir must not be empty"
-        );
+        if self.storage == ExecReplayStorage::File {
+            anyhow::ensure!(
+                !self.dir.as_os_str().is_empty(),
+                "exec_replay.dir must not be empty"
+            );
+        }
         anyhow::ensure!(
             self.window_bytes > 0,
             "exec_replay.window_bytes must be greater than zero"
@@ -63,6 +75,45 @@ impl ExecReplayConfig {
             "exec_replay.window_bytes * max_open_sessions must not exceed exec_replay.total_bytes"
         );
         Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct ExecReplayConfigInput {
+    storage: ExecReplayStorage,
+    dir: PathBuf,
+    window_bytes: Option<u64>,
+    total_bytes: u64,
+}
+
+impl Default for ExecReplayConfigInput {
+    fn default() -> Self {
+        Self {
+            storage: ExecReplayStorage::File,
+            dir: default_exec_replay_dir(),
+            window_bytes: None,
+            total_bytes: DEFAULT_EXEC_REPLAY_TOTAL_BYTES,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExecReplayConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let input = ExecReplayConfigInput::deserialize(deserializer)?;
+        let default_window = match input.storage {
+            ExecReplayStorage::File => DEFAULT_EXEC_REPLAY_WINDOW_BYTES,
+            ExecReplayStorage::Memory => DEFAULT_MEMORY_EXEC_REPLAY_WINDOW_BYTES,
+        };
+        Ok(Self {
+            storage: input.storage,
+            dir: input.dir,
+            window_bytes: input.window_bytes.unwrap_or(default_window),
+            total_bytes: input.total_bytes,
+        })
     }
 }
 

@@ -106,6 +106,8 @@ ca_pem = "/etc/remote-exec/ca.pem"
 #dir = "/var/lib/remote-exec/replay"
 #window_bytes = 16777216
 #total_bytes = 1073741824
+# storage = "memory" keeps the same bounded replay window only in RAM. It is
+# lost on daemon restart and cannot be paired with an exec_output sink.
 
 # Agent-facing transcript store when this daemon backs the broker's local relay.
 # output_path then refers to a file on this daemon. This is separate from replay.
@@ -120,6 +122,8 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # file; a bulk trim removes an older prefix and keeps about 75% of its threshold.
 # Store pressure reclaims older output; quota values are not admission guarantees.
 #[exec_output]
+#enabled = true
+# Set enabled = false when exec_replay.storage = "memory".
 #dir = "/var/lib/remote-exec/transcripts"
 #per_session_bytes = 16777216
 #max_entries = 64

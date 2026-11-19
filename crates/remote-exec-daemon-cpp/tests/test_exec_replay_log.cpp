@@ -130,6 +130,45 @@ void test_large_appends_keep_a_small_private_file() {
     TEST_ASSERT(test_fs::read_file_bytes(root / "00000000.bin").size() <= 11U);
 }
 
+void test_memory_replay_is_bounded_and_notified_without_creating_a_file() {
+    ExecReplayLog log(8U);
+    std::atomic<unsigned> notifications(0U);
+    const auto subscription = log.subscribe([&notifications]() { ++notifications; });
+    TEST_ASSERT(log.path().empty());
+    TEST_ASSERT(log.append(std::string("a\xc3\xa9\xf0\x9f\x99\x82z")));
+    TEST_ASSERT(log.append("tail"));
+
+    const auto snapshot = log.snapshot();
+    TEST_ASSERT(snapshot.total_bytes == 12U);
+    TEST_ASSERT(snapshot.earliest_offset > 0U);
+    TEST_ASSERT(log.read(0U, 32U).bytes == "\xf0\x9f\x99\x82ztail");
+    TEST_ASSERT((static_cast<unsigned char>(log.read(0U, 32U).bytes[0]) & 0xC0U) != 0x80U);
+    TEST_ASSERT(notifications.load() >= 2U);
+    TEST_ASSERT(log.finish_capture());
+    TEST_ASSERT(!log.terminal());
+    log.unsubscribe(subscription);
+    log.mark_discard();
+    TEST_ASSERT(log.discard_files());
+    TEST_ASSERT(log.total_bytes() == 12U);
+    TEST_ASSERT(log.read(0U, 32U).bytes.empty());
+}
+
+void test_memory_replay_root_does_not_create_its_configured_directory() {
+    const auto root = make_root("cpp-replay-memory-root");
+    const auto unused = root / "must-not-exist";
+    ExecReplayConfig config;
+    config.storage = ExecReplayStorage::Memory;
+    config.dir = unused.string();
+    config.window_bytes = 1024U;
+    config.total_bytes = 4096U;
+    ExecReplayRoot replay(config, "memory-daemon");
+    const auto output = replay.open();
+    TEST_ASSERT(output->path().empty());
+    TEST_ASSERT(!test_fs::exists(unused));
+    TEST_ASSERT(output->append("kept in memory"));
+    TEST_ASSERT(output->read(0U, 100U).bytes == "kept in memory");
+}
+
 void test_ack_trim_moves_the_earliest_offset() {
     const test_fs::path root = make_root("cpp-replay-ack");
     ExecReplayLog log((root / "00000000.bin").string(), 1024U);
@@ -890,6 +929,8 @@ int main() {
     test_ack_trim_moves_the_earliest_offset();
     test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting();
     test_large_appends_keep_a_small_private_file();
+    test_memory_replay_is_bounded_and_notified_without_creating_a_file();
+    test_memory_replay_root_does_not_create_its_configured_directory();
     test_tiny_replay_windows_keep_complete_unicode_characters();
     test_utf8_trim_never_splits_a_character();
     test_replay_chunk_boundaries_preserve_unicode();

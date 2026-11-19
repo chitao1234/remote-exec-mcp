@@ -17,8 +17,9 @@ pub(crate) mod text_file;
 pub mod transfer;
 
 pub use config::{
-    ExecReplayConfig, HostPortForwardLimits, HostRuntimeConfig, ProcessEnvironment, PtyMode,
-    WindowsPtyBackendOverride, YieldTimeConfig, YieldTimeOperation, YieldTimeOperationConfig,
+    ExecReplayConfig, ExecReplayStorage, HostPortForwardLimits, HostRuntimeConfig,
+    ProcessEnvironment, PtyMode, WindowsPtyBackendOverride, YieldTimeConfig, YieldTimeOperation,
+    YieldTimeOperationConfig,
 };
 pub use error::{
     FileError, FileErrorKind, HostRpcError, ImageError, ImageErrorKind, TransferError,

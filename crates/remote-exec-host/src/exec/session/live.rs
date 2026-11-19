@@ -219,7 +219,7 @@ impl LiveSession {
     }
 
     /// Private circular replay file owned by this session.
-    pub fn replay_path(&self) -> &std::path::Path {
+    pub fn replay_path(&self) -> Option<&std::path::Path> {
         self.output.replay_path()
     }
 

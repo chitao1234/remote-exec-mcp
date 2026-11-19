@@ -811,6 +811,23 @@ async fn exec_output_rejects_an_invalid_ttl() {
 }
 
 #[tokio::test]
+async fn exec_output_can_be_disabled_without_a_filesystem_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_config(
+        &dir,
+        format!(
+            "{}\n[exec_output]\nenabled = false\ndir = \"\"\n",
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    )
+    .await
+    .unwrap();
+    let output = config.exec_output.resolve(&config.state_dir());
+    assert!(!output.enabled);
+    output.validate().unwrap();
+}
+
+#[tokio::test]
 async fn duplicate_expected_daemon_ids_are_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let err = load_config(

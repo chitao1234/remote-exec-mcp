@@ -196,6 +196,27 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
     TEST_ASSERT(config.exec_output_ttl_seconds == 19UL);
     TEST_ASSERT(config.experimental_apply_patch_target_encoding_autodetect);
 
+    write_text(
+        path,
+        minimal_config_text(default_workdir)
+            + "exec_replay_storage = memory\n"
+              "exec_replay_window_bytes = 1024\n"
+              "exec_replay_total_bytes = 65536\n"
+    );
+    const DaemonConfig memory_replay = load_config(path.string());
+    TEST_ASSERT(memory_replay.exec_replay.storage == ExecReplayStorage::Memory);
+    TEST_ASSERT(memory_replay.exec_replay.window_bytes == 1024UL);
+    TEST_ASSERT(memory_replay.exec_output_dir.empty());
+
+    write_text(
+        path,
+        minimal_config_text(default_workdir)
+            + "exec_replay_storage = memory\n"
+              "exec_output_dir = "
+            + quote_config_value(output.string()) + "\n"
+    );
+    TEST_ASSERT(config_rejected(path));
+
     const char* zero_keys[] = {
         "exec_output_per_session_bytes",
         "exec_output_max_entries",

@@ -633,6 +633,36 @@ async fn exec_replay_accepts_explicit_bounds() {
 }
 
 #[tokio::test]
+async fn memory_exec_replay_requires_the_daemon_output_sink_to_be_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = load_http_config_with_extra(
+        &dir,
+        "max_open_sessions = 2\n[exec_replay]\nstorage = \"memory\"\ntotal_bytes = 524288\n[exec_output]\nenabled = false\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        config.exec_replay.storage,
+        remote_exec_host::ExecReplayStorage::Memory
+    );
+    assert!(!config.exec_output.enabled);
+    assert_eq!(
+        config.exec_replay.window_bytes,
+        remote_exec_host::config::DEFAULT_MEMORY_EXEC_REPLAY_WINDOW_BYTES
+    );
+
+    let error = load_http_config_error(
+        &dir,
+        "[exec_replay]\nstorage = \"memory\"\n[exec_output]\nenabled = true\n",
+    )
+    .await;
+    assert!(
+        error.contains("requires exec_output.enabled = false"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
 async fn exec_replay_rejects_an_oversubscribed_store() {
     let dir = tempfile::tempdir().unwrap();
     let error = load_http_config_error(

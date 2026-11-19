@@ -2,16 +2,30 @@
 //!
 //! The replay log covers output produced while no consumer is attached. It is
 //! separate from the agent-facing transcript and is bounded by a per-session
-//! window. Its file is a private circular buffer, not a transcript text file.
+//! window. File storage is a private circular buffer, not a transcript file.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio_util::bytes::Bytes;
+
+#[derive(Debug)]
+enum Storage {
+    File(Option<tokio::fs::File>),
+    Memory(VecDeque<MemoryBlock>),
+}
+
+#[derive(Debug)]
+struct MemoryBlock {
+    start: u64,
+    bytes: Bytes,
+}
 
 #[derive(Debug)]
 pub struct ReplayLog {
-    path: PathBuf,
-    file: Option<tokio::fs::File>,
+    path: Option<PathBuf>,
+    storage: Storage,
     earliest_offset: u64,
     total_bytes: u64,
     window_bytes: u64,
@@ -23,10 +37,14 @@ impl Drop for ReplayLog {
         // This object only adopts an exclusively created private file. A
         // failed launch has no source registry entry to retire it later.
         // Normal retirement still owns retryable deletion and its receipt.
-        self.file.take();
-        if let Err(error) = std::fs::remove_file(&self.path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(path = %self.path.display(), %error, "failed to remove released exec replay file");
+        if let Storage::File(file) = &mut self.storage {
+            file.take();
+            if let Some(path) = &self.path {
+                if let Err(error) = std::fs::remove_file(path) {
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        tracing::warn!(path = %path.display(), %error, "failed to remove released exec replay file");
+                    }
+                }
             }
         }
     }
@@ -86,13 +104,25 @@ impl ReplayLog {
 
     fn from_file(path: &Path, file: tokio::fs::File, window_bytes: u64, capacity: u64) -> Self {
         Self {
-            path: path.to_path_buf(),
-            file: Some(file),
+            path: Some(path.to_path_buf()),
+            storage: Storage::File(Some(file)),
             earliest_offset: 0,
             total_bytes: 0,
             window_bytes,
             capacity,
         }
+    }
+
+    pub(crate) fn create_memory(window_bytes: u64) -> std::io::Result<Self> {
+        let capacity = Self::capacity(window_bytes)?;
+        Ok(Self {
+            path: None,
+            storage: Storage::Memory(VecDeque::new()),
+            earliest_offset: 0,
+            total_bytes: 0,
+            window_bytes,
+            capacity,
+        })
     }
 
     pub fn earliest_offset(&self) -> u64 {
@@ -104,19 +134,58 @@ impl ReplayLog {
     }
 
     pub async fn append(&mut self, text: &str) -> std::io::Result<()> {
+        self.append_owned(text.to_owned()).await
+    }
+
+    pub async fn append_owned(&mut self, text: String) -> std::io::Result<()> {
         let before = self.total_bytes;
-        let result = self.append_inner(text).await;
+        let result = if matches!(&self.storage, Storage::Memory(_)) {
+            self.append_memory(text).await
+        } else {
+            self.append_file(&text).await
+        };
         if result.is_err() {
             // A partial circular write may have overwritten retained bytes.
             // Close the failed resource so no reader can expose stale offsets
             // as valid output; the source owner publishes the capture failure.
-            self.file = None;
+            if let Storage::File(file) = &mut self.storage {
+                file.take();
+            }
             self.total_bytes = before;
         }
         result
     }
 
-    async fn append_inner(&mut self, text: &str) -> std::io::Result<()> {
+    async fn append_memory(&mut self, text: String) -> std::io::Result<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let before = self.total_bytes;
+        let end = before
+            .checked_add(text.len() as u64)
+            .ok_or_else(|| std::io::Error::other("exec replay output offset overflow"))?;
+        let skipped = text
+            .len()
+            .saturating_sub(self.capacity.min(usize::MAX as u64) as usize);
+        let start = before + skipped as u64;
+        let bytes = if skipped == 0 {
+            Bytes::from(text.into_bytes())
+        } else {
+            Bytes::copy_from_slice(&text.as_bytes()[skipped..])
+        };
+        match &mut self.storage {
+            Storage::Memory(blocks) => blocks.push_back(MemoryBlock { start, bytes }),
+            Storage::File(_) => unreachable!("memory append on file replay"),
+        }
+        self.total_bytes = end;
+        let window_floor = end.saturating_sub(self.window_bytes);
+        if window_floor > self.earliest_offset {
+            self.trim_to_offset(window_floor).await?;
+        }
+        Ok(())
+    }
+
+    async fn append_file(&mut self, text: &str) -> std::io::Result<()> {
         if text.is_empty() {
             return Ok(());
         }
@@ -162,6 +231,20 @@ impl ReplayLog {
         if aligned <= self.earliest_offset {
             return Ok(());
         }
+        if let Storage::Memory(blocks) = &mut self.storage {
+            while blocks
+                .front()
+                .is_some_and(|block| block.start + block.bytes.len() as u64 <= aligned)
+            {
+                blocks.pop_front();
+            }
+            if let Some(front) = blocks.front_mut() {
+                if aligned > front.start {
+                    front.bytes = front.bytes.slice((aligned - front.start) as usize..);
+                    front.start = aligned;
+                }
+            }
+        }
         self.earliest_offset = aligned;
         Ok(())
     }
@@ -179,21 +262,26 @@ impl ReplayLog {
         } else {
             (self.total_bytes - from).min(max_bytes.saturating_add(3) as u64) as usize
         };
-        // This allocation becomes the output payload. Append initialized bytes
-        // directly so it needs no full-buffer zeroing before the file read.
         let mut buffer = Vec::with_capacity(available);
-        while buffer.len() < available {
-            let physical = (from + buffer.len() as u64) % self.capacity;
-            let count = ((available - buffer.len()) as u64).min(self.capacity - physical);
-            let file = self.file_mut()?;
-            file.seek(std::io::SeekFrom::Start(physical)).await?;
-            // Limit each segment at the ring boundary, even if the allocator
-            // provided more capacity than requested. Short reads append until
-            // the whole segment is present; EOF here means replay corruption.
-            let mut segment = file.take(count);
-            while segment.limit() > 0 {
-                if segment.read_buf(&mut buffer).await? == 0 {
-                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+        match &mut self.storage {
+            Storage::Memory(blocks) => {
+                buffer.resize(available, 0);
+                Self::read_memory_at(blocks, from, &mut buffer)?;
+            }
+            Storage::File(file) => {
+                while buffer.len() < available {
+                    let physical = (from + buffer.len() as u64) % self.capacity;
+                    let count = ((available - buffer.len()) as u64).min(self.capacity - physical);
+                    let file = file
+                        .as_mut()
+                        .ok_or_else(|| std::io::Error::other("replay log is closed"))?;
+                    file.seek(std::io::SeekFrom::Start(physical)).await?;
+                    let mut segment = file.take(count);
+                    while segment.limit() > 0 {
+                        if segment.read_buf(&mut buffer).await? == 0 {
+                            return Err(std::io::ErrorKind::UnexpectedEof.into());
+                        }
+                    }
                 }
             }
         }
@@ -221,24 +309,44 @@ impl ReplayLog {
     pub async fn finish_capture(&mut self) -> std::io::Result<()> {
         // Observe the actual write result before publishing successful capture.
         // Replay has no restart reader; a shadow terminal file adds no recovery.
-        self.file_mut()?.flush().await
+        match &mut self.storage {
+            Storage::File(file) => {
+                file.as_mut()
+                    .ok_or_else(|| std::io::Error::other("replay log is closed"))?
+                    .flush()
+                    .await
+            }
+            Storage::Memory(_) => Ok(()),
+        }
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     fn file_mut(&mut self) -> std::io::Result<&mut tokio::fs::File> {
-        self.file
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("replay log is closed"))
+        match &mut self.storage {
+            Storage::File(file) => file
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other("replay log is closed")),
+            Storage::Memory(_) => Err(std::io::Error::other("replay log is in memory")),
+        }
     }
 
     /// Release the file handle before deleting only this capture's file. Other
     /// captures share its run directory and retain their own cleanup owners.
     pub async fn remove_file(&mut self) -> std::io::Result<()> {
-        self.file = None;
-        match tokio::fs::remove_file(&self.path).await {
+        let Some(path) = self.path.clone() else {
+            if let Storage::Memory(blocks) = &mut self.storage {
+                blocks.clear();
+            }
+            self.earliest_offset = self.total_bytes;
+            return Ok(());
+        };
+        if let Storage::File(file) = &mut self.storage {
+            *file = None;
+        }
+        match tokio::fs::remove_file(path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
@@ -266,17 +374,55 @@ impl ReplayLog {
         Ok(self.earliest_offset)
     }
 
-    async fn read_at(&mut self, mut offset: u64, mut bytes: &mut [u8]) -> std::io::Result<()> {
-        while !bytes.is_empty() {
-            let physical = offset % self.capacity;
-            let count = (bytes.len() as u64).min(self.capacity - physical) as usize;
-            let file = self.file_mut()?;
-            file.seek(std::io::SeekFrom::Start(physical)).await?;
-            file.read_exact(&mut bytes[..count]).await?;
-            offset += count as u64;
-            bytes = &mut bytes[count..];
+    async fn read_at(&mut self, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+        match &mut self.storage {
+            Storage::Memory(blocks) => Self::read_memory_at(blocks, offset, bytes),
+            Storage::File(file) => {
+                let mut offset = offset;
+                let mut bytes = bytes;
+                while !bytes.is_empty() {
+                    let physical = offset % self.capacity;
+                    let count = (bytes.len() as u64).min(self.capacity - physical) as usize;
+                    let file = file
+                        .as_mut()
+                        .ok_or_else(|| std::io::Error::other("replay log is closed"))?;
+                    file.seek(std::io::SeekFrom::Start(physical)).await?;
+                    file.read_exact(&mut bytes[..count]).await?;
+                    offset += count as u64;
+                    bytes = &mut bytes[count..];
+                }
+                Ok(())
+            }
         }
-        Ok(())
+    }
+
+    fn read_memory_at(
+        blocks: &VecDeque<MemoryBlock>,
+        mut offset: u64,
+        mut output: &mut [u8],
+    ) -> std::io::Result<()> {
+        for block in blocks {
+            let end = block.start + block.bytes.len() as u64;
+            if offset >= end {
+                continue;
+            }
+            if offset < block.start {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            let skip = (offset - block.start) as usize;
+            let count = output.len().min(block.bytes.len() - skip);
+            output[..count].copy_from_slice(&block.bytes[skip..skip + count]);
+            offset += count as u64;
+            output = &mut output[count..];
+            if output.is_empty() {
+                return Ok(());
+            }
+        }
+        if output.is_empty() {
+            Ok(())
+        } else {
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        }
     }
 }
 
@@ -284,7 +430,7 @@ impl ReplayLog {
 mod tests {
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
-    use super::ReplayLog;
+    use super::{ReplayLog, Storage};
 
     #[test]
     fn releasing_a_capture_without_a_registry_entry_removes_its_file() {
@@ -304,16 +450,16 @@ mod tests {
         let mut log = ReplayLog::create(&root.path().join("00000000.bin"), 1024)
             .await
             .unwrap();
-        let output_path = log.path().to_path_buf();
+        let output_path = log.path().unwrap().to_path_buf();
         // Tokio accepts this small write into its buffer, but the actual OS
         // write must fail on this real read-only descriptor.
-        log.file = Some(tokio::fs::File::from_std(
+        log.storage = Storage::File(Some(tokio::fs::File::from_std(
             std::fs::File::open(&output_path).unwrap(),
-        ));
+        )));
         log.append("not written").await.unwrap();
         assert!(log.finish_capture().await.is_err());
         assert_eq!(std::fs::metadata(&output_path).unwrap().len(), 0);
-        assert!(!log.path().with_extension("json").exists());
+        assert!(!log.path().unwrap().with_extension("json").exists());
     }
 
     #[tokio::test]
@@ -326,6 +472,36 @@ mod tests {
         log.append(" world").await.unwrap();
         assert_eq!(log.total_bytes(), 11);
         assert_eq!(log.read(6, 16).await.unwrap().text.as_bytes(), b"world");
+    }
+
+    #[tokio::test]
+    async fn memory_replay_uses_absolute_offsets_and_never_creates_a_file() {
+        let mut log = ReplayLog::create_memory(8).unwrap();
+        log.append_owned("aé🙂z".to_string()).await.unwrap();
+        assert!(log.path().is_none());
+        assert_eq!(log.read(0, 64).await.unwrap().text, "aé🙂z");
+        log.trim_to_offset(3).await.unwrap();
+        assert_eq!(log.earliest_offset(), 3);
+        log.append_owned("tail".to_string()).await.unwrap();
+        let read = log.read(0, 64).await.unwrap();
+        assert_eq!(read.from_offset, log.earliest_offset());
+        assert_eq!(read.text, "🙂ztail");
+        log.finish_capture().await.unwrap();
+        log.remove_file().await.unwrap();
+        assert_eq!(log.total_bytes(), 12);
+        assert_eq!(log.read(0, 64).await.unwrap().text, "");
+    }
+
+    #[tokio::test]
+    async fn memory_replay_keeps_only_a_utf8_aligned_window_after_large_chunks() {
+        let mut log = ReplayLog::create_memory(8).unwrap();
+        let text = format!("{}tailé🙂", "x".repeat(1024));
+        log.append_owned(text.clone()).await.unwrap();
+        let read = log.read(0, 64).await.unwrap();
+        assert_eq!(read.from_offset, log.earliest_offset());
+        assert!(text.is_char_boundary(read.from_offset as usize));
+        assert_eq!(read.text, text[read.from_offset as usize..]);
+        assert!(log.total_bytes() - log.earliest_offset() <= 11);
     }
 
     #[tokio::test]
@@ -422,16 +598,16 @@ mod tests {
             .unwrap();
         log.append("abcd").await.unwrap();
         assert_eq!(log.read(0, 4).await.unwrap().text.as_bytes(), b"abcd");
-        log.file = Some(tokio::fs::File::from_std(
-            std::fs::File::open(log.path()).unwrap(),
-        ));
+        log.storage = Storage::File(Some(tokio::fs::File::from_std(
+            std::fs::File::open(log.path().unwrap()).unwrap(),
+        )));
         // Overflow observes the deferred write result while finding the new
         // UTF-8 head. The failed ring must not serve its old logical range.
         assert!(log.append("efgh").await.is_err());
         assert!(log.read(0, 4).await.is_err());
         assert!(log.append("later").await.is_err());
         log.remove_file().await.unwrap();
-        assert!(!log.path().exists());
+        assert!(!log.path().unwrap().exists());
     }
 
     #[tokio::test]
@@ -456,7 +632,7 @@ mod tests {
             );
             assert!(log.total_bytes() - log.earliest_offset() <= 20);
         }
-        let path = log.path().to_path_buf();
+        let path = log.path().unwrap().to_path_buf();
         let before = tokio::fs::read(&path).await.unwrap();
         assert!(before.len() <= 20);
         #[cfg(unix)]
@@ -514,7 +690,13 @@ mod tests {
             assert_eq!(log.read(0, 100).await.unwrap().text.as_bytes(), b"xxxxxxxx");
             log.trim_to_offset(log.total_bytes()).await.unwrap();
         }
-        assert!(tokio::fs::metadata(log.path()).await.unwrap().len() <= 11);
+        assert!(
+            tokio::fs::metadata(log.path().unwrap())
+                .await
+                .unwrap()
+                .len()
+                <= 11
+        );
     }
 
     #[tokio::test]

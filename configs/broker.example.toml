@@ -95,11 +95,14 @@ disable_structured_content = true
 # Output stays one text file; per-session pressure trims an older prefix once,
 # retaining about 75% of that cap, and store pressure reclaims older output.
 #[exec_output]
+#enabled = true
 #dir = "/var/lib/remote-exec/broker-state/transcripts"
 #per_session_bytes = 16777216
 #max_entries = 64
 #total_bytes = 1073741824
 #ttl = "24h"
+# Set enabled = false to keep only the bounded in-process exec preview; output
+# beyond that preview is unavailable after the broker restarts.
 
 # Broker-host filesystem sandbox. Applies to local filesystem access, including
 # transfers without [local]. In relay mode the selected daemon's sandbox applies.

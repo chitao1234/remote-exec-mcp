@@ -17,14 +17,15 @@ class BlockingPool;
 class EventLoop;
 #include "platform/scoped_file.h"
 
-// Bounded, offset-addressable replay log for one exec session. Output is
-// stored in one private circular file; attach streams
-// read absolute offsets and acknowledge bytes by advancing the logical head.
-// Replay has no restart reader; its terminal result lives in the source owner.
+// Bounded, offset-addressable replay log for one exec session. The selected
+// backend is a private circular file or in-memory blocks; attach streams read
+// absolute offsets and acknowledge bytes by advancing the logical head. Replay
+// has no restart reader; its terminal result lives in the source owner.
 class ExecReplayLog : public std::enable_shared_from_this<ExecReplayLog> {
 public:
     static void validate_window(std::uint64_t window_bytes);
     ExecReplayLog(const std::string& path, std::uint64_t window_bytes);
+    explicit ExecReplayLog(std::uint64_t memory_window_bytes);
     // Adopts a file already opened by the resource allocator, including on
     // construction failure. The allocator is responsible for exclusive create.
     ExecReplayLog(const std::string& path, std::uint64_t window_bytes, ScopedFile file);
@@ -34,6 +35,7 @@ public:
     ExecReplayLog& operator=(const ExecReplayLog&) = delete;
 
     bool append(const std::string& text);
+    bool append(std::string&& text);
     bool trim_to(std::uint64_t through_offset);
     // Runtime I/O for a source shares one serial queue, including attachment
     // reads and trimming. The active work remains owned while pool admission
@@ -88,6 +90,8 @@ private:
     void close_file();
     bool trim_to_locked(std::uint64_t through_offset);
     bool seek_to(std::uint64_t offset);
+    bool append_file_locked(const std::string& text);
+    bool append_memory_locked(std::string text);
     bool utf8_boundary_at_or_before(std::uint64_t target, std::uint64_t* aligned);
     bool read_at(std::uint64_t offset, char* bytes, std::size_t size) const;
     struct IoWork;
@@ -105,6 +109,14 @@ private:
     std::shared_ptr<IoWork> io_active_;
     std::string output_path_;
     ScopedFile file_;
+    struct MemoryBlock {
+        std::uint64_t start;
+        std::shared_ptr<const std::string> owner;
+        std::size_t offset;
+        std::size_t length;
+    };
+    bool memory_mode_;
+    std::deque<MemoryBlock> memory_;
     std::uint64_t window_bytes_;
     std::uint64_t capacity_;
     std::uint64_t earliest_offset_;

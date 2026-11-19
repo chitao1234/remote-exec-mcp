@@ -31,6 +31,7 @@ async fn wait_cleanup_retry(delay: &mut Duration) {
 pub(crate) enum ViewTranscript {
     Local(Arc<TranscriptStore>),
     Remote(RemoteTranscriptSink),
+    Memory,
 }
 #[derive(Debug, thiserror::Error)]
 #[error("exec archive is unavailable: {error}")]
@@ -48,6 +49,7 @@ fn archive_operation_error(
     code: RpcErrorCode,
 ) -> anyhow::Error {
     let domain = match transcript {
+        ViewTranscript::Memory => None,
         ViewTranscript::Local(_) => error.downcast_ref::<std::io::Error>().and_then(|io| {
             use std::io::ErrorKind;
             if matches!(
@@ -116,6 +118,17 @@ async fn open_archive(
     from_offset: u64,
 ) -> anyhow::Result<ArchiveOpen> {
     match transcript {
+        ViewTranscript::Memory => Ok(if create_new {
+            ArchiveOpen {
+                path: None,
+                received: 0,
+                total: 0,
+                earliest: 0,
+                seal: None,
+            }
+        } else {
+            ArchiveOpen::expired(record, None, record.captured_through)
+        }),
         ViewTranscript::Local(store) => {
             let opened = if create_new {
                 store.create_session(&record.session_id).await
@@ -304,6 +317,11 @@ impl ExecView {
         }
         let text = &text[skip..];
         let saved = match &self.transcript {
+            ViewTranscript::Memory => Ok(self
+                .cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .earliest),
             ViewTranscript::Local(store) => store
                 .append(&self.public_session_id, through, text)
                 .await
@@ -355,6 +373,11 @@ impl ExecView {
             return Ok(());
         }
         let saved = match &self.transcript {
+            ViewTranscript::Memory => Ok(self
+                .cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .earliest),
             ViewTranscript::Local(store) => {
                 let reason = match gap.reason {
                     GapReason::ReplayOverflow => TranscriptGapReason::ReplayOverflow,
@@ -383,6 +406,10 @@ impl ExecView {
         self.observe_retention(earliest);
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if matches!(&self.transcript, ViewTranscript::Memory) {
+                cache.delta =
+                    DeltaBuffer::recovered(gap.to_offset, gap.to_offset, Vec::new(), Vec::new());
+            }
             cache.delta.advance_to(gap.to_offset);
             cache.total = cache.total.max(gap.to_offset);
             cache.earliest = cache.earliest.max(gap.to_offset);
@@ -410,14 +437,17 @@ impl ExecView {
             captured_through: record.captured_through,
         };
         let sealed = match &self.transcript {
+            ViewTranscript::Memory => Ok(None),
             ViewTranscript::Local(store) => store
                 .seal(&self.public_session_id, &seal)
                 .await
                 .map(|result| result.earliest_offset)
+                .map(Some)
                 .map_err(anyhow::Error::from),
-            ViewTranscript::Remote(sink) => {
-                sink.seal(seal).await.map(|result| result.earliest_offset)
-            }
+            ViewTranscript::Remote(sink) => sink
+                .seal(seal)
+                .await
+                .map(|result| Some(result.earliest_offset)),
         };
         let earliest = sealed.map_err(|error| {
             let terminal = match &completion {
@@ -431,7 +461,9 @@ impl ExecView {
                 RpcErrorCode::FileWriteFailed,
             )
         })?;
-        self.observe_retention(earliest);
+        if let Some(earliest) = earliest {
+            self.observe_retention(earliest);
+        }
         self.sessions
             .complete(&self.public_session_id, record.captured_through, completion)
             .await
@@ -501,9 +533,7 @@ impl ExecView {
                 )
             })?;
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let rendered = cache
-            .delta
-            .render(self.transcript_path.as_deref().unwrap_or_default(), max);
+        let rendered = cache.delta.render(self.transcript_path.as_deref(), max);
         let (status, exit_code, error, wall) = projection(record.completion.as_ref());
         let fetch = ExecFetch {
             text: rendered.text,
@@ -709,7 +739,7 @@ impl DeltaBuffer {
         }
     }
 
-    fn render(&self, path: &str, max_output_tokens: Option<u32>) -> Rendered {
+    fn render(&self, path: Option<&str>, max_output_tokens: Option<u32>) -> Rendered {
         let limit_tokens = u64::from(max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS as u32))
             .min(limits::MAX_PREVIEW_TOKENS);
         let budget = (limit_tokens * BYTES_PER_TOKEN) as usize;
@@ -737,10 +767,14 @@ impl DeltaBuffer {
         let hole_from = self.start_offset + head_len as u64;
         let hole_to = self.end_offset - tail_len as u64;
         let mut text = String::from_utf8_lossy(&self.head[..head_len]).into_owned();
-        text.push_str(&format!(
-            "\n[... {omitted} bytes omitted (offsets {hole_from}..{hole_to}); full output: {} ...]\n",
-            path
-        ));
+        match path {
+            Some(path) => text.push_str(&format!(
+                "\n[... {omitted} bytes omitted (offsets {hole_from}..{hole_to}); full output: {path} ...]\n"
+            )),
+            None => text.push_str(&format!(
+                "\n[... {omitted} bytes omitted (offsets {hole_from}..{hole_to}); omitted output was not retained ...]\n"
+            )),
+        }
         let tail: Vec<u8> = self
             .tail
             .iter()
@@ -969,6 +1003,9 @@ impl ExecTranscripts {
         if self.inner.shutdown.is_cancelled() {
             return Err(stopped());
         }
+        if !self.inner.store_config.enabled {
+            return Err(std::io::Error::other("exec output storage is disabled"));
+        }
         if let Some(store) = self.inner.store.get() {
             return Ok(store.clone());
         }
@@ -993,6 +1030,10 @@ impl ExecTranscripts {
             return Err(stopped());
         }
         receive.await.map_err(|_| stopped())?
+    }
+
+    pub(crate) fn output_enabled(&self) -> bool {
+        self.inner.store_config.enabled
     }
 
     pub(crate) async fn maintain_local_if_initialized(&self) -> std::io::Result<()> {
@@ -1078,72 +1119,88 @@ impl ExecTranscripts {
         let delivered = record.delivery.through_offset();
         let read_earliest = std::sync::atomic::AtomicU64::new(opened.earliest);
         let read_earliest = &read_earliest;
-        let (start, head, tail, gap) = loop {
-            let recovered = recover_preview(
-                opened.earliest,
-                opened.received,
-                Some(delivered),
-                |offset, max_bytes| {
-                    let transcript = transcript.clone();
-                    let id = record.session_id.clone();
-                    async move {
-                        match transcript {
-                            ViewTranscript::Local(store) => {
-                                let chunk =
-                                    store.read_chunk(&id, offset, max_bytes as usize).await?;
-                                read_earliest.fetch_max(
-                                    chunk.earliest_offset,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                anyhow::Ok((chunk.from_offset, chunk.bytes))
-                            }
-                            ViewTranscript::Remote(sink) => {
-                                let (result, bytes) = sink.read(offset, max_bytes).await?;
-                                read_earliest.fetch_max(
-                                    result.earliest_offset,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
-                                Ok((result.from_offset, bytes))
+        let (start, head, tail, gap) = if matches!(&transcript, ViewTranscript::Memory) {
+            let start = opened.received;
+            (
+                start,
+                Vec::new(),
+                Vec::new(),
+                delivered < start || opened.total > start,
+            )
+        } else {
+            loop {
+                let recovered = recover_preview(
+                    opened.earliest,
+                    opened.received,
+                    Some(delivered),
+                    |offset, max_bytes| {
+                        let transcript = transcript.clone();
+                        let id = record.session_id.clone();
+                        async move {
+                            match transcript {
+                                ViewTranscript::Memory => {
+                                    anyhow::bail!("memory-only exec output has no archive")
+                                }
+                                ViewTranscript::Local(store) => {
+                                    let chunk =
+                                        store.read_chunk(&id, offset, max_bytes as usize).await?;
+                                    read_earliest.fetch_max(
+                                        chunk.earliest_offset,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    anyhow::Ok((chunk.from_offset, chunk.bytes))
+                                }
+                                ViewTranscript::Remote(sink) => {
+                                    let (result, bytes) = sink.read(offset, max_bytes).await?;
+                                    read_earliest.fetch_max(
+                                        result.earliest_offset,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    Ok((result.from_offset, bytes))
+                                }
                             }
                         }
+                    },
+                )
+                .await;
+                match recovered {
+                    Ok(recovered) => break recovered,
+                    Err(error) if archive_missing(&error) => {
+                        // Retention can win between open and read. A known seal
+                        // remains authoritative even before its broker commit.
+                        if record.completion.is_some() || opened.seal.is_some() {
+                            opened = ArchiveOpen::expired(record, opened.seal, opened.received);
+                        } else {
+                            opened = open_archive(record, &transcript, false, opened.received)
+                                .await
+                                .map_err(|error| {
+                                    archive_operation_error(
+                                        &transcript,
+                                        error,
+                                        None,
+                                        RpcErrorCode::FileReadFailed,
+                                    )
+                                })?;
+                        }
                     }
-                },
-            )
-            .await;
-            match recovered {
-                Ok(recovered) => break recovered,
-                Err(error) if archive_missing(&error) => {
-                    // Retention can win between open and read. A known seal
-                    // remains authoritative even before its broker commit.
-                    if record.completion.is_some() || opened.seal.is_some() {
-                        opened = ArchiveOpen::expired(record, opened.seal, opened.received);
-                    } else {
-                        opened = open_archive(record, &transcript, false, opened.received)
-                            .await
-                            .map_err(|error| {
-                                archive_operation_error(
-                                    &transcript,
-                                    error,
-                                    None,
-                                    RpcErrorCode::FileReadFailed,
-                                )
-                            })?;
+                    Err(error) => {
+                        let terminal =
+                            opened
+                                .seal
+                                .as_ref()
+                                .and_then(|seal| match &seal.completion {
+                                    BrokerCompletion::Captured(terminal) => Some(terminal.clone()),
+                                    BrokerCompletion::SourceLost(lost) => {
+                                        lost.known_terminal.clone()
+                                    }
+                                });
+                        return Err(archive_operation_error(
+                            &transcript,
+                            error,
+                            terminal,
+                            RpcErrorCode::FileReadFailed,
+                        ));
                     }
-                }
-                Err(error) => {
-                    let terminal = opened
-                        .seal
-                        .as_ref()
-                        .and_then(|seal| match &seal.completion {
-                            BrokerCompletion::Captured(terminal) => Some(terminal.clone()),
-                            BrokerCompletion::SourceLost(lost) => lost.known_terminal.clone(),
-                        });
-                    return Err(archive_operation_error(
-                        &transcript,
-                        error,
-                        terminal,
-                        RpcErrorCode::FileReadFailed,
-                    ));
                 }
             }
         };
@@ -2019,6 +2076,73 @@ mod tests {
             .unwrap();
         (root, transcripts, view, sessions)
     }
+
+    #[tokio::test]
+    async fn disabled_output_uses_only_the_bounded_memory_preview_and_restores_a_gap() {
+        let root = tempfile::tempdir().unwrap();
+        let output_dir = root.path().join("must-not-exist");
+        let sessions = SessionStore::load(root.path().join("sessions.tlv"), "broker-test", 64)
+            .await
+            .unwrap();
+        let record = sessions
+            .insert_new(
+                "builder-a".into(),
+                "daemon-a".into(),
+                "private".into(),
+                "instance".into(),
+                TranscriptEndpoint::EmbeddedLocal,
+            )
+            .await
+            .unwrap();
+        let transcripts = ExecTranscripts::open(
+            TranscriptConfig {
+                enabled: false,
+                dir: output_dir.clone(),
+                ..Default::default()
+            },
+            "broker-test",
+        )
+        .await
+        .unwrap();
+        let view = transcripts
+            .create_view(&record, sessions.clone(), ViewTranscript::Memory)
+            .await
+            .unwrap();
+        view.append(0, "head").await.unwrap();
+        let middle = "x".repeat(1024 * 1024);
+        view.append(4, &middle).await.unwrap();
+        view.append(4 + middle.len() as u64, "tail").await.unwrap();
+        let total = 8 + middle.len() as u64;
+        view.commit_completion(BrokerCompletion::Captured(terminal(total)))
+            .await
+            .unwrap();
+
+        let fetched = offer(&view).await;
+        assert!(fetched.fetch().text.starts_with("head"));
+        assert!(fetched.fetch().text.ends_with("tail"));
+        assert!(
+            fetched
+                .fetch()
+                .text
+                .contains("omitted output was not retained")
+        );
+        assert!(fetched.fetch().output_path.is_none());
+        assert!(fetched.fetch().truncated);
+        assert!(!output_dir.exists());
+        assert!(transcripts.local_store().await.is_err());
+
+        let restored_record = sessions.snapshot(&record.session_id).unwrap();
+        let restored = transcripts
+            .open_view(&restored_record, sessions, ViewTranscript::Memory)
+            .await
+            .unwrap();
+        let fetched = offer(&restored).await;
+        assert!(fetched.fetch().text.is_empty());
+        assert!(fetched.fetch().gap);
+        assert!(fetched.fetch().output_path.is_none());
+        transcripts.shutdown().await;
+    }
+
     fn terminal(offset: u64) -> SourceTerminal {
         SourceTerminal {
             final_offset: offset,
@@ -2610,7 +2734,7 @@ mod tests {
         delta.push(b"head");
         delta.push(&vec![b'x'; 3 * 1024 * 1024]);
         delta.push(b"tail");
-        let rendered = delta.render("archive", Some(10));
+        let rendered = delta.render(Some("archive"), Some(10));
         assert!(rendered.text.starts_with("head") && rendered.text.ends_with("tail"));
         assert_eq!(rendered.from_offset, 10);
         assert!(rendered.omitted > 0);

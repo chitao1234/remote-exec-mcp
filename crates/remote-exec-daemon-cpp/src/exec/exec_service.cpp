@@ -1132,7 +1132,8 @@ void ExecService::capture_output(const std::shared_ptr<ExecSession>& session) {
     session->output->enqueue_io([this, session, batch, capture_enabled]() {
         bool ok = false;
         try {
-            ok = !capture_enabled || batch->bytes.empty() || session->output->append(batch->bytes);
+            ok = !capture_enabled || batch->bytes.empty()
+                 || session->output->append(std::move(batch->bytes));
         } catch (...) {
         }
         session_loop_->post([this, session, batch, ok]() {

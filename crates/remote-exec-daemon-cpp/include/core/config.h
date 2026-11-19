@@ -26,6 +26,7 @@ constexpr unsigned long DEFAULT_REQUEST_TIMEOUT_MS = 300000UL;
 constexpr unsigned long DEFAULT_REVERSE_RECONNECT_MS = 1000UL;
 constexpr unsigned long DEFAULT_MAX_OPEN_SESSIONS = 64UL;
 constexpr unsigned long DEFAULT_EXEC_REPLAY_WINDOW_BYTES = 16UL * 1024UL * 1024UL;
+constexpr unsigned long DEFAULT_MEMORY_EXEC_REPLAY_WINDOW_BYTES = 256UL * 1024UL;
 constexpr unsigned long DEFAULT_EXEC_REPLAY_TOTAL_BYTES = 1024UL * 1024UL * 1024UL;
 constexpr unsigned long DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES = 16UL * 1024UL * 1024UL;
 constexpr unsigned long DEFAULT_EXEC_OUTPUT_MAX_ENTRIES = 64UL;
@@ -89,7 +90,10 @@ struct PortForwardLimitConfig {
     unsigned long connect_timeout_ms;
 };
 
+enum class ExecReplayStorage { File, Memory };
+
 struct ExecReplayConfig {
+    ExecReplayStorage storage = ExecReplayStorage::File;
     std::string dir;
     unsigned long window_bytes = DEFAULT_EXEC_REPLAY_WINDOW_BYTES;
     unsigned long total_bytes = DEFAULT_EXEC_REPLAY_TOTAL_BYTES;

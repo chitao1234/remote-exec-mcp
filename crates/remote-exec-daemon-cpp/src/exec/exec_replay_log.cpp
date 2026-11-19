@@ -42,9 +42,10 @@ void ExecReplayLog::validate_window(std::uint64_t window_bytes) {
 }
 
 ExecReplayLog::ExecReplayLog(const std::string& path, std::uint64_t window_bytes, ScopedFile file)
-    : mutex_(), output_path_(path), file_(std::move(file)), window_bytes_(window_bytes),
-      capacity_(window_bytes + 3U), earliest_offset_(0U), total_bytes_(0U), terminal_(),
-      retention_active_(false), retention_floor_(0U), discard_(false) {
+    : mutex_(), output_path_(path), file_(std::move(file)), memory_mode_(false), memory_(),
+      window_bytes_(window_bytes), capacity_(window_bytes + 3U), earliest_offset_(0U),
+      total_bytes_(0U), terminal_(), retention_active_(false), retention_floor_(0U),
+      discard_(false) {
     try {
         validate_window(window_bytes_);
     } catch (...) {
@@ -55,6 +56,14 @@ ExecReplayLog::ExecReplayLog(const std::string& path, std::uint64_t window_bytes
     }
     if (!file_.valid())
         throw std::runtime_error("failed to create exec replay log `" + output_path_ + "`");
+}
+
+ExecReplayLog::ExecReplayLog(std::uint64_t memory_window_bytes)
+    : mutex_(), output_path_(), file_(), memory_mode_(true), memory_(),
+      window_bytes_(memory_window_bytes), capacity_(memory_window_bytes + 3U), earliest_offset_(0U),
+      total_bytes_(0U), terminal_(), retention_active_(false), retention_floor_(0U),
+      discard_(false) {
+    validate_window(memory_window_bytes);
 }
 
 ExecReplayLog::~ExecReplayLog() {
@@ -72,12 +81,22 @@ bool ExecReplayLog::seek_to(std::uint64_t offset) {
 }
 
 bool ExecReplayLog::append(const std::string& text) {
+    BasicLockGuard lock(mutex_);
+    if (terminal_ || discard_ || (!memory_mode_ && !file_.valid()))
+        return false;
+    return memory_mode_ ? append_memory_locked(text) : append_file_locked(text);
+}
+
+bool ExecReplayLog::append(std::string&& text) {
+    BasicLockGuard lock(mutex_);
+    if (terminal_ || discard_ || (!memory_mode_ && !file_.valid()))
+        return false;
+    return memory_mode_ ? append_memory_locked(std::move(text)) : append_file_locked(text);
+}
+
+bool ExecReplayLog::append_file_locked(const std::string& text) {
     if (text.empty()) {
         return true;
-    }
-    BasicLockGuard lock(mutex_);
-    if (!file_.valid() || terminal_ || discard_) {
-        return false;
     }
     const auto before = total_bytes_.load();
     if (text.size() > std::numeric_limits<std::uint64_t>::max() - before)
@@ -121,6 +140,37 @@ bool ExecReplayLog::append(const std::string& text) {
     return true;
 }
 
+bool ExecReplayLog::append_memory_locked(std::string text) {
+    if (text.empty())
+        return true;
+    const auto before = total_bytes_.load();
+    if (text.size() > std::numeric_limits<std::uint64_t>::max() - before)
+        return false;
+    const auto skipped =
+        text.size() > capacity_ ? text.size() - static_cast<std::size_t>(capacity_) : 0U;
+    std::string retained;
+    if (skipped)
+        retained.assign(text.data() + skipped, text.size() - skipped);
+    else
+        retained = std::move(text);
+    const auto start = before + skipped;
+    auto owner = std::make_shared<const std::string>(std::move(retained));
+    memory_.push_back(MemoryBlock{start, owner, 0U, owner->size()});
+    total_bytes_.store(before + static_cast<std::uint64_t>(skipped + owner->size()));
+    const auto previous_version = version_.load();
+    const std::uint64_t window_floor =
+        total_bytes_.load() > window_bytes_ ? total_bytes_.load() - window_bytes_ : 0U;
+    if (window_floor > earliest_offset_ && !trim_to_locked(window_floor)) {
+        memory_.clear();
+        earliest_offset_ = total_bytes_.load();
+        changed_locked();
+        return false;
+    }
+    if (version_.load() == previous_version)
+        changed_locked();
+    return true;
+}
+
 bool ExecReplayLog::trim_to(std::uint64_t through_offset) {
     BasicLockGuard lock(mutex_);
     if (retention_active_)
@@ -139,6 +189,19 @@ bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset) {
     if (aligned <= earliest_offset_) {
         return true;
     }
+    if (memory_mode_) {
+        while (!memory_.empty()
+               && memory_.front().start + static_cast<std::uint64_t>(memory_.front().length)
+                      <= aligned) {
+            memory_.pop_front();
+        }
+        if (!memory_.empty() && aligned > memory_.front().start) {
+            const auto skipped = static_cast<std::size_t>(aligned - memory_.front().start);
+            memory_.front().offset += skipped;
+            memory_.front().length -= skipped;
+            memory_.front().start = aligned;
+        }
+    }
     earliest_offset_ = aligned;
     changed_locked();
     return true;
@@ -148,7 +211,7 @@ bool ExecReplayLog::finish_capture() {
     BasicLockGuard lock(mutex_);
     // Publish the terminal only after observing the actual output write result.
     // There is no reader for an on-disk terminal shadow and no replay recovery.
-    return file_.valid() && std::fflush(file_.get()) == 0;
+    return memory_mode_ || (file_.valid() && std::fflush(file_.get()) == 0);
 }
 
 void ExecReplayLog::publish_terminal(const remote_exec::wire::SourceTerminal& terminal) {
@@ -337,6 +400,24 @@ bool ExecReplayLog::utf8_boundary_at_or_before(std::uint64_t target, std::uint64
 }
 
 bool ExecReplayLog::read_at(std::uint64_t offset, char* bytes, std::size_t size) const {
+    if (memory_mode_) {
+        auto block = std::find_if(memory_.begin(), memory_.end(), [&](const MemoryBlock& value) {
+            return offset < value.start + static_cast<std::uint64_t>(value.length);
+        });
+        while (size > 0U) {
+            if (block == memory_.end() || offset < block->start)
+                return false;
+            const auto skip = static_cast<std::size_t>(offset - block->start);
+            const auto count = std::min(size, block->length - skip);
+            std::memcpy(bytes, block->owner->data() + block->offset + skip, count);
+            offset += count;
+            bytes += count;
+            size -= count;
+            if (skip + count == block->length)
+                ++block;
+        }
+        return true;
+    }
     while (size > 0U) {
         const auto physical = offset % capacity_;
         const auto count =
@@ -352,6 +433,12 @@ bool ExecReplayLog::read_at(std::uint64_t offset, char* bytes, std::size_t size)
 }
 
 bool ExecReplayLog::remove_file() {
+    if (memory_mode_) {
+        memory_.clear();
+        earliest_offset_ = total_bytes_.load();
+        changed_locked();
+        return true;
+    }
     bool removed = file_.close() == 0;
     // A previous attempt can already have removed a subset of these paths.
     // Missing is success; ordinary permission/type/nonempty failures retain

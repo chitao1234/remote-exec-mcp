@@ -57,8 +57,10 @@ ExecReplayRoot::ExecReplayRoot(const ExecReplayConfig& config, const std::string
 }
 
 std::shared_ptr<ExecReplayLog> ExecReplayRoot::open() {
-    BasicLockGuard lock(mutex_);
     ExecReplayLog::validate_window(config_.window_bytes);
+    if (config_.storage == ExecReplayStorage::Memory)
+        return std::make_shared<ExecReplayLog>(config_.window_bytes);
+    BasicLockGuard lock(mutex_);
     prepare();
     while (next_file_ <= std::numeric_limits<std::uint32_t>::max()) {
         const auto path = path_utils::join_path(
