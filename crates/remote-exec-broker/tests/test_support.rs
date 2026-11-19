@@ -117,3 +117,39 @@ fn target_config_fragment_renders_insecure_http_target() {
         Some(true)
     );
 }
+
+#[tokio::test]
+async fn broker_fixture_owns_top_level_state_for_local_and_remote_targets() {
+    for local in [false, true] {
+        let fixture = if local {
+            support::spawners::spawn_broker_with_local_target().await
+        } else {
+            support::spawners::spawn_broker_with_stub_daemon().await
+        };
+        let root = fixture._tempdir.path().to_path_buf();
+        let config: toml::Table =
+            toml::from_str(&std::fs::read_to_string(root.join("broker.toml")).unwrap()).unwrap();
+        assert_eq!(
+            config["state_dir"].as_str(),
+            Some(root.join("broker-state").display().to_string().as_str())
+        );
+        assert!(root.join("broker-state/state.lock").is_file());
+        fixture.shutdown().await;
+        assert!(!root.exists(), "fixture state must leave with its TempDir");
+    }
+}
+
+#[tokio::test]
+async fn broker_fixture_preserves_an_explicit_top_level_state_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let state = root.path().join("chosen-state");
+    let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_config(&format!(
+        "state_dir = {}\n",
+        support::test_helpers::toml_string(&state.display().to_string()),
+    ))
+    .await;
+    assert!(state.join("state.lock").is_file());
+    assert!(!fixture._tempdir.path().join("broker-state").exists());
+    fixture.shutdown().await;
+    assert!(state.join("sessions.tlv").is_file());
+}

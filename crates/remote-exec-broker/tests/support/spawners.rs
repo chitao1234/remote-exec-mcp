@@ -137,21 +137,21 @@ fn write_broker_config(
         parts.push(render_local_broker_config(local));
     }
     parts.push(format!(
-        "state_dir = {}",
-        toml_string(
-            &transcripts_dir
+        "[exec_output]\ndir = {}",
+        toml_string(&transcripts_dir.display().to_string())
+    ));
+    let mut options: toml::Table = toml::from_str(&parts.join("\n")).unwrap();
+    options.entry("state_dir").or_insert_with(|| {
+        toml::Value::String(
+            transcripts_dir
                 .parent()
                 .unwrap_or(transcripts_dir)
                 .join("broker-state")
                 .display()
-                .to_string()
+                .to_string(),
         )
-    ));
-    parts.push(format!(
-        "[exec_output]\ndir = {}",
-        toml_string(&transcripts_dir.display().to_string())
-    ));
-    std::fs::write(path, parts.join("\n")).unwrap();
+    });
+    std::fs::write(path, toml::to_string(&options).unwrap()).unwrap();
 }
 
 fn write_broker_fixture_config(
