@@ -13,8 +13,8 @@ use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    TranscriptAck, TranscriptAppendHeader, TranscriptOpen, TranscriptOpenResult,
-    TranscriptReadResult, TranscriptSeal, TranscriptSealed,
+    TranscriptAck, TranscriptAppendHeader, TranscriptOpen, TranscriptOpenMode,
+    TranscriptOpenResult, TranscriptReadResult, TranscriptSeal, TranscriptSealed,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -63,7 +63,11 @@ pub(crate) async fn serve(
         _ = cancel.cancelled() => return,
         _ = ownership.owner_expired() => return,
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
-        result = async { if open.create_new { store.create_session(&session_id).await } else { store.open_session(&session_id).await } } => result,
+        result = async { match open.mode {
+            TranscriptOpenMode::CreateNew => store.create_session(&session_id).await,
+            TranscriptOpenMode::Resume => store.open_session(&session_id).await,
+            TranscriptOpenMode::Continue => store.continue_session(&session_id, open.from_offset).await,
+        } } => result,
     } {
         Ok(opened) => opened,
         Err(error) => {
@@ -72,6 +76,8 @@ pub(crate) async fn serve(
                 &mut stream,
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     RpcErrorCode::TranscriptExists
+                } else if error.kind() == std::io::ErrorKind::NotFound {
+                    RpcErrorCode::TranscriptNotFound
                 } else {
                     RpcErrorCode::Internal
                 },
@@ -181,6 +187,7 @@ pub(crate) async fn serve(
                     &mut stream,
                     &TranscriptAck {
                         through_offset: appended.through_offset,
+                        earliest_offset: appended.earliest_offset,
                     },
                 )
                 .await
@@ -206,28 +213,29 @@ pub(crate) async fn serve(
                         TranscriptGapReason::TranscriptTrim
                     }
                 };
-                if let Err(error) = store
+                let opened = match store
                     .record_gap(&session_id, gap.from_offset, gap.to_offset, reason)
                     .await
                 {
-                    reject_invalid(
-                        &mut guard,
-                        &mut stream,
-                        &format!("failed to save transcript gap: {error}"),
-                    )
-                    .await;
-                    break;
-                }
+                    Ok(opened) => opened,
+                    Err(error) => {
+                        reject_invalid(
+                            &mut guard,
+                            &mut stream,
+                            &format!("failed to save transcript gap: {error}"),
+                        )
+                        .await;
+                        break;
+                    }
+                };
                 if !check_active(&ownership, &broker_id, &cancel, &mut guard, &mut stream).await {
                     break;
                 }
-                let Ok((_, total)) = store.offsets(&session_id).await else {
-                    break;
-                };
                 if write_message::<msg::TranscriptAck>(
                     &mut stream,
                     &TranscriptAck {
-                        through_offset: total,
+                        through_offset: opened.received_offset,
+                        earliest_offset: opened.earliest_offset,
                     },
                 )
                 .await
@@ -256,7 +264,11 @@ pub(crate) async fn serve(
                         reject(
                             &mut guard,
                             &mut stream,
-                            RpcErrorCode::Internal,
+                            if error.kind() == std::io::ErrorKind::NotFound {
+                                RpcErrorCode::TranscriptNotFound
+                            } else {
+                                RpcErrorCode::Internal
+                            },
                             &format!("failed to read transcript: {error}"),
                         )
                         .await;
@@ -271,6 +283,7 @@ pub(crate) async fn serve(
                 if write_message::<msg::TranscriptReadResult>(
                     &mut stream,
                     &TranscriptReadResult {
+                        earliest_offset: chunk.earliest_offset,
                         from_offset: from,
                         file_offset,
                         length,
@@ -308,10 +321,15 @@ pub(crate) async fn serve(
                         }
                     };
                 match store.seal(&session_id, &seal).await {
-                    Ok(()) => {
-                        if write_message::<msg::TranscriptSealed>(&mut stream, &TranscriptSealed {})
-                            .await
-                            .is_ok()
+                    Ok(opened) => {
+                        if write_message::<msg::TranscriptSealed>(
+                            &mut stream,
+                            &TranscriptSealed {
+                                earliest_offset: opened.earliest_offset,
+                            },
+                        )
+                        .await
+                        .is_ok()
                         {
                             let _ = guard.finish_ref(&mut stream).await;
                         }
@@ -397,7 +415,8 @@ mod tests {
             &mut request,
             &TranscriptOpen {
                 public_session_id: "same-session".into(),
-                create_new: false,
+                mode: TranscriptOpenMode::CreateNew,
+                from_offset: 0,
             },
         )
         .await

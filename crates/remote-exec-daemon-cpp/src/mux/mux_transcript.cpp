@@ -140,217 +140,238 @@ void MuxSession::submit_transcript(
     EventLoop* const loop = options_.loop;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     state->stage = TranscriptSinkState::Stage::Running;
-    const bool posted = options_.pool->post([job,
-                                             store,
-                                             broker,
-                                             id,
-                                             active,
-                                             loop,
-                                             weak,
-                                             stream_id]() {
-        try {
-            std::string store_error;
-            const bool ran = store->perform(
-                broker->principal,
-                id,
-                active,
-                [&](TranscriptStore::Locked& locked) {
-                    std::string error;
-                    if (job->kind == MessageKind::TranscriptOpen) {
-                        remote_exec::wire::TranscriptOpen open;
-                        if (!decode_message<MessageKind::TranscriptOpen>(
-                                job->body,
-                                &open,
-                                job->minor,
-                                &error
-                            )) {
-                            job->error(
-                                "bad_request",
-                                error,
-                                remote_exec::contract::ErrorKind::InvalidInput
-                            );
+    const bool posted =
+        options_.pool->post([job, store, broker, id, active, loop, weak, stream_id]() {
+            try {
+                std::string store_error;
+                const bool ran = store->perform(
+                    broker->principal,
+                    id,
+                    active,
+                    [&](TranscriptStore::Locked& locked) {
+                        std::string error;
+                        if (job->kind == MessageKind::TranscriptOpen) {
+                            remote_exec::wire::TranscriptOpen open;
+                            if (!decode_message<MessageKind::TranscriptOpen>(
+                                    job->body,
+                                    &open,
+                                    job->minor,
+                                    &error
+                                )) {
+                                job->error(
+                                    "bad_request",
+                                    error,
+                                    remote_exec::contract::ErrorKind::InvalidInput
+                                );
+                                return;
+                            }
+                            TranscriptOpenResult opened;
+                            bool occupied = false;
+                            bool success = false;
+                            switch (open.mode) {
+                            case remote_exec::wire::TranscriptOpenMode::CreateNew:
+                                success = locked.create_session(id, &opened, &error, &occupied);
+                                break;
+                            case remote_exec::wire::TranscriptOpenMode::Resume:
+                                success = locked.open_session(id, &opened, &error);
+                                break;
+                            case remote_exec::wire::TranscriptOpenMode::Continue:
+                                success =
+                                    locked.continue_session(id, open.from_offset, &opened, &error);
+                                break;
+                            }
+                            if (!success) {
+                                const bool missing =
+                                    open.mode == remote_exec::wire::TranscriptOpenMode::Resume
+                                    && locked.missing();
+                                job->error(
+                                    occupied  ? "transcript_exists"
+                                    : missing ? "transcript_not_found"
+                                              : "internal_error",
+                                    error,
+                                    occupied  ? remote_exec::contract::ErrorKind::Conflict
+                                    : missing ? remote_exec::contract::ErrorKind::NotFound
+                                              : remote_exec::contract::ErrorKind::Internal
+                                );
+                                return;
+                            }
+                            remote_exec::wire::TranscriptOpenResult value;
+                            value.path = opened.path;
+                            value.received_offset = opened.received_offset;
+                            value.total_bytes = opened.total_bytes;
+                            value.earliest_offset = opened.earliest_offset;
+                            if (opened.seal) {
+                                value.seal.has = true;
+                                value.seal.value = *opened.seal;
+                            }
+                            job->typed<MessageKind::TranscriptOpenResult>(value);
                             return;
                         }
-                        TranscriptOpenResult opened;
-                        bool occupied = false;
-                        if (!locked.open_session(id, &opened, &error, open.create_new, &occupied)) {
-                            job->error(
-                                occupied ? "transcript_exists" : "internal_error",
-                                error,
-                                occupied ? remote_exec::contract::ErrorKind::Conflict
-                                         : remote_exec::contract::ErrorKind::Internal
-                            );
-                            return;
+                        if (job->kind == MessageKind::RawData) {
+                            if (!locked.append(id, job->append_from, job->body, &error)) {
+                                job->error("internal_error", error);
+                                return;
+                            }
+                        } else {
+                            if (job->kind == MessageKind::ExecGap) {
+                                remote_exec::wire::GapInfo gap;
+                                if (!decode_message<MessageKind::ExecGap>(
+                                        job->kind,
+                                        job->body,
+                                        &gap,
+                                        job->minor,
+                                        &error
+                                    )) {
+                                    job->error(
+                                        "bad_request",
+                                        "invalid transcript gap",
+                                        remote_exec::contract::ErrorKind::InvalidInput
+                                    );
+                                    return;
+                                }
+                                const char* reason;
+                                switch (gap.reason) {
+                                case remote_exec::wire::GapReason::ReplayOverflow:
+                                    reason = "replay_overflow";
+                                    break;
+                                case remote_exec::wire::GapReason::SinkOutage:
+                                    reason = "sink_outage";
+                                    break;
+                                case remote_exec::wire::GapReason::TranscriptTrim:
+                                    reason = "transcript_trim";
+                                    break;
+                                default:
+                                    throw std::logic_error("invalid gap reason");
+                                }
+                                if (!locked.record_gap(
+                                        id,
+                                        gap.from_offset,
+                                        gap.to_offset,
+                                        reason,
+                                        &error
+                                    )) {
+                                    job->error("internal_error", error);
+                                    return;
+                                }
+                            } else if (job->kind == MessageKind::TranscriptRead) {
+                                remote_exec::wire::TranscriptRead read;
+                                if (!decode_message<MessageKind::TranscriptRead>(
+                                        job->kind,
+                                        job->body,
+                                        &read,
+                                        job->minor,
+                                        &error
+                                    )) {
+                                    job->error(
+                                        "bad_request",
+                                        "invalid transcript read",
+                                        remote_exec::contract::ErrorKind::InvalidInput
+                                    );
+                                    return;
+                                }
+                                std::string bytes;
+                                remote_exec::wire::TranscriptReadResult value;
+                                if (!locked.read(
+                                        id,
+                                        read.from_offset,
+                                        static_cast<std::size_t>(
+                                            std::min<std::uint64_t>(read.max_bytes, 64U * 1024U)
+                                        ),
+                                        &bytes,
+                                        &value.from_offset,
+                                        &value.total_bytes,
+                                        &value.earliest_offset,
+                                        &error,
+                                        &value.file_offset
+                                    )) {
+                                    const bool missing = locked.missing();
+                                    job->error(
+                                        missing ? "transcript_not_found" : "internal_error",
+                                        error,
+                                        missing ? remote_exec::contract::ErrorKind::NotFound
+                                                : remote_exec::contract::ErrorKind::Internal
+                                    );
+                                    return;
+                                }
+                                value.length = bytes.size();
+                                job->typed<MessageKind::TranscriptReadResult>(value);
+                                job->frame(EncodedMessage::raw_data(std::move(bytes)));
+                                return;
+                            } else if (job->kind == MessageKind::TranscriptSeal) {
+                                remote_exec::wire::TranscriptSeal seal;
+                                if (!decode_message<MessageKind::TranscriptSeal>(
+                                        job->kind,
+                                        job->body,
+                                        &seal,
+                                        job->minor,
+                                        &error
+                                    )) {
+                                    job->error(
+                                        "bad_request",
+                                        "invalid transcript seal",
+                                        remote_exec::contract::ErrorKind::InvalidInput
+                                    );
+                                    return;
+                                }
+                                if (!locked.seal(id, seal, &error)) {
+                                    job->error("internal_error", error);
+                                    return;
+                                }
+                                remote_exec::wire::TranscriptSealed value;
+                                std::uint64_t through = 0U;
+                                if (!locked.offsets(id, &value.earliest_offset, &through, &error)) {
+                                    job->error("internal_error", error);
+                                    return;
+                                }
+                                job->typed<MessageKind::TranscriptSealed>(value, true);
+                                return;
+                            } else {
+                                job->error(
+                                    "bad_request",
+                                    "unexpected transcript sink message",
+                                    remote_exec::contract::ErrorKind::InvalidInput
+                                );
+                                return;
+                            }
                         }
-                        remote_exec::wire::TranscriptOpenResult value;
-                        value.path = opened.path;
-                        value.received_offset = opened.received_offset;
-                        value.total_bytes = opened.total_bytes;
-                        value.earliest_offset = opened.earliest_offset;
-                        if (opened.seal) {
-                            value.seal.has = true;
-                            value.seal.value = *opened.seal;
-                        }
-                        job->typed<MessageKind::TranscriptOpenResult>(value);
-                        return;
-                    }
-                    if (job->kind == MessageKind::RawData) {
-                        if (!locked.append(id, job->append_from, job->body, &error)) {
+                        remote_exec::wire::TranscriptAck ack;
+                        if (!locked
+                                 .offsets(id, &ack.earliest_offset, &ack.through_offset, &error)) {
                             job->error("internal_error", error);
                             return;
                         }
-                    } else {
-                        if (job->kind == MessageKind::ExecGap) {
-                            remote_exec::wire::GapInfo gap;
-                            if (!decode_message<MessageKind::ExecGap>(
-                                    job->kind,
-                                    job->body,
-                                    &gap,
-                                    job->minor,
-                                    &error
-                                )) {
-                                job->error(
-                                    "bad_request",
-                                    "invalid transcript gap",
-                                    remote_exec::contract::ErrorKind::InvalidInput
-                                );
-                                return;
-                            }
-                            const char* reason;
-                            switch (gap.reason) {
-                            case remote_exec::wire::GapReason::ReplayOverflow:
-                                reason = "replay_overflow";
-                                break;
-                            case remote_exec::wire::GapReason::SinkOutage:
-                                reason = "sink_outage";
-                                break;
-                            case remote_exec::wire::GapReason::TranscriptTrim:
-                                reason = "transcript_trim";
-                                break;
-                            default:
-                                throw std::logic_error("invalid gap reason");
-                            }
-                            if (!locked.record_gap(
-                                    id,
-                                    gap.from_offset,
-                                    gap.to_offset,
-                                    reason,
-                                    &error
-                                )) {
-                                job->error("internal_error", error);
-                                return;
-                            }
-                        } else if (job->kind == MessageKind::TranscriptRead) {
-                            remote_exec::wire::TranscriptRead read;
-                            if (!decode_message<MessageKind::TranscriptRead>(
-                                    job->kind,
-                                    job->body,
-                                    &read,
-                                    job->minor,
-                                    &error
-                                )) {
-                                job->error(
-                                    "bad_request",
-                                    "invalid transcript read",
-                                    remote_exec::contract::ErrorKind::InvalidInput
-                                );
-                                return;
-                            }
-                            std::string bytes;
-                            std::uint64_t earliest = 0U;
-                            remote_exec::wire::TranscriptReadResult value;
-                            if (!locked.read(
-                                    id,
-                                    read.from_offset,
-                                    static_cast<std::size_t>(
-                                        std::min<std::uint64_t>(read.max_bytes, 64U * 1024U)
-                                    ),
-                                    &bytes,
-                                    &value.from_offset,
-                                    &value.total_bytes,
-                                    &earliest,
-                                    &error,
-                                    &value.file_offset
-                                )) {
-                                job->error("internal_error", error);
-                                return;
-                            }
-                            value.length = bytes.size();
-                            job->typed<MessageKind::TranscriptReadResult>(value);
-                            job->frame(EncodedMessage::raw_data(std::move(bytes)));
-                            return;
-                        } else if (job->kind == MessageKind::TranscriptSeal) {
-                            remote_exec::wire::TranscriptSeal seal;
-                            if (!decode_message<MessageKind::TranscriptSeal>(
-                                    job->kind,
-                                    job->body,
-                                    &seal,
-                                    job->minor,
-                                    &error
-                                )) {
-                                job->error(
-                                    "bad_request",
-                                    "invalid transcript seal",
-                                    remote_exec::contract::ErrorKind::InvalidInput
-                                );
-                                return;
-                            }
-                            if (!locked.seal(id, seal, &error)) {
-                                job->error("internal_error", error);
-                                return;
-                            }
-                            job->typed<MessageKind::TranscriptSealed>(
-                                remote_exec::wire::TranscriptSealed(),
-                                true
-                            );
-                            return;
-                        } else {
-                            job->error(
-                                "bad_request",
-                                "unexpected transcript sink message",
-                                remote_exec::contract::ErrorKind::InvalidInput
-                            );
-                            return;
-                        }
-                    }
-                    std::uint64_t earliest = 0U;
-                    remote_exec::wire::TranscriptAck ack;
-                    if (!locked.offsets(id, &earliest, &ack.through_offset, &error)) {
-                        job->error("internal_error", error);
+                        job->typed<MessageKind::TranscriptAck>(ack);
+                    },
+                    &store_error
+                );
+                if (!ran) {
+                    if (store_error.empty())
                         return;
-                    }
-                    job->typed<MessageKind::TranscriptAck>(ack);
-                },
-                &store_error
-            );
-            if (!ran) {
-                if (store_error.empty())
+                    job->error("internal_error", store_error);
+                }
+            } catch (const std::exception& error) {
+                job->error("internal_error", error.what());
+            } catch (...) {
+                job->error("internal_error", "transcript operation failed");
+            }
+            job->body.clear();
+            loop->post([weak, job, active, stream_id]() {
+                const auto self = weak.lock();
+                if (!self || self->closed_)
                     return;
-                job->error("internal_error", store_error);
-            }
-        } catch (const std::exception& error) {
-            job->error("internal_error", error.what());
-        } catch (...) {
-            job->error("internal_error", "transcript operation failed");
-        }
-        job->body.clear();
-        loop->post([weak, job, active, stream_id]() {
-            const auto self = weak.lock();
-            if (!self || self->closed_)
-                return;
-            const auto found = self->transcript_sinks_.find(stream_id);
-            if (found == self->transcript_sinks_.end() || found->second->job != job)
-                return;
-            if (!active()) {
-                self->drop_transcript_sink(stream_id);
-                return;
-            }
-            found->second->input->complete(job->input_bytes);
-            job->input_bytes = 0U;
-            found->second->stage = TranscriptSinkState::Stage::Sending;
-            self->process_transcript_sink(stream_id);
+                const auto found = self->transcript_sinks_.find(stream_id);
+                if (found == self->transcript_sinks_.end() || found->second->job != job)
+                    return;
+                if (!active()) {
+                    self->drop_transcript_sink(stream_id);
+                    return;
+                }
+                found->second->input->complete(job->input_bytes);
+                job->input_bytes = 0U;
+                found->second->stage = TranscriptSinkState::Stage::Sending;
+                self->process_transcript_sink(stream_id);
+            });
         });
-    });
     if (!posted) {
         state->stage = TranscriptSinkState::Stage::Queued;
         const std::weak_ptr<TranscriptJob> pending = job;

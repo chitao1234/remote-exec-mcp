@@ -234,6 +234,30 @@ struct ExecSession {
     std::deque<std::shared_ptr<ExecControlWork>> controls;
 };
 
+// A child is launch-owned until its event-loop callback installs the source.
+// Shutdown may discard that callback after draining accepted pool work.
+struct ExecLaunch {
+    std::shared_ptr<ExecSession> session = std::make_shared<ExecSession>();
+    ~ExecLaunch() {
+        if (!session)
+            return;
+        if (session->process) {
+            // No reader, exit observer or control operation has been installed.
+            session->process->cancel_output();
+            try {
+                session->process->terminate();
+            } catch (const std::exception& error) {
+                log_message(LOG_WARN, "exec_cleanup", error.what());
+            }
+            session->process->close_io();
+        }
+        if (session->output) {
+            session->output->stop_io();
+            session->output->discard_files();
+        }
+    }
+};
+
 ExecService::ExecService(
     const ExecRequestContext& request,
     const std::string& target,
@@ -481,7 +505,7 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
     }
     const bool preparing = !work->prepared;
     const bool posted = pool_->post([this, work, preparing]() {
-        std::shared_ptr<ExecSession> session;
+        std::shared_ptr<ExecLaunch> launch;
         std::shared_ptr<ExecStartRequestSpec> prepared;
         ExecRpcOutcome error;
         try {
@@ -507,7 +531,11 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
                 } else {
                     // Keep the nonempty prepared pointer as the existing spawn
                     // reservation, but consume its strings on this worker.
-                    session = spawn_session(std::move(*work->prepared));
+                    launch = spawn_session(std::move(*work->prepared));
+#ifdef REMOTE_EXEC_CPP_TESTING
+                    if (spawned_for_testing)
+                        spawned_for_testing(launch->session->output);
+#endif
                 }
             }
         } catch (...) {
@@ -521,20 +549,22 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
             });
             return;
         }
-        session_loop_->post([this, work, session, error]() {
+        session_loop_->post([this, work, launch, error]() {
             const auto found = std::find(starts_.begin(), starts_.end(), work);
             if (found != starts_.end())
                 starts_.erase(found);
             work->prepared.reset();
-            if (!session)
+            if (!launch)
                 work->done(error);
             else {
+                const auto session = launch->session;
                 session->owner = work->owner;
                 session->creation = work->interest;
                 {
                     BasicLockGuard lock(mutex_);
                     sessions_[session->id] = session;
                 }
+                launch->session.reset(); // The service now owns physical cleanup.
                 start_exit_waiter(session);
                 attach_output(session);
                 const auto available = request_availability(work->owner, work->lease);
@@ -565,8 +595,9 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
         });
     }
 }
-std::shared_ptr<ExecSession> ExecService::spawn_session(ExecStartRequestSpec spec) {
-    const auto session = std::make_shared<ExecSession>();
+std::shared_ptr<ExecLaunch> ExecService::spawn_session(ExecStartRequestSpec spec) {
+    const auto launch = std::make_shared<ExecLaunch>();
+    const auto session = launch->session;
     session->id = make_session_id();
     session->process = ProcessSession::launch(
         spec.cmd,
@@ -580,25 +611,13 @@ std::shared_ptr<ExecSession> ExecService::spawn_session(ExecStartRequestSpec spe
     // A successfully spawned child remains launch-owned until replay/setup
     // installs it in the source registry.
     std::string().swap(spec.cmd);
-    try {
-        session->output = replay_root_.open();
-        session->output->configure_io(session_loop_, pool_);
-        session->started_at_ms = platform::monotonic_ms();
-        session->output_fd = session->process->output_fd();
-        session->accepts_stdin = spec.tty_requested;
-        session->last_touched.store(make_touch_order());
-    } catch (...) {
-        const auto failure = std::current_exception();
-        session->process->cancel_output();
-        try {
-            session->process->terminate();
-        } catch (const std::exception& cleanup) {
-            log_message(LOG_WARN, "exec_cleanup", cleanup.what());
-        }
-        session->process->close_io();
-        std::rethrow_exception(failure);
-    }
-    return session;
+    session->output = replay_root_.open();
+    session->output->configure_io(session_loop_, pool_);
+    session->started_at_ms = platform::monotonic_ms();
+    session->output_fd = session->process->output_fd();
+    session->accepts_stdin = spec.tty_requested;
+    session->last_touched.store(make_touch_order());
+    return launch;
 }
 std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
     const remote_exec::wire::ExecWriteStart& request,

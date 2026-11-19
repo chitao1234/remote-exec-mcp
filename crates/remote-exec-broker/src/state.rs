@@ -879,8 +879,7 @@ impl BrokerState {
                 .await
                 .is_none()
         {
-            // No accepted source or mapping exists. The prepared archive has no
-            // command result to invent; normal archive retention owns it.
+            unpublished_view.discard_unpublished().await;
         }
         result
     }
@@ -1569,7 +1568,7 @@ mod recovery_tests {
                 .local_store()
                 .await
                 .unwrap();
-            store.open_session(&record.session_id).await.unwrap();
+            store.create_session(&record.session_id).await.unwrap();
             store
                 .append(&record.session_id, 0, b"seen:tail")
                 .await
@@ -1590,7 +1589,6 @@ mod recovery_tests {
             let seal = TranscriptSeal {
                 completion: completion.clone(),
                 captured_through: 9,
-                close_cause: None,
             };
             store.seal(&record.session_id, &seal).await.unwrap();
             state

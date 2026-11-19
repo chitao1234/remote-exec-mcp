@@ -4,7 +4,96 @@
 #include "test_commands.h"
 #include "test_mux_peer.h"
 
+#ifndef _WIN32
+#include <cerrno>
+#include <csignal>
+#endif
+
+inline void test_exec_shutdown_discards_unadopted_start() {
+    using namespace test_mux_peer;
+    const auto root = test_fs::unique_test_root("cpp-exec-unadopted-shutdown");
+    test_fs::create_directories(root);
+    {
+        DaemonConfig config;
+        config.target = "shutdown-start";
+        config.default_workdir = root.string();
+        config.exec_replay.dir = (root / "replay").string();
+        AppMetadata metadata;
+        metadata.default_shell = platform::resolve_default_shell("");
+        metadata.capabilities = detect_daemon_capabilities(config);
+        PathResolutionContext paths(config.default_workdir, config.windows_posix_root, nullptr);
+        ExecRequestContext context(paths, metadata.capabilities, metadata.default_shell, false);
+        std::unique_ptr<EventLoop> loop(new EventLoop());
+        BlockingPool pool(1U, 8U);
+        ExecService exec(
+            context,
+            config.target,
+            "instance",
+            1000U,
+            1U,
+            true,
+            loop.get(),
+            &pool,
+            config.exec_replay,
+            "shutdown-daemon",
+            1U
+        );
+        std::promise<void> spawned, release;
+        auto spawn_ready = spawned.get_future();
+        const auto released = release.get_future().share();
+        std::shared_ptr<ExecReplayLog> output;
+        exec.spawned_for_testing = [&](const std::shared_ptr<ExecReplayLog>& value) {
+            output = value;
+            spawned.set_value();
+            released.wait();
+        };
+        std::thread owner([&]() { loop->run(); });
+        const auto broker = std::make_shared<MuxBrokerOwner>("owner");
+        remote_exec::wire::ExecStartRequest request;
+#ifndef _WIN32
+        request.cmd = "printf '%s' $$ > child.pid; exec sleep 30";
+#else
+        request.cmd = test_commands::delay_command(30000U);
+#endif
+        bool delivered = false;
+        exec.start_async(
+            remote_exec::wire::ExecOpen::start(std::move(request)),
+            broker,
+            [&](const ExecRpcOutcome&) { delivered = true; }
+        );
+        TEST_ASSERT(spawn_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(output && test_fs::exists(test_fs::path(output->path())));
+#ifndef _WIN32
+        const auto pid_file = root / "child.pid";
+        const auto deadline = platform::monotonic_ms() + 3000U;
+        std::string pid_text;
+        while (pid_text.empty() && platform::monotonic_ms() < deadline) {
+            if (test_fs::exists(pid_file))
+                pid_text = test_fs::read_file_bytes(pid_file);
+            platform::sleep_ms(1U);
+        }
+        TEST_ASSERT(!pid_text.empty());
+        const auto pid = static_cast<pid_t>(std::stol(pid_text));
+        TEST_ASSERT(::kill(pid, 0) == 0);
+#endif
+        on_loop(*loop, [&]() { loop->stop(); });
+        owner.join();
+        exec.cancel_all(); // The child has not reached the source registry.
+        release.set_value();
+        pool.stop(); // Drains spawn, which posts adoption to the stopped loop.
+        TEST_ASSERT(test_fs::exists(test_fs::path(output->path())));
+        loop.reset(); // Discarding that handoff must release its physical source.
+        TEST_ASSERT(!delivered);
+        TEST_ASSERT(!test_fs::exists(test_fs::path(output->path())));
+#ifndef _WIN32
+        TEST_ASSERT(::kill(pid, 0) == -1 && errno == ESRCH);
+#endif
+    }
+    test_fs::remove_all(root);
+}
+
 inline void test_exec_start_payload_ownership() {
+    test_exec_shutdown_discards_unadopted_start();
     using namespace test_mux_peer;
     const auto root = test_fs::unique_test_root("cpp-exec-start-ownership");
     test_fs::create_directories(root);
@@ -125,7 +214,9 @@ inline void test_exec_start_payload_ownership() {
             interest->cancel();
             const auto result = outcome(ready);
             TEST_ASSERT(result.has_error && result.error.code == "request_timeout");
-            on_loop(loop, []() {});
+            // The preparation worker may still be returning after its handoff
+            // ran on the loop. Fence both owners before checking reclamation.
+            drain_pool_work(pool, loop);
             TEST_ASSERT(prepared.expired());
         }
 

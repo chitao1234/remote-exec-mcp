@@ -9,6 +9,73 @@ use crate::config::ProcessEnvironment;
 const FIXTURE: &str = "exec::session::lifecycle_tests::native_fixture";
 const ROLE: &str = "REMOTE_EXEC_LIFECYCLE_FIXTURE";
 
+#[tokio::test]
+async fn repeated_spawn_failures_leave_no_replay_files() {
+    fn count_files(path: &std::path::Path) -> usize {
+        std::fs::read_dir(path)
+            .unwrap()
+            .map(|item| {
+                let item = item.unwrap();
+                if item.file_type().unwrap().is_dir() {
+                    count_files(&item.path())
+                } else {
+                    1
+                }
+            })
+            .sum()
+    }
+    let root = tempfile::tempdir().unwrap();
+    let replay = crate::exec::replay_root::ReplayRoot::new(
+        crate::config::ExecReplayConfig {
+            dir: root.path().to_path_buf(),
+            ..Default::default()
+        },
+        "failed-spawns".into(),
+    );
+    let command = SpawnCommand::from_argv(&[root
+        .path()
+        .join("missing-executable")
+        .to_string_lossy()
+        .into_owned()])
+    .unwrap();
+    for tty in [false, true] {
+        if tty && !super::supports_pty() {
+            continue;
+        }
+        for _ in 0..4 {
+            assert!(
+                super::spawn::spawn_with_windows_pty_backend_override(
+                    &command,
+                    root.path(),
+                    tty,
+                    None,
+                    &ProcessEnvironment::capture_current(),
+                    &replay,
+                )
+                .is_err()
+            );
+            assert_eq!(count_files(root.path()), 0);
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_an_unstored_source_removes_replay_while_a_snapshot_is_retained() {
+    let session = fixture_session("root-running", false, None).await;
+    let output = session.output_handle();
+    let path = output.replay_path().to_path_buf();
+    assert!(path.exists());
+    drop(session);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while path.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("unstored source must retire its replay independently of snapshots");
+    assert!(output.exit_status().is_some());
+}
+
 // Reusing the test executable keeps native tests independent of Python, ping,
 // shell echo builtins, and the particular shell's background-process behavior.
 #[test]

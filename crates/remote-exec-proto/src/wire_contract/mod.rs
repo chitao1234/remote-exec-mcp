@@ -26,7 +26,7 @@ pub use forward::{
 };
 pub use transcript::{
     GapInfo, GapReason, ReplayInfo, TranscriptAck, TranscriptAppendHeader, TranscriptOpen,
-    TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
+    TranscriptOpenMode, TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
 };
 pub use transfer::{
     DestinationState, EntryEnd, EntryKind, EntryStart, ExportOpen, ImportOpen, Root, RootKind,

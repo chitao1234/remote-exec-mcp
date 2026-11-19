@@ -88,6 +88,8 @@ disable_structured_content = true
 # Existing TLV archives are renamed to the shorter layout on first open.
 # Legacy JSON archives require explicit migration.
 # Retention is independent of durable session mappings; ttl accepts e.g. "24h".
+# TTL expires idle output, including unfinished sessions; reading does not renew it.
+# Later output recreates the same path and reports any missing undelivered history.
 # Byte quotas are soft thresholds: an append may cross them before bulk cleanup.
 # Output stays one text file; per-session pressure trims an older prefix once,
 # retaining about 75% of that cap, and store pressure reclaims older output.

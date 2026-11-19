@@ -54,7 +54,7 @@ name = "Root"
 fields = [
   { name = "broker_id", id = 1, type = "string", presence = "required" },
   { name = "sessions", id = 2, type = "Session[]", presence = "required" },
-  { name = "next_use_order", id = 3, type = "u64", presence = "required" },
+  # Field 3 held next_use_order; reconstruct it from retained session orders.
 ]
 
 [store.RustTranscript]
@@ -84,8 +84,7 @@ fields = [
   { name = "total_bytes", id = 2, type = "u64", presence = "required" },
   { name = "earliest_offset", id = 3, type = "u64", presence = "required" },
   { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
-  { name = "created_at_ms", id = 5, type = "u64", presence = "required" },
-  { name = "last_touched_ms", id = 6, type = "u64", presence = "required" },
+  # Fields 5/6 held timestamps. Retention age is reconstructed from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
 ]
 
@@ -114,7 +113,6 @@ fields = [
   { name = "total_bytes", id = 2, type = "u64", presence = "required" },
   { name = "earliest_offset", id = 3, type = "u64", presence = "required" },
   { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
-  { name = "created_at_ms", id = 5, type = "u64", presence = "required" },
-  { name = "last_touched_ms", id = 6, type = "u64", presence = "required" },
+  # Fields 5/6 held timestamps. Retention age is reconstructed from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
 ]

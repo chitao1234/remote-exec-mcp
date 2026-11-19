@@ -141,23 +141,6 @@ impl Drop for SessionReservation {
         self.release();
     }
 }
-impl Default for SessionStore {
-    fn default() -> Self {
-        Self::from_file(
-            std::env::temp_dir()
-                .join(format!("broker-sessions-{}", uuid::Uuid::new_v4()))
-                .join(STORE_FILE_NAME),
-            StoreFile {
-                schema_minor: layout::CURRENT_MINOR,
-                persistent_fields: Record::default(),
-                broker_id: "broker-test".into(),
-                sessions: BTreeMap::new(),
-                next_use_order: 0,
-            },
-            crate::config::DEFAULT_MAX_EXEC_SESSIONS,
-        )
-    }
-}
 impl SessionStore {
     fn from_file(path: PathBuf, file: StoreFile, capacity: usize) -> Self {
         Self {
@@ -337,17 +320,24 @@ impl SessionStore {
         .await
     }
     pub(crate) fn capture(&self, id: &str, through: u64) {
-        if let Some(record) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .sessions
-            .get_mut(id)
-        {
-            record.captured_through = record.captured_through.max(through);
+        let changed = {
+            let mut file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(record) = file.sessions.get_mut(id) {
+                if through > record.captured_through {
+                    record.captured_through = through;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        // The transcript owns capture recovery. Delivery and structural writes
+        // opportunistically checkpoint this watermark without a second timer.
+        if changed {
+            self.notify();
         }
-        self.notify();
-        self.schedule_persist();
     }
     pub(crate) async fn complete(
         &self,
@@ -355,54 +345,75 @@ impl SessionStore {
         through: u64,
         completion: BrokerCompletion,
     ) -> anyhow::Result<()> {
-        self.update(|file| {
-            if let Some(record) = file.sessions.get_mut(id) {
-                if let Some(existing) = &record.completion {
-                    anyhow::ensure!(*existing == completion, "conflicting exec completion");
-                } else {
-                    record.completion = Some(completion.clone());
-                }
-                record.captured_through = record.captured_through.max(through);
+        self.update_if_changed(|file| {
+            let Some(record) = file.sessions.get_mut(id) else {
+                return Ok(((), false));
+            };
+            let mut changed = false;
+            if let Some(existing) = &record.completion {
+                anyhow::ensure!(*existing == completion, "conflicting exec completion");
+            } else {
+                record.completion = Some(completion.clone());
+                changed = true;
             }
-            Ok(())
+            if through > record.captured_through {
+                record.captured_through = through;
+                changed = true;
+            }
+            Ok(((), changed))
         })
         .await
     }
     pub(crate) async fn rebind_target(&self, id: &str, target: &str) -> anyhow::Result<()> {
-        self.update(|file| {
-            if let Some(record) = file.sessions.get_mut(id) {
-                record.target = target.to_owned();
+        self.update_if_changed(|file| {
+            let Some(record) = file.sessions.get_mut(id) else {
+                return Ok(((), false));
+            };
+            if record.target == target {
+                return Ok(((), false));
             }
-            Ok(())
+            record.target = target.to_owned();
+            Ok(((), true))
         })
         .await
     }
     pub(crate) async fn set_intent(&self, id: &str, cause: ExecCloseCause) -> anyhow::Result<()> {
-        self.update(|file| {
-            if let Some(record) = file.sessions.get_mut(id) {
-                record.intent.get_or_insert(cause);
+        self.update_if_changed(|file| {
+            let Some(record) = file.sessions.get_mut(id) else {
+                return Ok(((), false));
+            };
+            if record.intent.is_some() {
+                return Ok(((), false));
             }
-            Ok(())
+            record.intent = Some(cause);
+            Ok(((), true))
         })
         .await
     }
     pub(crate) fn publish_delivered(&self, id: &str, through: u64, terminal: bool) {
-        if let Some(record) = self
-            .inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .sessions
-            .get_mut(id)
-        {
-            let through = through.max(record.delivery.through_offset());
-            record.delivery = if terminal || record.delivery.terminal_delivered() {
-                SessionDelivery::TerminalDelivered(through)
+        let changed = {
+            let mut file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(record) = file.sessions.get_mut(id) {
+                let through = through.max(record.delivery.through_offset());
+                let delivery = if terminal || record.delivery.terminal_delivered() {
+                    SessionDelivery::TerminalDelivered(through)
+                } else {
+                    SessionDelivery::Pending(through)
+                };
+                if delivery == record.delivery {
+                    false
+                } else {
+                    record.delivery = delivery;
+                    true
+                }
             } else {
-                SessionDelivery::Pending(through)
-            };
+                false
+            }
+        };
+        if changed {
+            self.notify();
+            self.schedule_persist();
         }
-        self.notify();
-        self.schedule_persist();
     }
     fn schedule_persist(&self) {
         let mut task = self.delivery.task.lock().unwrap_or_else(|p| p.into_inner());
@@ -483,15 +494,17 @@ impl SessionStore {
                 record.last_used_order = order;
             }
         }
-        self.schedule_persist();
     }
     pub async fn remove(&self, id: &str) -> anyhow::Result<()> {
-        self.update(|file| {
-            file.sessions.remove(id);
-            Ok(())
-        })
-        .await?;
-        self.capacity_changed.notify_waiters();
+        let removed = self
+            .update_if_changed(|file| {
+                let removed = file.sessions.remove(id).is_some();
+                Ok((removed, removed))
+            })
+            .await?;
+        if removed {
+            self.capacity_changed.notify_waiters();
+        }
         Ok(())
     }
     pub(crate) async fn claim_eviction(
@@ -663,13 +676,15 @@ fn encode_store(file: &StoreFile) -> std::io::Result<Vec<u8>> {
     layout::RootRef {
         broker_id: &file.broker_id,
         sessions: &sessions,
-        next_use_order: file.next_use_order,
         persistent_fields: &file.persistent_fields,
     }
     .encode_file(file.schema_minor)
 }
 fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
-    let (schema_minor, root) = layout::Root::decode_file(bytes)?;
+    let (schema_minor, mut root) = layout::Root::decode_file(bytes)?;
+    // Field 3 held a counter derivable from the records. Do not keep writing
+    // its legacy value as an unknown field after rebuilding the runtime order.
+    root.persistent_fields.remove(3);
     let mut sessions = BTreeMap::new();
     for record in root.sessions {
         let session = restore_session(record)?;
@@ -686,7 +701,11 @@ fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
     Ok(StoreFile {
         schema_minor,
         broker_id: root.broker_id,
-        next_use_order: root.next_use_order,
+        next_use_order: sessions
+            .values()
+            .map(|record| record.last_used_order)
+            .max()
+            .unwrap_or(0),
         sessions,
         persistent_fields: root.persistent_fields,
     })
@@ -822,6 +841,114 @@ mod tests {
             order
         );
     }
+    #[tokio::test]
+    async fn capture_and_lru_are_memory_only_until_delivery_or_structural_checkpoint() {
+        let (_dir, store, record) = store().await;
+        let before = std::fs::read(store.path.as_ref()).unwrap();
+        let mut changes = store.subscribe();
+        store.capture(&record.session_id, 42);
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        store.capture(&record.session_id, 42);
+        store.capture(&record.session_id, 1);
+        store.capture("unknown", 99);
+        assert!(!changes.has_changed().unwrap());
+        for _ in 0..10 {
+            store.record_use(&record.session_id);
+        }
+        assert!(store.delivery.task.lock().unwrap().is_none());
+        assert_eq!(std::fs::read(store.path.as_ref()).unwrap(), before);
+        let order = store.snapshot(&record.session_id).unwrap().last_used_order;
+        store.publish_delivered(&record.session_id, 0, false);
+        store.publish_delivered("unknown", 1, false);
+        assert!(store.delivery.task.lock().unwrap().is_none());
+        store.publish_delivered(&record.session_id, 21, false);
+        assert!(store.delivery.task.lock().unwrap().is_some());
+        store.shutdown().await.unwrap();
+        let restored = SessionStore::load(store.path.as_ref().clone(), "broker-a", 64)
+            .await
+            .unwrap();
+        let record = restored.snapshot(&record.session_id).unwrap();
+        assert_eq!(record.captured_through, 42);
+        assert_eq!(record.delivery, SessionDelivery::Pending(21));
+        assert_eq!(record.last_used_order, order);
+    }
+
+    #[tokio::test]
+    async fn no_op_structural_updates_do_not_need_a_writable_store() {
+        let (_dir, store, record) = store().await;
+        store
+            .complete(&record.session_id, 0, completion())
+            .await
+            .unwrap();
+        store
+            .set_intent(&record.session_id, ExecCloseCause::Abandoned)
+            .await
+            .unwrap();
+        std::fs::remove_file(store.path.as_ref()).unwrap();
+        std::fs::create_dir(store.path.as_ref()).unwrap();
+        store
+            .complete(&record.session_id, 0, completion())
+            .await
+            .unwrap();
+        store.complete("unknown", 0, completion()).await.unwrap();
+        store
+            .set_intent(&record.session_id, ExecCloseCause::CapacityEvicted)
+            .await
+            .unwrap();
+        store
+            .set_intent("unknown", ExecCloseCause::Abandoned)
+            .await
+            .unwrap();
+        store
+            .rebind_target(&record.session_id, &record.target)
+            .await
+            .unwrap();
+        store.rebind_target("unknown", "another").await.unwrap();
+        store.remove("unknown").await.unwrap();
+        assert_eq!(
+            store.snapshot(&record.session_id).unwrap().intent,
+            Some(ExecCloseCause::Abandoned)
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_sequence_is_discarded_and_current_records_rebuild_the_order() {
+        let (_dir, store, record) = store().await;
+        let path = store.path.as_ref().clone();
+        let bytes = std::fs::read(&path).unwrap();
+        let (_, body) = store::decode_file(&bytes, STORE_MAGIC, STORE_MAJOR).unwrap();
+        let mut root = Record::decode(body).unwrap();
+        root.set(3, &u64::MAX).unwrap();
+        root.set_raw(900, vec![1, 2, 3]);
+        std::fs::write(
+            &path,
+            store::encode_file(STORE_MAGIC, STORE_MAJOR, 0, &root.encode().unwrap()).unwrap(),
+        )
+        .unwrap();
+        let restored = SessionStore::load(path.clone(), "broker-a", 64)
+            .await
+            .unwrap();
+        assert_eq!(
+            restored.inner.lock().unwrap().next_use_order,
+            record.last_used_order
+        );
+        restored.record_use(&record.session_id);
+        assert_eq!(
+            restored
+                .snapshot(&record.session_id)
+                .unwrap()
+                .last_used_order,
+            record.last_used_order + 1
+        );
+        restored.shutdown().await.unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let (_, body) = store::decode_file(&bytes, STORE_MAGIC, STORE_MAJOR).unwrap();
+        let root = Record::decode(body).unwrap();
+        assert!(root.optional::<u64>(3).unwrap().is_none());
+        assert_eq!(root.required::<Binary>(900).unwrap().0, vec![1, 2, 3]);
+    }
+
     #[tokio::test]
     async fn one_immutable_result_survives_intent_and_conflicting_commit() {
         let (_dir, store, record) = store().await;

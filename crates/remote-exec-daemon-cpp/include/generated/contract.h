@@ -11,7 +11,7 @@ namespace remote_exec {
 namespace contract {
 
 constexpr char kProtocolMagic[] = "REXIDTLV";
-constexpr std::uint16_t kProtocolMajor = 5;
+constexpr std::uint16_t kProtocolMajor = 6;
 constexpr std::uint16_t kMinProtocolMinor = 0;
 constexpr std::uint16_t kMaxProtocolMinor = 0;
 constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);
@@ -725,6 +725,7 @@ constexpr ErrorSpec kErrorSpecs[] = {
     {"FileOldStringAmbiguous", "file_old_string_ambiguous", ErrorKind::Conflict, false},
     {"FileReadFailed", "file_read_failed", ErrorKind::Internal, false},
     {"FileWriteFailed", "file_write_failed", ErrorKind::Internal, false},
+    {"TranscriptNotFound", "transcript_not_found", ErrorKind::NotFound, false},
     {"TranscriptExists", "transcript_exists", ErrorKind::Conflict, false},
     {"Internal", "internal_error", ErrorKind::Internal, false},
 };

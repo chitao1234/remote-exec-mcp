@@ -853,6 +853,8 @@ struct TargetInfoResponse {
 // Transcript streams accept ExecGap/GapInfo without a payload; the gap
 // advances this source coordinate and consumes no physical transcript bytes.
 struct TranscriptAck {
+    // Oldest logical byte still present after retention or rebuilding.
+    std::uint64_t earliest_offset{};
     // Durable logical offset.
     std::uint64_t through_offset{};
 };
@@ -866,20 +868,24 @@ struct TranscriptAppendHeader {
     std::uint64_t length{};
 };
 
-// Open or resume a transcript.
+// Archive access is explicit: recovery never invents an offset-zero file.
+enum class TranscriptOpenMode {
+    CreateNew,
+    Resume,
+    Continue,
+};
+
 struct TranscriptOpen {
-    // Public session identifier.
     std::string public_session_id{};
-    // Reject an existing archive, including an empty one. Reconnects resume
-    // with this unset after the initial creation was acknowledged.
-    bool create_new{};
+    TranscriptOpenMode mode{};
+    // Known logical end used only when continuing an absent archive.
+    std::uint64_t from_offset{};
 };
 
 // Seal archive data and the exact captured result without inventing an exit.
 struct TranscriptSeal {
     BrokerCompletion completion{};
     std::uint64_t captured_through{};
-    Optional<ExecCloseCause> close_cause{};
 };
 
 // Result of opening a transcript.
@@ -906,6 +912,7 @@ struct TranscriptRead {
 
 // Header for a read response. The payload follows the header.
 struct TranscriptReadResult {
+    std::uint64_t earliest_offset{};
     // First logical offset in the payload.
     std::uint64_t from_offset{};
     // Physical file offset of the payload, excluding retained logical gaps.
@@ -916,7 +923,9 @@ struct TranscriptReadResult {
     std::uint64_t total_bytes{};
 };
 
-struct TranscriptSealed {};
+struct TranscriptSealed {
+    std::uint64_t earliest_offset{};
+};
 
 // Destination acceptance.
 struct TransferAccept {

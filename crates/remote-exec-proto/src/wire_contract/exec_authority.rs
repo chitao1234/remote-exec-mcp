@@ -133,9 +133,9 @@ pub struct ExecStopped {}
 pub struct TranscriptSeal {
     pub completion: BrokerCompletion,
     pub captured_through: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub close_cause: Option<ExecCloseCause>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TranscriptSealed {}
+pub struct TranscriptSealed {
+    pub earliest_offset: u64,
+}

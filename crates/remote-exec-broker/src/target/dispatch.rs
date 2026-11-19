@@ -22,7 +22,8 @@ trait TargetBackendClient: Send + Sync {
     fn open_transcript_sink<'a>(
         &'a self,
         public_session_id: &'a str,
-        create_new: bool,
+        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
+        from_offset: u64,
     ) -> BoxFuture<
         'a,
         Result<
@@ -33,7 +34,7 @@ trait TargetBackendClient: Send + Sync {
             DaemonClientError,
         >,
     > {
-        let _ = (public_session_id, create_new);
+        let _ = (public_session_id, mode, from_offset);
         Box::pin(async { Ok(None) })
     }
 
@@ -97,7 +98,8 @@ impl TargetBackend {
     pub(crate) async fn open_transcript_sink(
         &self,
         public_session_id: &str,
-        create_new: bool,
+        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
+        from_offset: u64,
     ) -> Result<
         Option<(
             remote_exec_mux::MuxStream,
@@ -106,7 +108,7 @@ impl TargetBackend {
         DaemonClientError,
     > {
         self.client
-            .open_transcript_sink(public_session_id, create_new)
+            .open_transcript_sink(public_session_id, mode, from_offset)
             .await
     }
 
@@ -172,7 +174,8 @@ impl TargetBackendClient for DaemonClient {
     fn open_transcript_sink<'a>(
         &'a self,
         public_session_id: &'a str,
-        create_new: bool,
+        mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
+        from_offset: u64,
     ) -> BoxFuture<
         'a,
         Result<
@@ -186,7 +189,8 @@ impl TargetBackendClient for DaemonClient {
         Box::pin(DaemonClient::open_transcript_sink(
             self,
             public_session_id,
-            create_new,
+            mode,
+            from_offset,
         ))
     }
 

@@ -51,7 +51,7 @@ mod baseline_tests {
     use crate::id_tlv::store::Record;
 
     #[test]
-    fn broker_sessions_keep_field_ids_and_accept_pre_command_removal_bytes() {
+    fn broker_sessions_keep_field_ids_and_accept_obsolete_metadata() {
         use broker_sessions::*;
         let session = Session {
             session_id: "s".into(), target: "t".into(), daemon_id: "d".into(),
@@ -61,19 +61,20 @@ mod baseline_tests {
             endpoint_kind: EndpointKind::EmbeddedLocal, endpoint_daemon_id: None,
             persistent_fields: Record::default(),
         };
-        let root = Root {broker_id: "b".into(), sessions: vec![session], next_use_order: 1, persistent_fields: Record::default()};
-        let expected = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x20\x01\x1e\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
+        let root = Root {broker_id: "b".into(), sessions: vec![session], persistent_fields: Record::default()};
+        let expected = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x20\x01\x1e\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01";
         assert_eq!(root.encode_file(0).unwrap(), expected);
         let (minor, decoded) = Root::decode_file(expected).unwrap();
         assert_eq!(minor, 0);
         assert_eq!(decoded, root);
-        // The passive codec still preserves unknown field 6 from old bytes.
-        // Only the broker restore adapter owns discarding obsolete command text.
+        // The passive codec preserves the old command and sequence counter.
+        // Only the broker restore adapter discards obsolete runtime metadata.
         let legacy = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x06\x01c\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
         let (minor, decoded) = Root::decode_file(legacy).unwrap();
         assert_eq!(minor, 0);
         let mut preserved = root;
         preserved.sessions[0].persistent_fields.set(6, &"c".to_owned()).unwrap();
+        preserved.persistent_fields.set(3, &1u64).unwrap();
         assert_eq!(decoded, preserved);
         assert_eq!(decoded.encode_file(minor).unwrap(), legacy);
     }
@@ -82,31 +83,39 @@ mod baseline_tests {
     fn each_transcript_keeps_its_distinct_gap_encoding() {
         let rust = rust_transcript::Root {
             id: "s".into(), total_bytes: 9, earliest_offset: 0, seal: None,
-            created_at_ms: 5, last_touched_ms: 6,
             gaps: vec![rust_transcript::Gap { from_offset: 3, to_offset: 8,
                 reason: rust_transcript::GapReason::SinkOutage, persistent_fields: Record::default() }],
             persistent_fields: Record::default(),
         };
-        let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x05\x01\x05\x06\x01\x06\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
+        let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
         assert_eq!(rust.encode_file(0).unwrap(), rust_bytes);
         assert_eq!(rust_transcript::Root::decode_file(rust_bytes).unwrap().1, rust);
         let cpp = cpp_transcript::Root {
             id: "s".into(), total_bytes: 9, earliest_offset: 0, seal: None,
-            created_at_ms: 5, last_touched_ms: 6,
             gaps: vec![cpp_transcript::Gap { from_offset: 3, to_offset: 8,
                 reason: "gap".into(), persistent_fields: Record::default() }],
             persistent_fields: Record::default(),
         };
-        let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x05\x01\x05\x06\x01\x06\x07\x0d\x01\x0b\x01\x01\x03\x02\x01\x08\x03\x03gap";
+        let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0d\x01\x0b\x01\x01\x03\x02\x01\x08\x03\x03gap";
         assert_eq!(cpp.encode_file(0).unwrap(), cpp_bytes);
         assert_eq!(cpp_transcript::Root::decode_file(cpp_bytes).unwrap().1, cpp);
+
+        // Runtime adapters derive age from mtime, while passive codecs preserve
+        // unknown timestamp fields from the old layout without interpreting them.
+        let legacy = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x05\x01\x05\x06\x01\x06\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
+        let (minor, decoded) = rust_transcript::Root::decode_file(legacy).unwrap();
+        let mut preserved = rust;
+        preserved.persistent_fields.set(5, &5u64).unwrap();
+        preserved.persistent_fields.set(6, &6u64).unwrap();
+        assert_eq!(decoded, preserved);
+        assert_eq!(decoded.encode_file(minor).unwrap(), legacy);
     }
 
     #[test]
     fn borrowed_writers_retain_future_minor_root_gap_and_immutable_payload_bytes() {
         use crate::id_tlv::value::{self, Binary};
         use crate::wire_contract::{BrokerCompletion, ProcessExit, SourceOutcome, SourceTerminal, TranscriptSeal};
-        let seal = TranscriptSeal { captured_through: 9, close_cause: None,
+        let seal = TranscriptSeal { captured_through: 9,
             completion: BrokerCompletion::Captured(SourceTerminal {final_offset: 9,
                 outcome: SourceOutcome::Exited(ProcessExit::Code(0)), wall_time_ms: 1}) };
         let mut raw_seal = Record::decode(&value::encode(&seal, u16::MAX).unwrap()).unwrap();
@@ -122,13 +131,13 @@ mod baseline_tests {
             reason: rust_transcript::GapReason::SinkOutage, persistent_fields: gap_preserved};
         let gaps = [gap.as_ref()];
         let writer = rust_transcript::RootRef {id: &id, total_bytes: 9, earliest_offset: 0,
-            seal: Some(&seal), created_at_ms: 5, last_touched_ms: 6, gaps: &gaps, persistent_fields: &preserved};
+            seal: Some(&seal), gaps: &gaps, persistent_fields: &preserved};
         let bytes = writer.encode_file(7).unwrap();
         let (minor, decoded) = rust_transcript::Root::decode_file(&bytes).unwrap();
         assert_eq!(minor, 7);
         assert_eq!(decoded.persistent_fields.required::<Binary>(4).unwrap().0, raw_seal);
         assert_eq!(decoded.gaps[0].persistent_fields.required::<Binary>(101).unwrap().0, vec![2, 253, 1]);
-        for known in [1, 2, 3, 5, 6, 7] { assert!(decoded.persistent_fields.optional::<Binary>(known).unwrap().is_none()); }
+        for known in [1, 2, 3, 7] { assert!(decoded.persistent_fields.optional::<Binary>(known).unwrap().is_none()); }
         assert_eq!(decoded.encode_file(minor).unwrap(), bytes);
     }
 }

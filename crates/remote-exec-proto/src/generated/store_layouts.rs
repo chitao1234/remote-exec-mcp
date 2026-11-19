@@ -189,7 +189,6 @@ pub mod broker_sessions {
     pub struct Root {
         pub broker_id: String,
         pub sessions: Vec<Session>,
-        pub next_use_order: u64,
         /// Unknown fields and immutable raw payloads only; never a copy of the complete known record.
         pub persistent_fields: Record,
     }
@@ -197,15 +196,13 @@ pub mod broker_sessions {
     pub struct RootRef<'a> {
         pub broker_id: &'a String,
         pub sessions: &'a [SessionRef<'a>],
-        pub next_use_order: u64,
         pub persistent_fields: &'a Record,
     }
     impl Root {
-        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3];
+        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2];
         pub const RAW_FIELDS: &'static [u32] = &[];
         pub const BROKER_ID: u32 = 1;
         pub const SESSIONS: u32 = 2;
-        pub const NEXT_USE_ORDER: u32 = 3;
         pub fn decode(bytes: &[u8]) -> io::Result<Self> {
             let fields = Record::decode(bytes)?;
             let sessions = fields
@@ -216,7 +213,6 @@ pub mod broker_sessions {
             let mut value = Self {
                 broker_id: fields.required(1)?,
                 sessions,
-                next_use_order: fields.required(3)?,
                 persistent_fields: fields,
             };
             for id in Self::KNOWN_FIELDS {
@@ -230,7 +226,6 @@ pub mod broker_sessions {
             RootRef {
                 broker_id: &self.broker_id,
                 sessions,
-                next_use_order: self.next_use_order,
                 persistent_fields: &self.persistent_fields,
             }
         }
@@ -260,7 +255,6 @@ pub mod broker_sessions {
                 .map(|value| value.encode().map(Binary))
                 .collect::<io::Result<Vec<_>>>()?;
             fields.set_raw(2, value::encode(&sessions, 0).map_err(io::Error::other)?);
-            fields.set(3, &self.next_use_order)?;
             fields.encode()
         }
         pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
@@ -338,8 +332,6 @@ pub mod cpp_transcript {
         pub total_bytes: u64,
         pub earliest_offset: u64,
         pub seal: Option<crate::wire_contract::TranscriptSeal>,
-        pub created_at_ms: u64,
-        pub last_touched_ms: u64,
         pub gaps: Vec<Gap>,
         /// Unknown fields and immutable raw payloads only; never a copy of the complete known record.
         pub persistent_fields: Record,
@@ -350,20 +342,16 @@ pub mod cpp_transcript {
         pub total_bytes: u64,
         pub earliest_offset: u64,
         pub seal: Option<&'a crate::wire_contract::TranscriptSeal>,
-        pub created_at_ms: u64,
-        pub last_touched_ms: u64,
         pub gaps: &'a [GapRef<'a>],
         pub persistent_fields: &'a Record,
     }
     impl Root {
-        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 5, 6, 7];
+        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 7];
         pub const RAW_FIELDS: &'static [u32] = &[4];
         pub const ID: u32 = 1;
         pub const TOTAL_BYTES: u32 = 2;
         pub const EARLIEST_OFFSET: u32 = 3;
         pub const SEAL: u32 = 4;
-        pub const CREATED_AT_MS: u32 = 5;
-        pub const LAST_TOUCHED_MS: u32 = 6;
         pub const GAPS: u32 = 7;
         pub fn decode(bytes: &[u8]) -> io::Result<Self> {
             let fields = Record::decode(bytes)?;
@@ -377,8 +365,6 @@ pub mod cpp_transcript {
                 total_bytes: fields.required(2)?,
                 earliest_offset: fields.required(3)?,
                 seal: fields.optional(4)?,
-                created_at_ms: fields.required(5)?,
-                last_touched_ms: fields.required(6)?,
                 gaps,
                 persistent_fields: fields,
             };
@@ -395,8 +381,6 @@ pub mod cpp_transcript {
                 total_bytes: self.total_bytes,
                 earliest_offset: self.earliest_offset,
                 seal: self.seal.as_ref(),
-                created_at_ms: self.created_at_ms,
-                last_touched_ms: self.last_touched_ms,
                 gaps,
                 persistent_fields: &self.persistent_fields,
             }
@@ -434,8 +418,6 @@ pub mod cpp_transcript {
                 }
                 fields.remove(4);
             }
-            fields.set(5, &self.created_at_ms)?;
-            fields.set(6, &self.last_touched_ms)?;
             let gaps = self
                 .gaps
                 .iter()
@@ -543,8 +525,6 @@ pub mod rust_transcript {
         pub total_bytes: u64,
         pub earliest_offset: u64,
         pub seal: Option<crate::wire_contract::TranscriptSeal>,
-        pub created_at_ms: u64,
-        pub last_touched_ms: u64,
         pub gaps: Vec<Gap>,
         /// Unknown fields and immutable raw payloads only; never a copy of the complete known record.
         pub persistent_fields: Record,
@@ -555,20 +535,16 @@ pub mod rust_transcript {
         pub total_bytes: u64,
         pub earliest_offset: u64,
         pub seal: Option<&'a crate::wire_contract::TranscriptSeal>,
-        pub created_at_ms: u64,
-        pub last_touched_ms: u64,
         pub gaps: &'a [GapRef<'a>],
         pub persistent_fields: &'a Record,
     }
     impl Root {
-        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 5, 6, 7];
+        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 7];
         pub const RAW_FIELDS: &'static [u32] = &[4];
         pub const ID: u32 = 1;
         pub const TOTAL_BYTES: u32 = 2;
         pub const EARLIEST_OFFSET: u32 = 3;
         pub const SEAL: u32 = 4;
-        pub const CREATED_AT_MS: u32 = 5;
-        pub const LAST_TOUCHED_MS: u32 = 6;
         pub const GAPS: u32 = 7;
         pub fn decode(bytes: &[u8]) -> io::Result<Self> {
             let fields = Record::decode(bytes)?;
@@ -582,8 +558,6 @@ pub mod rust_transcript {
                 total_bytes: fields.required(2)?,
                 earliest_offset: fields.required(3)?,
                 seal: fields.optional(4)?,
-                created_at_ms: fields.required(5)?,
-                last_touched_ms: fields.required(6)?,
                 gaps,
                 persistent_fields: fields,
             };
@@ -600,8 +574,6 @@ pub mod rust_transcript {
                 total_bytes: self.total_bytes,
                 earliest_offset: self.earliest_offset,
                 seal: self.seal.as_ref(),
-                created_at_ms: self.created_at_ms,
-                last_touched_ms: self.last_touched_ms,
                 gaps,
                 persistent_fields: &self.persistent_fields,
             }
@@ -639,8 +611,6 @@ pub mod rust_transcript {
                 }
                 fields.remove(4);
             }
-            fields.set(5, &self.created_at_ms)?;
-            fields.set(6, &self.last_touched_ms)?;
             let gaps = self
                 .gaps
                 .iter()
@@ -723,7 +693,7 @@ mod baseline_tests {
     use crate::id_tlv::store::Record;
 
     #[test]
-    fn broker_sessions_keep_field_ids_and_accept_pre_command_removal_bytes() {
+    fn broker_sessions_keep_field_ids_and_accept_obsolete_metadata() {
         use broker_sessions::*;
         let session = Session {
             session_id: "s".into(),
@@ -744,16 +714,15 @@ mod baseline_tests {
         let root = Root {
             broker_id: "b".into(),
             sessions: vec![session],
-            next_use_order: 1,
             persistent_fields: Record::default(),
         };
-        let expected = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x20\x01\x1e\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
+        let expected = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x20\x01\x1e\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01";
         assert_eq!(root.encode_file(0).unwrap(), expected);
         let (minor, decoded) = Root::decode_file(expected).unwrap();
         assert_eq!(minor, 0);
         assert_eq!(decoded, root);
-        // The passive codec still preserves unknown field 6 from old bytes.
-        // Only the broker restore adapter owns discarding obsolete command text.
+        // The passive codec preserves the old command and sequence counter.
+        // Only the broker restore adapter discards obsolete runtime metadata.
         let legacy = b"REXSESS\0\x01\0\0\0\x01\x01b\x02\x23\x01\x21\x01\x01s\x02\x01t\x03\x01d\x04\x01p\x05\x01i\x06\x01c\x07\x01\0\x09\x01\x01\x0a\x01\0\x0c\x01\x01\x0d\x01\x01\x03\x01\x01";
         let (minor, decoded) = Root::decode_file(legacy).unwrap();
         assert_eq!(minor, 0);
@@ -762,6 +731,7 @@ mod baseline_tests {
             .persistent_fields
             .set(6, &"c".to_owned())
             .unwrap();
+        preserved.persistent_fields.set(3, &1u64).unwrap();
         assert_eq!(decoded, preserved);
         assert_eq!(decoded.encode_file(minor).unwrap(), legacy);
     }
@@ -773,8 +743,6 @@ mod baseline_tests {
             total_bytes: 9,
             earliest_offset: 0,
             seal: None,
-            created_at_ms: 5,
-            last_touched_ms: 6,
             gaps: vec![rust_transcript::Gap {
                 from_offset: 3,
                 to_offset: 8,
@@ -783,7 +751,7 @@ mod baseline_tests {
             }],
             persistent_fields: Record::default(),
         };
-        let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x05\x01\x05\x06\x01\x06\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
+        let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
         assert_eq!(rust.encode_file(0).unwrap(), rust_bytes);
         assert_eq!(
             rust_transcript::Root::decode_file(rust_bytes).unwrap().1,
@@ -794,8 +762,6 @@ mod baseline_tests {
             total_bytes: 9,
             earliest_offset: 0,
             seal: None,
-            created_at_ms: 5,
-            last_touched_ms: 6,
             gaps: vec![cpp_transcript::Gap {
                 from_offset: 3,
                 to_offset: 8,
@@ -804,9 +770,19 @@ mod baseline_tests {
             }],
             persistent_fields: Record::default(),
         };
-        let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x05\x01\x05\x06\x01\x06\x07\x0d\x01\x0b\x01\x01\x03\x02\x01\x08\x03\x03gap";
+        let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0d\x01\x0b\x01\x01\x03\x02\x01\x08\x03\x03gap";
         assert_eq!(cpp.encode_file(0).unwrap(), cpp_bytes);
         assert_eq!(cpp_transcript::Root::decode_file(cpp_bytes).unwrap().1, cpp);
+
+        // Runtime adapters derive age from mtime, while passive codecs preserve
+        // unknown timestamp fields from the old layout without interpreting them.
+        let legacy = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x05\x01\x05\x06\x01\x06\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
+        let (minor, decoded) = rust_transcript::Root::decode_file(legacy).unwrap();
+        let mut preserved = rust;
+        preserved.persistent_fields.set(5, &5u64).unwrap();
+        preserved.persistent_fields.set(6, &6u64).unwrap();
+        assert_eq!(decoded, preserved);
+        assert_eq!(decoded.encode_file(minor).unwrap(), legacy);
     }
 
     #[test]
@@ -817,7 +793,6 @@ mod baseline_tests {
         };
         let seal = TranscriptSeal {
             captured_through: 9,
-            close_cause: None,
             completion: BrokerCompletion::Captured(SourceTerminal {
                 final_offset: 9,
                 outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
@@ -845,8 +820,6 @@ mod baseline_tests {
             total_bytes: 9,
             earliest_offset: 0,
             seal: Some(&seal),
-            created_at_ms: 5,
-            last_touched_ms: 6,
             gaps: &gaps,
             persistent_fields: &preserved,
         };
@@ -865,7 +838,7 @@ mod baseline_tests {
                 .0,
             vec![2, 253, 1]
         );
-        for known in [1, 2, 3, 5, 6, 7] {
+        for known in [1, 2, 3, 7] {
             assert!(
                 decoded
                     .persistent_fields

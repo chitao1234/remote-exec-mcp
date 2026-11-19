@@ -9,8 +9,8 @@ use remote_exec_proto::generated::store_layouts::rust_transcript as layout;
 use remote_exec_proto::id_tlv::store::{self, Record};
 use remote_exec_proto::wire_contract::{BrokerCompletion, SourceOutcome, TranscriptSeal};
 
-// Rust-private archive metadata uses Unix timestamps; C++ has a distinct magic
-// because its retained timestamps and filesystem representation differ.
+// Rust and C++ use separate private layouts. Retention age is recovered from
+// filesystem mtimes rather than a second persisted clock.
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -104,6 +104,7 @@ pub struct TranscriptRotation {
 #[derive(Debug)]
 pub struct TranscriptAppendResult {
     pub through_offset: u64,
+    pub earliest_offset: u64,
     pub rotations: Vec<TranscriptRotation>,
 }
 
@@ -114,7 +115,6 @@ struct Entry {
     total_bytes: u64,
     earliest_offset: u64,
     seal: Option<TranscriptSeal>,
-    created_at_ms: u64,
     last_touched_ms: u64,
     gaps: Vec<TranscriptGap>,
     schema_minor: u16,
@@ -136,10 +136,6 @@ enum TranscriptOutput {
 }
 
 impl TranscriptOutput {
-    fn failed(&self) -> bool {
-        matches!(self, Self::Failed(..))
-    }
-
     async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         let result = match self {
             Self::Open(file) => match file.write_all(bytes).await {
@@ -222,14 +218,14 @@ impl Archive {
             },
             Relaxed,
         );
-        self.inactive
-            .store(entry.removed || retention_ready(entry), Relaxed);
+        self.inactive.store(retention_ready(entry), Relaxed);
     }
 }
 
 /// One contiguous retained payload range in source logical coordinates.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptReadChunk {
+    pub earliest_offset: u64,
     pub from_offset: u64,
     pub file_offset: u64,
     pub total_bytes: u64,
@@ -397,9 +393,9 @@ impl TranscriptStore {
         }
     }
 
-    async fn archive(&self, id: &str, create_new: bool) -> std::io::Result<Arc<Archive>> {
+    async fn archive(&self, id: &str, initial_offset: u64) -> std::io::Result<Arc<Archive>> {
         let mut entries = self.root.entries.lock().await;
-        if create_new && entries.contains_key(&self.key(id)) {
+        if entries.contains_key(&self.key(id)) {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
         Ok(entries
@@ -413,10 +409,9 @@ impl TranscriptStore {
                     Entry {
                         id: id.to_string(),
                         path: self.directory().join(format!("{id}.log")),
-                        total_bytes: 0,
-                        earliest_offset: 0,
+                        total_bytes: initial_offset,
+                        earliest_offset: initial_offset,
                         seal: None,
-                        created_at_ms: now,
                         last_touched_ms: now,
                         gaps: Vec::new(),
                         schema_minor: layout::CURRENT_MINOR,
@@ -437,7 +432,6 @@ impl TranscriptStore {
         &self,
         archive: Arc<Archive>,
         mut entry: tokio::sync::OwnedMutexGuard<Entry>,
-        create_new: bool,
     ) -> std::io::Result<tokio::sync::OwnedMutexGuard<Entry>> {
         if entry.removed {
             return Err(std::io::Error::new(
@@ -449,8 +443,6 @@ impl TranscriptStore {
         if entry.output.is_none() && entry.seal.is_none() {
             tokio::fs::create_dir_all(entry.path.parent().expect("broker directory")).await?;
             let file = tokio::fs::OpenOptions::new()
-                .create(!create_new)
-                .create_new(create_new)
                 .read(true)
                 .append(true)
                 .open(&entry.path)
@@ -462,9 +454,6 @@ impl TranscriptStore {
                 ));
             }
             entry.output = Some(TranscriptOutput::Open(file));
-            if entry.total_bytes == 0 && entry.gaps.is_empty() {
-                entry.checkpoint_pending = true;
-            }
         }
         if entry.checkpoint_pending {
             entry = self.checkpoint_owned(archive, entry, None).await?;
@@ -472,29 +461,73 @@ impl TranscriptStore {
         Ok(entry)
     }
 
+    /// Recovery never creates a new offset-zero archive.
     pub async fn open_session(&self, id: &str) -> std::io::Result<TranscriptOpenResult> {
         validate_session_id(id)?;
-        let archive = self.archive(id, false).await?;
-        let mut entry = archive.operation.clone().lock_owned().await;
-        entry.last_touched_ms = now_ms();
-        entry.checkpoint_pending = true;
-        let entry = self.ensure_open(archive, entry, false).await?;
+        let archive = self.find(id).await?;
+        let entry = archive.operation.clone().lock_owned().await;
+        if entry.removed {
+            return Err(std::io::ErrorKind::NotFound.into());
+        }
+        let entry = self
+            .ensure_open(archive, entry)
+            .await
+            .map_err(missing_payload)?;
+        // A missing half-pair is damage, not expiration. In particular, do not
+        // rebuild at zero merely because an external unlink removed a payload.
+        for path in [&entry.path, &record_metadata_path(&entry.path)] {
+            tokio::fs::metadata(path).await.map_err(missing_payload)?;
+        }
         Ok(open_result(&entry))
     }
 
-    /// Reserve an unused name before a process is created. Recovery uses
-    /// open_session; it must never make an existing archive a new command.
     pub async fn create_session(&self, id: &str) -> std::io::Result<TranscriptOpenResult> {
+        self.create_at(id, 0).await
+    }
+
+    async fn create_at(
+        &self,
+        id: &str,
+        initial_offset: u64,
+    ) -> std::io::Result<TranscriptOpenResult> {
         validate_session_id(id)?;
         let path = self.directory().join(format!("{id}.log"));
         if tokio::fs::try_exists(&record_metadata_path(&path)).await? {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
-        let archive = self.archive(id, true).await?;
+        let archive = self.archive(id, initial_offset).await?;
         let entry = archive.operation.clone().lock_owned().await;
-        match self.ensure_open(archive.clone(), entry, true).await {
-            Ok(entry) => Ok(open_result(&entry)),
+        let owner = archive.clone();
+        // File creation and its initial checkpoint have one operation owner,
+        // even if a caller stops waiting while the filesystem work is running.
+        let (entry, result) = tokio::task::spawn_blocking(move || {
+            let mut entry = entry;
+            let result = (|| {
+                let file = loop {
+                    std::fs::create_dir_all(entry.path.parent().expect("broker directory"))?;
+                    match std::fs::OpenOptions::new()
+                        .create_new(true)
+                        .read(true)
+                        .append(true)
+                        .open(&entry.path)
+                    {
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        result => break result?,
+                    }
+                };
+                entry.output = Some(TranscriptOutput::Open(tokio::fs::File::from_std(file)));
+                entry.checkpoint_pending = true;
+                checkpoint_entry(&mut entry)
+            })();
+            owner.publish(&entry);
+            (entry, result)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        match result {
+            Ok(()) => Ok(open_result(&entry)),
             Err(error) => {
+                drop(entry);
                 if error.kind() == std::io::ErrorKind::AlreadyExists {
                     self.remove_from_catalog(&self.key(id), &archive).await;
                 }
@@ -503,18 +536,90 @@ impl TranscriptStore {
         }
     }
 
+    /// A known session may continue after retention removed its old archive.
+    /// Only an entirely absent archive is rebuilt; a partial pair is corruption.
+    pub async fn continue_session(
+        &self,
+        id: &str,
+        from_offset: u64,
+    ) -> std::io::Result<TranscriptOpenResult> {
+        let (_, entry) = self.continue_owned(id, from_offset).await?;
+        for path in [&entry.path, &record_metadata_path(&entry.path)] {
+            tokio::fs::metadata(path).await.map_err(missing_payload)?;
+        }
+        Ok(open_result(&entry))
+    }
+
+    async fn continue_owned(
+        &self,
+        id: &str,
+        from_offset: u64,
+    ) -> std::io::Result<(Arc<Archive>, tokio::sync::OwnedMutexGuard<Entry>)> {
+        validate_session_id(id)?;
+        loop {
+            let archive = match self.find(id).await {
+                Ok(archive) => archive,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    match self.create_at(id, from_offset).await {
+                        Ok(_) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                            if self.find(id).await.is_err() {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "transcript files exist without a catalog entry",
+                                ));
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let entry = archive.operation.clone().lock_owned().await;
+            if entry.removed {
+                drop(entry);
+                self.remove_from_catalog(&self.key(id), &archive).await;
+                continue;
+            }
+            let entry = self
+                .ensure_open(archive.clone(), entry)
+                .await
+                .map_err(missing_payload)?;
+            return Ok((archive, entry));
+        }
+    }
+
+    /// Startup failures can remove their unpublished empty reservation. This
+    /// never deletes output or a result which another accepted operation saved.
+    pub async fn discard_empty(&self, id: &str) -> std::io::Result<()> {
+        let archive = match self.find(id).await {
+            Ok(archive) => archive,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let entry = archive.operation.clone().lock_owned().await;
+        let entry = self.recover_pending_append(archive.clone(), entry).await?;
+        if entry.total_bytes != entry.earliest_offset || entry.seal.is_some() {
+            return Ok(());
+        }
+        let entry = self.remove_owned(archive.clone(), entry).await?;
+        drop(entry);
+        self.remove_from_catalog(&self.key(id), &archive).await;
+        Ok(())
+    }
+
     pub async fn append(
         &self,
         id: &str,
         from_offset: u64,
         bytes: &[u8],
     ) -> std::io::Result<TranscriptAppendResult> {
-        let archive = self.archive(id, false).await?;
+        let (archive, mut entry) = self.continue_owned(id, from_offset).await?;
         let mut rotations = Vec::new();
         let through_offset;
+        let earliest_offset;
         {
-            let entry = archive.operation.clone().lock_owned().await;
-            let mut entry = self.ensure_open(archive.clone(), entry, false).await?;
             if entry.seal.is_some() {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
@@ -564,10 +669,13 @@ impl TranscriptStore {
             }
             archive.publish(&entry);
             through_offset = entry.total_bytes;
+            earliest_offset = entry.earliest_offset;
         }
+        drop(entry);
         rotations.extend(self.maintain_if_due().await?);
         Ok(TranscriptAppendResult {
             through_offset,
+            earliest_offset,
             rotations,
         })
     }
@@ -639,7 +747,9 @@ impl TranscriptStore {
             .map_or(entry.total_bytes, |gap| gap.from_offset);
         let available = end.saturating_sub(from).min(max_bytes as u64) as usize;
         let file_offset = physical_offset(&entry, from);
-        let mut file = tokio::fs::File::open(&entry.path).await?;
+        let mut file = tokio::fs::File::open(&entry.path)
+            .await
+            .map_err(missing_payload)?;
         file.seek(std::io::SeekFrom::Start(file_offset)).await?;
         let mut bytes = Vec::with_capacity(available);
         let mut selected = file.take(available as u64);
@@ -649,6 +759,7 @@ impl TranscriptStore {
             }
         }
         Ok(TranscriptReadChunk {
+            earliest_offset: entry.earliest_offset,
             from_offset: from,
             file_offset,
             total_bytes: entry.total_bytes,
@@ -662,13 +773,8 @@ impl TranscriptStore {
         from_offset: u64,
         to_offset: u64,
         reason: TranscriptGapReason,
-    ) -> std::io::Result<()> {
-        let archive = self.find(id).await?;
-        let mut entry = archive.operation.clone().lock_owned().await;
-        entry = self.recover_pending_append(archive.clone(), entry).await?;
-        if entry.checkpoint_pending {
-            entry = self.checkpoint_owned(archive.clone(), entry, None).await?;
-        }
+    ) -> std::io::Result<TranscriptOpenResult> {
+        let (archive, mut entry) = self.continue_owned(id, from_offset).await?;
         if entry.removed || entry.seal.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -706,7 +812,7 @@ impl TranscriptStore {
         // A gap changes logical/physical mapping and must precede its ACK.
         self.checkpoint_owned(archive, entry, None)
             .await
-            .map(|_| ())
+            .map(|entry| open_result(&entry))
     }
 
     pub async fn offsets(&self, id: &str) -> std::io::Result<(u64, u64)> {
@@ -722,19 +828,12 @@ impl TranscriptStore {
         Ok((entry.earliest_offset, entry.total_bytes))
     }
 
-    pub async fn seal(&self, id: &str, seal: &TranscriptSeal) -> std::io::Result<()> {
-        let archive = self.find(id).await?;
-        let mut entry = archive.operation.clone().lock_owned().await;
-        entry = self.recover_pending_append(archive.clone(), entry).await?;
-        if entry.removed {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                "transcript was removed",
-            ));
-        }
-        if entry.checkpoint_pending {
-            entry = self.checkpoint_owned(archive.clone(), entry, None).await?;
-        }
+    pub async fn seal(
+        &self,
+        id: &str,
+        seal: &TranscriptSeal,
+    ) -> std::io::Result<TranscriptOpenResult> {
+        let (archive, mut entry) = self.continue_owned(id, seal.captured_through).await?;
         if let Some(existing) = &entry.seal {
             if existing != seal {
                 return Err(std::io::Error::new(
@@ -742,7 +841,7 @@ impl TranscriptStore {
                     "transcript already has a different completion",
                 ));
             }
-            return Ok(());
+            return Ok(open_result(&entry));
         }
         if seal.captured_through != entry.total_bytes {
             return Err(std::io::Error::new(
@@ -768,7 +867,7 @@ impl TranscriptStore {
         entry.last_touched_ms = now_ms();
         self.checkpoint_owned(archive, entry, Some(seal.clone()))
             .await
-            .map(|_| ())
+            .map(|entry| open_result(&entry))
     }
 
     pub async fn entries(&self) -> Vec<TranscriptOpenResult> {
@@ -889,7 +988,6 @@ impl TranscriptStore {
                 .iter()
                 .filter(|(id, archive)| {
                     !failed.contains(id)
-                        && archive.inactive.load(Relaxed)
                         && (archive.touched.load(Relaxed) == 0
                             || now.saturating_sub(archive.touched.load(Relaxed)) > ttl)
                 })
@@ -922,15 +1020,11 @@ impl TranscriptStore {
                     }
                     continue;
                 }
-                // Selection is only a projection. Recheck under the owner lock.
-                if !retention_ready(&entry) {
-                    archive.publish(&entry);
-                    continue;
-                }
                 let expired_now = now_ms().saturating_sub(entry.last_touched_ms) > ttl;
                 if !expired_now
-                    && total <= self.root.config.total_bytes
-                    && archives.len() <= self.root.config.max_entries
+                    && (!retention_ready(&entry)
+                        || (total <= self.root.config.total_bytes
+                            && archives.len() <= self.root.config.max_entries))
                 {
                     failed.insert(id.clone());
                     continue;
@@ -1057,7 +1151,7 @@ impl TranscriptStore {
             if entry.removed {
                 continue;
             }
-            if retention_ready(&entry) {
+            if entry.seal.is_some() {
                 let freed_bytes = retained_bytes(&entry);
                 let entry = self.remove_owned(archive.clone(), entry).await?;
                 drop(entry);
@@ -1115,11 +1209,12 @@ impl TranscriptStore {
         archive: Arc<Archive>,
         mut entry: tokio::sync::OwnedMutexGuard<Entry>,
     ) -> std::io::Result<tokio::sync::OwnedMutexGuard<Entry>> {
+        let remove_owner_directory = self.root.single_broker.is_none();
         let (entry, result) = tokio::task::spawn_blocking(move || {
             if matches!(entry.output, Some(TranscriptOutput::Open(_))) {
                 entry.output.take();
             }
-            let result = remove_entry_files(&entry);
+            let result = remove_entry_files(&entry, remove_owner_directory);
             if result.is_ok() {
                 entry.removed = true;
             }
@@ -1149,6 +1244,10 @@ impl TranscriptStore {
         broker_dir: &Path,
         broker_id: &str,
     ) -> std::io::Result<()> {
+        let cleanup_dir = broker_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || cleanup_unpublished_files(&cleanup_dir))
+            .await
+            .map_err(std::io::Error::other)??;
         let mut dir = tokio::fs::read_dir(broker_dir).await?;
         while let Some(file) = dir.next_entry().await? {
             let path = file.path();
@@ -1189,7 +1288,10 @@ impl TranscriptStore {
                 for gap in &mut entry.gaps {
                     gap.from_offset = gap.from_offset.max(entry.earliest_offset);
                 }
-                let metadata = tokio::fs::metadata(&entry.path).await?;
+                let metadata = tokio::fs::metadata(&entry.path)
+                    .await
+                    .map_err(missing_payload)?;
+                let modified = file.metadata().await?.modified()?.max(metadata.modified()?);
                 let saved = retained_bytes(&entry);
                 let mut actual = metadata.len();
                 if entry.seal.is_none() && actual > saved {
@@ -1220,13 +1322,11 @@ impl TranscriptStore {
                                 "transcript offset overflow",
                             )
                         })?;
-                if let Ok(modified) = metadata.modified() {
-                    if let Ok(time) = modified.duration_since(UNIX_EPOCH) {
-                        entry.last_touched_ms = entry
-                            .last_touched_ms
-                            .max(time.as_millis().min(u64::MAX as u128) as u64);
-                    }
-                }
+                entry.last_touched_ms = modified
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64;
                 self.root.entries.lock().await.insert(
                     TranscriptKey {
                         broker_id: broker_id.to_string(),
@@ -1262,6 +1362,9 @@ impl TranscriptStore {
                     ),
                 ));
             }
+        }
+        if self.root.single_broker.is_none() {
+            let _ = tokio::fs::remove_dir(broker_dir).await;
         }
         Ok(())
     }
@@ -1323,11 +1426,7 @@ impl TranscriptStore {
     }
 }
 
-fn retention_ready(entry: &Entry) -> bool {
-    entry.seal.is_some() || entry.output.as_ref().is_some_and(TranscriptOutput::failed)
-}
-
-fn remove_entry_files(entry: &Entry) -> std::io::Result<()> {
+fn remove_entry_files(entry: &Entry, remove_owner_directory: bool) -> std::io::Result<()> {
     let metadata = record_metadata_path(&entry.path);
     for path in [
         &entry.path,
@@ -1341,7 +1440,58 @@ fn remove_entry_files(entry: &Entry) -> std::io::Result<()> {
             Err(error) => return Err(error),
         }
     }
+    // A shared daemon root may see many broker identities over its lifetime.
+    // Remove an empty owner directory, but never the dedicated store root.
+    if remove_owner_directory {
+        let _ = std::fs::remove_dir(entry.path.parent().expect("broker directory"));
+    }
     Ok(())
+}
+
+fn cleanup_unpublished_files(directory: &Path) -> std::io::Result<()> {
+    for item in std::fs::read_dir(directory)? {
+        let item = item?;
+        if !item.file_type()?.is_file() {
+            continue;
+        }
+        let name = item.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if let Some(id) = name
+            .strip_suffix(".log.tmp")
+            .or_else(|| name.strip_suffix(".tlv.tmp"))
+        {
+            if validate_session_id(id).is_ok() {
+                std::fs::remove_file(item.path())?;
+            }
+        } else if let Some(id) = name.strip_suffix(".log") {
+            if validate_session_id(id).is_ok()
+                && !directory.join(format!("{id}.tlv")).try_exists()?
+                && item.metadata()?.len() == 0
+            {
+                // No append can be accepted before the initial checkpoint. A
+                // nonempty orphan is never classified as an unused reservation.
+                std::fs::remove_file(item.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn retention_ready(entry: &Entry) -> bool {
+    entry.seal.is_some() || matches!(entry.output, Some(TranscriptOutput::Failed(..)))
+}
+
+fn missing_payload(error: std::io::Error) -> std::io::Error {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "transcript metadata or payload is missing",
+        )
+    } else {
+        error
+    }
 }
 
 fn recover_append_tail(entry: &mut Entry, end: u64) -> std::io::Result<()> {
@@ -1420,15 +1570,15 @@ fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
         total_bytes: entry.total_bytes,
         earliest_offset: entry.earliest_offset,
         seal: entry.seal.as_ref(),
-        created_at_ms: entry.created_at_ms,
-        last_touched_ms: entry.last_touched_ms,
         gaps: &gaps,
         persistent_fields: &entry.persistent_fields,
     }
     .encode_file(entry.schema_minor)
 }
 fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
-    let (schema_minor, record) = layout::Root::decode_file(bytes)?;
+    let (schema_minor, mut record) = layout::Root::decode_file(bytes)?;
+    record.persistent_fields.remove(5);
+    record.persistent_fields.remove(6);
     if validate_session_id(&record.id).is_err() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1474,8 +1624,7 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
         total_bytes: record.total_bytes,
         earliest_offset: record.earliest_offset,
         seal: record.seal,
-        created_at_ms: record.created_at_ms,
-        last_touched_ms: record.last_touched_ms,
+        last_touched_ms: 0,
         gaps,
         schema_minor,
         persistent_fields: record.persistent_fields,
@@ -1827,7 +1976,7 @@ mod tests {
         {
             let shared = TranscriptStore::open(config.clone()).await.unwrap();
             let scoped = shared.for_broker("broker-a").unwrap();
-            scoped.open_session(id).await.unwrap();
+            scoped.create_session(id).await.unwrap();
             scoped.append(id, 0, b"saved").await.unwrap();
         }
         let directory = super::broker_directory(root.path(), "broker-a");
@@ -1916,6 +2065,188 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn resuming_missing_history_never_creates_an_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        for _ in 0..3 {
+            assert_eq!(
+                store.open_session("missing").await.unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+            assert!(store.read("missing", 0, 99).await.is_err());
+        }
+        assert!(store.entries().await.is_empty());
+        assert!(!super::broker_directory(root.path(), "").exists());
+        assert!(!super::metadata_path(root.path(), "missing").exists());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn discard_empty_releases_failed_start_reservations_but_preserves_saved_work() {
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = config(root.path());
+        limits.max_entries = 8;
+        let store = TranscriptStore::open(limits).await.unwrap();
+        let empty = store.create_session("empty").await.unwrap();
+        store.discard_empty("empty").await.unwrap();
+        store.discard_empty("empty").await.unwrap();
+        assert!(!empty.path.exists());
+        assert!(!super::metadata_path(root.path(), "empty").exists());
+        assert!(store.open_session("empty").await.is_err());
+        store.create_session("output").await.unwrap();
+        store.append("output", 0, b"saved").await.unwrap();
+        store.discard_empty("output").await.unwrap();
+        assert_eq!(store.read("output", 0, 99).await.unwrap(), b"saved");
+        store.create_session("gap").await.unwrap();
+        store
+            .record_gap("gap", 0, 100, TranscriptGapReason::SinkOutage)
+            .await
+            .unwrap();
+        store.discard_empty("gap").await.unwrap();
+        assert_eq!(store.offsets("gap").await.unwrap(), (0, 100));
+        store.create_session("sealed").await.unwrap();
+        store.seal("sealed", &completed_seal(0)).await.unwrap();
+        store.discard_empty("sealed").await.unwrap();
+        assert_eq!(
+            store.open_session("sealed").await.unwrap().seal,
+            Some(completed_seal(0))
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_ttl_uses_output_mtime_and_expires_abandoned_unsealed_archives() {
+        let root = tempfile::tempdir().unwrap();
+        let limits = config(root.path());
+        let (old, recent);
+        {
+            let store = TranscriptStore::open(limits.clone()).await.unwrap();
+            old = store.create_session("old").await.unwrap().path;
+            recent = store.create_session("recent").await.unwrap().path;
+            store.append("old", 0, b"old output").await.unwrap();
+            store.append("recent", 0, b"recent output").await.unwrap();
+        }
+        let expired = std::time::SystemTime::now() - limits.ttl - Duration::from_secs(60);
+        let times = std::fs::FileTimes::new().set_modified(expired);
+        for path in [
+            &old,
+            &old.with_extension("tlv"),
+            &recent.with_extension("tlv"),
+        ] {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+        }
+        let store = TranscriptStore::open(limits).await.unwrap();
+        assert!(store.open_session("old").await.is_err());
+        assert!(!old.exists() && !old.with_extension("tlv").exists());
+        assert_eq!(store.read("recent", 0, 99).await.unwrap(), b"recent output");
+        assert!(recent.exists());
+    }
+
+    #[tokio::test]
+    async fn expired_history_can_continue_at_known_offsets_for_gap_and_seal() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        for id in ["gap", "seal"] {
+            store.create_session(id).await.unwrap();
+            store.append(id, 0, b"old").await.unwrap();
+            let archive = store.find(id).await.unwrap();
+            let mut entry = archive.operation.lock().await;
+            entry.last_touched_ms = 0;
+            archive.publish(&entry);
+        }
+        assert_eq!(store.maintain().await.unwrap().len(), 2);
+        store
+            .record_gap("gap", 3, 100, TranscriptGapReason::SinkOutage)
+            .await
+            .unwrap();
+        store.append("gap", 100, b"tail").await.unwrap();
+        let chunk = store.read_chunk("gap", 0, 99).await.unwrap();
+        assert_eq!(
+            (chunk.from_offset, chunk.file_offset, chunk.total_bytes),
+            (100, 0, 104)
+        );
+        assert_eq!(chunk.bytes, b"tail");
+        store.seal("seal", &completed_seal(3)).await.unwrap();
+        let sealed = store.open_session("seal").await.unwrap();
+        assert_eq!((sealed.earliest_offset, sealed.received_offset), (3, 3));
+        assert_eq!(sealed.seal, Some(completed_seal(3)));
+        assert!(store.read("seal", 0, 99).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn startup_removes_empty_unpublished_files_and_abandoned_temporary_files() {
+        let root = tempfile::tempdir().unwrap();
+        let directory;
+        {
+            let store = TranscriptStore::open(config(root.path())).await.unwrap();
+            directory = store
+                .create_session("saved")
+                .await
+                .unwrap()
+                .path
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            store.append("saved", 0, b"retained").await.unwrap();
+        }
+        let orphan = directory.join("empty.log");
+        let data_temp = directory.join("saved.log.tmp");
+        let metadata_temp = directory.join("saved.tlv.tmp");
+        std::fs::write(&orphan, b"").unwrap();
+        std::fs::write(&data_temp, b"abandoned rewrite").unwrap();
+        std::fs::write(&metadata_temp, b"abandoned checkpoint").unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        assert!(!orphan.exists() && !data_temp.exists() && !metadata_temp.exists());
+        assert_eq!(store.read("saved", 0, 99).await.unwrap(), b"retained");
+        assert_eq!(store.entries().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn partial_or_corrupt_archives_are_errors_and_are_never_replaced() {
+        for damage in [
+            "missing-data",
+            "missing-metadata",
+            "corrupt-metadata",
+            "short-data",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path;
+            {
+                let store = TranscriptStore::open(config(root.path())).await.unwrap();
+                path = store.create_session("saved").await.unwrap().path;
+                store.append("saved", 0, b"retained").await.unwrap();
+                store.seal("saved", &completed_seal(8)).await.unwrap();
+            }
+            let metadata = path.with_extension("tlv");
+            match damage {
+                "missing-data" => std::fs::remove_file(&path).unwrap(),
+                "missing-metadata" => std::fs::remove_file(&metadata).unwrap(),
+                "corrupt-metadata" => std::fs::write(&metadata, b"invalid metadata").unwrap(),
+                "short-data" => std::fs::write(&path, b"short").unwrap(),
+                _ => unreachable!(),
+            }
+            let before_data = std::fs::read(&path).ok();
+            let before_metadata = std::fs::read(&metadata).ok();
+            for _ in 0..2 {
+                assert!(
+                    TranscriptStore::open(config(root.path())).await.is_err(),
+                    "damage={damage}"
+                );
+                assert_eq!(std::fs::read(&path).ok(), before_data, "damage={damage}");
+                assert_eq!(
+                    std::fs::read(&metadata).ok(),
+                    before_metadata,
+                    "damage={damage}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_store_root_has_one_lifetime_owner_but_scopes_share_it() {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
@@ -1946,10 +2277,10 @@ mod tests {
         .unwrap();
         let a = store.for_broker("a").unwrap();
         let b = store.for_broker("b").unwrap();
-        let done = a.open_session("same").await.unwrap();
+        let done = a.create_session("same").await.unwrap();
         a.append("same", 0, b"12345678").await.unwrap();
         a.seal("same", &completed_seal(8)).await.unwrap();
-        let active = b.open_session("same").await.unwrap();
+        let active = b.create_session("same").await.unwrap();
         b.append("same", 0, b"abcdefgh").await.unwrap();
         assert!(!done.path.exists());
         assert_eq!(std::fs::read(active.path).unwrap(), b"abcdefgh");
@@ -1975,8 +2306,8 @@ mod tests {
                 .unwrap();
             let a = store.for_broker("broker-a").unwrap();
             let b = store.for_broker("../broker-b").unwrap();
-            let a_path = a.open_session("same-session").await.unwrap().path;
-            let b_path = b.open_session("same-session").await.unwrap().path;
+            let a_path = a.create_session("same-session").await.unwrap().path;
+            let b_path = b.create_session("same-session").await.unwrap().path;
             assert_ne!(a_path, b_path);
             assert!(a_path.starts_with(root.path().join("@62726f6b65722d61")));
             assert!(b_path.starts_with(root.path()));
@@ -1999,13 +2330,13 @@ mod tests {
         let b = store.for_broker("../broker-b").unwrap();
         assert_eq!(a.owner_total.load(Relaxed), 12);
         assert_eq!(a.offsets("same-session").await.unwrap(), (0, 112));
-        a.open_session("second").await.unwrap();
+        a.create_session("second").await.unwrap();
         // Filesystem work can finish in one clock tick. Give this LRU fixture
         // an explicit older touch rather than relying on elapsed milliseconds.
         let older = a.find("same-session").await.unwrap();
         {
             let mut entry = older.operation.lock().await;
-            entry.last_touched_ms = 1;
+            entry.last_touched_ms = super::now_ms().saturating_sub(1000);
             older.publish(&entry);
         }
         // Both A files jointly cross the threshold: reclaim A's oldest prefix
@@ -2034,10 +2365,10 @@ mod tests {
         .unwrap()
         .for_broker("broker")
         .unwrap();
-        store.open_session("done").await.unwrap();
+        store.create_session("done").await.unwrap();
         store.append("done", 0, b"12345678").await.unwrap();
         store.seal("done", &completed_seal(8)).await.unwrap();
-        let active = store.open_session("active").await.unwrap();
+        let active = store.create_session("active").await.unwrap();
         store.append("active", 0, b"abcdefghij").await.unwrap();
         assert!(store.offsets("done").await.is_err());
         assert_eq!(std::fs::read(active.path).unwrap(), b"abcdefghij");
@@ -2060,7 +2391,7 @@ mod tests {
         .unwrap()
         .for_broker("broker")
         .unwrap();
-        let opened = store.open_session("large").await.unwrap();
+        let opened = store.create_session("large").await.unwrap();
         let result = store
             .append("large", 0, b"01234567890123456789")
             .await
@@ -2081,7 +2412,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
         let archive = TranscriptStore::open(config.clone()).await.unwrap();
-        archive.open_session("future").await.unwrap();
+        archive.create_session("future").await.unwrap();
         archive.append("future", 0, b"pre").await.unwrap();
         archive
             .record_gap("future", 3, 8, TranscriptGapReason::SinkOutage)
@@ -2140,7 +2471,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
         let archive = TranscriptStore::open(config.clone()).await.unwrap();
-        archive.open_session("major").await.unwrap();
+        archive.create_session("major").await.unwrap();
         let path = super::metadata_path(root.path(), "major");
         let mut bytes = std::fs::read(&path).unwrap();
         bytes[8..10].copy_from_slice(&2u16.to_le_bytes());
@@ -2177,7 +2508,6 @@ mod tests {
                 wall_time_ms: 1,
             }),
             captured_through: offset,
-            close_cause: None,
         }
     }
 
@@ -2197,7 +2527,7 @@ mod tests {
         id: &str,
         bytes: &[u8],
     ) -> super::TranscriptOpenResult {
-        let opened = store.open_session(id).await.unwrap();
+        let opened = store.create_session(id).await.unwrap();
         let readonly = tokio::fs::File::from_std(std::fs::File::open(&opened.path).unwrap());
         store.find(id).await.unwrap().operation.lock().await.output =
             Some(super::TranscriptOutput::Open(readonly));
@@ -2220,13 +2550,13 @@ mod tests {
         limits.max_entries = 1;
         limits.total_bytes = limits.per_session_bytes;
         let store = TranscriptStore::open(limits).await.unwrap();
-        let old = store.open_session("old").await.unwrap();
+        let old = store.create_session("old").await.unwrap();
         store.append("old", 0, b"old").await.unwrap();
         store.seal("old", &completed_seal(3)).await.unwrap();
         store.root.next_maintenance_ms.store(u64::MAX, Relaxed);
         assert!(store.maintain_if_due().await.unwrap().is_empty());
         assert!(old.path.exists());
-        store.open_session("active").await.unwrap();
+        store.create_session("active").await.unwrap();
         let rotations = store.maintain_if_due().await.unwrap();
         assert!(
             rotations
@@ -2248,7 +2578,7 @@ mod tests {
         let failed = failed_archive(&store, "failed", b"unsaved!").await;
         assert!(store.open_session("failed").await.unwrap().seal.is_none());
         assert!(store.append("failed", 8, b"still-failed").await.is_err());
-        let healthy = store.open_session("healthy").await.unwrap();
+        let healthy = store.create_session("healthy").await.unwrap();
         let rotations = store
             .append("healthy", 0, b"new-data")
             .await
@@ -2281,7 +2611,7 @@ mod tests {
         let failed = failed_archive(&store, "failed", b"unsaved!").await;
         std::fs::remove_file(&failed.path).unwrap();
         std::fs::create_dir(&failed.path).unwrap();
-        store.open_session("healthy").await.unwrap();
+        store.create_session("healthy").await.unwrap();
         assert!(
             store
                 .append("healthy", 0, b"new-data")
@@ -2318,11 +2648,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_archive_is_inactive_for_ttl_without_sealing_or_deleting_a_live_writer() {
+    async fn ttl_reclaims_both_failed_and_unsealed_output_then_allows_continuation() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
         let failed = failed_archive(&store, "failed", b"broken").await;
-        let live = store.open_session("live").await.unwrap();
+        let live = store.create_session("live").await.unwrap();
+        store.append("live", 0, b"old").await.unwrap();
         {
             for id in ["failed", "live"] {
                 let archive = store.find(id).await.unwrap();
@@ -2331,13 +2662,28 @@ mod tests {
                 archive.publish(&entry);
             }
         }
-        store.maintain().await.unwrap();
+        let removed = store.maintain().await.unwrap();
+        assert_eq!(removed.len(), 2);
         assert!(store.offsets("failed").await.is_err());
         assert!(!failed.path.exists());
-        assert!(live.path.exists());
-        assert!(store.open_session("live").await.unwrap().seal.is_none());
-        store.append("live", 0, b"usable").await.unwrap();
-        store.seal("live", &completed_seal(6)).await.unwrap();
+        assert!(!live.path.exists());
+        assert_eq!(
+            store.open_session("live").await.unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        let continued = store.append("live", 3, b"usable").await.unwrap();
+        assert_eq!(
+            (continued.earliest_offset, continued.through_offset),
+            (3, 9)
+        );
+        assert_eq!(store.open_session("live").await.unwrap().path, live.path);
+        let read = store.read_chunk("live", 0, 99).await.unwrap();
+        assert_eq!(
+            (read.from_offset, read.file_offset, read.total_bytes),
+            (3, 0, 9)
+        );
+        assert_eq!(read.bytes, b"usable");
+        store.seal("live", &completed_seal(9)).await.unwrap();
     }
 
     #[tokio::test]
@@ -2346,7 +2692,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
         let store = TranscriptStore::open(config.clone()).await.unwrap();
-        store.open_session("typed").await.unwrap();
+        store.create_session("typed").await.unwrap();
         store.append("typed", 0, b"pre").await.unwrap();
         let seal = TranscriptSeal {
             completion: BrokerCompletion::SourceLost(ExecSourceLost {
@@ -2365,12 +2711,11 @@ mod tests {
                 }),
             }),
             captured_through: 3,
-            close_cause: Some(ExecCloseCause::Abandoned),
         };
         store.seal("typed", &seal).await.unwrap();
         store.seal("typed", &seal).await.unwrap();
         let mut conflicting = seal.clone();
-        conflicting.close_cause = Some(ExecCloseCause::CapacityEvicted);
+        conflicting.captured_through = 1;
         assert!(store.seal("typed", &conflicting).await.is_err());
         assert!(store.append("typed", 3, b"more").await.is_err());
         assert!(
@@ -2393,7 +2738,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let config = config(root.path());
         let store = TranscriptStore::open(config.clone()).await.unwrap();
-        store.open_session("zero").await.unwrap();
+        store.create_session("zero").await.unwrap();
         assert!(store.seal("zero", &completed_seal(1)).await.is_err());
         assert!(store.open_session("zero").await.unwrap().seal.is_none());
         let seal = completed_seal(0);
@@ -2415,7 +2760,7 @@ mod tests {
     async fn failed_seal_persistence_cannot_publish_an_in_memory_completion() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("fault").await.unwrap();
+        store.create_session("fault").await.unwrap();
         let temporary = super::metadata_path(root.path(), "fault").with_extension("tlv.tmp");
         std::fs::create_dir(&temporary).unwrap();
         let seal = completed_seal(0);
@@ -2430,7 +2775,7 @@ mod tests {
     async fn seal_waits_for_pending_output_and_retains_a_real_deferred_write_error() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        let opened = store.open_session("output-fault").await.unwrap();
+        let opened = store.create_session("output-fault").await.unwrap();
         let readonly = tokio::fs::File::from_std(std::fs::File::open(&opened.path).unwrap());
         store
             .find("output-fault")
@@ -2456,7 +2801,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(std::fs::metadata(opened.path).unwrap().len(), 0);
-        let good = store.open_session("good").await.unwrap();
+        let good = store.create_session("good").await.unwrap();
         store.append("good", 0, b"written").await.unwrap();
         store.seal("good", &completed_seal(7)).await.unwrap();
         assert_eq!(std::fs::read(good.path).unwrap(), b"written");
@@ -2468,7 +2813,7 @@ mod tests {
         let mut config = config(root.path());
         config.per_session_bytes = 4;
         let store = TranscriptStore::open(config).await.unwrap();
-        store.open_session("rotate").await.unwrap();
+        store.create_session("rotate").await.unwrap();
         for (offset, bytes) in [(0, b"abc"), (3, b"def"), (6, b"ghi")] {
             store.append("rotate", offset, bytes).await.unwrap();
         }
@@ -2480,7 +2825,7 @@ mod tests {
     async fn logical_gaps_preserve_prefix_and_map_physical_reads_after_reopen() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        let opened = store.open_session("gap").await.unwrap();
+        let opened = store.create_session("gap").await.unwrap();
         store.append("gap", 0, b"pre").await.unwrap();
         store
             .record_gap("gap", 3, 100, TranscriptGapReason::ReplayOverflow)
@@ -2516,7 +2861,6 @@ mod tests {
                 },
             ),
             captured_through: 103,
-            close_cause: None,
         };
         store.seal("gap", &seal).await.unwrap();
         drop(store);
@@ -2533,7 +2877,7 @@ mod tests {
     async fn gap_without_tail_advances_cursor_without_consuming_quota() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        let opened = store.open_session("empty-gap").await.unwrap();
+        let opened = store.create_session("empty-gap").await.unwrap();
         store
             .record_gap(
                 "empty-gap",
@@ -2557,7 +2901,7 @@ mod tests {
         let mut limits = config(root.path());
         limits.per_session_bytes = 4;
         let store = TranscriptStore::open(limits).await.unwrap();
-        let opened = store.open_session("rotate-gap").await.unwrap();
+        let opened = store.create_session("rotate-gap").await.unwrap();
         store.append("rotate-gap", 0, b"A").await.unwrap();
         store
             .record_gap("rotate-gap", 1, 100, TranscriptGapReason::ReplayOverflow)
@@ -2580,7 +2924,7 @@ mod tests {
     async fn append_and_read_absolute_offsets() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        let opened = store.open_session("s1").await.unwrap();
+        let opened = store.create_session("s1").await.unwrap();
         store.append("s1", 0, b"hello").await.unwrap();
         store.append("s1", 5, b" world").await.unwrap();
         let entries = store.entries().await;
@@ -2593,7 +2937,7 @@ mod tests {
     async fn duplicate_append_is_idempotent() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("s1").await.unwrap();
+        store.create_session("s1").await.unwrap();
         store.append("s1", 0, b"hello").await.unwrap();
         store.append("s1", 3, b"lo world").await.unwrap();
         assert_eq!(store.read("s1", 0, 64).await.unwrap(), b"hello world");
@@ -2603,7 +2947,7 @@ mod tests {
     async fn per_session_rotation_keeps_quota_and_records_no_gap() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("s1").await.unwrap();
+        store.create_session("s1").await.unwrap();
         let rotations = store
             .append("s1", 0, "aé".repeat(20).as_bytes())
             .await
@@ -2633,13 +2977,13 @@ mod tests {
     async fn total_cap_evicts_finished_entries_first() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("done-old").await.unwrap();
+        store.create_session("done-old").await.unwrap();
         store.append("done-old", 0, &[b'x'; 32]).await.unwrap();
         store.seal("done-old", &completed_seal(32)).await.unwrap();
-        store.open_session("done-new").await.unwrap();
+        store.create_session("done-new").await.unwrap();
         store.append("done-new", 0, &[b'z'; 32]).await.unwrap();
         store.seal("done-new", &completed_seal(32)).await.unwrap();
-        store.open_session("live").await.unwrap();
+        store.create_session("live").await.unwrap();
         store.append("live", 0, &[b'y'; 32]).await.unwrap();
         let ids: Vec<String> = store
             .entries()
@@ -2666,19 +3010,19 @@ mod tests {
     async fn total_pressure_trims_in_bulk_without_removing_active_archives() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("old").await.unwrap();
+        store.create_session("old").await.unwrap();
         store.append("old", 0, &[b'a'; 32]).await.unwrap();
-        store.open_session("next").await.unwrap();
+        store.create_session("next").await.unwrap();
         store.append("next", 0, &[b'b'; 32]).await.unwrap();
         let old = store.find("old").await.unwrap();
         {
             let mut entry = old.operation.lock().await;
-            entry.last_touched_ms = 1;
+            entry.last_touched_ms = super::now_ms().saturating_sub(1000);
             old.publish(&entry);
         }
         // max_entries protects active writers. With all three still active,
         // reclaim enough of the oldest payload to leave room for more output.
-        store.open_session("latest").await.unwrap();
+        store.create_session("latest").await.unwrap();
         let rotations = store.append("latest", 0, b"c").await.unwrap().rotations;
         assert_eq!(
             rotations,
@@ -2709,7 +3053,7 @@ mod tests {
     async fn metadata_reloads_offsets() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("s1").await.unwrap();
+        store.create_session("s1").await.unwrap();
         store.append("s1", 0, b"hello").await.unwrap();
         drop(store);
         let reopened = TranscriptStore::open(config(root.path())).await.unwrap();
@@ -2720,7 +3064,7 @@ mod tests {
     async fn ordinary_appends_keep_the_text_path_and_do_not_rewrite_metadata() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        let opened = store.open_session("append-only").await.unwrap();
+        let opened = store.create_session("append-only").await.unwrap();
         let metadata = super::metadata_path(root.path(), "append-only");
         let initial = std::fs::read(&metadata).unwrap();
         for (from, bytes) in [(0, b"abc"), (3, b"def"), (6, b"ghi")] {
@@ -2749,7 +3093,7 @@ mod tests {
     async fn overflow_reclaims_a_quarter_then_returns_to_append_only() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        let opened = store.open_session("bulk").await.unwrap();
+        let opened = store.create_session("bulk").await.unwrap();
         store.append("bulk", 0, &[b'a'; 32]).await.unwrap();
         let rotated = store.append("bulk", 32, b"B").await.unwrap().rotations;
         assert_eq!(rotated[0].freed_bytes, 9);
@@ -2774,7 +3118,7 @@ mod tests {
     async fn reopen_recovers_a_contiguous_tail_after_a_checkpointed_gap() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("tail-gap").await.unwrap();
+        store.create_session("tail-gap").await.unwrap();
         store.append("tail-gap", 0, b"pre").await.unwrap();
         store
             .record_gap("tail-gap", 3, 100, TranscriptGapReason::ReplayOverflow)
@@ -2795,7 +3139,7 @@ mod tests {
     async fn a_failed_gap_checkpoint_is_retried_before_appending_its_tail() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("gap-retry").await.unwrap();
+        store.create_session("gap-retry").await.unwrap();
         store.append("gap-retry", 0, b"pre").await.unwrap();
         let temporary = super::metadata_path(root.path(), "gap-retry").with_extension("tlv.tmp");
         std::fs::create_dir(&temporary).unwrap();
@@ -2818,8 +3162,8 @@ mod tests {
     async fn one_archive_waiter_does_not_hold_the_catalog_or_another_archive() {
         let root = tempfile::tempdir().unwrap();
         let store = std::sync::Arc::new(TranscriptStore::open(config(root.path())).await.unwrap());
-        store.open_session("blocked").await.unwrap();
-        store.open_session("other").await.unwrap();
+        store.create_session("blocked").await.unwrap();
+        store.create_session("other").await.unwrap();
         let archive = store.find("blocked").await.unwrap();
         let held = archive.operation.clone().lock_owned().await;
         let reader = {
@@ -2836,14 +3180,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn history_count_and_runtime_ttl_do_not_remove_active_archives() {
+    async fn count_pressure_preserves_unsealed_output_but_ttl_reclaims_it() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        store.open_session("old").await.unwrap();
+        store.create_session("old").await.unwrap();
         store.seal("old", &completed_seal(0)).await.unwrap();
-        store.open_session("new").await.unwrap();
+        store.create_session("new").await.unwrap();
         store.seal("new", &completed_seal(0)).await.unwrap();
-        store.open_session("active").await.unwrap();
+        store.create_session("active").await.unwrap();
         let rotations = store.maintain().await.unwrap();
         assert_eq!(rotations.len(), 1);
         assert!(rotations[0].removed);
@@ -2859,20 +3203,28 @@ mod tests {
         assert_eq!(store.maintain().await.unwrap().len(), 1);
         assert_eq!(store.entries().await.len(), 1);
         assert!(store.offsets("active").await.is_ok());
+        let active = store.find("active").await.unwrap();
+        {
+            let mut entry = active.operation.lock().await;
+            entry.last_touched_ms = 0;
+            active.publish(&entry);
+        }
+        assert_eq!(store.maintain().await.unwrap().len(), 1);
+        assert!(store.entries().await.is_empty());
     }
 
     #[tokio::test]
     async fn maintenance_keeps_successful_rotations_when_another_history_cannot_be_deleted() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        let old = store.open_session("old-cleanup").await.unwrap();
+        let old = store.create_session("old-cleanup").await.unwrap();
         store.seal("old-cleanup", &completed_seal(0)).await.unwrap();
-        let blocked = store.open_session("blocked-cleanup").await.unwrap();
+        let blocked = store.create_session("blocked-cleanup").await.unwrap();
         store
             .seal("blocked-cleanup", &completed_seal(0))
             .await
             .unwrap();
-        store.open_session("active").await.unwrap();
+        store.create_session("active").await.unwrap();
         for (id, touched) in [("old-cleanup", 0), ("blocked-cleanup", 1)] {
             let archive = store.find(id).await.unwrap();
             let mut entry = archive.operation.lock().await;
@@ -2900,7 +3252,7 @@ mod tests {
     async fn reopen_drops_only_an_incomplete_final_utf8_character() {
         let root = tempfile::tempdir().unwrap();
         let store = TranscriptStore::open(config(root.path())).await.unwrap();
-        let opened = store.open_session("partial").await.unwrap();
+        let opened = store.create_session("partial").await.unwrap();
         store.append("partial", 0, b"good").await.unwrap();
         drop(store);
         use std::io::Write;
@@ -2928,7 +3280,7 @@ mod tests {
         runtime.block_on(async {
             let root = tempfile::tempdir().unwrap();
             let store = TranscriptStore::open(config(root.path())).await.unwrap();
-            let opened = store.open_session("cancelled").await.unwrap();
+            let opened = store.create_session("cancelled").await.unwrap();
             // Hold the sole blocking worker so the owned file write is really
             // pending when its waiting future is cancelled, independent of disk
             // speed and scheduler timing. Dropping release also unblocks on panic.
@@ -2962,7 +3314,7 @@ mod tests {
         runtime.block_on(async {
             let root = tempfile::tempdir().unwrap();
             let store = TranscriptStore::open(config(root.path())).await.unwrap();
-            let opened = store.open_session("compact-cancel").await.unwrap();
+            let opened = store.create_session("compact-cancel").await.unwrap();
             store
                 .append("compact-cancel", 0, b"abcdefghijklmnop")
                 .await
@@ -3005,7 +3357,7 @@ mod tests {
         runtime.block_on(async {
             let root = tempfile::tempdir().unwrap();
             let store = TranscriptStore::open(config(root.path())).await.unwrap();
-            store.open_session("checkpoint-cancel").await.unwrap();
+            store.create_session("checkpoint-cancel").await.unwrap();
             store.append("checkpoint-cancel", 0, b"pre").await.unwrap();
             let archive = store.find("checkpoint-cancel").await.unwrap();
             let (release, blocker) = hold_file_worker();
@@ -3067,7 +3419,7 @@ mod tests {
             // of both configured TTL and the remaining quota pressure.
             limits.ttl = Duration::from_secs(u64::MAX);
             let store = TranscriptStore::open(limits).await.unwrap();
-            let opened = store.open_session("remove-cancel").await.unwrap();
+            let opened = store.create_session("remove-cancel").await.unwrap();
             store.append("remove-cancel", 0, b"old text").await.unwrap();
             store
                 .seal("remove-cancel", &completed_seal(8))
@@ -3106,7 +3458,7 @@ mod tests {
             assert!(store.maintain().await.unwrap().is_empty());
             assert!(store.find("remove-cancel").await.is_err());
 
-            let recreated = store.open_session("remove-cancel").await.unwrap();
+            let recreated = store.create_session("remove-cancel").await.unwrap();
             store.append("remove-cancel", 0, b"new text").await.unwrap();
             assert!(
                 !store
@@ -3133,7 +3485,7 @@ mod tests {
         runtime.block_on(async {
             let root = tempfile::tempdir().unwrap();
             let store = TranscriptStore::open(config(root.path())).await.unwrap();
-            let opened = store.open_session("repair-cancel").await.unwrap();
+            let opened = store.create_session("repair-cancel").await.unwrap();
             store.append("repair-cancel", 0, b"good").await.unwrap();
             // Model an accepted append stopped inside its final UTF-8 character.
             std::fs::OpenOptions::new()

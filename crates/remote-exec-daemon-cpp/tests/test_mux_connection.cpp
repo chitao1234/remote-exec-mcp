@@ -1295,7 +1295,7 @@ void test_transcript_sink_over_mux() {
         client_fd,
         sink,
         MessageKind::TranscriptOpen,
-        "{\"public_session_id\":\"sess_cpp_sink\"}"
+        "{\"public_session_id\":\"sess_cpp_sink\",\"mode\":\"create_new\"}"
     );
 
     MessageKind kind = MessageKind::Error;
@@ -1354,7 +1354,7 @@ void test_transcript_sink_over_mux() {
         client_fd,
         interrupted_sink,
         MessageKind::TranscriptOpen,
-        "{\"public_session_id\":\"sess_cpp_sink\"}"
+        "{\"public_session_id\":\"sess_cpp_sink\",\"mode\":\"resume\"}"
     );
     TEST_ASSERT(read_one(client, client_fd, interrupted_sink, &kind, &body));
     TEST_ASSERT(kind == MessageKind::TranscriptOpenResult);
@@ -1502,7 +1502,7 @@ void test_transcript_rotation_releases_quota_over_mux() {
             client_fd,
             sink,
             MessageKind::TranscriptOpen,
-            "{\"public_session_id\":\"sess_cpp_rotation\"}"
+            "{\"public_session_id\":\"sess_cpp_rotation\",\"mode\":\"create_new\"}"
         );
         std::vector<std::uint8_t> pending;
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
@@ -4144,7 +4144,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
             client_fd,
             sink,
             MessageKind::TranscriptOpen,
-            "{\"public_session_id\":\"sess_cpp_quota\"}"
+            "{\"public_session_id\":\"sess_cpp_quota\",\"mode\":\"create_new\"}"
         );
         std::vector<std::uint8_t> pending;
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));

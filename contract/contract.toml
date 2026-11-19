@@ -5,7 +5,7 @@
 
 [protocol]
 magic = "REXIDTLV"
-major = 5
+major = 6
 min_minor = 0
 max_minor = 0
 
@@ -357,6 +357,11 @@ kind = "internal"
 variant = "FileWriteFailed"
 wire = "file_write_failed"
 kind = "internal"
+
+[[error]]
+variant = "TranscriptNotFound"
+wire = "transcript_not_found"
+kind = "not_found"
 
 [[error]]
 variant = "TranscriptExists"

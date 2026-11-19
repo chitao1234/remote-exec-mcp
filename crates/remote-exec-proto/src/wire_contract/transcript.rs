@@ -5,15 +5,22 @@ use serde::{Deserialize, Serialize};
 
 use super::TranscriptSeal;
 
-/// Open or resume a transcript.
+/// Archive access is explicit: recovery never invents an offset-zero file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptOpenMode {
+    CreateNew,
+    Resume,
+    Continue,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TranscriptOpen {
-    /// Public session identifier.
     pub public_session_id: String,
-    /// Reject an existing archive, including an empty one. Reconnects resume
-    /// with this unset after the initial creation was acknowledged.
+    pub mode: TranscriptOpenMode,
+    /// Known logical end used only when continuing an absent archive.
     #[serde(default)]
-    pub create_new: bool,
+    pub from_offset: u64,
 }
 
 /// Result of opening a transcript.
@@ -47,6 +54,9 @@ pub struct TranscriptAppendHeader {
 /// advances this source coordinate and consumes no physical transcript bytes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TranscriptAck {
+    /// Oldest logical byte still present after retention or rebuilding.
+    #[serde(default)]
+    pub earliest_offset: u64,
     /// Durable logical offset.
     pub through_offset: u64,
 }
@@ -63,6 +73,8 @@ pub struct TranscriptRead {
 /// Header for a read response. The payload follows the header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TranscriptReadResult {
+    #[serde(default)]
+    pub earliest_offset: u64,
     /// First logical offset in the payload.
     pub from_offset: u64,
     /// Physical file offset of the payload, excluding retained logical gaps.

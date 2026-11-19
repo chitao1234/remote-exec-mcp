@@ -24,27 +24,43 @@ bool seek_file(FILE* file, std::uint64_t offset) {
     return std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0;
 }
 
+ScopedFile create_replay_file(const std::string& path, std::uint64_t window_bytes) {
+    ExecReplayLog::validate_window(window_bytes);
+    return ScopedFile(path_utils::open_file_exclusive(path));
+}
+
 } // namespace
 
 ExecReplayLog::ExecReplayLog(const std::string& path, std::uint64_t window_bytes)
-    : ExecReplayLog(path, window_bytes, ScopedFile(path_utils::open_file_exclusive(path))) {
+    : ExecReplayLog(path, window_bytes, create_replay_file(path, window_bytes)) {
+}
+
+void ExecReplayLog::validate_window(std::uint64_t window_bytes) {
+    if (window_bytes == 0U
+        || window_bytes > static_cast<std::uint64_t>(std::numeric_limits<long>::max()) - 3U)
+        throw std::runtime_error("exec replay window is too large for this platform");
 }
 
 ExecReplayLog::ExecReplayLog(const std::string& path, std::uint64_t window_bytes, ScopedFile file)
     : mutex_(), output_path_(path), file_(std::move(file)), window_bytes_(window_bytes),
       capacity_(window_bytes + 3U), earliest_offset_(0U), total_bytes_(0U), terminal_(),
       retention_active_(false), retention_floor_(0U), discard_(false) {
-    if (window_bytes_ == 0U || capacity_ < window_bytes_
-        || capacity_ > static_cast<std::uint64_t>(std::numeric_limits<long>::max()))
-        throw std::runtime_error("exec replay window is too large for this platform");
+    try {
+        validate_window(window_bytes_);
+    } catch (...) {
+        // The allocator transferred exclusive ownership even on failure.
+        if (file_.valid())
+            remove_file();
+        throw;
+    }
     if (!file_.valid())
         throw std::runtime_error("failed to create exec replay log `" + output_path_ + "`");
 }
 
 ExecReplayLog::~ExecReplayLog() {
-    close_file();
-    if (discard_)
-        remove_file();
+    // Failed setup and a dropped shutdown handoff have no registry entry to
+    // retire. Normal retirement still retries deletion before releasing quota.
+    remove_file();
 }
 
 void ExecReplayLog::close_file() {

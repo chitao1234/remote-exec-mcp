@@ -304,7 +304,8 @@ mod tests {
                 .unwrap()
             } else {
                 remote_exec_test_support::wire_fixture::encode(&TranscriptOpen {
-                    create_new: false,
+                    mode: remote_exec_proto::wire_contract::TranscriptOpenMode::CreateNew,
+                    from_offset: 0,
                     public_session_id: "stale-transcript".into(),
                 })
                 .unwrap()

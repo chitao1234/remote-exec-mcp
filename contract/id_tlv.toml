@@ -352,11 +352,12 @@ presence = "required"
 [struct.TranscriptSeal.fields.captured_through]
 id = 2
 presence = "required"
-[struct.TranscriptSeal.fields.close_cause]
-id = 3
-presence = "optional"
+# TranscriptSeal field 3 held a duplicate close cause.
 
 [struct.TranscriptSealed]
+[struct.TranscriptSealed.fields.earliest_offset]
+id = 1
+presence = "required"
 
 [struct.ForwardRegister]
 [struct.ForwardRegister.fields.forward_id]
@@ -513,9 +514,23 @@ presence = "required"
 [struct.TranscriptOpen.fields.public_session_id]
 id = 1
 presence = "required"
-[struct.TranscriptOpen.fields.create_new]
-id = 2
+# Field 2 was create_new. The explicit access mode replaces it.
+[struct.TranscriptOpen.fields.mode]
+id = 3
+presence = "required"
+
+[struct.TranscriptOpen.fields.from_offset]
+id = 4
 presence = "defaulted"
+
+[enum.TranscriptOpenMode]
+openness = "closed"
+[enum.TranscriptOpenMode.variants.CreateNew]
+id = 1
+[enum.TranscriptOpenMode.variants.Resume]
+id = 2
+[enum.TranscriptOpenMode.variants.Continue]
+id = 3
 
 [struct.TranscriptOpenResult]
 [struct.TranscriptOpenResult.fields.path]
@@ -543,6 +558,9 @@ id = 2
 presence = "required"
 
 [struct.TranscriptAck]
+[struct.TranscriptAck.fields.earliest_offset]
+id = 2
+presence = "defaulted"
 [struct.TranscriptAck.fields.through_offset]
 id = 1
 presence = "required"
@@ -556,6 +574,9 @@ id = 2
 presence = "required"
 
 [struct.TranscriptReadResult]
+[struct.TranscriptReadResult.fields.earliest_offset]
+id = 5
+presence = "defaulted"
 [struct.TranscriptReadResult.fields.from_offset]
 id = 1
 presence = "required"

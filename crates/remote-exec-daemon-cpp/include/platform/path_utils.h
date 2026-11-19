@@ -73,6 +73,8 @@ FILE* open_file(const std::string& path, const char* mode);
 FILE* open_file_exclusive(const std::string& path);
 bool path_metadata(const std::string& path, PathMetadata* metadata);
 bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata);
+// Wall-clock modification time in milliseconds since the Unix epoch.
+bool modified_time_ms(const std::string& path, std::uint64_t* time);
 bool file_identity(const std::string& path, FileIdentity* identity);
 bool file_identity_no_follow(const std::string& path, FileIdentity* identity);
 // Native lookup spelling for one existing leaf, without enumerating its parent.

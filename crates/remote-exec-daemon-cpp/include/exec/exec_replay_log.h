@@ -23,6 +23,7 @@ class EventLoop;
 // Replay has no restart reader; its terminal result lives in the source owner.
 class ExecReplayLog : public std::enable_shared_from_this<ExecReplayLog> {
 public:
+    static void validate_window(std::uint64_t window_bytes);
     ExecReplayLog(const std::string& path, std::uint64_t window_bytes);
     // Adopts a file already opened by the resource allocator, including on
     // construction failure. The allocator is responsible for exclusive create.

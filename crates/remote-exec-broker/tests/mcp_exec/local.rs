@@ -467,3 +467,98 @@ async fn control_error_after_exit_keeps_unfetched_terminal_output() {
     assert!(tail.structured_content["session_id"].is_null());
     fixture.shutdown().await;
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn completed_undelivered_session_survives_restart_after_its_archive_expires() {
+    use std::time::Duration;
+    use support::broker_process::BrokerProcess;
+    use support::test_helpers::{ReadinessWaitOutcome, poll_until_ready};
+
+    let fixture = support::spawners::spawn_broker_config_local_only().await;
+    let mut config: toml::Table =
+        toml::from_str(&std::fs::read_to_string(&fixture.config_path).unwrap()).unwrap();
+    config
+        .get_mut("exec_output")
+        .unwrap()
+        .as_table_mut()
+        .unwrap()
+        .insert("ttl".into(), toml::Value::String("1s".into()));
+    std::fs::write(&fixture.config_path, toml::to_string(&config).unwrap()).unwrap();
+    let mut broker = BrokerProcess::spawn(
+        &fixture.config_path,
+        &fixture._tempdir.path().join("before-expiration.log"),
+    )
+    .await;
+    let started = broker
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": "local", "cmd": "while [ ! -e finish ]; do sleep 0.02; done; printf finished; exit 7",
+                "shell": "/bin/sh", "login": false, "tty": false, "yield_time_ms": 50,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!started.is_error, "{}", started.text_output());
+    let session_id = started.structured_content["session_id"].as_str().unwrap();
+    let path =
+        std::path::PathBuf::from(started.structured_content["output_path"].as_str().unwrap());
+    std::fs::write(fixture._tempdir.path().join("local-work/finish"), b"").unwrap();
+    let state_dir = remote_exec_broker::BrokerConfig::load(&fixture.config_path)
+        .await
+        .unwrap()
+        .state_dir();
+    assert_eq!(
+        poll_until_ready(
+            Duration::from_secs(5),
+            Duration::from_millis(10),
+            || async {
+                std::fs::read(state_dir.join("sessions.tlv"))
+                    .ok()
+                    .and_then(|bytes| {
+                        remote_exec_test_support::store_fixture::sessions(&bytes).ok()
+                    })
+                    .is_some_and(|state| {
+                        state["sessions"][session_id]["completion"]["kind"] == "captured"
+                            && state["sessions"][session_id]["delivery"]["through_offset"] == 0
+                    })
+            },
+            || false,
+        )
+        .await,
+        ReadinessWaitOutcome::Ready,
+        "the source must finish and checkpoint its result without delivering output",
+    );
+    broker.close().await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let mut broker = BrokerProcess::spawn(
+        &fixture.config_path,
+        &fixture._tempdir.path().join("after-expiration.log"),
+    )
+    .await;
+    let result = broker
+        .call_tool(
+            "write_stdin",
+            &serde_json::json!({
+                "session_id": session_id, "chars": "", "yield_time_ms": 1,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.text_output());
+    assert_eq!(result.structured_content["status"], "exited");
+    assert_eq!(result.structured_content["exit_code"], 7);
+    assert_eq!(result.structured_content["output"], "");
+    assert_eq!(result.structured_content["gap"], true);
+    assert_eq!(result.structured_content["next_offset"], 8);
+    assert_eq!(result.structured_content["earliest_offset"], 8);
+    assert!(result.structured_content["output_path"].is_null());
+    assert!(
+        !path.exists(),
+        "expired output must not be recreated by polling"
+    );
+    assert!(!path.with_extension("tlv").exists());
+    broker.close().await.unwrap();
+}

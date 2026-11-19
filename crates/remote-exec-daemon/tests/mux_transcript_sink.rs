@@ -13,8 +13,9 @@ use support::test_helpers::{DEFAULT_TEST_TARGET, within};
 async fn open_sink(
     mux: &support::mux_client::TestMux,
     session_id: &str,
+    mode: TranscriptOpenMode,
 ) -> (remote_exec_mux::MuxStream, TranscriptOpenResult) {
-    let mut stream = open_sink_stream(mux, session_id, false).await;
+    let mut stream = open_sink_stream(mux, session_id, mode, 0).await;
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::TranscriptOpenResult);
     let result: TranscriptOpenResult =
@@ -25,7 +26,8 @@ async fn open_sink(
 async fn open_sink_stream(
     mux: &support::mux_client::TestMux,
     session_id: &str,
-    create_new: bool,
+    mode: TranscriptOpenMode,
+    from_offset: u64,
 ) -> remote_exec_mux::MuxStream {
     let mut stream = mux.client.open_stream().await.unwrap();
     write_json(
@@ -33,7 +35,8 @@ async fn open_sink_stream(
         MessageKind::TranscriptOpen,
         &TranscriptOpen {
             public_session_id: session_id.to_string(),
-            create_new,
+            mode,
+            from_offset,
         },
     )
     .await
@@ -68,6 +71,63 @@ async fn append(stream: &mut remote_exec_mux::MuxStream, from_offset: u64, bytes
 }
 
 #[tokio::test]
+async fn absent_archive_requires_explicit_continuation_at_the_known_offset() {
+    within(
+        Duration::from_secs(15),
+        "absent_archive_requires_explicit_continuation_at_the_known_offset",
+        async {
+            let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+            let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
+            let mut missing =
+                open_sink_stream(&mux, "missing", TranscriptOpenMode::Resume, 300).await;
+            let (kind, body) = read_frame(&mut missing).await.unwrap();
+            assert_eq!(kind, MessageKind::Error);
+            let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            assert_eq!(error.code, "transcript_not_found");
+
+            let mut continued =
+                open_sink_stream(&mux, "missing", TranscriptOpenMode::Continue, 300).await;
+            let (kind, body) = read_frame(&mut continued).await.unwrap();
+            assert_eq!(kind, MessageKind::TranscriptOpenResult);
+            let opened: TranscriptOpenResult =
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            assert_eq!(
+                (
+                    opened.earliest_offset,
+                    opened.received_offset,
+                    opened.total_bytes
+                ),
+                (300, 300, 300)
+            );
+            assert_eq!(std::fs::read(&opened.path).unwrap(), b"");
+            assert_eq!(append(&mut continued, 300, b"fresh").await, 305);
+            let (read, bytes) = read_sink(&mut continued, 0).await;
+            assert_eq!(
+                (
+                    read.earliest_offset,
+                    read.from_offset,
+                    read.file_offset,
+                    read.total_bytes
+                ),
+                (300, 300, 0, 305)
+            );
+            assert_eq!(bytes, b"fresh");
+
+            // An old recovery cursor cannot move an existing archive backwards.
+            let mut resumed =
+                open_sink_stream(&mux, "missing", TranscriptOpenMode::Continue, 1).await;
+            let (kind, body) = read_frame(&mut resumed).await.unwrap();
+            assert_eq!(kind, MessageKind::TranscriptOpenResult);
+            let opened: TranscriptOpenResult =
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            assert_eq!((opened.earliest_offset, opened.received_offset), (300, 305));
+            mux.assert_alive().await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn new_transcript_rejects_existing_names_without_changing_the_archive() {
     within(
         Duration::from_secs(15),
@@ -79,7 +139,8 @@ async fn new_transcript_rejects_existing_names_without_changing_the_archive() {
             for (session_id, payload) in
                 [("empty", b"".as_slice()), ("occupied", b"kept".as_slice())]
             {
-                let mut original = open_sink_stream(&mux, session_id, true).await;
+                let mut original =
+                    open_sink_stream(&mux, session_id, TranscriptOpenMode::CreateNew, 0).await;
                 let (kind, body) = read_frame(&mut original).await.unwrap();
                 assert_eq!(kind, MessageKind::TranscriptOpenResult);
                 let opened: TranscriptOpenResult =
@@ -97,7 +158,8 @@ async fn new_transcript_rejects_existing_names_without_changing_the_archive() {
                     );
                 }
 
-                let mut collision = open_sink_stream(&mux, session_id, true).await;
+                let mut collision =
+                    open_sink_stream(&mux, session_id, TranscriptOpenMode::CreateNew, 0).await;
                 let (kind, body) = read_frame(&mut collision).await.unwrap();
                 assert_eq!(kind, MessageKind::Error);
                 let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
@@ -105,7 +167,8 @@ async fn new_transcript_rejects_existing_names_without_changing_the_archive() {
                 assert!(!error.retryable);
                 assert_eq!(std::fs::read(&opened.path).unwrap(), payload);
 
-                let (mut resumed, reopened) = open_sink(&mux, session_id).await;
+                let (mut resumed, reopened) =
+                    open_sink(&mux, session_id, TranscriptOpenMode::Resume).await;
                 assert_eq!(reopened.path, opened.path);
                 assert_eq!(reopened.received_offset, payload.len() as u64);
                 assert_eq!(read_sink(&mut resumed, 0).await.1, payload);
@@ -126,7 +189,8 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
             let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
             assert!(mux.welcome.metadata.supports_transcript_sink);
             let session_id = "sess_transcript_sink";
-            let (mut stream, opened) = open_sink(&mux, session_id).await;
+            let (mut stream, opened) =
+                open_sink(&mux, session_id, TranscriptOpenMode::CreateNew).await;
             assert_eq!(opened.received_offset, 0);
             assert_eq!(opened.total_bytes, 0);
             assert_eq!(opened.earliest_offset, 0);
@@ -170,7 +234,6 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
                         wall_time_ms: 10,
                     }),
                     captured_through: 11,
-                    close_cause: None,
                 },
             )
             .await
@@ -234,7 +297,8 @@ async fn transcript_large_append_trims_after_write_and_keeps_the_sink_usable() {
             )
             .await;
             let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
-            let (mut stream, opened) = open_sink(&mux, "large-append").await;
+            let (mut stream, opened) =
+                open_sink(&mux, "large-append", TranscriptOpenMode::CreateNew).await;
             assert_eq!(append(&mut stream, 0, b"0123456789abcdefghij").await, 20);
             let (read, bytes) = read_sink(&mut stream, 0).await;
             assert_eq!((read.from_offset, read.total_bytes), (14, 20));
@@ -244,7 +308,8 @@ async fn transcript_large_append_trims_after_write_and_keeps_the_sink_usable() {
             assert_eq!(std::fs::read(&opened.path).unwrap(), b"efghijkl");
             assert_eq!(append(&mut stream, 22, b"mn").await, 24);
             assert_eq!(std::fs::read(&opened.path).unwrap(), b"ijklmn");
-            let (mut resumed, reopened) = open_sink(&mux, "large-append").await;
+            let (mut resumed, reopened) =
+                open_sink(&mux, "large-append", TranscriptOpenMode::Resume).await;
             assert_eq!(
                 (
                     reopened.earliest_offset,
@@ -273,11 +338,13 @@ async fn transcript_owner_limit_trims_across_sessions_after_sink_disconnect() {
             )
             .await;
             let mux = support::mux_client::connect(fixture.addr, "broker-a").await;
-            let (mut first, first_opened) = open_sink(&mux, "owner-first").await;
+            let (mut first, first_opened) =
+                open_sink(&mux, "owner-first", TranscriptOpenMode::CreateNew).await;
             assert_eq!(append(&mut first, 0, b"abcdefgh").await, 8);
             first.shutdown().await.unwrap();
             assert!(read_frame(&mut first).await.is_err());
-            let (mut second, second_opened) = open_sink(&mux, "owner-second").await;
+            let (mut second, second_opened) =
+                open_sink(&mux, "owner-second", TranscriptOpenMode::CreateNew).await;
             assert_eq!(append(&mut second, 0, b"ijklmnop").await, 8);
             let retained = std::fs::metadata(&first_opened.path).unwrap().len()
                 + std::fs::metadata(&second_opened.path).unwrap().len();
@@ -285,7 +352,8 @@ async fn transcript_owner_limit_trims_across_sessions_after_sink_disconnect() {
                 retained, 9,
                 "crossing the owner threshold trims to 75 percent"
             );
-            let (mut first, reopened) = open_sink(&mux, "owner-first").await;
+            let (mut first, reopened) =
+                open_sink(&mux, "owner-first", TranscriptOpenMode::Resume).await;
             assert_eq!(reopened.total_bytes, 8);
             let (read, bytes) = read_sink(&mut first, 0).await;
             assert_eq!(read.total_bytes, 8);
@@ -313,8 +381,10 @@ async fn transcript_broker_scopes_survive_daemon_restart_and_rebuild_owner_usage
             .await;
             let broker_a = support::mux_client::connect(fixture.addr, "broker-a").await;
             let broker_b = support::mux_client::connect(fixture.addr, "broker-b").await;
-            let (mut sink_a, opened_a) = open_sink(&broker_a, "same-session").await;
-            let (mut sink_b, opened_b) = open_sink(&broker_b, "same-session").await;
+            let (mut sink_a, opened_a) =
+                open_sink(&broker_a, "same-session", TranscriptOpenMode::CreateNew).await;
+            let (mut sink_b, opened_b) =
+                open_sink(&broker_b, "same-session", TranscriptOpenMode::CreateNew).await;
             assert_ne!(opened_a.path, opened_b.path);
             assert_eq!(append(&mut sink_a, 0, b"aaaaaa").await, 6);
             assert_eq!(append(&mut sink_b, 0, b"bbbbbb").await, 6);
@@ -342,8 +412,10 @@ async fn transcript_broker_scopes_survive_daemon_restart_and_rebuild_owner_usage
             ));
             let broker_a = support::mux_client::connect(address, "broker-a").await;
             let broker_b = support::mux_client::connect(address, "broker-b").await;
-            let (mut resumed_a, reopened_a) = open_sink(&broker_a, "same-session").await;
-            let (mut resumed_b, reopened_b) = open_sink(&broker_b, "same-session").await;
+            let (mut resumed_a, reopened_a) =
+                open_sink(&broker_a, "same-session", TranscriptOpenMode::Resume).await;
+            let (mut resumed_b, reopened_b) =
+                open_sink(&broker_b, "same-session", TranscriptOpenMode::Resume).await;
             assert_eq!(
                 (reopened_a.path, reopened_a.received_offset),
                 (opened_a.path.clone(), 6)
@@ -354,7 +426,8 @@ async fn transcript_broker_scopes_survive_daemon_restart_and_rebuild_owner_usage
             );
             assert_eq!(read_sink(&mut resumed_a, 0).await.1, b"aaaaaa");
             assert_eq!(read_sink(&mut resumed_b, 0).await.1, b"bbbbbb");
-            let (mut next_a, opened_next_a) = open_sink(&broker_a, "after-restart").await;
+            let (mut next_a, opened_next_a) =
+                open_sink(&broker_a, "after-restart", TranscriptOpenMode::CreateNew).await;
             assert_eq!(append(&mut next_a, 0, b"cccccc").await, 6);
             let retained_a = std::fs::metadata(&opened_a.path).unwrap().len()
                 + std::fs::metadata(&opened_next_a.path).unwrap().len();
@@ -390,7 +463,8 @@ async fn transcript_payload_must_be_complete_before_acknowledgement() {
                 remote_exec_proto::envelope::encode_frame(MessageKind::RawData, &body).unwrap();
             for cut in [1, 2, frame.len() / 2, frame.len() - 1] {
                 let session_id = format!("fragmented-{cut}");
-                let (mut stream, _) = open_sink(&mux, &session_id).await;
+                let (mut stream, _) =
+                    open_sink(&mux, &session_id, TranscriptOpenMode::CreateNew).await;
                 support::mux_client::write_fragmented_frame(
                     &mut stream,
                     MessageKind::TranscriptAppendHeader,
@@ -407,7 +481,8 @@ async fn transcript_payload_must_be_complete_before_acknowledgement() {
                         .is_err(),
                     "partial payload must not be acknowledged"
                 );
-                let (probe, opened) = open_sink(&mux, &session_id).await;
+                let (probe, opened) =
+                    open_sink(&mux, &session_id, TranscriptOpenMode::Resume).await;
                 assert_eq!(opened.received_offset, 0);
                 drop(probe);
                 support::mux_client::write_fragmented_bytes(&mut stream, &frame[cut..]).await;
@@ -432,7 +507,7 @@ async fn transcript_truncated_payload_does_not_advance_the_reconnect_cursor() {
             let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
             let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
             let session_id = "truncated-append";
-            let (mut stream, _) = open_sink(&mux, session_id).await;
+            let (mut stream, _) = open_sink(&mux, session_id, TranscriptOpenMode::CreateNew).await;
             assert_eq!(append(&mut stream, 0, b"first").await, 5);
             write_json(
                 &mut stream,
@@ -452,7 +527,8 @@ async fn transcript_truncated_payload_does_not_advance_the_reconnect_cursor() {
                 .unwrap();
             stream.shutdown().await.unwrap();
             assert!(read_frame(&mut stream).await.is_err());
-            let (mut resumed, opened) = open_sink(&mux, session_id).await;
+            let (mut resumed, opened) =
+                open_sink(&mux, session_id, TranscriptOpenMode::Resume).await;
             assert_eq!(opened.received_offset, 5);
             assert_eq!(append(&mut resumed, 5, b"second").await, 11);
             assert_eq!(std::fs::read(opened.path).unwrap(), b"firstsecond");
@@ -471,7 +547,8 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
             use remote_exec_proto::wire_contract::{GapInfo, GapReason};
             let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
             let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
-            let (mut stream, opened) = open_sink(&mux, "sess_gap_range").await;
+            let (mut stream, opened) =
+                open_sink(&mux, "sess_gap_range", TranscriptOpenMode::CreateNew).await;
             assert_eq!(append(&mut stream, 0, b"pre").await, 3);
             write_json(
                 &mut stream,
@@ -503,7 +580,6 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
                         wall_time_ms: 1,
                     }),
                     captured_through: 103,
-                    close_cause: None,
                 },
             )
             .await
@@ -514,7 +590,8 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
             );
             assert!(read_frame(&mut stream).await.is_err());
             assert_eq!(std::fs::read(&opened.path).unwrap(), b"preEND");
-            let (mut stream, reopened) = open_sink(&mux, "sess_gap_range").await;
+            let (mut stream, reopened) =
+                open_sink(&mux, "sess_gap_range", TranscriptOpenMode::Resume).await;
             assert_eq!(reopened.received_offset, 103);
             assert!(matches!(
                 reopened.seal.as_ref().map(|seal| &seal.completion),

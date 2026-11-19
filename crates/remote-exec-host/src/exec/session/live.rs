@@ -235,17 +235,22 @@ impl Drop for LiveSession {
     fn drop(&mut self) {
         // The source's stop work retains physical ownership after this caller
         // disappears. A normal result never submits another group/tree kill.
-        if self.output.exit_status().is_none() {
-            let output = self.output.clone();
-            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                runtime.spawn(async move {
+        let output = self.output.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                if output.exit_status().is_none() {
                     let _ = output.stop_process().await;
-                    output.cancel_capture();
-                    output.join_capture().await;
-                    output.close_process().await;
-                });
-                return;
-            }
+                }
+                output.cancel_capture();
+                output.join_capture().await;
+                output.close_process().await;
+                if let Err(error) = output.cleanup().await {
+                    tracing::warn!(%error, "failed to remove unstored exec replay capture");
+                }
+            });
+            return;
+        }
+        if self.output.exit_status().is_none() {
             tracing::error!("live exec owner dropped outside its runtime");
         }
         self.output.cancel_capture();

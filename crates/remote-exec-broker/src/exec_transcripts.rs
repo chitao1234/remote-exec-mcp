@@ -74,11 +74,93 @@ fn archive_operation_error(
     }
 }
 struct ArchiveOpen {
-    path: String,
+    path: Option<String>,
     received: u64,
     total: u64,
     earliest: u64,
     seal: Option<TranscriptSeal>,
+}
+impl ArchiveOpen {
+    fn expired(record: &SessionRecord, seal: Option<TranscriptSeal>, through: u64) -> Self {
+        let completion = seal
+            .as_ref()
+            .map(|seal| &seal.completion)
+            .or(record.completion.as_ref());
+        let terminal = completion.and_then(|completion| match completion {
+            BrokerCompletion::Captured(terminal) => Some(terminal),
+            BrokerCompletion::SourceLost(lost) => lost.known_terminal.as_ref(),
+        });
+        Self {
+            path: None,
+            received: through,
+            total: terminal.map_or(through, |terminal| through.max(terminal.final_offset)),
+            earliest: through,
+            seal,
+        }
+    }
+}
+
+fn archive_missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        || error.downcast_ref::<DomainError>().is_some_and(|error| {
+            error.code.as_str() == RpcErrorCode::TranscriptNotFound.wire_value()
+        })
+}
+
+async fn open_archive(
+    record: &SessionRecord,
+    transcript: &ViewTranscript,
+    create_new: bool,
+    from_offset: u64,
+) -> anyhow::Result<ArchiveOpen> {
+    match transcript {
+        ViewTranscript::Local(store) => {
+            let opened = if create_new {
+                store.create_session(&record.session_id).await
+            } else if record.completion.is_none() {
+                store
+                    .continue_session(&record.session_id, from_offset)
+                    .await
+            } else {
+                store.open_session(&record.session_id).await
+            }
+            .map_err(|error| {
+                if create_new && error.kind() == std::io::ErrorKind::AlreadyExists {
+                    anyhow::Error::from(DomainError::new(
+                        RpcErrorCode::TranscriptExists,
+                        "transcript name is already in use",
+                    ))
+                } else {
+                    error.into()
+                }
+            })?;
+            Ok(ArchiveOpen {
+                path: Some(opened.path.display().to_string()),
+                received: opened.received_offset,
+                total: opened.total_bytes,
+                earliest: opened.earliest_offset,
+                seal: opened.seal,
+            })
+        }
+        ViewTranscript::Remote(sink) => {
+            let opened = if create_new {
+                sink.open_with_mode(true).await
+            } else if record.completion.is_none() {
+                sink.continue_from(from_offset).await
+            } else {
+                sink.open().await
+            }?;
+            Ok(ArchiveOpen {
+                path: Some(opened.path),
+                received: opened.received_offset,
+                total: opened.total_bytes,
+                earliest: opened.earliest_offset,
+                seal: opened.seal,
+            })
+        }
+    }
 }
 struct PreviewCache {
     delta: DeltaBuffer,
@@ -156,7 +238,7 @@ pub(crate) struct ExecView {
     pub(crate) target: String,
     sessions: SessionStore,
     transcript: ViewTranscript,
-    transcript_path: String,
+    transcript_path: Option<String>,
     started_at: Instant,
     cache: StdMutex<PreviewCache>,
     capture_lock: Mutex<()>,
@@ -190,6 +272,14 @@ impl ExecView {
     pub(crate) fn cancel(&self) {
         self.cancel.cancel();
     }
+    pub(crate) async fn discard_unpublished(&self) {
+        if let ViewTranscript::Local(store) = &self.transcript {
+            if let Err(error) = store.discard_empty(&self.public_session_id).await {
+                tracing::warn!(session_id = %self.public_session_id, %error,
+                    "unused transcript cleanup deferred to retention");
+            }
+        }
+    }
     pub(crate) fn is_closing(&self) -> bool {
         self.sessions
             .snapshot(&self.public_session_id)
@@ -217,15 +307,37 @@ impl ExecView {
             ViewTranscript::Local(store) => store
                 .append(&self.public_session_id, through, text)
                 .await
-                .map(|_| ())
+                .map(|result| result.earliest_offset)
                 .map_err(anyhow::Error::from),
-            ViewTranscript::Remote(sink) => sink.append(through, text).await.map(|_| ()),
+            ViewTranscript::Remote(sink) => sink
+                .append(through, text)
+                .await
+                .map(|result| result.earliest_offset),
         };
-        saved.map_err(|error| {
+        let earliest = saved.map_err(|error| {
             archive_operation_error(&self.transcript, error, None, RpcErrorCode::FileWriteFailed)
         })?;
         self.publish_append(through, text);
+        self.observe_retention(earliest);
         Ok(())
+    }
+
+    fn observe_retention(&self, earliest: u64) {
+        let delivered = self.delivered();
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let previous = cache.earliest;
+        cache.earliest = cache.earliest.max(earliest);
+        if earliest > delivered {
+            if earliest > previous {
+                cache.gap_generation = cache.gap_generation.wrapping_add(1);
+            }
+            // A cumulative receipt may cover several queued appends. Apply its
+            // retained base to each published slice, including earlier slices.
+            let end = earliest.min(cache.delta.end_offset());
+            if end > cache.delta.start_offset {
+                cache.delta.discard_through(end);
+            }
+        }
     }
 
     fn publish_append(&self, through: u64, text: &[u8]) {
@@ -257,13 +369,18 @@ impl ExecView {
                         reason,
                     )
                     .await
+                    .map(|result| result.earliest_offset)
                     .map_err(anyhow::Error::from)
             }
-            ViewTranscript::Remote(sink) => sink.record_gap(gap.clone()).await.map(|_| ()),
+            ViewTranscript::Remote(sink) => sink
+                .record_gap(gap.clone())
+                .await
+                .map(|result| result.earliest_offset),
         };
-        saved.map_err(|error| {
+        let earliest = saved.map_err(|error| {
             archive_operation_error(&self.transcript, error, None, RpcErrorCode::FileWriteFailed)
         })?;
+        self.observe_retention(earliest);
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             cache.delta.advance_to(gap.to_offset);
@@ -291,16 +408,18 @@ impl ExecView {
         let seal = TranscriptSeal {
             completion: completion.clone(),
             captured_through: record.captured_through,
-            close_cause: record.intent,
         };
         let sealed = match &self.transcript {
             ViewTranscript::Local(store) => store
                 .seal(&self.public_session_id, &seal)
                 .await
+                .map(|result| result.earliest_offset)
                 .map_err(anyhow::Error::from),
-            ViewTranscript::Remote(sink) => sink.seal(seal).await,
+            ViewTranscript::Remote(sink) => {
+                sink.seal(seal).await.map(|result| result.earliest_offset)
+            }
         };
-        sealed.map_err(|error| {
+        let earliest = sealed.map_err(|error| {
             let terminal = match &completion {
                 BrokerCompletion::Captured(terminal) => Some(terminal.clone()),
                 BrokerCompletion::SourceLost(lost) => lost.known_terminal.clone(),
@@ -312,6 +431,7 @@ impl ExecView {
                 RpcErrorCode::FileWriteFailed,
             )
         })?;
+        self.observe_retention(earliest);
         self.sessions
             .complete(&self.public_session_id, record.captured_through, completion)
             .await
@@ -381,7 +501,9 @@ impl ExecView {
                 )
             })?;
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let rendered = cache.delta.render(&self.transcript_path, max);
+        let rendered = cache
+            .delta
+            .render(self.transcript_path.as_deref().unwrap_or_default(), max);
         let (status, exit_code, error, wall) = projection(record.completion.as_ref());
         let fetch = ExecFetch {
             text: rendered.text,
@@ -395,7 +517,7 @@ impl ExecView {
                 .div_ceil(BYTES_PER_TOKEN),
             truncated: rendered.omitted > 0,
             gap: cache.gap_generation > cache.reported_gap,
-            output_path: Some(self.transcript_path.clone()),
+            output_path: self.transcript_path.clone(),
             status,
             exit_code,
             wall_time_seconds: if record.completion.is_none() {
@@ -936,87 +1058,98 @@ impl ExecTranscripts {
         transcript: ViewTranscript,
         create_new: bool,
     ) -> anyhow::Result<Arc<ExecView>> {
-        let opened = match &transcript {
-            ViewTranscript::Local(store) => {
-                let opened = if create_new {
-                    store.create_session(&record.session_id).await
-                } else {
-                    store.open_session(&record.session_id).await
+        let mut opened =
+            match open_archive(record, &transcript, create_new, record.captured_through).await {
+                Ok(opened) => opened,
+                Err(error)
+                    if !create_new && record.completion.is_some() && archive_missing(&error) =>
+                {
+                    ArchiveOpen::expired(record, None, record.captured_through)
                 }
-                .map_err(|error| {
-                    if create_new && error.kind() == std::io::ErrorKind::AlreadyExists {
-                        return DomainError::new(
-                            RpcErrorCode::TranscriptExists,
-                            "transcript name is already in use",
-                        )
-                        .into();
-                    }
-                    archive_operation_error(
+                Err(error) => {
+                    return Err(archive_operation_error(
                         &transcript,
-                        error.into(),
+                        error,
                         None,
                         RpcErrorCode::FileReadFailed,
-                    )
-                })?;
-                ArchiveOpen {
-                    path: opened.path.display().to_string(),
-                    received: opened.received_offset,
-                    total: opened.total_bytes,
-                    earliest: opened.earliest_offset,
-                    seal: opened.seal,
+                    ));
                 }
-            }
-            ViewTranscript::Remote(sink) => {
-                let opened = sink.open_with_mode(create_new).await.map_err(|error| {
-                    if error.downcast_ref::<DomainError>().is_some_and(|error| {
-                        error.code.as_str() == RpcErrorCode::TranscriptExists.wire_value()
-                    }) {
-                        return error;
+            };
+        let delivered = record.delivery.through_offset();
+        let read_earliest = std::sync::atomic::AtomicU64::new(opened.earliest);
+        let read_earliest = &read_earliest;
+        let (start, head, tail, gap) = loop {
+            let recovered = recover_preview(
+                opened.earliest,
+                opened.received,
+                Some(delivered),
+                |offset, max_bytes| {
+                    let transcript = transcript.clone();
+                    let id = record.session_id.clone();
+                    async move {
+                        match transcript {
+                            ViewTranscript::Local(store) => {
+                                let chunk =
+                                    store.read_chunk(&id, offset, max_bytes as usize).await?;
+                                read_earliest.fetch_max(
+                                    chunk.earliest_offset,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                anyhow::Ok((chunk.from_offset, chunk.bytes))
+                            }
+                            ViewTranscript::Remote(sink) => {
+                                let (result, bytes) = sink.read(offset, max_bytes).await?;
+                                read_earliest.fetch_max(
+                                    result.earliest_offset,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                                Ok((result.from_offset, bytes))
+                            }
+                        }
                     }
-                    archive_operation_error(&transcript, error, None, RpcErrorCode::FileReadFailed)
-                })?;
-                ArchiveOpen {
-                    path: opened.path,
-                    received: opened.received_offset,
-                    total: opened.total_bytes,
-                    earliest: opened.earliest_offset,
-                    seal: opened.seal,
+                },
+            )
+            .await;
+            match recovered {
+                Ok(recovered) => break recovered,
+                Err(error) if archive_missing(&error) => {
+                    // Retention can win between open and read. A known seal
+                    // remains authoritative even before its broker commit.
+                    if record.completion.is_some() || opened.seal.is_some() {
+                        opened = ArchiveOpen::expired(record, opened.seal, opened.received);
+                    } else {
+                        opened = open_archive(record, &transcript, false, opened.received)
+                            .await
+                            .map_err(|error| {
+                                archive_operation_error(
+                                    &transcript,
+                                    error,
+                                    None,
+                                    RpcErrorCode::FileReadFailed,
+                                )
+                            })?;
+                    }
+                }
+                Err(error) => {
+                    let terminal = opened
+                        .seal
+                        .as_ref()
+                        .and_then(|seal| match &seal.completion {
+                            BrokerCompletion::Captured(terminal) => Some(terminal.clone()),
+                            BrokerCompletion::SourceLost(lost) => lost.known_terminal.clone(),
+                        });
+                    return Err(archive_operation_error(
+                        &transcript,
+                        error,
+                        terminal,
+                        RpcErrorCode::FileReadFailed,
+                    ));
                 }
             }
         };
-        let delivered = record.delivery.through_offset();
-        let (start, head, tail, gap) = recover_preview(
-            opened.earliest,
-            opened.received,
-            Some(delivered),
-            |offset, max_bytes| {
-                let transcript = transcript.clone();
-                let id = record.session_id.clone();
-                async move {
-                    match transcript {
-                        ViewTranscript::Local(store) => {
-                            let chunk = store.read_chunk(&id, offset, max_bytes as usize).await?;
-                            anyhow::Ok((chunk.from_offset, chunk.bytes))
-                        }
-                        ViewTranscript::Remote(sink) => {
-                            let (from, _, bytes) = sink.read(offset, max_bytes).await?;
-                            Ok((from, bytes))
-                        }
-                    }
-                }
-            },
-        )
-        .await
-        .map_err(|error| {
-            let terminal = opened
-                .seal
-                .as_ref()
-                .and_then(|seal| match &seal.completion {
-                    BrokerCompletion::Captured(terminal) => Some(terminal.clone()),
-                    BrokerCompletion::SourceLost(lost) => lost.known_terminal.clone(),
-                });
-            archive_operation_error(&transcript, error, terminal, RpcErrorCode::FileReadFailed)
-        })?;
+        opened.earliest = opened
+            .earliest
+            .max(read_earliest.load(std::sync::atomic::Ordering::Relaxed));
         // The archive can be ahead of the asynchronously persisted broker record.
         // Align the memory authority before publishing a cache containing those bytes.
         sessions.capture(&record.session_id, opened.received);
@@ -1700,13 +1833,14 @@ async fn relay_stream(
             tokio::select! {
                 biased;
                 saved = async { pending.front_mut().unwrap().receipt.wait().await }, if !pending.is_empty() => {
-                    saved.map_err(|error| archive_operation_error(
+                    let location = saved.map_err(|error| archive_operation_error(
                         &view.transcript, error, None, RpcErrorCode::FileWriteFailed,
                     ))?;
                     let saved = pending.pop_front().unwrap();
                     {
                         let _capture = view.capture_lock.lock().await;
                         view.publish_append(saved.from, &saved.text);
+                        view.observe_retention(location.earliest_offset);
                     }
                     stream.saved(view.received());
                     continue;
@@ -1827,14 +1961,25 @@ mod tests {
             Arc::ptr_eq(&one, &two),
             "cancelled initialization must not open a second store"
         );
-        one.open_session("owner").await.unwrap();
-        one.append("owner", 0, b"kept").await.unwrap();
-        assert_eq!(two.read("owner", 0, 4).await.unwrap(), b"kept");
+        one.create_session("sess_lazy_owner").await.unwrap();
+        one.append("sess_lazy_owner", 0, b"kept").await.unwrap();
+        assert_eq!(two.read("sess_lazy_owner", 0, 4).await.unwrap(), b"kept");
         transcripts.shutdown().await;
         assert!(transcripts.local_store().await.is_err());
     }
 
     async fn context() -> (
+        tempfile::TempDir,
+        ExecTranscripts,
+        Arc<ExecView>,
+        SessionStore,
+    ) {
+        context_with_ttl(Duration::from_secs(24 * 60 * 60)).await
+    }
+
+    async fn context_with_ttl(
+        ttl: Duration,
+    ) -> (
         tempfile::TempDir,
         ExecTranscripts,
         Arc<ExecView>,
@@ -1857,6 +2002,7 @@ mod tests {
         let transcripts = ExecTranscripts::open(
             TranscriptConfig {
                 dir: root.path().join("transcripts"),
+                ttl,
                 ..TranscriptConfig::default()
             },
             "broker-test",
@@ -1864,7 +2010,7 @@ mod tests {
         .await
         .unwrap();
         let view = transcripts
-            .open_view(
+            .create_view(
                 &record,
                 sessions.clone(),
                 ViewTranscript::Local(transcripts.local_store().await.unwrap()),
@@ -1883,6 +2029,138 @@ mod tests {
     async fn offer(view: &Arc<ExecView>) -> ExecFetchHandoff {
         view.prepare_fetch(Some(100)).await.unwrap()
     }
+
+    #[tokio::test]
+    async fn expired_archive_preserves_restored_completion_without_recreating_history() {
+        for delivered in [false, true] {
+            let (root, transcripts, view, sessions) =
+                context_with_ttl(Duration::from_millis(10)).await;
+            view.append(0, "finished").await.unwrap();
+            let completion = BrokerCompletion::Captured(terminal(8));
+            view.commit_completion(completion.clone()).await.unwrap();
+            if delivered {
+                offer(&view).await.accept();
+            }
+            let path = transcripts.local_store().await.unwrap().entries().await[0]
+                .path
+                .clone();
+            sessions.shutdown().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let store = transcripts.local_store().await.unwrap();
+            let removed = store.maintain().await.unwrap();
+            assert!(
+                removed
+                    .iter()
+                    .any(|entry| entry.session_id == view.public_session_id && entry.removed)
+            );
+            assert!(!path.exists());
+            assert!(!path.with_extension("tlv").exists());
+
+            let restored_sessions =
+                SessionStore::load(root.path().join("sessions.tlv"), "broker-test", 64)
+                    .await
+                    .unwrap();
+            let record = restored_sessions.snapshot(&view.public_session_id).unwrap();
+            assert_eq!(record.completion, Some(completion.clone()));
+            let restored = transcripts
+                .open_view(
+                    &record,
+                    restored_sessions.clone(),
+                    ViewTranscript::Local(store),
+                )
+                .await
+                .unwrap();
+            let fetched = offer(&restored).await;
+            assert_eq!(fetched.fetch().status, ExecViewStatus::Exited);
+            assert!(!fetched.fetch().running);
+            assert_eq!(fetched.fetch().exit_code, Some(7));
+            assert!(fetched.fetch().error.is_none());
+            assert!(fetched.fetch().text.is_empty());
+            assert_eq!(fetched.fetch().to_offset, 8);
+            assert_eq!(fetched.fetch().earliest_offset, 8);
+            assert_eq!(fetched.fetch().gap, !delivered);
+            assert!(fetched.fetch().output_path.is_none());
+            fetched.accept();
+            let next = offer(&restored).await;
+            assert!(next.fetch().text.is_empty());
+            assert!(!next.fetch().gap);
+            assert_eq!(next.fetch().exit_code, Some(7));
+            assert!(next.fetch().output_path.is_none());
+            assert_eq!(
+                restored_sessions
+                    .snapshot(&record.session_id)
+                    .unwrap()
+                    .completion,
+                Some(completion)
+            );
+            assert!(
+                !path.exists(),
+                "restoring a completed mapping must not create a replacement archive"
+            );
+            assert!(!path.with_extension("tlv").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn running_view_continues_at_the_prior_cursor_after_archive_expiration() {
+        let (_root, transcripts, view, sessions) =
+            context_with_ttl(Duration::from_millis(10)).await;
+        view.append(0, "prefix").await.unwrap();
+        let store = transcripts.local_store().await.unwrap();
+        let path = store.entries().await[0].path.clone();
+        assert_eq!(view.received(), 6);
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let removed = store.maintain().await.unwrap();
+        assert!(
+            removed
+                .iter()
+                .any(|entry| entry.session_id == view.public_session_id && entry.removed)
+        );
+        assert!(!path.exists());
+        assert_eq!(
+            view.received(),
+            6,
+            "retention cannot reset the capture cursor"
+        );
+
+        view.append(6, "tail").await.unwrap();
+        assert_eq!(view.received(), 10);
+        assert_eq!(
+            store
+                .open_session(&view.public_session_id)
+                .await
+                .unwrap()
+                .path,
+            path
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"tail");
+        let fetched = offer(&view).await;
+        assert_eq!(fetched.fetch().status, ExecViewStatus::Running);
+        assert_eq!(fetched.fetch().text, "tail");
+        assert_eq!(
+            (
+                fetched.fetch().from_offset,
+                fetched.fetch().to_offset,
+                fetched.fetch().earliest_offset
+            ),
+            (6, 10, 6)
+        );
+        assert!(fetched.fetch().gap);
+        assert_eq!(fetched.fetch().output_path.as_deref(), path.to_str());
+        fetched.accept();
+        let next = offer(&view).await;
+        assert!(next.fetch().text.is_empty());
+        assert!(!next.fetch().gap);
+        assert_eq!(next.fetch().to_offset, 10);
+        assert_eq!(
+            sessions
+                .snapshot(&view.public_session_id)
+                .unwrap()
+                .captured_through,
+            10
+        );
+    }
+
     #[tokio::test]
     async fn cancelled_snapshot_does_not_consume_output_gap_or_terminal() {
         let (_root, _transcripts, view, sessions) = context().await;
@@ -1991,7 +2269,6 @@ mod tests {
                 &TranscriptSeal {
                     completion: completion.clone(),
                     captured_through: 103,
-                    close_cause: None,
                 },
             )
             .await
@@ -2295,7 +2572,6 @@ mod tests {
                         &TranscriptSeal {
                             completion: BrokerCompletion::Captured(terminal(8)),
                             captured_through: 8,
-                            close_cause: None,
                         },
                     )
                     .await

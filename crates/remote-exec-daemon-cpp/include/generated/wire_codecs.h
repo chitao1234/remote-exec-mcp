@@ -268,6 +268,9 @@ Json encode(const TranscriptAck& value);
 bool decode(const Json& value, TranscriptAppendHeader* out, std::string* error);
 Json encode(const TranscriptAppendHeader& value);
 
+bool decode(const Json& value, TranscriptOpenMode* out, std::string* error);
+Json encode(TranscriptOpenMode value);
+
 bool decode(const Json& value, TranscriptOpen* out, std::string* error);
 Json encode(const TranscriptOpen& value);
 

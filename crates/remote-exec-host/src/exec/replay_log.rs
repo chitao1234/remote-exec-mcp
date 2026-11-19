@@ -18,6 +18,20 @@ pub struct ReplayLog {
     capacity: u64,
 }
 
+impl Drop for ReplayLog {
+    fn drop(&mut self) {
+        // This object only adopts an exclusively created private file. A
+        // failed launch has no source registry entry to retire it later.
+        // Normal retirement still owns retryable deletion and its receipt.
+        self.file.take();
+        if let Err(error) = std::fs::remove_file(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %self.path.display(), %error, "failed to remove released exec replay file");
+            }
+        }
+    }
+}
+
 /// One immutable replay range. The offset is selected while holding the replay
 /// owner, so a waiting reader cannot label newer, trimmed data with an old cursor.
 #[derive(Debug)]
@@ -271,6 +285,18 @@ mod tests {
     use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 
     use super::ReplayLog;
+
+    #[test]
+    fn releasing_a_capture_without_a_registry_entry_removes_its_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("00000000.bin");
+        let log = ReplayLog::create_blocking(&path, 1024).unwrap();
+        assert!(path.exists());
+        drop(log);
+        assert!(!path.exists());
+        assert!(ReplayLog::create_blocking(&path, 0).is_err());
+        assert!(!path.exists());
+    }
 
     #[tokio::test]
     async fn capture_completion_waits_for_the_actual_output_write_result() {

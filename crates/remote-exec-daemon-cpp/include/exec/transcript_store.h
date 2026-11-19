@@ -67,9 +67,21 @@ public:
         const std::string& broker_id,
         const std::string& id,
         TranscriptOpenResult* result,
+        std::string* error
+    );
+    bool create_session(
+        const std::string& broker_id,
+        const std::string& id,
+        TranscriptOpenResult* result,
         std::string* error,
-        bool create_new = false,
         bool* already_exists = nullptr
+    );
+    bool continue_session(
+        const std::string& broker_id,
+        const std::string& id,
+        std::uint64_t from_offset,
+        TranscriptOpenResult* result,
+        std::string* error
     );
     bool append(
         const std::string& broker_id,
@@ -122,12 +134,21 @@ public:
 
     class Locked {
     public:
-        bool open_session(
+        // Error-path classification under this archive's operation lock.
+        // A missing half-pair is damage, never normal retention expiry.
+        bool missing() const;
+        bool open_session(const std::string& id, TranscriptOpenResult* result, std::string* error);
+        bool create_session(
             const std::string& id,
             TranscriptOpenResult* result,
             std::string* error,
-            bool create_new = false,
             bool* already_exists = nullptr
+        );
+        bool continue_session(
+            const std::string& id,
+            std::uint64_t from_offset,
+            TranscriptOpenResult* result,
+            std::string* error
         );
         bool append(
             const std::string& id,
@@ -218,7 +239,6 @@ private:
         std::uint64_t file_bytes;
         std::uint64_t earliest_offset;
         std::shared_ptr<const remote_exec::wire::TranscriptSeal> seal;
-        std::uint64_t created_at_ms;
         std::uint64_t last_touched_ms;
         std::vector<TranscriptGap> gaps;
         std::uint16_t schema_minor;
@@ -235,12 +255,15 @@ private:
         bool checkpoint_pending;
     };
 
+    enum class OpenMode { Existing, New, Continue };
+
     bool open_session_locked(
         Entry& entry,
         TranscriptOpenResult* result,
         std::string* error,
-        bool create_new,
-        bool* already_exists
+        OpenMode mode,
+        std::uint64_t from_offset,
+        bool* already_exists = nullptr
     );
     bool append_locked(
         Entry& entry,

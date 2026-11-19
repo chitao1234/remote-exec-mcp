@@ -83,8 +83,6 @@ struct Root {
     std::uint64_t total_bytes{};
     std::uint64_t earliest_offset{};
     wire::Optional<wire::TranscriptSeal> seal{};
-    std::uint64_t created_at_ms{};
-    std::uint64_t last_touched_ms{};
     std::vector<Gap> gaps{};
     // Unknown fields plus immutable raw payloads, not a second known record.
     Record persistent_fields;
@@ -92,8 +90,6 @@ struct Root {
     static const std::uint32_t TOTAL_BYTES = 2U;
     static const std::uint32_t EARLIEST_OFFSET = 3U;
     static const std::uint32_t SEAL = 4U;
-    static const std::uint32_t CREATED_AT_MS = 5U;
-    static const std::uint32_t LAST_TOUCHED_MS = 6U;
     static const std::uint32_t GAPS = 7U;
     static bool known_field(std::uint32_t id) {
         switch (id) {
@@ -101,8 +97,6 @@ struct Root {
         case 2U:
         case 3U:
         case 4U:
-        case 5U:
-        case 6U:
         case 7U:
             return true;
         default:
@@ -133,8 +127,6 @@ struct RootRef {
     std::uint64_t total_bytes;
     std::uint64_t earliest_offset;
     const wire::TranscriptSeal* seal;
-    std::uint64_t created_at_ms;
-    std::uint64_t last_touched_ms;
     const std::vector<GapRef>& gaps;
     const Record& persistent_fields;
     std::vector<std::uint8_t> encode() const;
@@ -156,10 +148,6 @@ inline bool Root::decode(id_tlv::View bytes, Root* out, std::string* error) {
             return false;
         value.seal.has = true;
     }
-    if (!fields.get(5U, &value.created_at_ms, error))
-        return false;
-    if (!fields.get(6U, &value.last_touched_ms, error))
-        return false;
     std::vector<std::vector<std::uint8_t>> gaps_bytes;
     if (!fields.get(7U, &gaps_bytes, error))
         return false;
@@ -172,8 +160,6 @@ inline bool Root::decode(id_tlv::View bytes, Root* out, std::string* error) {
     fields.remove(1U);
     fields.remove(2U);
     fields.remove(3U);
-    fields.remove(5U);
-    fields.remove(6U);
     fields.remove(7U);
     value.persistent_fields = std::move(fields);
     *out = std::move(value);
@@ -185,8 +171,6 @@ inline RootRef Root::as_ref(const std::vector<GapRef>& gaps) const {
         total_bytes,
         earliest_offset,
         seal.has ? &seal.value : nullptr,
-        created_at_ms,
-        last_touched_ms,
         gaps,
         persistent_fields
     };
@@ -210,8 +194,6 @@ inline std::vector<std::uint8_t> RootRef::encode() const {
             throw std::runtime_error("cannot remove immutable stored payload");
         fields.remove(4U);
     }
-    fields.set(5U, created_at_ms);
-    fields.set(6U, last_touched_ms);
     std::vector<std::vector<std::uint8_t>> gaps_bytes;
     gaps_bytes.reserve(gaps.size());
     for (const auto& value : gaps)

@@ -8,7 +8,9 @@
 #include <limits>
 #ifdef _WIN32
 #include <io.h>
+#include <windows.h>
 #else
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 #include <vector>
@@ -23,9 +25,32 @@ namespace {
 
 const std::string LOG_SUFFIX(".log");
 const std::string METADATA_SUFFIX(".tlv");
-// C++ timestamps are monotonic, so this is deliberately a distinct private
-// schema from Rust transcript sidecars. It is independent of the wire version.
+// C++ retains private string gap reasons, so its store has a distinct magic.
+// Retention age is reconstructed from file times; no process clock is persisted.
 namespace layout = remote_exec::store_layouts::cpp_transcript;
+
+std::uint64_t wall_time_ms() {
+#ifdef _WIN32
+    // GetSystemTime is available on the oldest supported Windows versions;
+    // avoid a newer clock import through the C++ runtime.
+    SYSTEMTIME system;
+    FILETIME file;
+    GetSystemTime(&system);
+    if (!SystemTimeToFileTime(&system, &file))
+        return 0U;
+    const std::uint64_t ticks =
+        (static_cast<std::uint64_t>(file.dwHighDateTime) << 32U) | file.dwLowDateTime;
+    const std::uint64_t epoch = 116444736000000000ULL;
+    return ticks > epoch ? (ticks - epoch) / 10000U : 0U;
+#else
+    struct timeval value;
+    if (gettimeofday(&value, nullptr) != 0)
+        return 0U;
+    return value.tv_sec > 0 ? static_cast<std::uint64_t>(value.tv_sec) * 1000U
+                                  + static_cast<std::uint64_t>(value.tv_usec) / 1000U
+                            : 0U;
+#endif
+}
 
 // Own only a file successfully opened by this operation. The stream is
 // declared after this guard, so Windows closes it before removing the path.
@@ -152,18 +177,6 @@ void move_legacy_path(const std::string& source, const std::string& destination)
         throw std::runtime_error("failed to migrate transcript `" + source + "`");
 }
 
-bool read_file_size(const std::string& path, std::uint64_t* size) {
-    path_utils::PathMetadata metadata;
-    if (!path_utils::path_metadata(path, &metadata)) {
-        if (errno != ENOENT)
-            return false;
-        *size = 0U;
-        return true;
-    }
-    *size = metadata.is_regular_file ? metadata.size : 0U;
-    return true;
-}
-
 bool read_metadata_bytes(const std::string& path, std::string* text) {
     FILE* file = path_utils::open_file(path, "rb");
     if (file == nullptr) {
@@ -287,9 +300,8 @@ bool recover_utf8_tail(
 
 TranscriptStore::Entry::Entry()
     : broker_id(), id(), path(), total_bytes(0U), file_bytes(0U), earliest_offset(0U), seal(),
-      created_at_ms(0U), last_touched_ms(0U), gaps(), schema_minor(layout::CURRENT_MINOR),
-      retired(false), retained(0U), touched(0U), inactive(false), initialized(false),
-      checkpoint_pending(false) {
+      last_touched_ms(0U), gaps(), schema_minor(layout::CURRENT_MINOR), retired(false),
+      retained(0U), touched(0U), inactive(false), initialized(false), checkpoint_pending(false) {
 }
 
 TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(config), entries_() {
@@ -410,6 +422,9 @@ bool TranscriptStore::remove_entry(Entry& entry, std::string* error) {
     }
     entry.retired.store(true);
     publish_accounting(entry);
+    // An unused owner directory carries no state of its own. A concurrent
+    // archive or owner marker simply makes this best-effort rmdir fail.
+    (void)path_utils::remove_directory(owner_path(config_, entry.broker_id));
     return true;
 }
 bool TranscriptStore::maintain_owner(const std::string& broker_id, std::string* error) {
@@ -490,14 +505,15 @@ bool TranscriptStore::maintain(std::string* error) {
 }
 
 bool TranscriptStore::maintenance(std::string* error) {
-    const auto now = platform::monotonic_ms();
+    const auto now = wall_time_ms();
+    const auto clock = platform::monotonic_ms();
     const auto previous = last_cleanup_ms_.load();
-    const bool check_ttl = now - previous >= 1000U || previous == 0U || config_.ttl_seconds == 0U;
+    const bool check_ttl = clock - previous >= 1000U || previous == 0U || config_.ttl_seconds == 0U;
     if (!check_ttl && retained_bytes_.load() <= config_.total_bytes
         && entry_count_.load() <= config_.max_entries)
         return true;
     if (check_ttl)
-        last_cleanup_ms_.store(now);
+        last_cleanup_ms_.store(clock);
     typedef std::pair<std::uint64_t, std::shared_ptr<Entry>> Candidate;
     std::vector<Candidate> entries;
     for (const auto& entry : entry_snapshot())
@@ -512,7 +528,7 @@ bool TranscriptStore::maintenance(std::string* error) {
     std::size_t count = entries.size();
     for (const auto& candidate : entries) {
         const auto& entry = candidate.second;
-        const bool expired = check_ttl && entry->inactive.load() && now > candidate.first
+        const bool expired = check_ttl && now > candidate.first
                              && now - candidate.first > config_.ttl_seconds * 1000U;
         if (!expired && count <= config_.max_entries
             && retained_bytes_.load() <= config_.total_bytes)
@@ -522,10 +538,13 @@ bool TranscriptStore::maintenance(std::string* error) {
             BasicLockGuard operation(entry->mutex);
             if (entry->retired.load())
                 continue;
-            if (entry->seal || !entry->io_error.empty()) {
-                const bool still_expired =
-                    expired && now > entry->last_touched_ms
-                    && now - entry->last_touched_ms > config_.ttl_seconds * 1000U;
+            const bool still_expired =
+                expired && now > entry->last_touched_ms
+                && now - entry->last_touched_ms > config_.ttl_seconds * 1000U;
+            // Count pressure evicts completed or failed archives. An unsealed
+            // archive may still have an accepted producer; TTL is the only
+            // ownerless reclamation signal for that state.
+            if (still_expired || entry->seal || !entry->io_error.empty()) {
                 if (!still_expired && count <= config_.max_entries
                     && retained_bytes_.load() <= config_.total_bytes)
                     continue;
@@ -580,70 +599,63 @@ bool TranscriptStore::open_session_locked(
     Entry& entry,
     TranscriptOpenResult* result,
     std::string* error,
-    bool create_new,
+    OpenMode mode,
+    std::uint64_t from_offset,
     bool* already_exists
 ) {
     if (already_exists)
         *already_exists = false;
-    const auto occupied = [&]() {
+    const auto fail = [&](const std::string& message, bool occupied = false) {
         if (already_exists)
-            *already_exists = true;
+            *already_exists = occupied;
         if (error)
-            *error = "transcript already exists";
+            *error = message;
         return false;
     };
-    // This check and physical creation share the archive's operation lock.
-    // Even an empty archive claimed by another caller is an occupied name.
-    if (create_new && entry.initialized)
-        return occupied();
-    if (config_.dir.empty()) {
-        if (error)
-            *error = "exec_output_dir is not configured";
-        return false;
+    if (entry.initialized && mode == OpenMode::New)
+        return fail("transcript already exists", true);
+    if (config_.dir.empty())
+        return fail("exec_output_dir is not configured");
+    if (!entry.initialized) {
+        if (mode == OpenMode::Existing)
+            return fail("transcript archive is unavailable or expired");
+        // A continuation can recreate a wholly absent archive at a known
+        // logical cursor. Never reinterpret a damaged half-pair as expiry.
+        path_utils::PathMetadata metadata;
+        const auto sidecar = metadata_path(config_, entry.broker_id, entry.id);
+        const bool payload_exists = path_utils::path_metadata_no_follow(entry.path, &metadata);
+        if (!payload_exists && errno != ENOENT)
+            return fail("failed to inspect transcript payload");
+        const bool metadata_exists = path_utils::path_metadata_no_follow(sidecar, &metadata);
+        if (!metadata_exists && errno != ENOENT)
+            return fail("failed to inspect transcript metadata");
+        if (payload_exists || metadata_exists)
+            return fail(
+                mode == OpenMode::New ? "transcript already exists"
+                                      : "transcript archive has an unreadable payload or metadata",
+                mode == OpenMode::New
+            );
+        path_utils::create_parent_directories(entry.path);
+        entry.output.reset(path_utils::open_file_exclusive(entry.path));
+        if (!entry.output.valid() && errno == ENOENT) {
+            // Retention can remove an empty owner directory between mkdir
+            // and open while a different archive is being created.
+            path_utils::create_parent_directories(entry.path);
+            entry.output.reset(path_utils::open_file_exclusive(entry.path));
+        }
+        if (!entry.output.valid())
+            return fail("failed to create transcript", mode == OpenMode::New && errno == EEXIST);
+        entry.total_bytes = entry.earliest_offset = mode == OpenMode::Continue ? from_offset : 0U;
+        entry.file_bytes = 0U;
+        entry.initialized = true;
+        entry.last_touched_ms = wall_time_ms();
+        if (!persist(entry))
+            return fail("failed to persist transcript metadata");
+    } else if (entry.checkpoint_pending && !persist(entry)) {
+        return fail("failed to retry transcript mapping checkpoint");
     }
     if (!flush(entry, error))
         return false;
-    if (!entry.initialized) {
-        path_utils::create_parent_directories(entry.path);
-        if (create_new) {
-            path_utils::PathMetadata metadata;
-            if (path_utils::path_metadata_no_follow(
-                    metadata_path(config_, entry.broker_id, entry.id),
-                    &metadata
-                ))
-                return occupied();
-            if (errno != ENOENT) {
-                if (error)
-                    *error = "failed to inspect transcript metadata";
-                return false;
-            }
-        }
-        entry.output.reset(
-            create_new ? path_utils::open_file_exclusive(entry.path)
-                       : path_utils::open_file(entry.path, "ab")
-        );
-        if (!entry.output.valid()) {
-            if (create_new && errno == EEXIST)
-                return occupied();
-            if (error)
-                *error = "failed to create transcript";
-            return false;
-        }
-        if (!read_file_size(entry.path, &entry.file_bytes)) {
-            if (error)
-                *error = "failed to stat transcript";
-            return false;
-        }
-        entry.total_bytes = entry.file_bytes;
-        entry.created_at_ms = platform::monotonic_ms();
-        entry.initialized = true;
-    }
-    entry.last_touched_ms = platform::monotonic_ms();
-    if (!persist(entry)) {
-        if (error)
-            *error = "failed to persist transcript metadata";
-        return false;
-    }
     if (result) {
         result->path = entry.path;
         result->received_offset = result->total_bytes = entry.total_bytes;
@@ -659,16 +671,11 @@ bool TranscriptStore::append_locked(
     std::string* error,
     const OwnedBytes* fragments
 ) {
-    if (!entry.initialized || from_offset > entry.total_bytes) {
+    if (!open_session_locked(entry, nullptr, error, OpenMode::Continue, from_offset))
+        return false;
+    if (from_offset > entry.total_bytes) {
         if (error)
             *error = "transcript append starts past the current end";
-        return false;
-    }
-    if (!flush(entry, error))
-        return false;
-    if (entry.checkpoint_pending && !persist(entry)) {
-        if (error)
-            *error = "failed to retry transcript mapping checkpoint";
         return false;
     }
     const auto length = fragments ? fragments->size() : bytes.size;
@@ -708,7 +715,7 @@ bool TranscriptStore::append_locked(
         write_part(bytes);
     if (!flush(entry, error))
         return false;
-    entry.last_touched_ms = platform::monotonic_ms();
+    entry.last_touched_ms = wall_time_ms();
     std::uint64_t freed = 0U;
     if (!enforce_session_cap(&entry, &freed, error))
         return false;
@@ -728,16 +735,16 @@ bool TranscriptStore::record_gap_locked(
     const std::string& reason,
     std::string* error
 ) {
-    if (from_offset > to_offset || from_offset > entry.total_bytes) {
+    if (from_offset > to_offset) {
         if (error)
             *error = "invalid transcript gap";
         return false;
     }
-    if (!flush(entry, error))
+    if (!open_session_locked(entry, nullptr, error, OpenMode::Continue, from_offset))
         return false;
-    if (entry.checkpoint_pending && !persist(entry)) {
+    if (from_offset > entry.total_bytes) {
         if (error)
-            *error = "failed to retry transcript mapping checkpoint";
+            *error = "invalid transcript gap";
         return false;
     }
     if (to_offset <= entry.total_bytes)
@@ -753,7 +760,7 @@ bool TranscriptStore::record_gap_locked(
     else
         entry.gaps.push_back(TranscriptGap(entry.total_bytes, to_offset, reason));
     entry.total_bytes = to_offset;
-    entry.last_touched_ms = platform::monotonic_ms();
+    entry.last_touched_ms = wall_time_ms();
     if (!persist(entry)) {
         if (error)
             *error = "failed to persist transcript gap";
@@ -793,7 +800,12 @@ bool TranscriptStore::read_locked(
     std::string* error,
     std::uint64_t* file_offset
 ) {
-    if (!entry.initialized || !flush(entry, error))
+    if (!entry.initialized) {
+        if (error)
+            *error = "transcript archive is unavailable or expired";
+        return false;
+    }
+    if (!flush(entry, error))
         return false;
     auto start = std::min(std::max(from_offset, entry.earliest_offset), entry.total_bytes);
     auto end = entry.total_bytes;
@@ -831,7 +843,7 @@ bool TranscriptStore::seal_locked(
     const remote_exec::wire::TranscriptSeal& value,
     std::string* error
 ) {
-    if (!entry.initialized || !flush(entry, error))
+    if (!open_session_locked(entry, nullptr, error, OpenMode::Continue, value.captured_through))
         return false;
     if (value.captured_through != entry.total_bytes) {
         if (error)
@@ -859,7 +871,7 @@ bool TranscriptStore::seal_locked(
     if (!close_output(entry, error))
         return false;
     entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(value);
-    entry.last_touched_ms = platform::monotonic_ms();
+    entry.last_touched_ms = wall_time_ms();
     if (!persist(entry)) {
         entry.seal.reset();
         if (error)
@@ -911,6 +923,14 @@ void TranscriptStore::load_existing() {
         for (const auto& info : files) {
             if (!info.is_regular_file || info.is_symlink)
                 continue;
+            if (info.name.size() > 8U
+                && (info.name.compare(info.name.size() - 8U, 8U, ".log.tmp") == 0
+                    || info.name.compare(info.name.size() - 8U, 8U, ".tlv.tmp") == 0)) {
+                // Startup owns the root exclusively; no live rewrite can be
+                // using an unfinished temporary file from the previous run.
+                (void)path_utils::remove_path(path_utils::join_path(dir, info.name));
+                continue;
+            }
             if (info.name.compare(0U, 8U, "session-") == 0 && info.name.size() >= 5U
                 && info.name.compare(info.name.size() - 5U, 5U, ".json") == 0)
                 throw std::runtime_error(
@@ -940,11 +960,9 @@ void TranscriptStore::load_existing() {
             entry.id = std::move(saved.id);
             entry.total_bytes = saved.total_bytes;
             entry.earliest_offset = saved.earliest_offset;
-            entry.created_at_ms = saved.created_at_ms;
-            // Monotonic times cannot survive a machine reboot. Keep persisted
-            // ordering when it fits this uptime, otherwise start this history now.
-            entry.last_touched_ms = std::min(saved.last_touched_ms, platform::monotonic_ms());
             entry.persistent_fields = std::move(saved.persistent_fields);
+            entry.persistent_fields.remove(5U);
+            entry.persistent_fields.remove(6U);
             entry.path = session_path(config_, broker_id, entry.id);
             const auto current_metadata = metadata_path(config_, entry.broker_id, entry.id);
             const auto legacy_metadata =
@@ -980,9 +998,19 @@ void TranscriptStore::load_existing() {
             path_utils::PathMetadata file_metadata;
             if (!path_utils::path_metadata(entry.path, &file_metadata)
                 || !file_metadata.is_regular_file) {
-                continue;
+                throw std::runtime_error(
+                    "transcript metadata has no readable payload `" + path + "`"
+                );
             }
             file_size = file_metadata.size;
+            std::uint64_t modified = 0U, sidecar_modified = 0U;
+            if (!path_utils::modified_time_ms(entry.path, &modified)
+                || !path_utils::modified_time_ms(current_metadata, &sidecar_modified))
+                throw std::runtime_error(
+                    "failed to inspect transcript modification time `" + path + "`"
+                );
+            modified = std::max(modified, sidecar_modified);
+            entry.last_touched_ms = modified;
             if (entry.earliest_offset > entry.total_bytes || file_size < retained_bytes(entry)
                 || (entry.seal && file_size != retained_bytes(entry))
                 || (!entry.seal
@@ -1017,13 +1045,27 @@ void TranscriptStore::load_existing() {
                 continue;
             const auto id = info.name.substr(0U, info.name.size() - LOG_SUFFIX.size());
             const auto found = entries_.find(std::make_pair(broker_id, id));
-            if (found == entries_.end()
-                || found->second->path != path_utils::join_path(dir, info.name))
+            const auto path = path_utils::join_path(dir, info.name);
+            if (found == entries_.end()) {
+                path_utils::PathMetadata payload, metadata;
+                if (path_utils::path_metadata_no_follow(path, &payload) && payload.size == 0U
+                    && !path_utils::path_metadata_no_follow(
+                        metadata_path(config_, broker_id, id),
+                        &metadata
+                    )
+                    && errno == ENOENT) {
+                    // A crash before the initial checkpoint cannot have
+                    // acknowledged this empty, unpublished archive.
+                    (void)path_utils::remove_path(path);
+                    continue;
+                }
+            }
+            if (found == entries_.end() || found->second->path != path)
                 throw std::runtime_error(
-                    "transcript payload has no readable metadata `"
-                    + path_utils::join_path(dir, info.name) + "`"
+                    "transcript payload has no readable metadata `" + path + "`"
                 );
         }
+        (void)path_utils::remove_directory(dir);
     }
 }
 
@@ -1125,8 +1167,6 @@ bool TranscriptStore::persist(Entry& entry) const {
                 entry.total_bytes,
                 entry.earliest_offset,
                 entry.seal.get(),
-                entry.created_at_ms,
-                entry.last_touched_ms,
                 gaps,
                 entry.persistent_fields
             }
@@ -1302,16 +1342,47 @@ bool TranscriptStore::perform(
     return owner_healthy;
 }
 
+bool TranscriptStore::Locked::missing() const {
+    if (entry_.initialized)
+        return false;
+    path_utils::PathMetadata metadata;
+    if (path_utils::path_metadata_no_follow(entry_.path, &metadata) || errno != ENOENT)
+        return false;
+    return !path_utils::path_metadata_no_follow(
+               metadata_path(store_.config_, entry_.broker_id, entry_.id),
+               &metadata
+           )
+           && errno == ENOENT;
+}
+
 bool TranscriptStore::Locked::open_session(
     const std::string& id,
     TranscriptOpenResult* result,
+    std::string* error
+) {
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
+    return store_.open_session_locked(entry_, result, error, OpenMode::Existing, 0U);
+}
+bool TranscriptStore::Locked::create_session(
+    const std::string& id,
+    TranscriptOpenResult* result,
     std::string* error,
-    bool create_new,
     bool* already_exists
 ) {
     if (id != entry_.id)
         throw std::logic_error("transcript operation crossed archive ownership");
-    return store_.open_session_locked(entry_, result, error, create_new, already_exists);
+    return store_.open_session_locked(entry_, result, error, OpenMode::New, 0U, already_exists);
+}
+bool TranscriptStore::Locked::continue_session(
+    const std::string& id,
+    std::uint64_t from_offset,
+    TranscriptOpenResult* result,
+    std::string* error
+) {
+    if (id != entry_.id)
+        throw std::logic_error("transcript operation crossed archive ownership");
+    return store_.open_session_locked(entry_, result, error, OpenMode::Continue, from_offset);
 }
 bool TranscriptStore::Locked::append(
     const std::string& id,
@@ -1410,8 +1481,23 @@ bool TranscriptStore::open_session(
     const std::string& broker_id,
     const std::string& id,
     TranscriptOpenResult* result,
+    std::string* error
+) {
+    bool ok = false;
+    const bool maintained = perform(
+        broker_id,
+        id,
+        {},
+        [&](Locked& view) { ok = view.open_session(id, result, error); },
+        error
+    );
+    return maintained && ok;
+}
+bool TranscriptStore::create_session(
+    const std::string& broker_id,
+    const std::string& id,
+    TranscriptOpenResult* result,
     std::string* error,
-    bool create_new,
     bool* already_exists
 ) {
     bool ok = false;
@@ -1419,9 +1505,24 @@ bool TranscriptStore::open_session(
         broker_id,
         id,
         {},
-        [&](Locked& view) {
-            ok = view.open_session(id, result, error, create_new, already_exists);
-        },
+        [&](Locked& view) { ok = view.create_session(id, result, error, already_exists); },
+        error
+    );
+    return maintained && ok;
+}
+bool TranscriptStore::continue_session(
+    const std::string& broker_id,
+    const std::string& id,
+    std::uint64_t from_offset,
+    TranscriptOpenResult* result,
+    std::string* error
+) {
+    bool ok = false;
+    const bool maintained = perform(
+        broker_id,
+        id,
+        {},
+        [&](Locked& view) { ok = view.continue_session(id, from_offset, result, error); },
         error
     );
     return maintained && ok;

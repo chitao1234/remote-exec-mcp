@@ -8168,6 +8168,10 @@ template <> struct Codec<wire::TranscriptAck> {
         (void)error;
         if (!Codec<std::uint64_t>::check(value.through_offset, minor, error))
             return false;
+        if (value.earliest_offset != 0) {
+            if (!Codec<std::uint64_t>::check(value.earliest_offset, minor, error))
+                return false;
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -8175,6 +8179,9 @@ template <> struct Codec<wire::TranscriptAck> {
         (void)value;
         std::size_t length = 0U;
         length += field_size(1U, value.through_offset, minor);
+        if (value.earliest_offset != 0) {
+            length += field_size(2U, value.earliest_offset, minor);
+        }
         return length;
     }
     static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
@@ -8182,11 +8189,14 @@ template <> struct Codec<wire::TranscriptAck> {
         (void)value;
         (void)out;
         field(out, 1U, value.through_offset, minor);
+        if (value.earliest_offset != 0) {
+            field(out, 2U, value.earliest_offset, minor);
+        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[1] = {};
+        bool seen[2] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -8196,10 +8206,22 @@ template <> struct Codec<wire::TranscriptAck> {
             if (result == Result::Invalid)
                 return invalid(error, "invalid field framing");
             switch (item.id) {
-            case 1U:
+            case 2U:
                 if (seen[0])
-                    return invalid(error, "duplicate TranscriptAck.through_offset");
+                    return invalid(error, "duplicate TranscriptAck.earliest_offset");
                 seen[0] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.earliest_offset,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 1U:
+                if (seen[1])
+                    return invalid(error, "duplicate TranscriptAck.through_offset");
+                seen[1] = true;
                 if (!Codec<std::uint64_t>::read(
                         View{item.payload, item.length},
                         &value.through_offset,
@@ -8212,7 +8234,7 @@ template <> struct Codec<wire::TranscriptAck> {
                 break;
             }
         }
-        if (!seen[0])
+        if (!seen[1])
             return invalid(error, "missing TranscriptAck.through_offset");
         *out = std::move(value);
         return true;
@@ -8294,6 +8316,75 @@ template <> struct Codec<wire::TranscriptAppendHeader> {
         return true;
     }
 };
+template <> struct Codec<wire::TranscriptOpenMode> {
+    using Type = wire::TranscriptOpenMode;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        switch (value) {
+        case Type::CreateNew:
+            return true;
+        case Type::Resume:
+            return true;
+        case Type::Continue:
+            return true;
+        }
+        return invalid(error, "invalid closed enum value");
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        switch (value) {
+        case Type::CreateNew:
+            return varint_size(1U);
+        case Type::Resume:
+            return varint_size(2U);
+        case Type::Continue:
+            return varint_size(3U);
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        switch (value) {
+        case Type::CreateNew:
+            write_uvarint(out, 1U);
+            return;
+        case Type::Resume:
+            write_uvarint(out, 2U);
+            return;
+        case Type::Continue:
+            write_uvarint(out, 3U);
+            return;
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        std::uint64_t id;
+        if (!scalar(bytes, &id, error))
+            return false;
+        switch (id) {
+        case 1U: {
+            *out = Type::CreateNew;
+            return true;
+        }
+        case 2U: {
+            *out = Type::Resume;
+            return true;
+        }
+        case 3U: {
+            *out = Type::Continue;
+            return true;
+        }
+        default:
+            return invalid(error, "unknown closed enum value");
+        }
+    }
+};
 template <> struct Codec<wire::TranscriptOpen> {
     using Type = wire::TranscriptOpen;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
@@ -8302,8 +8393,10 @@ template <> struct Codec<wire::TranscriptOpen> {
         (void)error;
         if (!Codec<std::string>::check(value.public_session_id, minor, error))
             return false;
-        if (value.create_new) {
-            if (!Codec<bool>::check(value.create_new, minor, error))
+        if (!Codec<wire::TranscriptOpenMode>::check(value.mode, minor, error))
+            return false;
+        if (value.from_offset != 0) {
+            if (!Codec<std::uint64_t>::check(value.from_offset, minor, error))
                 return false;
         }
         return true;
@@ -8313,8 +8406,9 @@ template <> struct Codec<wire::TranscriptOpen> {
         (void)value;
         std::size_t length = 0U;
         length += field_size(1U, value.public_session_id, minor);
-        if (value.create_new) {
-            length += field_size(2U, value.create_new, minor);
+        length += field_size(3U, value.mode, minor);
+        if (value.from_offset != 0) {
+            length += field_size(4U, value.from_offset, minor);
         }
         return length;
     }
@@ -8323,14 +8417,15 @@ template <> struct Codec<wire::TranscriptOpen> {
         (void)value;
         (void)out;
         field(out, 1U, value.public_session_id, minor);
-        if (value.create_new) {
-            field(out, 2U, value.create_new, minor);
+        field(out, 3U, value.mode, minor);
+        if (value.from_offset != 0) {
+            field(out, 4U, value.from_offset, minor);
         }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[2] = {};
+        bool seen[3] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -8352,13 +8447,25 @@ template <> struct Codec<wire::TranscriptOpen> {
                     ))
                     return false;
                 break;
-            case 2U:
+            case 3U:
                 if (seen[1])
-                    return invalid(error, "duplicate TranscriptOpen.create_new");
+                    return invalid(error, "duplicate TranscriptOpen.mode");
                 seen[1] = true;
-                if (!Codec<bool>::read(
+                if (!Codec<wire::TranscriptOpenMode>::read(
                         View{item.payload, item.length},
-                        &value.create_new,
+                        &value.mode,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 4U:
+                if (seen[2])
+                    return invalid(error, "duplicate TranscriptOpen.from_offset");
+                seen[2] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.from_offset,
                         minor,
                         error
                     ))
@@ -8370,6 +8477,8 @@ template <> struct Codec<wire::TranscriptOpen> {
         }
         if (!seen[0])
             return invalid(error, "missing TranscriptOpen.public_session_id");
+        if (!seen[1])
+            return invalid(error, "missing TranscriptOpen.mode");
         *out = std::move(value);
         return true;
     }
@@ -8384,10 +8493,6 @@ template <> struct Codec<wire::TranscriptSeal> {
             return false;
         if (!Codec<std::uint64_t>::check(value.captured_through, minor, error))
             return false;
-        if (value.close_cause.has) {
-            if (!Codec<wire::ExecCloseCause>::check(value.close_cause.value, minor, error))
-                return false;
-        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -8396,9 +8501,6 @@ template <> struct Codec<wire::TranscriptSeal> {
         std::size_t length = 0U;
         length += field_size(1U, value.completion, minor);
         length += field_size(2U, value.captured_through, minor);
-        if (value.close_cause.has) {
-            length += field_size(3U, value.close_cause.value, minor);
-        }
         return length;
     }
     static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
@@ -8407,14 +8509,11 @@ template <> struct Codec<wire::TranscriptSeal> {
         (void)out;
         field(out, 1U, value.completion, minor);
         field(out, 2U, value.captured_through, minor);
-        if (value.close_cause.has) {
-            field(out, 3U, value.close_cause.value, minor);
-        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[3] = {};
+        bool seen[2] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -8447,19 +8546,6 @@ template <> struct Codec<wire::TranscriptSeal> {
                         error
                     ))
                     return false;
-                break;
-            case 3U:
-                if (seen[2])
-                    return invalid(error, "duplicate TranscriptSeal.close_cause");
-                seen[2] = true;
-                if (!Codec<wire::ExecCloseCause>::read(
-                        View{item.payload, item.length},
-                        &value.close_cause.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.close_cause.has = true;
                 break;
             default:
                 break;
@@ -8698,6 +8784,10 @@ template <> struct Codec<wire::TranscriptReadResult> {
             return false;
         if (!Codec<std::uint64_t>::check(value.total_bytes, minor, error))
             return false;
+        if (value.earliest_offset != 0) {
+            if (!Codec<std::uint64_t>::check(value.earliest_offset, minor, error))
+                return false;
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -8708,6 +8798,9 @@ template <> struct Codec<wire::TranscriptReadResult> {
         length += field_size(2U, value.file_offset, minor);
         length += field_size(3U, value.length, minor);
         length += field_size(4U, value.total_bytes, minor);
+        if (value.earliest_offset != 0) {
+            length += field_size(5U, value.earliest_offset, minor);
+        }
         return length;
     }
     static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
@@ -8718,11 +8811,14 @@ template <> struct Codec<wire::TranscriptReadResult> {
         field(out, 2U, value.file_offset, minor);
         field(out, 3U, value.length, minor);
         field(out, 4U, value.total_bytes, minor);
+        if (value.earliest_offset != 0) {
+            field(out, 5U, value.earliest_offset, minor);
+        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[4] = {};
+        bool seen[5] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -8732,10 +8828,22 @@ template <> struct Codec<wire::TranscriptReadResult> {
             if (result == Result::Invalid)
                 return invalid(error, "invalid field framing");
             switch (item.id) {
-            case 1U:
+            case 5U:
                 if (seen[0])
-                    return invalid(error, "duplicate TranscriptReadResult.from_offset");
+                    return invalid(error, "duplicate TranscriptReadResult.earliest_offset");
                 seen[0] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.earliest_offset,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 1U:
+                if (seen[1])
+                    return invalid(error, "duplicate TranscriptReadResult.from_offset");
+                seen[1] = true;
                 if (!Codec<std::uint64_t>::read(
                         View{item.payload, item.length},
                         &value.from_offset,
@@ -8745,9 +8853,9 @@ template <> struct Codec<wire::TranscriptReadResult> {
                     return false;
                 break;
             case 2U:
-                if (seen[1])
+                if (seen[2])
                     return invalid(error, "duplicate TranscriptReadResult.file_offset");
-                seen[1] = true;
+                seen[2] = true;
                 if (!Codec<std::uint64_t>::read(
                         View{item.payload, item.length},
                         &value.file_offset,
@@ -8757,9 +8865,9 @@ template <> struct Codec<wire::TranscriptReadResult> {
                     return false;
                 break;
             case 3U:
-                if (seen[2])
+                if (seen[3])
                     return invalid(error, "duplicate TranscriptReadResult.length");
-                seen[2] = true;
+                seen[3] = true;
                 if (!Codec<std::uint64_t>::read(
                         View{item.payload, item.length},
                         &value.length,
@@ -8769,9 +8877,9 @@ template <> struct Codec<wire::TranscriptReadResult> {
                     return false;
                 break;
             case 4U:
-                if (seen[3])
+                if (seen[4])
                     return invalid(error, "duplicate TranscriptReadResult.total_bytes");
-                seen[3] = true;
+                seen[4] = true;
                 if (!Codec<std::uint64_t>::read(
                         View{item.payload, item.length},
                         &value.total_bytes,
@@ -8784,13 +8892,13 @@ template <> struct Codec<wire::TranscriptReadResult> {
                 break;
             }
         }
-        if (!seen[0])
-            return invalid(error, "missing TranscriptReadResult.from_offset");
         if (!seen[1])
-            return invalid(error, "missing TranscriptReadResult.file_offset");
+            return invalid(error, "missing TranscriptReadResult.from_offset");
         if (!seen[2])
-            return invalid(error, "missing TranscriptReadResult.length");
+            return invalid(error, "missing TranscriptReadResult.file_offset");
         if (!seen[3])
+            return invalid(error, "missing TranscriptReadResult.length");
+        if (!seen[4])
             return invalid(error, "missing TranscriptReadResult.total_bytes");
         *out = std::move(value);
         return true;
@@ -8802,22 +8910,27 @@ template <> struct Codec<wire::TranscriptSealed> {
         (void)minor;
         (void)value;
         (void)error;
+        if (!Codec<std::uint64_t>::check(value.earliest_offset, minor, error))
+            return false;
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
         (void)minor;
         (void)value;
         std::size_t length = 0U;
+        length += field_size(1U, value.earliest_offset, minor);
         return length;
     }
     static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
         (void)minor;
         (void)value;
         (void)out;
+        field(out, 1U, value.earliest_offset, minor);
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
+        bool seen[1] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -8827,10 +8940,24 @@ template <> struct Codec<wire::TranscriptSealed> {
             if (result == Result::Invalid)
                 return invalid(error, "invalid field framing");
             switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate TranscriptSealed.earliest_offset");
+                seen[0] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.earliest_offset,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
             default:
                 break;
             }
         }
+        if (!seen[0])
+            return invalid(error, "missing TranscriptSealed.earliest_offset");
         *out = std::move(value);
         return true;
     }

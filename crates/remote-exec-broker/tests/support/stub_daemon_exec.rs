@@ -471,10 +471,14 @@ pub(super) async fn transcript(
             })
         })
         .await?;
-    let opened = if open.create_new {
-        store.create_session(&open.public_session_id).await
-    } else {
-        store.open_session(&open.public_session_id).await
+    let opened = match open.mode {
+        TranscriptOpenMode::CreateNew => store.create_session(&open.public_session_id).await,
+        TranscriptOpenMode::Resume => store.open_session(&open.public_session_id).await,
+        TranscriptOpenMode::Continue => {
+            store
+                .continue_session(&open.public_session_id, open.from_offset)
+                .await
+        }
     };
     let opened = match opened {
         Ok(opened) => opened,
@@ -484,6 +488,17 @@ pub(super) async fn transcript(
                 &DomainError::new(
                     RpcErrorCode::TranscriptExists,
                     "transcript session already exists",
+                ),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            remote_exec_mux::write_error(
+                stream,
+                &DomainError::new(
+                    RpcErrorCode::TranscriptNotFound,
+                    "transcript session does not exist",
                 ),
             )
             .await?;
@@ -527,11 +542,14 @@ pub(super) async fn transcript(
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 wait_transcript_response(stream, &state, MessageKind::TranscriptAppendHeader)
                     .await?;
+                let (earliest_offset, through_offset) =
+                    store.offsets(&open.public_session_id).await?;
                 write_json(
                     stream,
                     MessageKind::TranscriptAck,
                     &TranscriptAck {
-                        through_offset: store.offsets(&open.public_session_id).await?.1,
+                        earliest_offset,
+                        through_offset,
                     },
                 )
                 .await?;
@@ -551,11 +569,14 @@ pub(super) async fn transcript(
                         reason,
                     )
                     .await?;
+                let (earliest_offset, through_offset) =
+                    store.offsets(&open.public_session_id).await?;
                 write_json(
                     stream,
                     MessageKind::TranscriptAck,
                     &TranscriptAck {
-                        through_offset: store.offsets(&open.public_session_id).await?.1,
+                        earliest_offset,
+                        through_offset,
                     },
                 )
                 .await?;
@@ -581,6 +602,7 @@ pub(super) async fn transcript(
                     stream,
                     MessageKind::TranscriptReadResult,
                     &TranscriptReadResult {
+                        earliest_offset: chunk.earliest_offset,
                         from_offset: from,
                         file_offset: chunk.file_offset,
                         length: bytes.len() as u64,
@@ -603,8 +625,15 @@ pub(super) async fn transcript(
                     .await?;
                     return Ok(());
                 }
-                store.seal(&open.public_session_id, &seal).await?;
-                write_json(stream, MessageKind::TranscriptSealed, &TranscriptSealed {}).await?;
+                let sealed = store.seal(&open.public_session_id, &seal).await?;
+                write_json(
+                    stream,
+                    MessageKind::TranscriptSealed,
+                    &TranscriptSealed {
+                        earliest_offset: sealed.earliest_offset,
+                    },
+                )
+                .await?;
             }
 
             other => anyhow::bail!("unexpected transcript request {other:?}"),

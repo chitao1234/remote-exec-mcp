@@ -31,25 +31,36 @@ fn shared_handshake_vectors_match_and_reject_malformed_fields() {
 }
 
 #[test]
-fn transcript_open_vectors_keep_creation_explicit_and_default_to_resume() {
+fn transcript_open_vectors_keep_archive_modes_explicit() {
     use remote_exec_proto::generated::messages::message;
-    use remote_exec_proto::{message_codec, wire_contract::TranscriptOpen};
+    use remote_exec_proto::{
+        message_codec,
+        wire_contract::{TranscriptOpen, TranscriptOpenMode},
+    };
 
-    // Field 1 has a 21-byte UTF-8 ID. Field 2 is a one-byte boolean,
-    // omitted when false. These bytes are independent of the generated writer.
-    let resume_bytes = b"\x01\x15sess_0123456789abcdef";
-    let create_bytes = b"\x01\x15sess_0123456789abcdef\x02\x01\x01";
+    // Field 1 has a 21-byte UTF-8 ID. Required field 3 selects the archive
+    // operation; field 4 omits offset zero. These bytes do not use the writer.
+    let resume_bytes = b"\x01\x15sess_0123456789abcdef\x03\x01\x02";
+    let create_bytes = b"\x01\x15sess_0123456789abcdef\x03\x01\x01";
+    let continue_bytes = b"\x01\x15sess_0123456789abcdef\x03\x01\x03\x04\x02\xac\x02";
     let resume = TranscriptOpen {
         public_session_id: "sess_0123456789abcdef".into(),
-        create_new: false,
+        mode: TranscriptOpenMode::Resume,
+        from_offset: 0,
     };
     let create = TranscriptOpen {
-        create_new: true,
+        mode: TranscriptOpenMode::CreateNew,
+        ..resume.clone()
+    };
+    let continued = TranscriptOpen {
+        mode: TranscriptOpenMode::Continue,
+        from_offset: 300,
         ..resume.clone()
     };
     for (expected, bytes) in [
         (&resume, resume_bytes.as_slice()),
         (&create, create_bytes.as_slice()),
+        (&continued, continue_bytes.as_slice()),
     ] {
         assert_eq!(
             message_codec::encode::<message::TranscriptOpen>(expected, 0)
@@ -64,7 +75,7 @@ fn transcript_open_vectors_keep_creation_explicit_and_default_to_resume() {
     }
     assert_eq!(
         message_codec::decode::<message::TranscriptOpen>(
-            b"\x01\x15sess_0123456789abcdef\x02\x01\x00",
+            b"\x01\x15sess_0123456789abcdef\x03\x01\x02\x04\x01\x00",
             0
         )
         .unwrap(),
@@ -73,38 +84,93 @@ fn transcript_open_vectors_keep_creation_explicit_and_default_to_resume() {
 }
 
 #[test]
-fn transcript_open_rejects_malformed_or_duplicate_creation_flags() {
+fn transcript_open_rejects_missing_unknown_or_malformed_archive_modes() {
     use remote_exec_proto::generated::messages::message;
     use remote_exec_proto::id_tlv::value::CodecError;
     use remote_exec_proto::message_codec;
 
-    for bytes in [
-        b"\x01\x15sess_0123456789abcdef\x02\x00".as_slice(),
-        b"\x01\x15sess_0123456789abcdef\x02\x01\x02".as_slice(),
-        b"\x01\x15sess_0123456789abcdef\x02\x02\x01\x00".as_slice(),
-    ] {
-        assert_eq!(
-            message_codec::decode::<message::TranscriptOpen>(bytes, 0),
-            Err(CodecError::InvalidValue)
-        );
-    }
     assert_eq!(
         message_codec::decode::<message::TranscriptOpen>(
-            b"\x01\x15sess_0123456789abcdef\x02\x01\x00\x02\x01\x01",
-            0
-        ),
-        Err(CodecError::DuplicateField(2))
-    );
-    assert_eq!(
-        message_codec::decode::<message::TranscriptOpen>(
-            b"\x01\x15sess_0123456789abcdef\x02\x01",
+            b"\x01\x15sess_0123456789abcdef\x03\x00",
             0
         ),
         Err(CodecError::Framing(Error::Truncated))
     );
     assert_eq!(
-        message_codec::decode::<message::TranscriptOpen>(b"\x02\x01\x01", 0),
+        message_codec::decode::<message::TranscriptOpen>(
+            b"\x01\x15sess_0123456789abcdef\x03\x02\x01\x00",
+            0
+        ),
+        Err(CodecError::InvalidValue)
+    );
+    assert_eq!(
+        message_codec::decode::<message::TranscriptOpen>(
+            b"\x01\x15sess_0123456789abcdef\x03\x01\x01\x03\x01\x02",
+            0
+        ),
+        Err(CodecError::DuplicateField(3))
+    );
+    assert_eq!(
+        message_codec::decode::<message::TranscriptOpen>(
+            b"\x01\x15sess_0123456789abcdef\x03\x01",
+            0
+        ),
+        Err(CodecError::Framing(Error::Truncated))
+    );
+    assert_eq!(
+        message_codec::decode::<message::TranscriptOpen>(b"\x03\x01\x01", 0),
         Err(CodecError::MissingField(1))
+    );
+    for legacy in [
+        b"\x01\x15sess_0123456789abcdef".as_slice(),
+        b"\x01\x15sess_0123456789abcdef\x02\x01\x01".as_slice(),
+    ] {
+        assert_eq!(
+            message_codec::decode::<message::TranscriptOpen>(legacy, 0),
+            Err(CodecError::MissingField(3))
+        );
+    }
+    assert_eq!(
+        message_codec::decode::<message::TranscriptOpen>(
+            b"\x01\x15sess_0123456789abcdef\x03\x01\x04",
+            0
+        ),
+        Err(CodecError::UnknownVariant(4))
+    );
+}
+
+#[test]
+fn transcript_retention_results_include_the_authoritative_earliest_offset() {
+    use remote_exec_proto::id_tlv::value::{self, Value};
+    use remote_exec_proto::wire_contract::{TranscriptAck, TranscriptReadResult, TranscriptSealed};
+
+    fn vector<T: Value + std::fmt::Debug + PartialEq>(expected: T, bytes: &[u8]) {
+        assert_eq!(value::encode(&expected, 0).unwrap(), bytes);
+        assert_eq!(value::decode::<T>(bytes, 0).unwrap(), expected);
+    }
+
+    vector(
+        TranscriptAck {
+            earliest_offset: 300,
+            through_offset: 305,
+        },
+        b"\x01\x02\xb1\x02\x02\x02\xac\x02",
+    );
+    vector(
+        TranscriptReadResult {
+            earliest_offset: 300,
+            from_offset: 300,
+            file_offset: 0,
+            length: 5,
+            total_bytes: 305,
+        },
+        b"\x01\x02\xac\x02\x02\x01\x00\x03\x01\x05\x04\x02\xb1\x02\x05\x02\xac\x02",
+    );
+    vector(
+        TranscriptSealed {
+            earliest_offset: 300,
+        },
+        b"\x01\x02\xac\x02",
     );
 }
 

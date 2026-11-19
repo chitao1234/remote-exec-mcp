@@ -478,6 +478,34 @@ bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata) {
 #endif
 }
 
+bool modified_time_ms(const std::string& path, std::uint64_t* time) {
+#ifdef _WIN32
+    const remote_exec_win32::NativeString native_path =
+        remote_exec_win32::native_from_utf8(path, "FindFirstFile");
+    if (has_find_wildcard(native_path)) {
+        errno = last_error_to_errno(ERROR_INVALID_NAME);
+        return false;
+    }
+    remote_exec_win32::NativeFindData data;
+    ScopedFindHandle handle(remote_exec_win32::find_first_file_native(native_path.c_str(), &data));
+    if (!handle.valid()) {
+        errno = last_error_to_errno(GetLastError());
+        return false;
+    }
+    const std::uint64_t ticks =
+        (static_cast<std::uint64_t>(data.ftLastWriteTime.dwHighDateTime) << 32U)
+        | data.ftLastWriteTime.dwLowDateTime;
+    const std::uint64_t epoch = 116444736000000000ULL;
+    *time = ticks > epoch ? (ticks - epoch) / 10000U : 0U;
+#else
+    struct stat st;
+    if (posix_eintr::retry<int>([&]() { return stat(path.c_str(), &st); }) != 0)
+        return false;
+    *time = st.st_mtime > 0 ? static_cast<std::uint64_t>(st.st_mtime) * 1000U : 0U;
+#endif
+    return true;
+}
+
 bool file_identity(const std::string& path, FileIdentity* identity) {
     if (identity == nullptr) {
         errno = EINVAL;

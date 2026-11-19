@@ -19,6 +19,7 @@
 
 class BlockingPool;
 struct ExecSession;
+struct ExecLaunch;
 struct ExecStartRequestSpec;
 struct ExecWriteRequestSpec;
 struct MuxBrokerOwner;
@@ -128,6 +129,7 @@ public:
     // Internal creation/test access; ordinary Resume uses authorized_output.
     std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
 #ifdef REMOTE_EXEC_CPP_TESTING
+    std::function<void(const std::shared_ptr<ExecReplayLog>&)> spawned_for_testing;
     // Call on the session loop, after the real exit waiter publishes its result.
     bool process_exited_for_testing(const std::string& id) const;
     // Call on the session loop. Only waiting preparations are observable;
@@ -166,7 +168,7 @@ private:
         remote_exec::wire::Error* error,
         const std::shared_ptr<MuxConnectionLease>& lease = {}
     ) const;
-    std::shared_ptr<ExecSession> spawn_session(ExecStartRequestSpec spec);
+    std::shared_ptr<ExecLaunch> spawn_session(ExecStartRequestSpec spec);
     void drain_session(const std::shared_ptr<ExecSession>& session);
     void capture_output(const std::shared_ptr<ExecSession>& session);
     void attach_output(const std::shared_ptr<ExecSession>& session);

@@ -3988,6 +3988,16 @@ bool decode(const Json& value, TranscriptAck* out, std::string* error) {
         return fail("TranscriptAck must be an object", error);
     }
     {
+        const auto it = value.find("earliest_offset");
+        if (it != value.end()) {
+            if (!decode_u64(*it, &out->earliest_offset, "TranscriptAck.earliest_offset", error)) {
+                return false;
+            }
+        } else {
+            out->earliest_offset = {};
+        }
+    }
+    {
         const auto it = value.find("through_offset");
         if (it == value.end()) {
             return fail("TranscriptAck.through_offset is required", error);
@@ -4001,6 +4011,7 @@ bool decode(const Json& value, TranscriptAck* out, std::string* error) {
 
 Json encode(const TranscriptAck& value) {
     Json out = Json::object();
+    out["earliest_offset"] = value.earliest_offset;
     out["through_offset"] = value.through_offset;
     return out;
 }
@@ -4037,6 +4048,38 @@ Json encode(const TranscriptAppendHeader& value) {
     return out;
 }
 
+bool decode(const Json& value, TranscriptOpenMode* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("TranscriptOpenMode must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "create_new") {
+        *out = TranscriptOpenMode::CreateNew;
+        return true;
+    }
+    if (text == "resume") {
+        *out = TranscriptOpenMode::Resume;
+        return true;
+    }
+    if (text == "continue") {
+        *out = TranscriptOpenMode::Continue;
+        return true;
+    }
+    return fail("unknown TranscriptOpenMode value", error);
+}
+
+Json encode(TranscriptOpenMode value) {
+    switch (value) {
+    case TranscriptOpenMode::CreateNew:
+        return "create_new";
+    case TranscriptOpenMode::Resume:
+        return "resume";
+    case TranscriptOpenMode::Continue:
+        return "continue";
+    }
+    return "";
+}
+
 bool decode(const Json& value, TranscriptOpen* out, std::string* error) {
     if (!value.is_object()) {
         return fail("TranscriptOpen must be an object", error);
@@ -4056,13 +4099,22 @@ bool decode(const Json& value, TranscriptOpen* out, std::string* error) {
         }
     }
     {
-        const auto it = value.find("create_new");
+        const auto it = value.find("mode");
+        if (it == value.end()) {
+            return fail("TranscriptOpen.mode is required", error);
+        }
+        if (!decode(*it, &out->mode, error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("from_offset");
         if (it != value.end()) {
-            if (!decode_bool(*it, &out->create_new, "TranscriptOpen.create_new", error)) {
+            if (!decode_u64(*it, &out->from_offset, "TranscriptOpen.from_offset", error)) {
                 return false;
             }
         } else {
-            out->create_new = {};
+            out->from_offset = {};
         }
     }
     return true;
@@ -4071,7 +4123,8 @@ bool decode(const Json& value, TranscriptOpen* out, std::string* error) {
 Json encode(const TranscriptOpen& value) {
     Json out = Json::object();
     out["public_session_id"] = value.public_session_id;
-    out["create_new"] = value.create_new;
+    out["mode"] = encode(value.mode);
+    out["from_offset"] = value.from_offset;
     return out;
 }
 
@@ -4097,15 +4150,6 @@ bool decode(const Json& value, TranscriptSeal* out, std::string* error) {
             return false;
         }
     }
-    {
-        const auto it = value.find("close_cause");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode(*it, &out->close_cause.value, error)) {
-                return false;
-            }
-            out->close_cause.has = true;
-        }
-    }
     return true;
 }
 
@@ -4113,9 +4157,6 @@ Json encode(const TranscriptSeal& value) {
     Json out = Json::object();
     out["completion"] = encode(value.completion);
     out["captured_through"] = value.captured_through;
-    if (value.close_cause.has) {
-        out["close_cause"] = encode(value.close_cause.value);
-    }
     return out;
 }
 
@@ -4230,6 +4271,21 @@ bool decode(const Json& value, TranscriptReadResult* out, std::string* error) {
         return fail("TranscriptReadResult must be an object", error);
     }
     {
+        const auto it = value.find("earliest_offset");
+        if (it != value.end()) {
+            if (!decode_u64(
+                    *it,
+                    &out->earliest_offset,
+                    "TranscriptReadResult.earliest_offset",
+                    error
+                )) {
+                return false;
+            }
+        } else {
+            out->earliest_offset = {};
+        }
+    }
+    {
         const auto it = value.find("from_offset");
         if (it == value.end()) {
             return fail("TranscriptReadResult.from_offset is required", error);
@@ -4270,6 +4326,7 @@ bool decode(const Json& value, TranscriptReadResult* out, std::string* error) {
 
 Json encode(const TranscriptReadResult& value) {
     Json out = Json::object();
+    out["earliest_offset"] = value.earliest_offset;
     out["from_offset"] = value.from_offset;
     out["file_offset"] = value.file_offset;
     out["length"] = value.length;
@@ -4281,13 +4338,21 @@ bool decode(const Json& value, TranscriptSealed* out, std::string* error) {
     if (!value.is_object()) {
         return fail("TranscriptSealed must be an object", error);
     }
-    (void)out;
+    {
+        const auto it = value.find("earliest_offset");
+        if (it == value.end()) {
+            return fail("TranscriptSealed.earliest_offset is required", error);
+        }
+        if (!decode_u64(*it, &out->earliest_offset, "TranscriptSealed.earliest_offset", error)) {
+            return false;
+        }
+    }
     return true;
 }
 
 Json encode(const TranscriptSealed& value) {
     Json out = Json::object();
-    (void)value;
+    out["earliest_offset"] = value.earliest_offset;
     return out;
 }
 

@@ -249,6 +249,7 @@ mod tests {
         let old = two.path().to_path_buf();
         drop(two);
         drop(first);
+        std::fs::write(&old, b"left by interrupted process").unwrap();
         let restarted = ReplayRoot::new(config(root.path()), "daemon-a".into());
         let new = restarted.open().unwrap();
         assert!(!old.exists());

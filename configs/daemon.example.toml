@@ -113,6 +113,8 @@ ca_pem = "/etc/remote-exec/ca.pem"
 # Old flat session files are unsupported; select an empty root or move them out first.
 # One store maintains both max_transcript_bytes_per_broker and global total_bytes,
 # including retained broker archives after restart. ttl accepts a value like "24h".
+# TTL expires idle output, including unfinished sessions; reading does not renew it.
+# Later output recreates the same path and reports any missing undelivered history.
 # Byte quotas are soft thresholds checked after append. Output stays one text
 # file; a bulk trim removes an older prefix and keeps about 75% of its threshold.
 # Store pressure reclaims older output; quota values are not admission guarantees.

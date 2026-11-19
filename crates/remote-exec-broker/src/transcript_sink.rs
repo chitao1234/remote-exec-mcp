@@ -12,8 +12,8 @@ use std::time::Duration;
 use remote_exec_mux::{FrameWrite, MuxStream, read_frame, write_message};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::{
-    GapInfo, TranscriptAppendHeader, TranscriptOpenResult, TranscriptRead, TranscriptReadResult,
-    TranscriptSeal,
+    GapInfo, TranscriptAppendHeader, TranscriptOpenMode, TranscriptOpenResult, TranscriptRead,
+    TranscriptReadResult, TranscriptSeal,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -22,7 +22,7 @@ use crate::target::TargetBackend;
 pub(crate) const SINK_QUEUE: usize = 8;
 pub(crate) const SINK_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 
-type SinkReadResult = anyhow::Result<(u64, u64, Vec<u8>)>;
+type SinkReadResult = anyhow::Result<(TranscriptReadResult, Vec<u8>)>;
 type SinkReadReply = oneshot::Sender<SinkReadResult>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +61,8 @@ impl PendingTranscriptAppend {
 
 enum SinkRequest {
     Open {
-        create_new: bool,
+        mode: TranscriptOpenMode,
+        from_offset: u64,
         reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
     },
     Append {
@@ -80,7 +81,7 @@ enum SinkRequest {
     },
     Seal {
         seal: TranscriptSeal,
-        reply: oneshot::Sender<anyhow::Result<()>>,
+        reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
     },
 }
 
@@ -130,7 +131,6 @@ impl RemoteTranscriptSink {
         })?
     }
 
-    #[cfg(test)]
     pub(crate) async fn open(&self) -> anyhow::Result<TranscriptLocation> {
         self.open_with_mode(false).await
     }
@@ -139,8 +139,34 @@ impl RemoteTranscriptSink {
         &self,
         create_new: bool,
     ) -> anyhow::Result<TranscriptLocation> {
-        self.request(|reply| SinkRequest::Open { create_new, reply })
+        self.open_at(
+            if create_new {
+                TranscriptOpenMode::CreateNew
+            } else {
+                TranscriptOpenMode::Resume
+            },
+            0,
+        )
+        .await
+    }
+    pub(crate) async fn continue_from(
+        &self,
+        from_offset: u64,
+    ) -> anyhow::Result<TranscriptLocation> {
+        self.open_at(TranscriptOpenMode::Continue, from_offset)
             .await
+    }
+    async fn open_at(
+        &self,
+        mode: TranscriptOpenMode,
+        from_offset: u64,
+    ) -> anyhow::Result<TranscriptLocation> {
+        self.request(|reply| SinkRequest::Open {
+            mode,
+            from_offset,
+            reply,
+        })
+        .await
     }
 
     pub(crate) async fn append(
@@ -188,7 +214,7 @@ impl RemoteTranscriptSink {
         .await
     }
 
-    pub(crate) async fn seal(&self, seal: TranscriptSeal) -> anyhow::Result<()> {
+    pub(crate) async fn seal(&self, seal: TranscriptSeal) -> anyhow::Result<TranscriptLocation> {
         self.request(|reply| SinkRequest::Seal { seal, reply })
             .await
     }
@@ -221,11 +247,13 @@ async fn run(
     } {
         match request {
             SinkRequest::Open {
-                create_new,
+                mode,
+                from_offset,
                 mut reply,
             } => {
                 let result =
-                    serve_request(&mut reply, open_with_mode(&mut manager, create_new)).await;
+                    serve_request(&mut reply, open_with_mode(&mut manager, mode, from_offset))
+                        .await;
                 manager.complete(reply, result);
             }
             request @ SinkRequest::Append { .. } => {
@@ -282,8 +310,11 @@ async fn serve_request<T>(
     }
 }
 
-async fn seal_archive(manager: &mut Manager, seal: TranscriptSeal) -> anyhow::Result<()> {
-    ensure_open(manager).await?;
+async fn seal_archive(
+    manager: &mut Manager,
+    seal: TranscriptSeal,
+) -> anyhow::Result<TranscriptLocation> {
+    open_with_mode(manager, TranscriptOpenMode::Continue, seal.captured_through).await?;
     let stream = manager.stream.as_mut().unwrap();
     let minor = stream.protocol_minor();
     write_message::<msg::TranscriptSeal>(stream, &seal).await?;
@@ -297,12 +328,15 @@ async fn seal_archive(manager: &mut Manager, seal: TranscriptSeal) -> anyhow::Re
         kind == MessageKind::TranscriptSealed,
         "unexpected transcript seal response"
     );
-    manager.location.as_mut().unwrap().seal = Some(seal);
-    Ok(())
+    let sealed = message_codec::decode::<msg::TranscriptSealed>(&body, minor)?;
+    let location = manager.location.as_mut().unwrap();
+    location.earliest_offset = sealed.earliest_offset;
+    location.seal = Some(seal);
+    Ok(location.clone())
 }
 
 async fn record_gap(manager: &mut Manager, gap: &GapInfo) -> anyhow::Result<TranscriptLocation> {
-    ensure_open(manager).await?;
+    open_with_mode(manager, TranscriptOpenMode::Continue, gap.from_offset).await?;
     let stream = manager
         .stream
         .as_mut()
@@ -310,10 +344,8 @@ async fn record_gap(manager: &mut Manager, gap: &GapInfo) -> anyhow::Result<Tran
     let minor = stream.protocol_minor();
     write_message::<msg::ExecGap>(stream, gap).await?;
     let (kind, body) = read_frame(stream).await?;
-    let through = match kind {
-        MessageKind::TranscriptAck => {
-            message_codec::decode::<msg::TranscriptAck>(&body, minor)?.through_offset
-        }
+    let ack = match kind {
+        MessageKind::TranscriptAck => message_codec::decode::<msg::TranscriptAck>(&body, minor)?,
         MessageKind::Error => {
             let error: remote_exec_proto::wire_contract::Error =
                 message_codec::decode::<msg::Error>(&body, minor)?;
@@ -321,12 +353,14 @@ async fn record_gap(manager: &mut Manager, gap: &GapInfo) -> anyhow::Result<Tran
         }
         other => anyhow::bail!("unexpected transcript gap response {}", other.name()),
     };
+    let through = ack.through_offset;
     anyhow::ensure!(
         through >= gap.to_offset,
         "transcript gap acknowledgement is behind its logical end"
     );
     let location = manager.location.as_mut().unwrap();
     location.received_offset = through;
+    location.earliest_offset = location.earliest_offset.max(ack.earliest_offset);
     location.total_bytes = location.total_bytes.max(through);
     Ok(location.clone())
 }
@@ -379,7 +413,11 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
             if kind != MessageKind::RawData || bytes.len() as u64 != result.length {
                 anyhow::bail!("invalid transcript read payload");
             }
-            Ok((result.from_offset, result.total_bytes, bytes))
+            let location = manager.location.as_mut().unwrap();
+            location.earliest_offset = location.earliest_offset.max(result.earliest_offset);
+            location.received_offset = result.total_bytes;
+            location.total_bytes = result.total_bytes;
+            Ok((result, bytes))
         }
         MessageKind::Error => {
             let error: remote_exec_proto::wire_contract::Error =
@@ -391,19 +429,20 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
 }
 
 async fn ensure_open(manager: &mut Manager) -> anyhow::Result<TranscriptLocation> {
-    open_with_mode(manager, false).await
+    open_with_mode(manager, TranscriptOpenMode::Resume, 0).await
 }
 
 async fn open_with_mode(
     manager: &mut Manager,
-    create_new: bool,
+    mode: TranscriptOpenMode,
+    from_offset: u64,
 ) -> anyhow::Result<TranscriptLocation> {
     if let Some(location) = &manager.location {
         return Ok(location.clone());
     }
     let opened = manager
         .backend
-        .open_transcript_sink(&manager.public_session_id, create_new)
+        .open_transcript_sink(&manager.public_session_id, mode, from_offset)
         .await
         .map_err(crate::daemon_client::DaemonClientError::into_anyhow)?
         .ok_or_else(|| anyhow::anyhow!("local endpoint does not support transcript sinks"))?;
@@ -433,13 +472,16 @@ async fn append_pipeline(
     let mut barrier = None;
     let mut sending: Option<(remote_exec_proto::message_codec::MessageBody, bool)> = None;
     let result: anyhow::Result<()> = async {
-        let Some(SinkRequest::Append { reply, .. }) = next_request.as_mut() else {
+        let Some(SinkRequest::Append {
+            reply, from_offset, ..
+        }) = next_request.as_mut()
+        else {
             unreachable!()
         };
         let opened = tokio::select! {
             biased;
             _ = reply.closed() => anyhow::bail!("transcript append waiter was cancelled"),
-            opened = ensure_open(manager) => opened?,
+            opened = open_with_mode(manager, TranscriptOpenMode::Continue, *from_offset) => opened?,
         };
         let minor = manager.stream.as_ref().unwrap().protocol_minor();
         let mut next = opened.received_offset;
@@ -552,14 +594,15 @@ async fn append_pipeline(
                         kind == MessageKind::TranscriptAck,
                         "unexpected transcript append response"
                     );
-                    let through =
-                        message_codec::decode::<msg::TranscriptAck>(&body, minor)?.through_offset;
+                    let ack = message_codec::decode::<msg::TranscriptAck>(&body, minor)?;
+                    let through = ack.through_offset;
                     let location = manager.location.as_mut().unwrap();
                     anyhow::ensure!(
                         through >= location.received_offset && through <= next,
                         "transcript acknowledgement is outside submitted output"
                     );
                     location.received_offset = through;
+                    location.earliest_offset = location.earliest_offset.max(ack.earliest_offset);
                     location.total_bytes = location.total_bytes.max(through);
                     for _ in 0..replies.len() {
                         let pending = replies.pop_front().unwrap();
@@ -745,7 +788,10 @@ mod tests {
         write_json(
             &mut peer,
             MessageKind::TranscriptAck,
-            &TranscriptAck { through_offset: 3 },
+            &TranscriptAck {
+                through_offset: 3,
+                earliest_offset: 0,
+            },
         )
         .await
         .unwrap();
@@ -758,7 +804,10 @@ mod tests {
         write_json(
             &mut peer,
             MessageKind::TranscriptAck,
-            &TranscriptAck { through_offset: 6 },
+            &TranscriptAck {
+                through_offset: 6,
+                earliest_offset: 0,
+            },
         )
         .await
         .unwrap();

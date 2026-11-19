@@ -440,7 +440,7 @@ static void validate_daemon_config(const DaemonConfig& config) {
     if (config.exec_replay.window_bytes == 0UL) {
         throw std::runtime_error("exec_replay_window_bytes must be greater than zero");
     }
-    if (config.exec_replay.window_bytes > static_cast<unsigned long>(LONG_MAX)) {
+    if (config.exec_replay.window_bytes > static_cast<unsigned long>(LONG_MAX) - 3UL) {
         throw std::runtime_error("exec_replay_window_bytes is too large for file offsets");
     }
     if (config.exec_replay.total_bytes == 0UL) {
