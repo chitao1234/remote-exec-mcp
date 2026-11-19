@@ -2,6 +2,7 @@ use std::io::IsTerminal;
 
 use tracing_subscriber::EnvFilter;
 
+pub mod reconnect_log;
 pub mod shutdown;
 pub mod toml_config;
 

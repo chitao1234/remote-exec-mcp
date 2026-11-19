@@ -151,11 +151,11 @@ impl BrokerFixture {
     }
 
     pub async fn target_info_call_count(&self) -> usize {
-        *self.stub_state.target_info_calls.lock().await
+        self.stub_state.metadata_calls().await
     }
 
     pub async fn set_welcome_daemon_id(&self, daemon_id: &str) {
-        *self.stub_state.welcome_daemon_id.lock().await = daemon_id.to_string();
+        self.stub_state.set_welcome_identity(daemon_id).await;
     }
 
     pub fn local_workdir(&self) -> std::path::PathBuf {

@@ -4212,6 +4212,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--streamed-response") {
+        test_activation_notification_requires_the_committed_activated_reply();
         run_streamed_response_tests();
         run_rpc_backpressure_tests();
         run_file_write_stream_tests();
@@ -4246,6 +4247,7 @@ int main(int argc, char** argv) {
     test_tls_context_shared_across_connection_threads();
 #endif
     test_known_fatal_stops_business_dispatch_in_the_same_batch();
+    test_activation_notification_requires_the_committed_activated_reply();
     test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued();
     test_pool_preserves_admitted_cleanup_when_full_and_stopping();
     test_mux_transcript_lifecycle();

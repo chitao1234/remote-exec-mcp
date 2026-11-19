@@ -136,6 +136,10 @@ std::string socket_error_message(const std::string& operation) {
     return socket_error_message_from_code(operation, last_socket_error());
 }
 
+std::string socket_error_message(const std::string& operation, int error) {
+    return socket_error_message_from_code(operation, error);
+}
+
 bool would_block_error(int error) {
     return error == EAGAIN || error == EWOULDBLOCK;
 }

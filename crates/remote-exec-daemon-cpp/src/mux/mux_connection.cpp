@@ -171,6 +171,11 @@ void MuxConnection::start_session() {
         self->schedule_liveness(false);
         return self->lease_;
     };
+    options.activated = [weak]() {
+        if (const auto self = weak.lock())
+            if (self->service_)
+                self->service_->on_activated(self->id_);
+    };
     options.close = [weak]() {
         std::shared_ptr<MuxConnection> self = weak.lock();
         if (self) {

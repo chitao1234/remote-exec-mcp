@@ -3,6 +3,102 @@ use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 use std::time::Duration;
 
 #[tokio::test]
+async fn reconnect_rejections_are_logged_once_per_address_and_recovery_is_visible() {
+    use support::broker_process::BrokerProcess;
+    use support::stub_daemon::spawn_plain_mux_stub_daemon;
+    use support::test_helpers::{ReadinessWaitOutcome, poll_until_ready, toml_string};
+
+    let root = tempfile::tempdir().unwrap();
+    let (primary, primary_state) = spawn_plain_mux_stub_daemon().await;
+    let (alternative, alternative_state) = spawn_plain_mux_stub_daemon().await;
+    primary_state.set_welcome_identity("wrong-primary").await;
+    alternative_state
+        .set_welcome_identity("wrong-alternative")
+        .await;
+    let config = root.path().join("broker.toml");
+    std::fs::write(&config, format!(
+        "state_dir = {}\n[exec_output]\ndir = {}\n[targets.{DEFAULT_TEST_TARGET}]\nbase_url = \"http://{primary}\"\nalternative_addresses = [\"http://{alternative}\"]\nallow_insecure_http = true\nexpected_daemon_id = \"stub-daemon\"\n",
+        toml_string(&root.path().join("state").display().to_string()),
+        toml_string(&root.path().join("transcripts").display().to_string()),
+    )).unwrap();
+    let mut broker = BrokerProcess::spawn(&config, &root.path().join("broker.log")).await;
+    assert_eq!(
+        poll_until_ready(
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+            || async { alternative_state.metadata_calls().await >= 4 },
+            || false
+        )
+        .await,
+        ReadinessWaitOutcome::Ready,
+        "the broker must actually retry both rejected candidates"
+    );
+    let logs = broker.logs();
+    let rejected: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("daemon address candidate rejected"))
+        .collect();
+    assert_eq!(rejected.len(), 2, "{logs}");
+    assert!(
+        rejected
+            .iter()
+            .any(|line| line.contains(&primary.to_string())),
+        "{logs}"
+    );
+    assert!(
+        rejected
+            .iter()
+            .any(|line| line.contains(&alternative.to_string())),
+        "{logs}"
+    );
+
+    alternative_state.set_welcome_identity("stub-daemon").await;
+    assert_eq!(
+        poll_until_ready(
+            Duration::from_secs(15),
+            Duration::from_millis(20),
+            || async {
+                broker.logs().lines().any(|line| {
+                    line.contains("daemon connection ready") && line.contains("recovered=true")
+                })
+            },
+            || false
+        )
+        .await,
+        ReadinessWaitOutcome::Ready,
+        "a successful activation must publish recovery: {}",
+        broker.logs()
+    );
+    let logs = broker.logs();
+    assert_eq!(
+        logs.lines()
+            .filter(|line| line.contains("daemon address candidate rejected"))
+            .count(),
+        2,
+        "{logs}"
+    );
+    let recovered = logs
+        .lines()
+        .find(|line| line.contains("daemon connection ready") && line.contains("recovered=true"))
+        .unwrap();
+    assert!(
+        recovered.contains(&alternative.to_string()) && recovered.contains("suppressed_attempts="),
+        "{logs}"
+    );
+    let result = broker
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "cmd": "pwd", "yield_time_ms": 1000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(!result.is_error, "{}", result.text_output());
+    broker.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn broker_executes_through_an_alternative_after_identity_rejection() {
     let fixture = support::spawners::spawn_broker_with_alternative_stub_daemon().await;
     let result = fixture

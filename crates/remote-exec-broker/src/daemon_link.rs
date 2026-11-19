@@ -28,6 +28,7 @@ use remote_exec_proto::wire_contract::{
     ForwardRemove, ForwardRemoveAck, Hello, ImportOpen, Roots, TranscriptOpen,
     TranscriptOpenResult, TransferAccept,
 };
+use remote_exec_util::reconnect_log::ReconnectLog;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc};
@@ -241,6 +242,7 @@ impl DaemonLink {
             config,
             broker_id,
             &directory.target(target_name),
+            &mut ReconnectLog::new(config.alternative_addresses.len() + 1),
         )
         .await
     }
@@ -250,6 +252,7 @@ impl DaemonLink {
         config: &TargetConfig,
         broker_id: &str,
         identity: &crate::daemon_client::TargetIdentityBinding,
+        diagnostics: &mut ReconnectLog,
     ) -> Result<Self, DaemonClientError> {
         let mut last_error = None;
         for (index, address) in std::iter::once(config.base_url.as_str())
@@ -263,33 +266,44 @@ impl DaemonLink {
             }
             match candidate {
                 Ok(link) => {
-                    if index > 0 {
+                    let report = diagnostics.connected(index);
+                    if report.recovered || report.changed_address {
                         tracing::info!(
                             target = target_name,
                             candidate = address,
                             candidate_index = index,
-                            "daemon mux connected through an alternative address"
+                            recovered = report.recovered,
+                            unavailable_for_secs = report.unavailable_for.as_secs(),
+                            suppressed_attempts = report.suppressed_attempts,
+                            "daemon connection ready"
+                        );
+                    } else {
+                        tracing::debug!(
+                            target = target_name,
+                            candidate = address,
+                            candidate_index = index,
+                            "daemon connection ready"
                         );
                     }
                     return Ok(link);
                 }
                 Err(error) => {
-                    if error.is_connection_rejected() {
-                        tracing::error!(
-                            target = target_name,
-                            candidate = address,
-                            candidate_index = index,
-                            %error,
-                            "daemon address candidate rejected"
-                        );
+                    let report = diagnostics.failed(
+                        index,
+                        error.to_string(),
+                        error.is_connection_rejected(),
+                    );
+                    if report.visible && error.is_connection_rejected() {
+                        tracing::error!(target = target_name, candidate = address, candidate_index = index,
+                            %error, suppressed_attempts = report.suppressed_attempts,
+                            "daemon address candidate rejected; retry remains enabled");
+                    } else if report.visible {
+                        tracing::warn!(target = target_name, candidate = address, candidate_index = index,
+                            %error, suppressed_attempts = report.suppressed_attempts,
+                            "daemon address candidate failed; retry remains enabled");
                     } else {
-                        tracing::warn!(
-                            target = target_name,
-                            candidate = address,
-                            candidate_index = index,
-                            %error,
-                            "daemon address candidate failed"
-                        );
+                        tracing::debug!(target = target_name, candidate = address, candidate_index = index,
+                            %error, "daemon address candidate retry failed");
                     }
                     last_error = Some(error);
                 }
@@ -1814,11 +1828,23 @@ mod tests {
         let first_binding = directory.target("first");
         let second_binding = directory.target("second");
         let config = target_config(addr);
-        let first = DaemonLink::connect_bound("first", &config, "broker", &first_binding)
-            .await
-            .unwrap();
-        let rejected =
-            DaemonLink::connect_bound("second", &config, "broker", &second_binding).await;
+        let first = DaemonLink::connect_bound(
+            "first",
+            &config,
+            "broker",
+            &first_binding,
+            &mut ReconnectLog::new(1),
+        )
+        .await
+        .unwrap();
+        let rejected = DaemonLink::connect_bound(
+            "second",
+            &config,
+            "broker",
+            &second_binding,
+            &mut ReconnectLog::new(1),
+        )
+        .await;
         match rejected {
             Err(error) => {
                 assert!(error.is_connection_rejected());
@@ -1833,15 +1859,26 @@ mod tests {
         first.ping().await.unwrap();
         drop(first);
         assert!(
-            DaemonLink::connect_bound("second", &config, "broker", &second_binding)
-                .await
-                .is_err(),
+            DaemonLink::connect_bound(
+                "second",
+                &config,
+                "broker",
+                &second_binding,
+                &mut ReconnectLog::new(1)
+            )
+            .await
+            .is_err(),
             "a transport disconnect must retain its target identity claim"
         );
-        let rebound =
-            DaemonLink::connect_bound("second", &target_config(other), "broker", &second_binding)
-                .await
-                .unwrap();
+        let rebound = DaemonLink::connect_bound(
+            "second",
+            &target_config(other),
+            "broker",
+            &second_binding,
+            &mut ReconnectLog::new(1),
+        )
+        .await
+        .unwrap();
         rebound.ping().await.unwrap();
         assert_eq!(rebound.daemon_id(), "daemon-b");
         drop(rebound);
@@ -1857,15 +1894,27 @@ mod tests {
         let directory = crate::daemon_client::DaemonIdentityDirectory::default();
         let binding = directory.target("builder-a");
         let config = target_config(addr);
-        let first = DaemonLink::connect_bound("builder-a", &config, "broker", &binding)
-            .await
-            .unwrap();
+        let first = DaemonLink::connect_bound(
+            "builder-a",
+            &config,
+            "broker",
+            &binding,
+            &mut ReconnectLog::new(1),
+        )
+        .await
+        .unwrap();
         let mut invalid = config.clone();
         invalid.expected_daemon_name = Some("wrong-name".into());
         assert!(
-            DaemonLink::connect_bound("builder-a", &invalid, "broker", &binding)
-                .await
-                .is_err()
+            DaemonLink::connect_bound(
+                "builder-a",
+                &invalid,
+                "broker",
+                &binding,
+                &mut ReconnectLog::new(1)
+            )
+            .await
+            .is_err()
         );
         first.ping().await.unwrap();
         let io = connect_transport(&config, &config.base_url).await.unwrap();
@@ -1887,7 +1936,14 @@ mod tests {
         let binding = crate::daemon_client::DaemonIdentityDirectory::default().target("builder-a");
         let candidate_owner = binding.clone();
         let task = tokio::spawn(async move {
-            DaemonLink::connect_bound("builder-a", &config, "broker", &candidate_owner).await
+            DaemonLink::connect_bound(
+                "builder-a",
+                &config,
+                "broker",
+                &candidate_owner,
+                &mut ReconnectLog::new(1),
+            )
+            .await
         });
         let (mut peer, _) = listener.accept().await.unwrap();
         let mut first = [0; 1];

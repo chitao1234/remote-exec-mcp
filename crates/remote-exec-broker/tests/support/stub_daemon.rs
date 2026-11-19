@@ -81,6 +81,16 @@ pub(crate) struct StubDaemonState {
     background_tasks: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
 
+impl StubDaemonState {
+    pub(crate) async fn metadata_calls(&self) -> usize {
+        *self.target_info_calls.lock().await
+    }
+
+    pub(crate) async fn set_welcome_identity(&self, identity: &str) {
+        *self.welcome_daemon_id.lock().await = identity.to_owned();
+    }
+}
+
 pub(super) fn stub_daemon_state(
     target: &str,
     exec_write_behavior: ExecWriteBehavior,
@@ -194,7 +204,7 @@ pub(crate) async fn assert_no_stub_task_panics(state: &StubDaemonState) {
     .await;
 }
 
-pub(super) async fn spawn_plain_mux_stub_daemon() -> (std::net::SocketAddr, StubDaemonState) {
+pub(crate) async fn spawn_plain_mux_stub_daemon() -> (std::net::SocketAddr, StubDaemonState) {
     spawn_plain_mux_daemon(ExecWriteBehavior::Success).await
 }
 

@@ -5,6 +5,7 @@
 #endif
 
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <future>
 #include <memory>
@@ -26,6 +27,7 @@
 #include "platform/socket.h"
 #include "port_forward/port_forward_socket_ops.h"
 #include "runtime/reactor_server.h"
+#include "test_reconnect_diagnostics.h"
 #include "test_socket.h"
 #include "test_tls_handshake_timeout.h"
 
@@ -76,6 +78,20 @@ void test_socket_capacity_and_thread_configuration() {
     config.io_threads = 2U;
     ReactorServer server(config);
     TEST_ASSERT(server.shard_count() == 2U);
+}
+
+void test_explicit_connect_error_preserves_the_socket_result() {
+#ifdef _WIN32
+    const int refused = WSAECONNREFUSED, timed_out = WSAETIMEDOUT;
+#else
+    const int refused = ECONNREFUSED, timed_out = ETIMEDOUT;
+#endif
+    // SO_ERROR does not become the thread's last socket error. Format the
+    // returned result itself, so different connect failures stay observable.
+    const auto first = socket_error_message("reverse broker TCP connect", refused);
+    const auto second = socket_error_message("reverse broker TCP connect", timed_out);
+    TEST_ASSERT(first != second);
+    TEST_ASSERT(first.find("reverse broker TCP connect") != std::string::npos);
 }
 
 void test_byte_buffer() {
@@ -441,7 +457,9 @@ int main(int argc, char** argv) {
     const bool network_only = argc == 2 && std::string(argv[1]) == "--network";
     if (argc != 1 && !network_only)
         return 2;
+    test_reconnect_diagnostic_episodes_and_candidate_isolation();
     test_socket_capacity_and_thread_configuration();
+    test_explicit_connect_error_preserves_the_socket_result();
     test_byte_buffer();
     test_timer_cancellation_and_arm_identity();
     test_timer_added_to_an_idle_loop_wakes_it();

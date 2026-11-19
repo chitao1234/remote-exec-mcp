@@ -11,6 +11,7 @@
 
 #include "core/config.h"
 #include "core/event_loop.h"
+#include "core/reconnect_diagnostics.h"
 #include "core/stream.h"
 #include "exec/transcript_store.h"
 #include "platform/basic_mutex.h"
@@ -62,6 +63,13 @@ private:
     void schedule_transcript_maintenance();
     void start_reverse_connect();
     void reverse_attempt_finished(bool success);
+    void reverse_candidate_failed(
+        std::size_t candidate,
+        const std::string& address,
+        const std::string& reason,
+        bool rejected
+    );
+    void reverse_candidate_activated(std::size_t candidate, const std::string& address);
     bool assign_shard(std::size_t* shard);
     void resume_listener();
 
@@ -95,6 +103,8 @@ private:
     EventLoop::Timer transcript_maintenance_timer_;
     std::uint64_t next_reverse_id_;
     std::vector<std::weak_ptr<ReverseConn>> reverse_connections_;
+    std::vector<ReconnectDiagnostics> reverse_diagnostics_;
+    std::size_t selected_reverse_candidate_;
 #ifdef REMOTE_EXEC_CPP_TESTING
     std::function<void(std::size_t)> shard_closed_for_testing_;
 #endif

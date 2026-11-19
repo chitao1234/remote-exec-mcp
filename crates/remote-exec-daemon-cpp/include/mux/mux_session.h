@@ -74,6 +74,8 @@ public:
         std::shared_ptr<MuxBrokerOwner> broker_owner;
         std::function<void(const std::string&)> hello;
         std::function<std::shared_ptr<MuxConnectionLease>(const std::string&)> activate;
+        // Once valid Activate has committed and its reply is transport-owned.
+        std::function<void()> activated;
         std::shared_ptr<MuxConnectionLease> connection_lease;
         std::function<void()> close;
 #ifdef REMOTE_EXEC_CPP_TESTING

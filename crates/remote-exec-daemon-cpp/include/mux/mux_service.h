@@ -42,12 +42,13 @@ public:
         const std::string& initial_input
     );
 
-    // Adopt one reverse-mode mux connection on shard 0 and invoke the callback
-    // when it closes.
+    // Adopt one reverse connection on shard 0. Activation is reported once its
+    // valid Activate reply is transport-owned; closure retains its own callback.
     void adopt_reverse(
         std::uint64_t id,
         const std::shared_ptr<Stream>& stream,
-        const std::function<void(bool)>& on_closed
+        const std::function<void(bool)>& on_closed,
+        const std::function<void()>& on_activated = {}
     );
     void close_all();
     void close_shard(std::size_t shard);
@@ -62,6 +63,7 @@ public:
         const std::shared_ptr<MuxConnectionLease>& observed
     );
     void on_closed(std::uint64_t id);
+    void on_activated(std::uint64_t id);
 #ifdef REMOTE_EXEC_CPP_TESTING
     void expire_detached_forwards_for_testing(std::uint64_t now_ms);
     void expire_owners_for_testing(std::uint64_t now_ms);
@@ -90,7 +92,11 @@ private:
     std::function<void(std::size_t)> on_listener_closed_;
     std::map<std::uint64_t, std::shared_ptr<MuxConnection>> active_;
     std::map<std::uint64_t, std::size_t> listener_connections_;
-    std::map<std::uint64_t, std::function<void(bool)>> reverse_closed_;
+    struct ReverseCallbacks {
+        std::function<void(bool)> closed;
+        std::function<void()> activated;
+    };
+    std::map<std::uint64_t, ReverseCallbacks> reverse_callbacks_;
     struct OwnerConnection {
         OwnerConnection() : owner(), connection_id(0U), deadline_ms(0U) {}
         std::shared_ptr<MuxBrokerOwner> owner;

@@ -8,6 +8,7 @@ use remote_exec_proto::id_tlv::value;
 use remote_exec_proto::reverse::{
     MAX_REVERSE_REGISTRATION_BYTES, ReverseRegistration, ReverseRegistrationAck,
 };
+use remote_exec_util::reconnect_log::ReconnectLog;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_util::sync::CancellationToken;
@@ -65,6 +66,7 @@ fn spawn_mux_worker(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(reverse.reconnect_min_ms);
+        let mut diagnostics = ReconnectLog::new(reverse.alternative_addresses.len() + 1);
         loop {
             if cancel.is_cancelled() {
                 break;
@@ -75,6 +77,7 @@ fn spawn_mux_worker(
                 &reverse,
                 registry.clone(),
                 &cancel,
+                &mut diagnostics,
             )
             .await;
             if cancel.is_cancelled() {
@@ -102,6 +105,7 @@ async fn run_mux_lane(
     reverse: &ReverseConnectionConfig,
     registry: Arc<crate::mux::MuxRegistry>,
     cancel: &CancellationToken,
+    diagnostics: &mut ReconnectLog,
 ) -> anyhow::Result<()> {
     let mut last_error = None;
     for (index, address) in std::iter::once(reverse.broker_addr.as_str())
@@ -134,16 +138,8 @@ async fn run_mux_lane(
         };
         match result {
             Ok((io, authenticated_broker_id)) => {
-                if index > 0 {
-                    tracing::info!(
-                        target = %daemon_config.target,
-                        candidate = address,
-                        candidate_index = index,
-                        "reverse mux connected through an alternative broker address"
-                    );
-                }
                 tracing::debug!(target = %daemon_config.target, "reverse mux lane registered");
-                let accepted = crate::mux::serve_stream(
+                let result = crate::mux::serve_stream(
                     Box::new(io),
                     state.clone(),
                     registry.clone(),
@@ -152,46 +148,75 @@ async fn run_mux_lane(
                     daemon_config.request_timeout(),
                     authenticated_broker_id,
                     Some(deadline),
+                    || {
+                        let report = diagnostics.connected(index);
+                        if report.recovered || report.changed_address {
+                            tracing::info!(target = %daemon_config.target, candidate = address, candidate_index = index,
+                                recovered = report.recovered,
+                                unavailable_for_secs = report.unavailable_for.as_secs(),
+                                suppressed_attempts = report.suppressed_attempts,
+                                "reverse broker connection ready");
+                        } else {
+                            tracing::debug!(target = %daemon_config.target, candidate = address, candidate_index = index,
+                                "reverse broker connection ready");
+                        }
+                    },
                 )
                 .await;
-                if accepted {
+                if cancel.is_cancelled() {
                     return Ok(());
                 }
-                let error = anyhow::anyhow!(
-                    "broker mux handshake rejected the reverse lane at `{address}`"
-                );
-                tracing::error!(
-                    target = %daemon_config.target,
-                    candidate = address,
-                    candidate_index = index,
-                    %error,
-                    "reverse broker address candidate rejected; trying the next candidate"
+                let Err(error) = result else {
+                    return Ok(());
+                };
+                log_candidate_failure(
+                    diagnostics,
+                    &daemon_config.target,
+                    index,
+                    address,
+                    &error,
+                    true,
                 );
                 last_error = Some(error);
             }
             Err(error) => {
-                if is_peer_rejection(&error) {
-                    tracing::error!(
-                        target = %daemon_config.target,
-                        candidate = address,
-                        candidate_index = index,
-                        %error,
-                        "reverse broker address candidate rejected; trying the next candidate"
-                    );
-                } else {
-                    tracing::warn!(
-                        target = %daemon_config.target,
-                        candidate = address,
-                        candidate_index = index,
-                        %error,
-                        "reverse broker address candidate failed; trying the next candidate"
-                    );
-                }
+                log_candidate_failure(
+                    diagnostics,
+                    &daemon_config.target,
+                    index,
+                    address,
+                    &error,
+                    is_peer_rejection(&error),
+                );
                 last_error = Some(error);
             }
         }
     }
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("no reverse broker addresses configured")))
+}
+
+fn log_candidate_failure(
+    diagnostics: &mut ReconnectLog,
+    target: &str,
+    index: usize,
+    address: &str,
+    error: &anyhow::Error,
+    rejected: bool,
+) {
+    let reason = format!("{error:#}");
+    let report = diagnostics.failed(index, reason, rejected);
+    if report.visible && rejected {
+        tracing::error!(target, candidate = address, candidate_index = index,
+            error = %format_args!("{error:#}"), suppressed_attempts = report.suppressed_attempts,
+            "reverse broker candidate rejected; retry remains enabled");
+    } else if report.visible {
+        tracing::warn!(target, candidate = address, candidate_index = index,
+            error = %format_args!("{error:#}"), suppressed_attempts = report.suppressed_attempts,
+            "reverse broker candidate failed; retry remains enabled");
+    } else {
+        tracing::debug!(target, candidate = address, candidate_index = index,
+            error = %format_args!("{error:#}"), "reverse broker candidate retry failed");
+    }
 }
 
 async fn connect_reverse_candidate(

@@ -6,6 +6,7 @@ use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
     FileWriteResponse, ImageReadRequest, PatchApplyRequest, PatchApplyResponse,
 };
+use remote_exec_util::reconnect_log::ReconnectLog;
 use tokio_util::sync::CancellationToken;
 
 use super::{ConnectionSnapshot, DaemonClientError, DaemonLinkSlot};
@@ -78,17 +79,19 @@ impl DaemonClient {
                 cancel.clone(),
             )
         } else {
+            let mut diagnostics = ReconnectLog::new(config.alternative_addresses.len() + 1);
             match crate::daemon_link::DaemonLink::connect_bound(
                 &target_name,
                 config,
                 broker_id,
                 &identity,
+                &mut diagnostics,
             )
             .await
             {
                 Ok(link) => slot.install(Arc::new(link)),
                 Err(error) => {
-                    log_connect_error(&target_name, &error, true);
+                    tracing::debug!(target = %target_name, %error, "daemon unavailable; reconnecting");
                     slot.unavailable();
                 }
             }
@@ -100,6 +103,7 @@ impl DaemonClient {
                 liveness,
                 cancel.clone(),
                 identity.clone(),
+                diagnostics,
             )
         };
         let (cleanup, cleanup_worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
@@ -251,16 +255,10 @@ impl DaemonClient {
     }
 }
 
-fn log_connect_error(target: &str, error: &DaemonClientError, first: bool) {
-    if error.is_connection_rejected() {
-        tracing::error!(target, %error, "daemon candidate rejected; reconnect remains enabled");
-    } else if first {
-        tracing::warn!(target, %error, "daemon unavailable; reconnecting");
-    } else {
-        tracing::debug!(target, %error, "daemon reconnect failed");
-    }
-}
-
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Reconnect owns its existing connection context and diagnostics from the initial attempt"
+)]
 fn spawn_forward_reconnect(
     slot: DaemonLinkSlot,
     target_name: String,
@@ -269,6 +267,7 @@ fn spawn_forward_reconnect(
     liveness: LivenessConfig,
     cancel: CancellationToken,
     identity: super::TargetIdentityBinding,
+    mut diagnostics: ReconnectLog,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut backoff = Duration::from_millis(200);
@@ -283,17 +282,17 @@ fn spawn_forward_reconnect(
                     &config,
                     &broker_id,
                     &identity,
+                    &mut diagnostics,
                 )
                 .await
                 {
                     Ok(link) => {
                         slot.install(Arc::new(link));
                         backoff = Duration::from_millis(200);
-                        tracing::info!(target = %target_name, "daemon connection ready");
                     }
                     Err(error) => {
                         slot.unavailable();
-                        log_connect_error(&target_name, &error, false);
+                        tracing::debug!(target = %target_name, %error, "daemon reconnect failed");
                         backoff = (backoff * 2).min(Duration::from_secs(10));
                     }
                 }

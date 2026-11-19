@@ -33,7 +33,7 @@ MuxService::MuxService(
       exec_(exec), session_options_(),
       ownership_(new MuxOwnership(config.max_forward_streams_per_broker)), forward_registry_(),
       loops_(loops), mutex_(), on_listener_closed_(on_listener_closed), active_(),
-      listener_connections_(), reverse_closed_(), current_() {
+      listener_connections_(), reverse_callbacks_(), current_() {
     forward_registry_.reset(new MuxForwardRegistry(
         ownership_,
         loops_.empty() ? nullptr : loops_[0],
@@ -105,7 +105,8 @@ bool MuxService::adopt_internal(
 void MuxService::adopt_reverse(
     std::uint64_t id,
     const std::shared_ptr<Stream>& stream,
-    const std::function<void(bool)>& on_closed
+    const std::function<void(bool)>& on_closed,
+    const std::function<void()>& on_activated
 ) {
     if (!stream) {
         if (on_closed) {
@@ -115,7 +116,7 @@ void MuxService::adopt_reverse(
     }
     {
         BasicLockGuard lock(mutex_);
-        reverse_closed_[id] = on_closed;
+        reverse_callbacks_[id] = ReverseCallbacks{on_closed, on_activated};
     }
     if (!adopt_internal(id, 0U, stream, std::string(), false)) {
         stream->close();
@@ -148,7 +149,7 @@ void MuxService::close_all() {
         }
         active_.clear();
         listener_connections_.clear();
-        reverse_closed_.clear();
+        reverse_callbacks_.clear();
         for (auto& entry : current_) {
             ownership_->expire_owner(entry.second.owner);
             if (entry.second.lease)
@@ -304,11 +305,10 @@ void MuxService::on_closed(std::uint64_t id) {
             listener_shard = listener->second;
             listener_connections_.erase(listener);
         }
-        const std::map<std::uint64_t, std::function<void(bool)>>::iterator reverse =
-            reverse_closed_.find(id);
-        if (reverse != reverse_closed_.end()) {
-            reverse_closed = reverse->second;
-            reverse_closed_.erase(reverse);
+        const auto reverse = reverse_callbacks_.find(id);
+        if (reverse != reverse_callbacks_.end()) {
+            reverse_closed = reverse->second.closed;
+            reverse_callbacks_.erase(reverse);
         }
         for (auto& entry : current_) {
             auto& current = entry.second;
@@ -337,6 +337,18 @@ void MuxService::on_closed(std::uint64_t id) {
     if (reverse_closed) {
         reverse_closed(reverse_hello_complete);
     }
+}
+
+void MuxService::on_activated(std::uint64_t id) {
+    std::function<void()> activated;
+    {
+        BasicLockGuard lock(mutex_);
+        const auto found = reverse_callbacks_.find(id);
+        if (found != reverse_callbacks_.end())
+            activated = std::move(found->second.activated);
+    }
+    if (activated)
+        activated();
 }
 
 std::function<void()> MuxService::transcript_maintenance() const {

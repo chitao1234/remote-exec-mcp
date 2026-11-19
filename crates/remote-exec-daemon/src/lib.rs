@@ -39,7 +39,7 @@ pub async fn serve_mux_connection(
     request_timeout: std::time::Duration,
 ) {
     let registry = std::sync::Arc::new(mux::MuxRegistry::default());
-    mux::serve_stream(
+    if let Err(error) = mux::serve_stream(
         io,
         std::sync::Arc::new(state),
         registry,
@@ -48,8 +48,12 @@ pub async fn serve_mux_connection(
         request_timeout,
         None,
         None,
+        || {},
     )
-    .await;
+    .await
+    {
+        tracing::warn!(%error, "embedded mux candidate rejected");
+    }
 }
 
 pub fn target_info_response(state: &AppState) -> TargetInfoResponse {

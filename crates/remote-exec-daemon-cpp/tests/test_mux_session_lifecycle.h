@@ -1,5 +1,51 @@
 #pragma once
 
+void test_activation_notification_requires_the_committed_activated_reply() {
+    for (const bool invalid : {false, true}) {
+        DaemonConfig config;
+        config.target = "activation-test";
+        AppMetadata metadata;
+        metadata.daemon_instance_id = "activation-instance";
+        unsigned notifications = 0U;
+        bool accept = false;
+        std::string candidate;
+        MuxSession::Options options;
+        options.config = &config;
+        options.metadata = &metadata;
+        options.activated = [&]() { ++notifications; };
+        options.send = [&](std::uint32_t, OwnedBytes& owned, bool) {
+            remote_exec::mux::EnvelopeReader reader;
+            reader.append(owned.slice(0U, owned.size()));
+            remote_exec::mux::Envelope frame;
+            TEST_ASSERT(reader.next(0U, &frame) == remote_exec::mux::EnvelopeStatus::Ok);
+            if (frame.kind == MessageKind::Welcome)
+                candidate = decode_welcome(frame.body.flatten()).connection_id;
+            if (frame.kind == MessageKind::Activated && !accept)
+                return MuxSendResult::Backpressured;
+            owned.clear();
+            return MuxSendResult::Accepted;
+        };
+        const auto session = std::make_shared<MuxSession>(options);
+        session->on_stream_opened(1U);
+        session->on_stream_data(1U, request_frame(MessageKind::Hello, hello_body("owner")));
+        TEST_ASSERT(notifications == 0U);
+        session->on_stream_data(
+            1U,
+            request_frame(
+                MessageKind::Activate,
+                Json{{"connection_id", invalid ? "wrong-candidate" : candidate}}.dump()
+            )
+        );
+        TEST_ASSERT(notifications == 0U);
+        accept = true;
+        session->on_stream_writable(1U);
+        TEST_ASSERT(notifications == (invalid ? 0U : 1U));
+        session->on_stream_writable(1U);
+        TEST_ASSERT(notifications == (invalid ? 0U : 1U));
+        session->on_connection_closed();
+    }
+}
+
 // Included by the mux integration test after its shared wire/pool helpers.
 void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
     const auto root = test_fs::unique_test_root("cpp-session-thread-owner");

@@ -1918,6 +1918,11 @@ bool MuxSession::flush_replies(std::uint32_t stream_id) {
     if (result == PendingDrain::Closed || result == PendingDrain::TerminalAccepted) {
         cancel_rpc_timer(stream_id);
         cancel_replies(stream_id);
+        if (result == PendingDrain::TerminalAccepted && stream_id == handshake_stream_id_
+            && handshake_ == Handshake::Active && options_.activated) {
+            auto activated = std::move(options_.activated);
+            activated();
+        }
         return false;
     }
     if (reply.source) {

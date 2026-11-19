@@ -66,7 +66,7 @@ async fn serve_connection(
 ) {
     let cancel = connection.shutdown.clone();
     let serving = async {
-        serve_stream(
+        if let Err(error) = serve_stream(
             Box::new(connection.stream),
             state,
             registry,
@@ -75,8 +75,14 @@ async fn serve_connection(
             request_timeout,
             connection.authenticated_broker_id,
             Some(connection.handshake_deadline),
+            || {},
         )
-        .await;
+        .await
+        {
+            if !connection.shutdown.is_cancelled() {
+                tracing::warn!(%error, "mux candidate rejected");
+            }
+        }
     };
     tokio::pin!(serving);
     tokio::select! {
@@ -98,7 +104,8 @@ pub(crate) async fn serve_stream(
     request_timeout: Duration,
     authenticated_broker_id: Option<String>,
     handshake_deadline: Option<tokio::time::Instant>,
-) -> bool {
+    on_activated: impl FnOnce() + Send,
+) -> anyhow::Result<()> {
     let (handle, mut inbound, mut connection_state) = start_server(io, mux_config());
     struct TransportOwner(remote_exec_mux::MuxHandle);
     impl Drop for TransportOwner {
@@ -157,22 +164,23 @@ pub(crate) async fn serve_stream(
             Ok::<_, remote_exec_mux::MuxError>((control, guard, hello, connection_id, observed, protocol_minor))
         };
         let result = tokio::select! {
-            _ = shutdown.cancelled() => return false,
+            _ = shutdown.cancelled() => return Ok(()),
             result = tokio::time::timeout_at(deadline, handshake) => result,
         };
         let (mut control, mut control_guard, hello, connection_id, observed, protocol_minor) = match result {
             Ok(Ok(value)) => value,
             Ok(Err(error)) => {
-                tracing::warn!(%error, "mux candidate rejected");
-                return false;
+                return Err(error.into());
             }
             Err(error) => {
-                tracing::warn!(%error, "mux candidate timed out");
-                return false;
+                return Err(anyhow::Error::new(error).context("mux candidate timed out"));
             }
         };
-        if shutdown.is_cancelled() || tokio::time::Instant::now() >= deadline {
-            return false;
+        if shutdown.is_cancelled() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            anyhow::bail!("mux candidate activation timed out");
         }
         let connection_cancel = CancellationToken::new();
         let ownership = match registry
@@ -192,7 +200,7 @@ pub(crate) async fn serve_stream(
                     control_guard.reject_ref(&mut control, &error),
                 )
                 .await;
-                return false;
+                return Err(error.into());
             }
         };
         // Commit is irreversible. A missing Activated response closes this new
@@ -218,10 +226,11 @@ pub(crate) async fn serve_stream(
             registry
                 .remove(&hello.broker_id, &connection_id, &state)
                 .await;
-            return false;
+            anyhow::bail!("mux candidate activation acknowledgement failed");
         }
         control_guard.disarm();
         drop(control);
+        on_activated();
         tracing::info!(broker_id = %hello.broker_id, connection_id = %connection_id, "mux connection activated");
 
         let handle = Arc::new(handle);
@@ -431,7 +440,7 @@ pub(crate) async fn serve_stream(
             connection_id = %connection_id,
             "mux connection closed"
         );
-        true
+        Ok(())
     }.await;
     transport.0.close();
     transport.0.wait_closed().await;

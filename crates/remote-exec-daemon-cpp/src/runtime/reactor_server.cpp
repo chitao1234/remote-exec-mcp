@@ -151,6 +151,11 @@ SOCKET create_listener_socket(const DaemonConfig& config) {
 } // namespace
 
 struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
+    struct Candidate {
+        std::string host;
+        std::string service;
+        std::size_t diagnostic_index;
+    };
     enum State {
         Connecting,
         Handshaking,
@@ -202,10 +207,11 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
 
     void start() {
         candidates.push_back(
-            std::make_pair(
+            Candidate{
                 server->config_.reverse_broker_host,
-                std::to_string(server->config_.reverse_broker_port)
-            )
+                std::to_string(server->config_.reverse_broker_port),
+                0U
+            }
         );
         const std::vector<std::string>& alternatives =
             server->config_.reverse_broker_alternative_addresses;
@@ -213,12 +219,13 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             std::string host;
             std::string service;
             if (split_host_port(alternatives[i], &host, &service)) {
-                candidates.push_back(std::make_pair(host, service));
+                candidates.push_back(Candidate{host, service, i + 1U});
             } else {
-                log_message(
-                    LOG_ERROR,
-                    "server",
-                    "invalid reverse broker address: " + alternatives[i]
+                server->reverse_candidate_failed(
+                    i + 1U,
+                    alternatives[i],
+                    "invalid reverse broker address",
+                    true
                 );
             }
         }
@@ -229,8 +236,14 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         if (next_candidate == 0U || next_candidate > candidates.size()) {
             return "unknown";
         }
-        const std::pair<std::string, std::string>& current = candidates[next_candidate - 1U];
-        return current.first + ":" + current.second;
+        const auto& current = candidates[next_candidate - 1U];
+        return current.host + ":" + current.service;
+    }
+
+    std::size_t candidate_index() const {
+        return next_candidate && next_candidate <= candidates.size()
+                   ? candidates[next_candidate - 1U].diagnostic_index
+                   : 0U;
     }
 
     void start_next_candidate() {
@@ -238,12 +251,13 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             return;
         }
         if (next_candidate == candidates.size()) {
-            finish_failed("all reverse broker address candidates failed", false);
+            finish_failed();
             return;
         }
-        const std::pair<std::string, std::string> endpoint = candidates[next_candidate++];
+        const auto endpoint = candidates[next_candidate++];
         const std::uint64_t attempt = ++generation;
         addresses.clear();
+        address_failure.clear();
         next_address = 0U;
         state = Connecting;
         std::shared_ptr<ReverseConn> self = shared_from_this();
@@ -257,8 +271,8 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 std::vector<SocketAddress> resolved;
                 std::string error;
                 const bool ok = resolve_socket_addresses(
-                    endpoint.first.c_str(),
-                    endpoint.second.c_str(),
+                    endpoint.host.c_str(),
+                    endpoint.service.c_str(),
                     query,
                     &resolved,
                     &error
@@ -285,7 +299,12 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         while (!finished && next_address < addresses.size()) {
             const SocketAddress& address = addresses[next_address++];
             socket.reset(create_socket_cloexec(address.family, address.socktype, address.protocol));
-            if (!socket.valid() || !prepare_mux_socket(socket.get())) {
+            if (!socket.valid()) {
+                address_failure = socket_error_message("creating reverse broker socket");
+                continue;
+            }
+            if (!prepare_mux_socket(socket.get())) {
+                address_failure = socket_error_message("preparing reverse broker socket");
                 socket.reset();
                 continue;
             }
@@ -296,6 +315,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 return;
             }
             if (!connect_in_progress_error(last_socket_error())) {
+                address_failure = socket_error_message("reverse broker TCP connect");
                 socket.reset();
                 continue;
             }
@@ -303,13 +323,17 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             if (!server->loops_[0]->add(socket.get(), IO_WRITE, [self](int) {
                     self->on_events();
                 })) {
+                address_failure = "failed to register reverse connect with event loop";
                 socket.reset();
                 continue;
             }
             arm_timer();
             return;
         }
-        start_next_candidate();
+        fail(
+            address_failure.empty() ? "reverse broker TCP connect failed" : address_failure,
+            false
+        );
     }
 
     void on_events() {
@@ -335,8 +359,12 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
 
     void on_connected() {
         int socket_error = 0;
-        if (socket_error_option(socket.get(), &socket_error) != 0 || socket_error != 0) {
-            fail("reverse broker TCP connect failed", false);
+        if (socket_error_option(socket.get(), &socket_error) != 0) {
+            fail(socket_error_message("reading reverse broker TCP connect result"), false);
+            return;
+        }
+        if (socket_error != 0) {
+            fail(socket_error_message("reverse broker TCP connect", socket_error), false);
             return;
         }
         server->loops_[0]->remove(socket.get());
@@ -501,19 +529,35 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         server->reverse_attempt_finished(true);
         const std::uint64_t mux_id = server->next_connection_id_++;
         std::shared_ptr<ReverseConn> self = shared_from_this();
-        server->mux_->adopt_reverse(mux_id, handed, [self](bool hello_complete) {
-            self->server->reverse_mux_active_ = false;
-            if (self->server->shutting_down_.load()) {
-                self->finished = true;
-                return;
+        server->mux_->adopt_reverse(
+            mux_id,
+            handed,
+            [self](bool hello_complete) {
+                self->server->reverse_mux_active_ = false;
+                if (self->server->shutting_down_.load()) {
+                    self->finished = true;
+                    return;
+                }
+                if (!hello_complete) {
+                    self->server->reverse_mux_connect_in_progress_ = true;
+                    self->fail("broker rejected mux Hello", true);
+                    return;
+                }
+                self->server->reverse_candidate_failed(
+                    self->candidate_index(),
+                    self->candidate_label(),
+                    "reverse mux connection closed; reconnecting",
+                    false
+                );
+                self->finish_failed();
+            },
+            [self]() {
+                self->server->reverse_candidate_activated(
+                    self->candidate_index(),
+                    self->candidate_label()
+                );
             }
-            if (!hello_complete) {
-                self->server->reverse_mux_connect_in_progress_ = true;
-                self->fail("broker rejected mux Hello", true);
-                return;
-            }
-            self->finish_failed("reverse mux connection closed; reconnecting", false);
-        });
+        );
     }
 
     void fail(const std::string& reason, bool rejected) {
@@ -529,21 +573,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             server->loops_[0]->remove(socket.get());
             socket.reset();
         }
-        if (rejected) {
-            log_message(
-                LOG_ERROR,
-                "server",
-                "reverse broker candidate `" + candidate_label() + "`" + " rejected: " + reason
-                    + "; trying the next candidate"
-            );
-        } else {
-            log_message(
-                LOG_WARN,
-                "server",
-                "reverse broker candidate `" + candidate_label() + "`" + " failed: " + reason
-                    + "; trying the next candidate"
-            );
-        }
+        server->reverse_candidate_failed(candidate_index(), candidate_label(), reason, rejected);
         registration_offset = 0U;
         ack.clear();
         state = Connecting;
@@ -554,25 +584,16 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         start_next_candidate();
     }
 
-    void finish_failed(const std::string& reason, bool rejected) {
-        if (finished) {
+    void finish_failed() {
+        if (finished)
             return;
-        }
         finished = true;
         cancel_timer();
-        if (rejected) {
-            log_message(
-                LOG_ERROR,
-                "server",
-                "all reverse broker address candidates rejected: " + reason
-            );
-        } else {
-            log_message(
-                LOG_WARN,
-                "server",
-                "all reverse broker address candidates failed: " + reason
-            );
-        }
+        log_message(
+            LOG_DEBUG,
+            "server",
+            "reverse broker candidate scan ended; reconnect scheduled"
+        );
         server->reverse_attempt_finished(false);
     }
 
@@ -604,9 +625,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
     UniqueSocket socket;
     std::shared_ptr<Stream> stream;
     State state;
-    std::vector<std::pair<std::string, std::string>> candidates;
+    std::vector<Candidate> candidates;
     std::size_t next_candidate;
     std::vector<SocketAddress> addresses;
+    std::string address_failure;
     std::size_t next_address;
     std::uint64_t generation;
     std::string registration;
@@ -621,7 +643,9 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
       pool_(new BlockingPool(config.blocking_workers, config.blocking_workers * 8U + 8U)), exec_(),
       mux_rpc_(), mux_(), listener_(), connections_mutex_(), shard_connections_(), next_shard_(0U),
       next_connection_id_(1U), bound_port_(0U), listener_paused_(false), finalized_(false),
-      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false), next_reverse_id_(1U) {
+      reverse_mux_active_(false), reverse_mux_connect_in_progress_(false), next_reverse_id_(1U),
+      reverse_diagnostics_(config.reverse_broker_alternative_addresses.size() + 1U),
+      selected_reverse_candidate_(std::numeric_limits<std::size_t>::max()) {
     if (config_.transport == Transport::Tls && config_.connection_mode == ConnectionMode::Listen) {
         tls_server_context_ = make_tls_server_context(config_);
     }
@@ -874,7 +898,13 @@ void ReactorServer::start_reverse_connect() {
     registration.daemon_instance_id = metadata_.daemon_instance_id;
     const auto payload = remote_exec::id_tlv::encode(registration, 0U);
     if (payload.size() > MAX_REVERSE_REGISTRATION_BYTES) {
-        conn->finish_failed("reverse registration exceeds size limit", true);
+        reverse_candidate_failed(
+            0U,
+            config_.reverse_broker_host + ":" + std::to_string(config_.reverse_broker_port),
+            "reverse registration exceeds size limit",
+            true
+        );
+        conn->finish_failed();
         return;
     }
     const std::uint32_t payload_size = static_cast<std::uint32_t>(payload.size());
@@ -906,6 +936,52 @@ void ReactorServer::reverse_attempt_finished(bool success) {
     if (!success) {
         schedule_reverse_connect();
     }
+}
+
+void ReactorServer::reverse_candidate_failed(
+    std::size_t candidate,
+    const std::string& address,
+    const std::string& reason,
+    bool rejected
+) {
+    const auto level =
+        reverse_diagnostics_.at(candidate).failed(platform::monotonic_ms(), reason, rejected);
+    log_message(
+        level,
+        "server",
+        LogMessageBuilder("reverse broker candidate failed")
+            .quoted_field("address", address)
+            .bool_field("rejected", rejected)
+            .quoted_field("reason", reason)
+            .str()
+    );
+}
+
+void ReactorServer::reverse_candidate_activated(std::size_t candidate, const std::string& address) {
+    const auto recovery = reverse_diagnostics_.at(candidate).activated(platform::monotonic_ms());
+    if (recovery.recovered)
+        log_message(
+            LOG_INFO,
+            "server",
+            LogMessageBuilder("reverse broker candidate recovered")
+                .quoted_field("address", address)
+                .field("duration_ms", recovery.duration_ms)
+                .field("suppressed", recovery.suppressed)
+                .str()
+        );
+    else {
+        const bool changed = selected_reverse_candidate_ != candidate;
+        log_message(
+            changed ? LOG_INFO : LOG_DEBUG,
+            "server",
+            LogMessageBuilder(
+                changed ? "reverse broker candidate selected" : "reverse broker reconnected"
+            )
+                .quoted_field("address", address)
+                .str()
+        );
+    }
+    selected_reverse_candidate_ = candidate;
 }
 
 void ReactorServer::stop_loops() {

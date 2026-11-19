@@ -97,6 +97,7 @@ bool resolve_socket_addresses(
 );
 std::string numeric_socket_address(const sockaddr* address, socklen_t address_len);
 std::string socket_error_message(const std::string& operation);
+std::string socket_error_message(const std::string& operation, int error);
 void close_socket(SOCKET socket);
 void shutdown_socket(SOCKET socket);
 void shutdown_socket_send(SOCKET socket);
