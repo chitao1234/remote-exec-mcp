@@ -8,7 +8,7 @@
 // the lock automatically if the process exits or crashes.
 class StateLock {
 public:
-    explicit StateLock(const std::string& state_dir, const std::string& lock_name = "state.lock");
+    explicit StateLock(const std::string& state_dir, const std::string& lock_name = "state.lck");
     ~StateLock();
 
     StateLock(const StateLock&) = delete;

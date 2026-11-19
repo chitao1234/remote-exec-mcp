@@ -33,6 +33,36 @@ static std::string minimal_config_text(const fs::path& default_workdir) {
            + quote_config_value(default_workdir.string()) + "\n";
 }
 
+static void assert_shared_short_config_lock(const fs::path& root, const fs::path& workdir) {
+    const auto directory = root / "short";
+    fs::create_directories(directory);
+    const auto one = directory / "first.ini";
+    const auto two = directory / "second.ini";
+    write_text(one, minimal_config_text(workdir));
+    write_text(two, minimal_config_text(workdir));
+    const auto first = load_config(one.string());
+    const auto second = load_config(two.string());
+    TEST_ASSERT(first.daemon_id != second.daemon_id);
+    TEST_ASSERT(load_config(one.string()).daemon_id == first.daemon_id);
+    TEST_ASSERT(load_config(two.string()).daemon_id == second.daemon_id);
+    TEST_ASSERT(fs::exists(directory / "identity.lck"));
+    TEST_ASSERT(path_utils::read_directory_entries(directory.string()).size() == 3U);
+
+    for (const auto& name : {"identity.lck", "IDENTITY.LCK"}) {
+        const auto reserved = directory / name;
+        const auto text = minimal_config_text(workdir);
+        write_text(reserved, text);
+        bool rejected = false;
+        try {
+            (void)load_config(reserved.string());
+        } catch (const std::runtime_error& error) {
+            rejected = std::string(error.what()).find("reserved") != std::string::npos;
+        }
+        TEST_ASSERT(rejected);
+        TEST_ASSERT(fs::read_file_bytes(reserved) == text);
+    }
+}
+
 static void assert_identity_writeback_preserves_original_bytes(
     const fs::path& root,
     const fs::path& default_workdir
@@ -777,6 +807,7 @@ int main() {
         {
             StateLock nested_state_lock(nested_state_dir.string());
             TEST_ASSERT(test_fs::exists(nested_state_dir));
+            TEST_ASSERT(test_fs::exists(nested_state_dir / "state.lck"));
         }
         {
             StateLock reacquired(nested_state_dir.string());
@@ -812,5 +843,6 @@ int main() {
 #endif
     }
 
+    assert_shared_short_config_lock(root, default_workdir);
     return 0;
 }

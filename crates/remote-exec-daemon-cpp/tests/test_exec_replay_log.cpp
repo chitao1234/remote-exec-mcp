@@ -390,6 +390,27 @@ void test_replay_final_owner_removes_unregistered_capture() {
     test_fs::remove_all(root);
 }
 
+void test_transcript_root_lock_has_a_short_name_and_one_owner() {
+    const auto root = make_root("cpp-transcript-lock");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(test_fs::exists(root / "transcr.lck"));
+        bool rejected = false;
+        try {
+            TranscriptStore second(config);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        TEST_ASSERT(rejected);
+    }
+    {
+        TranscriptStore reopened(config);
+    }
+    test_fs::remove_all(root);
+}
+
 void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status() {
     const auto root = make_root("cpp-transcript-source-gaps");
     TranscriptStore::Config config;
@@ -858,6 +879,7 @@ int main() {
     test_failed_replay_write_does_not_publish_or_read_invalid_output();
 #endif
     test_discard_requires_actual_file_removal_and_can_retry();
+    test_transcript_root_lock_has_a_short_name_and_one_owner();
     test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
     test_transcript_future_minor_fields_survive_reopen_checkpoint();
     test_transcript_unknown_major_and_legacy_metadata_are_rejected();

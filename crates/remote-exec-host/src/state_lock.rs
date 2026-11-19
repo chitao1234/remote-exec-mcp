@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 use fs2::FileExt;
@@ -16,7 +16,7 @@ pub struct StateLock {
 
 impl StateLock {
     pub fn acquire(state_dir: &Path) -> anyhow::Result<Self> {
-        Self::acquire_named(state_dir, "state.lock")
+        Self::acquire_named(state_dir, "state.lck")
     }
 
     pub(crate) fn acquire_named(state_dir: &Path, name: &str) -> anyhow::Result<Self> {
@@ -42,6 +42,21 @@ impl StateLock {
                 .with_context(|| format!("locking state directory `{}`", state_dir.display())),
         }
     }
+}
+
+/// Config identity initialization shares one short lock name per directory.
+/// Reserve that filename so loading a config never adopts its contents as the
+/// common lock file for unrelated configs in the same directory.
+pub fn identity_lock_path(config_path: &Path) -> anyhow::Result<PathBuf> {
+    const NAME: &str = "identity.lck";
+    if config_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case(NAME))
+    {
+        bail!("config filename `{NAME}` is reserved for identity initialization locking");
+    }
+    Ok(config_path.with_file_name(NAME))
 }
 
 impl Drop for StateLock {
@@ -90,9 +105,28 @@ mod tests {
     fn second_lock_fails_and_releases_on_drop() {
         let dir = tempfile::tempdir().unwrap();
         let first = StateLock::acquire(dir.path()).unwrap();
+        assert!(dir.path().join("state.lck").is_file());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         assert!(StateLock::acquire(dir.path()).is_err());
         drop(first);
         StateLock::acquire(dir.path()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn transcript_root_uses_a_short_lock_and_releases_it_with_the_store() {
+        use crate::exec::transcript_store::{TranscriptConfig, TranscriptStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = TranscriptConfig {
+            dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let first = TranscriptStore::open(config.clone()).await.unwrap();
+        assert!(dir.path().join("transcr.lck").is_file());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert!(TranscriptStore::open(config.clone()).await.is_err());
+        drop(first);
+        TranscriptStore::open(config).await.unwrap();
     }
 
     #[test]

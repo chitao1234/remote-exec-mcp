@@ -331,7 +331,11 @@ impl DaemonConfig {
 
     pub async fn load(path: impl AsRef<std::path::Path>) -> anyhow::Result<ValidatedDaemonConfig> {
         let path = path.as_ref().to_path_buf();
-        let _lock = ConfigIdentityLock::acquire(&path)?;
+        let lock_path = path.clone();
+        // Another config in this directory may hold the shared lock while
+        // waiting for file I/O. Waiting here must leave the executor running.
+        let _lock =
+            tokio::task::spawn_blocking(move || ConfigIdentityLock::acquire(&lock_path)).await??;
         let text = tokio::fs::read_to_string(&path)
             .await
             .with_context(|| format!("reading {}", path.display()))?;
@@ -354,11 +358,7 @@ struct ConfigIdentityLock {
 impl ConfigIdentityLock {
     fn acquire(config_path: &std::path::Path) -> anyhow::Result<Self> {
         use fs2::FileExt;
-        let file_name = config_path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("daemon.toml");
-        let lock_path = config_path.with_file_name(format!(".{file_name}.identity.lock"));
+        let lock_path = remote_exec_host::state_lock::identity_lock_path(config_path)?;
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)

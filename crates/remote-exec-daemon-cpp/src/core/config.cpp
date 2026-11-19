@@ -603,7 +603,12 @@ void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
 } // namespace
 
 DaemonConfig load_config(const std::string& path) {
-    FileLock config_lock(path + ".identity.lock");
+    if (lowercase_ascii(path_utils::leaf_name(host_path_policy().style, path)) == "identity.lck") {
+        throw std::runtime_error("identity.lck is reserved for the config identity lock");
+    }
+    // Configs in one directory share a short-lived writeback lock. Its name
+    // remains 8.3 even when the chosen config filename is already eight bytes.
+    FileLock config_lock(path_utils::join_path(path_utils::parent_directory(path), "identity.lck"));
     const ConfigValues values = read_config_values(path);
     DaemonConfig config;
     const std::string connection_mode_str =

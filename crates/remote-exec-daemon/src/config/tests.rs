@@ -726,6 +726,47 @@ async fn generated_daemon_id_is_written_once_and_reused() {
 }
 
 #[tokio::test]
+async fn separate_configs_keep_distinct_identities_with_one_directory_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let first_path = dir.path().join("first.cfg");
+    let second_path = dir.path().join("second.cfg");
+    for path in [&first_path, &second_path] {
+        std::fs::write(path, http_config(neutral_workdir(&dir), "")).unwrap();
+    }
+    // This test uses one executor thread: waiting for the shared file lock
+    // cannot stop the config that owns it from finishing its asynchronous read.
+    let (first, second) = tokio::join!(
+        DaemonConfig::load(&first_path),
+        DaemonConfig::load(&second_path)
+    );
+    let (first, second) = (first.unwrap(), second.unwrap());
+    assert_ne!(first.daemon_id, second.daemon_id);
+    assert_eq!(
+        DaemonConfig::load(&first_path).await.unwrap().daemon_id,
+        first.daemon_id
+    );
+    assert_eq!(
+        DaemonConfig::load(&second_path).await.unwrap().daemon_id,
+        second.daemon_id
+    );
+    assert!(dir.path().join("identity.lck").is_file());
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+}
+
+#[tokio::test]
+async fn reserved_identity_lock_config_name_is_rejected_without_changing_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let text = http_config(neutral_workdir(&dir), "");
+    for name in ["identity.lck", "IDENTITY.LCK"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, &text).unwrap();
+        let error = DaemonConfig::load(&path).await.unwrap_err();
+        assert!(error.to_string().contains("reserved"), "{error}");
+        assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+    }
+}
+
+#[tokio::test]
 async fn generated_daemon_id_preserves_config_bytes_and_line_endings() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("daemon.toml");

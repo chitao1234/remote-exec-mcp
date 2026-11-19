@@ -302,7 +302,7 @@ impl TranscriptStore {
         tokio::fs::create_dir_all(&config.dir).await?;
         let lock_dir = config.dir.clone();
         let directory_lock = tokio::task::spawn_blocking(move || {
-            crate::state_lock::StateLock::acquire_named(&lock_dir, "transcripts.lock")
+            crate::state_lock::StateLock::acquire_named(&lock_dir, "transcr.lck")
                 .map_err(std::io::Error::other)
         })
         .await

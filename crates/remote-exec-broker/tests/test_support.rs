@@ -133,7 +133,7 @@ async fn broker_fixture_owns_top_level_state_for_local_and_remote_targets() {
             config["state_dir"].as_str(),
             Some(root.join("broker-state").display().to_string().as_str())
         );
-        assert!(root.join("broker-state/state.lock").is_file());
+        assert!(root.join("broker-state/state.lck").is_file());
         fixture.shutdown().await;
         assert!(!root.exists(), "fixture state must leave with its TempDir");
     }
@@ -148,7 +148,7 @@ async fn broker_fixture_preserves_an_explicit_top_level_state_directory() {
         support::test_helpers::toml_string(&state.display().to_string()),
     ))
     .await;
-    assert!(state.join("state.lock").is_file());
+    assert!(state.join("state.lck").is_file());
     assert!(!fixture._tempdir.path().join("broker-state").exists());
     fixture.shutdown().await;
     assert!(state.join("sessions.tlv").is_file());

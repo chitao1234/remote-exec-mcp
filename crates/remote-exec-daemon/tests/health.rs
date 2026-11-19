@@ -112,7 +112,7 @@ async fn extra_config_fixture_owns_and_removes_its_state_directory() {
             "{name}: {path}"
         );
     }
-    assert!(root.join("daemon-state/state.lock").is_file());
+    assert!(root.join("daemon-state/state.lck").is_file());
     fixture.shutdown().await;
     drop(fixture);
     assert!(
@@ -133,6 +133,6 @@ async fn extra_config_fixture_preserves_an_explicit_state_directory() {
         ),
     )
     .await;
-    assert!(path.join("state.lock").is_file());
+    assert!(path.join("state.lck").is_file());
     fixture.shutdown().await;
 }

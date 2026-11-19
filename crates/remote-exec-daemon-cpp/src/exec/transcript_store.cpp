@@ -308,7 +308,7 @@ TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(confi
     if (config_.dir.empty())
         throw std::invalid_argument("exec_output_dir is not configured");
     path_utils::make_directory_if_missing(config_.dir);
-    root_lock_.reset(new StateLock(config_.dir, "transcripts.lock"));
+    root_lock_.reset(new StateLock(config_.dir, "transcr.lck"));
     load_existing();
     std::string error;
     (void)maintain(&error);

@@ -6,6 +6,7 @@
 # table together with its keys; TOML keys belong to the preceding table.
 
 # Stable broker identity. Omit to generate a UUID and save it into this file.
+# The config filename identity.lck is reserved for the directory's writeback lock.
 # Keep the same identity and state directory when restarting this broker.
 # Broker certificates carry URI SAN remote-exec://remote-exec.invalid/broker/<id>.
 # Reissue old URN certificates with the same IDs and update any exact leaf pins.
