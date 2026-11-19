@@ -13,6 +13,11 @@
 #include <windows.h>
 
 #include "platform/win32_native_string.h"
+#if defined(_WIN32_WINDOWS)
+#include <wincrypt.h>
+
+#include "platform/win32_dynamic.h"
+#endif
 #else
 #include <fcntl.h>
 #include <sys/file.h>
@@ -23,16 +28,65 @@
 namespace {
 HANDLE create_exclusive_file(const std::string& path);
 HANDLE open_lock_file(const std::string& path);
+
+#if defined(_WIN32_WINDOWS)
+void generate_win9x_random(BYTE* bytes, DWORD size) {
+    // This toolchain's std::random_device uses rand_s, which is unavailable on Win9x.
+    const HMODULE library = LoadLibraryA("advapi32.dll");
+    if (library == nullptr) {
+        const DWORD error = GetLastError();
+        throw std::runtime_error(
+            "loading advapi32.dll failed (error " + std::to_string(error) + ")"
+        );
+    }
+    using remote_exec_win32::proc_address_as;
+    const auto acquire = proc_address_as<decltype(&CryptAcquireContextA)>(
+        GetProcAddress(library, "CryptAcquireContextA")
+    );
+    const auto generate =
+        proc_address_as<decltype(&CryptGenRandom)>(GetProcAddress(library, "CryptGenRandom"));
+    const auto release = proc_address_as<decltype(&CryptReleaseContext)>(
+        GetProcAddress(library, "CryptReleaseContext")
+    );
+    if (!acquire || !generate || !release) {
+        FreeLibrary(library);
+        throw std::runtime_error("CryptoAPI random number functions are unavailable");
+    }
+
+    HCRYPTPROV provider = 0;
+    if (!acquire(&provider, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+        const DWORD error = GetLastError();
+        FreeLibrary(library);
+        throw std::runtime_error(
+            "CryptAcquireContextA failed (error " + std::to_string(error) + ")"
+        );
+    }
+    const BOOL generated = generate(provider, size, bytes);
+    const DWORD error = generated ? ERROR_SUCCESS : GetLastError();
+    release(provider, 0);
+    FreeLibrary(library);
+    if (!generated) {
+        throw std::runtime_error("CryptGenRandom failed (error " + std::to_string(error) + ")");
+    }
+}
+#endif
 } // namespace
 #endif
 
 std::string generate_uuid() {
+#if defined(_WIN32) && defined(_WIN32_WINDOWS)
+    std::uint64_t words[2];
+    generate_win9x_random(reinterpret_cast<BYTE*>(words), sizeof(words));
+    std::uint64_t high = words[0];
+    std::uint64_t low = words[1];
+#else
     std::random_device device;
     std::mt19937_64 generator(
         (static_cast<std::uint64_t>(device()) << 32U) ^ static_cast<std::uint64_t>(device())
     );
     std::uint64_t high = generator();
     std::uint64_t low = generator();
+#endif
     high = (high & 0xFFFFFFFFFFFF0FF0ULL) | 0x0000000000004000ULL;
     low = (low & 0x3FFFFFFFFFFFFFFFULL) | 0x8000000000000000ULL;
     char buffer[37];

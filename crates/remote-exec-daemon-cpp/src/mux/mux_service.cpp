@@ -186,7 +186,7 @@ std::shared_ptr<MuxConnectionLease> MuxService::activate(
         const auto admitted = active_.find(id);
         if (admitted == active_.end())
             return {};
-        auto found = current_.find(principal);
+        const auto found = current_.find(principal);
         const auto current_lease =
             found == current_.end() ? std::shared_ptr<MuxConnectionLease>() : found->second.lease;
         // Hello only observed identity. A candidate never renews retention and
@@ -197,14 +197,17 @@ std::shared_ptr<MuxConnectionLease> MuxService::activate(
         if (found != current_.end() && found->second.deadline_ms
             && found->second.deadline_ms <= now) {
             expired = found->second.owner;
-            ownership_->expire_owner(expired);
-            if (found->second.timer && !loops_.empty())
-                loops_[0]->cancel_timer(found->second.timer);
-            current_.erase(found);
         }
-        auto& current = current_[principal];
-        if (!current.owner)
-            current.owner = std::make_shared<MuxBrokerOwner>(principal);
+
+        // Construct both objects before changing the current connection. Owner
+        // construction can throw while generating its token.
+        const auto owner = found == current_.end() || expired
+                               ? std::make_shared<MuxBrokerOwner>(principal)
+                               : found->second.owner;
+        installed = std::make_shared<MuxConnectionLease>(id, owner);
+        auto& current = found == current_.end() ? current_[principal] : found->second;
+        if (expired)
+            ownership_->expire_owner(expired);
         if (current.timer && !loops_.empty())
             loops_[0]->cancel_timer(current.timer);
         if (current.lease)
@@ -214,7 +217,7 @@ std::shared_ptr<MuxConnectionLease> MuxService::activate(
             if (old != active_.end())
                 previous = old->second;
         }
-        installed = std::make_shared<MuxConnectionLease>(id, current.owner);
+        current.owner = owner;
         current.lease = installed;
         current.connection_id = id;
         current.deadline_ms = 0U;
