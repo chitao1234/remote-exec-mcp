@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::value::{CodecError, Value, decode, encode, varint_len};
+use super::value::{CodecError, Value, decode, encode, initial_capacity, varint_len};
 use super::{read_uvarint, write_uvarint};
 
 pub use crate::generated::contract::extension_kind::{
@@ -123,7 +123,7 @@ impl ExtensionValue {
             ARRAY => {
                 let mut cursor = Cursor::new(&self.payload);
                 let count = cursor.count(2).expect("validated array");
-                let mut values = Vec::with_capacity(count);
+                let mut values = Vec::with_capacity(initial_capacity::<Json>(count));
                 for _ in 0..count {
                     let (kind, raw) = cursor.value().expect("validated array value");
                     values.push(
@@ -399,7 +399,7 @@ fn canonical_payload(kind: u8, bytes: &[u8], depth: usize) -> Result<Vec<u8>, Co
         MAP => {
             let mut cursor = Cursor::new(bytes);
             let count = cursor.count(3)?;
-            let mut entries = Vec::with_capacity(count);
+            let mut entries = Vec::with_capacity(initial_capacity::<(&str, u8, &[u8])>(count));
             for _ in 0..count {
                 let key = cursor.string()?;
                 let (kind, payload) = cursor.value()?;

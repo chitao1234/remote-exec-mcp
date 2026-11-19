@@ -1,4 +1,6 @@
+#include <cstdlib>
 #include <fstream>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -6,6 +8,47 @@
 #include "core/id_tlv_extensions.h"
 #include "core/id_tlv_extensions_json.h"
 #include "test_assert.h"
+
+// This standalone test is single-threaded. Observe real allocations during a
+// decode instead of only asserting the reservation helper's chosen number.
+namespace allocation_probe {
+bool active = false;
+std::size_t largest = 0U;
+class Capture {
+public:
+    Capture() {
+        TEST_ASSERT(!active);
+        largest = 0U;
+        active = true;
+    }
+    ~Capture() { active = false; }
+};
+} // namespace allocation_probe
+
+void* operator new(std::size_t size) {
+    if (allocation_probe::active)
+        allocation_probe::largest = std::max(allocation_probe::largest, size);
+    if (void* pointer = std::malloc(size ? size : 1U))
+        return pointer;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) {
+    return ::operator new(size);
+}
+// Keep GCC from diagnosing the instrumented malloc/free replacement as a
+// mismatched user new/delete pair after inlining it into standard containers.
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void operator delete(void* pointer) noexcept {
+    std::free(pointer);
+}
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+void operator delete[](void* pointer) noexcept {
+    std::free(pointer);
+}
 
 namespace {
 using namespace remote_exec::id_tlv;
@@ -91,9 +134,72 @@ void constructors_and_adapters() {
         keys.push_back(entry.first);
     TEST_ASSERT(keys == std::vector<std::string>({"", "a", "z", "é", "中"}));
 }
+void counted_collections_reserve_only_a_small_initial_allocation() {
+    const std::size_t count = 65536U;
+    std::vector<std::uint8_t> bytes;
+    write_uvarint(&bytes, count);
+    const auto prefix = bytes.size();
+    bytes.resize(prefix + count, 0U);
+    using Element = std::array<std::uint8_t, 64U>;
+    std::vector<Element> decoded(1U);
+    std::string error;
+    {
+        allocation_probe::Capture capture;
+        TEST_ASSERT(!decode(bytes, &decoded, 0U, &error));
+        TEST_ASSERT(allocation_probe::largest <= 128U * 1024U);
+    }
+    // A failed parse does not publish a partial collection to its caller.
+    TEST_ASSERT(decoded.size() == 1U);
+
+    bytes.resize(prefix + count * 3U, 0U);
+    bytes[prefix] = 1U;
+    bytes[prefix + 1U] = 0xffU; // Invalid first key after a plausible map count.
+    ExtensionValue value;
+    {
+        allocation_probe::Capture capture;
+        TEST_ASSERT(!ExtensionValue::from_raw(
+            static_cast<std::uint8_t>(remote_exec::contract::ExtensionKind::Map),
+            View{bytes.data(), bytes.size()},
+            &value,
+            &error
+        ));
+        TEST_ASSERT(allocation_probe::largest <= 256U * 1024U);
+    }
+}
+
+void valid_collections_grow_past_the_initial_reservation() {
+    using Element = std::array<std::uint8_t, 64U>;
+    std::vector<Element> expected(8192U);
+    for (std::size_t i = 0U; i < expected.size(); ++i)
+        expected[i].fill(static_cast<std::uint8_t>(i));
+    std::vector<Element> decoded;
+    std::string error;
+    TEST_ASSERT(decode(encode(expected, 0U), &decoded, 0U, &error));
+    TEST_ASSERT(decoded == expected);
+
+    Extensions map;
+    for (std::size_t i = 0U; i < 8192U; ++i)
+        map.set("key-" + std::to_string(i), ExtensionValue::null());
+    const auto bytes = encode(map, 0U);
+    ExtensionValue canonical;
+    TEST_ASSERT(
+        ExtensionValue::from_raw(
+            static_cast<std::uint8_t>(remote_exec::contract::ExtensionKind::Map),
+            View{bytes.data(), bytes.size()},
+            &canonical,
+            &error
+        )
+    );
+    TEST_ASSERT(canonical.payload() == bytes);
+    Extensions copy;
+    TEST_ASSERT(decode(bytes, &copy, 0U, &error));
+    TEST_ASSERT(copy == map);
+}
 } // namespace
 int main(int argc, char** argv) {
     TEST_ASSERT(argc == 2);
     vectors(argv[1]);
     constructors_and_adapters();
+    counted_collections_reserve_only_a_small_initial_allocation();
+    valid_collections_grow_past_the_initial_reservation();
 }

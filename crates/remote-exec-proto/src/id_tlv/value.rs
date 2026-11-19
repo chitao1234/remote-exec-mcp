@@ -175,8 +175,17 @@ impl<const N: usize> Value for [u8; N] {
     }
 }
 
-// Each array element has a length, including empty messages. Thus the count
-// cannot request an allocation larger than its enclosing payload.
+/// Reserve only a small initial backing allocation from an untrusted count.
+/// Validated elements may grow the collection normally; this is not a wire
+/// count limit. A single element larger than the budget still needs one slot.
+pub(crate) fn initial_capacity<T>(count: usize) -> usize {
+    const INITIAL_BYTES: usize = 64 * 1024;
+    count.min((INITIAL_BYTES / std::mem::size_of::<T>().max(1)).max(1))
+}
+
+// Each array element has a length, including empty messages. This bounds its
+// count by the enclosing bytes, but decoded elements can be much larger than
+// their wire representation, so the count must not drive a full preallocation.
 impl<T: Value> Value for Vec<T> {
     fn check_minor(&self, minor: u16) -> Result<(), CodecError> {
         for value in self {
@@ -208,7 +217,7 @@ impl<T: Value> Value for Vec<T> {
         if count > bytes.len() - offset {
             return Err(CodecError::InvalidValue);
         }
-        let mut values = Vec::with_capacity(count);
+        let mut values = Vec::with_capacity(initial_capacity::<T>(count));
         for _ in 0..count {
             let length = usize::try_from(read_uvarint(bytes, &mut offset)?)
                 .map_err(|_| CodecError::InvalidValue)?;

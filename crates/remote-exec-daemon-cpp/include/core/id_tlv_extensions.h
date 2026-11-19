@@ -148,7 +148,7 @@ inline bool canonical_payload(
         if (!cursor.count(3U, &count, error))
             return false;
         std::vector<Entry> entries;
-        entries.reserve(count);
+        entries.reserve(initial_capacity<Entry>(count));
         for (std::size_t index = 0U; index < count; ++index) {
             Entry entry;
             if (!cursor.key(&entry.key, error) || !cursor.value(&entry.kind, &entry.payload, error))

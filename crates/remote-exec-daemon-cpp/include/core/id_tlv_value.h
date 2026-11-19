@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <stdexcept>
@@ -37,6 +38,14 @@ inline bool scalar(View bytes, std::uint64_t* value, std::string* error) {
     return true;
 }
 template <typename T, typename Enable = void> struct Codec;
+
+// The count is not a trusted allocation size. Reserve a small initial backing
+// allocation, then grow as elements validate. This does not limit wire counts;
+// one element larger than the budget still needs one slot.
+template <typename T> inline std::size_t initial_capacity(std::size_t count) {
+    const std::size_t slots = (64U * 1024U) / sizeof(T);
+    return std::min(count, std::max<std::size_t>(1U, slots));
+}
 
 template <typename T>
 struct Codec<
@@ -196,7 +205,7 @@ template <typename T> struct Codec<std::vector<T>> {
             || count > bytes.size - offset)
             return invalid(error, "invalid array count");
         std::vector<T> values;
-        values.reserve(static_cast<std::size_t>(count));
+        values.reserve(initial_capacity<T>(static_cast<std::size_t>(count)));
         for (std::uint64_t i = 0U; i < count; ++i) {
             std::uint64_t length;
             if (!read_uvarint(bytes.data, bytes.size, &offset, &length, &framing)
