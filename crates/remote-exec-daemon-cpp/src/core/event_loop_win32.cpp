@@ -165,6 +165,12 @@ EventLoop::EventLoop(std::size_t capacity) : impl_(new Impl()) {
         return;
     }
 
+    // Each byte can wake a worker completion or an earlier timer. Nagle
+    // can hold it behind a delayed ACK for the preceding wake on Win9x.
+    if (set_socket_nodelay(connector) != 0) {
+        log_message(LOG_WARN, "event_loop", "could not set TCP_NODELAY on the wake socket");
+    }
+
     impl_->wake_read = accepted;
     impl_->wake_write = connector;
     impl_->timers->set_wake([this]() {
