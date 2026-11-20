@@ -547,8 +547,8 @@ void test_transcript_failed_rotation_removes_its_temporary_file() {
         std::string error;
         TEST_ASSERT(store.create_session("test-broker", "broken", &opened, &error));
         TEST_ASSERT(store.append("test-broker", "broken", 0U, "abcdef", &error));
-        // Simulate an external truncation after the owner recorded the data. The
-        // rotation creates a temporary output, then encounters a real short read.
+        // Close the store-owned writer before simulating external corruption.
+        TEST_ASSERT(store.seal("test-broker", "broken", test_exec::seal(6U), &error));
         test_fs::write_file_bytes(root / "@746573742d62726f6b6572" / "broken.log", "abc");
         std::uint64_t freed = 0U;
         TEST_ASSERT(!store.rotate_for_quota("test-broker", "broken", 2U, &freed, &error));
@@ -969,7 +969,8 @@ void test_transcript_ttl_and_no_ttl_retention_survive_restart() {
         TEST_ASSERT(retained.open_session("broker", "session", &opened, &error));
     }
     config.ttl_seconds = 1U;
-    platform::sleep_ms(2200U);
+    test_fs::set_modified_time_seconds_ago(test_fs::path(path), 10U);
+    test_fs::set_modified_time_seconds_ago(owner / "session.tlv", 10U);
     {
         TranscriptStore expired(config);
         TEST_ASSERT(!test_fs::exists(path));

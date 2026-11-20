@@ -64,7 +64,9 @@ std::string gai_error_message(const std::string& operation, int status) {
 } // namespace
 
 void close_socket(SOCKET socket) {
+    const int error = errno;
     posix_fd::close_ignoring_errors(socket);
+    errno = error;
 }
 
 void shutdown_socket(SOCKET socket) {

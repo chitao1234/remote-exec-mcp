@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -18,6 +19,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <utime.h>
 
 #endif
 #include "platform/platform.h"
@@ -218,6 +220,47 @@ inline void throw_last_error(const std::string& operation, const path& target) {
     );
 }
 
+inline void set_modified_time_seconds_ago(const path& target, unsigned long seconds_ago) {
+    const remote_exec_win32::NativeString native = native_from_utf8(target.string());
+    HANDLE file = remote_exec_win32::create_file_native(
+        native.c_str(),
+        FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        NULL,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        NULL
+    );
+    if (file == INVALID_HANDLE_VALUE)
+        throw_last_error("CreateFile", target);
+
+    SYSTEMTIME system;
+    GetSystemTime(&system);
+    FILETIME current;
+    if (!SystemTimeToFileTime(&system, &current)) {
+        const DWORD error = GetLastError();
+        CloseHandle(file);
+        throw std::runtime_error(
+            "SystemTimeToFileTime failed: " + error_message_from_code("SystemTimeToFileTime", error)
+        );
+    }
+    ULARGE_INTEGER ticks;
+    ticks.LowPart = current.dwLowDateTime;
+    ticks.HighPart = current.dwHighDateTime;
+    ticks.QuadPart -= static_cast<unsigned long long>(seconds_ago) * 10000000ULL;
+    FILETIME modified;
+    modified.dwLowDateTime = ticks.LowPart;
+    modified.dwHighDateTime = ticks.HighPart;
+    if (!SetFileTime(file, NULL, NULL, &modified)) {
+        const DWORD error = GetLastError();
+        CloseHandle(file);
+        throw std::runtime_error(
+            "SetFileTime failed: " + error_message_from_code("SetFileTime", error)
+        );
+    }
+    CloseHandle(file);
+}
+
 inline void create_directory_if_missing(const path& target) {
     if (target.string().empty() || exists(target)) {
         return;
@@ -296,6 +339,15 @@ inline void throw_errno(const std::string& operation, const path& target, int er
         operation + " failed for `" + target.string()
         + "`: " + errno_error::message_from_errno(error)
     );
+}
+
+inline void set_modified_time_seconds_ago(const path& target, unsigned long seconds_ago) {
+    const std::time_t modified = std::time(NULL) - static_cast<std::time_t>(seconds_ago);
+    struct utimbuf times;
+    times.actime = modified;
+    times.modtime = modified;
+    if (::utime(target.c_str(), &times) != 0)
+        throw_errno("utime", target, errno);
 }
 
 inline path temp_directory_path() {

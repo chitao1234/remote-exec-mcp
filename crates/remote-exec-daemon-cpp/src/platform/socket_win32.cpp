@@ -257,7 +257,9 @@ bool resolve_winsock2_addresses(
 } // namespace
 
 void close_socket(SOCKET socket) {
+    const int error = WSAGetLastError();
     closesocket(socket);
+    WSASetLastError(error);
 }
 
 void shutdown_socket(SOCKET socket) {
