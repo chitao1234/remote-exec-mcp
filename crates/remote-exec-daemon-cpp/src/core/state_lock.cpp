@@ -13,10 +13,11 @@
 #include <windows.h>
 
 #include "platform/win32_native_string.h"
-#if defined(_WIN32_WINDOWS)
+#if !defined(REMOTE_EXEC_CPP_WINDOWS_NT3X) && (defined(_WIN32_WINDOWS) || _WIN32_WINNT < 0x0501)
 #include <wincrypt.h>
 
 #include "platform/win32_dynamic.h"
+#define REMOTE_EXEC_CPP_UUID_CRYPTOAPI
 #endif
 #else
 #include <fcntl.h>
@@ -29,12 +30,41 @@ namespace {
 HANDLE create_exclusive_file(const std::string& path);
 HANDLE open_lock_file(const std::string& path);
 
-#if defined(_WIN32_WINDOWS)
+#if defined(REMOTE_EXEC_CPP_WINDOWS_NT3X)
+std::mt19937_64 nt3x_uuid_generator() {
+    // NT 3.x has no CryptoAPI provider. Mix machine and process information
+    // for UUID uniqueness. This generator is unsuitable for credentials.
+    static volatile LONG sequence = 0;
+    SYSTEMTIME time = {};
+    GetSystemTime(&time);
+    LARGE_INTEGER counter = {};
+    QueryPerformanceCounter(&counter);
+    char hostname[MAX_COMPUTERNAME_LENGTH + 1];
+    DWORD hostname_size = sizeof(hostname);
+    std::uint32_t hostname_hash = 2166136261U;
+    if (GetComputerNameA(hostname, &hostname_size)) {
+        for (DWORD i = 0; i < hostname_size; ++i) {
+            hostname_hash = (hostname_hash ^ static_cast<unsigned char>(hostname[i])) * 16777619U;
+        }
+    }
+    std::seed_seq seed{
+        hostname_hash,
+        static_cast<std::uint32_t>(time.wYear) * 10000U + time.wMonth * 100U + time.wDay,
+        ((time.wHour * 60U + time.wMinute) * 60U + time.wSecond) * 1000U + time.wMilliseconds,
+        static_cast<std::uint32_t>(GetTickCount()),
+        static_cast<std::uint32_t>(counter.LowPart),
+        static_cast<std::uint32_t>(counter.HighPart),
+        static_cast<std::uint32_t>(GetCurrentProcessId()),
+        static_cast<std::uint32_t>(InterlockedIncrement(&sequence)),
+    };
+    return std::mt19937_64(seed);
+}
+#elif defined(REMOTE_EXEC_CPP_UUID_CRYPTOAPI)
 // Keep the legacy provider's RNG state across UUID requests. Reinitializing
 // it for each request can repeat the same bytes on Win98.
-class Win9xRandom {
+class CryptoApiRandom {
 public:
-    Win9xRandom() : library_(LoadLibraryA("advapi32.dll")) {
+    CryptoApiRandom() : library_(LoadLibraryA("advapi32.dll")) {
         if (library_ == nullptr) {
             const DWORD error = GetLastError();
             throw std::runtime_error(
@@ -63,7 +93,7 @@ public:
         InitializeCriticalSection(&mutex_);
     }
 
-    ~Win9xRandom() {
+    ~CryptoApiRandom() {
         DeleteCriticalSection(&mutex_);
         release_(provider_, 0);
         FreeLibrary(library_);
@@ -91,18 +121,22 @@ private:
 #endif
 
 std::string generate_uuid() {
-#if defined(_WIN32) && defined(_WIN32_WINDOWS)
-    // Win9x does not provide the rand_s backend used by std::random_device.
-    static Win9xRandom source;
+#if defined(REMOTE_EXEC_CPP_UUID_CRYPTOAPI)
+    // The rand_s backend used by MinGW std::random_device requires XP or later.
+    static CryptoApiRandom source;
     std::uint64_t words[2];
     source.fill(reinterpret_cast<BYTE*>(words), sizeof(words));
     std::uint64_t high = words[0];
     std::uint64_t low = words[1];
 #else
+#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_WINDOWS_NT3X)
+    auto generator = nt3x_uuid_generator();
+#else
     std::random_device device;
     std::mt19937_64 generator(
         (static_cast<std::uint64_t>(device()) << 32U) ^ static_cast<std::uint64_t>(device())
     );
+#endif
     std::uint64_t high = generator();
     std::uint64_t low = generator();
 #endif
