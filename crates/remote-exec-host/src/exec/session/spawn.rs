@@ -1,4 +1,4 @@
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(windows))]
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
@@ -9,8 +9,6 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex as StdMutex;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use tokio::io::AsyncReadExt;
 
 #[cfg(not(windows))]
 use portable_pty::PtySystem;
@@ -34,9 +32,9 @@ use super::capability::default_pty_size;
 use super::capability::supports_pty;
 use super::child::{PtySession, SessionChild};
 use super::live::{LiveSession, new_live_session};
-#[cfg(any(unix, windows))]
+#[cfg(windows)]
 use super::output_pump::spawn_capture_task;
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(windows))]
 use super::output_pump::spawn_capture_worker;
 use super::output_pump::{CAPTURE_QUEUE_CHUNKS, CaptureWorker, SessionWriter};
 
@@ -267,7 +265,7 @@ pub(super) fn spawn_pty(
         unreachable!()
     };
     #[cfg(unix)]
-    let (writer, reader) = {
+    let (writer, reader, reader_wake) = {
         use std::os::fd::{FromRawFd, OwnedFd};
         let fd = pty
             .master
@@ -278,8 +276,8 @@ pub(super) fn spawn_pty(
             return Err(std::io::Error::last_os_error().into());
         }
         let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
-        let reader = super::reader::OutputReader::from_fd(owned)?;
-        (SessionWriter::unix_pty(reader.shared_fd()), reader)
+        let (reader, wake) = super::reader::OutputReader::from_fd(owned)?;
+        (SessionWriter::unix_pty(reader.shared_fd()), reader, wake)
     };
     #[cfg(windows)]
     let writer = SessionWriter::windows_pty(input_writer);
@@ -288,14 +286,7 @@ pub(super) fn spawn_pty(
     #[cfg(not(any(unix, windows)))]
     let reader = pty.master.try_clone_reader()?;
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
-    #[cfg(unix)]
-    let reader_wake = tokio_util::sync::CancellationToken::new();
-    let reader = spawn_output_reader(
-        reader,
-        sender,
-        #[cfg(unix)]
-        reader_wake.clone(),
-    )?;
+    let reader = spawn_output_reader(reader, sender)?;
 
     launch.installed(); // new_live_session takes over launch-failure responsibility.
     let session = new_live_session(true, native, writer, receiver, replay)?;
@@ -319,7 +310,7 @@ fn spawn_pipe(
     #[cfg(windows)]
     let (reader, writer, reader_wake) = super::reader::output_pipe()?;
     #[cfg(unix)]
-    let reader = {
+    let (reader, reader_wake) = {
         use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
         let fd = unsafe { OwnedFd::from_raw_fd(reader.into_raw_fd()) };
         super::reader::OutputReader::from_fd(fd)?
@@ -365,14 +356,9 @@ fn spawn_pipe(
         replay,
     )?;
 
-    #[cfg(unix)]
-    let reader_wake = tokio_util::sync::CancellationToken::new();
-    session.output_handle().add_worker(spawn_output_reader(
-        reader,
-        sender,
-        #[cfg(unix)]
-        reader_wake.clone(),
-    )?);
+    session
+        .output_handle()
+        .add_worker(spawn_output_reader(reader, sender)?);
     #[cfg(any(unix, windows))]
     session
         .output_handle()
@@ -384,15 +370,8 @@ fn spawn_pipe(
 fn spawn_output_reader(
     reader: CaptureReader,
     sender: Sender<String>,
-    #[cfg(unix)] cancel: tokio_util::sync::CancellationToken,
 ) -> std::io::Result<CaptureWorker> {
-    spawn_decoded_reader(
-        reader,
-        sender,
-        PipeDecoder::new(),
-        #[cfg(unix)]
-        cancel,
-    )
+    spawn_decoded_reader(reader, sender, PipeDecoder::new())
 }
 
 #[cfg(all(windows, feature = "winpty"))]
@@ -412,26 +391,18 @@ fn spawn_decoded_reader<D>(
     mut reader: CaptureReader,
     sender: Sender<String>,
     mut decoder: D,
-    #[cfg(unix)] cancel: tokio_util::sync::CancellationToken,
 ) -> std::io::Result<CaptureWorker>
 where
     D: CaptureDecoder + Send + 'static,
 {
-    #[cfg(any(unix, windows))]
+    #[cfg(windows)]
     return Ok(spawn_capture_task(async move {
         // Allocate when the task first runs; the suspended future only owns the
         // buffer handle. Its fixed allocation also stays stable during Windows
         // OVERLAPPED reads and their cancellation completion.
         let mut buffer = vec![0u8; PIPE_OUTPUT_READ_BUFFER_SIZE].into_boxed_slice();
         loop {
-            #[cfg(windows)]
             let read = reader.read(&mut buffer).await;
-            #[cfg(unix)]
-            let read = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "exec output drain ended")),
-                read = reader.read(&mut buffer) => read,
-            };
             let (chunk, eof) = match read {
                 Ok(0) | Err(_) => (decoder.finish(), true),
                 Ok(count) => (decoder.push(&buffer[..count]), false),
@@ -446,7 +417,7 @@ where
             }
         }
     }));
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     spawn_capture_worker("remote-exec-output-reader", move || {
         let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
         loop {
@@ -755,20 +726,25 @@ fn wide_len_from_windows_code_page(code_page: u32, flags: u32, raw: &[u8]) -> st
 mod tests {
     #[cfg(unix)]
     #[tokio::test]
-    async fn asynchronous_capture_cancels_and_joins_without_waiting_for_pipe_eof() {
+    async fn native_capture_reads_across_idle_gaps_and_cancels_before_pipe_eof() {
         use std::io::Write;
         use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
         use std::time::Duration;
 
         let (reader, mut writer) = os_pipe::pipe().unwrap();
         let fd = unsafe { OwnedFd::from_raw_fd(reader.into_raw_fd()) };
-        let reader = super::super::reader::OutputReader::from_fd(fd).unwrap();
-        let cancel = tokio_util::sync::CancellationToken::new();
+        let (reader, wake) = super::super::reader::OutputReader::from_fd(fd).unwrap();
         let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let mut worker = super::spawn_output_reader(reader, sender, cancel.clone()).unwrap();
-        writer.write_all(b"ready").unwrap();
-        assert_eq!(receiver.recv().await.as_deref(), Some("ready"));
-        cancel.cancel();
+        let mut worker = super::spawn_output_reader(reader, sender).unwrap();
+        for text in ["first", "later"] {
+            writer.write_all(text.as_bytes()).unwrap();
+            let received = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap();
+            assert_eq!(received.as_deref(), Some(text));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        wake.cancel();
         tokio::time::timeout(Duration::from_secs(2), worker.join())
             .await
             .unwrap();

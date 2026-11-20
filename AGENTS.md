@@ -91,6 +91,12 @@ Avoid broad abstraction layers unless the supported platform split needs them.
 - Keep output EOF, process exit, and physical source release distinct. Drive
   output by readiness/exit events. Explicit abandonment and expiry must stop
   owned reads/work without depending on normal EOF.
+- Keep Rust Unix exec pipe capture and PTY I/O on cancellable native readiness
+  until the applicable Tokio/Mio rearm fixes are verified. Tokio 1.54 fixes
+  child stdio ([#8042](https://github.com/tokio-rs/tokio/issues/8042)), while
+  raw descriptor readiness via `AsyncFd` has a separate poll-selector issue
+  ([#8620](https://github.com/tokio-rs/tokio/issues/8620)). Verify repeated I/O
+  after `WouldBlock` with Mio's poll selector before switching either path.
 - Keep C++ protocol state and descriptor teardown on their owning event loop.
   Workers hand results back to that loop; actual backends retain responsibility
   for accepted work and cleanup, including cancellation or pool saturation.

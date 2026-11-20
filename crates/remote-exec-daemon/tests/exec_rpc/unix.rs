@@ -626,6 +626,34 @@ async fn exec_write_round_trips_pty_input_without_echo_assumptions() {
 }
 
 #[tokio::test]
+async fn exec_write_resumes_after_pty_backpressure() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let started = fixture
+        .exec_and_collect::<ExecStartRequest>(
+            "/v1/exec/start",
+            &unix_start_request(
+                "stty raw -echo; printf ready; sleep 0.5; head -c 262144 | wc -c",
+                true,
+                Some(250),
+            ),
+        )
+        .await;
+    let response = fixture
+        .exec_and_collect::<ExecWriteRequest>(
+            "/v1/exec/write",
+            &ExecWriteRequest {
+                daemon_session_id: started.daemon_session_id().unwrap().to_owned(),
+                chars: "x".repeat(262144),
+                collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
+                pty_size: None,
+            },
+        )
+        .await;
+    assert_eq!(response.exit_code, Some(0));
+    assert_eq!(response.output.trim(), "262144");
+}
+
+#[tokio::test]
 async fn exec_write_resizes_pty_before_polling_output() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let started = fixture

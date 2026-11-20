@@ -35,10 +35,7 @@ pub(crate) const STDIN_CLOSED_MESSAGE: &str =
 #[derive(Clone)]
 pub(crate) enum WriterHandle {
     #[cfg(unix)]
-    UnixPty(
-        Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>,
-        Arc<Mutex<()>>,
-    ),
+    UnixPty(Arc<std::os::fd::OwnedFd>, Arc<Mutex<()>>),
     #[cfg(not(any(unix, windows)))]
     Pty(Arc<StdMutex<Box<dyn Write + Send>>>, Arc<Mutex<()>>),
     #[cfg(windows)]
@@ -66,7 +63,7 @@ impl SessionWriter {
         }
     }
     #[cfg(unix)]
-    pub(super) fn unix_pty(fd: Arc<tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>>) -> Self {
+    pub(super) fn unix_pty(fd: Arc<std::os::fd::OwnedFd>) -> Self {
         Self::Native(Arc::new(StdMutex::new(WriterHandle::UnixPty(
             fd,
             Arc::new(Mutex::new(())),
@@ -131,46 +128,32 @@ impl SessionWriter {
     ) -> anyhow::Result<()> {
         #[cfg(unix)]
         {
-            use std::os::fd::AsRawFd;
             match self.snapshot() {
                 WriterHandle::UnixPty(fd, _) => {
-                    let work = async {
-                        let mut bytes = chars.as_bytes();
-                        while !bytes.is_empty() {
-                            let mut ready = fd.writable().await?;
-                            match ready.try_io(|fd| {
-                                let written = unsafe {
-                                    nix::libc::write(
-                                        fd.get_ref().as_raw_fd(),
-                                        bytes.as_ptr().cast(),
-                                        bytes.len(),
-                                    )
-                                };
-                                match written.cmp(&0) {
-                                    std::cmp::Ordering::Less => {
-                                        Err(std::io::Error::last_os_error())
-                                    }
-                                    std::cmp::Ordering::Equal => Err(std::io::Error::new(
-                                        std::io::ErrorKind::WriteZero,
-                                        "session stdin closed",
-                                    )),
-                                    std::cmp::Ordering::Greater => Ok(written as usize),
-                                }
-                            }) {
-                                Ok(result) => bytes = &bytes[result?..],
-                                Err(_) => continue,
-                            }
+                    let mut bytes = chars.as_bytes();
+                    while !bytes.is_empty() {
+                        if output.control_is_closed() {
+                            anyhow::bail!("session is stopping");
                         }
-                        anyhow::Ok(())
-                    };
-                    tokio::select! {
-                        biased;
-                        _ = output.control_cancelled() => anyhow::bail!("session is stopping"),
-                        result = tokio::time::timeout_at(deadline, work) => match result {
-                            Ok(result) => result,
-                            Err(_) => anyhow::bail!("session stdin write timed out"),
+                        if tokio::time::Instant::now() >= deadline {
+                            anyhow::bail!("session stdin write timed out");
+                        }
+                        match nix::unistd::write(fd.as_ref(), bytes) {
+                            Ok(0) => anyhow::bail!("session stdin closed"),
+                            Ok(count) => bytes = &bytes[count..],
+                            Err(nix::errno::Errno::EINTR) => continue,
+                            Err(nix::errno::Errno::EAGAIN) => {
+                                super::reader::wait_writable(
+                                    fd.clone(),
+                                    &output.inner.control_cancel,
+                                    deadline,
+                                )
+                                .await?;
+                            }
+                            Err(error) => return Err(std::io::Error::from(error).into()),
                         }
                     }
+                    Ok(())
                 }
                 WriterHandle::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
             }
@@ -350,7 +333,7 @@ struct StopJob {
 pub(crate) enum CaptureWorker {
     #[cfg(any(unix, windows))]
     Task(tokio::task::JoinHandle<()>),
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     Thread {
         thread: Option<std::thread::JoinHandle<()>>,
         done: CancellationToken,
@@ -364,7 +347,7 @@ impl CaptureWorker {
             Self::Task(task) => {
                 let _ = task.await;
             }
-            #[cfg(not(any(unix, windows)))]
+            #[cfg(not(windows))]
             Self::Thread { thread, done } => {
                 done.cancelled().await;
                 if let Some(thread) = thread.take() {
@@ -382,7 +365,7 @@ pub(crate) fn spawn_capture_task(
     CaptureWorker::Task(tokio::spawn(work))
 }
 
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(windows))]
 pub(crate) fn spawn_capture_worker(
     name: &str,
     work: impl FnOnce() + Send + 'static,
