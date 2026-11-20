@@ -248,6 +248,9 @@ endif
 WINDOWS_VARIANT_BINARY_TAG := $(WINDOWS_VARIANT_BINARY_TAG)$(WINDOWS_TLS_BUILD_TAG)
 
 WINDOWS_LDFLAGS ?= $(WINDOWS_TOOLCHAIN_LDFLAGS_DEFAULT)
+ifeq ($(WINDOWS_VARIANT_LABEL),nt31)
+override WINDOWS_LDFLAGS += -Wl,--major-subsystem-version,3,--minor-subsystem-version,10
+endif
 WINDOWS_TEST_ENV := REMOTE_EXEC_LOG=$(TEST_LOG_LEVEL) $(WINDOWS_TEST_RUNNER)
 # Both selections get explicit identities: the old untagged directory may
 # contain either feature state from builds made before this separation.
