@@ -461,8 +461,8 @@ static void validate_daemon_config(const DaemonConfig& config) {
     }
     if (!config.exec_output_dir.empty()) {
         if (config.exec_output_per_session_bytes == 0UL || config.exec_output_max_entries == 0UL
-            || config.exec_output_total_bytes == 0UL || config.exec_output_ttl_seconds == 0UL) {
-            throw std::runtime_error("exec_output limits must be greater than zero");
+            || config.exec_output_total_bytes == 0UL) {
+            throw std::runtime_error("exec_output byte and entry limits must be greater than zero");
         }
     }
     if (config.max_connections == 0) {

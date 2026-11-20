@@ -309,7 +309,7 @@ void test_transcript_history_cleanup_updates_store_owned_byte_accounting() {
         TranscriptStore::Config config;
         config.dir = root.string();
         config.max_entries = scenario ? 8U : 1U;
-        config.ttl_seconds = scenario ? 0U : 100U;
+        config.ttl_seconds = scenario ? 1U : 100U;
         {
             TranscriptStore store(config);
             std::string error;
@@ -321,7 +321,7 @@ void test_transcript_history_cleanup_updates_store_owned_byte_accounting() {
                 TEST_ASSERT(store.seal("test-broker", "old", test_exec::seal(4U), &error));
                 TEST_ASSERT(store.create_session("test-broker", "other", &opened, &error));
             } else {
-                platform::sleep_ms(5U);
+                platform::sleep_ms(2200U);
                 TEST_ASSERT(store.maintain(&error));
             }
             // Neither TTL nor count eviction depends on a final seal from a
@@ -945,7 +945,7 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
     TEST_ASSERT(read_text_file(owner / "metadata-only.tlv") == "keep metadata");
 }
 
-void test_transcript_retention_survives_restart_without_seal_or_persisted_clock() {
+void test_transcript_ttl_and_no_ttl_retention_survive_restart() {
     const auto root = test_fs::unique_test_root("cpp-transcript-retention-restart");
     test_fs::create_directories(root);
     TranscriptStore::Config config;
@@ -962,8 +962,14 @@ void test_transcript_retention_survives_restart_without_seal_or_persisted_clock(
         TEST_ASSERT(store.open_session("broker", "session", &opened, &error));
         TEST_ASSERT(read_text_file(owner / "session.tlv") == checkpoint);
     }
-    platform::sleep_ms(5U);
     config.ttl_seconds = 0U;
+    {
+        TranscriptStore retained(config);
+        TEST_ASSERT(test_fs::exists(path));
+        TEST_ASSERT(retained.open_session("broker", "session", &opened, &error));
+    }
+    config.ttl_seconds = 1U;
+    platform::sleep_ms(2200U);
     {
         TranscriptStore expired(config);
         TEST_ASSERT(!test_fs::exists(path));
@@ -1015,7 +1021,7 @@ void test_transcript_startup_removes_only_empty_unpublished_archives_and_temps()
 void test_mux_transcript_lifecycle() {
     test_transcript_missing_archive_is_distinct_from_a_damaged_pair();
     test_transcript_open_sink_continues_after_retention_and_reports_retained_base();
-    test_transcript_retention_survives_restart_without_seal_or_persisted_clock();
+    test_transcript_ttl_and_no_ttl_retention_survive_restart();
     test_transcript_startup_removes_only_empty_unpublished_archives_and_temps();
     test_transcript_create_new_rejects_occupied_names_without_touching_output();
     test_transcript_old_paths_migrate_and_resume_a_partial_rename();

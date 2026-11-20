@@ -850,10 +850,10 @@ void ReactorServer::request_stop() {
 void ReactorServer::schedule_transcript_maintenance() {
     if (!transcript_store_ || shutting_down_.load() || transcript_maintenance_timer_)
         return;
-    const auto interval = std::max<std::uint64_t>(
-        1U,
-        std::min<std::uint64_t>(60000U, config_.exec_output_ttl_seconds * 1000U)
-    );
+    const auto interval =
+        config_.exec_output_ttl_seconds == 0U
+            ? 60000U
+            : std::min<std::uint64_t>(60U, config_.exec_output_ttl_seconds) * 1000U;
     transcript_maintenance_timer_ = loops_[0]->add_timer(
         platform::monotonic_ms() + interval,
         [this](EventLoop::TimerKey fired) {

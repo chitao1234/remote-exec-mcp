@@ -221,7 +221,6 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
         "exec_output_per_session_bytes",
         "exec_output_max_entries",
         "exec_output_total_bytes",
-        "exec_output_ttl_seconds",
     };
     for (const auto key : zero_keys) {
         write_text(
@@ -231,6 +230,12 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
         );
         TEST_ASSERT(config_rejected(path));
     }
+    write_text(
+        path,
+        minimal_config_text(default_workdir) + "exec_output_dir = "
+            + quote_config_value(output.string()) + "\nexec_output_ttl_seconds = 0\n"
+    );
+    TEST_ASSERT(load_config(path.string()).exec_output_ttl_seconds == 0UL);
     write_text(
         path,
         minimal_config_text(default_workdir)

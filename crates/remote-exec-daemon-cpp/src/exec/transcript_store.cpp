@@ -508,7 +508,8 @@ bool TranscriptStore::maintenance(std::string* error) {
     const auto now = wall_time_ms();
     const auto clock = platform::monotonic_ms();
     const auto previous = last_cleanup_ms_.load();
-    const bool check_ttl = clock - previous >= 1000U || previous == 0U || config_.ttl_seconds == 0U;
+    const bool check_ttl =
+        config_.ttl_seconds > 0U && (clock - previous >= 1000U || previous == 0U);
     if (!check_ttl && retained_bytes_.load() <= config_.total_bytes
         && entry_count_.load() <= config_.max_entries)
         return true;
