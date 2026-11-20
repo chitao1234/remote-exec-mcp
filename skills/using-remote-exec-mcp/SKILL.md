@@ -84,8 +84,6 @@ depending on those capabilities.
   input.
 - Treat `session_id: null` as completion. Otherwise, continue with
   `remote_write_stdin`.
-- Keep your own association between a session ID and its command when running
-  several commands; results do not echo the original command.
 - Check `exit_code`, `output`, and `warnings` before deciding that the command
   succeeded.
 - Expect long output to be truncated when `max_output_tokens` is set.
@@ -132,10 +130,6 @@ written before cancellation; stopping a blocked input operation can terminate
 that command. Poll again to collect its output and outcome, and do not resend
 input unless you know it was not written.
 
-Sessions can recover across temporary disconnections. After the disconnected
-broker's retention expires, its remaining sessions are evicted. If a session
-reports lost or no longer resolves, inspect saved output before starting again.
-
 ### `remote_apply_patch`
 
 ```json
@@ -148,11 +142,8 @@ reports lost or no longer resolves, inspect saved output before starting again.
 
 - Use standard Codex patch syntax.
 - Set `workdir` when using relative patch paths.
-- Treat a syntax error as no change, but treat a later file or hunk failure as
-  potentially partial: earlier actions in the same patch may already have
-  completed.
-- After a write failure, inspect the affected file before retrying; that action
-  may also have left partial content.
+- Treat a syntax error as no change. A later file, hunk, or write failure can
+  leave earlier changes applied; inspect affected paths before retrying.
 - Inspect the returned text for the affected paths or failure details.
 
 ### Optional `remote_read`, `remote_write`, and `remote_edit`
@@ -198,8 +189,8 @@ Edit:
 - Use `offset` and `limit` for small pages from a large text file;
   a successful page need not report the file's total line count.
 - Expect `remote_write` to create or overwrite the file.
-- After a failed or cancelled write or edit, inspect the destination before retrying;
-  it may contain only part of the replacement content.
+- After a failed or cancelled write or edit, inspect the destination before
+  retrying; the change may be partial.
 - Set `replace_all: true` only when every match should change; otherwise,
   `remote_edit` rejects multiple matches.
 - Use `remote_exec_command`, `remote_apply_patch`, or `remote_transfer_files`
@@ -257,10 +248,8 @@ on that target, then read the resulting file. `detail` does not bypass limits.
   placement, and `destination_state` for created, merged, or replaced results.
   `committed_paths` lists destination roots that completed successfully.
 - Treat transfer failure as potentially partial and inspect the destination
-  before retrying. `error.details.partial`, when present, is the confirmed
-  destination snapshot; copied bytes can include part of an unfinished file.
-  `destination_outcome: "unconfirmed"` means the destination result was not
-  received, so do not assume it was unchanged.
+  before retrying. Use `error.details.partial` as the confirmed snapshot when
+  present. `destination_outcome: "unconfirmed"` means the final state is unknown.
 
 Prefer this tool over shell redirection, `scp`, or temporary archives for
 cross-endpoint copies.
@@ -308,19 +297,13 @@ Close:
 - Keep each `forward_id`, inspect `error` when a forward is not ready, and
   close every forward when finished.
 
-Batch opens can begin forwarding before every item finishes setup. If a later
-item fails or the request is cancelled, the service closes the batch; traffic
-already delivered to a destination is not rolled back.
+If a batch open fails or is cancelled, traffic already delivered to a
+destination is not rolled back.
 
-An accepted close continues if its caller cancels. If close times out, list the
-forward: `phase: "closing"` means cleanup is still pending. Keep its ID until it
-reports `closed` or `failed`. `closed` confirms removal. A failed result with
-`forward_cleanup_unconfirmed` means local forwarding ended but remote release
-is unconfirmed; cleanup continues automatically when that endpoint is reachable.
-Inspect the named side and endpoint before relying on that port being free.
-This detail can also appear under an earlier failure's `error.details.cleanup`.
-Finished records remain briefly after they are first returned; repeated reads
-do not extend retention.
+After close, list the forward until its phase is `closed` or `failed`; `closing`
+means cleanup is pending. `forward_cleanup_unconfirmed` means remote release is
+unconfirmed, so inspect the side and endpoint before relying on that port being
+free.
 
 ## Use the CLI
 
