@@ -1,93 +1,95 @@
-# Rust daemon: machine-local execution, files, transfers and forwarding.
-# This example listens with mTLS. "http" is the historical name for plain TCP
-# carrying yamux, not HTTP; use transport = "http" only on a trusted network.
-# Keep root settings above tables. Uncomment an entire optional table with keys.
+# Rust daemon: runs commands and serves files, transfers and forwarding.
+# Start by editing target, default_workdir and the [tls] certificate paths.
+# Active settings run an mTLS listener; default_workdir must already exist.
+#
+# Lines starting with "# " are explanations; "#key" and "#[table]" are optional
+# configuration. Uncomment a table together with the keys you want to set.
+# All root options must stay above the first table. Sizes are in bytes;
+# timeout/interval values ending in _ms are in milliseconds.
 
+# --- Target and listener ---
+# target is the name advertised to brokers. For a plain TCP listener, set
+# the transport to "http" and remove [tls]. "http" is a historical name for
+# unencrypted TCP; use only on a trusted network. TLS needs a TLS-enabled build.
 target = "builder-a"
 listen = "0.0.0.0:9443"
-# This directory must already exist.
 default_workdir = "/srv/work"
+#transport = "http"
 
-# Stable identity. Omit daemon_id to generate a UUID and save it into this file.
-# The config filename identity.lck is reserved for the directory's writeback lock.
-# The state directory default is derived from daemon_id.
-# Daemon certificates carry URI SAN remote-exec://remote-exec.invalid/daemon/<id>.
-# Reissue old URN certificates with the same IDs and update any exact leaf pins.
-# Certificate algorithms, validity and renewal: crates/remote-exec-admin/README.md.
+# --- Identity and broker access ---
+# Omit daemon_id to generate a UUID and save it into this file. state_dir
+# defaults to a directory derived from that ID. Keep both across restarts.
+# Omitting allowed_brokers accepts any broker; an empty list is invalid.
+# TLS authenticates broker certificate identities. expected_broker_id is an
+# optional check for reverse connections. Plain TCP identity claims are not auth.
+# Certificate setup and renewal: crates/remote-exec-admin/README.md.
 #daemon_id = "00000000-0000-4000-8000-0000000000a1"
 #state_dir = "/var/lib/remote-exec/daemon-state"
-
-# Optional broker restrictions. Omitting allowed_brokers accepts any broker;
-# an empty list is invalid. TLS checks certificate principals when restricted.
-# expected_broker_id optionally checks the broker in reverse mode. Plain TCP
-# IDs are assertions only, not authentication.
 #allowed_brokers = ["00000000-0000-4000-8000-000000000001"]
 #expected_broker_id = "00000000-0000-4000-8000-000000000001"
 
-# Direct transport defaults to tls and requires a build with the tls feature.
-# For a plain TCP listener, uncomment transport = "http" and remove [tls].
-#transport = "http"
-# To connect outward instead, uncomment connection_mode and [reverse] below.
+# --- Optional reverse mode ---
+# Uncomment this root option AND the [reverse] sections at the end of the file.
+# The daemon then connects to the broker instead of accepting connections.
 #connection_mode = "reverse"
 
-# Command policies. These defaults are true. Disabling patch does not prevent
-# commands from modifying files; the path sandbox is not a process sandbox.
+# --- Command and shell policy ---
+# Exec, patch and login shells are enabled by default. Per-command login=false
+# skips shell profiles. Disabling patch does not prevent commands changing files.
+# Use pty="auto" to detect a backend; "none" disables it. Windows accepts "conpty"
+# or "winpty", which must be available. Omit default_shell for automatic selection.
+# windows_posix_root maps Windows POSIX-style paths and shell paths to this root.
 allow_login_shell = true
 #allow_exec = true
 #allow_apply_patch = true
-# Per-command login=false skips shell profile initialization.
-# Omit PTY selection for auto-detection, or use "none" to disable TTY.
-# Windows also accepts "conpty" or "winpty" and requires that backend to work.
 #pty = "auto"
 #default_shell = "/bin/sh"
-# Windows single-slash POSIX paths and shell paths resolve under this root.
 #windows_posix_root = "C:\\msys64"
 #experimental_apply_patch_target_encoding_autodetect = false
 
-# Bounds finite request handling, not command duration or long-lived data streams.
-# Exec yield_time below controls how long the broker waits for pushed output.
+# --- Request handling and disconnected brokers ---
+# request_timeout_ms bounds finite requests, not command lifetime or output waits.
+# Transfer compression requires both endpoints to enable it.
+# After a broker disconnects, retain runtime resources for this many seconds.
+# Reconnection with the same verified identity keeps sessions; expiry evicts
+# remaining resources and replay. Detached listeners must also be registered
+# again: reconnecting alone does not renew those listeners.
 #request_timeout_ms = 300000
 #enable_transfer_compression = true
-
-# Keep a disconnected broker's retained runtime resources for one hour.
-# Reconnecting with the same verified identity cancels expiry. On expiry the
-# daemon evicts remaining sessions/resources, including unacknowledged replay.
-# Detached forward listeners use the same retention period. Each listener must
-# be registered again to retain it; reconnecting alone does not renew it.
 #broker_disconnect_ttl_seconds = 3600
 
-# Total accepted connections, including TLS/candidate handshakes and active mux.
+# --- Daemon resource limits ---
+# Each endpoint enforces its own limits. Broker caps normally take effect later.
+# max_connections includes handshakes. At session capacity, this broker's
+# finished/LRU sessions can be reclaimed; another broker's sessions are excluded.
+# max_transcript_bytes_per_broker covers saved output, including previous runs.
+# Daemon restart ends live commands and forwards.
 #max_connections = 256
-
-# Local resource caps. Each endpoint checks its own limits and returns an error
-# when it cannot admit work. Broker caps are separate and default much higher.
-# At session capacity, the daemon can reclaim this broker's finished/LRU session;
-# it does not evict another broker's sessions. Restart ends live sessions/forwards.
 #max_open_sessions = 64
 #max_sessions_per_broker = 64
 #max_forward_streams_per_broker = 256
-# Soft archive byte threshold for each authenticated broker, including retained
-# files discovered after daemon restart. Separate from the whole-store threshold.
 #max_transcript_bytes_per_broker = 1073741824
 
-# Direct mTLS listener credentials. Remove this table for a plain TCP listener.
+# --- Listener TLS credentials ---
+# Required for an mTLS listener. pinned_client_cert_pem optionally adds exact
+# broker leaf pins; the PEM file may contain multiple accepted certificates.
 [tls]
 cert_pem = "/etc/remote-exec/daemon.pem"
 key_pem = "/etc/remote-exec/daemon.key"
 ca_pem = "/etc/remote-exec/ca.pem"
-# Optional exact broker leaf pin; PEM may contain multiple accepted certificates.
 #pinned_client_cert_pem = "/etc/remote-exec/pins/broker.pem"
 
-# Native yamux connection probes. These detect a dead connection; the separate
-# broker_disconnect_ttl_seconds above controls resource retention after it ends.
+# --- Connection liveness ---
+# Ping/pong detects dead connections. broker_disconnect_ttl_seconds controls
+# resource retention after the connection ends; it is a separate policy.
 #[liveness]
 #interval_ms = 10000
 #timeout_ms = 10000
 #missed_pongs = 3
 
-# Local transfer caps, applied independently on export and import. Archive bytes
-# count logical file bytes; entry count also bounds traversal/name metadata.
-# Path bytes count UTF-8 root names and relative paths.
+# --- Transfer and forwarding limits ---
+# Transfer limits apply independently to export and import. Archive bytes count
+# logical file contents; path bytes count UTF-8 root names and relative paths.
 #[transfer_limits]
 #max_archive_bytes = 536870912
 #max_entry_bytes = 536870912
@@ -99,76 +101,83 @@ ca_pem = "/etc/remote-exec/ca.pem"
 #max_active_tcp_streams = 1024
 #connect_timeout_ms = 10000
 
-# Output replay supports session reconnects; it is not retained across daemon
-# restart. At startup, window_bytes * max_open_sessions must fit total_bytes.
-# This output budget excludes metadata and filesystem overhead.
+# --- Exec replay cache ---
+# Replay supports reconnects and is lost on daemon restart. At startup,
+# window_bytes * max_open_sessions must fit total_bytes (output data only).
+# For RAM-only replay, set storage="memory", omit dir and window_bytes to use
+# the 256 KiB memory window, and set [exec_output] enabled=false below.
 #[exec_replay]
+#storage = "file"
 #dir = "/var/lib/remote-exec/replay"
 #window_bytes = 16777216
 #total_bytes = 1073741824
-# storage = "memory" keeps the same bounded replay window only in RAM. It is
-# lost on daemon restart and cannot be paired with an exec_output sink.
 
-# Agent-facing transcript store when this daemon backs the broker's local relay.
-# output_path then refers to a file on this daemon. This is separate from replay.
-# dir is a store root; readable broker UUID directories isolate <session_id>.log files.
-# Each daemon or broker process needs its own root; an in-use root is rejected.
-# Old flat session files are unsupported; select an empty root or move them out first.
-# One store maintains both max_transcript_bytes_per_broker and global total_bytes,
-# including retained broker archives after restart. ttl accepts a value like "24h".
-# TTL expires idle output, including unfinished sessions; reading does not renew it.
-# Later output recreates the same path and reports any missing undelivered history.
-# Byte quotas are soft thresholds checked after append. Output stays one text
-# file; a bulk trim removes an older prefix and keeps about 75% of its threshold.
-# Store pressure reclaims older output; quota values are not admission guarantees.
+# --- Saved exec output ---
+# Used when this daemon backs the broker's local relay: output_path refers to
+# a file on this daemon. Saved output is separate from replay and enabled by
+# default; enabled=false disables it. Each running process needs its own root.
+# TTL expires idle output, including unfinished sessions; reading does not renew
+# it. Later output can recreate the file. Limits are soft: large output may lose
+# an older prefix, and store pressure reclaims older archives. The per-broker
+# limit above applies alongside total_bytes, including archives from prior runs.
 #[exec_output]
 #enabled = true
-# Set enabled = false when exec_replay.storage = "memory".
 #dir = "/var/lib/remote-exec/transcripts"
 #per_session_bytes = 16777216
 #max_entries = 64
 #total_bytes = 1073741824
 #ttl = "24h"
 
-# Broker output-wait policy, in ms. min/default/max clamp the caller's requested
-# yield_time_ms; none of these values extends ordinary request timeouts.
+# --- Exec output wait policy ---
+# Values are in ms. min/default/max clamp the caller's yield_time_ms.
+# These waits do not extend ordinary request timeouts.
 #[yield_time.exec_command]
 #default_ms = 10000
 #max_ms = 30000
 #min_ms = 250
+
 #[yield_time.write_stdin_poll]
 #default_ms = 5000
 #max_ms = 300000
 #min_ms = 5000
+
 #[yield_time.write_stdin_input]
 #default_ms = 250
 #max_ms = 30000
 #min_ms = 250
 
-# Static path rules. Missing allow permits all; allow = [] denies all; deny
-# excludes paths. exec_cwd restricts only the starting cwd, not command file I/O.
+# --- Filesystem path rules ---
+# Missing allow permits all paths; allow=[] denies all; deny excludes paths.
+# exec_cwd only restricts the starting directory. These rules do not confine
+# command file/network access or restrict forwarding networks.
 #[sandbox.exec_cwd]
 #allow = ["/srv/work"]
 #deny = ["/srv/work/private"]
+
 #[sandbox.read]
 #allow = ["/srv/work", "/srv/assets"]
 #deny = ["/srv/work/.git", "/srv/assets/secrets"]
+
 #[sandbox.write]
 #allow = ["/srv/work"]
 #deny = ["/srv/work/.git", "/srv/work/readonly"]
 
-# Reverse mode replaces the listener. Set connection_mode = "reverse" above;
-# the [tls] listener table is unused in this mode. The broker needs [reverse]
-# and a target whose base_url is "reverse://".
+# --- Reverse connection settings ---
+# Requires connection_mode="reverse" above; the listener [tls] section is unused.
+# The broker needs a [reverse] listener and a target with base_url="reverse://".
+# Addresses are tried in order. server_name is checked against the broker cert.
+# For plain TCP, set transport="http" and allow_insecure_http=true, and omit
+# [reverse.tls]. Plain TCP does not authenticate peers.
 #[reverse]
 #broker_addr = "broker.example.com:9555"
 #alternative_addresses = ["broker-vpn.example.com:9555", "192.0.2.20:9555"]
 #transport = "tls"
+#allow_insecure_http = false
 #connect_timeout_ms = 5000
 #reconnect_min_ms = 250
 #reconnect_max_ms = 10000
 #registration_timeout_ms = 5000
-# Plain TCP alternative: transport = "http", allow_insecure_http = true.
+
 #[reverse.tls]
 #cert_pem = "/etc/remote-exec/daemons/builder-a.pem"
 #key_pem = "/etc/remote-exec/daemons/builder-a.key"
