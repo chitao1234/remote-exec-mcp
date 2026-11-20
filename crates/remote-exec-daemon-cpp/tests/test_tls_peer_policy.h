@@ -75,6 +75,15 @@ inline bool ip_rejected(const Bytes& certificate, const Bytes& address) {
     }
 }
 
+inline bool dns_rejected(const Bytes& certificate, const std::string& name) {
+    try {
+        verify_tls_peer_dns_name(certificate, name);
+        return false;
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+}
+
 } // namespace tls_policy_test
 
 inline void run_tls_peer_policy_tests() {
@@ -127,6 +136,16 @@ inline void run_tls_peer_policy_tests() {
     TEST_ASSERT(ip_rejected(dns_only, loopback4));
     TEST_ASSERT(ip_rejected(certificate(std::vector<std::string>()), loopback4));
     TEST_ASSERT(ip_rejected(ip_certificate, Bytes()));
+    const std::string wildcard = "*.example.test";
+    const Bytes wildcard_certificate = certificate(
+        std::vector<std::string>(),
+        false,
+        der(0x82U, Bytes(wildcard.begin(), wildcard.end()))
+    );
+    verify_tls_peer_dns_name(wildcard_certificate, "NODE.example.test");
+    TEST_ASSERT(dns_rejected(wildcard_certificate, "nested.node.example.test"));
+    TEST_ASSERT(dns_rejected(wildcard_certificate, "node.example.test.invalid"));
+    TEST_ASSERT(dns_rejected(ip_certificate, "localhost"));
     const std::string prefix = "remote-exec://remote-exec.invalid/broker/";
     const std::string broker = prefix + "broker-a";
     const Bytes good = certificate(std::vector<std::string>(1U, broker));

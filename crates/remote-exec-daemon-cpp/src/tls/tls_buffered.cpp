@@ -1,7 +1,8 @@
 #include "tls/features.h"
 #include "tls/tls_connection_transport.h"
 
-#if defined(REMOTE_EXEC_CPP_HAS_MBEDTLS) || defined(REMOTE_EXEC_CPP_HAS_POLARSSL)
+#if defined(REMOTE_EXEC_CPP_HAS_MBEDTLS) || defined(REMOTE_EXEC_CPP_HAS_POLARSSL)                  \
+    || defined(REMOTE_EXEC_CPP_HAS_WOLFSSL)
 
 #include <algorithm>
 #include <cstring>
@@ -11,7 +12,11 @@
 
 #include "core/logging.h"
 #include "platform/socket.h"
+#ifdef REMOTE_EXEC_CPP_HAS_WOLFSSL
+#include "tls/wolfssl_compat.h"
+#else
 #include "tls/mbedtls_compat.h"
+#endif
 #include "tls/tls_peer_policy.h"
 
 namespace {
@@ -50,9 +55,8 @@ private:
 
 } // namespace
 
-// Configuration reads and validates the PEM material once. Native TLS, key and
-// certificate state stays private to each session; the context shares only
-// immutable material and policy across connection threads.
+// The provider prepares certificate material once. Each stream owns its
+// native session, and the peer policy is read-only after construction.
 class TlsContext {
 public:
     TlsContext(const DaemonConfig& config, bool server) : material_(config, server), policy_() {
@@ -68,9 +72,9 @@ public:
 
 namespace {
 
-class MbedTlsStream : public Stream {
+class BufferedTlsStream : public Stream {
 public:
-    MbedTlsStream(
+    BufferedTlsStream(
         UniqueSocket socket,
         const std::shared_ptr<TlsContext>& context,
         bool server,
@@ -83,7 +87,7 @@ public:
           plaintext_length_(0U), write_length_(0U) {
         native_->set_bio(this, send_ciphertext, receive_ciphertext);
     }
-    ~MbedTlsStream() override { close(); }
+    ~BufferedTlsStream() override { close(); }
     SOCKET native_fd() const override { return socket_.get(); }
     IoStatus handshake() override {
         if (progress_transport(IO_READ | IO_WRITE).status == IoStatus::Error)
@@ -250,12 +254,12 @@ private:
     enum class Phase { Handshake, Active, Failed, Closed };
     enum class Continuation { None, Read, Write };
     static int send_ciphertext(void* user, const unsigned char* data, std::size_t size) {
-        auto& self = *static_cast<MbedTlsStream*>(user);
+        auto& self = *static_cast<BufferedTlsStream*>(user);
         const auto accepted = self.outgoing_.append(data, size);
         return accepted ? static_cast<int>(accepted) : tls_native::want_write;
     }
     static int receive_ciphertext(void* user, unsigned char* data, std::size_t size) {
-        auto& self = *static_cast<MbedTlsStream*>(user);
+        auto& self = *static_cast<BufferedTlsStream*>(user);
         const auto received = std::min(size, self.incoming_.size());
         if (received) {
             std::memcpy(data, self.incoming_.data(), received);
@@ -272,9 +276,8 @@ private:
         const int result = native_->handshake();
         if (result == 0) {
             try {
-                native_->verify_peer();
                 authenticated_broker_id_ =
-                    authorize_tls_peer(context_->policy_, native_->peer_der());
+                    authorize_tls_peer(context_->policy_, native_->verified_peer_der());
             } catch (const std::exception& ex) {
                 log_message(LOG_DEBUG, "tls", ex.what());
                 phase_ = Phase::Failed;
@@ -329,14 +332,14 @@ std::shared_ptr<Stream> make_tls_server_stream(
     UniqueSocket socket,
     const std::shared_ptr<TlsContext>& context
 ) {
-    return std::make_shared<MbedTlsStream>(std::move(socket), context, true, std::string());
+    return std::make_shared<BufferedTlsStream>(std::move(socket), context, true, std::string());
 }
 std::shared_ptr<Stream> make_tls_client_stream(
     UniqueSocket socket,
     const std::shared_ptr<TlsContext>& context,
     const std::string& server_name
 ) {
-    return std::make_shared<MbedTlsStream>(std::move(socket), context, false, server_name);
+    return std::make_shared<BufferedTlsStream>(std::move(socket), context, false, server_name);
 }
 
 #endif

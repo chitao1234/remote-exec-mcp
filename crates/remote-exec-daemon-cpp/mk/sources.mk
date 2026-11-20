@@ -130,7 +130,7 @@ TLS_SRCS = \
 	$(SOURCE_PREFIX)src/tls/tls_connection_transport.cpp \
 	$(SOURCE_PREFIX)src/tls/tls_peer_policy.cpp \
 	$(SOURCE_PREFIX)src/tls/tls_openssl.cpp \
-	$(SOURCE_PREFIX)src/tls/tls_mbedtls.cpp
+	$(SOURCE_PREFIX)src/tls/tls_buffered.cpp
 
 ROUTE_SRCS = \
 	$(SOURCE_PREFIX)src/rpc/exec_request_utils.cpp \

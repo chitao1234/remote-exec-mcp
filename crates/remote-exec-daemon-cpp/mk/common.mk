@@ -18,8 +18,8 @@ force-build-version:
 TLS ?= auto
 include $(MAKEFILE_DIR)mk/openssl.mk
 include $(MAKEFILE_DIR)mk/mbedtls.mk
-ifeq ($(filter $(TLS),auto off openssl mbedtls polarssl),)
-$(error unsupported TLS '$(TLS)'; use auto, off, openssl, mbedtls, or polarssl)
+ifeq ($(filter $(TLS),auto off openssl mbedtls polarssl wolfssl),)
+$(error unsupported TLS '$(TLS)'; use auto, off, openssl, mbedtls, polarssl, or wolfssl)
 endif
 # Legacy text encoding autodetection and conversion. When on, the daemon links
 # the vendored Mozilla charset detector and the generated WHATWG conversion
@@ -52,6 +52,12 @@ POLARSSL_CANDIDATE_CPPFLAGS := $(if $(POLARSSL_ROOT),-I$(POLARSSL_ROOT)/include)
 POLARSSL_CRYPTO_LDLIB := $(if $(wildcard $(POLARSSL_ROOT)/lib/libpolarssl.*),-lpolarssl,$(if $(wildcard $(POLARSSL_ROOT)/lib/libmbedtls.*),-lmbedtls,-lpolarssl))
 POLARSSL_CANDIDATE_LDLIBS := $(if $(POLARSSL_LDLIBS),$(POLARSSL_LDLIBS),$(if $(POLARSSL_ROOT),-L$(POLARSSL_ROOT)/lib) $(POLARSSL_CRYPTO_LDLIB))
 POLARSSL_BUILD_TAG ?= $(if $(POLARSSL_ROOT),$(notdir $(patsubst %/,%,$(POLARSSL_ROOT))),system)
+WOLFSSL_ROOT ?=
+WOLFSSL_CPPFLAGS ?=
+WOLFSSL_LDLIBS ?=
+WOLFSSL_CANDIDATE_CPPFLAGS := $(if $(WOLFSSL_ROOT),-I$(WOLFSSL_ROOT)/include) $(WOLFSSL_CPPFLAGS)
+WOLFSSL_CANDIDATE_LDLIBS := $(if $(WOLFSSL_LDLIBS),$(WOLFSSL_LDLIBS),$(if $(WOLFSSL_ROOT),-L$(WOLFSSL_ROOT)/lib) -lwolfssl)
+WOLFSSL_BUILD_TAG ?= $(if $(WOLFSSL_ROOT),$(notdir $(patsubst %/,%,$(WOLFSSL_ROOT))),system)
 DEBUG ?= 0
 ifeq ($(filter 1 yes true on,$(DEBUG)),)
 MODE_CXXFLAGS := -O2

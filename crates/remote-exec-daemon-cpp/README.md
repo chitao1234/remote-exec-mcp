@@ -99,11 +99,12 @@ Select a provider at build time:
 | `TLS=openssl` | OpenSSL 1.0.2+, LibreSSL 2.5.0+, or POSIX BoringSSL from commit `e4706906` (2016-09-21) onward | OpenSSL 3.5.7; XP profile uses 1.1.1w. |
 | `TLS=mbedtls` | Mbed TLS 2.28+ | 3.6.8; XP profile uses 2.28.10. |
 | `TLS=polarssl` | PolarSSL/Mbed TLS 1.3 family, minimum 1.3.6 | PolarSSL 1.3.9. |
+| `TLS=wolfssl` | wolfSSL 3.3.3+ | External installation. |
 | `TLS=off` | Explicit plain transport | No TLS dependency. |
 
 `TLS=auto` detects an OpenSSL-compatible library on POSIX, selects OpenSSL for
 XP and newer GNU/MSVC paths, and disables TLS for older Windows paths. It does
-not fall back to Mbed TLS or PolarSSL. TLS connections require TLS 1.2 or newer
+not fall back to Mbed TLS, PolarSSL, or wolfSSL. TLS connections require TLS 1.2 or newer
 and mutual certificate authentication in both direct and reverse mode.
 
 ### OpenSSL, LibreSSL, and BoringSSL
@@ -181,6 +182,41 @@ libraries, for example:
 ```bat
 nmake /f NMakefile check-msvc-xp TLS=mbedtls MBEDTLS_ROOT=C:\deps\mbedtls-2.28.10 MBEDTLS_BUILD_TAG=mbedtls-2.28.10
 ```
+
+### wolfSSL
+
+Select `TLS=wolfssl` with a wolfSSL installation that includes TLS 1.2,
+threading, ECC, AES-GCM, supported curves, SNI, and the OpenSSL extra APIs.
+Keep X.509 key usage checks enabled. With the 3.3.3 Autotools build, use
+`--enable-ecc --enable-aesgcm --enable-supportedcurves --enable-sni
+--enable-opensslextra`. When building that release with a recent GCC, add
+`-fcommon` to the dependency's C flags.
+
+```sh
+make TLS=wolfssl WOLFSSL_ROOT=/path/to/wolfssl
+bmake TLS=wolfssl WOLFSSL_ROOT=/path/to/wolfssl
+make all-windows-xp TLS=wolfssl WOLFSSL_ROOT=/path/to/xp/wolfssl
+```
+
+For NMAKE, supply a wolfSSL library built with MSVC for the selected Windows
+target.
+
+```bat
+nmake /f NMakefile all-msvc-native TLS=wolfssl WOLFSSL_ROOT=C:\deps\wolfssl WOLFSSL_BUILD_TAG=wolfssl-3.3.3
+```
+
+Use `WOLFSSL_CPPFLAGS` and `WOLFSSL_LDLIBS` for custom installations and
+`WOLFSSL_BUILD_TAG` to distinguish builds. A library built with
+`WOLFSSL_USER_SETTINGS` needs that define and the matching `user_settings.h`
+on the include path. Windows builds need a dependency targeting the same
+architecture and OS as the daemon.
+
+In reverse mode, the broker certificate needs a DNS or IP SAN matching
+`reverse_tls_server_name`. For wolfSSL builds with a fixed-size TLS 1.3
+ticket nonce, the reverse connection uses TLS 1.2 for interoperability
+with rustls. Check the wolfSSL license for your distribution of the linked
+daemon. The 3.3.3 sources are GPL-2.0-or-later and wolfSSL also offers a
+commercial license.
 
 ### Older libraries and certificates
 
