@@ -4,6 +4,7 @@
 #include "core/event_loop.h"
 #include "core/utf8_text.h"
 #include <atomic>
+#include <cerrno>
 #include <cstddef>
 #include <future>
 #include <limits>
@@ -730,6 +731,8 @@ void test_discard_requires_actual_file_removal_and_can_retry() {
     // actual opened backend so this failure works on Windows as well as POSIX.
     test_fs::create_directories(destination);
     test_fs::write_file_bytes(destination / "blocker", "keep");
+    TEST_ASSERT(!path_utils::remove_path(destination.string()));
+    TEST_ASSERT(errno != ENOENT);
     ExecReplayLog log(
         destination.string(),
         1024U,

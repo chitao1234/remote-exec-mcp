@@ -528,17 +528,30 @@ bool file_identity(const std::string& path, FileIdentity* identity) {
 }
 
 bool remove_path(const std::string& path) {
+    int result;
 #ifdef _WIN32
     const remote_exec_win32::NativeString native =
         remote_exec_win32::native_from_utf8(path, "remove");
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
-    return std::remove(native.c_str()) == 0;
+    result = std::remove(native.c_str());
 #else
-    return _wremove(native.c_str()) == 0;
+    result = _wremove(native.c_str());
 #endif
 #else
-    return posix_eintr::retry<int>([&]() { return std::remove(path.c_str()); }) == 0;
+    result = posix_eintr::retry<int>([&]() { return std::remove(path.c_str()); });
 #endif
+    if (result == 0)
+        return true;
+
+    const int remove_error = errno;
+    PathMetadata metadata;
+    if (!path_metadata_no_follow(path, &metadata))
+        return false;
+
+    // Some Windows CRTs report ENOENT when a file-removal call is given a
+    // directory path. Preserve the cleanup failure if the entry still exists.
+    errno = remove_error == ENOENT ? EACCES : remove_error;
+    return false;
 }
 
 bool file_identity_no_follow(const std::string& path, FileIdentity* identity) {
