@@ -2,7 +2,10 @@
 
 #include "platform/win32_process_tree.h"
 
+#include <cctype>
+#include <cstring>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -87,11 +90,37 @@ const ToolhelpApi& toolhelp_api() {
 }
 
 struct ProcessEntry {
-    ProcessEntry() : pid(0U), parent_pid(0U) {}
+    ProcessEntry() : pid(0U), parent_pid(0U), waitable(true) {}
 
     DWORD pid;
     DWORD parent_pid;
+    bool waitable;
 };
+
+bool is_win9x_vdm_host(const PROCESSENTRY32& entry) {
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    if ((GetVersion() & 0x80000000UL) == 0U)
+        return false;
+    const char* name = entry.szExeFile;
+    const char* leaf = name;
+    for (const char* current = name; *current != '\0'; ++current) {
+        if (*current == '/' || *current == '\\')
+            leaf = current + 1;
+    }
+    const char vdm_host[] = "winoa386.mod";
+    if (std::strlen(leaf) != sizeof(vdm_host) - 1U)
+        return false;
+    for (std::size_t i = 0U; i < sizeof(vdm_host) - 1U; ++i) {
+        if (static_cast<unsigned char>(std::tolower(static_cast<unsigned char>(leaf[i])))
+            != static_cast<unsigned char>(vdm_host[i]))
+            return false;
+    }
+    return true;
+#else
+    (void)entry;
+    return false;
+#endif
+}
 
 std::vector<ProcessEntry> snapshot_processes(const ToolhelpApi& api, bool* supported) {
     std::vector<ProcessEntry> entries;
@@ -142,6 +171,10 @@ std::vector<ProcessEntry> snapshot_processes(const ToolhelpApi& api, bool* suppo
         ProcessEntry entry;
         entry.pid = raw_entry.th32ProcessID;
         entry.parent_pid = raw_entry.th32ParentProcessID;
+        // Toolhelp on Win9x exposes the Win16 compatibility host as a
+        // process-tree node. Its descendants are real processes, but the host
+        // itself is not waitable after TerminateProcess.
+        entry.waitable = !is_win9x_vdm_host(raw_entry);
         entries.push_back(entry);
 
         raw_entry.dwSize = sizeof(raw_entry);
@@ -200,7 +233,10 @@ bool terminate_process_tree_impl(DWORD root_pid) {
     }
 
     std::map<DWORD, std::vector<DWORD>> children_by_parent;
+    std::set<DWORD> non_waitable;
     for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (!entries[i].waitable)
+            non_waitable.insert(entries[i].pid);
         if (entries[i].parent_pid != 0U && entries[i].pid != 0U
             && entries[i].pid != entries[i].parent_pid) {
             children_by_parent[entries[i].parent_pid].push_back(entries[i].pid);
@@ -214,10 +250,12 @@ bool terminate_process_tree_impl(DWORD root_pid) {
     std::vector<UniqueHandle> targets;
     std::string failure;
     for (const DWORD pid : process_ids) {
+        if (non_waitable.find(pid) != non_waitable.end())
+            continue;
         UniqueHandle process(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
-        if (process.valid())
+        if (process.valid()) {
             targets.push_back(std::move(process));
-        else {
+        } else {
             const DWORD error = GetLastError();
             if (error != ERROR_INVALID_PARAMETER && failure.empty())
                 failure = "OpenProcess for descendant " + std::to_string(pid) + ": "
