@@ -164,10 +164,7 @@ Copy a file:
 
 ```bash
 remote-exec --broker-config configs/broker.example.toml \
-  transfer-files \
-  --source local:/tmp/source.txt \
-  --destination builder-a:/tmp/dest.txt \
-  --create-parent
+  cp -p /tmp/source.txt builder-a:/tmp/dest.txt
 ```
 
 Forward a local port to a remote service:

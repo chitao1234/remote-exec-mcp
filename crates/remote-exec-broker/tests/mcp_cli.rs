@@ -379,7 +379,91 @@ async fn remote_exec_cli_transfer_help_documents_endpoint_syntax() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("<target>:<absolute-path>"));
-    assert!(stdout.contains("Repeat --source to transfer multiple inputs"));
+    assert!(stdout.contains("cp [OPTIONS] SOURCE... DESTINATION"));
+    for flag in [
+        "-x, --exclude",
+        "-o, --overwrite",
+        "-m, --destination-mode",
+        "-s, --symlink-mode",
+        "-p, --create-parent",
+    ] {
+        assert!(stdout.contains(flag), "{flag} missing from {stdout}");
+    }
+}
+
+#[tokio::test]
+async fn remote_exec_cli_cp_requires_sources_followed_by_destination() {
+    for args in [
+        &["cp", "local:/tmp/source.txt"][..],
+        &[
+            "transfer-files",
+            "--source",
+            "local:/tmp/source.txt",
+            "--destination",
+            "local:/tmp/dest.txt",
+        ][..],
+    ] {
+        let mut cli_args = vec!["--broker-url", "http://127.0.0.1:1/mcp"];
+        cli_args.extend_from_slice(args);
+        assert_exit_code(&run_cli(&cli_args).await, 2);
+    }
+}
+
+#[tokio::test]
+async fn remote_exec_cli_cp_copies_multiple_relative_local_sources() {
+    let fixture = support::spawners::spawn_broker_config_local_only().await;
+    let workdir = tempfile::tempdir().unwrap();
+    std::fs::write(workdir.path().join("one.txt"), "first").unwrap();
+    std::fs::write(workdir.path().join("two.txt"), "second").unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec"))
+        .current_dir(workdir.path())
+        .arg("--broker-config")
+        .arg(&fixture.config_path)
+        .args([
+            "cp",
+            "-p",
+            "-o",
+            "fail",
+            "-m",
+            "into-directory",
+            "-s",
+            "skip",
+            "-x",
+            "*.bak",
+            "./one.txt",
+            "local:two.txt",
+            "./out/inbox/",
+        ])
+        .output()
+        .await
+        .unwrap();
+    assert_exit_code(&output, 0);
+    for (name, expected) in [("one.txt", "first"), ("two.txt", "second")] {
+        assert_eq!(
+            std::fs::read_to_string(workdir.path().join("out/inbox").join(name)).unwrap(),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn remote_exec_cli_cp_copies_a_broker_local_file_over_http() {
+    let fixture = support::spawners::spawn_streamable_http_broker_with_stub_daemon().await;
+    let workdir = tempfile::tempdir().unwrap();
+    let source = workdir.path().join("source.txt");
+    let destination = workdir.path().join("destination.txt");
+    std::fs::write(&source, "payload").unwrap();
+    let output = run_cli(&[
+        "--broker-url",
+        &fixture.url,
+        "transfer-files",
+        source.to_str().unwrap(),
+        destination.to_str().unwrap(),
+    ])
+    .await;
+    assert_exit_code(&output, 0);
+    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "payload");
+    fixture.shutdown().await;
 }
 
 #[tokio::test]
@@ -836,7 +920,7 @@ async fn remote_exec_cli_list_and_cp_aliases_work() {
     assert!(
         String::from_utf8(cp_help.stdout)
             .unwrap()
-            .contains("Endpoint format: <target>:<absolute-path>")
+            .contains("cp [OPTIONS] SOURCE... DESTINATION")
     );
 }
 

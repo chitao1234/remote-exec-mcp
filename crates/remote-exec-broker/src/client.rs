@@ -75,6 +75,32 @@ impl RemoteExecClient {
         }
     }
 
+    pub fn local_paths_use_client_cwd(&self) -> bool {
+        matches!(&self.transport, ClientTransport::Direct(client)
+            if !matches!(client.state.local_endpoint, crate::state::LocalEndpoint::Relay(_)))
+    }
+
+    pub async fn target_names(&self) -> anyhow::Result<BTreeSet<String>> {
+        if let ClientTransport::Direct(client) = &self.transport {
+            return Ok(client
+                .state
+                .target_status_snapshots()
+                .await
+                .into_iter()
+                .map(|target| target.name)
+                .collect());
+        }
+
+        self.ensure_tool_available("list_targets")?;
+        let response = self
+            .call_tool(
+                "list_targets",
+                &remote_exec_proto::public::ListTargetsInput::default(),
+            )
+            .await?;
+        target_names_from_response(&response)
+    }
+
     pub async fn call_tool<T>(&self, name: &str, arguments: &T) -> anyhow::Result<ToolResponse>
     where
         T: serde::Serialize + ?Sized,
@@ -101,6 +127,59 @@ impl RemoteExecClient {
         };
 
         Ok(result)
+    }
+}
+
+fn target_names_from_response(response: &ToolResponse) -> anyhow::Result<BTreeSet<String>> {
+    anyhow::ensure!(
+        !response.is_error,
+        "list-targets failed: {}",
+        response.text_output()
+    );
+    if !response.structured_content.is_null() {
+        let targets = response.structured_content["targets"]
+            .as_array()
+            .context("list-targets response must contain a targets array")?;
+        return targets
+            .iter()
+            .map(|target| {
+                target["name"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .context("list-targets entry is missing a target name")
+            })
+            .collect();
+    }
+
+    let output = response.text_output();
+    let mut lines = output.trim_end_matches(['\r', '\n']).lines();
+    match lines.next() {
+        Some("No configured targets.") if lines.next().is_none() => Ok(BTreeSet::new()),
+        Some("Configured targets:") if lines.clone().next().is_some() => lines
+            .map(|line| {
+                let entry = line
+                    .strip_prefix("- ")
+                    .context("unrecognized list-targets entry")?;
+                let mut names = entry.match_indices(": ").filter_map(|(index, separator)| {
+                    let status = &entry[index + separator.len()..];
+                    (matches!(
+                        status,
+                        "unhealthy"
+                            | "unavailable (no cached daemon info)"
+                            | "maybe unhealthy (no cached daemon info)"
+                    ) || status.starts_with("healthy, ")
+                        || status.starts_with("maybe unhealthy, "))
+                    .then_some(&entry[..index])
+                });
+                let name = names
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .context("unrecognized list-targets entry")?;
+                anyhow::ensure!(names.next().is_none(), "ambiguous list-targets entry");
+                Ok(name.to_owned())
+            })
+            .collect(),
+        _ => anyhow::bail!("unrecognized list-targets response"),
     }
 }
 
@@ -310,7 +389,29 @@ fn normalize_content(content: ContentBlock) -> serde_json::Value {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::resolve_mcp_tool_name;
+    use super::{ToolResponse, resolve_mcp_tool_name, target_names_from_response};
+
+    #[test]
+    fn discovers_target_names_with_and_without_structured_content() {
+        use rmcp::model::{CallToolResult, ContentBlock};
+
+        let mut response = ToolResponse::from_call_tool_result(CallToolResult::success(vec![
+            ContentBlock::text(
+                "Configured targets:\n- 98: unavailable (no cached daemon info)\n- C: unhealthy\n- name: with colon: unhealthy",
+            ),
+        ]));
+        assert_eq!(
+            target_names_from_response(&response).unwrap(),
+            BTreeSet::from(["98".into(), "C".into(), "name: with colon".into()])
+        );
+        response.structured_content = serde_json::json!({ "targets": [{ "name": "builder" }] });
+        assert_eq!(
+            target_names_from_response(&response).unwrap(),
+            BTreeSet::from(["builder".into()])
+        );
+        response.is_error = true;
+        assert!(target_names_from_response(&response).is_err());
+    }
 
     #[test]
     fn text_projection_borrows_the_content_owner_and_preserves_cli_json_fields() {

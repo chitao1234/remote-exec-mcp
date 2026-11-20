@@ -318,12 +318,16 @@ remote-exec --broker-url "$BROKER_URL" read builder-a /srv/project/src/main.rs
 remote-exec --broker-url "$BROKER_URL" write builder-a /tmp/notes.txt "hello"
 remote-exec --broker-url "$BROKER_URL" edit builder-a /tmp/notes.txt hello goodbye
 remote-exec --broker-url "$BROKER_URL" write-stdin builder-a "$SESSION_ID" "ls -la\n"
-remote-exec --broker-url "$BROKER_URL" cp --source local:/tmp/source.txt --destination builder-a:/tmp/dest.txt
+remote-exec --broker-url "$BROKER_URL" cp /tmp/source.txt builder-a:/tmp/dest.txt
+remote-exec --broker-url "$BROKER_URL" cp -p /tmp/one.txt /tmp/two.txt builder-a:/tmp/inbox/
 remote-exec --broker-url "$BROKER_URL" forward-ports open --listen-side local --connect-side builder-a --forward tcp:127.0.0.1:15432=127.0.0.1:5432
 ```
 
-Target is the first positional. `ls` is `list-targets`, `cp` is
+`ls` is `list-targets`, `cp` is
 `transfer-files`, and `exec` is `exec-command`. File tools need `[tools.file]`.
+`cp` takes one or more sources followed by the destination. With a broker URL,
+use absolute paths and prefix remote endpoints with `target:`. Unprefixed paths
+use `local`. See `cp --help` for advanced options.
 `write` and `apply-patch` read stdin when their input is omitted.
 `write-stdin` takes `<SESSION_ID> [CHARS]` or `<TARGET> <SESSION_ID> [CHARS]`.
 Run `remote-exec --help` for the rest.

@@ -1,12 +1,16 @@
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use anyhow::Context;
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use remote_exec_broker::cli::{
     WriteStdinCliInput, build_apply_patch_input, build_edit_input, build_forward_ports_close_input,
     build_forward_ports_list_input, build_forward_ports_open_input, build_read_input,
     build_view_image_input, build_write_input, build_write_stdin_input, emit_response,
-    emit_view_image_response, parse_transfer_endpoint, resolve_login_flag, write_image_output,
+    emit_view_image_response, parse_transfer_endpoint, resolve_login_flag, split_transfer_endpoint,
+    write_image_output,
 };
 use remote_exec_broker::{Connection, RemoteExecClient, ToolResponse};
 use remote_exec_proto::public::{ForwardPortsInput, ListTargetsInput, TransferDestinationMode};
@@ -27,9 +31,11 @@ Examples:
 ";
 
 const TRANSFER_AFTER_HELP: &str = "\
-Endpoint format: <target>:<absolute-path>
-Repeat --source to transfer multiple inputs.
-For multi-source transfers, the destination path is treated as a directory root.
+Usage with the cp alias: cp [OPTIONS] SOURCE... DESTINATION
+Use a path for local, or <target>:<absolute-path> for a configured target.
+Use local: explicitly to disambiguate paths that begin with a target name.
+Relative local paths require an in-process broker with a local filesystem.
+All sources must be on the same target. Multiple sources require a directory destination.
 ";
 
 const WRITE_STDIN_AFTER_HELP: &str = "\
@@ -386,27 +392,23 @@ struct EditArgs {
 #[derive(Args, Debug)]
 struct TransferFilesArgs {
     #[arg(
-        long = "source",
-        value_name = "TARGET:PATH",
+        value_name = "ENDPOINT",
+        num_args = 2..,
         required = true,
-        help = "Source endpoint in <target>:<absolute-path> format. Repeat --source to transfer multiple inputs."
+        help = "One or more source endpoints, followed by the destination endpoint."
     )]
-    sources: Vec<String>,
+    endpoints: Vec<String>,
 
     #[arg(
-        long,
-        value_name = "TARGET:PATH",
-        help = "Destination endpoint in <target>:<absolute-path> format."
-    )]
-    destination: String,
-
-    #[arg(
+        short = 'x',
         long = "exclude",
+        value_name = "GLOB",
         help = "Glob pattern to exclude during export. Repeat for multiple patterns."
     )]
     exclude: Vec<String>,
 
     #[arg(
+        short = 'o',
         long,
         value_enum,
         default_value_t = CliTransferOverwrite::Merge,
@@ -415,6 +417,7 @@ struct TransferFilesArgs {
     overwrite: CliTransferOverwrite,
 
     #[arg(
+        short = 'm',
         long,
         value_enum,
         default_value_t = CliTransferDestinationMode::Auto,
@@ -423,6 +426,7 @@ struct TransferFilesArgs {
     destination_mode: CliTransferDestinationMode,
 
     #[arg(
+        short = 's',
         long,
         value_enum,
         default_value_t = CliTransferSymlinkMode::Preserve,
@@ -431,6 +435,7 @@ struct TransferFilesArgs {
     symlink_mode: CliTransferSymlinkMode,
 
     #[arg(
+        short = 'p',
         long,
         default_value_t = false,
         help = "Create missing parent directories for the destination path."
@@ -670,7 +675,24 @@ async fn run_transfer_files(
     args: TransferFilesArgs,
     json: bool,
 ) -> CliResult<u8> {
-    let input = transfer_files_input(args).map_err(CliError::usage)?;
+    client
+        .ensure_tool_available("transfer_files")
+        .map_err(CliError::tool)?;
+    let targets = if args.endpoints.iter().any(|endpoint| {
+        split_transfer_endpoint(endpoint).is_some_and(|(prefix, _)| prefix != "local")
+    }) {
+        client.target_names().await.map_err(CliError::connection)?
+    } else {
+        BTreeSet::new()
+    };
+    let local_cwd = client
+        .local_paths_use_client_cwd()
+        .then(std::env::current_dir)
+        .transpose()
+        .context("resolving the current directory for local transfer paths")
+        .map_err(CliError::usage)?;
+    let input =
+        transfer_files_input(args, &targets, local_cwd.as_deref()).map_err(CliError::usage)?;
     call_and_emit(client, "transfer_files", &input, json).await
 }
 
@@ -713,18 +735,26 @@ async fn write_stdin_input(
 }
 
 fn transfer_files_input(
-    args: TransferFilesArgs,
+    mut args: TransferFilesArgs,
+    targets: &BTreeSet<String>,
+    local_cwd: Option<&Path>,
 ) -> anyhow::Result<remote_exec_proto::public::TransferFilesInput> {
-    let endpoints = args
-        .sources
+    let destination = args.endpoints.pop().expect("clap requires a destination");
+    anyhow::ensure!(
+        args.endpoints.len() == 1
+            || !matches!(args.destination_mode, CliTransferDestinationMode::Exact),
+        "`--destination-mode exact` requires exactly one source"
+    );
+    let sources = args
+        .endpoints
         .iter()
-        .map(|endpoint| parse_transfer_endpoint(endpoint))
+        .map(|endpoint| parse_transfer_endpoint(endpoint, targets, local_cwd))
         .collect::<anyhow::Result<Vec<_>>>()?;
 
     Ok(remote_exec_proto::public::TransferFilesInput {
         source: None,
-        sources: endpoints,
-        destination: parse_transfer_endpoint(&args.destination)?,
+        sources,
+        destination: parse_transfer_endpoint(&destination, targets, local_cwd)?,
         exclude: args.exclude,
         overwrite: args.overwrite.into(),
         destination_mode: args.destination_mode.into(),

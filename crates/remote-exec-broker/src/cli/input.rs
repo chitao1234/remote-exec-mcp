@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -239,17 +240,76 @@ async fn read_text_path(path: &Path) -> anyhow::Result<String> {
     String::from_utf8(bytes).context("text input was not valid UTF-8")
 }
 
-pub fn parse_transfer_endpoint(value: &str) -> anyhow::Result<TransferEndpoint> {
-    let (target, path) = value
+pub fn split_transfer_endpoint(value: &str) -> Option<(&str, &str)> {
+    value
         .split_once(':')
-        .with_context(|| format!("invalid endpoint `{value}`; expected <target>:<path>"))?;
-    anyhow::ensure!(!target.is_empty(), "endpoint target must not be empty");
-    anyhow::ensure!(!path.is_empty(), "endpoint path must not be empty");
+        .filter(|(prefix, _)| !prefix.is_empty() && !prefix.contains(['/', '\\']))
+}
+
+pub fn parse_transfer_endpoint(
+    value: &str,
+    targets: &BTreeSet<String>,
+    local_cwd: Option<&Path>,
+) -> anyhow::Result<TransferEndpoint> {
+    let local = crate::local::TARGET_NAME;
+    let (target, path) = split_transfer_endpoint(value)
+        .filter(|(prefix, _)| *prefix == local || targets.contains(*prefix))
+        .unwrap_or((local, value));
+    anyhow::ensure!(!path.is_empty(), "endpoint `{value}` needs a path");
+
+    let path = match local_cwd {
+        Some(cwd) if target == local && !Path::new(path).is_absolute() => {
+            let absolute = cwd.join(path);
+            anyhow::ensure!(
+                absolute.is_absolute(),
+                "endpoint `{value}` needs an absolute path"
+            );
+            absolute.into_os_string().into_string().map_err(|_| {
+                anyhow::anyhow!("absolute path for endpoint `{value}` is not valid UTF-8")
+            })?
+        }
+        _ => path.to_owned(),
+    };
 
     Ok(TransferEndpoint {
-        target: target.to_string(),
-        path: path.to_string(),
+        target: target.to_owned(),
+        path,
     })
+}
+
+#[cfg(test)]
+mod transfer_endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn preserves_windows_drives_and_local_colons_unless_the_prefix_names_a_target() {
+        let mut targets = BTreeSet::from(["98".to_owned()]);
+        for (value, target, path) in [
+            (r"98:C:\chi\report.bin", "98", r"C:\chi\report.bin"),
+            (r"C:\chi\report.bin", "local", r"C:\chi\report.bin"),
+            ("/tmp/build:release.bin", "local", "/tmp/build:release.bin"),
+            ("missing:report.bin", "local", "missing:report.bin"),
+        ] {
+            let endpoint = parse_transfer_endpoint(value, &targets, None).unwrap();
+            assert_eq!(
+                (endpoint.target.as_str(), endpoint.path.as_str()),
+                (target, path)
+            );
+        }
+
+        targets.insert("C".to_owned());
+        let explicit = parse_transfer_endpoint(r"local:C:\file.bin", &targets, None).unwrap();
+        assert_eq!(
+            (explicit.target.as_str(), explicit.path.as_str()),
+            ("local", r"C:\file.bin")
+        );
+        let ambiguous = parse_transfer_endpoint("C:/file.bin", &targets, None).unwrap();
+        assert_eq!(
+            (ambiguous.target.as_str(), ambiguous.path.as_str()),
+            ("C", "/file.bin")
+        );
+        assert!(parse_transfer_endpoint("98:", &targets, None).is_err());
+    }
 }
 
 pub fn parse_forward_spec(value: &str) -> anyhow::Result<ForwardPortSpec> {
