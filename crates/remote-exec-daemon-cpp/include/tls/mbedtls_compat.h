@@ -12,9 +12,8 @@
 
 #include "core/config.h"
 #include "core/logging.h"
-#include "core/stdio_retry.h"
-#include "platform/path_utils.h"
 #include "tls/features.h"
+#include "tls/read_pem.h"
 #include "tls/tls_peer_policy.h"
 
 #ifdef REMOTE_EXEC_CPP_HAS_POLARSSL
@@ -164,26 +163,6 @@ inline std::string error_string(const std::string& operation, int result) {
 inline void check(int result, const char* operation) {
     if (result != 0)
         throw std::runtime_error(error_string(operation, result));
-}
-inline std::vector<unsigned char> read_pem(const std::string& path) {
-    typedef std::unique_ptr<FILE, int (*)(FILE*)> File;
-    File file(path_utils::open_file(path, "rb"), std::fclose);
-    if (!file)
-        throw std::runtime_error("unable to open TLS PEM file `" + path + "`");
-    std::vector<unsigned char> result;
-    unsigned char bytes[4096];
-    for (;;) {
-        const auto count =
-            stdio_retry::fread_some(file.get(), reinterpret_cast<char*>(bytes), sizeof(bytes));
-        result.insert(result.end(), bytes, bytes + count);
-        if (!count) {
-            if (std::ferror(file.get()))
-                throw std::runtime_error("unable to read TLS PEM file `" + path + "`");
-            break;
-        }
-    }
-    result.push_back(0); // PEM parsers include the terminator in the supplied length.
-    return result;
 }
 
 class Random {
@@ -562,7 +541,7 @@ public:
         return mbedtls_ssl_check_pending(&ssl_) != 0;
 #endif
     }
-    void verify_peer() const {
+    std::vector<unsigned char> verified_peer_der() const {
         const auto peer = REMOTE_TLS_NATIVE(ssl_get_peer_cert)(&ssl_);
         if (REMOTE_TLS_NATIVE(ssl_get_verify_result)(&ssl_) != 0U || !peer)
             throw std::runtime_error("TLS peer certificate verification failed");
@@ -579,14 +558,10 @@ public:
             ),
             "checking TLS peer certificate purpose"
         );
+        auto der = certificate_der(peer);
         if (!expected_ip_.empty())
-            verify_tls_peer_ip_address(certificate_der(peer), expected_ip_);
-    }
-    std::vector<unsigned char> peer_der() const {
-        const auto peer = REMOTE_TLS_NATIVE(ssl_get_peer_cert)(&ssl_);
-        if (!peer)
-            throw std::runtime_error("TLS peer did not present a certificate");
-        return certificate_der(peer);
+            verify_tls_peer_ip_address(der, expected_ip_);
+        return der;
     }
 
 private:

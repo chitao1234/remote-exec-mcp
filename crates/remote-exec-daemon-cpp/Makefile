@@ -21,8 +21,8 @@ BUILD_VERSION_SCRIPT = ${MAKEFILE_DIR}scripts/write_build_version_header.sh
 TLS ?= auto
 .include "${MAKEFILE_DIR}mk/openssl.bsd.mk"
 .include "${MAKEFILE_DIR}mk/mbedtls.bsd.mk"
-.if "${TLS}" != "auto" && "${TLS}" != "off" && "${TLS}" != "openssl" && "${TLS}" != "mbedtls" && "${TLS}" != "polarssl"
-.error unsupported TLS '${TLS}'; use auto, off, openssl, mbedtls, or polarssl
+.if "${TLS}" != "auto" && "${TLS}" != "off" && "${TLS}" != "openssl" && "${TLS}" != "mbedtls" && "${TLS}" != "polarssl" && "${TLS}" != "wolfssl"
+.error unsupported TLS '${TLS}'; use auto, off, openssl, mbedtls, polarssl, or wolfssl
 .endif
 # Legacy text encoding autodetection and conversion. When on, the daemon links
 # the vendored Mozilla charset detector and the generated WHATWG conversion
@@ -107,6 +107,25 @@ POLARSSL_CANDIDATE_LDLIBS += -lpolarssl
 .else
 POLARSSL_CANDIDATE_LDLIBS = ${POLARSSL_LDLIBS}
 .endif
+WOLFSSL_ROOT ?=
+WOLFSSL_CPPFLAGS ?=
+WOLFSSL_LDLIBS ?=
+WOLFSSL_BUILD_TAG ?= ${WOLFSSL_ROOT:C,/+$,,:T}
+.if empty(WOLFSSL_BUILD_TAG)
+WOLFSSL_BUILD_TAG = system
+.endif
+WOLFSSL_CANDIDATE_CPPFLAGS = ${WOLFSSL_CPPFLAGS}
+.if !empty(WOLFSSL_ROOT)
+WOLFSSL_CANDIDATE_CPPFLAGS += -I${WOLFSSL_ROOT}/include
+.endif
+.if empty(WOLFSSL_LDLIBS)
+WOLFSSL_CANDIDATE_LDLIBS = -lwolfssl
+.if !empty(WOLFSSL_ROOT)
+WOLFSSL_CANDIDATE_LDLIBS := -L${WOLFSSL_ROOT}/lib ${WOLFSSL_CANDIDATE_LDLIBS}
+.endif
+.else
+WOLFSSL_CANDIDATE_LDLIBS = ${WOLFSSL_LDLIBS}
+.endif
 DEBUG ?= 0
 .if "${DEBUG}" == "1" || "${DEBUG}" == "yes" || "${DEBUG}" == "true" || "${DEBUG}" == "on"
 MODE_CXXFLAGS = -O0 -g
@@ -148,6 +167,10 @@ POSIX_TLS_CPPFLAGS = -DREMOTE_EXEC_CPP_HAS_POLARSSL ${POLARSSL_CANDIDATE_CPPFLAG
 POSIX_TLS_LDLIBS = ${POLARSSL_CANDIDATE_LDLIBS}
 POSIX_TLS_BUILD_TAG = -${POLARSSL_BUILD_TAG}
 POSIX_TLS_ROOT = ${POLARSSL_ROOT}
+.elif "${POSIX_TLS}" == "wolfssl"
+POSIX_TLS_CPPFLAGS = -DREMOTE_EXEC_CPP_HAS_WOLFSSL ${WOLFSSL_CANDIDATE_CPPFLAGS}
+POSIX_TLS_LDLIBS = ${WOLFSSL_CANDIDATE_LDLIBS}
+POSIX_TLS_BUILD_TAG = -wolfssl-${WOLFSSL_BUILD_TAG}
 .else
 POSIX_TLS_CPPFLAGS =
 POSIX_TLS_LDLIBS =

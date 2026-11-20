@@ -5,6 +5,8 @@
 #include <cstring>
 #include <stdexcept>
 
+#include "core/text_utils.h"
+
 namespace {
 
 // Only walk the DER certificate envelope and URI GeneralNames. Native TLS
@@ -81,6 +83,7 @@ private:
 
 struct SubjectAlternativeNames {
     std::vector<std::string> principals;
+    std::vector<std::string> dns_names;
     std::vector<std::vector<unsigned char>> ip_addresses;
 };
 
@@ -122,6 +125,10 @@ void append_names(DerReader extensions, SubjectAlternativeNames& result) {
                 if (address.size() != 4U && address.size() != 16U)
                     throw std::runtime_error("malformed TLS certificate IP address SAN");
                 result.ip_addresses.push_back(address);
+                continue;
+            }
+            if (tag == 0x82U) {
+                result.dns_names.push_back(name.uri());
                 continue;
             }
             if (tag != 0x86U)
@@ -277,6 +284,25 @@ std::vector<unsigned char> tls_server_name_ip_address(const std::string& name) {
         address.insert(address.begin() + compressed, 16U - address.size(), 0U);
     }
     return address.size() == 16U ? address : Bytes();
+}
+
+void verify_tls_peer_dns_name(
+    const std::vector<unsigned char>& leaf_der,
+    const std::string& expected_name
+) {
+    const auto expected = lowercase_ascii(expected_name);
+    const auto names = certificate_names(leaf_der);
+    for (const auto& name : names.dns_names) {
+        const auto pattern = lowercase_ascii(name);
+        if (pattern.find('*') == std::string::npos && pattern == expected)
+            return;
+        const auto dot = expected.find('.');
+        if (pattern.compare(0U, 2U, "*.") == 0 && pattern.find('*', 1U) == std::string::npos
+            && pattern.find('.', 2U) != std::string::npos && dot != std::string::npos && dot != 0U
+            && expected.compare(dot, std::string::npos, pattern, 1U, std::string::npos) == 0)
+            return;
+    }
+    throw std::runtime_error("TLS peer certificate DNS SAN mismatch");
 }
 
 void verify_tls_peer_ip_address(
