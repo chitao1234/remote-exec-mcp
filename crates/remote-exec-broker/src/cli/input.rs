@@ -277,6 +277,34 @@ pub fn parse_transfer_endpoint(
     })
 }
 
+pub fn parse_forward_spec(value: &str) -> anyhow::Result<ForwardPortSpec> {
+    let (protocol, endpoints) = value.split_once(':').with_context(|| {
+        format!("invalid forward `{value}`; expected <protocol>:<listen>=<connect>")
+    })?;
+    let (listen_endpoint, connect_endpoint) = endpoints.split_once('=').with_context(|| {
+        format!("invalid forward `{value}`; expected <protocol>:<listen>=<connect>")
+    })?;
+    let protocol = match protocol {
+        "tcp" => remote_exec_proto::public::ForwardPortProtocol::Tcp,
+        "udp" => remote_exec_proto::public::ForwardPortProtocol::Udp,
+        other => anyhow::bail!("unsupported forward protocol `{other}`"),
+    };
+    anyhow::ensure!(
+        !listen_endpoint.is_empty(),
+        "forward listen endpoint must not be empty"
+    );
+    anyhow::ensure!(
+        !connect_endpoint.is_empty(),
+        "forward connect endpoint must not be empty"
+    );
+
+    Ok(ForwardPortSpec {
+        listen_endpoint: listen_endpoint.to_string(),
+        connect_endpoint: connect_endpoint.to_string(),
+        protocol,
+    })
+}
+
 #[cfg(test)]
 mod transfer_endpoint_tests {
     use super::*;
@@ -310,32 +338,4 @@ mod transfer_endpoint_tests {
         );
         assert!(parse_transfer_endpoint("98:", &targets, None).is_err());
     }
-}
-
-pub fn parse_forward_spec(value: &str) -> anyhow::Result<ForwardPortSpec> {
-    let (protocol, endpoints) = value.split_once(':').with_context(|| {
-        format!("invalid forward `{value}`; expected <protocol>:<listen>=<connect>")
-    })?;
-    let (listen_endpoint, connect_endpoint) = endpoints.split_once('=').with_context(|| {
-        format!("invalid forward `{value}`; expected <protocol>:<listen>=<connect>")
-    })?;
-    let protocol = match protocol {
-        "tcp" => remote_exec_proto::public::ForwardPortProtocol::Tcp,
-        "udp" => remote_exec_proto::public::ForwardPortProtocol::Udp,
-        other => anyhow::bail!("unsupported forward protocol `{other}`"),
-    };
-    anyhow::ensure!(
-        !listen_endpoint.is_empty(),
-        "forward listen endpoint must not be empty"
-    );
-    anyhow::ensure!(
-        !connect_endpoint.is_empty(),
-        "forward connect endpoint must not be empty"
-    );
-
-    Ok(ForwardPortSpec {
-        listen_endpoint: listen_endpoint.to_string(),
-        connect_endpoint: connect_endpoint.to_string(),
-        protocol,
-    })
 }
