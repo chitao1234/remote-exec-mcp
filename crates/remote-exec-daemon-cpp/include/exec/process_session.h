@@ -68,6 +68,8 @@ public:
     virtual void finish_output() {}
     // Only called after physical readers and control work have ended.
     virtual void close_io() { cancel_output(); }
+    // Send a soft interrupt where supported. False requests normal termination.
+    virtual bool try_interrupt() { return false; }
     virtual void terminate() = 0;
     // Wake a blocking reader for abandonment or normal root-exit drain.
     // Normal completion preserves accepted bytes before joining the reader.

@@ -155,6 +155,49 @@ impl SessionProcess {
         SessionExit::Unknown
     }
 
+    pub(super) async fn interrupt(
+        self: &Arc<Self>,
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> anyhow::Result<()> {
+        #[cfg(unix)]
+        {
+            use nix::sys::signal::{Signal, killpg};
+            let signalled = {
+                let _gate = self.gate.lock().await;
+                if self.result().is_some() {
+                    return Ok(());
+                }
+                if stop.is_cancelled() {
+                    false
+                } else {
+                    match killpg(self.pid, Signal::SIGINT) {
+                        Ok(()) => true,
+                        Err(nix::errno::Errno::ESRCH) => false,
+                        Err(error) => {
+                            tracing::warn!(%error, pid = self.pid.as_raw(), "sending SIGINT failed");
+                            false
+                        }
+                    }
+                }
+            };
+            if signalled {
+                let mut exit = self.subscribe();
+                // The reaper may collect a cooperative exit during this wait.
+                tokio::select! {
+                    result = exit.wait_for(|result| result.is_some()) => {
+                        result?;
+                        return Ok(());
+                    }
+                    _ = stop.cancelled() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = stop;
+        self.stop().await
+    }
+
     pub(super) async fn stop(self: &Arc<Self>) -> anyhow::Result<()> {
         let _gate = self.gate.lock().await;
         if self.result().is_some() {

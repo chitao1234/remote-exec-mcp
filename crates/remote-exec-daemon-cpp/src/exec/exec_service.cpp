@@ -27,6 +27,7 @@ namespace {
 const unsigned long RETIREMENT_MIN_RETRY_MS = 250UL;
 const unsigned long RETIREMENT_MAX_RETRY_MS = 5000UL;
 const std::size_t CONTROL_QUEUE_LIMIT = 32U;
+const unsigned long INTERRUPT_GRACE_MS = 250UL;
 
 std::atomic<unsigned long> g_next_session_id(1UL);
 std::atomic<std::uint64_t> g_next_touch_order(1ULL);
@@ -107,6 +108,7 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
 } // namespace
 
 struct ExecControlWork {
+    enum class Kind { Write, Poll, InterruptCandidate };
     enum class Phase { Queued, Active, WaitingPool, Running, Finished };
     std::shared_ptr<ExecWriteRequestSpec> prepared;
     ExecCallback done;
@@ -119,7 +121,8 @@ struct ExecControlWork {
     std::string carry;
     bool last_was_cr = false;
     bool input_finished = false;
-    bool poll_only = false;
+    Kind kind = Kind::Write;
+    std::uint64_t deadline = 0U;
     std::atomic<bool> input_started{false};
     std::shared_ptr<ExecRequestInterest> interest;
     std::shared_ptr<MuxConnectionLease> lease;
@@ -188,6 +191,7 @@ struct ExecReaderWork {
 };
 struct ExecCloseRequest {
     remote_exec::wire::ExecCloseCause cause;
+    EventLoop::Timer interrupt_grace;
 };
 struct ExecFinalizeWork {
     remote_exec::wire::SourceTerminal terminal;
@@ -628,11 +632,12 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
 ) {
     const auto interest = std::make_shared<ExecRequestInterest>();
     const auto work = std::make_shared<ExecControlWork>();
+    work->deadline = platform::monotonic_ms() + timeout_ms;
     const std::weak_ptr<ExecControlWork> weak = work;
     interest->wake = [this, weak]() {
         session_loop_->post([this, weak]() {
             if (const auto input = weak.lock()) {
-                if (input->poll_only)
+                if (input->kind != ExecControlWork::Kind::Write)
                     finish_input_async(input);
                 else if (const auto session = input->session.lock())
                     pump_controls(session);
@@ -662,7 +667,14 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
         work->lease = lease;
         work->session = session;
         work->expected = request.content_bytes;
-        work->poll_only = request.content_bytes == 0U && !request.pty_size.has;
+        if (!request.pty_size.has) {
+            if (request.content_bytes == 0U)
+                work->kind = ExecControlWork::Kind::Poll;
+            else if (!session->accepts_stdin
+                     && (request.content_bytes == 1U || request.content_bytes == 2U
+                         || request.content_bytes == 6U))
+                work->kind = ExecControlWork::Kind::InterruptCandidate;
+        }
         try {
             work->prepared =
                 std::make_shared<ExecWriteRequestSpec>(prepare_exec_write_request(request));
@@ -671,9 +683,8 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
             return;
         }
         session->last_touched.store(make_touch_order());
-        // Empty activity remains independent of a blocked input lease. The
-        // stream still has to provide an exact empty input followed by FIN.
-        if (work->poll_only) {
+        // Polls and interrupt candidates don't need a physical input lease.
+        if (work->kind != ExecControlWork::Kind::Write) {
             auto admitted = std::move(work->ready);
             admitted(work);
             return;
@@ -716,6 +727,21 @@ void ExecService::write_input_async(
     session_loop_->post([this, work, incoming, consumed]() {
         auto bytes = std::move(*incoming);
         const auto session = work->session.lock();
+        if (work->kind == ExecControlWork::Kind::InterruptCandidate) {
+            if (work->phase == ExecControlWork::Phase::Finished || work->interest->cancelled.load())
+                return;
+            if (bytes.size() > work->expected - work->received) {
+                work->failure = std::make_shared<ExecRpcOutcome>(
+                    catalog_error("bad_request", "exec input exceeds its declared length")
+                );
+                finish_input_async(work);
+                return;
+            }
+            work->carry.append(bytes);
+            work->received += bytes.size();
+            consumed(ExecRpcOutcome());
+            return;
+        }
         if (!session || session->controls.empty() || session->controls.front() != work)
             return;
         if (work->phase != ExecControlWork::Phase::Active || work->consumed
@@ -792,19 +818,32 @@ void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& wor
             done(catalog_error("unknown_session", "Unknown daemon session"));
             return;
         }
-        if (work->poll_only) {
+        if (work->kind != ExecControlWork::Kind::Write) {
             if (work->phase == ExecControlWork::Phase::Finished)
                 return;
             work->phase = ExecControlWork::Phase::Finished;
-            const auto available = request_availability(session->owner, work->lease);
+            auto result = request_availability(session->owner, work->lease);
+            if (!result.has_error
+                && (work->interest->cancelled.load() || platform::monotonic_ms() >= work->deadline))
+                result = catalog_error("request_timeout", "exec input was cancelled or timed out");
+            if (!result.has_error && work->kind == ExecControlWork::Kind::InterruptCandidate) {
+                if (session->retirement)
+                    result = catalog_error("unknown_session", "Unknown daemon session");
+                else if (work->failure)
+                    result = *work->failure;
+                else if (work->received != work->expected)
+                    result = catalog_error("bad_request", "exec input is truncated");
+                else {
+                    const auto input = lowercase_ascii(std::move(work->carry));
+                    if (input == "\x03" || input == "^c" || input == "ctrl+c" || input == "ctrl-c")
+                        interrupt_session(session);
+                    else
+                        result = catalog_error("stdin_closed", "stdin is closed");
+                }
+            }
             auto done = std::move(work->done);
             work->ready = {};
-            done(
-                available.has_error ? available
-                : work->interest->cancelled.load()
-                    ? catalog_error("request_timeout", "exec input was cancelled")
-                    : acknowledgement(session)
-            );
+            done(result.has_error ? result : acknowledgement(session));
             return;
         }
         if (session->controls.empty() || session->controls.front() != work)
@@ -986,6 +1025,26 @@ void ExecService::abandon_async(const std::string& id, const std::function<void(
         stop_session(session, true);
     });
 }
+void ExecService::interrupt_session(const std::shared_ptr<ExecSession>& session) {
+    if (session->close || session->process_exit)
+        return;
+    const auto cause = remote_exec::wire::ExecCloseCause::Cancelled;
+    if (!session->process->try_interrupt()) {
+        stop_session(session, false, cause);
+        return;
+    }
+    session->close = std::make_shared<ExecCloseRequest>();
+    session->close->cause = cause;
+    const std::weak_ptr<ExecSession> weak = session;
+    session->close->interrupt_grace = session_loop_->add_timer(
+        platform::monotonic_ms() + INTERRUPT_GRACE_MS,
+        [this, weak, cause](EventLoop::TimerKey fired) {
+            const auto held = weak.lock();
+            if (held && held->close->interrupt_grace.consume(fired))
+                stop_session(held, false, cause);
+        }
+    );
+}
 void ExecService::stop_session(
     const std::shared_ptr<ExecSession>& session,
     bool discard,
@@ -1007,6 +1066,7 @@ void ExecService::stop_session(
         session->close = std::make_shared<ExecCloseRequest>();
         session->close->cause = cause;
     }
+    session->close->interrupt_grace.cancel();
     if (discard) {
         if (!session->retirement)
             session->retirement = std::make_shared<ExecRetirementWork>();
@@ -1228,6 +1288,8 @@ void ExecService::process_exited(
     if (session->process_exit)
         return;
     session->process_exit = std::make_shared<const ProcessExitResult>(result);
+    if (session->close)
+        session->close->interrupt_grace.cancel();
     if (!result.failure.empty()) {
         auto error = catalog_error("internal_error", result.failure).error;
         error.operation.has = true;
@@ -1552,6 +1614,8 @@ void ExecService::cancel_all() {
     }
     for (const auto& session : sessions) {
         session->drain_timer.cancel();
+        if (session->close)
+            session->close->interrupt_grace.cancel();
         for (const auto& control : session->controls)
             control->timer.cancel();
         if (session->retirement && session->retirement->retry)

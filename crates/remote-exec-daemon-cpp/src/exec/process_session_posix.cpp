@@ -467,6 +467,7 @@ public:
         return true;
     }
 
+    bool try_interrupt() override { return interrupt_posix_child(child_); }
     void terminate() override { stop_posix_child(child_); }
 
     void cancel_output() override { close_io(); }

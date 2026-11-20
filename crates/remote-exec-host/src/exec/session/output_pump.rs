@@ -453,25 +453,50 @@ impl SessionOutput {
         self.inner.control_cancel.is_cancelled()
     }
 
+    pub(crate) fn has_pty(&self) -> bool {
+        matches!(self.inner.writer, SessionWriter::Native(_))
+    }
+
+    pub(crate) fn interrupt_process(&self) {
+        // A held lock already means another interrupt or an explicit stop
+        // owns termination. Do not delay acknowledgement on that work.
+        let Ok(mut job) = self.inner.stop_job.try_lock() else {
+            return;
+        };
+        if job.is_none() && !self.control_is_closed() {
+            *job = self.start_stop_job(true);
+        }
+    }
+
+    fn start_stop_job(&self, interrupt: bool) -> Option<StopJob> {
+        let process = self.inner.process.clone()?;
+        let stop = self.inner.control_cancel.clone();
+        let (outcome, result) = watch::channel(None);
+        let worker = spawn_capture_task(async move {
+            let result = if interrupt {
+                process.interrupt(&stop).await.inspect_err(|error| {
+                    tracing::error!(%error, "interrupting exec process failed");
+                })
+            } else {
+                process.stop().await
+            };
+            outcome.send_replace(Some(result.map_err(|error| error.to_string())));
+        });
+        Some(StopJob {
+            worker: Some(worker),
+            outcome: result,
+        })
+    }
+
     pub async fn stop_process(&self) -> anyhow::Result<()> {
         self.request_stop();
         let mut job = self.inner.stop_job.lock().await;
         if job.is_none() {
-            let Some(process) = self.inner.process.clone() else {
-                return Ok(());
-            };
-            let (outcome, result) = watch::channel(None);
-            let worker = spawn_capture_task(async move {
-                outcome.send_replace(Some(
-                    process.stop().await.map_err(|error| error.to_string()),
-                ));
-            });
-            *job = Some(StopJob {
-                worker: Some(worker),
-                outcome: result,
-            });
+            *job = self.start_stop_job(false);
         }
-        let current = job.as_mut().expect("accepted stop job");
+        let Some(current) = job.as_mut() else {
+            return Ok(());
+        };
         let outcome = loop {
             if let Some(outcome) = current.outcome.borrow().clone() {
                 break outcome;

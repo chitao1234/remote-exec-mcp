@@ -334,6 +334,11 @@ void observe_posix_child_exit(
         observer(*completed);
 }
 
+bool interrupt_posix_child(const PosixChild& child) {
+    BasicLockGuard lock(child->mutex);
+    return child->result || child->stop || signal_owned_group(child->pid, SIGINT) == 0;
+}
+
 void stop_posix_child(const PosixChild& child) {
     std::shared_ptr<StopWork> work;
     {

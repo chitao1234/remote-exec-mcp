@@ -120,6 +120,10 @@ Optional fields are `workdir`, `shell`, `tty`, `yield_time_ms`,
   `remote_write_stdin` call.
 - Omit `chars` or send an empty string to poll without writing. A poll returns
   when output is available, the command finishes, or the wait budget expires.
+- To interrupt a session without a PTY, set `chars` to exactly `"Ctrl+C"`,
+  `"Ctrl-C"`, `"^C"`, or the control character U+0003. Text spellings are
+  case-insensitive. A PTY receives the text spellings literally and handles
+  U+0003 as terminal input.
 - Use `pty_size` only for a TTY session.
 - Omit `chars` to perform a resize-only poll.
 - Omit `target`, or supply the target that created the session.

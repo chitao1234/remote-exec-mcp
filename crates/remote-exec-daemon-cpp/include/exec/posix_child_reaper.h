@@ -22,6 +22,7 @@ void observe_posix_child_exit(
     const PosixChild& child,
     const std::function<void(const ProcessExitResult&)>& observer
 );
+bool interrupt_posix_child(const PosixChild& child);
 // Exit observers hand results to their owner; they must not synchronously wait
 // for this same record. wait/stop join their notification handoff as well.
 // Explicit abnormal stop only. Joins one TERM/KILL operation and root reap.

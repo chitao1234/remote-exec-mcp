@@ -35,7 +35,7 @@ macro_rules! broker_tools {
             }
             WriteStdin {
                 name = "write_stdin",
-                description = "Write to or poll an existing exec_command session.",
+                description = "Write to, poll, or interrupt an existing exec_command session.",
                 input = WriteStdinInput,
                 handler = crate::tools::exec::write_stdin,
                 read_only = false,

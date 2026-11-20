@@ -96,7 +96,18 @@ pub(crate) async fn serve_write(
                     break Err(error);
                 }
             }
-            Ok(None) => break Ok(()),
+            Ok(None) => {
+                // Yamux reads both peer FIN and reset as EOF. The response
+                // direction is still open here, so full closure is cancellation.
+                if stream.get_ref().get_ref().is_closed() {
+                    interest.cancel();
+                    break Err(DomainError::new(
+                        RpcErrorCode::RequestTimeout,
+                        "session input was cancelled",
+                    ));
+                }
+                break Ok(());
+            }
             Err(remote_exec_mux::FrameError::UnexpectedInput) => {
                 break Err(DomainError::new(
                     RpcErrorCode::BadRequest,

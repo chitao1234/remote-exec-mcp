@@ -16,6 +16,8 @@ use super::{
 };
 
 const EXEC_WRITE_SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const STDIN_CLOSED: &str =
+    "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open";
 
 pub async fn exec_start_local(
     state: Arc<AppState>,
@@ -126,9 +128,8 @@ pub async fn exec_write_for_owner(
         .map_err(|_| internal_error(anyhow::anyhow!("session control owner ended")))?
 }
 
-/// A finite input operation owns only one bounded block at a time. The physical
-/// writer lease serializes the entire operation without locking LiveSession
-/// while it waits for network input. Its control permit remains until cleanup.
+/// PTY writes hold the physical writer lease and a control permit until
+/// cleanup. A non-PTY interrupt candidate buffers its bytes until FIN.
 pub struct ExecInput {
     response: ExecControlResponse,
     sessions: SessionStore,
@@ -142,6 +143,7 @@ pub struct ExecInput {
     deadline: tokio::time::Instant,
     expected: u64,
     received: u64,
+    interrupt: Option<[u8; b"Ctrl+C".len()]>,
     carry: Vec<u8>,
     last_cr: bool,
     started: bool,
@@ -199,6 +201,12 @@ impl ExecInput {
                 RpcErrorCode::BadRequest,
                 "stdin exceeds its declared input length",
             ));
+        }
+        if let Some(interrupt) = &mut self.interrupt {
+            let offset = self.received as usize;
+            interrupt[offset..offset + bytes.len()].copy_from_slice(bytes);
+            self.received += bytes.len() as u64;
+            return Ok(());
         }
         self.received += bytes.len() as u64;
         let mut combined = Vec::new();
@@ -326,6 +334,17 @@ impl ExecInput {
             self.abort().await;
             return Err(error);
         }
+        if let Some(interrupt) = self.interrupt {
+            let bytes = &interrupt[..self.received as usize];
+            if bytes != b"\x03"
+                && !bytes.eq_ignore_ascii_case(b"^C")
+                && !bytes.eq_ignore_ascii_case(b"Ctrl+C")
+                && !bytes.eq_ignore_ascii_case(b"Ctrl-C")
+            {
+                return Err(logged_bad_request(RpcErrorCode::StdinClosed, STDIN_CLOSED));
+            }
+            self.output.interrupt_process();
+        }
         Ok(self.response)
     }
 }
@@ -369,6 +388,7 @@ pub async fn prepare_exec_input(
         deadline,
         expected: metadata.content_bytes,
         received: 0,
+        interrupt: None,
         carry: Vec::new(),
         last_cr: false,
         started: false,
@@ -376,6 +396,21 @@ pub async fn prepare_exec_input(
     if metadata.content_bytes == 0 && metadata.pty_size.is_none() {
         state.touch_exec_session(id).await;
         return Ok(input);
+    }
+    if !input.output.has_pty() {
+        if metadata.pty_size.is_none() && matches!(metadata.content_bytes, 1 | 2 | 6) {
+            input.interrupt = Some([0; b"Ctrl+C".len()]);
+            state.touch_exec_session(id).await;
+            return Ok(input);
+        }
+        return Err(if metadata.content_bytes > 0 {
+            logged_bad_request(RpcErrorCode::StdinClosed, STDIN_CLOSED)
+        } else {
+            logged_bad_request(
+                RpcErrorCode::TtyUnsupported,
+                "PTY resize requires a tty session",
+            )
+        });
     }
     input._permit = Some(state.sessions.reserve_control(id).await.map_err(
         |error| match error {
@@ -399,18 +434,6 @@ pub async fn prepare_exec_input(
                     "session control queue deadline expired",
                 )
             })?;
-        if !source.tty && metadata.content_bytes > 0 {
-            return Err(logged_bad_request(
-                RpcErrorCode::StdinClosed,
-                "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
-            ));
-        }
-        if !source.tty {
-            return Err(logged_bad_request(
-                RpcErrorCode::TtyUnsupported,
-                "PTY resize requires a tty session",
-            ));
-        }
         let writer = source.input_writer();
         drop(source);
         let serial = writer
@@ -532,13 +555,6 @@ async fn prepare_exec_write_session(
             .resize_pty(size)
             .await
             .map_err(|err| logged_bad_request(RpcErrorCode::TtyUnsupported, err.to_string()))?;
-    }
-
-    if req.content_bytes > 0 && !session.tty {
-        return Err(logged_bad_request(
-            RpcErrorCode::StdinClosed,
-            "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
-        ));
     }
 
     Ok(session)
