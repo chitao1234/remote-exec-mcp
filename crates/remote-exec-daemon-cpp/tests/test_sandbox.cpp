@@ -3,6 +3,7 @@
 #include <string>
 #include <thread>
 
+#include "platform/host_path.h"
 #include "platform/path_utils.h"
 #ifndef _WIN32
 #include <unistd.h>
@@ -10,7 +11,6 @@
 #include "policy/filesystem_sandbox.h"
 #include "policy/path_authority.h"
 #include "policy/path_compare.h"
-#include "policy/path_policy.h"
 #include "rpc/rpc_failures.h"
 #include "runtime/start_gate.h"
 #include "test_contract_fixtures.h"
@@ -87,49 +87,40 @@ void test_concurrent_first_path_comparison() {
 #endif
 
 void test_native_path_roots() {
-    const PathStyle windows = PATH_STYLE_WINDOWS;
-    const PathStyle posix = PATH_STYLE_POSIX;
-    TEST_ASSERT(path_utils::parent_directory(windows, "C:\\file") == "C:\\");
-    TEST_ASSERT(path_utils::parent_directory(windows, "C:/dir/file/") == "C:/dir");
-    TEST_ASSERT(path_utils::parent_directory(windows, "C:\\").empty());
-    TEST_ASSERT(path_utils::leaf_name(windows, "C:\\").empty());
-    TEST_ASSERT(path_utils::leaf_name(windows, "C:\\file") == "file");
-    TEST_ASSERT(!path_utils::is_absolute_path(windows, "C:file"));
-    TEST_ASSERT(!path_utils::is_absolute_path(windows, "\\file"));
-    TEST_ASSERT(!path_utils::is_absolute_path(windows, "/c/file"));
-    TEST_ASSERT(is_absolute_for_policy(windows_path_policy(), "/c/file"));
-    TEST_ASSERT(path_utils::parent_directory(posix, "/file") == "/");
-    TEST_ASSERT(path_utils::parent_directory(posix, "/").empty());
-    TEST_ASSERT(path_utils::leaf_name(posix, "/dir/a\\b") == "a\\b");
-    TEST_ASSERT(path_utils::parent_directory(posix, "/dir/a\\b") == "/dir");
-
+#ifdef _WIN32
+    TEST_ASSERT(path_utils::parent_directory("C:\\file") == "C:\\");
+    TEST_ASSERT(path_utils::parent_directory("C:/dir/file/") == "C:/dir");
+    TEST_ASSERT(path_utils::parent_directory("C:\\").empty());
+    TEST_ASSERT(path_utils::leaf_name("C:\\").empty());
+    TEST_ASSERT(path_utils::leaf_name("C:\\file") == "file");
+    TEST_ASSERT(!path_utils::is_absolute_path("C:file"));
+    TEST_ASSERT(!path_utils::is_absolute_path("\\file"));
+    TEST_ASSERT(!path_utils::is_absolute_path("/c/file"));
     path_utils::AbsolutePathPrefix prefix;
-    TEST_ASSERT(
-        path_utils::parse_absolute_path_prefix(windows, "//server/share/dir/file", &prefix)
-    );
+    TEST_ASSERT(path_utils::parse_absolute_path_prefix("//server/share/dir/file", &prefix));
     TEST_ASSERT(prefix.value == "\\\\server\\share\\");
     TEST_ASSERT(prefix.start == std::string("//server/share/").size());
-    TEST_ASSERT(path_utils::parent_directory(windows, "//server/share/file") == prefix.value);
-    TEST_ASSERT(path_utils::parent_directory(windows, "//server/share").empty());
-    TEST_ASSERT(path_utils::parent_directory(windows, "//server/share/").empty());
-    TEST_ASSERT(path_utils::leaf_name(windows, "//server/share").empty());
-    TEST_ASSERT(!path_utils::is_absolute_path(windows, "//server"));
-    TEST_ASSERT(!path_utils::is_absolute_path(windows, "//server/"));
+    TEST_ASSERT(path_utils::parent_directory("//server/share/file") == prefix.value);
+    TEST_ASSERT(path_utils::parent_directory("//server/share").empty());
+    TEST_ASSERT(path_utils::parent_directory("//server/share/").empty());
+    TEST_ASSERT(path_utils::leaf_name("//server/share").empty());
+    TEST_ASSERT(!path_utils::is_absolute_path("//server"));
+    TEST_ASSERT(!path_utils::is_absolute_path("//server/"));
     TEST_ASSERT(
-        lexical_normalize_for_policy(windows_path_policy(), "//server/share/../file")
-        == "\\\\server\\share\\file"
+        path_utils::lexical_normalize("//server/share/../file") == "\\\\server\\share\\file"
     );
     TEST_ASSERT(
-        lexical_normalize_for_policy(windows_path_policy(), "//server/share/a/../../file")
-        == "\\\\server\\share\\file"
+        path_utils::lexical_normalize("//server/share/a/../../file") == "\\\\server\\share\\file"
     );
-    TEST_ASSERT(
-        lexical_normalize_for_policy(windows_path_policy(), "C:/a/../../file") == "C:\\file"
-    );
-    TEST_ASSERT(
-        path_utils::parse_absolute_path_prefix(windows, "\\\\?\\UNC\\server\\share\\dir", &prefix)
-    );
+    TEST_ASSERT(path_utils::lexical_normalize("C:/a/../../file") == "C:\\file");
+    TEST_ASSERT(path_utils::parse_absolute_path_prefix("\\\\?\\UNC\\server\\share\\dir", &prefix));
     TEST_ASSERT(prefix.value == "\\\\?\\UNC\\server\\share\\");
+#else
+    TEST_ASSERT(path_utils::parent_directory("/file") == "/");
+    TEST_ASSERT(path_utils::parent_directory("/").empty());
+    TEST_ASSERT(path_utils::leaf_name("/dir/a\\b") == "a\\b");
+    TEST_ASSERT(path_utils::parent_directory("/dir/a\\b") == "/dir");
+#endif
 }
 
 #ifdef _WIN32
@@ -168,7 +159,7 @@ void test_cached_authorization_preserves_drive_root(const fs::path& root) {
     fs::create_directories(allowed);
     const std::string full_allowed = canonicalize_for_sandbox(allowed.string());
     path_utils::AbsolutePathPrefix prefix;
-    TEST_ASSERT(path_utils::parse_absolute_path_prefix(PATH_STYLE_WINDOWS, full_allowed, &prefix));
+    TEST_ASSERT(path_utils::parse_absolute_path_prefix(full_allowed, &prefix));
     if (prefix.value.size() != 3U || prefix.value[1] != ':')
         return; // UNC shares have no drive-relative current-directory state.
     const std::string leaf =
@@ -328,16 +319,6 @@ std::string host_platform_label() {
 #endif
 }
 
-PathPolicy policy_for_style(const std::string& style) {
-    if (style == "posix") {
-        return posix_path_policy();
-    }
-    if (style == "windows") {
-        return windows_path_policy();
-    }
-    throw std::runtime_error("unknown path policy style `" + style + "`");
-}
-
 SandboxAccess access_for_label(const std::string& label) {
     if (label == "exec_cwd") {
         return SANDBOX_EXEC_CWD;
@@ -394,46 +375,49 @@ FilesystemSandbox sandbox_for_case(const Json& case_json, const fs::path& root) 
 
 void run_shared_path_policy_cases() {
     const Json& cases = test_contract::path_policy_cases();
+    const std::string host = host_platform_label();
 
     const Json& absolute_cases = cases.at("is_absolute");
     for (Json::const_iterator it = absolute_cases.begin(); it != absolute_cases.end(); ++it) {
-        const PathPolicy policy = policy_for_style(it->at("style").get<std::string>());
+        if (it->at("style") != host)
+            continue;
+        std::string resolved;
         TEST_ASSERT(
-            is_absolute_for_policy(policy, it->at("raw").get<std::string>())
+            host_path::resolve_absolute_input(it->at("raw").get<std::string>(), "", &resolved)
             == it->at("expected").get<bool>()
         );
     }
 
     const Json& normalize_cases = cases.at("normalize_for_system");
     for (Json::const_iterator it = normalize_cases.begin(); it != normalize_cases.end(); ++it) {
-        const PathPolicy policy = policy_for_style(it->at("style").get<std::string>());
+        if (it->at("style") != host)
+            continue;
         TEST_ASSERT(
-            normalize_for_system(policy, it->at("raw").get<std::string>())
+            host_path::normalize_input(it->at("raw").get<std::string>())
             == it->at("expected").get<std::string>()
         );
     }
 
     const Json& syntax_cases = cases.at("syntax_eq");
     for (Json::const_iterator it = syntax_cases.begin(); it != syntax_cases.end(); ++it) {
-        const PathPolicy policy = policy_for_style(it->at("style").get<std::string>());
+        if (it->at("style") != host)
+            continue;
         TEST_ASSERT(
-            syntax_eq_for_policy(
-                policy,
-                it->at("left").get<std::string>(),
-                it->at("right").get<std::string>()
-            )
+            (host_path::normalize_input(it->at("left").get<std::string>())
+             == host_path::normalize_input(it->at("right").get<std::string>()))
             == it->at("expected").get<bool>()
         );
     }
 
     const Json& join_cases = cases.at("join");
     for (Json::const_iterator it = join_cases.begin(); it != join_cases.end(); ++it) {
-        const PathPolicy policy = policy_for_style(it->at("style").get<std::string>());
+        if (it->at("style") != host)
+            continue;
         TEST_ASSERT(
-            join_for_policy(
-                policy,
+            host_path::resolve_input(
                 it->at("base").get<std::string>(),
-                it->at("child").get<std::string>()
+                it->at("child").get<std::string>(),
+                ""
             )
             == it->at("expected").get<std::string>()
         );
@@ -441,13 +425,13 @@ void run_shared_path_policy_cases() {
 
     const Json& basename_cases = cases.at("basename");
     for (Json::const_iterator it = basename_cases.begin(); it != basename_cases.end(); ++it) {
-        const PathPolicy policy = policy_for_style(it->at("style").get<std::string>());
-        std::string basename;
-        const bool found = basename_for_policy(policy, it->at("raw").get<std::string>(), &basename);
+        if (it->at("style") != host)
+            continue;
+        const auto basename =
+            path_utils::leaf_name(host_path::normalize_input(it->at("raw").get<std::string>()));
         if (it->at("expected").is_null()) {
-            TEST_ASSERT(!found);
+            TEST_ASSERT(basename.empty());
         } else {
-            TEST_ASSERT(found);
             TEST_ASSERT(basename == it->at("expected").get<std::string>());
         }
     }
@@ -1304,50 +1288,36 @@ int main() {
     }
     TEST_ASSERT(rejected);
 
-    const PathPolicy windows_policy = windows_path_policy();
-    TEST_ASSERT(is_absolute_for_policy(windows_policy, "C:/Work/file.txt"));
-    TEST_ASSERT(is_absolute_for_policy(windows_policy, "/c/Work/file.txt"));
-    TEST_ASSERT(is_absolute_for_policy(windows_policy, "/cygdrive/c/Work/file.txt"));
-    TEST_ASSERT(normalize_for_system(windows_policy, "/c/Work/file.txt") == "C:\\Work\\file.txt");
-    TEST_ASSERT(
-        normalize_for_system(windows_policy, "/cygdrive/c/Work/file.txt") == "C:\\Work\\file.txt"
-    );
-    TEST_ASSERT(
-        join_for_policy(windows_policy, "C:/Work", "nested/file.txt")
-        == "C:\\Work\\nested\\file.txt"
-    );
+#ifdef _WIN32
     std::string resolved_windows_posix_path;
-    TEST_ASSERT(resolve_absolute_input_path_for_policy(
-        windows_policy,
-        "/usr/bin/bash",
-        "C:/msys64",
-        &resolved_windows_posix_path
-    ));
+    TEST_ASSERT(
+        host_path::resolve_absolute_input(
+            "/usr/bin/bash",
+            "C:\\msys64",
+            &resolved_windows_posix_path
+        )
+    );
     TEST_ASSERT(resolved_windows_posix_path == "C:\\msys64\\usr\\bin\\bash");
-    TEST_ASSERT(resolve_absolute_input_path_for_policy(
-        windows_policy,
-        "/",
-        "C:/msys64",
-        &resolved_windows_posix_path
-    ));
+    TEST_ASSERT(host_path::resolve_absolute_input("/", "C:\\msys64", &resolved_windows_posix_path));
     TEST_ASSERT(resolved_windows_posix_path == "C:\\msys64");
-    TEST_ASSERT(resolve_absolute_input_path_for_policy(
-        windows_policy,
-        "/c/Work/file.txt",
-        "D:/ignored",
-        &resolved_windows_posix_path
-    ));
+    TEST_ASSERT(
+        host_path::resolve_absolute_input(
+            "/c/Work/file.txt",
+            "D:/ignored",
+            &resolved_windows_posix_path
+        )
+    );
     TEST_ASSERT(resolved_windows_posix_path == "C:\\Work\\file.txt");
-    TEST_ASSERT(resolve_absolute_input_path_for_policy(
-        windows_policy,
-        "//server/share/file.txt",
-        "C:/msys64",
-        &resolved_windows_posix_path
-    ));
+    TEST_ASSERT(
+        host_path::resolve_absolute_input(
+            "//server/share/file.txt",
+            "C:/msys64",
+            &resolved_windows_posix_path
+        )
+    );
     TEST_ASSERT(resolved_windows_posix_path == "\\\\server\\share\\file.txt");
 
-#ifdef _WIN32
-    TEST_ASSERT(host_path_equal("/c/WORK/File.txt", "c:\\work\\file.txt"));
+    TEST_ASSERT(host_path_equal("C:/WORK/File.txt", "c:\\work\\file.txt"));
     assert_unicode_path_case_folding();
     TEST_ASSERT(host_path_is_within("C:\\WORK\\SECRET\\key.txt", "c:/work/secret"));
     TEST_ASSERT(!host_path_is_within("C:\\Worker\\out.txt", "c:/work"));

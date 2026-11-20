@@ -2,7 +2,7 @@
 
 #include <string>
 
-#include "policy/path_policy.h"
+#include "platform/host_path.h"
 
 namespace {
 
@@ -11,7 +11,7 @@ std::string resolve_path_from_base(
     const std::string& base,
     const std::string& raw
 ) {
-    return resolve_input_path_for_policy(host_path_policy(), base, raw, context.windows_posix_root);
+    return host_path::resolve_input(base, raw, context.windows_posix_root);
 }
 
 } // namespace

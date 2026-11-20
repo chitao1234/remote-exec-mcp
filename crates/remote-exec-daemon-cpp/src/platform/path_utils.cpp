@@ -26,12 +26,6 @@
 
 namespace path_utils {
 
-namespace {
-bool path_separator(PathStyle style, char ch) {
-    return ch == '/' || (style == PATH_STYLE_WINDOWS && ch == '\\');
-}
-} // namespace
-
 #ifdef _WIN32
 namespace {
 
@@ -186,26 +180,18 @@ char native_separator() {
 #endif
 }
 
-bool parse_absolute_path_prefix(
-    PathStyle style,
-    const std::string& path,
-    AbsolutePathPrefix* prefix
-) {
+bool is_separator(char ch) {
+    return ch == '/' || ch == native_separator();
+}
+
+bool parse_absolute_path_prefix(const std::string& path, AbsolutePathPrefix* prefix) {
     if (prefix == nullptr) {
         return false;
     }
     prefix->value.clear();
     prefix->start = 0;
 
-    if (style == PATH_STYLE_POSIX) {
-        if (!path.empty() && path[0] == '/') {
-            prefix->value = "/";
-            prefix->start = 1;
-            return true;
-        }
-        return false;
-    }
-
+#ifdef _WIN32
     if (path.size() >= 3 && std::isalpha(static_cast<unsigned char>(path[0])) != 0 && path[1] == ':'
         && (path[2] == '\\' || path[2] == '/')) {
         prefix->value = path.substr(0, 2);
@@ -213,15 +199,15 @@ bool parse_absolute_path_prefix(
         prefix->start = 3;
         return true;
     }
-    if (path.size() < 2U || !path_separator(style, path[0]) || !path_separator(style, path[1]))
+    if (path.size() < 2U || !is_separator(path[0]) || !is_separator(path[1]))
         return false;
 
     // A UNC server and share form one root. Lexical '..' must not select a
     // different share or turn this into a server-only path.
     std::size_t start = 2U;
-    if (path.size() >= 8U && (path[2] == '?' || path[2] == '.') && path_separator(style, path[3])
+    if (path.size() >= 8U && (path[2] == '?' || path[2] == '.') && is_separator(path[3])
         && (path[4] == 'U' || path[4] == 'u') && (path[5] == 'N' || path[5] == 'n')
-        && (path[6] == 'C' || path[6] == 'c') && path_separator(style, path[7]))
+        && (path[6] == 'C' || path[6] == 'c') && is_separator(path[7]))
         start = 8U;
     const std::size_t server_end = path.find_first_of("\\/", start);
     if (server_end == std::string::npos || server_end == start)
@@ -235,52 +221,54 @@ bool parse_absolute_path_prefix(
     std::replace(prefix->value.begin(), prefix->value.end(), '/', '\\');
     prefix->value.push_back('\\');
     prefix->start = share_end == std::string::npos ? path.size() : share_end + 1U;
+#else
+    if (path.empty() || path[0] != '/')
+        return false;
+    prefix->value = "/";
+    prefix->start = 1U;
+#endif
     return true;
 }
 
-bool is_absolute_path(PathStyle style, const std::string& path) {
+bool is_absolute_path(const std::string& path) {
     AbsolutePathPrefix prefix;
-    return parse_absolute_path_prefix(style, path, &prefix);
+    return parse_absolute_path_prefix(path, &prefix);
 }
 
-std::string parent_directory(PathStyle style, const std::string& path) {
+std::string parent_directory(const std::string& path) {
     AbsolutePathPrefix prefix;
-    const bool absolute = parse_absolute_path_prefix(style, path, &prefix);
+    const bool absolute = parse_absolute_path_prefix(path, &prefix);
     std::size_t end = path.size();
-    while (end > prefix.start && path_separator(style, path[end - 1U]))
+    while (end > prefix.start && is_separator(path[end - 1U]))
         --end;
     if (absolute && end <= prefix.start)
         return std::string();
     std::size_t slash = end;
-    while (slash > prefix.start && !path_separator(style, path[slash - 1U]))
+    while (slash > prefix.start && !is_separator(path[slash - 1U]))
         --slash;
     if (absolute && slash <= prefix.start)
         return prefix.value;
     if (!slash)
         return std::string();
-    while (slash > prefix.start && path_separator(style, path[slash - 1U]))
+    while (slash > prefix.start && is_separator(path[slash - 1U]))
         --slash;
     if (absolute && slash <= prefix.start)
         return prefix.value;
     return path.substr(0U, slash);
 }
 
-std::string leaf_name(PathStyle style, const std::string& path) {
+std::string leaf_name(const std::string& path) {
     AbsolutePathPrefix prefix;
-    const bool absolute = parse_absolute_path_prefix(style, path, &prefix);
+    const bool absolute = parse_absolute_path_prefix(path, &prefix);
     std::size_t end = path.size();
-    while (end > prefix.start && path_separator(style, path[end - 1U]))
+    while (end > prefix.start && is_separator(path[end - 1U]))
         --end;
     if (absolute && end <= prefix.start)
         return std::string();
     std::size_t start = end;
-    while (start > prefix.start && !path_separator(style, path[start - 1U]))
+    while (start > prefix.start && !is_separator(path[start - 1U]))
         --start;
     return path.substr(start, end - start);
-}
-
-std::string parent_directory(const std::string& path) {
-    return parent_directory(host_path_policy().style, path);
 }
 
 std::string join_path(const std::string& base, const std::string& child) {
@@ -300,6 +288,34 @@ std::string join_path(const std::string& base, const std::string& child) {
     }
     joined += normalized_child;
     return joined;
+}
+
+std::string lexical_normalize(const std::string& path) {
+    AbsolutePathPrefix prefix;
+    parse_absolute_path_prefix(path, &prefix);
+    std::vector<std::string> components;
+    std::size_t start = prefix.start;
+    for (std::size_t end = start; end <= path.size(); ++end) {
+        if (end != path.size() && !is_separator(path[end]))
+            continue;
+        if (end > start) {
+            const std::string part = path.substr(start, end - start);
+            if (part == "..") {
+                if (!components.empty())
+                    components.pop_back();
+            } else if (part != ".") {
+                components.push_back(part);
+            }
+        }
+        start = end + 1U;
+    }
+    std::string result = prefix.value;
+    for (const auto& part : components) {
+        if (!result.empty() && result.back() != native_separator())
+            result.push_back(native_separator());
+        result += part;
+    }
+    return result;
 }
 
 void make_directory_if_missing(const std::string& path) {
@@ -329,16 +345,12 @@ void create_parent_directories(const std::string& path) {
     }
 
     AbsolutePathPrefix prefix;
-    parse_absolute_path_prefix(host_path_policy().style, parent, &prefix);
+    parse_absolute_path_prefix(parent, &prefix);
     std::string current = prefix.value;
     for (std::size_t i = prefix.start; i < parent.size(); ++i) {
         const char ch = parent[i];
         current.push_back(ch);
-#ifdef _WIN32
-        if (ch != '/' && ch != '\\') {
-#else
-        if (ch != '/') {
-#endif
+        if (!is_separator(ch)) {
             continue;
         }
         if (current.size() == 1) {

@@ -578,15 +578,6 @@ impl BrokerConfig {
             })
     }
 
-    pub(crate) fn normalize_paths(&mut self) {
-        if let Some(LocalConfig::Embedded(local)) = &mut self.local {
-            local.default_workdir = remote_exec_host::config::normalize_configured_workdir(
-                &local.default_workdir,
-                local.windows_posix_root.as_deref(),
-            );
-        }
-    }
-
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         if !self.broker_id.is_empty() {
             uuid::Uuid::parse_str(&self.broker_id)
@@ -683,7 +674,12 @@ impl BrokerConfig {
         if self.broker_id.is_empty() {
             self.broker_id = uuid::Uuid::new_v4().to_string();
         }
-        self.normalize_paths();
+        if let Some(LocalConfig::Embedded(local)) = &mut self.local {
+            remote_exec_host::config::normalize_configured_paths(
+                &mut local.default_workdir,
+                &mut local.windows_posix_root,
+            )?;
+        }
         self.validate()?;
         Ok(ValidatedBrokerConfig(self))
     }

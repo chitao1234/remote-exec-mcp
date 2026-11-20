@@ -11,7 +11,6 @@
 #include "core/logging.h"
 #include "platform/path_utils.h"
 #include "policy/path_compare.h"
-#include "policy/path_policy.h"
 
 namespace {
 
@@ -20,29 +19,20 @@ struct ParsedPath {
     std::vector<std::string> components;
 };
 
-bool is_separator(PathStyle style, char ch) {
-    if (style == PATH_STYLE_WINDOWS) {
-        return ch == '\\' || ch == '/';
-    }
-    return ch == '/';
-}
-
-ParsedPath parse_host_path(const std::string& raw) {
-    const PathPolicy policy = host_path_policy();
-    const std::string normalized = normalize_for_system(policy, raw);
+ParsedPath parse_host_path(const std::string& path) {
     ParsedPath parsed;
     std::size_t start = 0;
 
     path_utils::AbsolutePathPrefix parsed_prefix;
-    if (path_utils::parse_absolute_path_prefix(policy.style, normalized, &parsed_prefix)) {
+    if (path_utils::parse_absolute_path_prefix(path, &parsed_prefix)) {
         parsed.prefix = parsed_prefix.value;
         start = parsed_prefix.start;
     }
 
     std::string current;
-    for (std::size_t i = start; i < normalized.size(); ++i) {
-        const char ch = normalized[i];
-        if (is_separator(policy.style, ch)) {
+    for (std::size_t i = start; i < path.size(); ++i) {
+        const char ch = path[i];
+        if (path_utils::is_separator(ch)) {
             if (!current.empty()) {
                 parsed.components.push_back(current);
                 current.clear();

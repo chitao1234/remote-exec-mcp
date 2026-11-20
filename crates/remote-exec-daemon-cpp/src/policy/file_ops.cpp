@@ -19,7 +19,6 @@
 #include "platform/path_utils.h"
 #include "platform/scoped_file.h"
 #include "policy/path_authority.h"
-#include "policy/path_policy.h"
 #include "rpc/file_request_utils.h"
 #include "rpc/server_request_utils.h"
 #include "runtime/route_context.h"

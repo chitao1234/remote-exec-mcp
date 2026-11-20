@@ -17,7 +17,7 @@ TRANSFER_STREAM_SRCS = $(SOURCE_PREFIX)src/transfer/transfer_stream.cpp
 
 POLICY_SRCS = \
 	$(SOURCE_PREFIX)src/policy/path_authority.cpp \
-	$(SOURCE_PREFIX)src/policy/path_policy.cpp \
+	$(SOURCE_PREFIX)src/platform/host_path.cpp \
 	$(SOURCE_PREFIX)src/policy/path_compare.cpp \
 	$(SOURCE_PREFIX)src/policy/file_ops.cpp \
 	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp
@@ -39,7 +39,7 @@ APPLY_PATCH_CLI_SRCS = \
 	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp \
 	$(SOURCE_PREFIX)src/policy/path_compare.cpp \
 	$(LOGGING_SRCS) \
-	$(SOURCE_PREFIX)src/policy/path_policy.cpp
+	$(SOURCE_PREFIX)src/platform/host_path.cpp
 
 WINDOWS_APPLY_PATCH_CLI_SRCS = \
 	$(APPLY_PATCH_CLI_SRCS) \
@@ -253,7 +253,7 @@ HOST_PATCH_SRCS = \
 	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp \
 	$(SOURCE_PREFIX)src/policy/path_compare.cpp \
 	$(LOGGING_SRCS) \
-	$(SOURCE_PREFIX)src/policy/path_policy.cpp
+	$(SOURCE_PREFIX)src/platform/host_path.cpp
 
 WINDOWS_PATCH_TEST_SRCS = \
 	$(HOST_PATCH_SRCS) \
@@ -265,7 +265,7 @@ HOST_CONFIG_SRCS = \
 	$(PATH_UTILS_SRCS) \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
-	$(SOURCE_PREFIX)src/policy/path_policy.cpp
+	$(SOURCE_PREFIX)src/platform/host_path.cpp
 
 WINDOWS_CONFIG_TEST_SRCS = \
 	$(HOST_CONFIG_SRCS) \
@@ -334,7 +334,7 @@ HOST_EXEC_REPLAY_SRCS = \
 	$(PLATFORM_SRCS) \
 	$(EXEC_REPLAY_SRCS) \
 	$(PATH_UTILS_SRCS) \
-	$(SOURCE_PREFIX)src/policy/path_policy.cpp \
+	$(SOURCE_PREFIX)src/platform/host_path.cpp \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
 	$(LOGGING_SRCS) \
@@ -349,7 +349,7 @@ WINDOWS_EXEC_REPLAY_TEST_SRCS = \
 	$(PLATFORM_SRCS) \
 	$(EXEC_REPLAY_SRCS) \
 	$(PATH_UTILS_SRCS) \
-	$(SOURCE_PREFIX)src/policy/path_policy.cpp \
+	$(SOURCE_PREFIX)src/platform/host_path.cpp \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
 	$(LOGGING_SRCS) \

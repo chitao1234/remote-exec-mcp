@@ -1,6 +1,18 @@
 {
   "is_absolute": [
     {
+      "name": "posix_root_is_absolute",
+      "style": "posix",
+      "raw": "/tmp/file",
+      "expected": true
+    },
+    {
+      "name": "posix_drive_path_is_relative",
+      "style": "posix",
+      "raw": "C:/work/file",
+      "expected": false
+    },
+    {
       "name": "windows_drive_backslash_is_absolute",
       "style": "windows",
       "raw": "C:\\work\\artifact.txt",
@@ -38,6 +50,12 @@
     }
   ],
   "normalize_for_system": [
+    {
+      "name": "posix_preserves_backslash_in_filename",
+      "style": "posix",
+      "raw": "/tmp/a\\b",
+      "expected": "/tmp/a\\b"
+    },
     {
       "name": "windows_drive_path_uses_backslashes",
       "style": "windows",
@@ -156,10 +174,10 @@
       "expected": "releases"
     },
     {
-      "name": "windows_drive_root_reports_drive_component",
+      "name": "windows_drive_root_has_no_leaf",
       "style": "windows",
       "raw": "C:\\",
-      "expected": "C"
+      "expected": null
     }
   ]
 }

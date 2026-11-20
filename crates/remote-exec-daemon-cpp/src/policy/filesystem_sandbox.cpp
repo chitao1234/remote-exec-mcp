@@ -17,6 +17,7 @@
 
 #endif
 
+#include "platform/host_path.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
 #include "policy/filesystem_sandbox.h"
@@ -168,8 +169,7 @@ std::string full_windows_path_for_existing_path(const std::string& path) {
             );
         }
         if (length < buffer.size()) {
-            return lexical_normalize_for_policy(
-                windows_path_policy(),
+            return path_utils::lexical_normalize(
                 utf8_from_native_path(remote_exec_win32::NativeString(&buffer[0], length))
             );
         }
@@ -197,23 +197,19 @@ std::string long_windows_leaf_for_existing_path(const std::string& path) {
         throw SandboxError("sandbox path `" + path + "` traverses a Windows reparse point");
     }
 
-    const std::string parent = path_utils::parent_directory(PATH_STYLE_WINDOWS, full);
+    const std::string parent = path_utils::parent_directory(full);
     const std::string long_name =
         remote_exec_win32::utf8_from_native(data.cFileName, "FindFirstFile");
     if (parent.empty() || long_name.empty()) {
         return full;
     }
-    return lexical_normalize_for_policy(
-        windows_path_policy(),
-        join_for_policy(windows_path_policy(), parent, long_name)
-    );
+    return path_utils::lexical_normalize(path_utils::join_path(parent, long_name));
 }
 
 std::string canonicalize_existing_windows_path(const std::string& path) {
-    const PathPolicy policy = windows_path_policy();
     const std::string full = full_windows_path_for_existing_path(path);
     path_utils::AbsolutePathPrefix parsed;
-    if (!path_utils::parse_absolute_path_prefix(policy.style, full, &parsed))
+    if (!path_utils::parse_absolute_path_prefix(full, &parsed))
         throw SandboxError("canonical Windows path has no absolute root");
     // Drive and UNC-share roots are anchors, not entries to probe with
     // FindFirstFile. Resolve spelling/reparse status only below this root.
@@ -231,23 +227,18 @@ std::string canonicalize_existing_windows_path(const std::string& path) {
             continue;
         }
 
-        const std::string probe = join_for_policy(policy, rebuilt, current);
+        const std::string probe = path_utils::join_path(rebuilt, current);
         const std::string canonical_probe = long_windows_leaf_for_existing_path(probe);
-        std::string canonical_name;
-        if (!basename_for_policy(policy, canonical_probe, &canonical_name)
-            || canonical_name.empty()) {
-            canonical_name = current;
-        }
-        rebuilt = join_for_policy(policy, rebuilt, canonical_name);
+        const std::string canonical_name = path_utils::leaf_name(canonical_probe);
+        rebuilt = path_utils::join_path(rebuilt, canonical_name.empty() ? current : canonical_name);
         current.clear();
     }
 
-    return lexical_normalize_for_policy(policy, rebuilt.empty() ? full : rebuilt);
+    return path_utils::lexical_normalize(rebuilt.empty() ? full : rebuilt);
 }
 
 std::string canonicalize_windows_for_sandbox(const std::string& path) {
-    const PathPolicy policy = windows_path_policy();
-    const std::string normalized = lexical_normalize_for_policy(policy, path);
+    const std::string normalized = path_utils::lexical_normalize(path);
     std::string probe = normalized;
     std::vector<std::string> missing_components;
 
@@ -259,9 +250,9 @@ std::string canonicalize_windows_for_sandbox(const std::string& path) {
             for (std::vector<std::string>::const_reverse_iterator it = missing_components.rbegin();
                  it != missing_components.rend();
                  ++it) {
-                rebuilt = join_for_policy(policy, rebuilt, *it);
+                rebuilt = path_utils::join_path(rebuilt, *it);
             }
-            return lexical_normalize_for_policy(policy, rebuilt);
+            return path_utils::lexical_normalize(rebuilt);
         }
 
         const DWORD error = GetLastError();
@@ -275,13 +266,13 @@ std::string canonicalize_windows_for_sandbox(const std::string& path) {
             );
         }
 
-        const std::string name = path_utils::leaf_name(policy.style, probe);
+        const std::string name = path_utils::leaf_name(probe);
         if (name.empty()) {
             return normalized;
         }
         missing_components.push_back(name);
 
-        const std::string parent = path_utils::parent_directory(policy.style, probe);
+        const std::string parent = path_utils::parent_directory(probe);
         if (parent.empty() || parent == probe) {
             throw SandboxError(unable_to_resolve_ancestor_message(normalized));
         }
@@ -290,11 +281,10 @@ std::string canonicalize_windows_for_sandbox(const std::string& path) {
 }
 #else
 std::string canonicalize_posix_for_sandbox(const std::string& path) {
-    const PathPolicy policy = posix_path_policy();
     if (has_parent_component(path)) {
         return canonicalize_posix_with_parent_components(path);
     }
-    const std::string normalized = lexical_normalize_for_policy(policy, path);
+    const std::string normalized = path_utils::lexical_normalize(path);
     std::string probe = normalized;
     std::vector<std::string> missing_components;
 
@@ -308,14 +298,14 @@ std::string canonicalize_posix_for_sandbox(const std::string& path) {
             if (resolved != nullptr) {
                 std::string rebuilt(resolved);
                 std::free(resolved);
-                rebuilt = lexical_normalize_for_policy(policy, rebuilt);
+                rebuilt = path_utils::lexical_normalize(rebuilt);
                 for (std::vector<std::string>::const_reverse_iterator it =
                          missing_components.rbegin();
                      it != missing_components.rend();
                      ++it) {
-                    rebuilt = join_for_policy(policy, rebuilt, *it);
+                    rebuilt = path_utils::join_path(rebuilt, *it);
                 }
-                return lexical_normalize_for_policy(policy, rebuilt);
+                return path_utils::lexical_normalize(rebuilt);
             }
             if (errno != ENOENT) {
                 throw SandboxError(
@@ -330,13 +320,13 @@ std::string canonicalize_posix_for_sandbox(const std::string& path) {
             );
         }
 
-        const std::string name = path_utils::leaf_name(policy.style, probe);
+        const std::string name = path_utils::leaf_name(probe);
         if (name.empty()) {
             throw SandboxError(unable_to_resolve_ancestor_message(normalized));
         }
         missing_components.push_back(name);
 
-        const std::string parent = path_utils::parent_directory(policy.style, probe);
+        const std::string parent = path_utils::parent_directory(probe);
         if (parent.empty() || parent == probe) {
             throw SandboxError(unable_to_resolve_ancestor_message(normalized));
         }
@@ -350,15 +340,14 @@ std::string compile_root(
     const std::string& list_label,
     const std::string& raw
 ) {
-    const PathPolicy policy = host_path_policy();
-    if (!is_absolute_for_policy(policy, raw)) {
+    std::string normalized;
+    if (!host_path::resolve_absolute_input(raw, "", &normalized)) {
         throw SandboxError(
             std::string("sandbox ") + access_label(access) + "." + list_label + " path `" + raw
             + "` is not absolute"
         );
     }
 
-    const std::string normalized = normalize_for_system(policy, raw);
     try {
         return canonicalize_for_sandbox(normalized);
     } catch (const SandboxError& ex) {
@@ -384,14 +373,9 @@ CompiledSandboxPathList compile_list(SandboxAccess access, const SandboxPathList
 } // namespace
 
 std::string canonicalize_for_sandbox(const std::string& path) {
-    const PathPolicy policy = host_path_policy();
 #ifdef _WIN32
-    if (policy.style == PATH_STYLE_WINDOWS) {
-        return canonicalize_windows_for_sandbox(path);
-    }
-    return lexical_normalize_for_policy(policy, path);
+    return canonicalize_windows_for_sandbox(path);
 #else
-    (void)policy;
     return canonicalize_posix_for_sandbox(path);
 #endif
 }
@@ -448,8 +432,7 @@ void authorize_path(
     SandboxAccess access,
     const std::string& path
 ) {
-    const PathPolicy policy = host_path_policy();
-    if (!is_absolute_for_policy(policy, path)) {
+    if (!path_utils::is_absolute_path(path)) {
         throw SandboxError(std::string("path `") + path + "` is not absolute");
     }
 

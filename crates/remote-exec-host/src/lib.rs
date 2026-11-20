@@ -9,7 +9,6 @@ pub mod image;
 pub mod patch;
 pub mod path_authority;
 pub mod path_compare;
-mod path_policy;
 pub mod sandbox;
 pub mod state;
 pub mod state_lock;

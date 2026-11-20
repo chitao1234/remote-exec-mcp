@@ -4,8 +4,6 @@
 #include <string>
 #include <vector>
 
-#include "policy/path_policy.h"
-
 struct SandboxPathList {
     bool allow_present = false;
     std::vector<std::string> allow;

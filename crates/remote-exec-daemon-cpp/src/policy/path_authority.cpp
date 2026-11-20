@@ -1,5 +1,7 @@
 #include "policy/path_authority.h"
 
+#include "platform/host_path.h"
+
 namespace {
 
 void validate_path_input(const std::string& path) {
@@ -26,8 +28,7 @@ std::string PathAuthority::resolve_from(
     SandboxAccess access
 ) const {
     validate_path_input(raw);
-    const std::string resolved =
-        resolve_input_path_for_policy(host_path_policy(), base, raw, context_.windows_posix_root);
+    const std::string resolved = host_path::resolve_input(base, raw, context_.windows_posix_root);
     authorize(access, resolved);
     return resolved;
 }
@@ -39,12 +40,11 @@ std::string PathAuthority::resolve_cached_from(
     std::map<std::string, std::string>* cache
 ) const {
     validate_path_input(raw);
-    const std::string resolved =
-        resolve_input_path_for_policy(host_path_policy(), base, raw, context_.windows_posix_root);
+    const std::string resolved = host_path::resolve_input(base, raw, context_.windows_posix_root);
     if (context_.active_sandbox == nullptr) {
         return resolved;
     }
-    if (!is_absolute_for_policy(host_path_policy(), resolved)) {
+    if (!path_utils::is_absolute_path(resolved)) {
         throw SandboxError("path `" + resolved + "` is not absolute");
     }
     if (sandbox_is_unrestricted(context_.active_sandbox, access)) {
@@ -52,9 +52,9 @@ std::string PathAuthority::resolve_cached_from(
     }
 
     const std::string parent = path_utils::parent_directory(resolved);
-    const std::string leaf = path_utils::leaf_name(host_path_policy().style, resolved);
-    const bool has_leaf = path_utils::is_absolute_path(host_path_policy().style, parent)
-                          && !leaf.empty() && leaf != "." && leaf != "..";
+    const std::string leaf = path_utils::leaf_name(resolved);
+    const bool has_leaf =
+        path_utils::is_absolute_path(parent) && !leaf.empty() && leaf != "." && leaf != "..";
     if (!has_leaf) {
         authorize_path(context_.active_sandbox, access, resolved);
         return resolved;

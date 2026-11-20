@@ -203,13 +203,6 @@ impl DaemonConfig {
             })
     }
 
-    pub fn normalize_paths(&mut self) {
-        self.default_workdir = remote_exec_host::config::normalize_configured_workdir(
-            &self.default_workdir,
-            self.windows_posix_root.as_deref(),
-        );
-    }
-
     pub fn validate(&self) -> anyhow::Result<()> {
         self.host_runtime_config_source()
             .validate_with(Default::default())?;
@@ -329,7 +322,10 @@ impl DaemonConfig {
         if self.daemon_id.as_deref().is_none_or(str::is_empty) {
             self.daemon_id = Some(uuid::Uuid::new_v4().to_string());
         }
-        self.normalize_paths();
+        remote_exec_host::config::normalize_configured_paths(
+            &mut self.default_workdir,
+            &mut self.windows_posix_root,
+        )?;
         self.validate()?;
         Ok(ValidatedDaemonConfig(self))
     }

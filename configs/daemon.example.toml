@@ -39,6 +39,7 @@ default_workdir = "/srv/work"
 # Use pty="auto" to detect a backend; "none" disables it. Windows accepts "conpty"
 # or "winpty", which must be available. Omit default_shell for automatic selection.
 # windows_posix_root maps Windows POSIX-style paths and shell paths to this root.
+# The root accepts drive aliases such as /c/msys64 and /cygdrive/c/msys64.
 allow_login_shell = true
 #allow_exec = true
 #allow_apply_patch = true

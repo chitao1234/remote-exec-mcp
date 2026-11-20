@@ -289,15 +289,15 @@ impl HostRuntimeConfigSource<'_> {
     }
 
     pub fn validate_with(self, validation: HostRuntimeConfigValidation) -> anyhow::Result<()> {
+        let windows_posix_root = self.windows_posix_root;
         #[cfg(windows)]
-        if let Some(root) = self.windows_posix_root {
-            anyhow::ensure!(
-                root.is_absolute(),
-                "windows_posix_root must be an absolute path"
-            );
-        }
+        let normalized_root = windows_posix_root
+            .map(normalize_windows_posix_root)
+            .transpose()?;
+        #[cfg(windows)]
+        let windows_posix_root = normalized_root.as_deref();
         validate_existing_directory(
-            &normalize_configured_workdir(self.default_workdir, self.windows_posix_root),
+            &normalize_configured_workdir(self.default_workdir, windows_posix_root),
             validation.default_workdir_field,
         )?;
         self.yield_time.validate()?;
@@ -419,11 +419,6 @@ impl HostRuntimeConfig {
         }
     }
 
-    pub fn normalize_paths(&mut self) {
-        self.default_workdir =
-            normalize_configured_workdir(&self.default_workdir, self.windows_posix_root.as_deref());
-    }
-
     pub fn into_normalized_validated(self) -> anyhow::Result<Self> {
         self.into_normalized_validated_with(HostRuntimeConfigValidation::default())
     }
@@ -432,7 +427,7 @@ impl HostRuntimeConfig {
         mut self,
         validation: HostRuntimeConfigValidation,
     ) -> anyhow::Result<Self> {
-        self.normalize_paths();
+        normalize_configured_paths(&mut self.default_workdir, &mut self.windows_posix_root)?;
         self.validate_with(validation)?;
         Ok(self)
     }
@@ -446,7 +441,25 @@ impl HostRuntimeConfig {
     }
 }
 
-pub fn normalize_configured_workdir(path: &Path, windows_posix_root: Option<&Path>) -> PathBuf {
+pub fn normalize_configured_paths(
+    workdir: &mut PathBuf,
+    windows_posix_root: &mut Option<PathBuf>,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    if let Some(root) = windows_posix_root {
+        *root = normalize_windows_posix_root(root)?;
+    }
+    *workdir = normalize_configured_workdir(workdir, windows_posix_root.as_deref());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn normalize_windows_posix_root(root: &Path) -> anyhow::Result<PathBuf> {
+    crate::host_path::resolve_absolute_input_path(&root.to_string_lossy(), None)
+        .context("windows_posix_root must be an absolute path")
+}
+
+fn normalize_configured_workdir(path: &Path, windows_posix_root: Option<&Path>) -> PathBuf {
     crate::host_path::resolve_absolute_input_path(&path.to_string_lossy(), windows_posix_root)
         .unwrap_or_else(|| path.to_path_buf())
 }

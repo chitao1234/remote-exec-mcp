@@ -13,9 +13,9 @@
 #include "core/state_lock.h"
 #include "core/stdio_retry.h"
 #include "core/text_utils.h"
+#include "platform/host_path.h"
 #include "platform/path_utils.h"
 #include "platform/scoped_file.h"
-#include "policy/path_policy.h"
 
 typedef std::map<std::string, std::string> ConfigValues;
 
@@ -414,12 +414,6 @@ static FilesystemSandbox read_sandbox(const ConfigValues& values) {
 }
 
 static void validate_daemon_config(const DaemonConfig& config) {
-#ifdef _WIN32
-    if (!config.windows_posix_root.empty()
-        && !is_absolute_for_policy(windows_path_policy(), config.windows_posix_root)) {
-        throw std::runtime_error("windows_posix_root must be an absolute path");
-    }
-#endif
     validate_existing_directory(config.default_workdir, "default_workdir");
     if (config.connection_mode == ConnectionMode::Listen && config.listen_port == 0
         && config.test_bound_addr_file.empty()) {
@@ -609,7 +603,7 @@ void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
 } // namespace
 
 DaemonConfig load_config(const std::string& path) {
-    if (lowercase_ascii(path_utils::leaf_name(host_path_policy().style, path)) == "identity.lck") {
+    if (lowercase_ascii(path_utils::leaf_name(path)) == "identity.lck") {
         throw std::runtime_error("identity.lck is reserved for the config identity lock");
     }
     // Configs in one directory share a short-lived writeback lock. Its name
@@ -699,10 +693,17 @@ DaemonConfig load_config(const std::string& path) {
     }
     config.test_bound_addr_file = read_optional_string(values, "test_bound_addr_file", "");
     config.windows_posix_root = read_optional_string(values, "windows_posix_root", "");
+#ifdef _WIN32
+    if (!config.windows_posix_root.empty()) {
+        std::string root;
+        if (!host_path::resolve_absolute_input(config.windows_posix_root, "", &root))
+            throw std::runtime_error("windows_posix_root must be an absolute path");
+        config.windows_posix_root.swap(root);
+    }
+#endif
     const std::string configured_workdir = read_required_string(values, "default_workdir");
     std::string resolved_workdir;
-    if (resolve_absolute_input_path_for_policy(
-            host_path_policy(),
+    if (host_path::resolve_absolute_input(
             configured_workdir,
             config.windows_posix_root,
             &resolved_workdir

@@ -273,6 +273,8 @@ async fn load_normalizes_default_workdir_through_windows_posix_root() {
     let posix_workdir_name = "tmp";
     let posix_workdir = format!("/{posix_workdir_name}");
     std::fs::create_dir_all(synthetic_root.join(posix_workdir_name)).unwrap();
+    let (drive, tail) = synthetic_root.to_str().unwrap().split_once(':').unwrap();
+    let root_alias = format!("/{drive}{}", tail.replace('\\', "/"));
     let config = load_config(
         &dir,
         format!(
@@ -283,11 +285,12 @@ default_workdir = "{posix_workdir}"
 windows_posix_root = {}
 transport = "http"
 "#,
-            neutral_toml_path(&synthetic_root)
+            neutral_toml_path(Path::new(&root_alias))
         ),
     )
     .await
     .unwrap();
+    assert_eq!(config.windows_posix_root.as_ref(), Some(&synthetic_root));
     assert_eq!(
         config.default_workdir,
         synthetic_root.join(posix_workdir_name)

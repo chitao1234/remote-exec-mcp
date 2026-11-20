@@ -13,7 +13,7 @@
 namespace transfer_filesystem {
 
 bool is_absolute_path(const std::string& path) {
-    return path_utils::is_absolute_path(host_path_policy().style, path);
+    return path_utils::is_absolute_path(path);
 }
 
 namespace {

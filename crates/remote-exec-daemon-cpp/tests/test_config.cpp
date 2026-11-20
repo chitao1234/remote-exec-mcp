@@ -1,4 +1,5 @@
 #include "test_assert.h"
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <limits>
@@ -495,6 +496,20 @@ int main() {
     const DaemonConfig synthetic_config = load_config(synthetic_config_path.string());
     TEST_ASSERT(synthetic_config.windows_posix_root == synthetic_root.string());
     TEST_ASSERT(synthetic_config.default_workdir == synthetic_workdir.string());
+    std::string root_alias = synthetic_root.string();
+    TEST_ASSERT(root_alias.size() > 2U && root_alias[1] == ':');
+    root_alias.erase(1U, 1U);
+    std::replace(root_alias.begin(), root_alias.end(), '\\', '/');
+    for (const auto prefix : {"/", "/cygdrive/"}) {
+        write_text(
+            synthetic_config_path,
+            minimal_config_text(fs::path("/work"))
+                + "windows_posix_root = " + quote_config_value(prefix + root_alias) + "\n"
+        );
+        const auto config = load_config(synthetic_config_path.string());
+        TEST_ASSERT(config.windows_posix_root == synthetic_root.string());
+        TEST_ASSERT(config.default_workdir == synthetic_workdir.string());
+    }
 
     const fs::path invalid_posix_root_config_path = root / "invalid-posix-root.ini";
     write_text(

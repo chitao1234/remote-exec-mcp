@@ -17,10 +17,10 @@
 #endif
 
 #include "core/shell_policy_internal.h"
+#include "platform/host_path.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
 #include "policy/path_compare.h"
-#include "policy/path_policy.h"
 #ifndef _WIN32
 #include "platform/posix_fd.h"
 #include "platform/posix_process.h"
@@ -61,12 +61,7 @@ std::string resolve_windows_shell_path(
     const std::string& windows_posix_root
 ) {
     std::string resolved;
-    if (resolve_absolute_input_path_for_policy(
-            windows_path_policy(),
-            shell,
-            windows_posix_root,
-            &resolved
-        )) {
+    if (host_path::resolve_absolute_input(shell, windows_posix_root, &resolved)) {
         return resolved;
     }
     return shell;

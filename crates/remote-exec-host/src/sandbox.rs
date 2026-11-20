@@ -90,7 +90,7 @@ pub fn authorize_path(
     access: SandboxAccess,
     path: &Path,
 ) -> Result<(), SandboxError> {
-    if !is_absolute_path(path) {
+    if !path.is_absolute() {
         return Err(SandboxError::NotAbsolute {
             path: path.to_path_buf(),
         });
@@ -175,30 +175,17 @@ fn compile_list(
 }
 
 fn compile_root(access_label: &str, list_label: &str, raw: &str) -> Result<PathBuf, SandboxError> {
-    let policy = host_path::host_path_policy();
-    if !policy.is_absolute(raw) {
-        return Err(SandboxError::denied(format!(
+    let normalized = host_path::resolve_absolute_input_path(raw, None).ok_or_else(|| {
+        SandboxError::denied(format!(
             "sandbox {access_label}.{list_label} path `{raw}` is not absolute"
-        )));
-    }
-
-    let normalized = PathBuf::from(policy.normalize_for_system(raw));
+        ))
+    })?;
     canonicalize_for_sandbox(&normalized).map_err(|err| {
         SandboxError::denied(format!(
             "sandbox {access_label}.{list_label} path `{}` is invalid: {err}",
             normalized.display()
         ))
     })
-}
-
-#[cfg(unix)]
-pub(crate) fn is_absolute_path(path: &Path) -> bool {
-    path.is_absolute()
-}
-
-#[cfg(windows)]
-pub(crate) fn is_absolute_path(path: &Path) -> bool {
-    host_path::host_path_policy().is_absolute(&path.to_string_lossy())
 }
 
 pub(crate) fn canonicalize_for_sandbox(path: &Path) -> Result<PathBuf, SandboxError> {

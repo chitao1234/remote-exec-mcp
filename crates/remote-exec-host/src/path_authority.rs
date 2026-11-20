@@ -104,7 +104,7 @@ impl<'a> PathAuthority<'a> {
         let Some(sandbox) = self.sandbox else {
             return Ok(resolved);
         };
-        if !crate::sandbox::is_absolute_path(path) {
+        if !path.is_absolute() {
             return Err(SandboxError::NotAbsolute {
                 path: path.to_path_buf(),
             });
@@ -167,7 +167,7 @@ impl<'a> PathAuthority<'a> {
         let Some(sandbox) = self.sandbox else {
             return Ok(());
         };
-        if !crate::sandbox::is_absolute_path(path) {
+        if !path.is_absolute() {
             return Err(SandboxError::NotAbsolute {
                 path: path.to_path_buf(),
             });

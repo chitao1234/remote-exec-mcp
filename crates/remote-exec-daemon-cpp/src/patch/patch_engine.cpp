@@ -19,11 +19,11 @@
 #include "core/stdio_retry.h"
 #include "core/text_file.h"
 #include "patch/patch_engine.h"
+#include "platform/host_path.h"
 #include "platform/path_utils.h"
 #include "platform/scoped_file.h"
 #include "policy/filesystem_sandbox.h"
 #include "policy/path_authority.h"
-#include "policy/path_policy.h"
 
 namespace {
 
@@ -196,7 +196,7 @@ NormalizedPathPrefix normalized_path_prefix(const std::string& raw, NormalizedPa
     }
 
     path_utils::AbsolutePathPrefix parsed_prefix;
-    if (!path_utils::parse_absolute_path_prefix(host_path_policy().style, raw, &parsed_prefix)) {
+    if (!path_utils::parse_absolute_path_prefix(raw, &parsed_prefix)) {
         throw std::runtime_error("absolute patch path is not supported");
     }
     prefix.value = parsed_prefix.value;
@@ -277,18 +277,14 @@ std::string normalize_absolute_path(const std::string& raw) {
 }
 
 std::string normalize_patch_path(const std::string& raw, const std::string& windows_posix_root) {
-    const PathPolicy policy = host_path_policy();
     std::string resolved;
-    const bool absolute =
-        resolve_absolute_input_path_for_policy(policy, raw, windows_posix_root, &resolved);
-    const std::string normalized = absolute ? resolved : normalize_for_system(policy, raw);
-    if (absolute || is_absolute_for_policy(policy, normalized)) {
-        return normalize_absolute_path(normalized);
+    if (host_path::resolve_absolute_input(raw, windows_posix_root, &resolved)) {
+        return normalize_absolute_path(resolved);
     }
     if (raw.size() >= 2 && raw[1] == ':') {
         throw std::runtime_error("drive-relative patch paths are not supported");
     }
-    return normalize_relative_path(normalized);
+    return normalize_relative_path(host_path::normalize_input(raw));
 }
 
 bool file_exists(const PathAuthority& authority, const std::string& path) {
@@ -297,7 +293,7 @@ bool file_exists(const PathAuthority& authority, const std::string& path) {
 }
 
 bool paths_equal(const std::string& left, const std::string& right) {
-    return syntax_eq_for_policy(host_path_policy(), left, right);
+    return left == right;
 }
 
 std::string system_error_detail() {

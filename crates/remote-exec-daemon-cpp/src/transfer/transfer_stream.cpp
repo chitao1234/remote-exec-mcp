@@ -41,10 +41,6 @@ void set_lifecycle_observer_for_testing(const std::function<void(bool)>& observe
 }
 #endif
 
-static bool native_separator(PathPolicy policy, char value) {
-    return value == '/' || (policy.style == PATH_STYLE_WINDOWS && value == '\\');
-}
-
 static void transfer_path_limit(const TransferLimitConfig& limits, const std::string& path) {
     if (path.size() > limits.max_path_bytes)
         throw TransferFailure(
@@ -88,9 +84,7 @@ struct DestinationNames {
     static std::string parent(const std::string& path) {
         return path_utils::parent_directory(path);
     }
-    static std::string leaf(const std::string& path) {
-        return path_utils::leaf_name(host_path_policy().style, path);
-    }
+    static std::string leaf(const std::string& path) { return path_utils::leaf_name(path); }
     void index_name(Directory& directory, const std::string& parent, const std::string& name) {
         const auto previous = directory.by_name.find(name);
         if (previous != directory.by_name.end()) {
@@ -413,16 +407,15 @@ std::vector<remote_exec::wire::TransferWarning> to_wire_warnings(
 std::string actual_components(const std::string& path, DestinationNames& names) {
 #ifdef _WIN32
     (void)names;
-    const PathPolicy policy = host_path_policy();
     path_utils::AbsolutePathPrefix prefix;
-    if (!path_utils::parse_absolute_path_prefix(policy.style, path, &prefix))
+    if (!path_utils::parse_absolute_path_prefix(path, &prefix))
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer root path is not absolute");
     std::string result = prefix.value;
     if (result.size() >= 2U && result[1] == ':')
         result[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(result[0])));
     std::size_t begin = prefix.start;
     for (std::size_t i = begin; i <= path.size(); ++i) {
-        if (i != path.size() && !native_separator(policy, path[i]))
+        if (i != path.size() && !path_utils::is_separator(path[i]))
             continue;
         const std::string part = path.substr(begin, i - begin);
         begin = i + 1U;
@@ -469,9 +462,8 @@ bool contains_path(const std::string& parent, const std::string& child) {
         return true;
     if (child.size() <= parent.size() || child.compare(0U, parent.size(), parent) != 0)
         return false;
-    const PathPolicy policy = host_path_policy();
-    return native_separator(policy, parent[parent.size() - 1U])
-           || native_separator(policy, child[parent.size()]);
+    return path_utils::is_separator(parent[parent.size() - 1U])
+           || path_utils::is_separator(child[parent.size()]);
 }
 
 bool paths_overlap(const std::string& left, const std::string& right) {
@@ -1447,7 +1439,7 @@ void ImportWriter::remove_unwritten(const std::string& root, const std::set<std:
             check_active();
             const std::string child = transfer_filesystem::join_path(directory, children[i].name);
             std::string rel = child.substr(root.size());
-            while (!rel.empty() && native_separator(host_path_policy(), rel[0])) {
+            while (!rel.empty() && path_utils::is_separator(rel[0])) {
                 rel.erase(0U, 1U);
             }
 #ifdef _WIN32

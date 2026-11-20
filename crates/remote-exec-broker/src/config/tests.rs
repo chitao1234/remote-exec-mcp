@@ -373,23 +373,24 @@ async fn load_normalizes_local_default_workdir_through_windows_posix_root() {
     let dir = tempfile::tempdir().unwrap();
     let synthetic_root = dir.path().join("msys64");
     std::fs::create_dir_all(synthetic_root.join("tmp")).unwrap();
+    let (drive, tail) = synthetic_root.to_str().unwrap().split_once(':').unwrap();
+    let root_alias = format!("/cygdrive/{drive}{}", tail.replace('\\', "/"));
     let config = load_config(
         &dir,
         format!(
             "[local]\ndefault_workdir = \"/tmp\"\nwindows_posix_root = {}\n",
-            toml_string(&synthetic_root)
+            toml_string(Path::new(&root_alias))
         ),
     )
     .await
     .unwrap();
-    assert_eq!(
-        config
-            .local
-            .as_ref()
-            .and_then(super::LocalConfig::embedded)
-            .map(|local| local.default_workdir.clone()),
-        Some(synthetic_root.join("tmp"))
-    );
+    let local = config
+        .local
+        .as_ref()
+        .and_then(super::LocalConfig::embedded)
+        .unwrap();
+    assert_eq!(local.windows_posix_root.as_ref(), Some(&synthetic_root));
+    assert_eq!(local.default_workdir, synthetic_root.join("tmp"));
 }
 
 #[tokio::test]
