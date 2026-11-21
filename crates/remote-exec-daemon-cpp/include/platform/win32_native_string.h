@@ -10,6 +10,7 @@
 
 #include <windows.h>
 
+#include "platform/win32_dynamic.h"
 #include "platform/win32_utf8.h"
 
 #ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
@@ -338,11 +339,11 @@ inline std::vector<NativeChar> environment_strings_block_native() {
     }
     HMODULE kernel = GetModuleHandleA("kernel32.dll");
     typedef BOOL(WINAPI * FreeEnvironmentStringsAFn)(LPSTR);
-    FreeEnvironmentStringsAFn free_a = reinterpret_cast<FreeEnvironmentStringsAFn>(
+    FreeEnvironmentStringsAFn free_a = proc_address_as<FreeEnvironmentStringsAFn>(
         GetProcAddress(kernel, "FreeEnvironmentStrings")
     );
     if (free_a == nullptr) {
-        free_a = reinterpret_cast<FreeEnvironmentStringsAFn>(
+        free_a = proc_address_as<FreeEnvironmentStringsAFn>(
             GetProcAddress(kernel, "FreeEnvironmentStringsA")
         );
     }

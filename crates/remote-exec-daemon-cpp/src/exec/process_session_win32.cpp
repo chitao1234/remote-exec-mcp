@@ -19,6 +19,7 @@
 #include "winpty.h"
 #endif
 
+#include "core/exception_message.h"
 #include "core/logging.h"
 #include "core/shell_policy_internal.h"
 #include "core/state_lock.h"
@@ -34,6 +35,8 @@
 #include "platform/win32_dynamic.h"
 #include "platform/win32_error.h"
 #include "platform/win32_native_string.h"
+#include "platform/win32_pipe_reader.h"
+#include "platform/win32_process_launch.h"
 #include "platform/win32_process_tree.h"
 #include "platform/win32_scoped.h"
 #include "platform/win32_utf8.h"
@@ -46,6 +49,7 @@ const unsigned long WINDOWS_PIPE_READ_POLL_MS = 25UL;
 using platform_detail::is_windows_cmd_family;
 using platform_detail::is_windows_command_family;
 using platform_detail::shell_basename_lower;
+using remote_exec_win32::CancellablePipeReader;
 
 template <typename String> typename String::value_type ascii_env_char(char value) {
     return static_cast<typename String::value_type>(static_cast<unsigned char>(value));
@@ -371,102 +375,6 @@ PipePair create_output_pipe_pair() {
     return pair;
 }
 
-// This object and its buffer belong to the actual output reader. Cancellation
-// only signals an event; the initiating thread cancels and collects its own I/O
-// before it returns, using APIs available on NT 3.51 and later.
-class CancellablePipeReader {
-public:
-    CancellablePipeReader()
-        : ready_(CreateEvent(nullptr, TRUE, FALSE, nullptr)),
-          cancelled_(CreateEvent(nullptr, TRUE, FALSE, nullptr)) {
-        if (!ready_.valid() || !cancelled_.valid())
-            throw std::runtime_error(last_error_message("CreateEvent(exec output)"));
-        cancel_io_ = remote_exec_win32::proc_address_as<CancelIoFn>(
-            GetProcAddress(GetModuleHandleA("kernel32.dll"), "CancelIo")
-        );
-        operation_.hEvent = ready_.get();
-    }
-    void cancel() { SetEvent(cancelled_.get()); }
-    void finish(HANDLE pipe) {
-        cancel();
-        finish_cancel(pipe);
-    }
-    bool cancelled() const { return WaitForSingleObject(cancelled_.get(), 0U) == WAIT_OBJECT_0; }
-    HANDLE cancellation_event() const { return cancelled_.get(); }
-    std::string read(HANDLE pipe, DWORD timeout, bool* eof) {
-        *eof = false;
-        if (!cancel_io_)
-            throw std::runtime_error("overlapped output cancellation is unavailable");
-        if (cancelled()) {
-            return finish_cancel(pipe);
-        }
-        if (!pending_) {
-            ResetEvent(ready_.get());
-            DWORD received = 0U;
-            if (ReadFile(pipe, buffer_, sizeof(buffer_), &received, &operation_)) {
-                *eof = received == 0U;
-                return std::string(buffer_, received);
-            }
-            const DWORD error = GetLastError();
-            if (is_win32_pipe_closed_error(error)) {
-                *eof = true;
-                return "";
-            }
-            if (error != ERROR_IO_PENDING)
-                throw std::runtime_error(last_error_message("ReadFile(exec output)"));
-            pending_ = true;
-        }
-        HANDLE events[] = {cancelled_.get(), ready_.get()};
-        const DWORD ready = WaitForMultipleObjects(2U, events, FALSE, timeout);
-        if (ready == WAIT_TIMEOUT)
-            return "";
-        if (ready == WAIT_OBJECT_0) {
-            return finish_cancel(pipe);
-        }
-        if (ready != WAIT_OBJECT_0 + 1U) {
-            finish_cancel(pipe);
-            throw std::runtime_error(last_error_message("WaitForMultipleObjects(exec output)"));
-        }
-        DWORD received = 0U;
-        const BOOL completed = GetOverlappedResult(pipe, &operation_, &received, FALSE);
-        pending_ = false;
-        if (!completed) {
-            const DWORD error = GetLastError();
-            if (is_win32_pipe_closed_error(error)) {
-                *eof = true;
-                return "";
-            }
-            throw std::runtime_error(last_error_message("GetOverlappedResult(exec output)"));
-        }
-        *eof = received == 0U;
-        return std::string(buffer_, received);
-    }
-
-private:
-    std::string finish_cancel(HANDLE pipe) {
-        if (!pending_)
-            return "";
-        // A read may have succeeded before cancellation won the event wait.
-        // Collect its actual result rather than throwing those bytes away.
-        DWORD received = 0U;
-        BOOL completed = GetOverlappedResult(pipe, &operation_, &received, FALSE);
-        if (!completed && GetLastError() == ERROR_IO_INCOMPLETE) {
-            cancel_io_(pipe);
-            completed = GetOverlappedResult(pipe, &operation_, &received, TRUE);
-        }
-        pending_ = false;
-        return completed ? std::string(buffer_, received) : std::string();
-    }
-
-    UniqueHandle ready_;
-    UniqueHandle cancelled_;
-    typedef BOOL(WINAPI* CancelIoFn)(HANDLE);
-    CancelIoFn cancel_io_ = nullptr;
-    OVERLAPPED operation_{};
-    char buffer_[16384];
-    bool pending_ = false;
-};
-
 UniqueHandle duplicate_non_inheritable_handle(HANDLE handle, const char* label) {
     HANDLE duplicate = nullptr;
     if (DuplicateHandle(
@@ -488,13 +396,22 @@ void stop_uninstalled_process(HANDLE process, DWORD pid) {
     try {
         if (pid && win32_process_tree::process_tree_snapshot_supported())
             (void)win32_process_tree::terminate_process_descendants(pid);
-    } catch (const std::exception& error) {
-        log_message(LOG_WARN, "exec_launch_cleanup", error.what());
+    } catch (...) {
+        log_message(
+            LOG_WARN,
+            "exec_launch_cleanup",
+            "descendants of pid=" + std::to_string(pid) + ": "
+                + exception_message(std::current_exception())
+        );
     }
     try {
         (void)win32_process_tree::terminate_and_wait(process);
-    } catch (const std::exception& error) {
-        log_message(LOG_WARN, "exec_launch_cleanup", error.what());
+    } catch (...) {
+        log_message(
+            LOG_WARN,
+            "exec_launch_cleanup",
+            "root pid=" + std::to_string(pid) + ": " + exception_message(std::current_exception())
+        );
     }
 }
 
@@ -691,14 +608,14 @@ public:
 
     std::string read_output(bool block, bool* eof, std::string* carry) override {
         *eof = false;
-        if (output_reader_.cancelled())
-            return "";
         if (!needs_pipe_eof_fallback_) {
             return canonical_filter_.push(decode_console_output_chunk(
                 output_reader_.read(stdout_read_.get(), block ? INFINITE : 0U, eof),
                 carry
             ));
         }
+        if (output_reader_.cancelled())
+            return "";
         // Win9x lacks a named-pipe server and can keep detached COMMAND.COM
         // writers open. Preserve that backend's existing 25ms fallback, with
         // cancellation as an event wake rather than a new polling mechanism.
@@ -762,6 +679,13 @@ public:
         } catch (...) {
             if (!failure)
                 failure = std::current_exception();
+            else
+                log_message(
+                    LOG_WARN,
+                    "exec_cleanup",
+                    "root pid=" + std::to_string(process_id_) + ": "
+                        + exception_message(std::current_exception())
+                );
         }
         if (failure)
             std::rethrow_exception(failure);
@@ -1161,6 +1085,13 @@ public:
             } catch (...) {
                 if (!failure)
                     failure = std::current_exception();
+                else
+                    log_message(
+                        LOG_WARN,
+                        "exec_cleanup",
+                        "root pid=" + std::to_string(process_id_) + ": "
+                            + exception_message(std::current_exception())
+                    );
             }
         }
         // Agent exit is a separate owned resource. A descendant failure must
@@ -1168,10 +1099,13 @@ public:
         stdin_write_.reset();
         winpty_.reset();
         if (agent_handle_.valid()
-            && WaitForSingleObject(agent_handle_.get(), INFINITE) != WAIT_OBJECT_0 && !failure)
-            failure = std::make_exception_ptr(
-                std::runtime_error(last_error_message("WaitForSingleObject(winpty agent)"))
-            );
+            && WaitForSingleObject(agent_handle_.get(), INFINITE) != WAIT_OBJECT_0) {
+            const auto message = last_error_message("WaitForSingleObject(winpty agent)");
+            if (!failure)
+                failure = std::make_exception_ptr(std::runtime_error(message));
+            else
+                log_message(LOG_WARN, "exec_cleanup", message);
+        }
         if (failure)
             std::rethrow_exception(failure);
     }
@@ -1286,7 +1220,15 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
     PROCESS_INFORMATION process_info;
     ZeroMemory(&process_info, sizeof(process_info));
 
-    const std::string command_line = windows_process_command_line(command, shell, login);
+    const bool explicit_application =
+        remote_exec_win32::needs_explicit_exec_application(GetVersion());
+    const auto application = explicit_application
+                                 ? remote_exec_win32::explicit_exec_application(shell)
+                                 : remote_exec_win32::NativeString();
+    const auto launch_shell = explicit_application
+                                  ? remote_exec_win32::utf8_from_native(application, "exec shell")
+                                  : shell;
+    const std::string command_line = windows_process_command_line(command, launch_shell, login);
     remote_exec_win32::NativeString native_command_line =
         remote_exec_win32::native_from_utf8(command_line, "CreateProcess");
     std::vector<remote_exec_win32::NativeChar> mutable_command_line(
@@ -1301,7 +1243,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
         native_environment_block(platform::should_set_chere_invoking(shell, windows_posix_root));
 
     const BOOL created = remote_exec_win32::create_process_native(
-        nullptr,
+        explicit_application ? application.c_str() : nullptr,
         &mutable_command_line[0],
         nullptr,
         nullptr,
@@ -1312,6 +1254,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
         &startup_info,
         &process_info
     );
+    const DWORD create_error = created ? ERROR_SUCCESS : GetLastError();
 
     stdin_pipe.read_end.reset();
     stdout_pipe.write_end.reset();
@@ -1320,7 +1263,11 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
 
     if (created == 0) {
         throw std::runtime_error(
-            last_error_message(remote_exec_win32::native_api_name("CreateProcess").c_str())
+            "launching exec shell `" + launch_shell + "` in `" + workdir + "`: "
+            + error_message_from_code(
+                remote_exec_win32::native_api_name("CreateProcess").c_str(),
+                create_error
+            )
         );
     }
 

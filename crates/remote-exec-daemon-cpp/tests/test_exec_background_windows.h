@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "platform/path_utils.h"
+#include "platform/win32_process_launch.h"
 #include "platform/win32_scoped.h"
 #include "test_assert.h"
 #include "test_commands.h"
@@ -58,8 +59,11 @@ inline int root(const char* pid_file, int code) {
     startup.hStdOutput = GetStdHandle(STD_OUTPUT_HANDLE);
     startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
     PROCESS_INFORMATION spawned = {};
+    const auto application =
+        remote_exec_win32::native_from_utf8(executable.string(), "background fixture");
     if (!remote_exec_win32::create_process_native(
-            nullptr,
+            remote_exec_win32::needs_explicit_exec_application(GetVersion()) ? application.c_str()
+                                                                             : nullptr,
             mutable_command.data(),
             nullptr,
             nullptr,

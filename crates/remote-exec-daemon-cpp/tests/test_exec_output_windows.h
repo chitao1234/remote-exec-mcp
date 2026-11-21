@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdio>
 #include <string>
 
 #include "exec/process_session.h"
 #include "platform/deadline.h"
 #include "platform/win32_native_string.h"
+#include "platform/win32_process_launch.h"
 #include "test_assert.h"
 #include "test_commands.h"
 
@@ -40,15 +42,60 @@ inline int emit_windows_exec_output() {
     return 17;
 }
 
-inline void test_windows_external_process_output() {
+inline void test_windows_exec_application_selection() {
+    using remote_exec_win32::needs_explicit_exec_application;
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
+    TEST_ASSERT(needs_explicit_exec_application(0x01ff0a03U));
+#else
+    TEST_ASSERT(!needs_explicit_exec_application(0x01ff0a03U));
+#endif
+    TEST_ASSERT(!needs_explicit_exec_application(0x00003203U)); // NT 3.50
+    TEST_ASSERT(!needs_explicit_exec_application(0x00003303U)); // NT 3.51
+    TEST_ASSERT(!needs_explicit_exec_application(0x00000004U)); // NT 4
+    TEST_ASSERT(!needs_explicit_exec_application(0x00000105U)); // XP
+    TEST_ASSERT(!needs_explicit_exec_application(0x80000a03U)); // Not NT
+
+    const auto full = remote_exec_win32::explicit_exec_application("cmd.exe");
+    TEST_ASSERT(full == remote_exec_win32::explicit_exec_application("cmd"));
+    TEST_ASSERT(
+        full
+        == remote_exec_win32::explicit_exec_application(
+            remote_exec_win32::utf8_from_native(full, "test shell")
+        )
+    );
+    const auto relative = remote_exec_win32::explicit_exec_application(".\\shell space\\cmd");
+    const auto relative_text = remote_exec_win32::utf8_from_native(relative, "test shell");
+    TEST_ASSERT(relative_text.find("shell space\\cmd.exe") != std::string::npos);
+    TEST_ASSERT(relative_text.size() > std::string(".\\shell space\\cmd.exe").size());
+    bool failed = false;
+    try {
+        (void)remote_exec_win32::explicit_exec_application("remote-exec-absent-shell-test.exe");
+    } catch (const std::exception& error) {
+        const std::string message = error.what();
+        failed = message.find("SearchPath") != std::string::npos
+                 && message.find("remote-exec-absent-shell-test.exe") != std::string::npos;
+    }
+    TEST_ASSERT(failed);
+}
+
+inline void test_windows_external_process_output_for_shell(
+    const std::string& shell,
+    bool redirected = false
+) {
     // The creation flag fix applies to NT. Win9x keeps its existing backend.
     if ((GetVersion() & 0x80000000UL) != 0U)
         return;
     const auto executable = test_commands::executable_path();
+    test_fs::path root;
+    std::string command = test_commands::quote_shell_path(executable) + " --emit-exec-output";
+    if (redirected) {
+        root = test_fs::unique_test_root("cpp-output-redirect");
+        command += " >" + test_commands::quote_shell_path(root / "stdout.txt") + " 2>&1";
+    }
     const auto process = ProcessSession::launch(
-        test_commands::quote_shell_path(executable) + " --emit-exec-output",
+        command,
         executable.parent_path().string(),
-        "cmd.exe",
+        shell,
         "",
         false,
         false,
@@ -70,6 +117,12 @@ inline void test_windows_external_process_output() {
     process->wait_for_exit(&code, &signal);
     TEST_ASSERT(code == 17);
     TEST_ASSERT(signal == 0);
+    if (redirected) {
+        TEST_ASSERT(output.empty());
+        output = test_fs::read_file_bytes(root / "stdout.txt");
+        output.erase(std::remove(output.begin(), output.end(), '\r'), output.end());
+        test_fs::remove_all(root);
+    }
     const char* markers[] = {
         "raw-external-stdout\n",
         "raw-external-stderr\n",
@@ -81,4 +134,19 @@ inline void test_windows_external_process_output() {
         TEST_ASSERT(first != std::string::npos);
         TEST_ASSERT(output.find(marker, first + 1U) == std::string::npos);
     }
+}
+
+inline void test_windows_external_process_output() {
+    if ((GetVersion() & 0x80000000UL) != 0U)
+        return;
+    test_windows_exec_application_selection();
+    test_windows_external_process_output_for_shell("cmd.exe");
+    test_windows_external_process_output_for_shell("cmd");
+    test_windows_external_process_output_for_shell(
+        remote_exec_win32::utf8_from_native(
+            remote_exec_win32::explicit_exec_application("cmd.exe"),
+            "test shell"
+        )
+    );
+    test_windows_external_process_output_for_shell("cmd.exe", true);
 }

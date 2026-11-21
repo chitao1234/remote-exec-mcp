@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "exec/process_session.h"
+#include "platform/win32_pipe_reader.h"
 #include "platform/win32_scoped.h"
 #include "test_commands.h"
 
@@ -16,9 +17,96 @@ inline int run_windows_output_cancel_worker() {
     return 0;
 }
 
+inline void test_windows_native_pipe_cancel() {
+    using remote_exec_win32::CancellablePipeReader;
+    auto cancellation = remote_exec_win32::PipeCancellation::available();
+    if (!cancellation.cancel_native)
+        return;                       // Win9x has no native NT I/O backend.
+    cancellation.cancel_io = nullptr; // Exercise the NT31 path on newer hosts too.
+    for (unsigned variant = 0U; variant < 3U; ++variant) {
+        const std::string name = "\\\\.\\pipe\\remote-exec-cancel-"
+                                 + std::to_string(GetCurrentProcessId()) + "-"
+                                 + std::to_string(variant);
+        UniqueHandle pipe(CreateNamedPipeA(
+            name.c_str(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_WAIT,
+            1U,
+            4096U,
+            4096U,
+            0U,
+            nullptr
+        ));
+        TEST_ASSERT(pipe.valid());
+        UniqueHandle writer(CreateFileA(
+            name.c_str(),
+            GENERIC_WRITE,
+            0U,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        ));
+        TEST_ASSERT(writer.valid());
+        const BOOL connected = ConnectNamedPipe(pipe.get(), nullptr);
+        TEST_ASSERT(connected || GetLastError() == ERROR_PIPE_CONNECTED);
+        CancellablePipeReader reader(cancellation);
+        if (variant == 0U) {
+            // Cancellation is signaled by a different thread, but the thread
+            // which submitted ReadFile must execute native cancellation.
+            std::promise<void> submitted;
+            std::promise<std::string> done;
+            auto ready = submitted.get_future();
+            auto result = done.get_future();
+            std::thread worker([&]() {
+                try {
+                    bool eof = false;
+                    TEST_ASSERT(reader.read(pipe.get(), 0U, &eof).empty());
+                    TEST_ASSERT(!eof);
+                    submitted.set_value();
+                    auto bytes = reader.read(pipe.get(), INFINITE, &eof);
+                    TEST_ASSERT(!eof);
+                    done.set_value(std::move(bytes));
+                } catch (...) {
+                    done.set_exception(std::current_exception());
+                }
+            });
+            TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            reader.cancel();
+            TEST_ASSERT(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            TEST_ASSERT(result.get().empty());
+            worker.join();
+            // The writer remained open throughout cancellation; no process
+            // termination or pipe EOF was needed to release the actual read.
+            DWORD available = 0U;
+            TEST_ASSERT(PeekNamedPipe(pipe.get(), nullptr, 0U, nullptr, &available, nullptr));
+        } else if (variant == 1U) {
+            bool eof = false;
+            TEST_ASSERT(reader.read(pipe.get(), 0U, &eof).empty());
+            const char data[] = "completed-before-cancel";
+            DWORD written = 0U;
+            TEST_ASSERT(WriteFile(writer.get(), data, sizeof(data) - 1U, &written, nullptr));
+            TEST_ASSERT(written == sizeof(data) - 1U);
+            TEST_ASSERT(
+                WaitForSingleObject(reader.completion_event_for_test(), 3000U) == WAIT_OBJECT_0
+            );
+            reader.cancel();
+            TEST_ASSERT(reader.read(pipe.get(), INFINITE, &eof) == data);
+            TEST_ASSERT(!eof);
+        } else {
+            reader.cancel();
+            bool eof = false;
+            TEST_ASSERT(reader.read(pipe.get(), INFINITE, &eof).empty());
+            TEST_ASSERT(!eof);
+        }
+        reader.finish(pipe.get());
+    }
+}
+
 // Exercise the physical reader, independently of process termination or EOF.
 // The command is bounded even when an assertion aborts the test process.
-void test_windows_output_reader_cancel() {
+inline void test_windows_output_reader_cancel() {
+    test_windows_native_pipe_cancel();
     const auto root = test_fs::unique_test_root("cpp-output-cancel");
     test_fs::create_directories(root);
     for (unsigned variant = 0U; variant < 3U; ++variant) {
