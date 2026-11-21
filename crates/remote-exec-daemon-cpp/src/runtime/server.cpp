@@ -13,7 +13,7 @@
 #include "runtime/reactor_server.h"
 #include "runtime/server.h"
 
-#include "shutdown_wait.h"
+#include "runtime/shutdown_wait.h"
 
 static void write_test_bound_addr_file(const DaemonConfig& config, unsigned short bound_port) {
     if (config.test_bound_addr_file.empty()) {

@@ -5,8 +5,17 @@
 #include <stdexcept>
 #include <thread>
 
-#include "runtime/console_shutdown.h"
+#include <windows.h>
+
+#include "runtime/shutdown_wait.h"
 #include "test_assert.h"
+
+namespace console_shutdown_testing {
+
+BOOL dispatch(DWORD event);
+DWORD wait_for_request(DWORD timeout_ms);
+
+} // namespace console_shutdown_testing
 
 inline void test_console_shutdown_waits_for_cleanup() {
     const DWORD events[] =
@@ -18,12 +27,9 @@ inline void test_console_shutdown_waits_for_cleanup() {
         bool cleaned_up = false;
         bool unwound = false;
         try {
-            console_shutdown_detail::Registration registration;
-            TEST_ASSERT(console_shutdown_detail::handle(0xffffffffUL) == FALSE);
-            TEST_ASSERT(
-                WaitForSingleObject(console_shutdown_detail::state().requested.get(), 0U)
-                == WAIT_TIMEOUT
-            );
+            ShutdownWait shutdown;
+            TEST_ASSERT(console_shutdown_testing::dispatch(0xffffffffUL) == FALSE);
+            TEST_ASSERT(console_shutdown_testing::wait_for_request(0U) == WAIT_TIMEOUT);
             struct Resource {
                 std::future<BOOL>& completed;
                 bool& cleaned_up;
@@ -38,12 +44,9 @@ inline void test_console_shutdown_waits_for_cleanup() {
             // Calling the real callback tests every event without sending an
             // actual console-close/logoff signal that would terminate the test.
             callback = std::thread([&result, event]() {
-                result.set_value(console_shutdown_detail::handle(event));
+                result.set_value(console_shutdown_testing::dispatch(event));
             });
-            TEST_ASSERT(
-                WaitForSingleObject(console_shutdown_detail::state().requested.get(), 3000U)
-                == WAIT_OBJECT_0
-            );
+            TEST_ASSERT(console_shutdown_testing::wait_for_request(3000U) == WAIT_OBJECT_0);
             TEST_ASSERT(
                 completed.wait_for(std::chrono::milliseconds(25)) == std::future_status::timeout
             );
@@ -60,10 +63,11 @@ inline void test_console_shutdown_waits_for_cleanup() {
         callback.join();
         // A callback already dispatched when unregister runs may still enter
         // afterward. Its event handles remain valid and completion stays set.
-        TEST_ASSERT(console_shutdown_detail::handle(event) == TRUE);
+        TEST_ASSERT(console_shutdown_testing::dispatch(event) == TRUE);
     }
 
-    console_shutdown_detail::Registration registration;
-    console_shutdown_detail::wake();
-    TEST_ASSERT(console_shutdown_detail::wait());
+    ShutdownWait shutdown;
+    shutdown.wake();
+    TEST_ASSERT(console_shutdown_testing::wait_for_request(0U) == WAIT_OBJECT_0);
+    shutdown.wait();
 }

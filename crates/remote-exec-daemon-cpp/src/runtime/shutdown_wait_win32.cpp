@@ -1,4 +1,4 @@
-#include "shutdown_wait.h"
+#include "runtime/shutdown_wait.h"
 
 #include <stdexcept>
 #include <string>
@@ -87,3 +87,17 @@ void ShutdownWait::wait() {
 void ShutdownWait::wake() {
     SetEvent(state().requested.get());
 }
+
+#ifdef REMOTE_EXEC_CPP_TESTING
+namespace console_shutdown_testing {
+
+BOOL dispatch(DWORD event) {
+    return handle(event);
+}
+
+DWORD wait_for_request(DWORD timeout_ms) {
+    return WaitForSingleObject(state().requested.get(), timeout_ms);
+}
+
+} // namespace console_shutdown_testing
+#endif
