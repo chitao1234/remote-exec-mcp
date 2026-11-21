@@ -636,11 +636,12 @@ void transfer_entry(
     transfer_stream::ImportWriter& writer,
     remote_exec::wire::EntryKind kind,
     const std::string& relative,
-    const std::string& data = std::string()
+    const std::string& data = std::string(),
+    bool map_name = true
 ) {
     remote_exec::wire::EntryStart entry;
     entry.kind = kind;
-    entry.rel_path = relative;
+    entry.rel_path = map_name ? test_fs::name_string(relative) : relative;
     entry.size = data.size();
     writer.begin_entry(entry);
     if (!data.empty())
@@ -1038,9 +1039,13 @@ remote_exec::wire::TransferComplete copy_streamed_tree(
         TEST_ASSERT(error.empty());
         switch (step.kind) {
         case transfer_stream::ExportStep::RootStart:
-            writer.begin_root(step.root_start.root_index, step.root_start.name);
+            writer.begin_root(
+                step.root_start.root_index,
+                test_fs::name_string(step.root_start.name)
+            );
             break;
         case transfer_stream::ExportStep::EntryStart:
+            step.entry_start.rel_path = test_fs::name_string(step.entry_start.rel_path);
             writer.begin_entry(step.entry_start);
             break;
         case transfer_stream::ExportStep::Data:
@@ -1073,7 +1078,7 @@ void run_transfer_content_and_completion_cases() {
          {"a\\b", "name:stream", "trailing.", "NUL", "COM1.txt", "has?wildcard"}) {
         bool rejected = false;
         try {
-            transfer_entry(writer, remote_exec::wire::EntryKind::File, name, "data");
+            transfer_entry(writer, remote_exec::wire::EntryKind::File, name, "data", false);
         } catch (const TransferFailure& failure) {
             rejected = failure.code == TransferRpcCode::DestinationUnsupported;
         }
@@ -1168,7 +1173,7 @@ void run_transfer_content_and_completion_cases() {
     TEST_ASSERT(fs::read_file_bytes(root / "native-copy" / "directory\\" / "child") == "child");
     auto incoming = transfer_destination(root / "native-multiple");
     incoming.mode = remote_exec::wire::TransferMode::IntoDirectory;
-    incoming.roots[0].name = "a\\b";
+    incoming.roots[0].name = fs::name_string("a\\b");
     incoming.roots[0].kind = remote_exec::wire::RootKind::File;
     const auto placement = transfer_stream::prepare_import(config, paths, incoming);
     transfer_stream::ImportWriter named_root(placement);
@@ -1279,7 +1284,13 @@ void run_transfer_local_limit_cases() {
     long_writer.begin_root(0U, long_plan.accept.root_plan[0]);
     bool path_limited = false;
     try {
-        transfer_entry(long_writer, remote_exec::wire::EntryKind::File, "123456789");
+        transfer_entry(
+            long_writer,
+            remote_exec::wire::EntryKind::File,
+            "123456789",
+            std::string(),
+            false
+        );
     } catch (const TransferFailure& failure) {
         path_limited = failure.code == TransferRpcCode::LimitExceeded;
     }

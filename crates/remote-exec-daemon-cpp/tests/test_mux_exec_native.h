@@ -109,7 +109,8 @@ inline void test_exec_native_lifecycle_over_mux() {
                 if (tty && !process_session_supports_pty())
                     continue;
                 const int code = variant == 2U ? 259 : 17;
-                const auto name = "background-" + std::to_string(variant) + ".pids";
+                const auto name =
+                    test_fs::name_string("background-" + std::to_string(variant) + ".pids");
                 start.cmd = "--exec-background-root " + name + " " + std::to_string(code);
                 if (variant == 2U) {
                     start.shell.has = true;

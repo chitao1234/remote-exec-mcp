@@ -51,7 +51,7 @@ inline void test_exec_shutdown_discards_unadopted_start() {
         const auto broker = std::make_shared<MuxBrokerOwner>("owner");
         remote_exec::wire::ExecStartRequest request;
 #ifndef _WIN32
-        request.cmd = "printf '%s' $$ > child.pid; exec sleep 30";
+        request.cmd = "printf '%s' $$ > " + test_fs::name_string("child.pid") + "; exec sleep 30";
 #else
         request.cmd = test_commands::delay_command(30000U);
 #endif
@@ -141,7 +141,7 @@ inline void test_exec_start_payload_ownership() {
         {
             PoolGate blocked(pool, 1U);
             remote_exec::wire::ExecStartRequest request;
-            request.cmd = "echo cancelled > queued-started.txt";
+            request.cmd = "echo cancelled > " + test_fs::name_string("queued-started.txt");
             auto open = remote_exec::wire::ExecOpen::start(std::move(request));
             const auto done = std::make_shared<std::promise<ExecRpcOutcome>>();
             auto ready = done->get_future();

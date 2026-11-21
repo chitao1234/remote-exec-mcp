@@ -78,7 +78,7 @@ inline int root(const char* pid_file, int code) {
     UniqueHandle process(spawned.hProcess), thread(spawned.hThread);
     std::ostringstream pids;
     pids << GetCurrentProcessId() << ' ' << spawned.dwProcessId << '\n';
-    const std::string pending = std::string(pid_file) + ".pending";
+    const std::string pending = std::string(pid_file) + ".tmp";
     test_fs::write_file_bytes(test_fs::path(pending), pids.str());
     if (!path_utils::rename_path(pending, pid_file))
         return 98;
