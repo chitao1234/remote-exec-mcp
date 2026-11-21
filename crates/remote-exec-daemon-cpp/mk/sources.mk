@@ -13,7 +13,9 @@ TRANSFER_SRCS = \
 	$(SOURCE_PREFIX)src/transfer/transfer_ops_fs.cpp \
 	$(SOURCE_PREFIX)src/transfer/transfer_glob.cpp
 
-TRANSFER_STREAM_SRCS = $(SOURCE_PREFIX)src/transfer/transfer_stream.cpp
+TRANSFER_STREAM_SRCS = \
+	$(SOURCE_PREFIX)src/transfer/transfer_stream.cpp \
+	$(SOURCE_PREFIX)src/transfer/transfer_paths.cpp
 
 POLICY_SRCS = \
 	$(SOURCE_PREFIX)src/policy/path_authority.cpp \
@@ -252,6 +254,7 @@ BASE_COMMON_SRCS_NO_MAIN = \
 
 POSIX_BASE_SRCS_NO_MAIN = \
 	$(BASE_COMMON_SRCS_NO_MAIN) \
+	$(SOURCE_PREFIX)src/transfer/transfer_paths_posix.cpp \
 	$(PATH_UTILS_POSIX_SRCS) \
 	$(SOURCE_PREFIX)src/runtime/shutdown_wait_posix.cpp \
 	$(SANDBOX_POSIX_SRCS) \
@@ -263,6 +266,7 @@ POSIX_BASE_SRCS_NO_MAIN = \
 
 WINDOWS_BASE_SRCS_NO_MAIN = \
 	$(BASE_COMMON_SRCS_NO_MAIN) \
+	$(SOURCE_PREFIX)src/transfer/transfer_paths_win32.cpp \
 	$(PATH_UTILS_WINDOWS_SRCS) \
 	$(SOURCE_PREFIX)src/runtime/shutdown_wait_win32.cpp \
 	$(SANDBOX_WINDOWS_SRCS) \
