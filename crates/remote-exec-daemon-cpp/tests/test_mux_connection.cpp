@@ -12,6 +12,7 @@
 #include <future>
 #include <iterator>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -19,14 +20,20 @@
 #ifndef _WIN32
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <signal.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
 #include "core/json_value.h"
+#include "core/state_lock.h"
 #include "core/stream.h"
 #include "exec/exec_service.h"
 #include "exec/transcript_store.h"
@@ -3473,6 +3480,146 @@ int run_mux_client(
     return 0;
 }
 
+std::string daemon_sibling_path(const char* test_program) {
+    const std::string executable = test_program == nullptr ? "" : test_program;
+    const std::string::size_type separator = executable.find_last_of('/');
+    if (separator == std::string::npos)
+        return "remote-exec-daemon-cpp";
+    return executable.substr(0U, separator + 1U) + "remote-exec-daemon-cpp";
+}
+
+bool read_bound_endpoint(const test_fs::path& path, std::string* endpoint) {
+    try {
+        const std::string contents = test_fs::read_file_bytes(path);
+        const std::string::size_type newline = contents.find('\n');
+        if (newline == std::string::npos || newline == 0U)
+            return false;
+        *endpoint = contents.substr(0U, newline);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+bool wait_for_child_exit(pid_t child, unsigned long timeout_ms, int* status) {
+    const std::uint64_t deadline = platform::monotonic_ms() + timeout_ms;
+    for (;;) {
+        const pid_t waited = ::waitpid(child, status, WNOHANG);
+        if (waited == child)
+            return true;
+        if (waited < 0 && errno != EINTR)
+            return false;
+        if (platform::monotonic_ms() >= deadline)
+            return false;
+        platform::sleep_ms(10UL);
+    }
+}
+
+void stop_child_for_cleanup(pid_t child) {
+    if (child <= 0)
+        return;
+    (void)::kill(child, SIGTERM);
+    int status = 0;
+    if (wait_for_child_exit(child, 3000UL, &status))
+        return;
+    (void)::kill(child, SIGKILL);
+    while (::waitpid(child, &status, 0) < 0 && errno == EINTR) {
+    }
+}
+
+void test_daemon_process_lifecycle(const char* test_program) {
+    const test_fs::path root = test_fs::unique_test_root("cpp-daemon-lifecycle");
+    test_fs::create_directories(root);
+    const test_fs::path state_dir = root / "state";
+    const test_fs::path config_path = root / "daemon.ini";
+    const test_fs::path bound_path = root / "bound.addr";
+    const auto quoted = [](const std::string& value) { return "\"" + value + "\""; };
+    const std::string config = "target = cpp-daemon-lifecycle\n"
+                               "daemon_id = 00000000-0000-4000-8000-0000000000c2\n"
+                               "listen_host = 127.0.0.1\n"
+                               "listen_port = 0\n"
+                               "test_bound_addr_file = "
+                               + quoted(bound_path.string()) + "\n"
+                               + "default_workdir = " + quoted(root.string()) + "\n"
+                               + "state_dir = " + quoted(state_dir.string()) + "\n";
+    test_fs::write_file_bytes(config_path, config);
+
+    const std::string daemon = daemon_sibling_path(test_program);
+    const pid_t child = ::fork();
+    TEST_ASSERT(child >= 0);
+    if (child == 0) {
+#ifdef __linux__
+        const pid_t parent = ::getppid();
+        if (::prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || ::getppid() != parent)
+            _exit(127);
+#endif
+        ::execl(daemon.c_str(), daemon.c_str(), config_path.string().c_str(), (char*)nullptr);
+        _exit(127);
+    }
+
+    pid_t daemon_pid = child;
+    int child_status = 0;
+    std::string endpoint;
+    bool ready = false;
+    const std::uint64_t startup_deadline = platform::monotonic_ms() + 10000U;
+    while (!ready && platform::monotonic_ms() < startup_deadline) {
+        const pid_t waited = ::waitpid(daemon_pid, &child_status, WNOHANG);
+        if (waited == daemon_pid) {
+            daemon_pid = -1;
+            break;
+        }
+        if (waited < 0 && errno != EINTR)
+            break;
+        ready = read_bound_endpoint(bound_path, &endpoint);
+        if (!ready)
+            platform::sleep_ms(10UL);
+    }
+    if (!ready) {
+        stop_child_for_cleanup(daemon_pid);
+        TEST_FAIL_MESSAGE("daemon did not publish its bound listener address");
+    }
+
+    const SOCKET client_fd = connect_mux_client(endpoint);
+    Connection client(Mode::Client);
+    reset_pending_events();
+    std::uint32_t control = 0U;
+    TEST_ASSERT(client.open_stream(&control));
+    pump(client, client_fd);
+    send_fixture(client, client_fd, control, MessageKind::Hello, hello_body("lifecycle-broker"));
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+    const remote_exec::wire::Welcome welcome = decode_welcome(body);
+    TEST_ASSERT(welcome.metadata.target == "cpp-daemon-lifecycle");
+    activate_candidate(client, client_fd, control, body);
+    native_ping(client, client_fd, 901U);
+    close_socket(client_fd);
+
+    bool lock_held = false;
+    try {
+        StateLock duplicate(state_dir.string());
+    } catch (const std::runtime_error& error) {
+        lock_held = std::string(error.what()).find("already in use") != std::string::npos;
+    }
+    TEST_ASSERT(lock_held);
+
+    TEST_ASSERT(::kill(daemon_pid, SIGTERM) == 0);
+    const bool exited = wait_for_child_exit(daemon_pid, 10000UL, &child_status);
+    if (!exited) {
+        stop_child_for_cleanup(daemon_pid);
+        TEST_FAIL_MESSAGE("daemon did not exit after SIGTERM");
+    }
+    daemon_pid = -1;
+    TEST_ASSERT(WIFEXITED(child_status));
+    TEST_ASSERT(WEXITSTATUS(child_status) == 0);
+
+    {
+        StateLock reacquired(state_dir.string());
+    }
+    test_fs::remove_all(root);
+}
+
 #endif
 
 } // namespace
@@ -4612,5 +4759,8 @@ int main(int argc, char** argv) {
 #endif
     test_forward_quota_details_over_mux();
     test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux();
+#ifndef _WIN32
+    test_daemon_process_lifecycle(argv[0]);
+#endif
     return 0;
 }

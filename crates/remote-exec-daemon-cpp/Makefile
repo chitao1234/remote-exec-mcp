@@ -305,6 +305,8 @@ ${HOST_${test}_TEST_TARGET}: ${HOST_${test}}
 	${TEST_LOG_ENV} ${HOST_${test}} ${HOST_${test}_ARGS}
 .endfor
 
+test-host-mux-connection: ${POSIX_TARGET}
+
 # Public binary paths are shared by the cached provider object directories.
 # Compare link inputs on each invocation; preserve the stamp when unchanged.
 ${POSIX_TARGET}.link-config: ${POSIX_LINK_CONFIG_SCRIPT} force-posix-link-config

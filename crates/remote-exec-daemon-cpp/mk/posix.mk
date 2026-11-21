@@ -155,6 +155,8 @@ $(HOST_TEST_OBJ_DIR)/%.o: $(MAKEFILE_DIR)%.cpp $(POSIX_CONFIG_HEADER) | $(BUILD_
 # newlines from a foreach whose body contains multiple separate eval calls.
 $(foreach test,$(HOST_POSIX_TESTS),$(eval $(call register_host_test,$(test))))
 
+$(HOST_MUX_CONNECTION_TEST_TARGET): $(POSIX_TARGET)
+
 test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_RUNNER)
 	mkdir -p $(POSIX_TEST_BUNDLE_DIR)/config $(POSIX_TEST_BUNDLE_DIR)/tests/wire-fixtures
 	cp $(POSIX_TARGET) $(POSIX_APPLY_PATCH_TARGET) $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_DIR)/
