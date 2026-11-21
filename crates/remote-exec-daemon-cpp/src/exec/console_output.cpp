@@ -23,7 +23,7 @@ namespace {
 
 void log_console_decode_fallback_once(
     const char* fallback,
-    const std::exception& ex,
+    const std::exception_ptr& failure,
     bool ansi_fallback
 ) {
     static std::atomic<bool> logged_oem_to_ansi(false);
@@ -36,7 +36,7 @@ void log_console_decode_fallback_once(
         LOG_WARN,
         "console_output",
         std::string("console output decode failed; falling back to ") + fallback + ": "
-            + exception_message(std::current_exception())
+            + exception_message(failure)
     );
 }
 
@@ -180,12 +180,16 @@ std::string decode_console_output_with_code_pages(
 
     try {
         return utf8_from_code_page(primary_code_page, raw);
-    } catch (const std::exception& ex) {
-        log_console_decode_fallback_once("ANSI code page", ex, true);
+    } catch (const std::exception&) {
+        log_console_decode_fallback_once("ANSI code page", std::current_exception(), true);
         try {
             return utf8_from_code_page(fallback_code_page, raw);
-        } catch (const std::exception& fallback_ex) {
-            log_console_decode_fallback_once("UTF-8 replacement decoding", fallback_ex, false);
+        } catch (const std::exception&) {
+            log_console_decode_fallback_once(
+                "UTF-8 replacement decoding",
+                std::current_exception(),
+                false
+            );
             raw += *carry;
             carry->clear();
             return utf8_stream_decode::decode_utf8_stream_chunk(carry, raw, flush);
