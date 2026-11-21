@@ -246,6 +246,7 @@ BASE_COMMON_SRCS_NO_MAIN = \
 
 POSIX_BASE_SRCS_NO_MAIN = \
 	$(BASE_COMMON_SRCS_NO_MAIN) \
+	$(SOURCE_PREFIX)src/runtime/shutdown_wait_posix.cpp \
 	$(SANDBOX_POSIX_SRCS) \
 	$(SOURCE_PREFIX)src/exec/exec_output_posix.cpp \
 	$(SHELL_POLICY_POSIX_SRCS) \
@@ -255,6 +256,7 @@ POSIX_BASE_SRCS_NO_MAIN = \
 
 WINDOWS_BASE_SRCS_NO_MAIN = \
 	$(BASE_COMMON_SRCS_NO_MAIN) \
+	$(SOURCE_PREFIX)src/runtime/shutdown_wait_win32.cpp \
 	$(SANDBOX_WINDOWS_SRCS) \
 	$(SOURCE_PREFIX)src/exec/exec_output_win32.cpp \
 	$(SHELL_POLICY_WINDOWS_SRCS) \
