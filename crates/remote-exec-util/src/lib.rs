@@ -6,6 +6,17 @@ pub mod reconnect_log;
 pub mod shutdown;
 pub mod toml_config;
 
+/// Preserve the payload at an existing task's unwind boundary.
+pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(message) = payload.downcast_ref::<String>() {
+        message
+    } else if let Some(message) = payload.downcast_ref::<&str>() {
+        message
+    } else {
+        "unknown panic payload"
+    }
+}
+
 pub fn init_compact_stderr_logging(log_env: &str, default_filter: &str) {
     let env_filter = EnvFilter::try_from_env(log_env)
         .or_else(|_| EnvFilter::try_from_default_env())

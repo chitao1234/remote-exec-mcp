@@ -1,3 +1,4 @@
+use anyhow::Context;
 #[cfg(feature = "winpty")]
 use std::collections::BTreeMap;
 #[cfg(feature = "winpty")]
@@ -91,7 +92,7 @@ fn spawn_compiled_winpty_session(
 ) -> anyhow::Result<LiveSession> {
     let replay = replay_root
         .open()
-        .map_err(|error| anyhow::anyhow!("failed to open exec replay log: {error}"))?;
+        .context("failed to open exec replay log")?;
     let spawned =
         super::super::winpty::spawn_winpty(cmd, cwd, winpty_environment_block(environment))?;
     let session = new_winpty_live_session(
@@ -120,8 +121,8 @@ fn spawn_compiled_winpty_session(
 }
 
 fn collect_pty_diagnostics() -> PtyDiagnostics {
-    let portable_pty_probe = portable_pty_probe().map_err(|err| err.to_string());
-    let winpty_probe = compiled_winpty_probe().map_err(|err| err.to_string());
+    let portable_pty_probe = portable_pty_probe().map_err(|err| format!("{err:#}"));
+    let winpty_probe = compiled_winpty_probe().map_err(|err| format!("{err:#}"));
     let selected_backend = if portable_pty_probe.is_ok() {
         Some(PtyBackend::PortablePty)
     } else if winpty_probe.is_ok() {
@@ -301,7 +302,9 @@ async fn summarize_windows_backend_session(
         tokio::time::sleep(super::super::timing::EXEC_POLL_INTERVAL).await;
     }
 
-    let _ = session.terminate().await;
+    if let Err(error) = session.terminate().await {
+        tracing::warn!(error = %format!("{error:#}"), backend = backend.debug_name(), "failed to stop timed out exec backend smoke test");
+    }
     let timeout_ms = super::super::timing::WINDOWS_BACKEND_SMOKE_TIMEOUT.as_millis();
     format!(
         "{} smoke test: still running after {timeout_ms}ms; output={}",

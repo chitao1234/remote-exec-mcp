@@ -147,6 +147,26 @@ pub struct ExecInput {
     started: bool,
 }
 
+fn input_write_error(error: std::io::Error, queued: bool) -> HostRpcError {
+    let code = match error.kind() {
+        std::io::ErrorKind::TimedOut if queued => RpcErrorCode::ExecSessionLockTimeout,
+        std::io::ErrorKind::TimedOut => RpcErrorCode::StdinWriteTimeout,
+        std::io::ErrorKind::Interrupted => RpcErrorCode::RequestTimeout,
+        std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::WriteZero
+        | std::io::ErrorKind::NotConnected
+        | std::io::ErrorKind::ConnectionReset => RpcErrorCode::StdinClosed,
+        _ => RpcErrorCode::Internal,
+    };
+    let message = format!("writing exec stdin failed: {:#}", anyhow::Error::new(error));
+    if code == RpcErrorCode::Internal {
+        tracing::error!(%message, "native stdin write failed");
+        HostRpcError::internal(code, message).with_operation("exec_write")
+    } else {
+        logged_bad_request(code, message).with_operation("exec_write")
+    }
+}
+
 impl ExecInput {
     fn pending_input(&self) -> bool {
         self.received != self.expected || !self.carry.is_empty()
@@ -253,37 +273,34 @@ impl ExecInput {
         let result = tokio::select! {
             biased;
             _ = self.request.cancelled() => {
-                let _ = self.output.stop_process().await;
+                self.stop_after_input_failure().await;
                 let _ = writing.await;
-                Err(anyhow::anyhow!("session input was cancelled"))
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "session input was cancelled"))
             },
             _ = self.connection.cancelled() => {
-                let _ = self.output.stop_process().await;
+                self.stop_after_input_failure().await;
                 let _ = writing.await;
-                Err(anyhow::anyhow!("connection lease has ended"))
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "connection lease has ended"))
             },
             _ = self.owner.expired() => {
-                let _ = self.output.stop_process().await;
+                self.stop_after_input_failure().await;
                 let _ = writing.await;
-                Err(anyhow::anyhow!("broker resource owner has expired"))
+                Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "broker resource owner has expired"))
             },
             result = &mut writing => result,
         };
-        result.map_err(|error| {
-            logged_bad_request(
-                if error.to_string().contains("timed out") {
-                    RpcErrorCode::StdinWriteTimeout
-                } else {
-                    RpcErrorCode::RequestTimeout
-                },
-                error.to_string(),
-            )
-        })
+        result.map_err(|error| input_write_error(error, false))
+    }
+
+    async fn stop_after_input_failure(&self) {
+        if let Err(error) = self.output.stop_process().await {
+            tracing::error!(error = %format!("{error:#}"), "failed to stop exec after stdin interruption");
+        }
     }
 
     pub async fn abort(self) {
         if self.started {
-            let _ = self.output.stop_process().await;
+            self.stop_after_input_failure().await;
         }
     }
 
@@ -416,9 +433,7 @@ pub async fn prepare_exec_input(
         let serial = writer
             .acquire(deadline, &input.output)
             .await
-            .map_err(|error| {
-                logged_bad_request(RpcErrorCode::ExecSessionLockTimeout, error.to_string())
-            })?;
+            .map_err(|error| input_write_error(error, true))?;
         let _source = prepare_exec_write_session(
             &state.sessions,
             &metadata,
@@ -680,6 +695,46 @@ fn log_exec_start_request(state: &Arc<AppState>, req: &ExecStartRequest) {
 mod tests {
     use super::*;
     use std::task::Poll;
+
+    #[test]
+    fn stdin_error_codes_follow_typed_causes_instead_of_messages() {
+        for (error, queued, code) in [
+            (
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "deadline reached"),
+                false,
+                RpcErrorCode::StdinWriteTimeout,
+            ),
+            (
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "no text matching"),
+                true,
+                RpcErrorCode::ExecSessionLockTimeout,
+            ),
+            (
+                std::io::Error::new(std::io::ErrorKind::BrokenPipe, "closed endpoint"),
+                false,
+                RpcErrorCode::StdinClosed,
+            ),
+            (
+                std::io::Error::new(std::io::ErrorKind::Interrupted, "owner cancelled"),
+                false,
+                RpcErrorCode::RequestTimeout,
+            ),
+            (
+                std::io::Error::other("unrelated native detail contains timed out"),
+                false,
+                RpcErrorCode::Internal,
+            ),
+            (
+                std::io::Error::from_raw_os_error(nix::libc::EIO),
+                false,
+                RpcErrorCode::Internal,
+            ),
+        ] {
+            let result = input_write_error(error, queued);
+            assert_eq!(result.code.as_str(), code.wire_value());
+            assert_eq!(result.operation.as_deref(), Some("exec_write"));
+        }
+    }
 
     #[tokio::test]
     async fn queued_control_rechecks_owner_connection_and_request_before_resize() {

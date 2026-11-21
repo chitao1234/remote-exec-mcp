@@ -32,7 +32,7 @@ pub(super) fn new_live_session(
     tty: bool,
     child: SessionChild,
     writer: SessionWriter,
-    receiver: Receiver<String>,
+    receiver: Receiver<super::output_pump::CaptureResult>,
     replay: ReplayLog,
 ) -> anyhow::Result<LiveSession> {
     new_live_session_with_terminal_output_state(
@@ -50,7 +50,7 @@ pub(super) fn new_winpty_live_session(
     tty: bool,
     child: SessionChild,
     writer: SessionWriter,
-    receiver: Receiver<String>,
+    receiver: Receiver<super::output_pump::CaptureResult>,
     replay: ReplayLog,
 ) -> anyhow::Result<LiveSession> {
     new_live_session_with_terminal_output_state(
@@ -67,7 +67,7 @@ fn new_live_session_with_terminal_output_state(
     tty: bool,
     child: SessionChild,
     writer: SessionWriter,
-    receiver: Receiver<String>,
+    receiver: Receiver<super::output_pump::CaptureResult>,
     replay: ReplayLog,
     terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
 ) -> anyhow::Result<LiveSession> {
@@ -170,7 +170,8 @@ impl LiveSession {
     }
 
     pub async fn has_exited(&mut self) -> anyhow::Result<bool> {
-        if let Some(exit) = self.output.exit_status() {
+        if let Some(exit) = self.output.exit_result() {
+            let exit = exit?;
             anyhow::ensure!(
                 exit != SessionExit::Unknown,
                 "the host could not collect the process exit status"
@@ -199,7 +200,10 @@ impl LiveSession {
         deadline: tokio::time::Instant,
     ) -> anyhow::Result<()> {
         let normalized = super::pty_filter::normalize_input(chars, self.tty);
-        self.writer.write(&normalized, deadline, &self.output).await
+        self.writer
+            .write(&normalized, deadline, &self.output)
+            .await
+            .map_err(Into::into)
     }
 
     pub async fn resize_pty(
@@ -239,7 +243,9 @@ impl Drop for LiveSession {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 if output.exit_status().is_none() {
-                    let _ = output.stop_process().await;
+                    if let Err(error) = output.stop_process().await {
+                        tracing::warn!(error = %format!("{error:#}"), "failed to stop unstored exec process");
+                    }
                 }
                 output.cancel_capture();
                 output.join_capture().await;

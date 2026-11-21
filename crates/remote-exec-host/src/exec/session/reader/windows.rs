@@ -247,6 +247,10 @@ impl OutputReader {
         ))
     }
 
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
     pub(crate) fn clone_pipe(&self) -> io::Result<File> {
         self.pipe.try_clone()
     }

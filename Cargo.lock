@@ -1916,6 +1916,7 @@ dependencies = [
  "chardetng",
  "encoding_rs",
  "fs2",
+ "futures-util",
  "gethostname",
  "globset",
  "image",

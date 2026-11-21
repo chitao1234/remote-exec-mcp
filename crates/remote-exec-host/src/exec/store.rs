@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex as TableMutex, MutexGuard};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use remote_exec_util::reconnect_log::ReconnectLog;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
@@ -534,6 +535,8 @@ impl SessionStore {
     }
 
     pub(crate) async fn complete_retirement(&self, victim: RetirementWork) {
+        let mut failures = ReconnectLog::new(1);
+        let mut retry_delay = Duration::from_millis(100);
         loop {
             let work = async {
                 if victim.receipt.done.is_cancelled() {
@@ -570,11 +573,33 @@ impl SessionStore {
             .await;
             match work {
                 Ok(()) => {
+                    let recovery = failures.connected(0);
+                    if recovery.recovered {
+                        tracing::info!(
+                            session_id = %victim.receipt.session_id(),
+                            unavailable_ms = recovery.unavailable_for.as_millis(),
+                            suppressed_attempts = recovery.suppressed_attempts,
+                            "exec source retirement recovered"
+                        );
+                    }
                     return;
                 }
                 Err(error) => {
-                    tracing::error!(%error, session_id = %victim.receipt.session_id(), "source capacity retirement failed; retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    let reason = format!("{error:#}");
+                    let report = failures.failed(0, reason.clone(), false);
+                    if report.visible {
+                        tracing::error!(
+                            error = %reason,
+                            session_id = %victim.receipt.session_id(),
+                            suppressed_attempts = report.suppressed_attempts,
+                            "exec source retirement failed; retrying"
+                        );
+                    }
+                    tokio::select! {
+                        _ = victim.receipt.wait() => continue,
+                        _ = tokio::time::sleep(retry_delay) => {},
+                    }
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
                 }
             }
         }

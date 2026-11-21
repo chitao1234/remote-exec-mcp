@@ -1,3 +1,4 @@
+use anyhow::Context;
 #[cfg(not(windows))]
 use std::io::Read;
 #[cfg(unix)]
@@ -36,7 +37,8 @@ use super::live::{LiveSession, new_live_session};
 use super::output_pump::spawn_capture_task;
 #[cfg(not(windows))]
 use super::output_pump::spawn_capture_worker;
-use super::output_pump::{CAPTURE_QUEUE_CHUNKS, CaptureWorker, SessionWriter};
+use super::output_pump::{CAPTURE_QUEUE_CHUNKS, CaptureResult, CaptureWorker, SessionWriter};
+use remote_exec_util::panic_message;
 
 #[cfg(any(unix, windows))]
 type CaptureReader = super::reader::OutputReader;
@@ -202,9 +204,7 @@ pub(crate) fn test_replay_log() -> ReplayLog {
 }
 
 fn open_replay(replay_root: &ReplayRoot) -> anyhow::Result<ReplayLog> {
-    replay_root
-        .open()
-        .map_err(|error| anyhow::anyhow!("failed to open exec replay log: {error}"))
+    replay_root.open().context("failed to open exec replay log")
 }
 
 #[cfg(windows)]
@@ -369,7 +369,7 @@ fn spawn_pipe(
 
 fn spawn_output_reader(
     reader: CaptureReader,
-    sender: Sender<String>,
+    sender: Sender<CaptureResult>,
 ) -> std::io::Result<CaptureWorker> {
     spawn_decoded_reader(reader, sender, PipeDecoder::new())
 }
@@ -377,7 +377,7 @@ fn spawn_output_reader(
 #[cfg(all(windows, feature = "winpty"))]
 pub(crate) fn spawn_utf8_output_reader(
     reader: CaptureReader,
-    sender: Sender<String>,
+    sender: Sender<CaptureResult>,
 ) -> std::io::Result<CaptureWorker> {
     spawn_decoded_reader(reader, sender, Utf8PipeDecoder::new())
 }
@@ -389,7 +389,7 @@ trait CaptureDecoder {
 
 fn spawn_decoded_reader<D>(
     mut reader: CaptureReader,
-    sender: Sender<String>,
+    sender: Sender<CaptureResult>,
     mut decoder: D,
 ) -> std::io::Result<CaptureWorker>
 where
@@ -397,54 +397,98 @@ where
 {
     #[cfg(windows)]
     return Ok(spawn_capture_task(async move {
-        // Allocate when the task first runs; the suspended future only owns the
-        // buffer handle. Its fixed allocation also stays stable during Windows
-        // OVERLAPPED reads and their cancellation completion.
-        let mut buffer = vec![0u8; PIPE_OUTPUT_READ_BUFFER_SIZE].into_boxed_slice();
-        loop {
-            let read = reader.read(&mut buffer).await;
-            let (chunk, eof) = match read {
-                Ok(0) | Err(_) => (decoder.finish(), true),
-                Ok(count) => (decoder.push(&buffer[..count]), false),
-            };
-            if let Some(chunk) = chunk {
-                if sender.send(chunk).await.is_err() {
-                    return;
+        use futures_util::FutureExt;
+        use std::panic::AssertUnwindSafe;
+        let result = AssertUnwindSafe(async {
+            // This allocation stays stable while the kernel owns OVERLAPPED I/O.
+            let mut buffer = vec![0u8; PIPE_OUTPUT_READ_BUFFER_SIZE].into_boxed_slice();
+            loop {
+                let (chunk, eof) = match reader.read(&mut buffer).await {
+                    Ok(0) => (decoder.finish(), true),
+                    Ok(count) => (decoder.push(&buffer[..count]), false),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::Interrupted
+                            && reader.is_cancelled() =>
+                    {
+                        (decoder.finish(), true)
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Some(chunk) = chunk {
+                    if sender.send(Ok(chunk)).await.is_err() {
+                        return Ok(());
+                    }
+                }
+                if eof {
+                    return Ok(());
                 }
             }
-            if eof {
-                return;
-            }
-        }
+        })
+        .catch_unwind()
+        .await;
+        let error = match result {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => capture_read_error(error),
+            Err(panic) => capture_reader_panic(panic.as_ref()),
+        };
+        let _ = sender.send(Err(error)).await;
     }));
     #[cfg(not(windows))]
     spawn_capture_worker("remote-exec-output-reader", move || {
-        let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
-        loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => {
-                    if let Some(chunk) = decoder.finish() {
-                        let _ = sender.blocking_send(chunk);
-                    }
-                    break;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_blocking_reader(&mut reader, &sender, &mut decoder)
+        }));
+        let error = match result {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => capture_read_error(error),
+            Err(panic) => capture_reader_panic(panic.as_ref()),
+        };
+        let _ = sender.blocking_send(Err(error));
+    })
+}
+
+fn capture_read_error(error: std::io::Error) -> crate::HostRpcError {
+    crate::HostRpcError::internal(
+        remote_exec_proto::rpc::RpcErrorCode::FileReadFailed,
+        format!("reading native exec output failed: {error}"),
+    )
+    .with_operation("exec_capture")
+}
+
+fn capture_reader_panic(panic: &(dyn std::any::Any + Send)) -> crate::HostRpcError {
+    crate::HostRpcError::internal(
+        remote_exec_proto::rpc::RpcErrorCode::Internal,
+        format!("exec output reader panicked: {}", panic_message(panic)),
+    )
+    .with_operation("exec_capture")
+}
+
+#[cfg(not(windows))]
+fn capture_blocking_reader<R: Read, D: CaptureDecoder>(
+    reader: &mut R,
+    sender: &Sender<CaptureResult>,
+    decoder: &mut D,
+) -> std::io::Result<()> {
+    let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                if let Some(chunk) = decoder.finish() {
+                    let _ = sender.blocking_send(Ok(chunk));
                 }
-                Ok(read) => {
-                    let Some(chunk) = decoder.push(&buffer[..read]) else {
-                        continue;
-                    };
-                    if sender.blocking_send(chunk).is_err() {
-                        break;
+                return Ok(());
+            }
+            Ok(read) => {
+                if let Some(chunk) = decoder.push(&buffer[..read]) {
+                    if sender.blocking_send(Ok(chunk)).is_err() {
+                        return Ok(());
                     }
-                }
-                Err(_) => {
-                    if let Some(chunk) = decoder.finish() {
-                        let _ = sender.blocking_send(chunk);
-                    }
-                    break;
                 }
             }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
-    })
+    }
 }
 
 #[cfg(not(windows))]
@@ -741,16 +785,63 @@ mod tests {
             let received = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
                 .await
                 .unwrap();
-            assert_eq!(received.as_deref(), Some(text));
+            assert_eq!(received.unwrap().unwrap(), text);
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
         wake.cancel();
         tokio::time::timeout(Duration::from_secs(2), worker.join())
             .await
+            .unwrap()
             .unwrap();
         assert!(receiver.recv().await.is_none());
         // EOF is deliberately unavailable until after the physical reader joined.
         drop(writer);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_reader_errors_and_panics_are_delivered_before_eof() {
+        use std::os::fd::OwnedFd;
+        use std::time::Duration;
+        let root = tempfile::tempdir().unwrap();
+        for panics in [false, true] {
+            let path = root.path().join(if panics { "panic" } else { "writeonly" });
+            std::fs::write(&path, b"visible").unwrap();
+            let file = if panics {
+                std::fs::File::open(&path).unwrap()
+            } else {
+                std::fs::OpenOptions::new().write(true).open(&path).unwrap()
+            };
+            let owned: OwnedFd = file.into();
+            let (reader, _wake) = super::super::reader::OutputReader::from_fd(owned).unwrap();
+            struct Decoder(bool);
+            impl super::CaptureDecoder for Decoder {
+                fn push(&mut self, _: &[u8]) -> Option<String> {
+                    assert!(!self.0, "reader decoder panic");
+                    None
+                }
+                fn finish(&mut self) -> Option<String> {
+                    None
+                }
+            }
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+            let mut worker = super::spawn_decoded_reader(reader, sender, Decoder(panics)).unwrap();
+            let failure = tokio::time::timeout(Duration::from_secs(2), receiver.recv())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(failure.operation.as_deref(), Some("exec_capture"));
+            if panics {
+                assert_eq!(failure.code.as_str(), "internal_error");
+                assert!(failure.message.contains("reader decoder panic"));
+            } else {
+                assert_eq!(failure.code.as_str(), "file_read_failed");
+                assert!(failure.message.contains("Bad file descriptor"));
+            }
+            assert!(receiver.recv().await.is_none());
+            worker.join().await.unwrap();
+        }
     }
 
     use super::{SpawnCommand, command_line_from_argv, quote_windows_argument};

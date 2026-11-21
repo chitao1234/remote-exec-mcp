@@ -23,7 +23,7 @@ pub fn ensure_resolved_sandbox_access(
 }
 
 pub fn internal_error(err: anyhow::Error) -> HostRpcError {
-    let message = err.to_string();
+    let message = format!("{err:#}");
     tracing::error!(error = %message, "daemon internal error");
     crate::error::internal(RpcErrorCode::Internal, message)
 }

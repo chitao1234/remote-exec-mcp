@@ -2,6 +2,10 @@
 //! Unix stop holds the same gate as waitpid until its last group signal, so a
 //! reaped PID can never become the target of a later Drop/stop operation.
 
+use futures_util::FutureExt;
+use remote_exec_util::panic_message;
+use std::panic::AssertUnwindSafe;
+
 use std::sync::{Arc, Mutex as StdMutex};
 #[cfg(unix)]
 use std::time::Duration;
@@ -9,12 +13,12 @@ use std::time::Duration;
 use tokio::sync::{Mutex, watch};
 
 use super::child::SessionChild;
-use super::output_pump::{CaptureWorker, SessionExit, spawn_capture_task};
+use super::output_pump::{CaptureWorker, ExitResult, SessionExit, spawn_capture_task};
 
 pub(super) struct SessionProcess {
     child: StdMutex<Option<SessionChild>>,
     gate: Mutex<()>,
-    exit: watch::Sender<Option<SessionExit>>,
+    exit: watch::Sender<Option<ExitResult>>,
     #[cfg(unix)]
     pid: nix::unistd::Pid,
     #[cfg(unix)]
@@ -25,6 +29,11 @@ pub(super) struct SessionProcess {
     handle: StdMutex<Option<std::os::windows::io::OwnedHandle>>,
     #[cfg(windows)]
     stop_targets: StdMutex<Option<Vec<std::os::windows::io::OwnedHandle>>>,
+}
+
+fn wait_error(message: impl Into<String>) -> crate::HostRpcError {
+    crate::HostRpcError::internal(remote_exec_proto::rpc::RpcErrorCode::Internal, message)
+        .with_operation("exec_wait")
 }
 
 impl SessionProcess {
@@ -74,28 +83,34 @@ impl SessionProcess {
         }
     }
 
-    pub(super) fn subscribe(&self) -> watch::Receiver<Option<SessionExit>> {
+    pub(super) fn subscribe(&self) -> watch::Receiver<Option<ExitResult>> {
         self.exit.subscribe()
     }
 
-    pub(super) fn result(&self) -> Option<SessionExit> {
-        *self.exit.borrow()
+    pub(super) fn result(&self) -> Option<ExitResult> {
+        self.exit.borrow().clone()
     }
 
     pub(super) fn observe(
         self: &Arc<Self>,
-        output: watch::Sender<Option<SessionExit>>,
+        output: watch::Sender<Option<ExitResult>>,
     ) -> CaptureWorker {
         let process = self.clone();
         spawn_capture_task(async move {
-            let result = process.wait_native().await;
-            process.exit.send_replace(Some(result));
+            let result = match AssertUnwindSafe(process.wait_native()).catch_unwind().await {
+                Ok(result) => result,
+                Err(panic) => Err(wait_error(format!(
+                    "native exec wait panicked: {}",
+                    panic_message(panic.as_ref())
+                ))),
+            };
+            process.exit.send_replace(Some(result.clone()));
             output.send_replace(Some(result));
         })
     }
 
     #[cfg(unix)]
-    async fn wait_native(&self) -> SessionExit {
+    async fn wait_native(&self) -> ExitResult {
         use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
         let mut changes = self
             .changes
@@ -107,33 +122,36 @@ impl SessionProcess {
             {
                 let _gate = self.gate.lock().await;
                 let result = match waitpid(self.pid, Some(WaitPidFlag::WNOHANG)) {
-                    Ok(WaitStatus::Exited(_, code)) => Some(SessionExit::Exited(code)),
+                    Ok(WaitStatus::Exited(_, code)) => Some(Ok(SessionExit::Exited(code))),
                     Ok(WaitStatus::Signaled(_, signal, _)) => {
-                        Some(SessionExit::Signaled(signal as i32))
+                        Some(Ok(SessionExit::Signaled(signal as i32)))
                     }
                     Ok(WaitStatus::StillAlive) => None,
                     Err(nix::errno::Errno::EINTR) => continue,
-                    Err(error) => {
-                        tracing::error!(%error, pid = self.pid.as_raw(), "collecting exec exit status failed");
-                        Some(SessionExit::Unknown)
-                    }
+                    Err(error) => Some(Err(wait_error(format!(
+                        "waitpid for exec pid {} failed: {error}",
+                        self.pid.as_raw()
+                    )))),
                     Ok(_) => None,
                 };
                 if let Some(result) = result {
                     // Publication and removal of signal rights share the gate.
-                    self.exit.send_replace(Some(result));
+                    self.exit.send_replace(Some(result.clone()));
                     return result;
                 }
             }
             if changes.recv().await.is_none() {
-                return SessionExit::Unknown;
+                return Err(wait_error(format!(
+                    "SIGCHLD stream ended while waiting for exec pid {}",
+                    self.pid.as_raw()
+                )));
             }
         }
     }
 
     #[cfg(windows)]
-    async fn wait_native(&self) -> SessionExit {
-        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+    async fn wait_native(&self) -> ExitResult {
+        use windows_sys::Win32::System::Threading::{GetExitCodeProcess, GetProcessId};
         let mut wait = self
             .wait
             .lock()
@@ -141,18 +159,21 @@ impl SessionProcess {
             .take()
             .expect("one native exit observer");
         (&mut wait).await;
+        let pid = unsafe { GetProcessId(wait.raw_handle()) };
         let mut code = 0;
         if unsafe { GetExitCodeProcess(wait.raw_handle(), &mut code) } == 0 {
-            tracing::error!(error = %std::io::Error::last_os_error(), "reading exec exit status failed");
-            SessionExit::Unknown
+            let cause = std::io::Error::last_os_error();
+            Err(wait_error(format!(
+                "GetExitCodeProcess for exec pid {pid} failed: {cause}"
+            )))
         } else {
-            SessionExit::Exited(code as i32)
+            Ok(SessionExit::Exited(code as i32))
         }
     }
 
     #[cfg(not(any(unix, windows)))]
-    async fn wait_native(&self) -> SessionExit {
-        SessionExit::Unknown
+    async fn wait_native(&self) -> ExitResult {
+        Err(wait_error("native process exit observation is unavailable"))
     }
 
     pub(super) async fn stop(self: &Arc<Self>) -> anyhow::Result<()> {
@@ -178,12 +199,20 @@ impl SessionProcess {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     if let Err(error) = killpg(self.pid, Signal::SIGKILL) {
                         if error != nix::errno::Errno::ESRCH {
-                            return Err(error.into());
+                            return Err(anyhow::Error::new(error).context(format!(
+                                "killpg(SIGKILL) for exec pid {}",
+                                self.pid.as_raw()
+                            )));
                         }
                     }
                 }
                 Err(nix::errno::Errno::ESRCH) => {}
-                Err(error) => return Err(error.into()),
+                Err(error) => {
+                    return Err(anyhow::Error::new(error).context(format!(
+                        "killpg(SIGTERM) for exec pid {}",
+                        self.pid.as_raw()
+                    )));
+                }
             }
         }
         #[cfg(windows)]
@@ -243,7 +272,7 @@ impl SessionProcess {
             })
             .await;
             if let Err(error) = closed.unwrap_or_else(|error| Err(error.into())) {
-                tracing::error!(%error, "closing exec native resources failed");
+                tracing::error!(error = %format!("{error:#}"), "closing exec native resources failed");
             }
         }
         #[cfg(not(windows))]
@@ -341,19 +370,30 @@ impl SessionProcess {
             if unsafe { TerminateProcess(raw, 1) } == 0 {
                 let error = std::io::Error::last_os_error();
                 if unsafe { WaitForSingleObject(raw, 0) } != WAIT_OBJECT_0 {
-                    failure = Some(error);
+                    let error = anyhow::Error::new(error)
+                        .context(format!("TerminateProcess for exec pid {} failed", unsafe {
+                            GetProcessId(raw)
+                        }));
+                    if failure.is_none() {
+                        failure = Some(error);
+                    } else {
+                        tracing::error!(error = %format!("{error:#}"), "secondary exec stop failure");
+                    }
                 }
             }
         }
         if let Some(error) = failure {
             *self.stop_targets.lock().unwrap_or_else(|p| p.into_inner()) = Some(targets);
-            return Err(error.into());
+            return Err(error);
         }
         for handle in &targets {
             if unsafe { WaitForSingleObject(handle.as_raw_handle(), INFINITE) } != WAIT_OBJECT_0 {
                 let error = std::io::Error::last_os_error();
+                let pid = unsafe { GetProcessId(handle.as_raw_handle()) };
                 *self.stop_targets.lock().unwrap_or_else(|p| p.into_inner()) = Some(targets);
-                return Err(error.into());
+                return Err(anyhow::Error::new(error).context(format!(
+                    "WaitForSingleObject for stopped exec pid {pid} failed"
+                )));
             }
         }
         Ok(())
@@ -377,19 +417,9 @@ impl LaunchGuard {
                 // The borrowed root still belongs to the launch stack even
                 // when a duplicate could not be allocated. Avoid a bare-PID
                 // fallback and finish this failed launch before unwinding.
-                let _ = child.with_process_handle(|handle| {
-                    use std::os::windows::io::AsRawHandle;
-                    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-                    use windows_sys::Win32::System::Threading::{
-                        INFINITE, TerminateProcess, WaitForSingleObject,
-                    };
-                    if unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
-                        unsafe {
-                            TerminateProcess(handle.as_raw_handle(), 1);
-                            WaitForSingleObject(handle.as_raw_handle(), INFINITE);
-                        }
-                    }
-                });
+                if let Err(cleanup_error) = child.with_process_handle(stop_failed_windows_launch) {
+                    tracing::error!(error = %format!("{cleanup_error:#}"), "could not access failed exec launch for cleanup");
+                }
                 return Err(error);
             }
         };
@@ -417,22 +447,41 @@ impl Drop for LaunchGuard {
     fn drop(&mut self) {
         #[cfg(unix)]
         if let Some(pid) = self.pid.take() {
-            let _ = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL);
-            let _ = nix::sys::wait::waitpid(pid, None);
+            if let Err(error) = nix::sys::signal::killpg(pid, nix::sys::signal::Signal::SIGKILL) {
+                if error != nix::errno::Errno::ESRCH {
+                    tracing::warn!(%error, pid = pid.as_raw(), "failed launch killpg(SIGKILL) failed");
+                }
+            }
+            if let Err(error) = nix::sys::wait::waitpid(pid, None) {
+                tracing::warn!(%error, pid = pid.as_raw(), "failed launch waitpid failed");
+            }
         }
         #[cfg(windows)]
         if let Some(handle) = self.handle.take() {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
-            use windows_sys::Win32::System::Threading::{
-                INFINITE, TerminateProcess, WaitForSingleObject,
-            };
-            if unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } != WAIT_OBJECT_0 {
-                unsafe {
-                    TerminateProcess(handle.as_raw_handle(), 1);
-                    WaitForSingleObject(handle.as_raw_handle(), INFINITE);
-                }
+            use std::os::windows::io::AsHandle;
+            stop_failed_windows_launch(handle.as_handle());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn stop_failed_windows_launch(handle: std::os::windows::io::BorrowedHandle<'_>) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{
+        GetProcessId, INFINITE, TerminateProcess, WaitForSingleObject,
+    };
+    let raw = handle.as_raw_handle();
+    if unsafe { WaitForSingleObject(raw, 0) } != WAIT_OBJECT_0 {
+        let pid = unsafe { GetProcessId(raw) };
+        if unsafe { TerminateProcess(raw, 1) } == 0 {
+            let error = std::io::Error::last_os_error();
+            if unsafe { WaitForSingleObject(raw, 0) } != WAIT_OBJECT_0 {
+                tracing::error!(%error, pid, "failed launch TerminateProcess failed");
             }
+        }
+        if unsafe { WaitForSingleObject(raw, INFINITE) } != WAIT_OBJECT_0 {
+            tracing::error!(error = %std::io::Error::last_os_error(), pid, "failed launch WaitForSingleObject failed");
         }
     }
 }
@@ -462,12 +511,39 @@ mod tests {
         })
         .await
         .unwrap();
-        waiter.join().await;
-        assert_eq!(process.result(), Some(SessionExit::Exited(7)));
+        waiter.join().await.unwrap();
+        assert_eq!(process.result(), Some(Ok(SessionExit::Exited(7))));
         process.stop().await.unwrap();
-        assert_eq!(process.result(), Some(SessionExit::Exited(7)));
+        assert_eq!(process.result(), Some(Ok(SessionExit::Exited(7))));
         assert_eq!(unrelated.wait().unwrap().code(), Some(9));
         process.close().await;
+    }
+
+    #[tokio::test]
+    async fn wait_error_reaches_source_terminal_without_becoming_write_failure() {
+        let mut root = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        root.wait().unwrap();
+        let process = SessionProcess::new(SessionChild::Pipe(Box::new(root))).unwrap();
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        let output = super::super::output_pump::start_output_pump(
+            receiver,
+            super::super::output_pump::SessionWriter::Closed,
+            None,
+            None,
+            super::super::spawn::test_replay_log(),
+            Some(process),
+        );
+        drop(sender);
+        tokio::time::timeout(Duration::from_secs(2), output.join_capture())
+            .await
+            .unwrap();
+        let failure = output.capture_error().unwrap();
+        assert_eq!(failure.code.as_str(), "internal_error");
+        assert_eq!(failure.operation.as_deref(), Some("exec_wait"));
+        assert!(failure.message.contains("waitpid"));
     }
 
     #[tokio::test]
@@ -482,8 +558,13 @@ mod tests {
         let mut waiter = process.observe(exit);
         tokio::time::timeout(Duration::from_secs(2), waiter.join())
             .await
+            .unwrap()
             .unwrap();
-        assert_eq!(process.result(), Some(SessionExit::Unknown));
+        let failure = process.result().unwrap().unwrap_err();
+        assert_eq!(failure.operation.as_deref(), Some("exec_wait"));
+        assert_eq!(failure.code.as_str(), "internal_error");
+        assert!(failure.message.contains("waitpid"));
+        assert!(failure.message.contains("ECHILD") || failure.message.contains("No child"));
         process.stop().await.unwrap(); // Reaping failure revokes signal rights too.
         process.close().await;
     }

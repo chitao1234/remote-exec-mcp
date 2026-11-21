@@ -90,7 +90,7 @@ pub(crate) fn supports_winpty() -> anyhow::Result<()> {
 
 pub(crate) struct SpawnedWinpty {
     pub session: Arc<WinptySession>,
-    pub receiver: Receiver<String>,
+    pub receiver: Receiver<super::session::output_pump::CaptureResult>,
     pub worker: CaptureWorker,
     pub writer: super::session::reader::InputWriter,
     pub wake: super::session::reader::ReaderWake,

@@ -88,6 +88,46 @@ async fn replay_cleanup_failure_keeps_the_real_source_slot_reserved() {
     assert!(store.reserve_slot("test").await.is_ok());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn retirement_retries_cleanup_until_the_source_is_physically_released() {
+    let store = SessionStore::new(1);
+    let session = spawn_pipe_session("printf finished");
+    let output = session.output_handle();
+    store.insert_for_test("retry-cleanup".into(), session).await;
+    assert!(output.wait_finished(Duration::from_secs(3)).await);
+    output.join_capture().await;
+    let terminal = output.state().terminal.unwrap();
+    let path = output.replay_path().unwrap().to_path_buf();
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("blocker"), b"hold file cleanup").unwrap();
+
+    let (receipt, work) = store.claim_capacity_retirement("test").await.unwrap();
+    let retirement = store.complete_retirement(work.unwrap());
+    tokio::pin!(retirement);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), &mut retirement)
+            .await
+            .is_err()
+    );
+    assert!(!receipt.done.is_cancelled());
+    assert!(store.reserve_slot("test").await.is_err());
+    assert_eq!(output.state().terminal.as_ref(), Some(&terminal));
+
+    std::fs::remove_dir_all(&path).unwrap();
+    std::fs::rename(&saved, &path).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), retirement)
+        .await
+        .expect("retirement must resume after the cleanup fault is repaired");
+    receipt.wait().await;
+    assert!(!path.exists());
+    assert!(store.output("retry-cleanup").await.is_none());
+    assert!(store.reserve_slot("test").await.is_ok());
+    assert_eq!(output.state().terminal.as_ref(), Some(&terminal));
+}
+
 #[tokio::test]
 async fn creation_interest_excludes_a_provisional_source_from_capacity() {
     let store = SessionStore::new(1);

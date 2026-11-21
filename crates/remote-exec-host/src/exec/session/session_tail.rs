@@ -106,12 +106,11 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
                 Ok(read) => read,
                 Err(error) => {
                     drop(slot);
-                    let error = output
-                        .report_capture_failure(
-                            RpcErrorCode::FileReadFailed,
-                            format!("failed to read exec replay output: {error}"),
-                        )
-                        .await;
+                    let error = DomainError::internal(
+                        RpcErrorCode::FileReadFailed,
+                        format!("failed to read exec replay output: {error}"),
+                    )
+                    .with_operation("exec_replay");
                     send_read_failure(&sender, &output, error).await;
                     return;
                 }
@@ -186,13 +185,13 @@ mod tests {
     use super::SessionEvent;
 
     #[tokio::test]
-    async fn truncated_replay_emits_a_terminal_error_and_stops_capture() {
+    async fn truncated_replay_only_fails_its_attachment_while_capture_continues() {
         let root = tempfile::tempdir().unwrap();
         let log = ReplayLog::create_blocking(&root.path().join("00000000.bin"), 1024).unwrap();
         let (sender, receiver) = channel(64);
         let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
         let mut changes = output.subscribe();
-        sender.send("persisted".into()).await.unwrap();
+        sender.send(Ok("persisted".into())).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
             while output.state().total_bytes == 0 {
                 changes.changed().await.unwrap();
@@ -222,12 +221,29 @@ mod tests {
             panic!("typed capture failure expected");
         };
         assert_eq!(failure.error.code, "file_read_failed");
-        assert_eq!(failure.error.operation.as_deref(), Some("exec_capture"));
+        assert_eq!(failure.error.operation.as_deref(), Some("exec_replay"));
+        assert!(failure.known_terminal.is_none());
         assert!(tail.recv().await.is_none());
-        tokio::time::timeout(Duration::from_secs(2), output.join_capture())
-            .await
-            .unwrap();
-        assert!(sender.send("stopped".into()).await.is_err());
+        assert!(output.state().terminal.is_none());
+        let before = output.state().total_bytes;
+        sender.send(Ok("still running".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while output.state().total_bytes == before {
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert!(output.state().terminal.is_none());
+        output.report_exit(crate::exec::session::SessionExit::Exited(7));
+        drop(sender);
+        output.join_capture().await;
+        assert_eq!(
+            output.state().terminal.unwrap().outcome,
+            remote_exec_proto::wire_contract::SourceOutcome::Exited(
+                remote_exec_proto::wire_contract::ProcessExit::Code(7)
+            )
+        );
         drop(tail);
         output.cleanup().await.unwrap();
     }
@@ -245,7 +261,7 @@ mod tests {
             log,
             None,
         );
-        sender.send("hello".to_string()).await.unwrap();
+        sender.send(Ok("hello".to_string())).await.unwrap();
         output.report_exit(crate::exec::session::SessionExit::Exited(0));
         drop(sender);
 
@@ -294,7 +310,7 @@ mod tests {
         ));
 
         let mut expected = String::from("ready🙂");
-        sender.send(expected.clone()).await.unwrap();
+        sender.send(Ok(expected.clone())).await.unwrap();
         // The producer remains open: a short live write must not wait for a
         // full replay block, another write, or EOF.
         assert_eq!(
@@ -314,7 +330,7 @@ mod tests {
             // finishes to exercise backpressure without relying on sleeps.
             let chunk = format!("{}🙂中", "x".repeat(32 * 1024 - 1));
             for _ in 0..192 {
-                sender.send(chunk.clone()).await.unwrap();
+                sender.send(Ok(chunk.clone())).await.unwrap();
                 expected.push_str(&chunk);
             }
             output.report_exit(crate::exec::session::SessionExit::Exited(0));
@@ -364,7 +380,7 @@ mod tests {
             log,
             None,
         );
-        sender.send("abcdefgh".to_string()).await.unwrap();
+        sender.send(Ok("abcdefgh".to_string())).await.unwrap();
         let attachment = output.attach().expect("attach");
         let mut tail = output.tail(attachment, 0);
         assert!(matches!(
@@ -386,7 +402,7 @@ mod tests {
         let log = ReplayLog::create_blocking(&root.path().join("00000000.bin"), 4).unwrap();
         let (sender, receiver) = channel(64);
         let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
-        sender.send("abcdefgh".into()).await.unwrap();
+        sender.send(Ok("abcdefgh".into())).await.unwrap();
         output.report_exit(crate::exec::session::SessionExit::Exited(0));
         drop(sender);
         output.join_capture().await;

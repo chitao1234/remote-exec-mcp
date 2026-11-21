@@ -76,6 +76,44 @@ async fn dropping_an_unstored_source_removes_replay_while_a_snapshot_is_retained
     assert!(output.exit_status().is_some());
 }
 
+#[tokio::test]
+async fn attachment_replay_failure_does_not_stop_a_running_native_root() {
+    let mut session = fixture_session("root-running", false, None).await;
+    let output = session.output_handle();
+    let mut changes = output.subscribe();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while output.state().total_bytes == 0 {
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    output.read(0, 1024).await.unwrap(); // Join the replay's accepted write.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(output.replay_path().unwrap())
+        .unwrap()
+        .set_len(0)
+        .unwrap();
+    let mut tail = output.tail(output.attach().unwrap(), 0);
+    assert!(matches!(
+        tail.recv().await,
+        Some(super::SessionEvent::ReplayInfo(_))
+    ));
+    let Some(super::SessionEvent::ReadFailure(error)) = tail.recv().await else {
+        panic!("read failure expected");
+    };
+    assert!(error.known_terminal.is_none());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!session.has_exited().await.unwrap());
+    assert!(output.state().terminal.is_none());
+    session.terminate().await.unwrap();
+    output.cancel_capture();
+    output.join_capture().await;
+    drop(tail);
+    output.cleanup().await.unwrap();
+}
+
 // Reusing the test executable keeps native tests independent of Python, ping,
 // shell echo builtins, and the particular shell's background-process behavior.
 #[test]

@@ -11,11 +11,15 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use futures_util::FutureExt;
+use std::panic::AssertUnwindSafe;
+
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
     CaptureFailure, ProcessExit, SourceOutcome, SourceTerminal,
 };
+use remote_exec_util::panic_message;
 use tokio::sync::{Mutex, mpsc::Receiver, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -23,6 +27,9 @@ use crate::exec::canonical::TextSanitizer;
 use crate::exec::replay_log::{ReplayLog, ReplayRead};
 
 use super::pty_filter::TerminalOutputState;
+
+pub(crate) type CaptureResult = Result<String, DomainError>;
+pub(super) type ExitResult = Result<SessionExit, DomainError>;
 
 pub(crate) const CAPTURE_QUEUE_CHUNKS: usize = 16;
 pub(super) const READ_CHUNK_BYTES: usize = 256 * 1024;
@@ -87,7 +94,7 @@ impl SessionWriter {
         &self,
         deadline: tokio::time::Instant,
         output: &SessionOutput,
-    ) -> anyhow::Result<tokio::sync::OwnedMutexGuard<()>> {
+    ) -> std::io::Result<tokio::sync::OwnedMutexGuard<()>> {
         let serial = match self.snapshot() {
             #[cfg(unix)]
             WriterHandle::UnixPty(_, serial) => serial.clone(),
@@ -95,13 +102,18 @@ impl SessionWriter {
             WriterHandle::WindowsPty(writer) => writer.serial(),
             #[cfg(not(any(unix, windows)))]
             WriterHandle::Pty(_, serial) => serial.clone(),
-            WriterHandle::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
+            WriterHandle::Closed => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    STDIN_CLOSED_MESSAGE,
+                ));
+            }
         };
         tokio::select! {
             biased;
-            _ = output.control_cancelled() => anyhow::bail!("session is stopping"),
+            _ = output.control_cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "session is stopping")),
             result = tokio::time::timeout_at(deadline, serial.lock_owned()) => {
-                result.map_err(|_| anyhow::anyhow!("session stdin write timed out"))
+                result.map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "session stdin write timed out"))
             }
         }
     }
@@ -111,7 +123,7 @@ impl SessionWriter {
         chars: &str,
         deadline: tokio::time::Instant,
         output: &SessionOutput,
-    ) -> anyhow::Result<()> {
+    ) -> std::io::Result<()> {
         if chars.is_empty() {
             return Ok(());
         }
@@ -125,7 +137,7 @@ impl SessionWriter {
         chars: &str,
         deadline: tokio::time::Instant,
         output: &SessionOutput,
-    ) -> anyhow::Result<()> {
+    ) -> std::io::Result<()> {
         #[cfg(unix)]
         {
             match self.snapshot() {
@@ -133,13 +145,24 @@ impl SessionWriter {
                     let mut bytes = chars.as_bytes();
                     while !bytes.is_empty() {
                         if output.control_is_closed() {
-                            anyhow::bail!("session is stopping");
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "session is stopping",
+                            ));
                         }
                         if tokio::time::Instant::now() >= deadline {
-                            anyhow::bail!("session stdin write timed out");
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "session stdin write timed out",
+                            ));
                         }
                         match nix::unistd::write(fd.as_ref(), bytes) {
-                            Ok(0) => anyhow::bail!("session stdin closed"),
+                            Ok(0) => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::BrokenPipe,
+                                    "session stdin closed",
+                                ));
+                            }
                             Ok(count) => bytes = &bytes[count..],
                             Err(nix::errno::Errno::EINTR) => continue,
                             Err(nix::errno::Errno::EAGAIN) => {
@@ -150,12 +173,15 @@ impl SessionWriter {
                                 )
                                 .await?;
                             }
-                            Err(error) => return Err(std::io::Error::from(error).into()),
+                            Err(error) => return Err(std::io::Error::from(error)),
                         }
                     }
                     Ok(())
                 }
-                WriterHandle::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
+                WriterHandle::Closed => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    STDIN_CLOSED_MESSAGE,
+                )),
             }
         }
         #[cfg(windows)]
@@ -175,17 +201,25 @@ impl SessionWriter {
                             std::io::ErrorKind::Interrupted | std::io::ErrorKind::TimedOut
                         )
                     }) {
-                        output.stop_process().await?;
+                        if let Err(error) = output.stop_process().await {
+                            tracing::error!(error = %format!("{error:#}"), "failed to stop exec after interrupted stdin write");
+                        }
                     }
-                    result.map_err(Into::into)
+                    result
                 }
-                WriterHandle::Closed => anyhow::bail!(STDIN_CLOSED_MESSAGE),
+                WriterHandle::Closed => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    STDIN_CLOSED_MESSAGE,
+                )),
             }
         }
         #[cfg(not(any(unix, windows)))]
         {
             if matches!(self.snapshot(), WriterHandle::Closed) {
-                anyhow::bail!(STDIN_CLOSED_MESSAGE);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    STDIN_CLOSED_MESSAGE,
+                ));
             }
             let writer = self.snapshot();
             let text = chars.to_string();
@@ -194,7 +228,7 @@ impl SessionWriter {
                 let result = match writer {
                     WriterHandle::Pty(writer, _) => writer
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("session stdin mutex poisoned"))
+                        .map_err(|_| std::io::Error::other("session stdin mutex poisoned"))
                         .and_then(|mut writer| {
                             writer.write_all(text.as_bytes())?;
                             writer.flush()?;
@@ -208,15 +242,19 @@ impl SessionWriter {
             tokio::pin!(result);
             let interrupted = tokio::select! {
                 biased;
-                _ = output.control_cancelled() => "session is stopping",
-                _ = tokio::time::sleep_until(deadline) => "session stdin write timed out",
-                result = &mut result => return result.map_err(|_| anyhow::anyhow!("stdin worker ended without result"))?,
+                _ = output.control_cancelled() => std::io::Error::new(std::io::ErrorKind::Interrupted, "session is stopping"),
+                _ = tokio::time::sleep_until(deadline) => std::io::Error::new(std::io::ErrorKind::TimedOut, "session stdin write timed out"),
+                result = &mut result => return result.map_err(|_| std::io::Error::other("stdin worker ended without result"))?,
             };
             // A synchronous Windows write is interrupted by terminating its own
             // process/pipe, then its actual worker is joined before returning.
-            output.stop_process().await?;
-            let _ = result.await;
-            anyhow::bail!(interrupted)
+            if let Err(error) = output.stop_process().await {
+                tracing::error!(error = %format!("{error:#}"), "failed to stop exec after interrupted stdin write");
+            }
+            if let Ok(Err(error)) = result.await {
+                tracing::debug!(%error, "interrupted stdin worker completed with a secondary error");
+            }
+            Err(interrupted)
         }
     }
 }
@@ -287,7 +325,7 @@ pub struct SessionOutput {
 
 struct Inner {
     state: watch::Sender<OutputState>,
-    exit: watch::Sender<Option<SessionExit>>,
+    exit: watch::Sender<Option<ExitResult>>,
     replay: Mutex<ReplayLog>,
     replay_path: Option<PathBuf>,
     started_at: Instant,
@@ -302,7 +340,6 @@ struct Inner {
     stop_job: Mutex<Option<StopJob>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
     workers: Mutex<Vec<CaptureWorker>>,
-    capture_failure: tokio::sync::mpsc::Sender<DomainError>,
 }
 
 /// Keeps a session's replay log alive while a consumer tails it.
@@ -341,17 +378,18 @@ pub(crate) enum CaptureWorker {
 }
 
 impl CaptureWorker {
-    pub(super) async fn join(&mut self) {
+    pub(super) async fn join(&mut self) -> anyhow::Result<()> {
         match self {
             #[cfg(any(unix, windows))]
-            Self::Task(task) => {
-                let _ = task.await;
-            }
+            Self::Task(task) => task.await.map_err(anyhow::Error::new),
             #[cfg(not(windows))]
             Self::Thread { thread, done } => {
                 done.cancelled().await;
-                if let Some(thread) = thread.take() {
-                    let _ = thread.join();
+                match thread.take() {
+                    Some(thread) => thread.join().map_err(|panic| {
+                        anyhow::anyhow!("exec worker panicked: {}", panic_message(panic.as_ref()))
+                    }),
+                    None => Ok(()),
                 }
             }
         }
@@ -389,7 +427,6 @@ impl SessionOutput {
         replay: ReplayLog,
         process: Option<Arc<super::process::SessionProcess>>,
         writer: SessionWriter,
-        capture_failure: tokio::sync::mpsc::Sender<DomainError>,
     ) -> Self {
         let initial = OutputState {
             total_bytes: replay.total_bytes(),
@@ -421,7 +458,6 @@ impl SessionOutput {
                 stop_job: Mutex::new(None),
                 pump: Mutex::new(None),
                 workers: Mutex::new(workers),
-                capture_failure,
             }),
         }
     }
@@ -446,7 +482,7 @@ impl SessionOutput {
             let (outcome, result) = watch::channel(None);
             let worker = spawn_capture_task(async move {
                 outcome.send_replace(Some(
-                    process.stop().await.map_err(|error| error.to_string()),
+                    process.stop().await.map_err(|error| format!("{error:#}")),
                 ));
             });
             *job = Some(StopJob {
@@ -459,14 +495,21 @@ impl SessionOutput {
             if let Some(outcome) = current.outcome.borrow().clone() {
                 break outcome;
             }
-            current
-                .outcome
-                .changed()
-                .await
-                .map_err(|_| anyhow::anyhow!("session stop worker ended without a result"))?;
+            if current.outcome.changed().await.is_err() {
+                let cause = match current.worker.as_mut() {
+                    Some(worker) => worker.join().await.err(),
+                    None => None,
+                };
+                job.take();
+                return Err(cause.unwrap_or_else(|| {
+                    anyhow::anyhow!("session stop worker ended without a result")
+                }));
+            }
         };
         if let Some(worker) = current.worker.as_mut() {
-            worker.join().await;
+            if let Err(error) = worker.join().await {
+                tracing::error!(error = %format!("{error:#}"), "exec stop worker cleanup failed after its result");
+            }
         }
         current.worker = None;
         match outcome {
@@ -549,22 +592,56 @@ impl SessionOutput {
     /// cleanup waiter never detaches the physical reader or exit waiter.
     pub async fn join_capture(&self) {
         let mut pump = self.inner.pump.lock().await;
-        if let Some(task) = pump.as_mut() {
-            let _ = task.await;
-        }
+        let failure = match pump.as_mut() {
+            Some(task) => task.await.err().map(anyhow::Error::new),
+            None => None,
+        };
         pump.take();
         drop(pump);
-        self.join_workers().await;
+        // A failed pump can no longer consume the reader or publish a result.
+        // Stop its source before joining workers that may still await native
+        // process exit or output readiness.
+        if let Some(error) = failure {
+            self.capture_join_failure(error).await;
+            self.finish_reader();
+        }
+        let worker_failure = self.join_workers().await.err();
+        if let Some(error) = worker_failure {
+            self.capture_join_failure(error).await;
+        }
         self.inner.writer.close();
         self.close_process().await;
     }
 
-    async fn join_workers(&self) {
+    async fn capture_join_failure(&self, error: anyhow::Error) {
+        if self.state().terminal.is_none() && !self.inner.cancel.is_cancelled() {
+            self.fail_capture(
+                DomainError::internal(
+                    RpcErrorCode::Internal,
+                    format!("exec capture work ended without a result: {error:#}"),
+                )
+                .with_operation("exec_capture"),
+            )
+            .await;
+        } else {
+            tracing::error!(error = %format!("{error:#}"), "joining exec capture cleanup failed");
+        }
+    }
+
+    async fn join_workers(&self) -> anyhow::Result<()> {
         let mut workers = self.inner.workers.lock().await;
+        let mut failure = None;
         for worker in workers.iter_mut() {
-            worker.join().await;
+            if let Err(error) = worker.join().await {
+                if failure.is_none() {
+                    failure = Some(error);
+                } else {
+                    tracing::error!(error = %format!("{error:#}"), "secondary exec worker join failure");
+                }
+            }
         }
         workers.clear();
+        failure.map_or(Ok(()), Err)
     }
 
     pub async fn wait_detached(&self) {
@@ -602,24 +679,17 @@ impl SessionOutput {
         }
     }
 
-    pub(super) async fn report_capture_failure(
-        &self,
-        code: RpcErrorCode,
-        message: impl Into<String>,
-    ) -> DomainError {
-        let error = DomainError::internal(code, message).with_operation("exec_capture");
-        if self.state().terminal.is_none() {
-            let _ = self.inner.capture_failure.try_send(error.clone());
-        }
-        error
-    }
-
     async fn fail_capture(&self, error: DomainError) {
-        let error = error.with_operation("exec_capture");
+        let error = if error.operation.is_none() {
+            error.with_operation("exec_capture")
+        } else {
+            error
+        };
         self.request_stop();
         if let Err(stop_error) = self.stop_process().await {
-            tracing::error!(%stop_error, "failed to stop process after capture failure");
+            tracing::error!(error = %format!("{stop_error:#}"), "failed to stop process after capture failure");
         }
+        self.finish_reader();
         let process_exit = self.exit_status().and_then(process_exit);
         let terminal = SourceTerminal {
             final_offset: self.state().total_bytes,
@@ -665,10 +735,14 @@ impl SessionOutput {
     }
 
     pub fn exit_status(&self) -> Option<SessionExit> {
-        *self.inner.exit.borrow()
+        self.exit_result().and_then(Result::ok)
     }
 
-    fn subscribe_exit(&self) -> watch::Receiver<Option<SessionExit>> {
+    pub(super) fn exit_result(&self) -> Option<ExitResult> {
+        self.inner.exit.borrow().clone()
+    }
+
+    fn subscribe_exit(&self) -> watch::Receiver<Option<ExitResult>> {
         self.inner.exit.subscribe()
     }
 
@@ -701,7 +775,7 @@ impl SessionOutput {
     #[cfg_attr(unix, allow(dead_code))]
     #[cfg(test)]
     pub(crate) fn report_exit(&self, exit: SessionExit) {
-        let _ = self.inner.exit.send_replace(Some(exit));
+        let _ = self.inner.exit.send_replace(Some(Ok(exit)));
     }
 
     pub async fn read(&self, from_offset: u64, max_bytes: usize) -> std::io::Result<ReplayRead> {
@@ -816,37 +890,54 @@ impl Drop for SessionAttachment {
 }
 
 pub(super) fn start_output_pump(
-    receiver: Receiver<String>,
+    receiver: Receiver<CaptureResult>,
     writer: SessionWriter,
     terminal: Option<TerminalOutputState>,
     sanitizer: Option<TextSanitizer>,
     replay: ReplayLog,
     process: Option<Arc<super::process::SessionProcess>>,
 ) -> SessionOutput {
-    let (failure, failures) = tokio::sync::mpsc::channel(1);
     let has_process = process.is_some();
-    let output = SessionOutput::open(replay, process, writer.clone(), failure);
-    let task = tokio::spawn(run_pump(
-        receiver,
-        writer,
-        terminal,
-        sanitizer,
-        output.clone(),
-        has_process,
-        failures,
-    ));
+    let output = SessionOutput::open(replay, process, writer.clone());
+    let owner = output.clone();
+    let task = tokio::spawn(async move {
+        if let Err(panic) = AssertUnwindSafe(run_pump(
+            receiver,
+            writer,
+            terminal,
+            sanitizer,
+            owner.clone(),
+            has_process,
+        ))
+        .catch_unwind()
+        .await
+        {
+            let error = DomainError::internal(
+                RpcErrorCode::Internal,
+                format!(
+                    "exec output pump panicked: {}",
+                    panic_message(panic.as_ref())
+                ),
+            )
+            .with_operation("exec_capture");
+            if owner.state().terminal.is_none() && !owner.inner.cancel.is_cancelled() {
+                owner.fail_capture(error).await;
+            } else {
+                tracing::error!(error = %error.message, "exec output pump cleanup failed");
+            }
+        }
+    });
     *output.inner.pump.try_lock().expect("new output pump") = Some(task);
     output
 }
 
 async fn run_pump(
-    mut receiver: Receiver<String>,
+    mut receiver: Receiver<CaptureResult>,
     writer: SessionWriter,
     mut terminal: Option<TerminalOutputState>,
     mut sanitizer: Option<TextSanitizer>,
     output: SessionOutput,
     has_process: bool,
-    mut failures: tokio::sync::mpsc::Receiver<DomainError>,
 ) {
     let mut exit_rx = output.subscribe_exit();
     let mut ready_chunks = Vec::new();
@@ -879,7 +970,6 @@ async fn run_pump(
         tokio::select! {
             biased;
             _ = output.inner.cancel.cancelled() => return,
-            Some(error) = failures.recv() => { output.fail_capture(error).await; return; },
             _ = drain => {
                 drain_deadline = None;
                 finishing_reader = true;
@@ -894,7 +984,7 @@ async fn run_pump(
                     Err(error) => {
                         finish_failure = Some(DomainError::internal(
                             RpcErrorCode::Internal,
-                            format!("failed to finish native output: {error}"),
+                            format!("failed to finish native output: {error:#}"),
                         ));
                         output.finish_reader();
                     }
@@ -904,13 +994,15 @@ async fn run_pump(
                 if changed.is_err() { break; }
             }
             chunk = receiver.recv() => match chunk {
-                Some(chunk) => {
+                Some(Err(error)) => { output.fail_capture(error).await; return; },
+                Some(Ok(chunk)) => {
                     // Drain only data already available. Interactive output never
                     // waits for a timer or for the batch to fill. One last reader
                     // chunk can cross the target; the queue itself stays bounded.
-                    let chunk = ready_capture_batch(chunk, &mut receiver, &mut ready_chunks);
+                    let (chunk, failure) = ready_capture_batch(chunk, &mut receiver, &mut ready_chunks);
                     let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, chunk).await;
                     if !output.capture_text(text).await { return; }
+                    if let Some(error) = failure { output.fail_capture(error).await; return; }
                 }
                 None => break,
             },
@@ -940,31 +1032,41 @@ async fn run_pump(
     while has_process && exit_rx.borrow().is_none() {
         tokio::select! {
             _ = output.inner.cancel.cancelled() => return,
-            Some(error) = failures.recv() => { output.fail_capture(error).await; return; },
             changed = exit_rx.changed() => if changed.is_err() { return; },
         }
     }
-    let exit = (*exit_rx.borrow_and_update()).unwrap_or(SessionExit::Unknown);
+    let observed_exit = exit_rx.borrow_and_update().clone();
+    let exit = match observed_exit {
+        Some(Ok(exit)) => exit,
+        Some(Err(error)) => {
+            output.fail_capture(error).await;
+            return;
+        }
+        None => SessionExit::Unknown,
+    };
     if let Some(error) = finish_failure {
-        output.fail_capture(error).await;
-        return;
-    }
-    if let Ok(error) = failures.try_recv() {
         output.fail_capture(error).await;
         return;
     }
     output.request_stop();
     output.finish_reader();
-    output.join_workers().await;
+    if let Err(error) = output.join_workers().await {
+        output
+            .fail_capture(
+                DomainError::internal(
+                    RpcErrorCode::Internal,
+                    format!("required exec capture worker failed: {error:#}"),
+                )
+                .with_operation("exec_capture"),
+            )
+            .await;
+        return;
+    }
     writer.close();
     output.close_process().await;
     match output.finish(exit).await {
         Ok(terminal) => {
-            if let Ok(error) = failures.try_recv() {
-                output.fail_capture(error).await;
-            } else {
-                output.publish_terminal(terminal);
-            }
+            output.publish_terminal(terminal);
         }
         Err(error) => {
             output
@@ -979,15 +1081,20 @@ async fn run_pump(
 
 fn ready_capture_batch(
     mut first: String,
-    receiver: &mut Receiver<String>,
+    receiver: &mut Receiver<CaptureResult>,
     ready: &mut Vec<String>,
-) -> String {
+) -> (String, Option<DomainError>) {
     let mut size = first.len();
+    let mut failure = None;
     while size < CAPTURE_BATCH_BYTES {
         match receiver.try_recv() {
-            Ok(next) => {
+            Ok(Ok(next)) => {
                 size += next.len();
                 ready.push(next);
+            }
+            Ok(Err(error)) => {
+                failure = Some(error);
+                break;
             }
             Err(_) => break,
         }
@@ -998,7 +1105,7 @@ fn ready_capture_batch(
             first.push_str(&next);
         }
     }
-    first
+    (first, failure)
 }
 
 async fn filter_chunk(
@@ -1019,7 +1126,9 @@ async fn filter_chunk(
             .await
         {
             tracing::debug!(%error, "failed to write terminal filter reply");
-            let _ = output.stop_process().await;
+            if let Err(stop_error) = output.stop_process().await {
+                tracing::error!(error = %format!("{stop_error:#}"), "failed to stop exec after terminal filter reply failure");
+            }
         }
         return result.output;
     }
@@ -1056,7 +1165,7 @@ mod tests {
             replay(root.path(), 1024),
             None,
         );
-        sender.send("abcdefgh".into()).await.unwrap();
+        sender.send(Ok("abcdefgh".into())).await.unwrap();
         output.report_exit(crate::exec::session::SessionExit::Exited(0));
         drop(sender);
         output.join_capture().await;
@@ -1074,6 +1183,103 @@ mod tests {
         let read = waiting.await.unwrap();
         assert_eq!(read.from_offset, 4);
         assert_eq!(read.text, "efgh");
+        output.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn capture_channel_failure_keeps_its_prefix_cause_and_real_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let (sender, receiver) = channel(4);
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            None,
+            replay(root.path(), 1024),
+            None,
+        );
+        output.report_exit(super::SessionExit::Exited(17));
+        sender.send(Ok("accepted prefix".into())).await.unwrap();
+        sender
+            .send(Err(remote_exec_proto::error::Error::internal(
+                remote_exec_proto::rpc::RpcErrorCode::FileReadFailed,
+                "ReadFile failed: device error 1234",
+            )
+            .with_operation("exec_capture")))
+            .await
+            .unwrap();
+        drop(sender);
+        output.join_capture().await;
+        assert_eq!(output.read(0, 1024).await.unwrap().text, "accepted prefix");
+        let terminal = output.state().terminal.unwrap();
+        let super::SourceOutcome::CaptureFailed(failure) = terminal.outcome else {
+            panic!("reader failure was lost");
+        };
+        assert_eq!(failure.error.code, "file_read_failed");
+        assert!(failure.error.message.contains("device error 1234"));
+        assert_eq!(failure.process_exit, Some(super::ProcessExit::Code(17)));
+    }
+
+    #[tokio::test]
+    async fn required_worker_panic_fails_missing_result_but_late_cleanup_cannot_change_terminal() {
+        for after_terminal in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (sender, receiver) = channel(1);
+            let output = start_output_pump(
+                receiver,
+                SessionWriter::Closed,
+                None,
+                None,
+                replay(root.path(), 1024),
+                None,
+            );
+            if after_terminal {
+                output.report_exit(super::SessionExit::Exited(0));
+                drop(sender);
+                output.join_capture().await;
+                let committed = output.state().terminal.clone();
+                output.add_worker(super::spawn_capture_task(async {
+                    panic!("cleanup-only panic");
+                }));
+                output.join_capture().await;
+                assert_eq!(output.state().terminal, committed);
+            } else {
+                output.add_worker(super::spawn_capture_task(async {
+                    panic!("required-reader panic");
+                }));
+                output.report_exit(super::SessionExit::Exited(0));
+                drop(sender);
+                output.join_capture().await;
+                let failure = output
+                    .capture_error()
+                    .expect("missing worker result must fail");
+                assert_eq!(failure.code.as_str(), "internal_error");
+                assert!(failure.message.contains("required-reader panic"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_pump_stops_native_work_before_joining_its_exit_and_reader() {
+        let session = crate::exec::session::spawn_test_session(
+            &["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            &std::env::current_dir().unwrap(),
+            false,
+            &crate::config::ProcessEnvironment::capture_current(),
+        )
+        .unwrap();
+        let output = session.output_handle();
+        output.inner.pump.lock().await.as_ref().unwrap().abort();
+        tokio::time::timeout(Duration::from_secs(3), output.join_capture())
+            .await
+            .expect("failed pump must not await a running native process forever");
+        let failure = output
+            .capture_error()
+            .expect("missing pump result must fail");
+        assert_eq!(failure.code.as_str(), "internal_error");
+        assert!(failure.message.contains("cancelled"));
+        assert!(output.exit_status().is_some());
         output.cleanup().await.unwrap();
     }
 
@@ -1099,7 +1305,7 @@ mod tests {
             .await
             .unwrap();
         sender
-            .send("must not disappear into exit zero".into())
+            .send(Ok("must not disappear into exit zero".into()))
             .await
             .unwrap();
         output.join_capture().await;
@@ -1176,7 +1382,7 @@ mod tests {
             None,
         );
         sender
-            .send("\u{1b}[31mred\u{1b}[0m\n".to_string())
+            .send(Ok("\u{1b}[31mred\u{1b}[0m\n".to_string()))
             .await
             .unwrap();
         output.report_exit(super::SessionExit::Exited(0));
@@ -1206,8 +1412,8 @@ mod tests {
             log,
             None,
         );
-        sender.send("abcdefgh".to_string()).await.unwrap();
-        sender.send("ijklmnop".to_string()).await.unwrap();
+        sender.send(Ok("abcdefgh".to_string())).await.unwrap();
+        sender.send(Ok("ijklmnop".to_string())).await.unwrap();
         drop(sender);
         wait_finished(&output).await;
 
@@ -1233,7 +1439,7 @@ mod tests {
             log,
             None,
         );
-        sender.send("hello".to_string()).await.unwrap();
+        sender.send(Ok("hello".to_string())).await.unwrap();
         drop(sender);
         wait_finished(&output).await;
 
@@ -1274,7 +1480,7 @@ mod tests {
             log,
             None,
         );
-        sender.send("hello world".to_string()).await.unwrap();
+        sender.send(Ok("hello world".to_string())).await.unwrap();
         drop(sender);
         wait_finished(&output).await;
 
@@ -1297,7 +1503,7 @@ mod tests {
             None,
         );
         let storage = output.inner.replay.lock().await;
-        sender.send("first".into()).await.unwrap();
+        sender.send(Ok("first".into())).await.unwrap();
         // Wait until the pump has accepted the first chunk and is waiting for
         // storage; all later data must stay within the fixed handoff capacity.
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -1308,13 +1514,13 @@ mod tests {
         .await
         .unwrap();
         for _ in 0..super::CAPTURE_QUEUE_CHUNKS {
-            sender.try_send("bounded".into()).unwrap();
+            sender.try_send(Ok("bounded".into())).unwrap();
         }
         assert!(matches!(
-            sender.try_send("overflow".into()),
+            sender.try_send(Ok("overflow".into())),
             Err(tokio::sync::mpsc::error::TrySendError::Full(_))
         ));
-        let blocked = tokio::spawn(async move { sender.send("waiting".into()).await });
+        let blocked = tokio::spawn(async move { sender.send(Ok("waiting".into())).await });
         output.cancel_capture();
         drop(storage);
         output.join_capture().await;
