@@ -1,10 +1,14 @@
 //! Daemon-side yamux forwarding.
 
+use anyhow::Context as _;
+use futures_util::FutureExt;
 use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
+use remote_exec_util::reconnect_log::ReconnectLog;
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
@@ -79,6 +83,93 @@ struct RetainedForward {
     changed: Notify,
     closed: CancellationToken,
     reservation: StdMutex<Option<ForwardReservation>>,
+    diagnostics: Arc<RelayDiagnostics>,
+}
+
+struct RelayDiagnostics {
+    forward_id: String,
+    role: ForwardRole,
+    failures: StdMutex<ReconnectLog>,
+}
+
+impl RelayDiagnostics {
+    fn new(forward_id: String, role: ForwardRole) -> Self {
+        Self {
+            forward_id,
+            role,
+            failures: StdMutex::new(ReconnectLog::new(1)),
+        }
+    }
+
+    fn connected(&self) {
+        let recovery = self
+            .failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .connected(0);
+        if recovery.recovered {
+            tracing::info!(forward_id = %self.forward_id, role = ?self.role,
+                suppressed_attempts = recovery.suppressed_attempts, "forward destination recovered");
+        }
+    }
+
+    fn failed(&self, protocol: &str, error: &anyhow::Error) {
+        let domain = error.downcast_ref::<DomainError>();
+        let cause = format!("{error:#}");
+        if routine_relay_end(error) {
+            tracing::debug!(forward_id = %self.forward_id, role = ?self.role, %protocol, %cause,
+                system = ?domain.and_then(|error| error.system.as_ref()), "forward relay ended");
+            return;
+        }
+        if self
+            .failures
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .failed(0, cause.clone(), false)
+            .visible
+        {
+            tracing::warn!(forward_id = %self.forward_id, role = ?self.role, %protocol, %cause,
+                code = ?domain.map(|error| error.code.as_str()),
+                system = ?domain.and_then(|error| error.system.as_ref()), "forward relay failed");
+        }
+    }
+}
+
+fn routine_relay_end(error: &anyhow::Error) -> bool {
+    if let Some(domain) = error.downcast_ref::<DomainError>() {
+        return domain.system.as_ref().is_some_and(|system| {
+            matches!(
+                system.kind.as_str(),
+                "connection_reset" | "connection_aborted" | "broken_pipe" | "not_connected"
+            )
+        });
+    }
+    if matches!(
+        error.downcast_ref::<remote_exec_mux::FrameError>(),
+        Some(remote_exec_mux::FrameError::Eof)
+    ) {
+        return true;
+    }
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|error| {
+            matches!(
+                error.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected
+            )
+        })
+}
+
+fn observe_forward_task(forward_id: &str, task: &str, result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        if !error.is_cancelled() {
+            tracing::error!(%forward_id, %task, %error, "forward task panicked");
+        }
+    }
 }
 
 enum ForwardState {
@@ -131,19 +222,19 @@ impl ForwardWorkers {
                 .is_none_or(JoinHandle::is_finished)
     }
 
-    async fn retire(&mut self) {
+    async fn retire(&mut self, forward_id: &str) {
         if let Some(task) = self.listener_task.as_mut() {
-            let _ = task.await;
+            observe_forward_task(forward_id, "listener", task.await);
         }
         self.listener_task = None;
-        while self.children.join_next().await.is_some() {}
+        while let Some(result) = self.children.join_next().await {
+            observe_forward_task(forward_id, "relay", result);
+        }
     }
 
-    fn reap_children(&mut self) {
+    fn reap_children(&mut self, forward_id: &str) {
         while let Some(result) = self.children.try_join_next() {
-            if let Err(error) = result {
-                tracing::debug!(%error, "forward child task ended");
-            }
+            observe_forward_task(forward_id, "relay", result);
         }
     }
 }
@@ -238,7 +329,7 @@ impl ForwardRegistry {
                         } => {},
                         result = completed => {
                             if let Some(Err(error)) = result {
-                                tracing::error!(%error, "forward lifecycle job stopped unexpectedly");
+                                observe_forward_task("registry", "lifecycle", Err(error));
                             }
                         }
                     }
@@ -254,9 +345,7 @@ impl ForwardRegistry {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         while let Some(result) = jobs.try_join_next() {
-            if let Err(error) = result {
-                tracing::error!(%error, "forward lifecycle job stopped unexpectedly");
-            }
+            observe_forward_task("registry", "lifecycle", result);
         }
     }
 
@@ -295,7 +384,7 @@ impl ForwardRegistry {
         self.spawn_job(async move {
             {
                 let mut workers = open.resources.workers.lock().await;
-                workers.retire().await;
+                workers.retire(&entry.forward_id).await;
                 workers.listener.take();
             }
             drop(open);
@@ -469,7 +558,7 @@ impl ForwardManager {
                         }
                     };
                     if retire {
-                        workers.retire().await;
+                        workers.retire(&entry.forward_id).await;
                         // Remove/sweep can enter Closing while retirement waits.
                         // Revalidate the exact registry entry and Open state
                         // before installing a new attachment under both locks.
@@ -491,7 +580,7 @@ impl ForwardManager {
                                     spawn_listener_task(
                                         self.handle.clone(),
                                         self.protocol_minor,
-                                        registration.forward_id.clone(),
+                                        entry.diagnostics.clone(),
                                         listener,
                                         entry.active_tcp_streams.clone(),
                                         open.cancel.clone(),
@@ -527,6 +616,10 @@ impl ForwardManager {
                 state: StdMutex::new(ForwardState::Opening(pending.clone())),
                 changed: Notify::new(),
                 closed: CancellationToken::new(),
+                diagnostics: Arc::new(RelayDiagnostics::new(
+                    registration.forward_id.clone(),
+                    registration.role,
+                )),
                 reservation: StdMutex::new(Some(ForwardReservation {
                     ownership: self.ownership.clone(),
                     broker_id: self.broker_id.clone(),
@@ -544,7 +637,11 @@ impl ForwardManager {
             self.registry.spawn_job(async move {
                 let prepared = tokio::select! {
                     _ = owner_pending.cancel.cancelled() => Err(cancelled_registration()),
-                    prepared = prepare => prepared,
+                    prepared = AssertUnwindSafe(prepare).catch_unwind() => match prepared {
+                        Ok(prepared) => prepared,
+                        Err(payload) => Err(DomainError::internal(RpcErrorCode::Internal,
+                            format!("forward preparation panicked: {}", remote_exec_util::panic_message(payload.as_ref())))),
+                    },
                 };
                 let mut prepared = Some(prepared);
                 {
@@ -623,7 +720,7 @@ impl ForwardManager {
                             spawn_listener_task(
                                 self.handle.clone(),
                                 self.protocol_minor,
-                                registration.forward_id.clone(),
+                                entry.diagnostics.clone(),
                                 listener,
                                 entry.active_tcp_streams.clone(),
                                 cancel.clone(),
@@ -734,7 +831,7 @@ impl ForwardManager {
             let detached = matches!(&*entry.state(), ForwardState::Open(open)
                 if open.connection_id == self.connection_id && open.detached_at.is_some());
             if detached {
-                workers.retire().await;
+                workers.retire(&entry.forward_id).await;
             }
         }
     }
@@ -772,7 +869,7 @@ impl ForwardManager {
         if !open.is_attached_to(&self.connection_id) || self.shutdown.is_cancelled() {
             return;
         }
-        workers.reap_children();
+        workers.reap_children(&entry.forward_id);
         let cancel = open.cancel.clone();
         let connect_endpoint = entry.connect_endpoint.clone();
         let protocol = entry.protocol;
@@ -789,13 +886,21 @@ impl ForwardManager {
         };
         let connect_timeout = self.connect_timeout;
         let max_udp_peers = self.max_udp_peers;
+        let diagnostics = entry.diagnostics.clone();
         workers.children.spawn(async move {
             guard.disarm();
             let _active = active;
             let result = match protocol {
                 ForwardProtocol::Tcp => {
                     let mut stream = stream;
-                    relay_tcp_connect(&mut stream, &connect_endpoint, cancel, connect_timeout).await
+                    relay_tcp_connect(
+                        &mut stream,
+                        &connect_endpoint,
+                        cancel,
+                        connect_timeout,
+                        &diagnostics,
+                    )
+                    .await
                 }
                 ForwardProtocol::Udp => {
                     relay_udp_connect(
@@ -804,13 +909,13 @@ impl ForwardManager {
                         max_udp_peers,
                         cancel,
                         connect_timeout,
+                        &diagnostics,
                     )
                     .await
                 }
             };
             if let Err(error) = result {
-                log_relay_error(
-                    &dial.forward_id,
+                diagnostics.failed(
                     match protocol {
                         ForwardProtocol::Tcp => "TCP",
                         ForwardProtocol::Udp => "UDP",
@@ -854,7 +959,7 @@ async fn prepare_listener(registration: ForwardRegister) -> Result<PreparedListe
 fn spawn_listener_task(
     handle: Arc<MuxHandle>,
     minor: u16,
-    forward_id: String,
+    diagnostics: Arc<RelayDiagnostics>,
     listener: &RetainedListener,
     active_tcp_streams: Arc<AtomicUsize>,
     cancel: CancellationToken,
@@ -867,7 +972,7 @@ fn spawn_listener_task(
                 run_tcp_listener(
                     handle,
                     minor,
-                    forward_id,
+                    diagnostics,
                     listener,
                     active_tcp_streams,
                     cancel,
@@ -879,7 +984,11 @@ fn spawn_listener_task(
         RetainedListener::Udp(socket) => {
             let socket = socket.clone();
             tokio::spawn(async move {
-                run_udp_listener(handle, minor, forward_id, socket, cancel).await;
+                if let Err(error) =
+                    run_udp_listener(handle, minor, diagnostics.clone(), socket, cancel).await
+                {
+                    diagnostics.failed("UDP", &error);
+                }
             })
         }
     }
@@ -896,12 +1005,13 @@ impl Drop for ActiveTcpGuard {
 async fn run_tcp_listener(
     handle: Arc<MuxHandle>,
     minor: u16,
-    forward_id: String,
+    diagnostics: Arc<RelayDiagnostics>,
     listener: Arc<TcpListener>,
     active_streams: Arc<AtomicUsize>,
     cancel: CancellationToken,
     max_active_tcp_streams: usize,
 ) {
+    let forward_id = &diagnostics.forward_id;
     let listen_endpoint = listener
         .local_addr()
         .map(|address| address.to_string())
@@ -911,20 +1021,17 @@ async fn run_tcp_listener(
     loop {
         let accepted = tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = relays.join_next(), if !relays.is_empty() => continue,
+            result = relays.join_next(), if !relays.is_empty() => {
+                if let Some(result) = result { observe_forward_task(forward_id, "TCP relay", result); }
+                continue;
+            },
             accepted = listener.accept() => accepted,
         };
         let (socket, peer) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
                 let domain = system_error::accept_error(&listen_endpoint, &error);
-                tracing::debug!(
-                    forward_id = %forward_id,
-                    kind = %domain.kind.as_str(),
-                    details = ?domain.details,
-                    message = %domain.message,
-                    "TCP forward accept failed"
-                );
+                diagnostics.failed("TCP accept", &anyhow::Error::new(domain));
                 continue;
             }
         };
@@ -965,6 +1072,8 @@ async fn run_tcp_listener(
             tracing::debug!(forward_id = %forward_id, %error, "forward accept preface failed");
             continue;
         }
+        diagnostics.connected();
+        let relay_diagnostics = diagnostics.clone();
         let relay_cancel = cancel.clone();
         relays.spawn(async move {
             let _active = active_guard;
@@ -977,18 +1086,17 @@ async fn run_tcp_listener(
                 guard.disarm();
             }
             if let Err(error) = result {
-                let domain = system_error::read_error(&peer.to_string(), &error);
-                tracing::debug!(
-                    kind = %domain.kind.as_str(),
-                    details = ?domain.details,
-                    message = %domain.message,
-                    "TCP forward relay failed"
+                relay_diagnostics.failed(
+                    "TCP",
+                    &anyhow::Error::new(tcp_relay_error(&peer.to_string(), &error)),
                 );
             }
         });
     }
     relays.abort_all();
-    while relays.join_next().await.is_some() {}
+    while let Some(result) = relays.join_next().await {
+        observe_forward_task(forward_id, "TCP relay", result);
+    }
 }
 
 async fn relay_tcp_connect(
@@ -996,6 +1104,7 @@ async fn relay_tcp_connect(
     connect_endpoint: &str,
     cancel: CancellationToken,
     connect_timeout: std::time::Duration,
+    diagnostics: &RelayDiagnostics,
 ) -> anyhow::Result<()> {
     let guard = stream.abort_guard();
     let mut socket = tokio::select! {
@@ -1019,11 +1128,12 @@ async fn relay_tcp_connect(
     socket.set_nodelay(true).map_err(|error| {
         anyhow::Error::new(system_error::connect_error(connect_endpoint, &error))
     })?;
+    diagnostics.connected();
     tokio::select! {
         _ = cancel.cancelled() => Ok(()),
         result = tokio::io::copy_bidirectional(stream, &mut socket) => {
             result.map_err(|error| {
-                anyhow::Error::new(system_error::read_error(connect_endpoint, &error))
+                anyhow::Error::new(tcp_relay_error(connect_endpoint, &error))
             })?;
             guard.disarm();
             Ok(())
@@ -1034,21 +1144,18 @@ async fn relay_tcp_connect(
 async fn run_udp_listener(
     handle: Arc<MuxHandle>,
     minor: u16,
-    forward_id: String,
+    diagnostics: Arc<RelayDiagnostics>,
     socket: Arc<UdpSocket>,
     cancel: CancellationToken,
-) {
+) -> anyhow::Result<()> {
+    let forward_id = &diagnostics.forward_id;
     let opened = tokio::select! {
-        _ = cancel.cancelled() => return,
+        _ = cancel.cancelled() => return Ok(()),
         opened = handle.open_stream() => opened,
     };
-    let mut stream = match opened {
-        Ok(stream) => stream.with_protocol_minor(minor),
-        Err(error) => {
-            tracing::debug!(forward_id = %forward_id, %error, "UDP forward stream open failed");
-            return;
-        }
-    };
+    let mut stream = opened
+        .context("opening UDP listener lane")?
+        .with_protocol_minor(minor);
     let mut guard = stream.abort_guard();
     let accept = ForwardAccept {
         forward_id: forward_id.clone(),
@@ -1056,13 +1163,11 @@ async fn run_udp_listener(
         peer: String::new(),
     };
     let preface = tokio::select! {
-        _ = cancel.cancelled() => return,
+        _ = cancel.cancelled() => return Ok(()),
         result = write_message::<msg::ForwardAccept>(&mut stream, &accept) => result,
     };
-    if let Err(error) = preface {
-        tracing::debug!(forward_id = %forward_id, %error, "UDP forward preface failed");
-        return;
-    }
+    preface.context("sending UDP listener preface")?;
+    diagnostics.connected();
     stream.set_raw_data_limit(65_536);
     let mut buffer = vec![0u8; 65_536];
     let mut pending_header = None;
@@ -1071,8 +1176,10 @@ async fn run_udp_listener(
     let mut peer_fin = false;
     loop {
         if peer_fin && outgoing.is_none() && incoming.is_none() {
-            let _ = guard.finish_ref(&mut stream).await;
-            return;
+            if let Err(error) = guard.finish_terminal_ref(&mut stream).await {
+                tracing::debug!(%forward_id, %error, "UDP lane FIN failed after graceful completion");
+            }
+            return Ok(());
         }
         let event = tokio::select! {
             _ = cancel.cancelled() => break,
@@ -1103,16 +1210,20 @@ async fn run_udp_listener(
         if let Some(result) = sent {
             if let Err(error) = result {
                 let domain = system_error::write_error("udp listener", &error);
-                tracing::debug!(message = %domain.message, "UDP forward send failed");
-                break;
+                if !matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                ) {
+                    return Err(anyhow::Error::new(domain));
+                }
             }
             incoming = None;
         }
         if let Some(progress) = progress {
             if let Some(result) = progress.flushed {
-                if result.is_err() || advance_datagram(&mut stream, &mut outgoing).is_err() {
-                    break;
-                }
+                result.context("flushing UDP listener frame")?;
+                advance_datagram(&mut stream, &mut outgoing)
+                    .context("queuing UDP listener payload")?;
             }
             if let Some(frame) = progress.frame {
                 if matches!(frame, Err(remote_exec_mux::FrameError::Eof))
@@ -1121,18 +1232,12 @@ async fn run_udp_listener(
                 {
                     peer_fin = true;
                 } else {
-                    let Ok((kind, body)) = frame else {
-                        break;
-                    };
-                    let Ok(datagram) =
-                        decode_datagram_frame(&mut pending_header, kind, body, minor)
-                    else {
-                        break;
-                    };
+                    let (kind, body) = datagram_frame(frame, pending_header.as_ref())?;
+                    let datagram = decode_datagram_frame(&mut pending_header, kind, body, minor)?;
                     if let Some((peer, body)) = datagram {
-                        let Ok(peer) = peer.parse::<SocketAddr>() else {
-                            break;
-                        };
+                        let peer = peer
+                            .parse::<SocketAddr>()
+                            .with_context(|| format!("invalid UDP reply peer `{peer}`"))?;
                         incoming = Some((peer, body));
                     }
                 }
@@ -1143,22 +1248,25 @@ async fn run_udp_listener(
                 Ok(value) => value,
                 Err(error) => {
                     let domain = system_error::read_error("udp listener", &error);
-                    tracing::debug!(message = %domain.message, "UDP forward read failed");
-                    break;
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        continue;
+                    }
+                    return Err(anyhow::Error::new(domain));
                 }
             };
-            if queue_datagram(
+            queue_datagram(
                 &mut stream,
                 &mut outgoing,
                 &peer.to_string(),
                 &buffer[..length],
             )
-            .is_err()
-            {
-                break;
-            }
+            .context("queuing UDP listener datagram")?;
         }
     }
+    Ok(())
 }
 
 /// One datagram owns its body while the header is pending, then transfers it
@@ -1272,6 +1380,7 @@ async fn relay_udp_connect(
     max_udp_peers: usize,
     cancel: CancellationToken,
     connect_timeout: std::time::Duration,
+    diagnostics: &RelayDiagnostics,
 ) -> anyhow::Result<()> {
     let minor = stream.protocol_minor();
     let mut guard = stream.abort_guard();
@@ -1285,6 +1394,7 @@ async fn relay_udp_connect(
             )))??
         }
     };
+    diagnostics.connected();
     let mut peers: HashMap<String, UdpPeer> = HashMap::new();
     let mut sequence = 0u64;
     stream.set_raw_data_limit(65_536);
@@ -1295,7 +1405,9 @@ async fn relay_udp_connect(
     let mut peer_fin = false;
     loop {
         if peer_fin && outgoing.is_none() && incoming.is_none() {
-            guard.finish_ref(&mut stream).await?;
+            if let Err(error) = guard.finish_terminal_ref(&mut stream).await {
+                tracing::debug!(forward_id = %diagnostics.forward_id, %error, "UDP lane FIN failed after graceful completion");
+            }
             return Ok(());
         }
         let (progress, sent, received) = tokio::select! {
@@ -1326,7 +1438,14 @@ async fn relay_udp_connect(
             let (peer, _) = incoming.take().unwrap();
             if let Err(error) = result {
                 let domain = system_error::write_error(&destination.to_string(), &error);
-                tracing::debug!(message = %domain.message, "UDP forward send failed");
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                ) {
+                    tracing::debug!(forward_id = %diagnostics.forward_id, system = ?domain.system, message = %domain.message, "UDP forward peer send failed");
+                } else {
+                    diagnostics.failed("UDP peer send", &anyhow::Error::new(domain));
+                }
                 peers.remove(&peer);
             }
         }
@@ -1342,14 +1461,8 @@ async fn relay_udp_connect(
                 {
                     peer_fin = true;
                 } else {
-                    let Ok((kind, body)) = frame else {
-                        break;
-                    };
-                    let Ok(datagram) =
-                        decode_datagram_frame(&mut pending_header, kind, body, minor)
-                    else {
-                        break;
-                    };
+                    let (kind, body) = datagram_frame(frame, pending_header.as_ref())?;
+                    let datagram = decode_datagram_frame(&mut pending_header, kind, body, minor)?;
                     if let Some((peer, body)) = datagram {
                         if !peers.contains_key(&peer) {
                             if peers.len() >= max_udp_peers {
@@ -1392,7 +1505,14 @@ async fn relay_udp_connect(
                 Ok(length) => length,
                 Err(error) => {
                     let domain = system_error::read_error(&peer, &error);
-                    tracing::debug!(message = %domain.message, "UDP forward peer read failed");
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset
+                    ) {
+                        tracing::debug!(forward_id = %diagnostics.forward_id, system = ?domain.system, message = %domain.message, "UDP forward peer read failed");
+                    } else {
+                        diagnostics.failed("UDP peer receive", &anyhow::Error::new(domain));
+                    }
                     peers.remove(&peer);
                     if incoming
                         .as_ref()
@@ -1414,51 +1534,60 @@ async fn relay_udp_connect(
 
 /// Headers and payloads form one datagram; a new header cannot replace an
 /// unfinished datagram, and incomplete payloads never reach a UDP socket.
+fn datagram_frame(
+    frame: Result<(MessageKind, Vec<u8>), remote_exec_mux::FrameError>,
+    pending: Option<&DatagramHeader>,
+) -> anyhow::Result<(MessageKind, Vec<u8>)> {
+    if matches!(frame, Err(remote_exec_mux::FrameError::Eof)) && pending.is_some() {
+        anyhow::bail!("UDP datagram ended before its declared payload");
+    }
+    frame.context("reading UDP datagram frame")
+}
+
 fn decode_datagram_frame(
     pending: &mut Option<DatagramHeader>,
     kind: MessageKind,
     body: Vec<u8>,
     minor: u16,
-) -> Result<Option<(String, Vec<u8>)>, ()> {
+) -> anyhow::Result<Option<(String, Vec<u8>)>> {
     match kind {
-        MessageKind::DatagramHeader if pending.is_none() => {
-            let header: DatagramHeader =
-                message_codec::decode::<msg::DatagramHeader>(&body, minor).map_err(|_| ())?;
-            if header.length > 65_536 {
-                return Err(());
-            }
+        MessageKind::DatagramHeader => {
+            anyhow::ensure!(
+                pending.is_none(),
+                "UDP datagram header replaced an unfinished datagram"
+            );
+            let header = message_codec::decode::<msg::DatagramHeader>(&body, minor)
+                .context("decoding UDP datagram header")?;
+            anyhow::ensure!(
+                header.length <= 65_536,
+                "UDP datagram length {} exceeds 65536",
+                header.length
+            );
             *pending = Some(header);
             Ok(None)
         }
         MessageKind::RawData => {
-            let header = pending.take().ok_or(())?;
-            if header.length as usize != body.len() {
-                return Err(());
-            }
+            let header = pending
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("UDP payload has no datagram header"))?;
+            anyhow::ensure!(
+                header.length as usize == body.len(),
+                "UDP datagram payload length {} differs from declared {}",
+                body.len(),
+                header.length
+            );
             Ok(Some((header.peer, body)))
         }
-        _ => Err(()),
+        _ => anyhow::bail!("unexpected UDP datagram message {kind:?}"),
     }
 }
 
-fn log_relay_error(forward_id: &str, protocol: &str, error: &anyhow::Error) {
-    if let Some(domain) = error.downcast_ref::<DomainError>() {
-        tracing::debug!(
-            forward_id = %forward_id,
-            protocol = %protocol,
-            kind = %domain.kind.as_str(),
-            details = ?domain.details,
-            message = %domain.message,
-            "forward relay ended"
-        );
-    } else {
-        tracing::debug!(
-            forward_id = %forward_id,
-            protocol = %protocol,
-            %error,
-            "forward relay ended"
-        );
-    }
+fn tcp_relay_error(endpoint: &str, error: &std::io::Error) -> DomainError {
+    // copy_bidirectional does not expose which read/write/shutdown failed.
+    // Retain the stable code, but do not invent a direction in the diagnosis.
+    let mut domain = system_error::read_error(endpoint, error);
+    domain.message = format!("TCP relay with `{endpoint}` failed: {error}");
+    domain
 }
 
 async fn bind_tcp(endpoint: &str) -> Result<TcpListener, DomainError> {
@@ -1777,6 +1906,240 @@ mod lifecycle_tests {
     }
 
     #[tokio::test]
+    async fn preparation_panic_delivers_failure_and_releases_its_owned_slot() {
+        let manager = manager(1);
+        let error = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.register_with(registration("panicked", ForwardRole::Listen), async {
+                panic!("accepted forward preparation panic");
+            }),
+        )
+        .await
+        .expect("accepted preparation must complete after panic")
+        .unwrap_err();
+        assert_eq!(error.code.as_str(), RpcErrorCode::Internal.wire_value());
+        assert!(error.message.contains("accepted forward preparation panic"));
+        let entry = manager
+            .registry
+            .entries
+            .lock()
+            .await
+            .values()
+            .next()
+            .cloned();
+        if let Some(entry) = entry {
+            tokio::time::timeout(Duration::from_secs(1), entry.closed.cancelled())
+                .await
+                .unwrap();
+        }
+        manager
+            .register(registration("recovered", ForwardRole::Connect))
+            .await
+            .unwrap();
+        manager.remove("recovered").await;
+    }
+
+    #[tokio::test]
+    async fn malformed_udp_lanes_report_the_cause_without_closing_the_connection() {
+        for listener in [false, true] {
+            for case in 0..5 {
+                let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+                let (client, mut accepted_at_client, _) =
+                    remote_exec_mux::start_client(Box::new(client_io), Default::default());
+                let (server, mut accepted_at_server, _) =
+                    remote_exec_mux::start_server(Box::new(server_io), Default::default());
+                let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+                let endpoint = socket.local_addr().unwrap().to_string();
+                let diagnostics = Arc::new(RelayDiagnostics::new(
+                    "malformed".into(),
+                    if listener {
+                        ForwardRole::Listen
+                    } else {
+                        ForwardRole::Connect
+                    },
+                ));
+                let mut task = None;
+                let mut lane = if listener {
+                    task = Some(tokio::spawn(run_udp_listener(
+                        Arc::new(server.clone()),
+                        0,
+                        diagnostics.clone(),
+                        socket,
+                        CancellationToken::new(),
+                    )));
+                    let mut lane = accepted_at_client.recv().await.unwrap();
+                    assert_eq!(
+                        read_frame(&mut lane).await.unwrap().0,
+                        MessageKind::ForwardAccept
+                    );
+                    lane
+                } else {
+                    client.open_stream().await.unwrap()
+                };
+                let header = DatagramHeader {
+                    peer: "127.0.0.1:9".into(),
+                    length: 3,
+                };
+                let expected = match case {
+                    0 => {
+                        remote_exec_mux::write_frame(&mut lane, MessageKind::RawData, b"bad")
+                            .await
+                            .unwrap();
+                        "no datagram header"
+                    }
+                    1 => {
+                        remote_exec_mux::write_frame(
+                            &mut lane,
+                            MessageKind::DatagramHeader,
+                            &[0xff],
+                        )
+                        .await
+                        .unwrap();
+                        "decoding UDP datagram header"
+                    }
+                    2 => {
+                        write_message::<msg::DatagramHeader>(&mut lane, &header)
+                            .await
+                            .unwrap();
+                        remote_exec_mux::write_frame(&mut lane, MessageKind::RawData, b"xx")
+                            .await
+                            .unwrap();
+                        "differs from declared"
+                    }
+                    3 => {
+                        write_message::<msg::DatagramHeader>(&mut lane, &header)
+                            .await
+                            .unwrap();
+                        tokio::io::AsyncWriteExt::shutdown(&mut lane).await.unwrap();
+                        "ended before its declared payload"
+                    }
+                    _ => {
+                        write_message::<msg::DatagramHeader>(&mut lane, &header)
+                            .await
+                            .unwrap();
+                        write_message::<msg::DatagramHeader>(&mut lane, &header)
+                            .await
+                            .unwrap();
+                        "unfinished datagram"
+                    }
+                };
+                let task = match task {
+                    Some(task) => task,
+                    None => {
+                        let stream = accepted_at_server.recv().await.unwrap();
+                        tokio::spawn(async move {
+                            relay_udp_connect(
+                                stream,
+                                &endpoint,
+                                4,
+                                CancellationToken::new(),
+                                Duration::from_secs(1),
+                                &diagnostics,
+                            )
+                            .await
+                        })
+                    }
+                };
+                let error = tokio::time::timeout(Duration::from_secs(1), task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap_err();
+                assert!(format!("{error:#}").contains(expected), "{error:#}");
+                assert!(!client.is_closed() && !server.is_closed());
+                // The same target connection can still carry another stream.
+                let mut healthy = client.open_stream().await.unwrap();
+                remote_exec_mux::write_frame(&mut healthy, MessageKind::RawData, b"healthy")
+                    .await
+                    .unwrap();
+                let mut received = accepted_at_server.recv().await.unwrap();
+                assert_eq!(read_frame(&mut received).await.unwrap().1, b"healthy");
+                client.close();
+                server.close();
+                tokio::join!(client.wait_closed(), server.wait_closed());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_udp_fin_is_normal_and_sends_fin_in_reply() {
+        for listener in [false, true] {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (client, mut at_client, _) =
+                remote_exec_mux::start_client(Box::new(client_io), Default::default());
+            let (server, mut at_server, _) =
+                remote_exec_mux::start_server(Box::new(server_io), Default::default());
+            let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let endpoint = socket.local_addr().unwrap().to_string();
+            let diagnostics = Arc::new(RelayDiagnostics::new(
+                "graceful".into(),
+                if listener {
+                    ForwardRole::Listen
+                } else {
+                    ForwardRole::Connect
+                },
+            ));
+            let (mut lane, task) = if listener {
+                let task = tokio::spawn(run_udp_listener(
+                    Arc::new(server.clone()),
+                    0,
+                    diagnostics,
+                    socket,
+                    CancellationToken::new(),
+                ));
+                let mut lane = at_client.recv().await.unwrap();
+                assert_eq!(
+                    read_frame(&mut lane).await.unwrap().0,
+                    MessageKind::ForwardAccept
+                );
+                (lane, Some(task))
+            } else {
+                (client.open_stream().await.unwrap(), None)
+            };
+            if !listener {
+                // Yamux publishes a lazy stream when its first frame is sent;
+                // a complete empty datagram also exercises the payload boundary.
+                write_datagram(&mut lane, "peer", b"").await.unwrap();
+            }
+            tokio::io::AsyncWriteExt::shutdown(&mut lane).await.unwrap();
+            let task = match task {
+                Some(task) => task,
+                None => {
+                    let stream = tokio::time::timeout(Duration::from_secs(1), at_server.recv())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    tokio::spawn(async move {
+                        relay_udp_connect(
+                            stream,
+                            &endpoint,
+                            4,
+                            CancellationToken::new(),
+                            Duration::from_secs(1),
+                            &RelayDiagnostics::new("graceful".into(), ForwardRole::Connect),
+                        )
+                        .await
+                    })
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(1), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(1), read_frame(&mut lane))
+                    .await
+                    .unwrap(),
+                Err(remote_exec_mux::FrameError::Eof)
+            ));
+            client.close();
+            server.close();
+            tokio::join!(client.wait_closed(), server.wait_closed());
+        }
+    }
+
+    #[tokio::test]
     async fn accepted_prepare_cannot_release_quota_ahead_of_actual_close() {
         let manager = manager(1);
         manager
@@ -1997,6 +2360,7 @@ mod lifecycle_tests {
                     2,
                     CancellationToken::new(),
                     Duration::from_secs(1),
+                    &RelayDiagnostics::new("udp-test".into(), ForwardRole::Connect),
                 )
                 .await
             }),
@@ -2072,7 +2436,15 @@ mod lifecycle_tests {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let relay = tokio::spawn(async move {
-            relay_udp_connect(stream, &endpoint, 4, task_cancel, Duration::from_secs(1)).await
+            relay_udp_connect(
+                stream,
+                &endpoint,
+                4,
+                task_cancel,
+                Duration::from_secs(1),
+                &RelayDiagnostics::new("udp-pressure".into(), ForwardRole::Connect),
+            )
+            .await
         });
         let mut bytes = [0u8; 64];
         let (_, peer) =
@@ -2116,7 +2488,10 @@ mod lifecycle_tests {
         let relay = tokio::spawn(run_udp_listener(
             Arc::new(server.clone()),
             0,
-            "udp-pressure".into(),
+            Arc::new(RelayDiagnostics::new(
+                "udp-pressure".into(),
+                ForwardRole::Listen,
+            )),
             socket,
             cancel.clone(),
         ));
@@ -2145,6 +2520,7 @@ mod lifecycle_tests {
         cancel.cancel();
         tokio::time::timeout(Duration::from_secs(2), relay)
             .await
+            .unwrap()
             .unwrap()
             .unwrap();
         client.close();
