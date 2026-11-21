@@ -8,7 +8,8 @@ inline void refused_connect_preserves_the_native_result() {
     listener.reset();
     bool failed = false;
     try {
-        UniqueSocket unexpected(connect_port_forward_socket(endpoint, "tcp", 1000U));
+        // Windows 2000 can take over a second to signal a loopback refusal.
+        UniqueSocket unexpected(connect_port_forward_socket(endpoint, "tcp", 3000U));
     } catch (const PortForwardError& error) {
         failed = true;
         TEST_ASSERT(error.code() == "port_connect_failed");
