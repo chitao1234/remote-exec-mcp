@@ -79,6 +79,8 @@ remote-exec-daemon configs/daemon.example.toml
 remote-exec-broker configs/broker.example.toml
 ```
 
+Upgrade the broker and daemons together using matching releases or revisions.
+
 The broker serves MCP over stdio by default. Configure your MCP client to launch
 it with the broker config path as its argument.
 
