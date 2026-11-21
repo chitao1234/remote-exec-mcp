@@ -216,6 +216,8 @@ public:
     // accounting. Never acquire the catalog or another archive lock in this view.
     bool maintain(std::string* error);
 
+    // True means the archive callback ran. Its own result/error belongs to
+    // that callback; subsequent retention maintenance never replaces it.
     bool perform(
         const std::string& broker_id,
         const std::string& id,

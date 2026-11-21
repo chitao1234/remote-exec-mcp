@@ -1416,7 +1416,7 @@ bool TranscriptStore::perform(
     const std::string& id,
     const std::function<bool()>& active,
     const std::function<void(Locked&)>& operation,
-    std::string* failure
+    std::string*
 ) {
     if (active && !active())
         return false;
@@ -1472,11 +1472,12 @@ bool TranscriptStore::perform(
         break;
     }
     std::string owner_error;
-    const bool owner_healthy = maintain_owner(broker_id, &owner_error);
-    (void)maintenance(&error);
-    if (!owner_healthy && failure)
-        *failure = owner_error;
-    return owner_healthy;
+    (void)maintain_owner(broker_id, &owner_error);
+    // The archive callback has already determined its operation result.
+    // Soft-waterline reclamation can fail on another archive; retain its
+    // cleanup ownership and diagnostics without replacing that result.
+    (void)maintenance(&error, owner_error);
+    return true;
 }
 
 bool TranscriptStore::Locked::missing() const {
@@ -1621,14 +1622,14 @@ bool TranscriptStore::open_session(
     std::string* error
 ) {
     bool ok = false;
-    const bool maintained = perform(
+    const bool performed = perform(
         broker_id,
         id,
         {},
         [&](Locked& view) { ok = view.open_session(id, result, error); },
         error
     );
-    return maintained && ok;
+    return performed && ok;
 }
 bool TranscriptStore::create_session(
     const std::string& broker_id,
@@ -1638,14 +1639,14 @@ bool TranscriptStore::create_session(
     bool* already_exists
 ) {
     bool ok = false;
-    const bool maintained = perform(
+    const bool performed = perform(
         broker_id,
         id,
         {},
         [&](Locked& view) { ok = view.create_session(id, result, error, already_exists); },
         error
     );
-    return maintained && ok;
+    return performed && ok;
 }
 bool TranscriptStore::continue_session(
     const std::string& broker_id,
@@ -1655,14 +1656,14 @@ bool TranscriptStore::continue_session(
     std::string* error
 ) {
     bool ok = false;
-    const bool maintained = perform(
+    const bool performed = perform(
         broker_id,
         id,
         {},
         [&](Locked& view) { ok = view.continue_session(id, from_offset, result, error); },
         error
     );
-    return maintained && ok;
+    return performed && ok;
 }
 bool TranscriptStore::append(
     const std::string& broker_id,
@@ -1672,14 +1673,14 @@ bool TranscriptStore::append(
     std::string* error
 ) {
     bool ok = false;
-    const bool maintained = perform(
+    const bool performed = perform(
         broker_id,
         id,
         {},
         [&](Locked& view) { ok = view.append(id, from, bytes, error); },
         error
     );
-    return maintained && ok;
+    return performed && ok;
 }
 bool TranscriptStore::record_gap(
     const std::string& broker_id,
@@ -1690,14 +1691,14 @@ bool TranscriptStore::record_gap(
     std::string* error
 ) {
     bool ok = false;
-    const bool maintained = perform(
+    const bool performed = perform(
         broker_id,
         id,
         {},
         [&](Locked& view) { ok = view.record_gap(id, from, to, reason, error); },
         error
     );
-    return maintained && ok;
+    return performed && ok;
 }
 bool TranscriptStore::read(
     const std::string& broker_id,
@@ -1712,7 +1713,7 @@ bool TranscriptStore::read(
     std::uint64_t* physical
 ) {
     bool ok = false;
-    const bool maintained = perform(
+    const bool performed = perform(
         broker_id,
         id,
         {},
@@ -1721,7 +1722,7 @@ bool TranscriptStore::read(
         },
         error
     );
-    return maintained && ok;
+    return performed && ok;
 }
 bool TranscriptStore::rotate_for_quota(
     const std::string& broker_id,
@@ -1731,14 +1732,14 @@ bool TranscriptStore::rotate_for_quota(
     std::string* error
 ) {
     bool ok = false;
-    const bool maintained = perform(
+    const bool performed = perform(
         broker_id,
         id,
         {},
         [&](Locked& view) { ok = view.rotate_for_quota(id, max, freed, error); },
         error
     );
-    return maintained && ok;
+    return performed && ok;
 }
 bool TranscriptStore::seal(
     const std::string& broker_id,
@@ -1747,9 +1748,9 @@ bool TranscriptStore::seal(
     std::string* error
 ) {
     bool ok = false;
-    const bool maintained =
+    const bool performed =
         perform(broker_id, id, {}, [&](Locked& view) { ok = view.seal(id, value, error); }, error);
-    return maintained && ok;
+    return performed && ok;
 }
 bool TranscriptStore::offsets(
     const std::string& broker_id,

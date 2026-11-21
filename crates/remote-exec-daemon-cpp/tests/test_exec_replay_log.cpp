@@ -792,6 +792,81 @@ void test_transcript_cleanup_tries_all_paths_and_retains_failed_entry() {
     TEST_ASSERT(store.open_session("test-broker", "two", &opened, &error));
 }
 
+void test_owner_maintenance_failure_preserves_completed_archive_results() {
+    const auto root = make_root("cpp-transcript-owner-cleanup-result");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    config.per_session_bytes = 64U;
+    config.max_transcript_bytes_per_broker = 4U;
+    config.ttl_seconds = 0U;
+    TranscriptStore store(config);
+    TranscriptOpenResult opened;
+    std::string error;
+    TEST_ASSERT(store.create_session("test-broker", "old", &opened, &error));
+    TEST_ASSERT(store.append("test-broker", "old", 0U, "old!", &error));
+    TEST_ASSERT(store.seal("test-broker", "old", test_exec::seal(4U), &error));
+    const auto owner = root / "@746573742d62726f6b6572";
+    const auto old = owner / "old.log";
+    test_fs::remove_all(old);
+    test_fs::create_directories(old);
+    test_fs::write_file_bytes(old / "blocker", "cannot remove old archive");
+    // This append crosses the owner waterline only after its own bytes have
+    // been accepted. Failing old-history cleanup cannot turn it into an error.
+    TEST_ASSERT(store.create_session("test-broker", "live", &opened, &error));
+    error.clear();
+    TEST_ASSERT(store.append("test-broker", "live", 0U, "x", &error));
+    TEST_ASSERT(error.empty());
+    TEST_ASSERT(store.retained_bytes_for_broker("test-broker") == 4U);
+    TEST_ASSERT(test_fs::exists(old / "blocker"));
+    // Maintenance may trim the live prefix. The source cursor and the read
+    // result remain valid and its own error must not become a cleanup error.
+    TEST_ASSERT(store.open_session("test-broker", "live", &opened, &error));
+    TEST_ASSERT(opened.total_bytes == 1U);
+    std::string bytes;
+    TEST_ASSERT(
+        store.read("test-broker", "live", 0U, 32U, &bytes, nullptr, nullptr, nullptr, &error)
+    );
+    error.clear();
+    TEST_ASSERT(!store.append("test-broker", "live", 8U, "bad", &error));
+    TEST_ASSERT(error == "transcript append starts past the current end");
+    TEST_ASSERT(store.seal("test-broker", "live", test_exec::seal(1U), &error));
+    // The blocked archive remains accounted and can be reclaimed later.
+    test_fs::remove_all(old);
+    TEST_ASSERT(store.create_session("test-broker", "next", &opened, &error));
+    TEST_ASSERT(store.append("test-broker", "next", 0U, "next", &error));
+    TEST_ASSERT(store.maintain(&error));
+    TEST_ASSERT(store.retained_bytes_for_broker("test-broker") <= 4U);
+}
+
+void test_rotation_temporary_failure_keeps_original_archive_retryable() {
+    const auto root = make_root("cpp-transcript-rewrite-retry");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    config.ttl_seconds = 0U;
+    TranscriptStore store(config);
+    TranscriptOpenResult opened;
+    std::string error;
+    TEST_ASSERT(store.create_session("test-broker", "live", &opened, &error));
+    TEST_ASSERT(store.append("test-broker", "live", 0U, "abcdef", &error));
+    const auto path = test_fs::path(opened.path);
+    const auto temporary = test_fs::path(opened.path + ".tmp");
+    test_fs::create_directories(temporary);
+    test_fs::write_file_bytes(temporary / "blocker", "cannot open temporary output");
+    std::uint64_t freed = 0U;
+    TEST_ASSERT(!store.rotate_for_quota("test-broker", "live", 2U, &freed, &error));
+    TEST_ASSERT(error.find("rotation destination") != std::string::npos);
+    TEST_ASSERT(freed == 0U);
+    TEST_ASSERT(test_fs::read_file_bytes(path) == "abcdef");
+    TEST_ASSERT(store.open_session("test-broker", "live", &opened, &error));
+    TEST_ASSERT(opened.earliest_offset == 0U && opened.total_bytes == 6U);
+    test_fs::remove_all(temporary);
+    TEST_ASSERT(store.append("test-broker", "live", 6U, "gh", &error));
+    TEST_ASSERT(store.rotate_for_quota("test-broker", "live", 2U, &freed, &error));
+    TEST_ASSERT(freed == 2U);
+    TEST_ASSERT(test_fs::read_file_bytes(path) == "cdefgh");
+    TEST_ASSERT(store.seal("test-broker", "live", test_exec::seal(8U), &error));
+}
+
 void test_capture_acceptance_wakes_without_polling_and_completes_once() {
     const auto acceptance = std::make_shared<ExecCaptureAcceptance>();
     const auto entered = std::make_shared<std::promise<void>>();
@@ -1059,6 +1134,8 @@ int main() {
     test_capture_acceptance_wakes_without_polling_and_completes_once();
     test_seal_preserves_typed_failure_and_rejects_conflicts();
     test_transcript_cleanup_tries_all_paths_and_retains_failed_entry();
+    test_owner_maintenance_failure_preserves_completed_archive_results();
+    test_rotation_temporary_failure_keeps_original_archive_retryable();
 #ifndef _WIN32
     test_source_io_waits_for_pool_capacity_and_serializes_work();
     test_source_io_delivers_failures_and_continues_serial_work();
