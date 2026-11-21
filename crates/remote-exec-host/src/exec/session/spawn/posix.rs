@@ -1,3 +1,4 @@
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 
@@ -7,13 +8,16 @@ use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 
 use portable_pty::{CommandBuilder, MasterPty, NativePtySystem, PtyPair, PtySystem};
+use tokio::sync::mpsc::Sender;
 
 use super::super::capability::{default_pty_size, supports_pty};
+use super::super::output_pump::{CaptureResult, CaptureWorker, spawn_capture_worker};
 #[cfg(unix)]
 pub(super) use super::super::reader::PollWake as ReaderWake;
 use super::{
-    CaptureReader, LiveSession, ProcessEnvironment, ReplayRoot, SessionWriter, SpawnCommand,
-    WindowsPtyBackendOverride,
+    CaptureDecoder, CaptureReader, LiveSession, PIPE_OUTPUT_READ_BUFFER_SIZE, ProcessEnvironment,
+    ReplayRoot, SessionWriter, SpawnCommand, WindowsPtyBackendOverride, capture_read_error,
+    capture_reader_panic,
 };
 
 pub(super) fn spawn_tty_session(
@@ -103,5 +107,53 @@ pub(super) fn configure_pipe_command(
                 Err(std::io::Error::last_os_error())
             }
         });
+    }
+}
+
+pub(super) fn spawn_decoded_reader<D>(
+    mut reader: CaptureReader,
+    sender: Sender<CaptureResult>,
+    mut decoder: D,
+) -> std::io::Result<CaptureWorker>
+where
+    D: CaptureDecoder + Send + 'static,
+{
+    spawn_capture_worker("remote-exec-output-reader", move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            capture_blocking_reader(&mut reader, &sender, &mut decoder)
+        }));
+        let error = match result {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => capture_read_error(error),
+            Err(panic) => capture_reader_panic(panic.as_ref()),
+        };
+        let _ = sender.blocking_send(Err(error));
+    })
+}
+
+fn capture_blocking_reader<R: Read, D: CaptureDecoder>(
+    reader: &mut R,
+    sender: &Sender<CaptureResult>,
+    decoder: &mut D,
+) -> std::io::Result<()> {
+    let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => {
+                if let Some(chunk) = decoder.finish() {
+                    let _ = sender.blocking_send(Ok(chunk));
+                }
+                return Ok(());
+            }
+            Ok(read) => {
+                if let Some(chunk) = decoder.push(&buffer[..read]) {
+                    if sender.blocking_send(Ok(chunk)).is_err() {
+                        return Ok(());
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
 }

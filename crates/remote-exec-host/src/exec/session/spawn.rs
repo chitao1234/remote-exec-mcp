@@ -1,9 +1,7 @@
 use anyhow::Context;
-#[cfg(not(windows))]
+#[cfg(not(any(unix, windows)))]
 use std::io::Read;
 use std::process::{Command, Stdio};
-#[cfg(not(any(unix, windows)))]
-use std::sync::Mutex as StdMutex;
 
 use portable_pty::CommandBuilder;
 use tokio::sync::mpsc::{Sender, channel};
@@ -14,10 +12,6 @@ use crate::exec::replay_root::ReplayRoot;
 
 use super::child::{PtySession, SessionChild};
 use super::live::{LiveSession, new_live_session};
-#[cfg(windows)]
-use super::output_pump::spawn_capture_task;
-#[cfg(not(windows))]
-use super::output_pump::spawn_capture_worker;
 use super::output_pump::{
     CAPTURE_QUEUE_CHUNKS, CaptureResult, CaptureWorker, SessionOutput, SessionWriter,
 };
@@ -29,6 +23,8 @@ mod native;
 #[cfg(windows)]
 #[path = "spawn/windows.rs"]
 mod native;
+
+use native::spawn_decoded_reader;
 
 #[cfg(any(unix, windows))]
 type CaptureReader = super::reader::OutputReader;
@@ -290,66 +286,6 @@ trait CaptureDecoder {
     fn finish(&mut self) -> Option<String>;
 }
 
-fn spawn_decoded_reader<D>(
-    mut reader: CaptureReader,
-    sender: Sender<CaptureResult>,
-    mut decoder: D,
-) -> std::io::Result<CaptureWorker>
-where
-    D: CaptureDecoder + Send + 'static,
-{
-    #[cfg(windows)]
-    return Ok(spawn_capture_task(async move {
-        use futures_util::FutureExt;
-        use std::panic::AssertUnwindSafe;
-        let result = AssertUnwindSafe(async {
-            // This allocation stays stable while the kernel owns OVERLAPPED I/O.
-            let mut buffer = vec![0u8; PIPE_OUTPUT_READ_BUFFER_SIZE].into_boxed_slice();
-            loop {
-                let (chunk, eof) = match reader.read(&mut buffer).await {
-                    Ok(0) => (decoder.finish(), true),
-                    Ok(count) => (decoder.push(&buffer[..count]), false),
-                    Err(error)
-                        if error.kind() == std::io::ErrorKind::Interrupted
-                            && reader.is_cancelled() =>
-                    {
-                        (decoder.finish(), true)
-                    }
-                    Err(error) => return Err(error),
-                };
-                if let Some(chunk) = chunk {
-                    if sender.send(Ok(chunk)).await.is_err() {
-                        return Ok(());
-                    }
-                }
-                if eof {
-                    return Ok(());
-                }
-            }
-        })
-        .catch_unwind()
-        .await;
-        let error = match result {
-            Ok(Ok(())) => return,
-            Ok(Err(error)) => capture_read_error(error),
-            Err(panic) => capture_reader_panic(panic.as_ref()),
-        };
-        let _ = sender.send(Err(error)).await;
-    }));
-    #[cfg(not(windows))]
-    spawn_capture_worker("remote-exec-output-reader", move || {
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            capture_blocking_reader(&mut reader, &sender, &mut decoder)
-        }));
-        let error = match result {
-            Ok(Ok(())) => return,
-            Ok(Err(error)) => capture_read_error(error),
-            Err(panic) => capture_reader_panic(panic.as_ref()),
-        };
-        let _ = sender.blocking_send(Err(error));
-    })
-}
-
 fn capture_read_error(error: std::io::Error) -> crate::HostRpcError {
     crate::HostRpcError::internal(
         remote_exec_proto::rpc::RpcErrorCode::FileReadFailed,
@@ -364,34 +300,6 @@ fn capture_reader_panic(panic: &(dyn std::any::Any + Send)) -> crate::HostRpcErr
         format!("exec output reader panicked: {}", panic_message(panic)),
     )
     .with_operation("exec_capture")
-}
-
-#[cfg(not(windows))]
-fn capture_blocking_reader<R: Read, D: CaptureDecoder>(
-    reader: &mut R,
-    sender: &Sender<CaptureResult>,
-    decoder: &mut D,
-) -> std::io::Result<()> {
-    let mut buffer = [0u8; PIPE_OUTPUT_READ_BUFFER_SIZE];
-    loop {
-        match reader.read(&mut buffer) {
-            Ok(0) => {
-                if let Some(chunk) = decoder.finish() {
-                    let _ = sender.blocking_send(Ok(chunk));
-                }
-                return Ok(());
-            }
-            Ok(read) => {
-                if let Some(chunk) = decoder.push(&buffer[..read]) {
-                    if sender.blocking_send(Ok(chunk)).is_err() {
-                        return Ok(());
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error),
-        }
-    }
 }
 
 #[cfg(not(windows))]
