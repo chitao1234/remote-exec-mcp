@@ -1,0 +1,189 @@
+#pragma once
+
+namespace forward_error_test {
+
+inline void refused_connect_preserves_the_native_result() {
+    UniqueSocket listener(bind_port_forward_socket("127.0.0.1:0", "tcp"));
+    const auto endpoint = socket_local_endpoint(listener.get());
+    listener.reset();
+    bool failed = false;
+    try {
+        UniqueSocket unexpected(connect_port_forward_socket(endpoint, "tcp", 1000U));
+    } catch (const PortForwardError& error) {
+        failed = true;
+        TEST_ASSERT(error.code() == "port_connect_failed");
+        TEST_ASSERT(error.system().has);
+        if (error.system().value.kind != "connection_refused")
+            TEST_FAIL_MESSAGE(
+                "expected connection_refused, got " + error.system().value.kind + ": "
+                + error.what()
+            );
+        TEST_ASSERT(error.system().value.os_code.has);
+#ifdef _WIN32
+        TEST_ASSERT(error.system().value.os_code.value == WSAECONNREFUSED);
+#else
+        TEST_ASSERT(error.system().value.os_code.value == ECONNREFUSED);
+#endif
+        TEST_ASSERT(error.system().value.endpoint.has);
+        TEST_ASSERT(error.system().value.endpoint.value == endpoint);
+        TEST_ASSERT(std::string(error.what()).find("connect") != std::string::npos);
+    }
+    TEST_ASSERT(failed);
+}
+
+inline void failed_dial_does_not_strand_retirement(remote_exec::wire::ForwardProtocol protocol) {
+    EventLoop loop;
+    BlockingPool pool(1U, 8U);
+    DaemonConfig config;
+    auto ownership = std::make_shared<MuxOwnership>(1U);
+    auto registry = std::make_shared<MuxForwardRegistry>(ownership, &loop, 3600000U);
+    registry->set_self(registry);
+    const auto reset = std::make_shared<std::promise<std::uint32_t>>();
+    auto reset_ready = reset->get_future();
+    MuxForwardManager::Options options;
+    options.limits = &config.port_forward_limits;
+    options.loop = &loop;
+    options.pool = &pool;
+    options.registry = registry;
+    options.reset = [reset](std::uint32_t stream) { reset->set_value(stream); };
+    auto manager = std::make_shared<MuxForwardManager>(options);
+    manager->set_owner("failed-dial-owner", ownership, remote_exec::contract::kMaxProtocolMinor);
+    std::thread worker([&]() { loop.run(); });
+
+    remote_exec::wire::ForwardRegister request;
+    request.forward_id = "failed-dial";
+    request.role = remote_exec::wire::ForwardRole::Connect;
+    request.protocol = protocol;
+    // Registration installs a connect role without resolving it. Resolution
+    // fails on the accepted worker, and must still deliver its completion.
+    request.connect_endpoint = "127.0.0.1:invalid-port";
+    request.listen_endpoint = "127.0.0.1:0";
+    const auto registered = std::make_shared<std::promise<remote_exec::wire::ForwardRegisterAck>>();
+    auto registration = registered->get_future();
+    on_loop(loop, [&]() {
+        manager->register_forward_async(
+            request,
+            [registered](const remote_exec::wire::ForwardRegisterAck& ack) {
+                registered->set_value(ack);
+            }
+        );
+    });
+    TEST_ASSERT(registration.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(!registration.get().error.has);
+    on_loop(loop, [&]() {
+        remote_exec::wire::ForwardDial dial;
+        dial.forward_id = request.forward_id;
+        manager->on_dial(71U, dial);
+    });
+    TEST_ASSERT(reset_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(reset_ready.get() == 71U);
+    const auto removed = std::make_shared<std::promise<void>>();
+    auto removal = removed->get_future();
+    on_loop(loop, [&]() {
+        TEST_ASSERT(!manager->owns_stream(71U));
+        manager->remove_forward_async(request.forward_id, [removed]() { removed->set_value(); });
+    });
+    TEST_ASSERT(removal.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    std::string error;
+    TEST_ASSERT(ownership->reserve_forward("failed-dial-owner", &error));
+    ownership->release_forward("failed-dial-owner");
+
+    // The same ID can be admitted again after the failed worker and removal.
+    request.connect_endpoint = "127.0.0.1:9";
+    const auto replacement =
+        std::make_shared<std::promise<remote_exec::wire::ForwardRegisterAck>>();
+    auto replaced = replacement->get_future();
+    on_loop(loop, [&]() {
+        manager->register_forward_async(
+            request,
+            [replacement](const remote_exec::wire::ForwardRegisterAck& ack) {
+                replacement->set_value(ack);
+            }
+        );
+    });
+    TEST_ASSERT(replaced.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(!replaced.get().error.has);
+    on_loop(loop, [&]() {
+        manager->close();
+        registry->shutdown();
+    });
+    pool.stop();
+    on_loop(loop, [&]() {
+        manager.reset();
+        loop.stop();
+    });
+    worker.join();
+}
+
+inline void bind_failure_keeps_the_management_error() {
+    UniqueSocket occupied(bind_port_forward_socket("127.0.0.1:0", "tcp"));
+    const auto endpoint = socket_local_endpoint(occupied.get());
+    EventLoop loop;
+    BlockingPool pool(1U, 8U);
+    DaemonConfig config;
+    auto ownership = std::make_shared<MuxOwnership>(1U);
+    auto registry = std::make_shared<MuxForwardRegistry>(ownership, &loop, 3600000U);
+    registry->set_self(registry);
+    unsigned resets = 0U;
+    MuxForwardManager::Options options;
+    options.limits = &config.port_forward_limits;
+    options.loop = &loop;
+    options.pool = &pool;
+    options.registry = registry;
+    options.reset = [&](std::uint32_t) { ++resets; };
+    auto manager = std::make_shared<MuxForwardManager>(options);
+    manager->set_owner("failed-bind-owner", ownership, remote_exec::contract::kMaxProtocolMinor);
+    std::thread worker([&]() { loop.run(); });
+    remote_exec::wire::ForwardRegister request;
+    request.forward_id = "failed-bind";
+    request.role = remote_exec::wire::ForwardRole::Listen;
+    request.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+    request.listen_endpoint = endpoint;
+    request.connect_endpoint = "127.0.0.1:9";
+    const auto registered = std::make_shared<std::promise<remote_exec::wire::ForwardRegisterAck>>();
+    auto registration = registered->get_future();
+    on_loop(loop, [&]() {
+        manager->register_forward_async(
+            request,
+            [registered](const remote_exec::wire::ForwardRegisterAck& ack) {
+                registered->set_value(ack);
+            }
+        );
+    });
+    TEST_ASSERT(registration.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto ack = registration.get();
+    TEST_ASSERT(ack.error.has);
+#ifdef _WIN32
+    // SO_REUSEADDR may let bind succeed and make listen report the conflict.
+    TEST_ASSERT(
+        ack.error.value.code == "port_in_use" || ack.error.value.code == "port_bind_failed"
+    );
+#else
+    TEST_ASSERT(ack.error.value.code == "port_in_use");
+#endif
+    TEST_ASSERT(ack.error.value.system.has);
+    TEST_ASSERT(ack.error.value.system.value.kind == "address_in_use");
+    TEST_ASSERT(ack.error.value.system.value.os_code.has);
+    TEST_ASSERT(ack.error.value.system.value.endpoint.has);
+    TEST_ASSERT(ack.error.value.system.value.endpoint.value == endpoint);
+    on_loop(loop, [&]() {
+        TEST_ASSERT(resets == 0U);
+        manager->close();
+        registry->shutdown();
+    });
+    pool.stop();
+    on_loop(loop, [&]() {
+        manager.reset();
+        loop.stop();
+    });
+    worker.join();
+}
+
+inline void run() {
+    refused_connect_preserves_the_native_result();
+    failed_dial_does_not_strand_retirement(remote_exec::wire::ForwardProtocol::Tcp);
+    failed_dial_does_not_strand_retirement(remote_exec::wire::ForwardProtocol::Udp);
+    bind_failure_keeps_the_management_error();
+}
+
+} // namespace forward_error_test

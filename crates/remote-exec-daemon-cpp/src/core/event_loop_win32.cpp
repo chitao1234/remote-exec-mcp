@@ -52,17 +52,19 @@ std::size_t select_group_count(std::size_t app_sockets) {
 }
 
 struct SelectGroup {
-    SelectGroup() : read_master(), write_master(), read_fds(), write_fds() {
+    SelectGroup() : read_master(), write_master(), read_fds(), write_fds(), except_fds() {
         FD_ZERO(&read_master);
         FD_ZERO(&write_master);
         FD_ZERO(&read_fds);
         FD_ZERO(&write_fds);
+        FD_ZERO(&except_fds);
     }
 
     fd_set read_master;
     fd_set write_master;
     fd_set read_fds;
     fd_set write_fds;
+    fd_set except_fds;
     std::vector<SOCKET> watched;
 };
 
@@ -354,6 +356,9 @@ void EventLoop::run() {
             // need restoring when watcher membership and interests are stable.
             group.read_fds = group.read_master;
             group.write_fds = group.write_master;
+            // Failed nonblocking connects become exceptional, not writable.
+            // Their owner wakes on WRITE and collects the actual SO_ERROR.
+            group.except_fds = group.write_master;
         }
 
         struct timeval timeout;
@@ -391,7 +396,7 @@ void EventLoop::run() {
                 0,
                 &groups[i].read_fds,
                 &groups[i].write_fds,
-                nullptr,
+                &groups[i].except_fds,
                 i == 0U ? timeout_ptr : &zero_timeout
             );
             if (ready == SOCKET_ERROR) {
@@ -399,6 +404,7 @@ void EventLoop::run() {
                 if (error == WSAEINTR) {
                     FD_ZERO(&groups[i].read_fds);
                     FD_ZERO(&groups[i].write_fds);
+                    FD_ZERO(&groups[i].except_fds);
                     continue;
                 }
                 log_message(
@@ -428,7 +434,8 @@ void EventLoop::run() {
                 if (FD_ISSET(fd, &groups[group].read_fds)) {
                     bits |= IO_READ;
                 }
-                if (FD_ISSET(fd, &groups[group].write_fds)) {
+                if (FD_ISSET(fd, &groups[group].write_fds)
+                    || FD_ISSET(fd, &groups[group].except_fds)) {
                     bits |= IO_WRITE;
                 }
                 if (bits == 0) {

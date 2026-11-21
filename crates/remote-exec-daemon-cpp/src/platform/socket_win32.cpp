@@ -448,15 +448,18 @@ int wait_socket_writable(SOCKET socket, unsigned long timeout_ms) {
     fd_set writefds;
     FD_ZERO(&writefds);
     FD_SET(socket, &writefds);
+    fd_set exceptfds = writefds;
 
     timeval timeout;
     timeout.tv_sec = static_cast<long>(timeout_ms / 1000UL);
     timeout.tv_usec = static_cast<long>((timeout_ms % 1000UL) * 1000UL);
-    const int selected = select(0, nullptr, &writefds, nullptr, &timeout);
+    // Winsock reports a failed nonblocking connect in exceptfds rather than
+    // writefds. The caller reads SO_ERROR for its actual completion result.
+    const int selected = select(0, nullptr, &writefds, &exceptfds, &timeout);
     if (selected <= 0) {
         return selected;
     }
-    return FD_ISSET(socket, &writefds) ? 1 : 0;
+    return FD_ISSET(socket, &writefds) || FD_ISSET(socket, &exceptfds) ? 1 : 0;
 }
 
 int socket_error_option(SOCKET socket, int* socket_error) {

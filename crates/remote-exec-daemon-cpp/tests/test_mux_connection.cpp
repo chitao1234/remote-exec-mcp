@@ -4201,6 +4201,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 #include "test_file_limits.h"
 #include "test_file_write_stream.h"
 #include "test_forward_backpressure.h"
+#include "test_forward_errors.h"
 #include "test_image_limits.h"
 #include "test_mux_exec_native.h"
 #include "test_mux_session_lifecycle.h"
@@ -4216,6 +4217,10 @@ int main(int argc, char** argv) {
         return fixture_exit;
 #endif
     NetworkSession network;
+    if (argc == 2 && std::string(argv[1]) == "--forward-errors") {
+        forward_error_test::run();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--transfer-roundtrip") {
         test_transfer_roundtrip_over_mux();
         return 0;
@@ -4261,6 +4266,7 @@ int main(int argc, char** argv) {
     test_typed_message_binding();
     test_message_factories_reject_unsendable_payloads();
     run_tls_peer_policy_tests();
+    forward_error_test::run();
     test_ownership_quotas();
     test_forward_connection_budget_preserves_tcp_bytes_and_fin();
     test_forward_connection_budget_preserves_udp_datagram();

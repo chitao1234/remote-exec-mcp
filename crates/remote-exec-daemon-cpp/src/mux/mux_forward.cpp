@@ -15,7 +15,9 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
+#include "core/exception_message.h"
 #include "core/logging.h"
+#include "core/reconnect_diagnostics.h"
 #include "core/stream.h"
 #include "generated/contract.h"
 #include "mux/envelope.h"
@@ -100,6 +102,7 @@ struct MuxForwardRole {
     std::map<std::uint32_t, std::shared_ptr<ForwardUdpRelay>> udp;
     std::vector<std::function<void()>> retired;
     std::function<void(const std::function<void()>&)> remove;
+    ReconnectDiagnostics connect_diagnostics;
 
     bool matches(const ForwardRegister& registration) const {
         // The broker replaces an ephemeral listen request with our bound
@@ -155,6 +158,7 @@ struct ForwardUdpRelay : ForwardStreamOwner {
     std::deque<std::pair<std::string, OwnedBytes>> pending_datagrams;
     std::size_t pending_bytes;
     std::map<std::string, std::shared_ptr<ForwardUdpPeer>> peers;
+    ReconnectDiagnostics io_diagnostics;
 };
 
 struct ForwardPreparation {
@@ -168,6 +172,48 @@ struct ForwardPreparation {
     UniqueSocket udp_socket;
     std::string bound_endpoint;
 };
+
+namespace {
+void report_forward_failure(
+    const std::shared_ptr<MuxForwardRole>& role,
+    ReconnectDiagnostics& diagnostics,
+    std::uint32_t stream_id,
+    const char* operation,
+    const std::string& reason
+) {
+    const auto level =
+        diagnostics.failed(platform::monotonic_ms(), std::string(operation) + ": " + reason, false);
+    if (!log_enabled(level))
+        return;
+    log_message(
+        level,
+        "forward",
+        LogMessageBuilder("forward connection operation failed")
+            .quoted_field("forward_id", role->forward_id)
+            .quoted_field("broker_id", role->broker_id)
+            .field("stream_id", stream_id)
+            .quoted_field("endpoint", role->connect_endpoint)
+            .quoted_field("operation", operation)
+            .quoted_field("reason", reason)
+            .str()
+    );
+}
+
+void report_connect_recovery(const std::shared_ptr<MuxForwardRole>& role) {
+    const auto recovery = role->connect_diagnostics.activated(platform::monotonic_ms());
+    if (recovery.recovered)
+        log_message(
+            LOG_INFO,
+            "forward",
+            LogMessageBuilder("forward destination operation recovered")
+                .quoted_field("forward_id", role->forward_id)
+                .quoted_field("endpoint", role->connect_endpoint)
+                .field("duration_ms", recovery.duration_ms)
+                .field("suppressed", recovery.suppressed)
+                .str()
+        );
+}
+} // namespace
 MuxForwardRegistry::MuxForwardRegistry(
     const std::shared_ptr<MuxOwnership>& ownership,
     EventLoop* loop,
@@ -540,7 +586,8 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     );
     void finish_tcp_connect(
         const std::shared_ptr<TcpRelay>& relay,
-        const std::shared_ptr<UniqueSocket>& socket
+        const std::shared_ptr<UniqueSocket>& socket,
+        const std::exception_ptr& failure
     );
 
     bool register_tcp_listener(
@@ -575,7 +622,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     void finish_udp_resolve(
         const std::shared_ptr<UdpRelay>& relay,
         const std::shared_ptr<SocketAddress>& destination,
-        bool resolved
+        const std::exception_ptr& failure
     );
     std::shared_ptr<UdpPeer> udp_peer_for(
         const std::shared_ptr<UdpRelay>& relay,
@@ -924,11 +971,11 @@ void MuxForwardManager::Impl::register_forward_async(
             else
                 work->udp_socket = std::move(socket);
         } catch (const PortForwardError& error) {
-            work->error = error.what();
+            work->error = exception_message(std::current_exception());
             work->error_code = error.code();
             work->error_system = error.system();
-        } catch (const std::exception& error) {
-            work->error = error.what();
+        } catch (...) {
+            work->error = exception_message(std::current_exception());
             work->error_code = "internal_error";
         }
         loop->post([self, role]() {
@@ -961,12 +1008,42 @@ void MuxForwardManager::Impl::finish_registration(const std::shared_ptr<ForwardE
     bool ok = false, quota = false;
     std::string error = work->error, code = work->error_code, endpoint;
     auto system = work->error_system;
-    if (!closed_ && role->phase == ForwardEntry::Phase::Preparing && error.empty())
-        ok = register_forward(work->registration, &error, &endpoint, &quota, &code, &system, role);
+    if (!closed_ && role->phase == ForwardEntry::Phase::Preparing && error.empty()) {
+        try {
+            ok = register_forward(
+                work->registration,
+                &error,
+                &endpoint,
+                &quota,
+                &code,
+                &system,
+                role
+            );
+        } catch (const PortForwardError& failure) {
+            error = exception_message(std::current_exception());
+            code = failure.code();
+            system = failure.system();
+        } catch (...) {
+            error = exception_message(std::current_exception());
+            code = "internal_error";
+        }
+    }
     if (!ok && error.empty()) {
         error = "forward registration was cancelled";
         code = "unavailable";
     }
+    if (!ok && code == "internal_error")
+        log_message(
+            LOG_ERROR,
+            "forward",
+            LogMessageBuilder("forward registration failed")
+                .quoted_field("forward_id", role->forward_id)
+                .quoted_field("broker_id", role->broker_id)
+                .quoted_field("listen_endpoint", role->listen_endpoint)
+                .quoted_field("connect_endpoint", role->connect_endpoint)
+                .quoted_field("reason", error)
+                .str()
+        );
     const auto callbacks = work->callbacks;
     role->preparation.reset();
     if (!ok)
@@ -1083,7 +1160,11 @@ bool MuxForwardManager::Impl::register_tcp_listener(
             close_socket(raw);
         }
         if (error != nullptr) {
-            *error = forward_error_message("opening tcp listener", endpoint, ex.what());
+            *error = forward_error_message(
+                "opening tcp listener",
+                endpoint,
+                exception_message(std::current_exception())
+            );
         }
         if (error_code != nullptr) {
             *error_code = ex.code();
@@ -1092,12 +1173,16 @@ bool MuxForwardManager::Impl::register_tcp_listener(
             *error_system = ex.system();
         }
         return false;
-    } catch (const std::exception& ex) {
+    } catch (...) {
         if (raw != INVALID_SOCKET) {
             close_socket(raw);
         }
         if (error != nullptr) {
-            *error = forward_error_message("opening tcp listener", endpoint, ex.what());
+            *error = forward_error_message(
+                "opening tcp listener",
+                endpoint,
+                exception_message(std::current_exception())
+            );
         }
         if (error_code != nullptr) {
             *error_code = "internal_error";
@@ -1136,7 +1221,11 @@ bool MuxForwardManager::Impl::register_tcp_listener(
             options_.loop->remove(raw);
             entry->listener.reset();
             if (error != nullptr) {
-                *error = forward_error_message("opening tcp listener", endpoint, ex.what());
+                *error = forward_error_message(
+                    "opening tcp listener",
+                    endpoint,
+                    exception_message(std::current_exception())
+                );
             }
             if (error_code != nullptr) {
                 *error_code = ex.code();
@@ -1145,14 +1234,18 @@ bool MuxForwardManager::Impl::register_tcp_listener(
                 *error_system = ex.system();
             }
             return false;
-        } catch (const std::exception& ex) {
+        } catch (...) {
             options_.loop->remove(raw);
             entry->listener.reset();
             if (error != nullptr) {
-                *error = forward_error_message("opening tcp listener", endpoint, ex.what());
+                *error = forward_error_message(
+                    "opening tcp listener",
+                    endpoint,
+                    exception_message(std::current_exception())
+                );
             }
             if (error_code != nullptr) {
-                *error_code = "port_bind_failed";
+                *error_code = "internal_error";
             }
             return false;
         }
@@ -1182,7 +1275,11 @@ bool MuxForwardManager::Impl::register_udp_listener(
             close_socket(raw);
         }
         if (error != nullptr) {
-            *error = forward_error_message("opening udp listener", endpoint, ex.what());
+            *error = forward_error_message(
+                "opening udp listener",
+                endpoint,
+                exception_message(std::current_exception())
+            );
         }
         if (error_code != nullptr) {
             *error_code = ex.code();
@@ -1191,12 +1288,16 @@ bool MuxForwardManager::Impl::register_udp_listener(
             *error_system = ex.system();
         }
         return false;
-    } catch (const std::exception& ex) {
+    } catch (...) {
         if (raw != INVALID_SOCKET) {
             close_socket(raw);
         }
         if (error != nullptr) {
-            *error = forward_error_message("opening udp listener", endpoint, ex.what());
+            *error = forward_error_message(
+                "opening udp listener",
+                endpoint,
+                exception_message(std::current_exception())
+            );
         }
         if (error_code != nullptr) {
             *error_code = "internal_error";
@@ -1210,7 +1311,11 @@ bool MuxForwardManager::Impl::register_udp_listener(
     } catch (const PortForwardError& ex) {
         close_socket(raw);
         if (error != nullptr) {
-            *error = forward_error_message("opening udp listener", endpoint, ex.what());
+            *error = forward_error_message(
+                "opening udp listener",
+                endpoint,
+                exception_message(std::current_exception())
+            );
         }
         if (error_code != nullptr) {
             *error_code = ex.code();
@@ -1219,13 +1324,17 @@ bool MuxForwardManager::Impl::register_udp_listener(
             *error_system = ex.system();
         }
         return false;
-    } catch (const std::exception& ex) {
+    } catch (...) {
         close_socket(raw);
         if (error != nullptr) {
-            *error = forward_error_message("opening udp listener", endpoint, ex.what());
+            *error = forward_error_message(
+                "opening udp listener",
+                endpoint,
+                exception_message(std::current_exception())
+            );
         }
         if (error_code != nullptr) {
-            *error_code = "port_bind_failed";
+            *error_code = "internal_error";
         }
         return false;
     }
@@ -1335,10 +1444,19 @@ void MuxForwardManager::Impl::accept_ready(const std::shared_ptr<ForwardEntry>& 
             if (would_block_error(error)) {
                 return;
             }
+            report_forward_failure(
+                entry,
+                entry->connect_diagnostics,
+                0U,
+                "TCP accept",
+                socket_error_message("accept", error)
+            );
             return;
         }
         if (!socket_set_nonblocking(accepted, true)) {
+            const auto failure = socket_error_message("setting accepted TCP socket non-blocking");
             close_socket(accepted);
+            report_forward_failure(entry, entry->connect_diagnostics, 0U, "TCP accept", failure);
             continue;
         }
         if (entry->phase != ForwardEntry::Phase::Attached
@@ -1434,14 +1552,20 @@ void MuxForwardManager::Impl::tcp_events(std::uint32_t stream_id, int bits) {
     if (!relay || relay->closed || !relay->socket) {
         return;
     }
-    if ((bits & IO_READ) != 0) {
-        tcp_socket_readable(relay);
-    }
-    if (relay->closed) {
-        return;
-    }
-    if ((bits & IO_WRITE) != 0) {
-        tcp_pump_to_socket(relay);
+    try {
+        if ((bits & IO_READ) != 0)
+            tcp_socket_readable(relay);
+        if (!relay->closed && (bits & IO_WRITE) != 0)
+            tcp_pump_to_socket(relay);
+    } catch (...) {
+        report_forward_failure(
+            relay->entry,
+            relay->entry->connect_diagnostics,
+            stream_id,
+            "TCP relay",
+            exception_message(std::current_exception())
+        );
+        close_tcp_relay(relay, true);
     }
 }
 
@@ -1498,6 +1622,13 @@ void MuxForwardManager::Impl::tcp_socket_readable(const std::shared_ptr<TcpRelay
         tcp_finish(relay);
         return;
     }
+    report_forward_failure(
+        relay->entry,
+        relay->entry->connect_diagnostics,
+        relay->stream_id,
+        "TCP read",
+        relay->socket->failure()
+    );
     reset_stream(relay->stream_id);
     close_tcp_relay(relay, false);
     return;
@@ -1546,6 +1677,13 @@ void MuxForwardManager::Impl::tcp_pump_to_socket(const std::shared_ptr<TcpRelay>
             tcp_update_interest(relay);
             return;
         }
+        report_forward_failure(
+            relay->entry,
+            relay->entry->connect_diagnostics,
+            relay->stream_id,
+            "TCP write",
+            relay->socket->failure()
+        );
         reset_stream(relay->stream_id);
         close_tcp_relay(relay, false);
         return;
@@ -1646,27 +1784,42 @@ std::shared_ptr<MuxForwardManager::Impl::TcpRelay> MuxForwardManager::Impl::begi
                                       : DEFAULT_PORT_FORWARD_CONNECT_TIMEOUT_MS;
 
     if (options_.pool == nullptr) {
+        std::exception_ptr failure;
         try {
             holder->reset(connect_port_forward_socket(endpoint, "tcp", timeout));
             set_socket_nonblocking(holder->get(), true);
-        } catch (const std::exception&) {
+        } catch (...) {
+            failure = std::current_exception();
             holder->reset();
         }
-        finish_tcp_connect(relay, holder);
+        finish_tcp_connect(relay, holder, failure);
         return relay;
     }
 
     const auto self = shared_from_this();
     ++entry->workers;
     const bool posted = options_.pool->post([self, relay, holder, endpoint, timeout]() {
+        std::exception_ptr failure;
         try {
             holder->reset(connect_port_forward_socket(endpoint, "tcp", timeout));
             set_socket_nonblocking(holder->get(), true);
-        } catch (const std::exception&) {
+        } catch (...) {
+            failure = std::current_exception();
             holder->reset();
         }
-        self->options_.loop->post([self, relay, holder]() {
-            self->finish_tcp_connect(relay, holder);
+        self->options_.loop->post([self, relay, holder, failure]() {
+            try {
+                self->finish_tcp_connect(relay, holder, failure);
+            } catch (...) {
+                report_forward_failure(
+                    relay->entry,
+                    relay->entry->connect_diagnostics,
+                    relay->stream_id,
+                    "install TCP connection",
+                    exception_message(std::current_exception())
+                );
+                self->close_tcp_relay(relay, true);
+            }
             holder->reset();
             --relay->entry->workers;
             self->finish_retirement(relay->entry);
@@ -1682,12 +1835,20 @@ std::shared_ptr<MuxForwardManager::Impl::TcpRelay> MuxForwardManager::Impl::begi
 
 void MuxForwardManager::Impl::finish_tcp_connect(
     const std::shared_ptr<TcpRelay>& relay,
-    const std::shared_ptr<UniqueSocket>& socket
+    const std::shared_ptr<UniqueSocket>& socket,
+    const std::exception_ptr& failure
 ) {
     if (!relay || relay->closed || relay->entry->phase != ForwardEntry::Phase::Attached) {
         return;
     }
-    if (!socket || !socket->valid()) {
+    if (failure || !socket || !socket->valid()) {
+        report_forward_failure(
+            relay->entry,
+            relay->entry->connect_diagnostics,
+            relay->stream_id,
+            "TCP connect",
+            failure ? exception_message(failure) : "connection returned no socket"
+        );
         reset_stream(relay->stream_id);
         close_tcp_relay(relay, false);
         return;
@@ -1709,10 +1870,18 @@ void MuxForwardManager::Impl::finish_tcp_connect(
                 self->tcp_events(stream_id, bits);
             }
         })) {
+        report_forward_failure(
+            relay->entry,
+            relay->entry->connect_diagnostics,
+            stream_id,
+            "install TCP connection",
+            "event loop rejected the connected socket"
+        );
         reset_stream(stream_id);
         close_tcp_relay(relay, false);
         return;
     }
+    report_connect_recovery(relay->entry);
 
     if (!relay->to_socket.empty()) {
         options_.loop->set_interest(fd, IO_READ | IO_WRITE);
@@ -1851,9 +2020,15 @@ void MuxForwardManager::Impl::udp_listen_ready(std::uint32_t stream_id) {
         &peer_len
     );
     if (received < 0) {
-        if (!would_block_error(last_socket_error())) {
-            return;
-        }
+        const int error = last_socket_error();
+        if (!would_block_error(error) && !udp_peer_unreachable_receive_error(error))
+            report_forward_failure(
+                relay->entry,
+                relay->io_diagnostics,
+                stream_id,
+                "UDP receive",
+                socket_error_message("recvfrom", error)
+            );
         return;
     }
     const std::string peer =
@@ -1964,14 +2139,32 @@ void MuxForwardManager::Impl::udp_handle_datagram(
         try {
             const SocketAddress address = parse_port_forward_peer(peer);
             const char* payload = data.empty() ? "" : reinterpret_cast<const char*>(view.data);
-            (void)send_port_forward_datagram(
+            const int sent = send_port_forward_datagram(
                 relay->entry->udp_socket.get(),
                 payload,
                 data.size(),
                 address.sockaddr_ptr(),
                 address.address_len
             );
-        } catch (const std::exception&) {
+            if (sent < 0) {
+                const int error = last_socket_error();
+                if (!would_block_error(error))
+                    report_forward_failure(
+                        relay->entry,
+                        relay->io_diagnostics,
+                        relay->stream_id,
+                        "UDP send",
+                        socket_error_message("sendto", error)
+                    );
+            }
+        } catch (...) {
+            report_forward_failure(
+                relay->entry,
+                relay->io_diagnostics,
+                relay->stream_id,
+                "UDP peer",
+                exception_message(std::current_exception())
+            );
             return;
         }
         return;
@@ -2003,13 +2196,24 @@ void MuxForwardManager::Impl::udp_handle_datagram(
         return;
     }
     const char* payload = data.empty() ? "" : reinterpret_cast<const char*>(view.data);
-    (void)send_port_forward_datagram(
+    const int sent = send_port_forward_datagram(
         socket->socket.get(),
         payload,
         data.size(),
         relay->destination.sockaddr_ptr(),
         relay->destination.address_len
     );
+    if (sent < 0) {
+        const int error = last_socket_error();
+        if (!would_block_error(error))
+            report_forward_failure(
+                relay->entry,
+                relay->io_diagnostics,
+                relay->stream_id,
+                "UDP send",
+                socket_error_message("sendto", error)
+            );
+    }
 }
 
 void MuxForwardManager::Impl::begin_udp_connect(
@@ -2033,28 +2237,38 @@ void MuxForwardManager::Impl::begin_udp_connect(
     const std::string endpoint = entry->connect_endpoint;
 
     if (options_.pool == nullptr) {
-        bool resolved = false;
+        std::exception_ptr failure;
         try {
             *destination = parse_port_forward_peer(endpoint);
-            resolved = true;
-        } catch (const std::exception&) {
-            resolved = false;
+        } catch (...) {
+            failure = std::current_exception();
         }
-        finish_udp_resolve(relay, destination, resolved);
+        finish_udp_resolve(relay, destination, failure);
         return;
     }
 
     const auto self = shared_from_this();
     ++entry->workers;
     const bool posted = options_.pool->post([self, relay, destination, endpoint]() {
-        bool resolved = false;
+        std::exception_ptr failure;
         try {
             *destination = parse_port_forward_peer(endpoint);
-            resolved = true;
-        } catch (const std::exception&) {
+        } catch (...) {
+            failure = std::current_exception();
         }
-        self->options_.loop->post([self, relay, destination, resolved]() {
-            self->finish_udp_resolve(relay, destination, resolved);
+        self->options_.loop->post([self, relay, destination, failure]() {
+            try {
+                self->finish_udp_resolve(relay, destination, failure);
+            } catch (...) {
+                report_forward_failure(
+                    relay->entry,
+                    relay->entry->connect_diagnostics,
+                    relay->stream_id,
+                    "install UDP destination",
+                    exception_message(std::current_exception())
+                );
+                self->close_udp_relay(relay, true);
+            }
             --relay->entry->workers;
             self->finish_retirement(relay->entry);
         });
@@ -2069,17 +2283,25 @@ void MuxForwardManager::Impl::begin_udp_connect(
 void MuxForwardManager::Impl::finish_udp_resolve(
     const std::shared_ptr<UdpRelay>& relay,
     const std::shared_ptr<SocketAddress>& destination,
-    bool resolved
+    const std::exception_ptr& failure
 ) {
     if (!relay || relay->closed || relay->entry->phase != ForwardEntry::Phase::Attached) {
         return;
     }
-    if (!resolved || !destination) {
+    if (failure || !destination || destination->family == 0) {
+        report_forward_failure(
+            relay->entry,
+            relay->entry->connect_diagnostics,
+            relay->stream_id,
+            "resolve UDP destination",
+            failure ? exception_message(failure) : "resolution returned no address"
+        );
         reset_stream(relay->stream_id);
         close_udp_relay(relay, false);
         return;
     }
     relay->destination = *destination;
+    report_connect_recovery(relay->entry);
 
     if (!relay->pending_datagrams.empty()) {
         std::deque<std::pair<std::string, OwnedBytes>> pending;
@@ -2127,10 +2349,25 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
     const int family = relay->destination.family == 0 ? AF_INET : relay->destination.family;
     SOCKET raw = create_socket_cloexec(family, SOCK_DGRAM, IPPROTO_UDP);
     if (raw == INVALID_SOCKET) {
+        report_forward_failure(
+            relay->entry,
+            relay->io_diagnostics,
+            relay->stream_id,
+            "UDP peer socket",
+            socket_error_message("socket")
+        );
         return std::shared_ptr<UdpPeer>();
     }
     if (!socket_set_nonblocking(raw, true)) {
+        const auto failure = socket_error_message("setting UDP peer socket non-blocking");
         close_socket(raw);
+        report_forward_failure(
+            relay->entry,
+            relay->io_diagnostics,
+            relay->stream_id,
+            "UDP peer socket",
+            failure
+        );
         return std::shared_ptr<UdpPeer>();
     }
 
@@ -2154,6 +2391,13 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
                 }
             }
         )) {
+        report_forward_failure(
+            relay->entry,
+            relay->io_diagnostics,
+            stream_id,
+            "UDP peer socket",
+            "event loop rejected the UDP peer socket"
+        );
         if (options_.loop != nullptr) {
             options_.loop->remove(raw);
         }
@@ -2188,8 +2432,17 @@ void MuxForwardManager::Impl::udp_peer_ready(std::uint32_t stream_id, const std:
         &peer_len
     );
     if (received < 0) {
-        if (would_block_error(last_socket_error()))
+        const int error = last_socket_error();
+        if (would_block_error(error))
             return;
+        if (!udp_peer_unreachable_receive_error(error))
+            report_forward_failure(
+                relay->entry,
+                relay->io_diagnostics,
+                stream_id,
+                "UDP peer receive",
+                socket_error_message("recvfrom", error)
+            );
         if (options_.loop)
             options_.loop->remove(socket->socket.get());
         socket->socket.reset();

@@ -103,6 +103,43 @@ void test_explicit_connect_error_preserves_the_socket_result() {
     TEST_ASSERT(first.find("reverse broker TCP connect") != std::string::npos);
 }
 
+void test_event_loop_observes_failed_nonblocking_connect() {
+    UniqueSocket listener(bind_port_forward_socket("127.0.0.1:0", "tcp"));
+    const auto endpoint = socket_local_endpoint(listener.get());
+    const auto destination = parse_port_forward_peer(endpoint);
+    listener.reset();
+    UniqueSocket socket(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    TEST_ASSERT(socket.valid());
+    TEST_ASSERT(socket_set_nonblocking(socket.get(), true));
+#ifdef _WIN32
+    const int refused = WSAECONNREFUSED;
+#else
+    const int refused = ECONNREFUSED;
+#endif
+    const int connected =
+        connect_socket(socket.get(), destination.sockaddr_ptr(), destination.address_len);
+    TEST_ASSERT(connected != 0);
+    const int initial = last_socket_error();
+    if (initial == refused)
+        return; // This platform completed the failed connection synchronously.
+    TEST_ASSERT(connect_in_progress_socket_error(initial));
+    EventLoop loop;
+    bool completed = false;
+    int native_error = 0;
+    TEST_ASSERT(loop.add(socket.get(), IO_WRITE, [&](int bits) {
+        TEST_ASSERT((bits & IO_WRITE) != 0);
+        TEST_ASSERT(socket_error_option(socket.get(), &native_error) == 0);
+        completed = true;
+        loop.stop();
+    }));
+    auto timer =
+        loop.add_timer(platform::monotonic_ms() + 2000U, [&](EventLoop::TimerKey) { loop.stop(); });
+    loop.run();
+    loop.remove(socket.get());
+    TEST_ASSERT(completed);
+    TEST_ASSERT(native_error == refused);
+}
+
 void test_socket_stream_preserves_its_first_native_failure() {
     UniqueSocket socket(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     TEST_ASSERT(socket.valid());
@@ -585,6 +622,7 @@ int main(int argc, char** argv) {
     test_reconnect_diagnostic_episodes_and_candidate_isolation();
     test_socket_capacity_and_thread_configuration();
     test_explicit_connect_error_preserves_the_socket_result();
+    test_event_loop_observes_failed_nonblocking_connect();
     test_socket_stream_preserves_its_first_native_failure();
     test_connection_cleanup_failure_does_not_interrupt_teardown();
     test_byte_buffer();

@@ -8,10 +8,12 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <tlhelp32.h>
 
+#include "core/exception_message.h"
 #include "core/logging.h"
 #include "platform/win32_dynamic.h"
 #include "platform/win32_error.h"
@@ -247,27 +249,40 @@ bool terminate_process_tree_impl(DWORD root_pid) {
     append_descendants(root_pid, children_by_parent, &process_ids);
     // Pin all discovered identities before terminating a parent or waiting on
     // one child. No later action reopens a possibly reused descendant PID.
-    std::vector<UniqueHandle> targets;
+    std::vector<std::pair<DWORD, UniqueHandle>> targets;
     std::string failure;
+    const auto remember_failure = [&](DWORD pid, const std::string& cause) {
+        const auto message = "descendant " + std::to_string(pid) + ": " + cause;
+        if (failure.empty())
+            failure = message;
+        else
+            log_message(
+                LOG_WARN,
+                "process_tree",
+                LogMessageBuilder("additional process tree cleanup failure")
+                    .field("root_pid", root_pid)
+                    .field("pid", pid)
+                    .quoted_field("reason", cause)
+                    .str()
+            );
+    };
     for (const DWORD pid : process_ids) {
         if (non_waitable.find(pid) != non_waitable.end())
             continue;
         UniqueHandle process(OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid));
         if (process.valid()) {
-            targets.push_back(std::move(process));
+            targets.emplace_back(pid, std::move(process));
         } else {
             const DWORD error = GetLastError();
-            if (error != ERROR_INVALID_PARAMETER && failure.empty())
-                failure = "OpenProcess for descendant " + std::to_string(pid) + ": "
-                          + error_message_from_code("OpenProcess", error);
+            if (error != ERROR_INVALID_PARAMETER)
+                remember_failure(pid, error_message_from_code("OpenProcess", error));
         }
     }
     for (const auto& process : targets) {
         try {
-            (void)win32_process_tree::terminate_and_wait(process.get());
-        } catch (const std::exception& error) {
-            if (failure.empty())
-                failure = error.what();
+            (void)win32_process_tree::terminate_and_wait(process.second.get());
+        } catch (...) {
+            remember_failure(process.first, exception_message(std::current_exception()));
         }
     }
     if (!failure.empty())
