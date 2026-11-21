@@ -12,6 +12,8 @@ pub(crate) enum ExecEvent {
     Gap(GapInfo),
     Terminal(SourceTerminal),
     ReadFailure(ExecReadFailure),
+    // Failure of this attachment, not a terminal result of the source process.
+    Interrupted(crate::daemon_client::DaemonClientError),
 }
 #[derive(Clone)]
 pub(crate) struct ExecProgressSender {

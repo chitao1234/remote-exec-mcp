@@ -288,7 +288,7 @@ impl ExecView {
     pub(crate) async fn discard_unpublished(&self) {
         if let ViewTranscript::Local(store) = &self.transcript {
             if let Err(error) = store.discard_empty(&self.public_session_id).await {
-                tracing::warn!(session_id = %self.public_session_id, %error,
+                tracing::warn!(session_id = %self.public_session_id, error = %format_args!("{error:#}"),
                     "unused transcript cleanup deferred to retention");
             }
         }
@@ -892,7 +892,7 @@ impl Inner {
         }
         while let Some(result) = tasks.try_join_next() {
             if let Err(error) = result {
-                tracing::error!(%error, "exec observer task failed");
+                tracing::error!(error = %format_args!("{error:#}"), "exec observer task failed");
             }
         }
         let shutdown = self.shutdown.clone();
@@ -967,12 +967,9 @@ impl ExecInitializationFailure {
                 }),
             },
             Err(error) => Self {
-                error: error
-                    .downcast_ref::<DomainError>()
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        DomainError::new(RpcErrorCode::DaemonUnavailable, error.to_string())
-                    }),
+                error: crate::error_context::domain_error(&error).unwrap_or_else(|| {
+                    DomainError::new(RpcErrorCode::DaemonUnavailable, format!("{error:#}"))
+                }),
                 cleanup: None,
             },
         }
@@ -1067,7 +1064,7 @@ impl ExecTranscripts {
             std::mem::take(&mut *self.inner.work.lock().unwrap_or_else(|p| p.into_inner()));
         while let Some(result) = work.join_next().await {
             if let Err(error) = result {
-                tracing::error!(%error, "joining exec observer during shutdown");
+                tracing::error!(error = %format_args!("{error:#}"), "joining exec observer during shutdown");
             }
         }
     }
@@ -1309,15 +1306,15 @@ impl ExecTranscripts {
                             startup_cancel: runtime.startup_cancel.clone(),
                             sessions: runtime.sessions.clone(),
                         };
-                        if std::panic::AssertUnwindSafe(run_runtime(runtime))
+                        let result = std::panic::AssertUnwindSafe(run_runtime(runtime))
                             .catch_unwind()
-                            .await
-                            .is_ok()
-                        {
+                            .await;
+                        let Err(payload) = result else {
                             break;
-                        }
+                        };
                         tracing::error!(
                             session_id,
+                            cause = remote_exec_util::panic_message(payload.as_ref()),
                             "exec runtime panicked; restoring its owned session"
                         );
                         wait_cleanup_retry(&mut cleanup_delay).await;
@@ -1328,9 +1325,10 @@ impl ExecTranscripts {
                     if let Some(cleanup) = failed.cleanup {
                         finish_failed_archive_recovery(cleanup).await;
                     }
-                } else if initialized.is_err() {
+                } else if let Err(payload) = initialized {
                     tracing::error!(
                         session_id,
+                        cause = remote_exec_util::panic_message(payload.as_ref()),
                         "exec runtime initialization panicked; removing failed entry"
                     );
                 }
@@ -1396,7 +1394,7 @@ async fn preserve_archive_failure(sessions: &SessionStore, id: &str, failure: &A
         {
             Ok(()) => return,
             Err(error) => {
-                tracing::warn!(%error,"preserving unavailable exec archive result");
+                tracing::warn!(error = %format_args!("{error:#}"),"preserving unavailable exec archive result");
                 wait_cleanup_retry(&mut cleanup_delay).await;
             }
         }
@@ -1466,7 +1464,7 @@ async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
     {
         let mut cleanup_delay = RELAY_MIN_BACKOFF;
         while let Err(error) = sessions.remove(&record.session_id).await {
-            tracing::warn!(%error,"removing abandoned unavailable exec archive mapping");
+            tracing::warn!(error = %format_args!("{error:#}"),"removing abandoned unavailable exec archive mapping");
             wait_cleanup_retry(&mut cleanup_delay).await;
         }
     }
@@ -1492,7 +1490,7 @@ async fn finish_removed_endpoint(view: &ExecView, daemon_id: &str, sessions: &Se
         });
         let mut cleanup_delay = RELAY_MIN_BACKOFF;
         while let Err(error) = commit_owned_completion(view, completion.clone()).await {
-            tracing::warn!(%error,"preserving abandoned endpoint result");
+            tracing::warn!(error = %format_args!("{error:#}"),"preserving abandoned endpoint result");
             wait_cleanup_retry(&mut cleanup_delay).await;
         }
     }
@@ -1568,7 +1566,7 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
                     .set_intent(&view.public_session_id, ExecCloseCause::Abandoned)
                     .await
                 {
-                    tracing::warn!(%error, "preserving abandoned exec intent");
+                    tracing::warn!(error = %format_args!("{error:#}"), "preserving abandoned exec intent");
                     wait_cleanup_retry(&mut cleanup_delay).await;
                 }
                 abandon_capture.cancel();
@@ -1624,7 +1622,7 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
             match sessions.remove(&view.public_session_id).await {
                 Ok(()) => return,
                 Err(error) => {
-                    tracing::warn!(%error,"removing delivered exec mapping");
+                    tracing::warn!(error = %format_args!("{error:#}"),"removing delivered exec mapping");
                     wait_cleanup_retry(&mut cleanup_delay).await;
                     continue;
                 }
@@ -1793,7 +1791,7 @@ async fn relay_loop(
                             .await;
                         return;
                     }
-                    tracing::debug!(%error,"exec output stream interrupted; resuming");
+                    tracing::debug!(error = %format_args!("{error:#}"),"exec output stream interrupted; resuming");
                 }
             }
         }
@@ -1832,13 +1830,13 @@ async fn relay_loop(
                             .await;
                         return;
                     }
-                    tracing::warn!(%error,"preserving lost exec outcome");
+                    tracing::warn!(error = %format_args!("{error:#}"),"preserving lost exec outcome");
                 } else {
                     return;
                 }
             }
             Err(error) => {
-                tracing::debug!(%error,"exec open remains recoverable");
+                tracing::debug!(error = %format_args!("{error:#}"),"exec open remains recoverable");
                 tokio::select! {
                     _ = view.cancel.cancelled() => return,
                     _ = abandon.cancelled() => {},
@@ -1861,7 +1859,7 @@ async fn finish_abandoned_capture(view: &ExecView) {
     });
     let mut cleanup_delay = RELAY_MIN_BACKOFF;
     while let Err(error) = commit_owned_completion(view, completion.clone()).await {
-        tracing::warn!(%error, "preserving abandoned exec result");
+        tracing::warn!(error = %format_args!("{error:#}"), "preserving abandoned exec result");
         wait_cleanup_retry(&mut cleanup_delay).await;
     }
 }
@@ -1983,6 +1981,7 @@ async fn relay_stream(
                 .await?;
                 return Ok(false);
             }
+            ExecEvent::Interrupted(error) => return Err(error.into_anyhow()),
         }
     }
 }
@@ -2075,6 +2074,88 @@ mod tests {
             .await
             .unwrap();
         (root, transcripts, view, sessions)
+    }
+
+    #[tokio::test]
+    async fn attachment_failure_preserves_saved_cursor_and_later_terminal_can_complete() {
+        fn stream(values: Vec<ExecEvent>) -> ExecStream {
+            let (send, receive) = tokio::sync::mpsc::channel(1);
+            let (progress, _updates) = watch::channel(0);
+            let task = tokio::spawn(async move {
+                for value in values {
+                    if send.send(value).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            ExecStream::new(receive, progress, task)
+        }
+        let (_root, transcripts, view, sessions) = context().await;
+        let interrupted = stream(vec![
+            ExecEvent::Replay(ReplayInfo {
+                earliest_offset: 0,
+                total_bytes: 6,
+            }),
+            ExecEvent::Output {
+                from_offset: 0,
+                text: bytes::Bytes::from_static(b"abc"),
+            },
+            ExecEvent::Interrupted(DaemonClientError::Decode(
+                anyhow::anyhow!("missing required field 2").context("decoding exec output event"),
+            )),
+        ]);
+        let cause = relay_stream(&view, interrupted, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        let cause = format!("{cause:#}");
+        assert!(cause.contains("decoding exec output event"));
+        assert!(cause.contains("missing required field 2"));
+        assert_eq!(view.received(), 3);
+        assert_eq!(view.status(), ExecViewStatus::Running);
+        assert!(
+            sessions
+                .snapshot(&view.public_session_id)
+                .unwrap()
+                .completion
+                .is_none()
+        );
+        let terminal = SourceTerminal {
+            final_offset: 6,
+            outcome: SourceOutcome::Exited(ProcessExit::Code(17)),
+            wall_time_ms: 12,
+        };
+        let resumed = stream(vec![
+            ExecEvent::Replay(ReplayInfo {
+                earliest_offset: 0,
+                total_bytes: 6,
+            }),
+            ExecEvent::Output {
+                from_offset: 3,
+                text: bytes::Bytes::from_static(b"def"),
+            },
+            ExecEvent::Terminal(terminal.clone()),
+        ]);
+        assert!(
+            !relay_stream(&view, resumed, &CancellationToken::new())
+                .await
+                .unwrap()
+        );
+        assert_eq!(view.received(), 6);
+        assert_eq!(
+            sessions
+                .snapshot(&view.public_session_id)
+                .unwrap()
+                .completion,
+            Some(BrokerCompletion::Captured(terminal))
+        );
+        let ViewTranscript::Local(store) = &view.transcript else {
+            unreachable!()
+        };
+        assert_eq!(
+            store.read(&view.public_session_id, 0, 6).await.unwrap(),
+            b"abcdef"
+        );
+        transcripts.shutdown().await;
     }
 
     #[tokio::test]

@@ -8,6 +8,26 @@ use tokio::io::DuplexStream;
 
 type TestStream = Framed<DuplexStream>;
 
+#[test]
+fn endpoint_error_projection_keeps_full_cause_and_remote_partial_fields() {
+    let native = anyhow::Error::new(std::io::Error::from_raw_os_error(13))
+        .context("opening transfer endpoint");
+    let projected = client_error(DaemonClientError::Transport(native));
+    assert_eq!(
+        projected.code.as_str(),
+        RpcErrorCode::DaemonUnavailable.wire_value()
+    );
+    assert!(projected.message.contains("opening transfer endpoint"));
+    assert!(projected.message.contains("13"));
+    let original = remote_exec_proto::transfer::with_partial(unknown_unavailable(), &complete());
+    assert_eq!(
+        client_error(DaemonClientError::Rpc {
+            error: original.clone()
+        }),
+        original
+    );
+}
+
 fn pair(capacity: usize) -> (TestStream, TestStream) {
     let (left, right) = tokio::io::duplex(capacity);
     (Framed::new(left), Framed::new(right))

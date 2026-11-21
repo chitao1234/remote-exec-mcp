@@ -428,6 +428,7 @@ impl SessionStore {
             let notify = self.delivery.notify.clone();
             let cancel = self.delivery.cancel.clone();
             *task = Some(tokio::spawn(async move {
+                let mut diagnostics = remote_exec_util::reconnect_log::ReconnectLog::new(1);
                 loop {
                     tokio::select! {
                         biased;
@@ -444,22 +445,43 @@ impl SessionStore {
                         _ = cancel.cancelled() => return,
                         _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {},
                     }
+                    let mut retry_delay = std::time::Duration::from_millis(250);
                     loop {
                         let _writer = persistence.lock().await;
                         let candidate = inner.lock().unwrap_or_else(|p| p.into_inner()).clone();
                         let file = path.clone();
                         let result =
                             tokio::task::spawn_blocking(move || persist_file(&file, &candidate))
-                                .await;
-                        if matches!(result, Ok(Ok(()))) {
-                            break;
+                                .await
+                                .map_err(|error| {
+                                    anyhow::Error::new(error)
+                                        .context("exec checkpoint worker failed")
+                                })
+                                .and_then(|result| result);
+                        match result {
+                            Ok(()) => {
+                                let recovered = diagnostics.connected(0);
+                                if recovered.recovered {
+                                    tracing::info!(path = %path.display(), suppressed = recovered.suppressed_attempts,
+                                        "exec session checkpoint recovered");
+                                }
+                                break;
+                            }
+                            Err(error) => {
+                                let reason = format!("{error:#}");
+                                let report = diagnostics.failed(0, reason.clone(), false);
+                                if report.visible {
+                                    tracing::warn!(path = %path.display(), cause = %reason, suppressed = report.suppressed_attempts,
+                                        "exec session checkpoint failed; retrying");
+                                }
+                            }
                         }
                         drop(_writer);
-                        tracing::warn!("failed to persist exec session updates; retrying");
                         tokio::select! {
                             _ = cancel.cancelled() => return,
-                            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {},
+                            _ = tokio::time::sleep(retry_delay) => {},
                         }
+                        retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(5));
                     }
                 }
             }));
@@ -820,6 +842,50 @@ mod tests {
         let restored = loaded.snapshot(&record.session_id).unwrap();
         assert_eq!(restored.captured_through, 1000);
         assert_eq!(restored.delivery, SessionDelivery::Pending(500));
+    }
+
+    #[tokio::test]
+    async fn failed_background_checkpoint_keeps_live_progress_and_recovers_without_restart() {
+        let (dir, store, record) = store().await;
+        let path = dir.path().join(STORE_FILE_NAME);
+        let saved = dir.path().join("saved-state");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        store.capture(&record.session_id, 40);
+        store.publish_delivered(&record.session_id, 20, false);
+        tokio::time::sleep(std::time::Duration::from_millis(1350)).await;
+        // The background writer has an ordinary path/rename failure. That
+        // cannot roll back results already captured and delivered in memory.
+        assert!(path.is_dir());
+        for through in 41..=1000 {
+            store.capture(&record.session_id, through);
+            store.publish_delivered(&record.session_id, through / 2, false);
+        }
+        let live = store.snapshot(&record.session_id).unwrap();
+        assert_eq!(live.captured_through, 1000);
+        assert_eq!(live.delivery, SessionDelivery::Pending(500));
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(saved, &path).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            loop {
+                let file = std::fs::read(&path)
+                    .ok()
+                    .and_then(|bytes| decode_store(&bytes).ok());
+                if file
+                    .and_then(|file| file.sessions.get(&record.session_id).cloned())
+                    .is_some_and(|record| {
+                        record.captured_through == 1000
+                            && record.delivery == SessionDelivery::Pending(500)
+                    })
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("checkpoint must retry the latest snapshot after recovery");
+        store.shutdown().await.unwrap();
     }
     #[tokio::test]
     async fn use_is_immediate_in_memory_and_checkpointed_without_waiting_for_the_writer() {

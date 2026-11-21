@@ -134,8 +134,7 @@ fn format_tool_error_without_logging(
 }
 
 fn extract_error(err: &anyhow::Error) -> Error {
-    err.chain()
-        .find_map(|cause| cause.downcast_ref::<Error>().cloned())
+    crate::error_context::domain_error(err)
         .unwrap_or_else(|| Error::new(RpcErrorCode::Internal, format!("{err:#}")))
 }
 
@@ -253,7 +252,7 @@ pub(crate) async fn finish_scoped_tool_call_named(
                     tool = snapshot.tool(),
                     target = snapshot.target().unwrap_or("-"),
                     elapsed_ms,
-                    error = %err,
+                    error = %format_args!("{err:#}"),
                     "broker tool failed"
                 );
             }
@@ -558,6 +557,40 @@ mod tests {
                 .as_str()
                 .expect("request id")
                 .starts_with("req_")
+        );
+    }
+
+    #[test]
+    fn contextual_domain_projection_preserves_unknown_fields_and_classification() {
+        use remote_exec_proto::error::Error;
+        let mut original = Error::unknown("backend_paused", "native leaf cause")
+            .with_details(serde_json::json!({"future_extension": {"value": 17}}));
+        original.retryable = true;
+        original.retry_after_ms = Some(123);
+        original.operation = Some("exec_write".into());
+        let wrapped = anyhow::Error::new(original.clone())
+            .context("writing terminal input")
+            .context("write_stdin failed");
+        let projected = super::extract_error(&wrapped);
+        let message = projected.message.clone();
+        assert_eq!(
+            message,
+            "write_stdin failed: writing terminal input: native leaf cause"
+        );
+        let mut expected = original.clone();
+        expected.message = message;
+        assert_eq!(projected, expected);
+        assert_eq!(
+            super::extract_error(&anyhow::Error::new(original.clone())),
+            original
+        );
+        let already_contextual =
+            Error::unknown("backend_paused", "write_stdin failed: native leaf");
+        assert_eq!(
+            super::extract_error(
+                &anyhow::Error::new(already_contextual.clone()).context("write_stdin failed")
+            ),
+            already_contextual
         );
     }
 

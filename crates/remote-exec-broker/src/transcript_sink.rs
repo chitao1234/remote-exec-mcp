@@ -459,6 +459,11 @@ struct AppendReply {
     reply: oneshot::Sender<anyhow::Result<TranscriptLocation>>,
 }
 
+fn append_failure(error: &anyhow::Error) -> anyhow::Error {
+    crate::error_context::domain_error(error)
+        .map_or_else(|| anyhow::anyhow!(format!("{error:#}")), Into::into)
+}
+
 // One stream owner polls reads and writes together. Appends already accepted by
 // the relay can be sent while earlier writes await their cumulative receipt;
 // no reader task, batching timer or per-append task is needed.
@@ -621,12 +626,7 @@ async fn append_pipeline(
         // All accepted work on this stream shares its outcome. Reopen obtains
         // the actual archive cursor before the source retries any missing tail.
         for pending in replies {
-            let failure = error
-                .downcast_ref::<remote_exec_proto::error::Error>()
-                .map_or_else(
-                    || anyhow::anyhow!(error.to_string()),
-                    |error| error.clone().into(),
-                );
+            let failure = append_failure(&error);
             let _ = pending.reply.send(Err(failure));
         }
         if let Some(SinkRequest::Append { reply, .. }) = next_request {
@@ -653,6 +653,29 @@ fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
 mod tests {
     use super::*;
     use remote_exec_proto::wire_contract::TranscriptAck;
+
+    #[test]
+    fn append_failure_fanout_keeps_domain_fields_and_non_domain_causes() {
+        let domain =
+            remote_exec_proto::error::Error::unknown("archive_offline", "native storage failure")
+                .with_details(serde_json::json!({"future_field": [1, 2, 3]}));
+        let cause = anyhow::Error::new(domain.clone());
+        for _ in 0..3 {
+            assert_eq!(
+                append_failure(&cause).downcast_ref::<remote_exec_proto::error::Error>(),
+                Some(&domain)
+            );
+        }
+        let cause = anyhow::Error::new(std::io::Error::from_raw_os_error(13))
+            .context("writing transcript data")
+            .context("archive append failed");
+        for _ in 0..3 {
+            let projected = append_failure(&cause).to_string();
+            assert!(projected.contains("archive append failed"));
+            assert!(projected.contains("writing transcript data"));
+            assert!(projected.contains("13"));
+        }
+    }
 
     #[tokio::test]
     async fn later_appends_are_sent_before_the_first_receipt_and_a_read_is_a_barrier() {

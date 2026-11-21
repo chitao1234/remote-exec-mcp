@@ -34,10 +34,22 @@ impl DaemonClientError {
     pub fn into_anyhow(self) -> anyhow::Error {
         match self {
             Self::Rpc { error } => anyhow::Error::new(error),
-            Self::RequestTimeout(error) => {
-                anyhow::Error::new(Error::new(RpcErrorCode::RequestTimeout, error.to_string()))
+            Self::RequestTimeout(error) => anyhow::Error::new(Error::new(
+                RpcErrorCode::RequestTimeout,
+                format!("{error:#}"),
+            )),
+            Self::Transport(error) => error.context("daemon transport error"),
+            Self::ConnectionRejected(error) => error.context("daemon connection rejected"),
+            Self::Decode(error) => {
+                if error
+                    .to_string()
+                    .starts_with("daemon returned malformed exec response: ")
+                {
+                    error
+                } else {
+                    error.context("daemon decode error")
+                }
             }
-            other => anyhow::Error::new(other),
         }
     }
 }
@@ -49,7 +61,7 @@ impl std::fmt::Display for DaemonClientError {
             Self::RequestTimeout(err) => write!(f, "daemon request timeout: {err:#}"),
             Self::ConnectionRejected(err) => write!(f, "daemon connection rejected: {err:#}"),
             Self::Decode(err) => {
-                let message = err.to_string();
+                let message = format!("{err:#}");
                 if message.starts_with("daemon returned malformed exec response: ") {
                     f.write_str(&message)
                 } else {
@@ -70,5 +82,32 @@ impl std::error::Error for DaemonClientError {
             | Self::ConnectionRejected(err)
             | Self::Decode(err) => Some(err.as_ref()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cause_projection_keeps_native_leaf_and_timeout_classification() {
+        let cause = || {
+            anyhow::Error::new(std::io::Error::from_raw_os_error(13)).context("reading daemon body")
+        };
+        let decode = DaemonClientError::Decode(cause()).to_string();
+        assert!(decode.contains("reading daemon body"));
+        assert!(decode.contains("13"));
+        let timeout = DaemonClientError::RequestTimeout(cause()).into_anyhow();
+        let domain = timeout.downcast_ref::<Error>().unwrap();
+        assert_eq!(
+            domain.code.as_str(),
+            RpcErrorCode::RequestTimeout.wire_value()
+        );
+        assert!(domain.message.contains("reading daemon body"));
+        assert!(domain.message.contains("13"));
+        let transported = DaemonClientError::Transport(cause()).into_anyhow();
+        let chain = format!("{transported:#}");
+        assert_eq!(chain.matches("reading daemon body").count(), 1);
+        assert!(chain.contains("13"));
     }
 }

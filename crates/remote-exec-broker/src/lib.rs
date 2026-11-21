@@ -4,6 +4,7 @@ mod client;
 mod config;
 mod daemon_client;
 mod daemon_link;
+mod error_context;
 mod exec_stream;
 mod exec_transcripts;
 mod identity;

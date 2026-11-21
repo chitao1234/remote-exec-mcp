@@ -210,7 +210,7 @@ pub(super) async fn open_mux_forward(
                                 return Ok(());
                             }
                             store.reconnecting(&forward_id, domain_error(&error));
-                            tracing::error!(%forward_id, %error, "forward registration failed; retrying");
+                            tracing::error!(%forward_id, error = %format_args!("{error:#}"), "forward registration failed; retrying");
                             let mut listen_changes = listen_side.watch();
                             let mut connect_changes = connect_side.watch();
                             tokio::select! {
@@ -226,14 +226,19 @@ pub(super) async fn open_mux_forward(
         };
         let result: anyhow::Result<()> = match AssertUnwindSafe(work).catch_unwind().await {
             Ok(result) => result,
-            Err(_) => {
-                Err(DomainError::new(RpcErrorCode::Internal, "forward owner panicked").into())
-            }
+            Err(payload) => Err(DomainError::new(
+                RpcErrorCode::Internal,
+                format!(
+                    "forward owner panicked: {}",
+                    remote_exec_util::panic_message(payload.as_ref())
+                ),
+            )
+            .into()),
         };
         match result {
             Ok(()) => store.begin_close(&forward_id, FinishReason::RequestedClose),
             Err(error) => {
-                tracing::error!(%forward_id, %error, "forward owner failed");
+                tracing::error!(%forward_id, error = %format_args!("{error:#}"), "forward owner failed");
                 store.begin_close(&forward_id, FinishReason::Failed(domain_error(&error)));
             }
         }
@@ -241,7 +246,7 @@ pub(super) async fn open_mux_forward(
         while let Some(result) = children.join_next().await {
             if let Err(error) = result {
                 if !error.is_cancelled() {
-                    tracing::error!(%forward_id, %error, "forward child panicked during shutdown");
+                    tracing::error!(%forward_id, error = %format_args!("{error:#}"), "forward child panicked during shutdown");
                 }
             }
         }
@@ -588,7 +593,7 @@ async fn run_relay(
                 let inbound = tokio::select! {
                     _ = cancel.cancelled() => break RelayEnd::Cancelled,
                     joined = bridges.join_next(), if !bridges.is_empty() => {
-                    if let Some(Err(error)) = joined { tracing::error!(%forward_id, %error, "forward TCP child failed"); }
+                    if let Some(Err(error)) = joined { tracing::error!(%forward_id, error = %format_args!("{error:#}"), "forward TCP child failed"); }
                     continue;
                 },
                     changed = link_state.changed() => {
@@ -637,7 +642,7 @@ async fn run_relay(
                     let mut dialed = match opened {
                         Ok(stream) => stream,
                         Err(error) => {
-                            tracing::debug!(%error, "mux forward dial stream open failed");
+                            tracing::debug!(error = %format_args!("{error:#}"), "mux forward dial stream open failed");
                             return;
                         }
                     };
@@ -652,7 +657,7 @@ async fn run_relay(
                         written = writing => written,
                     };
                     if let Err(error) = written {
-                        tracing::debug!(%error, "mux forward dial preface failed");
+                        tracing::debug!(error = %format_args!("{error:#}"), "mux forward dial preface failed");
                         return;
                     }
                     let mut stream = inbound.stream;
@@ -661,7 +666,7 @@ async fn run_relay(
                         result = tokio::io::copy_bidirectional(&mut stream, &mut dialed) => {
                             match result {
                                 Ok(_) => { accepted_abort.disarm(); dialed.complete(); }
-                                Err(error) => tracing::debug!(%error, "mux TCP forward ended"),
+                                Err(error) => tracing::debug!(error = %format_args!("{error:#}"), "mux TCP forward ended"),
                             }
                         }
                     }
@@ -671,7 +676,7 @@ async fn run_relay(
             while let Some(result) = bridges.join_next().await {
                 if let Err(error) = result {
                     if !error.is_cancelled() {
-                        tracing::error!(%error, "forward TCP child failed");
+                        tracing::error!(error = %format_args!("{error:#}"), "forward TCP child failed");
                     }
                 }
             }
@@ -701,7 +706,7 @@ async fn run_relay(
                     result = &mut copying => {
                         match result {
                             Ok(_) => { accepted_abort.disarm(); dial_abort.disarm(); }
-                            Err(error) => tracing::debug!(%error, "mux UDP forward ended"),
+                            Err(error) => tracing::debug!(error = %format_args!("{error:#}"), "mux UDP forward ended"),
                         }
                         return RelayEnd::LinkLost;
                     }

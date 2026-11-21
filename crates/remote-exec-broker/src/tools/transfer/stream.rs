@@ -396,13 +396,13 @@ fn client_error(error: DaemonClientError) -> DomainError {
     match error {
         DaemonClientError::Rpc { error } => error,
         DaemonClientError::RequestTimeout(error) => {
-            DomainError::new(RpcErrorCode::RequestTimeout, error.to_string())
+            DomainError::new(RpcErrorCode::RequestTimeout, format!("{error:#}"))
         }
         DaemonClientError::Transport(error) | DaemonClientError::ConnectionRejected(error) => {
-            DomainError::new(RpcErrorCode::DaemonUnavailable, error.to_string())
+            DomainError::new(RpcErrorCode::DaemonUnavailable, format!("{error:#}"))
         }
         DaemonClientError::Decode(error) => {
-            DomainError::new(RpcErrorCode::Internal, error.to_string())
+            DomainError::new(RpcErrorCode::Internal, format!("{error:#}"))
         }
     }
 }

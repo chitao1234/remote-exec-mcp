@@ -233,7 +233,14 @@ impl ReverseTransportManager {
             loop {
                 let accepted = tokio::select! {
                     _ = cancel.cancelled() => break,
-                    _ = connections.join_next(), if !connections.is_empty() => continue,
+                    result = connections.join_next(), if !connections.is_empty() => {
+                        if let Some(Err(error)) = result {
+                            if !error.is_cancelled() {
+                                tracing::error!(%error, "reverse connection task failed");
+                            }
+                        }
+                        continue;
+                    },
                     accepted = listener.accept() => accepted,
                 };
                 let (stream, peer) = match accepted {
@@ -292,7 +299,13 @@ impl ReverseTransportManager {
                     target.mux_link.unavailable();
                 }
             }
-            while connections.join_next().await.is_some() {}
+            while let Some(result) = connections.join_next().await {
+                if let Err(error) = result {
+                    if !error.is_cancelled() {
+                        tracing::error!(%error, "reverse connection task failed during shutdown");
+                    }
+                }
+            }
             if let Some(inner) = inner.upgrade() {
                 for target in inner.targets.values() {
                     target.mux_link.unavailable();

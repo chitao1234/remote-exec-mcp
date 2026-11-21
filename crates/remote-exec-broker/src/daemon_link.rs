@@ -42,6 +42,32 @@ use crate::daemon_client::DaemonClientError;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn authoritative<T>(result: &Result<T, DaemonClientError>) -> bool {
+    result.is_ok() || matches!(result, Err(DaemonClientError::Rpc { .. }))
+}
+
+async fn finish_terminal<W: AsyncWrite + Unpin>(
+    abort: &mut remote_exec_mux::StreamAbortGuard,
+    stream: &mut W,
+    operation: &str,
+) {
+    if let Err(error) = abort.finish_terminal_ref(stream).await {
+        tracing::debug!(operation, %error, "stream FIN failed after its authoritative result");
+    }
+}
+
+async fn finish_terminal_result<W: AsyncWrite + Unpin, T>(
+    abort: &mut remote_exec_mux::StreamAbortGuard,
+    stream: &mut W,
+    result: Result<T, DaemonClientError>,
+    operation: &str,
+) -> Result<T, DaemonClientError> {
+    if authoritative(&result) {
+        finish_terminal(abort, stream, operation).await;
+    }
+    result
+}
+
 /// An inbound forwarded stream accepted by a listen-side daemon.
 pub(crate) struct InboundForward {
     pub(crate) abort: remote_exec_mux::StreamAbortGuard,
@@ -104,12 +130,10 @@ impl TrackedMuxStream {
             abort.disarm();
         }
     }
-    async fn finish(&mut self) -> Result<(), DaemonClientError> {
-        tokio::io::AsyncWriteExt::shutdown(self)
-            .await
-            .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        self.complete();
-        Ok(())
+    async fn finish_terminal(&mut self) {
+        if let Some(mut abort) = self.abort.take() {
+            finish_terminal(&mut abort, &mut self.inner, "daemon control reply").await;
+        }
     }
 }
 
@@ -780,7 +804,7 @@ impl DaemonLink {
         &self,
         forward_id: &str,
     ) -> Result<(), DaemonClientError> {
-        tokio::time::timeout(Duration::from_secs(1), async {
+        let (mut stream, mut abort, result) = tokio::time::timeout(Duration::from_secs(1), async {
             let mut stream = self
                 .handle
                 .open_stream()
@@ -788,25 +812,24 @@ impl DaemonLink {
                 .map_err(|error| DaemonClientError::Transport(error.into()))?
                 .with_protocol_minor(self.protocol_minor);
             let abort = stream.abort_guard();
-            let _: ForwardRemoveAck =
-                Self::forward_exchange::<msg::ForwardRemove, msg::ForwardRemoveAck, _>(
-                    &mut stream,
-                    &ForwardRemove {
-                        forward_id: forward_id.to_string(),
-                    },
-                    forward_id,
-                )
-                .await?;
-            tokio::io::AsyncWriteExt::shutdown(&mut stream)
-                .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?;
-            abort.disarm();
-            Ok(())
+            let result = Self::forward_exchange::<msg::ForwardRemove, msg::ForwardRemoveAck, _>(
+                &mut stream,
+                &ForwardRemove {
+                    forward_id: forward_id.to_string(),
+                },
+                forward_id,
+            )
+            .await;
+            Ok::<_, DaemonClientError>((stream, abort, result))
         })
         .await
         .map_err(|_| {
             DaemonClientError::RequestTimeout(anyhow::anyhow!("forward cleanup request timed out"))
-        })?
+        })??;
+        if authoritative(&result) {
+            finish_terminal(&mut abort, &mut stream, "forward removal").await;
+        }
+        result.map(|_| ())
     }
 
     async fn forward_request<Req: TlvMessage, Ack: TlvMessage>(
@@ -818,20 +841,23 @@ impl DaemonLink {
         Ack::Payload: ForwardAcknowledgement,
     {
         let _in_flight = RpcInFlight::new(&self.in_flight);
-        tokio::time::timeout(CONTROL_TIMEOUT, async {
+        let (mut stream, result) = tokio::time::timeout(CONTROL_TIMEOUT, async {
             let mut stream = self.open_stream().await?;
-            let value =
+            let result =
                 Self::forward_exchange::<Req, Ack, _>(&mut stream, request, expected_forward_id)
-                    .await?;
-            stream.finish().await?;
-            Ok(value)
+                    .await;
+            Ok::<_, DaemonClientError>((stream, result))
         })
         .await
         .map_err(|_| {
             DaemonClientError::RequestTimeout(anyhow::anyhow!(
                 "forward management request timed out"
             ))
-        })?
+        })??;
+        if authoritative(&result) {
+            stream.finish_terminal().await;
+        }
+        result
     }
 
     async fn forward_exchange<Req: TlvMessage, Ack: TlvMessage, S>(
@@ -920,23 +946,84 @@ impl DaemonLink {
         if kind == MessageKind::Error {
             return Err(remote_wire_error(&body, minor));
         }
-        let first = decode_exec_event(kind, body, minor).ok_or_else(|| {
-            DaemonClientError::Decode(anyhow::anyhow!("unexpected exec frame {}", kind.name()))
-        })?;
+        let first = decode_exec_event(kind, body, minor)?;
         let (mut reader, mut writer) = stream.into_split();
         // The archive owner supplies the pipeline window; this channel only
         // hands off the next event without building another replay backlog.
         let (events, event_rx) = mpsc::channel(1);
         let (progress, mut updates) = tokio::sync::watch::channel(0u64);
         let task = tokio::spawn(async move {
+            use crate::exec_stream::ExecEvent;
             let mut event = Some(first);
             let mut flushing = false;
             loop {
                 tokio::select! {
-                    permit=events.reserve(),if event.is_some()=>{let Ok(permit)=permit else{break;};let next=event.take().unwrap();let terminal=matches!(next,crate::exec_stream::ExecEvent::Terminal(_)|crate::exec_stream::ExecEvent::ReadFailure(_));permit.send(next);if terminal { let _=abort.finish_ref(&mut writer).await;break;}}
-                    frame=read_frame(&mut reader),if event.is_none()=>{let Ok((kind,body))=frame else{break;};let Some(next)=decode_exec_event(kind,body,minor)else{break;};event=Some(next);}
-                    result=remote_exec_mux::flush_frame(&mut writer),if flushing=>{if result.is_err(){break;}flushing=false;}
-                    changed=updates.changed(),if !flushing=>{if changed.is_err(){break;}let through=*updates.borrow_and_update();let Ok(message)=message_codec::encode::<msg::ExecProgress>(&ExecProgress{through_offset:through},minor)else{break;};if writer.enqueue_encoded(message).is_err(){break;}flushing=true;}
+                    permit = events.reserve(), if event.is_some() => {
+                        let Ok(permit) = permit else { break; };
+                        let next = event.take().unwrap();
+                        let terminal = matches!(next, ExecEvent::Terminal(_) | ExecEvent::ReadFailure(_));
+                        let interrupted = matches!(next, ExecEvent::Interrupted(_));
+                        permit.send(next);
+                        if terminal {
+                            finish_terminal(&mut abort, &mut writer, "exec terminal").await;
+                            break;
+                        }
+                        if interrupted { break; }
+                    }
+                    frame = read_frame(&mut reader), if event.is_none() => {
+                        event = Some(match frame {
+                            Ok((kind, body)) => decode_exec_event(kind, body, minor)
+                                .unwrap_or_else(ExecEvent::Interrupted),
+                            Err(error) => ExecEvent::Interrupted(DaemonClientError::Transport(
+                                anyhow::Error::new(error).context("reading exec output event")
+                            )),
+                        });
+                    }
+                    result = remote_exec_mux::flush_frame(&mut writer), if flushing => {
+                        if let Err(error) = result {
+                            if let Some(pending) = event.take() {
+                                let terminal = matches!(pending, ExecEvent::Terminal(_) | ExecEvent::ReadFailure(_));
+                                let interrupted = matches!(pending, ExecEvent::Interrupted(_));
+                                if events.send(pending).await.is_err() { break; }
+                                if terminal {
+                                    finish_terminal(&mut abort, &mut writer, "exec terminal").await;
+                                    break;
+                                }
+                                if interrupted { break; }
+                            }
+                            let _ = events.send(ExecEvent::Interrupted(DaemonClientError::Transport(
+                                anyhow::Error::new(error).context("sending exec saved progress")
+                            ))).await;
+                            break;
+                        }
+                        flushing = false;
+                    }
+                    changed = updates.changed(), if !flushing => {
+                        if changed.is_err() { break; }
+                        let through = *updates.borrow_and_update();
+                        let queued = message_codec::encode::<msg::ExecProgress>(
+                            &ExecProgress { through_offset: through }, minor
+                        ).map_err(anyhow::Error::new).and_then(|message| {
+                            writer.enqueue_encoded(message).map_err(anyhow::Error::new)
+                        });
+                        if let Err(error) = queued {
+                            if let Some(pending) = event.take() {
+                                let terminal = matches!(pending, ExecEvent::Terminal(_) | ExecEvent::ReadFailure(_));
+                                let interrupted = matches!(pending, ExecEvent::Interrupted(_));
+                                if events.send(pending).await.is_err() { break; }
+                                if terminal {
+                                    finish_terminal(&mut abort, &mut writer, "exec terminal").await;
+                                    break;
+                                }
+                                if interrupted { break; }
+                            }
+                            let _ = events.send(ExecEvent::Interrupted(DaemonClientError::Decode(
+                                error.context("preparing exec saved progress")
+                            ))).await;
+                            break;
+                        }
+                        flushing = true;
+                    }
                 }
             }
         });
@@ -1027,7 +1114,7 @@ impl DaemonLink {
     ) -> Result<Resp::Payload, DaemonClientError> {
         let _busy = RpcInFlight::new(&self.in_flight);
         let minor = self.protocol_minor;
-        tokio::time::timeout(timeout, async {
+        let (mut stream, result) = tokio::time::timeout(timeout, async {
             let mut stream = self.open_stream().await?;
             write_message::<Req>(&mut stream, request)
                 .await
@@ -1035,24 +1122,28 @@ impl DaemonLink {
             let (kind, body) = read_frame(&mut stream)
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
-            if kind == MessageKind::Error {
-                return Err(remote_wire_error(&body, minor));
-            }
-            if kind != Resp::KIND {
-                return Err(DaemonClientError::Decode(anyhow::anyhow!(
+            let result = if kind == MessageKind::Error {
+                Err(remote_wire_error(&body, minor))
+            } else if kind != Resp::KIND {
+                Err(DaemonClientError::Decode(anyhow::anyhow!(
                     "unexpected exec control response"
-                )));
-            }
-            let value = message_codec::decode::<Resp>(&body, minor)
-                .map_err(|error| DaemonClientError::Decode(error.into()))?;
-            stream.finish().await?;
-            Ok(value)
+                )))
+            } else {
+                message_codec::decode::<Resp>(&body, minor)
+                    .map_err(|error| DaemonClientError::Decode(error.into()))
+            };
+            Ok::<_, DaemonClientError>((stream, result))
         })
         .await
         .map_err(|_| {
             DaemonClientError::RequestTimeout(anyhow::anyhow!("exec control request timed out"))
-        })?
+        })??;
+        if authoritative(&result) {
+            stream.finish_terminal().await;
+        }
+        result
     }
+
     pub(crate) async fn rpc_with_timeout<R: Rpc>(
         &self,
         request: &RpcRequest<R>,
@@ -1070,9 +1161,9 @@ impl DaemonLink {
         timeout: Duration,
     ) -> Result<crate::image_data::ImageData, DaemonClientError> {
         let _busy = RpcInFlight::new(&self.in_flight);
-        tokio::time::timeout(timeout, async {
+        let (mut stream, mut abort, result) = tokio::time::timeout(timeout, async {
             let mut stream = self.open_stream().await?;
-            let mut abort = stream.take_abort_guard();
+            let abort = stream.take_abort_guard();
             write_message::<msg::ImageReadRequest>(&mut stream, request)
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
@@ -1081,17 +1172,19 @@ impl DaemonLink {
                 remote_exec_host::image::MAX_IMAGE_BYTES,
             )
             .await;
-            if result.is_ok() || matches!(&result, Err(RpcError::Remote(_))) {
-                let _ = abort.finish_ref(&mut stream).await;
-            }
-            result
-                .map(crate::image_data::ImageData::from)
-                .map_err(map_rpc_error)
+            Ok::<_, DaemonClientError>((
+                stream,
+                abort,
+                result
+                    .map(crate::image_data::ImageData::from)
+                    .map_err(map_rpc_error),
+            ))
         })
         .await
         .map_err(|_| {
             DaemonClientError::RequestTimeout(anyhow::anyhow!("image read RPC timed out"))
-        })?
+        })??;
+        finish_terminal_result(&mut abort, &mut stream, result, "image read RPC").await
     }
 
     pub(crate) async fn file_read_with_timeout(
@@ -1100,28 +1193,26 @@ impl DaemonLink {
         timeout: Duration,
     ) -> Result<remote_exec_proto::rpc::FileReadResponse, DaemonClientError> {
         let _busy = RpcInFlight::new(&self.in_flight);
-        tokio::time::timeout(timeout, async {
+        let (mut stream, mut abort, result) = tokio::time::timeout(timeout, async {
             let mut stream = self
                 .handle
                 .open_stream()
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?
                 .with_protocol_minor(self.protocol_minor);
-            let mut abort = stream.abort_guard();
+            let abort = stream.abort_guard();
             write_message::<msg::FileReadRequest>(&mut stream, request)
                 .await
                 .map_err(|error| DaemonClientError::Transport(error.into()))?;
             let result =
                 remote_exec_mux::file::read_file_response(&mut stream, request.max_bytes).await;
-            if result.is_ok() || matches!(&result, Err(RpcError::Remote(_))) {
-                let _ = abort.finish_ref(&mut stream).await;
-            }
-            result.map_err(map_rpc_error)
+            Ok::<_, DaemonClientError>((stream, abort, result.map_err(map_rpc_error)))
         })
         .await
         .map_err(|_| {
             DaemonClientError::RequestTimeout(anyhow::anyhow!("file read RPC timed out"))
-        })?
+        })??;
+        finish_terminal_result(&mut abort, &mut stream, result, "file read RPC").await
     }
 
     pub(crate) async fn file_write_with_timeout(
@@ -1153,21 +1244,31 @@ impl DaemonLink {
         timeout: Duration,
         decode: impl FnOnce(Bytes, u16) -> Result<T, CodecError>,
     ) -> Result<T, DaemonClientError> {
-        match tokio::time::timeout(timeout, self.rpc_inner::<R, T>(request, decode)).await {
-            Ok(result) => result,
-            Err(_) => Err(DaemonClientError::RequestTimeout(anyhow::anyhow!(
-                "{:?} RPC timed out after {timeout:?}",
-                R::OPERATION
-            ))),
-        }
+        let _in_flight = RpcInFlight::new(&self.in_flight);
+        let (mut stream, mut abort, result) =
+            tokio::time::timeout(timeout, self.rpc_inner::<R, T>(request, decode))
+                .await
+                .map_err(|_| {
+                    DaemonClientError::RequestTimeout(anyhow::anyhow!(
+                        "{:?} RPC timed out after {timeout:?}",
+                        R::OPERATION
+                    ))
+                })??;
+        finish_terminal_result(&mut abort, &mut stream, result, "RPC reply").await
     }
 
     async fn rpc_inner<R: Rpc, T>(
         &self,
         request: &RpcRequest<R>,
         decode: impl FnOnce(Bytes, u16) -> Result<T, CodecError>,
-    ) -> Result<T, DaemonClientError> {
-        let _in_flight = RpcInFlight::new(&self.in_flight);
+    ) -> Result<
+        (
+            MuxStream,
+            remote_exec_mux::StreamAbortGuard,
+            Result<T, DaemonClientError>,
+        ),
+        DaemonClientError,
+    > {
         let mut stream = self
             .handle
             .open_stream()
@@ -1183,13 +1284,7 @@ impl DaemonLink {
                 .map_err(|error| RpcError::Protocol(format!("invalid response body: {error}"))),
             Err(error) => Err(error),
         };
-        if result.is_ok() || matches!(&result, Err(RpcError::Remote(_))) {
-            abort
-                .finish(&mut stream)
-                .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?;
-        }
-        result.map_err(map_rpc_error)
+        Ok((stream, abort, result.map_err(map_rpc_error)))
     }
 }
 
@@ -1247,32 +1342,41 @@ fn decode_exec_event(
     kind: MessageKind,
     body: Vec<u8>,
     minor: u16,
-) -> Option<crate::exec_stream::ExecEvent> {
+) -> Result<crate::exec_stream::ExecEvent, DaemonClientError> {
     use crate::exec_stream::ExecEvent;
     let body = bytes::Bytes::from(body);
+    let malformed = |error: CodecError| {
+        DaemonClientError::Decode(
+            anyhow::Error::new(error).context(format!("decoding exec {} event", kind.name())),
+        )
+    };
     match kind {
         MessageKind::ReplayInfo => message_codec::decode::<msg::ReplayInfo>(&body, minor)
-            .ok()
-            .map(ExecEvent::Replay),
+            .map(ExecEvent::Replay)
+            .map_err(malformed),
         MessageKind::ExecOutputChunk => {
             let chunk =
                 remote_exec_proto::generated::wire_tlv::ExecOutputChunkView::decode(&body, minor)
-                    .ok()?;
-            Some(ExecEvent::Output {
+                    .map_err(malformed)?;
+            Ok(ExecEvent::Output {
                 from_offset: chunk.from_offset,
                 text: body.slice_ref(chunk.text.as_bytes()),
             })
         }
         MessageKind::ExecGap => message_codec::decode::<msg::ExecGap>(&body, minor)
-            .ok()
-            .map(ExecEvent::Gap),
+            .map(ExecEvent::Gap)
+            .map_err(malformed),
         MessageKind::ExecTerminal => message_codec::decode::<msg::ExecTerminal>(&body, minor)
-            .ok()
-            .map(ExecEvent::Terminal),
+            .map(ExecEvent::Terminal)
+            .map_err(malformed),
         MessageKind::ExecReadFailure => message_codec::decode::<msg::ExecReadFailure>(&body, minor)
-            .ok()
-            .map(ExecEvent::ReadFailure),
-        _ => None,
+            .map(ExecEvent::ReadFailure)
+            .map_err(malformed),
+        MessageKind::Error => Err(remote_wire_error(&body, minor)),
+        _ => Err(DaemonClientError::Decode(anyhow::anyhow!(
+            "unexpected exec frame {}",
+            kind.name()
+        ))),
     }
 }
 
@@ -2407,5 +2511,184 @@ fn map_rpc_error(error: RpcError) -> DaemonClientError {
         RpcError::Remote(error) => DaemonClientError::Rpc { error },
         RpcError::Transport(error) => DaemonClientError::Transport(error.into()),
         RpcError::Protocol(message) => DaemonClientError::Decode(anyhow::anyhow!(message)),
+    }
+}
+
+#[cfg(test)]
+mod error_delivery_tests {
+    use super::*;
+    use crate::exec_stream::ExecEvent;
+    use std::future::Future;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct DelayedShutdown {
+        stream: MuxStream,
+        delay: Pin<Box<tokio::time::Sleep>>,
+        fail: bool,
+    }
+    impl AsyncWrite for DelayedShutdown {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.stream).poll_write(cx, bytes)
+        }
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::task::ready!(self.delay.as_mut().poll(cx));
+            std::task::ready!(Pin::new(&mut self.stream).poll_shutdown(cx))?;
+            if self.fail {
+                Poll::Ready(Err(std::io::Error::other("injected FIN release failure")))
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_release_preserves_success_and_domain_error_after_deadline_and_fin_failure() {
+        let (link, _handle, mut inbound, _gate) = super::health_tests::peer_link().await;
+        for fail in [false, true] {
+            for remote_failure in [false, true] {
+                let mut stream = link.handle.open_stream().await.unwrap();
+                stream.write_all(b"r").await.unwrap();
+                let mut peer = inbound.recv().await.unwrap();
+                assert_eq!(peer.read_u8().await.unwrap(), b'r');
+                let mut abort = stream.abort_guard();
+                let original = remote_exec_proto::error::Error::unknown(
+                    "backend_paused",
+                    "specific remote cause",
+                )
+                .with_details(serde_json::json!({"unknown_context": 17}));
+                let confirmed = if remote_failure {
+                    Err(DaemonClientError::Rpc {
+                        error: original.clone(),
+                    })
+                } else {
+                    Ok(17)
+                };
+                // The result is fixed before the operation deadline. Release
+                // then blocks beyond it, and can independently fail.
+                let confirmed = tokio::time::timeout(Duration::from_millis(1), async { confirmed })
+                    .await
+                    .unwrap();
+                let mut writer = DelayedShutdown {
+                    stream,
+                    delay: Box::pin(tokio::time::sleep(Duration::from_millis(10))),
+                    fail,
+                };
+                let received =
+                    finish_terminal_result(&mut abort, &mut writer, confirmed, "test result").await;
+                if remote_failure {
+                    let Err(DaemonClientError::Rpc { error }) = received else {
+                        panic!("remote result replaced");
+                    };
+                    assert_eq!(error, original);
+                } else {
+                    assert_eq!(received.unwrap(), 17);
+                }
+                drop(abort);
+                drop(writer);
+                assert_eq!(
+                    peer.read(&mut [0]).await.unwrap(),
+                    0,
+                    "terminal release must leave graceful FIN"
+                );
+            }
+        }
+        link.ping_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn exec_attachment_delivers_precise_failure_after_accepted_output() {
+        let (link, _handle, mut inbound, _gate) = super::health_tests::peer_link().await;
+        for failure in 0..3 {
+            let mut stream = link.handle.open_stream().await.unwrap();
+            let abort = stream.abort_guard();
+            write_message::<msg::ExecOpen>(
+                &mut stream,
+                &ExecOpen::Resume(ExecResume {
+                    daemon_session_id: "retained-source".into(),
+                    from_offset: 3,
+                }),
+            )
+            .await
+            .unwrap();
+            let mut peer = inbound.recv().await.unwrap();
+            read_frame(&mut peer).await.unwrap();
+            let opening = tokio::spawn(DaemonLink::finish_exec_stream(stream, abort));
+            write_message::<msg::ReplayInfo>(
+                &mut peer,
+                &remote_exec_proto::wire_contract::ReplayInfo {
+                    earliest_offset: 0,
+                    total_bytes: 6,
+                },
+            )
+            .await
+            .unwrap();
+            let mut events = opening.await.unwrap().unwrap();
+            write_message::<msg::ExecOutputChunk>(
+                &mut peer,
+                &remote_exec_proto::wire_contract::ExecOutputChunk {
+                    from_offset: 3,
+                    text: "def".into(),
+                },
+            )
+            .await
+            .unwrap();
+            let remote =
+                remote_exec_proto::error::Error::unknown("output_backend_paused", "leaf cause")
+                    .with_details(serde_json::json!({"future": "retained"}));
+            match failure {
+                0 => remote_exec_mux::write_frame(&mut peer, MessageKind::ExecOutputChunk, &[])
+                    .await
+                    .unwrap(),
+                1 => peer.shutdown().await.unwrap(),
+                _ => remote_exec_mux::write_error(&mut peer, &remote)
+                    .await
+                    .unwrap(),
+            }
+            assert!(matches!(events.recv().await, Some(ExecEvent::Replay(_))));
+            let Some(ExecEvent::Output { from_offset, text }) = events.recv().await else {
+                panic!("output was lost before its failure");
+            };
+            assert_eq!(from_offset, 3);
+            assert_eq!(&text[..], b"def");
+            events.saved(6);
+            let Some(ExecEvent::Interrupted(error)) = events.recv().await else {
+                panic!("attachment failure was hidden as EOF");
+            };
+            match failure {
+                0 => {
+                    assert!(matches!(error, DaemonClientError::Decode(_)));
+                    let cause = error.to_string();
+                    assert!(cause.contains("ExecOutputChunk"));
+                    assert!(cause.contains("missing required field"));
+                }
+                1 => assert!(matches!(error, DaemonClientError::Transport(_))),
+                _ => {
+                    let DaemonClientError::Rpc { error } = error else {
+                        panic!("typed error replaced");
+                    };
+                    assert_eq!(error, remote);
+                }
+            }
+            assert!(events.recv().await.is_none());
+            drop(events);
+        }
+        link.ping_with_timeout(Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 }
