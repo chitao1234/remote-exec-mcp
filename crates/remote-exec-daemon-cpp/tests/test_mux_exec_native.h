@@ -57,7 +57,7 @@ inline void test_exec_native_lifecycle_over_mux() {
         const std::size_t cuts[] = {0U, 1U, takeover.size() / 2U, takeover.size() - 1U};
         for (const auto cut : cuts) {
             remote_exec::wire::ExecStartRequest start;
-            start.cmd = test_commands::delay_command(30000UL);
+            start = test_commands::delay_request(30000UL);
             start.tty = false;
             std::uint32_t stream;
             TEST_ASSERT(client.open_stream(&stream));
@@ -164,7 +164,7 @@ inline void test_exec_native_lifecycle_over_mux() {
 
         // An explicit abandon releases a running source through the real
         // process/output owners, and its response proves capacity is reusable.
-        start.cmd = test_commands::delay_command(30000UL);
+        start = test_commands::delay_request(30000UL);
         const auto running = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
         std::uint32_t release_stream;
         TEST_ASSERT(client.open_stream(&release_stream));
@@ -179,6 +179,7 @@ inline void test_exec_native_lifecycle_over_mux() {
         TEST_ASSERT(read_one(client, peer.get(), release_stream, &kind, &body));
         TEST_ASSERT(kind == MessageKind::ExecReleased);
         TEST_ASSERT(!exec.find_output(running.daemon_session_id));
+        start = remote_exec::wire::ExecStartRequest();
         start.cmd = "echo after-abandon";
         const auto recovered = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
         const auto recovered_output = collect_exec(client, peer.get(), recovered.daemon_session_id);

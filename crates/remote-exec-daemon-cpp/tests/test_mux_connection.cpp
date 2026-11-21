@@ -4255,6 +4255,8 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
+    if (test_commands::run_delay_fixture(argc, argv))
+        return 0;
     int fixture_exit = 0;
     if (run_windows_exec_background_fixture(argc, argv, &fixture_exit))
         return fixture_exit;

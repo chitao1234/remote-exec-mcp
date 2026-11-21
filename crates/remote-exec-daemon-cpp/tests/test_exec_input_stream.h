@@ -61,7 +61,7 @@ inline void test_finite_exec_input_over_mux() {
             TEST_ASSERT(kind == expected);
         };
         remote_exec::wire::ExecStartRequest start;
-        start.cmd = test_commands::delay_command(30000UL);
+        start = test_commands::delay_request(30000UL);
         start.tty = false;
         const auto running = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
         // A poll is finite too, including zero-length data frames. Its FIN does

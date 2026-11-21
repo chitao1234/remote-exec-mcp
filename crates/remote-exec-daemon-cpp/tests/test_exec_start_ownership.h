@@ -53,7 +53,7 @@ inline void test_exec_shutdown_discards_unadopted_start() {
 #ifndef _WIN32
         request.cmd = "printf '%s' $$ > " + test_fs::name_string("child.pid") + "; exec sleep 30";
 #else
-        request.cmd = test_commands::delay_command(30000U);
+        request = test_commands::delay_request(30000U);
 #endif
         bool delivered = false;
         exec.start_async(
@@ -159,7 +159,7 @@ inline void test_exec_start_payload_ownership() {
         }
 
         remote_exec::wire::ExecStartRequest request;
-        request.cmd = test_commands::delay_command(30000U);
+        request = test_commands::delay_request(30000U);
         const auto first = start(std::move(request));
         TEST_ASSERT(!first.has_error);
         const auto id = first.response.daemon_session_id;

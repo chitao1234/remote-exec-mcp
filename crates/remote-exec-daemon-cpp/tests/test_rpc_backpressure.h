@@ -150,7 +150,7 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
         fixture.session->on_stream_opened(3U);
     });
     remote_exec::wire::ExecStartRequest start;
-    start.cmd = test_commands::delay_command(30000U);
+    start = test_commands::delay_request(30000U);
     start.tty = false;
     fixture.feed(
         3U,

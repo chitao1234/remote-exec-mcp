@@ -4,6 +4,7 @@
 #include <sstream>
 #include <string>
 
+#include "generated/wire_types.h"
 #include "test_filesystem.h"
 
 namespace test_commands {
@@ -23,24 +24,31 @@ inline test_fs::path executable_path() {
 }
 #endif
 
+#ifdef _WIN32
+// Test programs using delay_command dispatch this before their normal suite.
+// System ping implementations do not all wait between loopback requests.
+inline bool run_delay_fixture(int argc, char** argv) {
+    if (argc != 3)
+        return false;
+    std::string command;
+    if (std::string(argv[1]) == "--test-delay")
+        command = std::string("--test-delay ") + argv[2];
+    else if (std::string(argv[1]) == "/C")
+        command = argv[2];
+    else
+        return false;
+    std::istringstream input(command);
+    std::string operation;
+    unsigned long milliseconds = 0U;
+    if (!(input >> operation >> milliseconds) || operation != "--test-delay" || !input.eof())
+        return false;
+    Sleep(milliseconds);
+    return true;
+}
+#endif
+
 inline unsigned long seconds_for_delay(unsigned long milliseconds) {
     return milliseconds == 0UL ? 1UL : (milliseconds + 999UL) / 1000UL;
-}
-
-// A single shell command that waits without producing output. Windows 9x
-// COMMAND.COM does not support `&` or `&&`, so callers must not chain
-// commands when this runs on Windows.
-inline std::string delay_command(unsigned long milliseconds) {
-#ifdef _WIN32
-    const unsigned long count = seconds_for_delay(milliseconds) + 1UL;
-    std::ostringstream command;
-    command << "ping -n " << count << " 127.0.0.1 >nul";
-    return command.str();
-#else
-    std::ostringstream command;
-    command << "sleep " << seconds_for_delay(milliseconds);
-    return command.str();
-#endif
 }
 
 inline std::string quote_shell_path(const test_fs::path& path) {
@@ -59,6 +67,33 @@ inline std::string quote_shell_path(const test_fs::path& path) {
     quoted += "'";
     return quoted;
 #endif
+}
+
+// A single shell command that waits without producing output. Windows 9x
+// COMMAND.COM does not support `&` or `&&`, so callers must not chain commands.
+inline std::string delay_command(unsigned long milliseconds) {
+#ifdef _WIN32
+    return quote_shell_path(executable_path()) + " --test-delay " + std::to_string(milliseconds);
+#else
+    std::ostringstream command;
+    command << "sleep " << seconds_for_delay(milliseconds);
+    return command.str();
+#endif
+}
+
+inline remote_exec::wire::ExecStartRequest delay_request(unsigned long milliseconds) {
+    remote_exec::wire::ExecStartRequest request;
+#ifdef _WIN32
+    // Keep the waiting process as the owned root. NT 3.x cannot enumerate a
+    // cmd.exe grandchild with Toolhelp when the test cancels its source.
+    request.cmd = "--test-delay " + std::to_string(milliseconds);
+    request.shell.has = true;
+    request.shell.value = executable_path().string();
+#else
+    request.cmd = delay_command(milliseconds);
+#endif
+    request.tty = false;
+    return request;
 }
 
 // Returns a command that waits and then writes `text` to stdout. On Windows
