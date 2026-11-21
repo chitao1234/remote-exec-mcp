@@ -117,6 +117,12 @@ inline test_fs::path contract_fixture_root() {
         if (test_fs::is_directory(candidate)) {
             return candidate;
         }
+        // A deployed DOS 8.3 bundle has encoded fixture names; source checkouts
+        // keep their original spellings even when testing the short-name profile.
+        const test_fs::path bundled = current / test_fs::name("tests/contracts");
+        if (test_fs::is_directory(bundled)) {
+            return bundled;
+        }
         const test_fs::path parent = current.parent_path();
         if (parent == current || parent.string().empty()) {
             break;
@@ -127,7 +133,11 @@ inline test_fs::path contract_fixture_root() {
 }
 
 inline Json load_contract_fixture(const std::string& relative_path) {
-    return Json::parse(test_fs::read_file_bytes(contract_fixture_root() / relative_path));
+    const test_fs::path root = contract_fixture_root();
+    const test_fs::path native = root / relative_path;
+    const test_fs::path file =
+        test_fs::exists(native) ? native : root / test_fs::name(relative_path);
+    return Json::parse(test_fs::read_file_bytes(file));
 }
 
 inline const Json& path_policy_cases() {
