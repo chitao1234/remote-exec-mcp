@@ -352,11 +352,24 @@ int wait_socket_writable(SOCKET socket, unsigned long timeout_ms) {
     return (descriptor.revents & (POLLOUT | POLLERR | POLLHUP)) != 0 ? 1 : 0;
 }
 
-int socket_error_option(SOCKET socket, int* socket_error) {
+int socket_connect_error(SOCKET socket, int* socket_error) {
     socklen_t socket_error_len = static_cast<socklen_t>(sizeof(*socket_error));
-    return posix_eintr::retry<int>([&]() {
+    const int result = posix_eintr::retry<int>([&]() {
         return getsockopt(socket, SOL_SOCKET, SO_ERROR, socket_error, &socket_error_len);
     });
+    if (result != 0 || *socket_error != 0)
+        return result;
+    sockaddr_storage peer = {};
+    socklen_t peer_len = sizeof(peer);
+    if (posix_eintr::retry<int>([&]() {
+            return getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+        })
+        == 0)
+        return 0;
+    if (errno != ENOTCONN)
+        return -1;
+    *socket_error = errno;
+    return 0;
 }
 
 int set_socket_nodelay(SOCKET socket) {

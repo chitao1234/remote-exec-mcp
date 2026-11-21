@@ -13,6 +13,29 @@
 
 namespace test_net {
 
+// NT 3.1 takes about ten seconds to reject a closed loopback port. Its
+// exceptional readiness may carry no SO_ERROR; getpeername then reports
+// WSAENOTCONN, which must remain a failure with its actual native code.
+inline unsigned long refused_connect_timeout_ms() {
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
+    return 15000UL;
+#else
+    return 3000UL;
+#endif
+}
+
+inline bool is_refused_connect_error(int error) {
+#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
+    if (error == WSAENOTCONN)
+        return true;
+#endif
+    return error == WSAECONNREFUSED;
+#else
+    return error == ECONNREFUSED;
+#endif
+}
+
 inline bool interrupted(int error) {
 #ifdef _WIN32
     return error == WSAEINTR;

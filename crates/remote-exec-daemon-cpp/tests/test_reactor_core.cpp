@@ -147,16 +147,38 @@ void test_event_loop_observes_failed_nonblocking_connect() {
     int native_error = 0;
     TEST_ASSERT(loop.add(socket.get(), IO_WRITE, [&](int bits) {
         TEST_ASSERT((bits & IO_WRITE) != 0);
-        TEST_ASSERT(socket_error_option(socket.get(), &native_error) == 0);
+        TEST_ASSERT(socket_connect_error(socket.get(), &native_error) == 0);
         completed = true;
         loop.stop();
     }));
-    auto timer =
-        loop.add_timer(platform::monotonic_ms() + 2000U, [&](EventLoop::TimerKey) { loop.stop(); });
+    auto timer = loop.add_timer(
+        platform::monotonic_ms() + test_net::refused_connect_timeout_ms(),
+        [&](EventLoop::TimerKey) { loop.stop(); }
+    );
     loop.run();
     loop.remove(socket.get());
     TEST_ASSERT(completed);
-    TEST_ASSERT(native_error == refused);
+    TEST_ASSERT(test_net::is_refused_connect_error(native_error));
+}
+
+void test_connect_success_requires_a_connected_peer() {
+    UniqueSocket unconnected(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    TEST_ASSERT(unconnected.valid());
+    int native_error = 0;
+    TEST_ASSERT(socket_connect_error(unconnected.get(), &native_error) == 0);
+#ifdef _WIN32
+    TEST_ASSERT(native_error == WSAENOTCONN);
+#else
+    TEST_ASSERT(native_error == ENOTCONN);
+#endif
+    SOCKET pair[2];
+    test_net::connected_pair(pair);
+    UniqueSocket server(pair[0]), client(pair[1]);
+    for (const auto fd : pair) {
+        native_error = -1;
+        TEST_ASSERT(socket_connect_error(fd, &native_error) == 0);
+        TEST_ASSERT(native_error == 0);
+    }
 }
 
 void test_socket_stream_preserves_its_first_native_failure() {
@@ -642,6 +664,7 @@ int main(int argc, char** argv) {
     test_socket_capacity_and_thread_configuration();
     test_native_connect_and_accept_classification();
     test_explicit_connect_error_preserves_the_socket_result();
+    test_connect_success_requires_a_connected_peer();
     test_event_loop_observes_failed_nonblocking_connect();
     test_socket_stream_preserves_its_first_native_failure();
     test_connection_cleanup_failure_does_not_interrupt_teardown();

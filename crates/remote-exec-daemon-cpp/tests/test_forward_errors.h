@@ -8,23 +8,21 @@ inline void refused_connect_preserves_the_native_result() {
     listener.reset();
     bool failed = false;
     try {
-        // Windows 2000 can take over a second to signal a loopback refusal.
-        UniqueSocket unexpected(connect_port_forward_socket(endpoint, "tcp", 3000U));
+        UniqueSocket unexpected(
+            connect_port_forward_socket(endpoint, "tcp", test_net::refused_connect_timeout_ms())
+        );
     } catch (const PortForwardError& error) {
         failed = true;
         TEST_ASSERT(error.code() == "port_connect_failed");
         TEST_ASSERT(error.system().has);
-        if (error.system().value.kind != "connection_refused")
+        TEST_ASSERT(error.system().value.os_code.has);
+        const int native_error = error.system().value.os_code.value;
+        if (!test_net::is_refused_connect_error(native_error))
             TEST_FAIL_MESSAGE(
-                "expected connection_refused, got " + error.system().value.kind + ": "
+                "expected a native refusal result, got " + error.system().value.kind + ": "
                 + error.what()
             );
-        TEST_ASSERT(error.system().value.os_code.has);
-#ifdef _WIN32
-        TEST_ASSERT(error.system().value.os_code.value == WSAECONNREFUSED);
-#else
-        TEST_ASSERT(error.system().value.os_code.value == ECONNREFUSED);
-#endif
+        TEST_ASSERT(error.system().value.kind == socket_error_kind(native_error));
         TEST_ASSERT(error.system().value.endpoint.has);
         TEST_ASSERT(error.system().value.endpoint.value == endpoint);
         TEST_ASSERT(std::string(error.what()).find("connect") != std::string::npos);

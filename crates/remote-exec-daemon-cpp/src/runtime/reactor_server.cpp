@@ -350,7 +350,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
 
     void on_connected() {
         int socket_error = 0;
-        if (socket_error_option(socket.get(), &socket_error) != 0) {
+        if (socket_connect_error(socket.get(), &socket_error) != 0) {
             fail(socket_error_message("reading reverse broker TCP connect result"), false);
             return;
         }

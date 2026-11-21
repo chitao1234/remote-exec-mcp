@@ -506,11 +506,11 @@ int wait_socket_writable(SOCKET socket, unsigned long timeout_ms) {
     return FD_ISSET(socket, &writefds) || FD_ISSET(socket, &exceptfds) ? 1 : 0;
 }
 
-int socket_error_option(SOCKET socket, int* socket_error) {
+int socket_connect_error(SOCKET socket, int* socket_error) {
     socklen_t socket_error_len = static_cast<socklen_t>(sizeof(*socket_error));
 #ifdef REMOTE_EXEC_CPP_WINSOCK1
     int socket_error_len_int = static_cast<int>(socket_error_len);
-    return getsockopt(
+    const int result = getsockopt(
         socket,
         SOL_SOCKET,
         SO_ERROR,
@@ -518,7 +518,7 @@ int socket_error_option(SOCKET socket, int* socket_error) {
         &socket_error_len_int
     );
 #else
-    return getsockopt(
+    const int result = getsockopt(
         socket,
         SOL_SOCKET,
         SO_ERROR,
@@ -526,6 +526,20 @@ int socket_error_option(SOCKET socket, int* socket_error) {
         &socket_error_len
     );
 #endif
+    if (result != 0 || *socket_error != 0)
+        return result;
+    // NT 3.1 reports failed connects through exceptfds but can leave SO_ERROR
+    // empty. Preserve the peer query's native failure instead of publishing a
+    // connection that was never established.
+    sockaddr_storage peer = {};
+    int peer_len = sizeof(peer);
+    if (getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0)
+        return 0;
+    const int error = WSAGetLastError();
+    if (error != WSAENOTCONN)
+        return SOCKET_ERROR;
+    *socket_error = error;
+    return 0;
 }
 
 int set_socket_nodelay(SOCKET socket) {

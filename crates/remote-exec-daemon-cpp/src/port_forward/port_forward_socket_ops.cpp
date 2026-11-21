@@ -176,8 +176,8 @@ bool tcp_connect_with_timeout(
     }
 
     int socket_error = 0;
-    if (socket_error_option(socket, &socket_error) != 0) {
-        throw connect_error(endpoint, "getsockopt(TCP connect)", last_socket_error());
+    if (socket_connect_error(socket, &socket_error) != 0) {
+        throw connect_error(endpoint, "checking TCP connect result", last_socket_error());
     }
     if (socket_error != 0) {
         set_last_socket_error(socket_error);

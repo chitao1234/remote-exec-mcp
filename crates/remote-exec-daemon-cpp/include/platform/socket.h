@@ -119,7 +119,9 @@ const char* socket_nonblocking_operation();
 int wait_socket_readable_or_wakeup(SOCKET socket, SOCKET wakeup_fd, unsigned long timeout_ms);
 int wait_socket_readable(SOCKET socket, unsigned long timeout_ms);
 int wait_socket_writable(SOCKET socket, unsigned long timeout_ms);
-int socket_error_option(SOCKET socket, int* socket_error);
+// Read a nonblocking connect's result after readiness. Empty SO_ERROR alone
+// does not establish success: the socket must also have a connected peer.
+int socket_connect_error(SOCKET socket, int* socket_error);
 int set_socket_nodelay(SOCKET socket);
 int set_socket_reuseaddr(SOCKET socket);
 int set_socket_ipv6_only(SOCKET socket);
