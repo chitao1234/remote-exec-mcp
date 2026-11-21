@@ -332,11 +332,10 @@ inline BOOL create_process_native(
 #endif
 }
 
-inline std::vector<NativeChar> environment_strings_block_native() {
 #ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
-    // NT 3.1 exports the unsuffixed ANSI GetEnvironmentStrings, not the A/W
-    // pair, and has no FreeEnvironmentStrings. Import the block statically and
-    // free it only when the OS provides a matching free entry point.
+inline std::vector<char> environment_strings_block_ansi_nt31() {
+    // NT 3.1 exports the unsuffixed ANSI entry point. FreeEnvironmentStrings
+    // was added later, so resolve it only when the running system provides it.
     LPSTR block = GetEnvironmentStrings();
     if (block == nullptr) {
         throw std::runtime_error("GetEnvironmentStrings failed");
@@ -352,24 +351,13 @@ inline std::vector<NativeChar> environment_strings_block_native() {
         );
     }
 
-    std::vector<NativeChar> result;
+    std::vector<char> result;
     try {
         for (const char* current = block; *current != 0;) {
-#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
             const std::size_t length = std::strlen(current);
             result.insert(result.end(), current, current + length);
             result.push_back(0);
             current += length + 1U;
-#else
-            const int length = MultiByteToWideChar(CP_ACP, 0, current, -1, nullptr, 0);
-            if (length <= 0) {
-                throw std::runtime_error("unable to convert GetEnvironmentStrings");
-            }
-            const std::size_t offset = result.size();
-            result.resize(offset + static_cast<std::size_t>(length));
-            MultiByteToWideChar(CP_ACP, 0, current, -1, &result[offset], length);
-            current += std::strlen(current) + 1U;
-#endif
         }
     } catch (...) {
         if (free_a != nullptr) {
@@ -385,6 +373,33 @@ inline std::vector<NativeChar> environment_strings_block_native() {
         result.push_back(0);
     }
     return result;
+}
+#endif
+
+inline std::vector<NativeChar> environment_strings_block_native() {
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
+    const std::vector<char> ansi = environment_strings_block_ansi_nt31();
+#ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    return std::vector<NativeChar>(ansi.begin(), ansi.end());
+#else
+    std::vector<NativeChar> result;
+    for (const char* current = ansi.data(); *current != 0; current += std::strlen(current) + 1U) {
+        const int length = MultiByteToWideChar(CP_ACP, 0, current, -1, nullptr, 0);
+        if (length <= 0) {
+            throw std::runtime_error("unable to convert GetEnvironmentStrings");
+        }
+        const std::size_t offset = result.size();
+        result.resize(offset + static_cast<std::size_t>(length));
+        if (MultiByteToWideChar(CP_ACP, 0, current, -1, &result[offset], length) <= 0) {
+            throw std::runtime_error("unable to convert GetEnvironmentStrings");
+        }
+    }
+    result.push_back(0);
+    if (result.size() == 1U) {
+        result.push_back(0);
+    }
+    return result;
+#endif
 #else
     NativeChar* block = nullptr;
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API

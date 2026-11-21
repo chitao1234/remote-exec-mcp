@@ -2,18 +2,35 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <vector>
 
 #include "exec/process_session.h"
 #include "platform/deadline.h"
 #include "platform/win32_native_string.h"
 #include "platform/win32_process_launch.h"
+#include "platform/win32_socket_compat.h"
 #include "test_assert.h"
 #include "test_commands.h"
 
 // Re-execute the test binary so the writer is an external console application,
 // not an echo builtin in the cmd.exe whose handles ProcessSession installed.
 inline int emit_windows_exec_output() {
+    const char* inherited = std::getenv("REMOTE_EXEC_TEST_ENV");
+    if (inherited == nullptr || std::string(inherited) != "environment-inherited")
+        return 90;
+    WSADATA network;
+    if (WSAStartup(MAKEWORD(1, 1), &network) != 0)
+        return 94;
+    const SOCKET probe = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (probe == INVALID_SOCKET) {
+        WSACleanup();
+        return 95;
+    }
+    closesocket(probe);
+    WSACleanup();
+
     const char raw_stdout[] = "raw-external-stdout\n";
     const char raw_stderr[] = "raw-external-stderr\n";
     DWORD written = 0U;
@@ -35,12 +52,39 @@ inline int emit_windows_exec_output() {
         )
         || written != sizeof(raw_stderr) - 1U)
         return 92;
-    if (std::fputs("crt-external-stdout\n", stdout) == EOF
+    if (std::fputs("winsock-child-output\n", stdout) == EOF
+        || std::fputs("crt-external-stdout\n", stdout) == EOF
         || std::fputs("crt-external-stderr\n", stderr) == EOF || std::fflush(stdout) != 0
         || std::fflush(stderr) != 0)
         return 93;
     return 17;
 }
+
+class ScopedProcessEnvironment {
+public:
+    ScopedProcessEnvironment(const char* name, const char* value)
+        : name_(name), previous_(), existed_(false) {
+        const DWORD length = GetEnvironmentVariableA(name, nullptr, 0U);
+        if (length != 0U) {
+            std::vector<char> buffer(length);
+            const DWORD received = GetEnvironmentVariableA(name, buffer.data(), length);
+            if (received != 0U && received < length) {
+                previous_.assign(buffer.data(), received);
+                existed_ = true;
+            }
+        }
+        TEST_ASSERT(SetEnvironmentVariableA(name, value) != FALSE);
+    }
+
+    ~ScopedProcessEnvironment() {
+        SetEnvironmentVariableA(name_.c_str(), existed_ ? previous_.c_str() : nullptr);
+    }
+
+private:
+    std::string name_;
+    std::string previous_;
+    bool existed_;
+};
 
 inline void test_windows_exec_application_selection() {
     using remote_exec_win32::needs_explicit_exec_application;
@@ -124,6 +168,7 @@ inline void test_windows_external_process_output_for_shell(
         test_fs::remove_all(root);
     }
     const char* markers[] = {
+        "winsock-child-output\n",
         "raw-external-stdout\n",
         "raw-external-stderr\n",
         "crt-external-stdout\n",
@@ -139,6 +184,7 @@ inline void test_windows_external_process_output_for_shell(
 inline void test_windows_external_process_output() {
     if ((GetVersion() & 0x80000000UL) != 0U)
         return;
+    ScopedProcessEnvironment environment("REMOTE_EXEC_TEST_ENV", "environment-inherited");
     test_windows_exec_application_selection();
     test_windows_external_process_output_for_shell("cmd.exe");
     test_windows_external_process_output_for_shell("cmd");

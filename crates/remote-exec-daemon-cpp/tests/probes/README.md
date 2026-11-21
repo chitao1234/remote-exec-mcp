@@ -60,6 +60,7 @@ To isolate a failure or override automatic shell selection:
 ```bat
 nt31exec.exe env
 nt31exec.exe replay
+nt31exec.exe environment-socket cmd.exe
 nt31exec.exe builtin cmd.exe
 nt31exec.exe external cmd.exe
 nt31exec.exe blocking cmd.exe

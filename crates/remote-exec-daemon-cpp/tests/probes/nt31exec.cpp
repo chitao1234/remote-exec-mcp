@@ -1,6 +1,7 @@
 // Exercises the daemon's actual environment, replay and process backends locally.
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -12,9 +13,71 @@
 #include "platform/path_utils.h"
 #include "platform/platform.h"
 #include "platform/win32_native_string.h"
+#include "platform/win32_socket_compat.h"
 #include "winprobe.h"
 
 namespace {
+
+const char* kEnvironmentProbeName = "NT31_PROCESS_ENV_PROBE";
+const char* kEnvironmentProbeValue = "environment-inherited";
+
+class EnvironmentProbeScope {
+public:
+    explicit EnvironmentProbeScope(bool active) : previous_(), existed_(false), valid_(true) {
+        if (!active)
+            return;
+        const DWORD length = GetEnvironmentVariableA(kEnvironmentProbeName, nullptr, 0U);
+        if (length != 0U) {
+            std::vector<char> buffer(length);
+            const DWORD received =
+                GetEnvironmentVariableA(kEnvironmentProbeName, buffer.data(), length);
+            if (received != 0U && received < length) {
+                previous_.assign(buffer.data(), received);
+                existed_ = true;
+            }
+        }
+        valid_ = SetEnvironmentVariableA(kEnvironmentProbeName, kEnvironmentProbeValue) != FALSE;
+    }
+
+    ~EnvironmentProbeScope() {
+        if (valid_)
+            SetEnvironmentVariableA(kEnvironmentProbeName, existed_ ? previous_.c_str() : nullptr);
+    }
+
+    bool valid() const { return valid_; }
+
+private:
+    std::string previous_;
+    bool existed_;
+    bool valid_;
+};
+
+int emit_environment_socket_result() {
+    const char* value = std::getenv(kEnvironmentProbeName);
+    if (value == nullptr || std::strcmp(value, kEnvironmentProbeValue) != 0) {
+        winprobe::print("FAIL inherited process environment marker is missing");
+        return 31;
+    }
+    const char* system_root = std::getenv("SYSTEMROOT");
+    winprobe::print("child SYSTEMROOT=%s", system_root == nullptr ? "<missing>" : system_root);
+    WSADATA data = {};
+    const int startup = WSAStartup(MAKEWORD(1, 1), &data);
+    if (startup != 0) {
+        winprobe::print("FAIL child WSAStartup(1.1) status=%d", startup);
+        return 32;
+    }
+    const SOCKET socket_handle = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (socket_handle == INVALID_SOCKET) {
+        const int error = WSAGetLastError();
+        WSACleanup();
+        winprobe::print("FAIL child socket() error=%d", error);
+        return 33;
+    }
+    closesocket(socket_handle);
+    WSACleanup();
+    winprobe::print("ENVIRONMENT-SOCKET-PASS");
+    return 0;
+}
 
 bool environment() {
     winprobe::print("STAGE environment_strings_block_native (daemon NT31 implementation)");
@@ -91,8 +154,18 @@ bool process(
     const bool cancel = std::strcmp(name, "cancel") == 0;
     const bool builtin = std::strcmp(name, "builtin") == 0;
     const bool block = std::strcmp(name, "blocking") == 0;
-    const std::string command =
-        builtin ? "echo BUILTIN-OUTPUT" : "\"" + executable + (cancel ? "\" --quiet" : "\" --emit");
+    const bool environment_socket = std::strcmp(name, "environment-socket") == 0;
+    EnvironmentProbeScope environment_probe(environment_socket);
+    if (environment_socket && !environment_probe.valid()) {
+        winprobe::error("SetEnvironmentVariableA", GetLastError());
+        return false;
+    }
+    const std::string command = builtin
+                                    ? "echo BUILTIN-OUTPUT"
+                                    : "\"" + executable
+                                          + (environment_socket ? "\" --environment-socket-child"
+                                             : cancel           ? "\" --quiet"
+                                                                : "\" --emit");
     std::unique_ptr<ProcessSession> session;
     std::thread canceller;
     std::atomic<bool> cancellation_sent(false);
@@ -162,8 +235,10 @@ bool process(
                 static_cast<unsigned>(output.size()),
                 output.c_str()
             );
-            ok = eof && exited && signal == 0 && code == (builtin ? 0 : 17);
-            if (builtin)
+            ok = eof && exited && signal == 0 && code == (builtin || environment_socket ? 0 : 17);
+            if (environment_socket)
+                ok = ok && output.find("ENVIRONMENT-SOCKET-PASS") != std::string::npos;
+            else if (builtin)
                 ok = ok && output.find("BUILTIN-OUTPUT") != std::string::npos;
             else
                 for (const auto marker :
@@ -204,19 +279,23 @@ bool process(
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--emit") == 0)
         return winprobe::emit();
+    if (argc == 2 && std::strcmp(argv[1], "--environment-socket-child") == 0)
+        return emit_environment_socket_result();
     if (argc == 2 && std::strcmp(argv[1], "--quiet") == 0) {
         winprobe::print("PROBE-READY");
         Sleep(5000U);
         return 17;
     }
     const char* selected = argc > 1 ? argv[1] : "all";
-    const char* cases[] = {"env", "replay", "builtin", "external", "blocking", "cancel"};
+    const char* cases[] =
+        {"env", "replay", "environment-socket", "builtin", "external", "blocking", "cancel"};
     bool known = std::strcmp(selected, "all") == 0;
     for (const auto name : cases)
         known = known || std::strcmp(selected, name) == 0;
     if (!known || argc > 3) {
         winprobe::print(
-            "usage: nt31exec.exe [all|env|replay|builtin|external|blocking|cancel] [shell]"
+            "usage: nt31exec.exe "
+            "[all|env|replay|environment-socket|builtin|external|blocking|cancel] [shell]"
         );
         return std::strcmp(selected, "--help") == 0 ? 0 : 2;
     }
@@ -254,6 +333,8 @@ int main(int argc, char** argv) {
             GetVersion(),
             shell.c_str()
         );
+        const char* system_root = std::getenv("SYSTEMROOT");
+        winprobe::print("parent SYSTEMROOT=%s", system_root == nullptr ? "<missing>" : system_root);
         bool ok = true;
         for (const auto name : cases) {
             if (std::strcmp(selected, "all") != 0 && std::strcmp(selected, name) != 0)

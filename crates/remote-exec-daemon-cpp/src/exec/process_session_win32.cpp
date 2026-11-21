@@ -163,13 +163,38 @@ std::vector<ProcessEnvironmentPair> windows_process_environment_overrides(bool s
 
 struct NativeEnvironmentBlock {
     std::vector<remote_exec_win32::NativeChar> data;
+    std::vector<char> ansi_data;
     DWORD creation_flags;
+
+    LPVOID environment() {
+        if (!ansi_data.empty()) {
+            return &ansi_data[0];
+        }
+        return data.data();
+    }
 };
 
 NativeEnvironmentBlock native_environment_block(bool set_chere_invoking) {
+    NativeEnvironmentBlock result;
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
+#ifndef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
+    {
+        const std::vector<char> inherited =
+            remote_exec_win32::environment_strings_block_ansi_nt31();
+        result.ansi_data = environment_block_with_overrides<std::string>(
+            inherited.data(),
+            windows_process_environment_overrides(set_chere_invoking)
+        );
+        // This binary targets NT 3.1, whose CreateProcessW consumes an ANSI
+        // environment block and silently misinterprets UTF-16 when the Unicode
+        // environment flag is set.
+        result.creation_flags = 0;
+        return result;
+    }
+#endif
+#endif
     const std::vector<remote_exec_win32::NativeChar> inherited =
         remote_exec_win32::environment_strings_block_native();
-    NativeEnvironmentBlock result;
     result.data = environment_block_with_overrides<remote_exec_win32::NativeString>(
         inherited.data(),
         windows_process_environment_overrides(set_chere_invoking)
@@ -1251,7 +1276,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
         nullptr,
         TRUE,
         windows_pipe_creation_flags(environment.creation_flags),
-        &environment.data[0],
+        environment.environment(),
         workdir.empty() ? nullptr : native_workdir.c_str(),
         &startup_info,
         &process_info
