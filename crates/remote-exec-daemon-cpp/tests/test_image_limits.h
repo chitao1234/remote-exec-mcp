@@ -8,6 +8,7 @@
 #include "generated/wire_tlv.h"
 #include "image/image_ops.h"
 #include "mux/envelope.h"
+#include "platform/scoped_file.h"
 #include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
 #include "runtime/route_context.h"
@@ -135,7 +136,10 @@ inline std::vector<std::uint8_t> webp_lossy(std::uint32_t width, std::uint32_t h
 }
 
 inline void write(const test_fs::path& path, const std::vector<std::uint8_t>& bytes) {
-    test_fs::write_file_bytes(path, std::string(bytes.begin(), bytes.end()));
+    ScopedFile file(test_fs::open_file(path, "wb"));
+    TEST_ASSERT(file.valid());
+    TEST_ASSERT(std::fwrite(bytes.data(), 1U, bytes.size(), file.get()) == bytes.size());
+    TEST_ASSERT(file.close() == 0);
 }
 
 inline std::vector<std::uint8_t> read_source(const std::shared_ptr<RpcFileSource>& source) {

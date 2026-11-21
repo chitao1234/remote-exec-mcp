@@ -76,12 +76,9 @@ struct ConnectionHarness {
         pump(client, peer.get());
         return stream;
     }
-    void receive(std::uint32_t stream, std::vector<std::uint8_t>* bytes, bool consume) {
+    OwnedBytes receive_chunk(std::uint32_t stream, bool consume) {
         Event data;
         TEST_ASSERT(wait_event(client, peer.get(), EventType::StreamData, stream, 3000U, &data));
-        data.data.for_each([&](ByteView part) {
-            bytes->insert(bytes->end(), part.data, part.data + part.size);
-        });
         if (consume) {
             // Parsing FIN can already retire a fully closed peer stream before
             // its final queued data event reaches this application consumer.
@@ -89,6 +86,12 @@ struct ConnectionHarness {
             TEST_ASSERT(!client.failed());
             pump(client, peer.get());
         }
+        return std::move(data.data);
+    }
+    void receive(std::uint32_t stream, std::vector<std::uint8_t>* bytes, bool consume) {
+        receive_chunk(stream, consume).for_each([&](ByteView part) {
+            bytes->insert(bytes->end(), part.data, part.data + part.size);
+        });
     }
     void hold_initial_window(std::uint32_t stream, std::vector<std::uint8_t>* bytes) {
         while (bytes->size() < remote_exec::mux::YAMUX_INITIAL_WINDOW)
@@ -150,33 +153,38 @@ void test_twenty_mib_image_streams_through_a_smaller_connection_budget() {
     image_limit_tests::write(fixture.root / "image.png", image);
     const auto stream = fixture.begin_image();
     std::vector<std::uint8_t> received;
-    received.reserve(image.size() + 1024U);
     fixture.hold_initial_window(stream, &received);
     TEST_ASSERT(fixture.client.consume_stream(stream, received.size()));
     pump(fixture.client, fixture.peer.get());
+    remote_exec::mux::EnvelopeReader reader;
+    TEST_ASSERT(reader.append(OwnedBytes(std::move(received))));
     std::size_t offset = 0U;
     for (;;) {
-        MessageKind kind;
-        std::vector<std::uint8_t> body;
-        std::size_t consumed;
-        const std::vector<std::uint8_t> remaining(received.begin() + offset, received.end());
-        const auto status =
-            remote_exec::mux::decode_envelope_status(remaining, &kind, &body, &consumed);
+        remote_exec::mux::Envelope frame;
+        const auto status = reader.next(0U, &frame);
         TEST_ASSERT(status != remote_exec::mux::EnvelopeStatus::Invalid);
         if (status == remote_exec::mux::EnvelopeStatus::Ok) {
-            offset += consumed;
-            if (kind == MessageKind::ImageReadComplete)
+            if (frame.kind == MessageKind::ImageReadComplete) {
+                const auto metadata =
+                    decode_tlv<remote_exec::wire::ImageReadComplete>(frame.body.flatten());
+                TEST_ASSERT(metadata.mime_type == "image/png");
+                TEST_ASSERT(metadata.detail.has && metadata.detail.value == "original");
                 break;
-            TEST_ASSERT(kind == MessageKind::RawData);
+            }
+            TEST_ASSERT(frame.kind == MessageKind::RawData);
+            // Check every payload byte while its received backing is owned by
+            // this frame. Keep only parser fragments, not another 20 MiB copy.
+            frame.body.for_each([&](ByteView part) {
+                TEST_ASSERT(part.size <= image.size() - offset);
+                TEST_ASSERT(std::equal(part.data, part.data + part.size, image.data() + offset));
+                offset += part.size;
+            });
         } else {
-            fixture.receive(stream, &received, true);
+            TEST_ASSERT(reader.append(fixture.receive_chunk(stream, true)));
         }
     }
-    TEST_ASSERT(offset == received.size());
-    const auto decoded = streamed_response_tests::decode_completed_image(received);
-    TEST_ASSERT(decoded.bytes == image);
-    TEST_ASSERT(decoded.mime_type == "image/png");
-    TEST_ASSERT(decoded.detail.has && decoded.detail.value == "original");
+    TEST_ASSERT(offset == image.size());
+    TEST_ASSERT(reader.empty());
     Event finished;
     TEST_ASSERT(wait_event(
         fixture.client,
