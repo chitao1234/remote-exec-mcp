@@ -625,3 +625,121 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn invalid_transcript_boundaries_remain_request_errors() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let (mut stream, opened) =
+        open_sink(&mux, "invalid-boundaries", TranscriptOpenMode::CreateNew).await;
+    assert_eq!(append(&mut stream, 0, b"complete").await, 8);
+    write_json(
+        &mut stream,
+        MessageKind::ExecGap,
+        &GapInfo {
+            from_offset: 9,
+            to_offset: 10,
+            reason: GapReason::SinkOutage,
+        },
+    )
+    .await
+    .unwrap();
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    assert_eq!(error.code, "bad_request");
+
+    let (mut stream, _) = open_sink(&mux, "invalid-boundaries", TranscriptOpenMode::Resume).await;
+    write_json(
+        &mut stream,
+        MessageKind::TranscriptSeal,
+        &TranscriptSeal {
+            completion: BrokerCompletion::Captured(SourceTerminal {
+                final_offset: 9,
+                outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
+                wall_time_ms: 1,
+            }),
+            captured_through: 9,
+        },
+    )
+    .await
+    .unwrap();
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    assert_eq!(error.code, "bad_request");
+    assert_eq!(std::fs::read(&opened.path).unwrap(), b"complete");
+    mux.assert_alive().await;
+}
+
+#[tokio::test]
+async fn gap_checkpoint_failure_is_a_storage_error() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let (mut stream, opened) =
+        open_sink(&mux, "gap-storage-error", TranscriptOpenMode::CreateNew).await;
+    assert_eq!(append(&mut stream, 0, b"complete").await, 8);
+    let temporary = std::path::Path::new(&opened.path).with_extension("tlv.tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    write_json(
+        &mut stream,
+        MessageKind::ExecGap,
+        &GapInfo {
+            from_offset: 8,
+            to_offset: 8,
+            reason: GapReason::SinkOutage,
+        },
+    )
+    .await
+    .unwrap();
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    assert_eq!(error.code, "internal_error");
+    assert!(error.message.contains("gap"));
+    assert_eq!(std::fs::read(&opened.path).unwrap(), b"complete");
+    std::fs::remove_dir(&temporary).unwrap();
+    let (mut resumed, _) = open_sink(&mux, "gap-storage-error", TranscriptOpenMode::Resume).await;
+    assert_eq!(append(&mut resumed, 8, b"!").await, 9);
+    mux.assert_alive().await;
+}
+
+#[tokio::test]
+async fn seal_storage_failure_is_internal_and_retry_preserves_the_archive() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let (mut stream, opened) =
+        open_sink(&mux, "seal-storage-error", TranscriptOpenMode::CreateNew).await;
+    assert_eq!(append(&mut stream, 0, b"complete").await, 8);
+    let temporary = std::path::Path::new(&opened.path).with_extension("tlv.tmp");
+    std::fs::create_dir(&temporary).unwrap();
+    let seal = TranscriptSeal {
+        completion: BrokerCompletion::Captured(SourceTerminal {
+            final_offset: 8,
+            outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
+            wall_time_ms: 1,
+        }),
+        captured_through: 8,
+    };
+    write_json(&mut stream, MessageKind::TranscriptSeal, &seal)
+        .await
+        .unwrap();
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    assert_eq!(error.code, "internal_error");
+    assert!(error.message.contains("seal"));
+    assert_eq!(std::fs::read(&opened.path).unwrap(), b"complete");
+    std::fs::remove_dir(&temporary).unwrap();
+    let (mut resumed, reopened) =
+        open_sink(&mux, "seal-storage-error", TranscriptOpenMode::Resume).await;
+    assert!(reopened.seal.is_none());
+    write_json(&mut resumed, MessageKind::TranscriptSeal, &seal)
+        .await
+        .unwrap();
+    assert_eq!(
+        read_frame(&mut resumed).await.unwrap().0,
+        MessageKind::TranscriptSealed
+    );
+    mux.assert_alive().await;
+}

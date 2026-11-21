@@ -83,6 +83,7 @@ impl MuxRegistry {
                 let shutdown = state.shutdown_token();
                 state
                     .spawn_background_task("transcript-history", async move {
+                        let mut diagnostics = remote_exec_util::reconnect_log::ReconnectLog::new(1);
                         loop {
                             tokio::select! {
                                 _ = shutdown.cancelled() => return Ok(()),
@@ -92,8 +93,20 @@ impl MuxRegistry {
                                 return Ok(());
                             };
                             if let Some(store) = runtime.initialized_transcript_store() {
-                                if let Err(error) = store.maintain().await {
-                                    tracing::warn!(%error, "transcript history maintenance failed");
+                                match store.maintain().await {
+                                    Ok(_) => {
+                                        let recovery = diagnostics.connected(0);
+                                        if recovery.recovered {
+                                            tracing::info!(suppressed_attempts = recovery.suppressed_attempts,
+                                                "transcript history maintenance recovered");
+                                        }
+                                    }
+                                    Err(error) => {
+                                        let cause = format!("{error:#}");
+                                        if diagnostics.failed(0, cause.clone(), false).visible {
+                                            tracing::warn!(error = %cause, "transcript history maintenance failed");
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -279,11 +292,23 @@ impl MuxRegistry {
             let ids = state.exec_session_ids_for_owner(&owner.token).await;
             futures_util::future::join_all(ids.into_iter().map(|id| async move {
                 let mut backoff = Duration::from_millis(100);
+                let mut diagnostics = remote_exec_util::reconnect_log::ReconnectLog::new(1);
                 loop {
                     match state.evict_exec_session(&id).await {
-                        Ok(_) => break,
+                        Ok(_) => {
+                            let recovery = diagnostics.connected(0);
+                            if recovery.recovered {
+                                tracing::info!(session_id = %id, suppressed_attempts = recovery.suppressed_attempts,
+                                    "expired broker session cleanup recovered");
+                            }
+                            break;
+                        }
                         Err(error) => {
-                            tracing::error!(%error, session_id = %id, "expired broker session cleanup failed; retrying");
+                            let cause = format!("{error:#}");
+                            let report = diagnostics.failed(0, cause.clone(), false);
+                            if report.visible {
+                                tracing::warn!(error = %cause, session_id = %id, "expired broker session cleanup failed; retrying");
+                            }
                             tokio::time::sleep(backoff).await;
                             backoff = (backoff * 2).min(Duration::from_secs(5));
                         }

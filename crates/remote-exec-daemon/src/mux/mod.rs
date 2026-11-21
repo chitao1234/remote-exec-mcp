@@ -6,6 +6,7 @@ mod file;
 mod forward;
 mod image;
 mod registry;
+mod reply;
 mod rpc;
 mod transcript;
 mod transfer;
@@ -272,7 +273,9 @@ pub(crate) async fn serve_stream(
                     }
                 }
                 completed = requests.join_next(), if !requests.is_empty() => {
-                    if let Some(Err(error)) = completed { tracing::debug!(%error, "mux request task ended"); }
+                    if let Some(Err(error)) = completed {
+                        if !error.is_cancelled() { tracing::error!(%error, "mux request task failed before completion"); }
+                    }
                 }
                 stream = inbound.recv() => match stream {
                     Some(stream) => {
@@ -318,7 +321,9 @@ pub(crate) async fn serve_stream(
                                     match message_codec::decode::<msg::TranscriptOpen>(&body, minor) {
                                         Ok(open) => { registry.start_transcript_maintenance(&state).await; guard.disarm(); transcript::serve(stream, open, state, cancel, ownership, broker_id).await; },
                                         Err(error) => {
-                                            tracing::debug!(%error, "invalid TranscriptOpen preface");
+                                            reply::reject(&mut guard, &mut stream,
+                                                &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                                                    format!("invalid TranscriptOpen preface: {error}")), &cancel).await;
                                         }
                                     }
                                 }
@@ -373,7 +378,9 @@ pub(crate) async fn serve_stream(
                                     match message_codec::decode::<msg::ExportOpen>(&body, minor) {
                                         Ok(open) => { guard.disarm(); transfer::serve_export(stream, open, state, cancel).await; },
                                         Err(error) => {
-                                            tracing::debug!(%error, "invalid ExportOpen preface");
+                                            reply::reject(&mut guard, &mut stream,
+                                                &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                                                    format!("invalid ExportOpen preface: {error}")), &cancel).await;
                                         }
                                     }
                                 }
@@ -381,7 +388,9 @@ pub(crate) async fn serve_stream(
                                     match message_codec::decode::<msg::ImportOpen>(&body, minor) {
                                         Ok(open) => { guard.disarm(); transfer::serve_import(stream, open, state, cancel).await; },
                                         Err(error) => {
-                                            tracing::debug!(%error, "invalid ImportOpen preface");
+                                            reply::reject(&mut guard, &mut stream,
+                                                &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
+                                                    format!("invalid ImportOpen preface: {error}")), &cancel).await;
                                         }
                                     }
                                 }
@@ -472,16 +481,45 @@ async fn serve_forward(
     };
     match result {
         Ok(Ok(message)) => {
-            let _ = tokio::time::timeout_at(deadline, async {
-                remote_exec_mux::write_encoded(stream, message).await?;
-                guard.finish_ref(stream).await?;
-                Ok::<_, remote_exec_mux::MuxError>(())
-            })
+            tokio::select! {
+                _ = cancel.cancelled() => {},
+                result = remote_exec_mux::write_encoded(stream, message) => match result {
+                    Ok(()) => reply::finish(&mut guard, stream).await,
+                    Err(error) => tracing::debug!(%error, "forward management reply transport failed"),
+                },
+            }
+        }
+        Ok(Err(error)) => {
+            let code = match error {
+                remote_exec_mux::MuxError::Codec(_) | remote_exec_mux::MuxError::Protocol(_) => {
+                    remote_exec_proto::rpc::RpcErrorCode::BadRequest
+                }
+                _ => remote_exec_proto::rpc::RpcErrorCode::Internal,
+            };
+            reply::reject(
+                &mut guard,
+                stream,
+                &remote_exec_proto::error::Error::new(
+                    code,
+                    format!("forward management failed: {error}"),
+                )
+                .with_operation("forward_management"),
+                cancel,
+            )
             .await;
         }
-        Ok(Err(error)) => tracing::debug!(%error, "forward management stream ended"),
         Err(_) => {
-            tracing::debug!("forward management request timed out");
+            reply::reject(
+                &mut guard,
+                stream,
+                &remote_exec_proto::error::Error::new(
+                    remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
+                    "forward management request timed out",
+                )
+                .with_operation("forward_management"),
+                cancel,
+            )
+            .await
         }
     }
 }

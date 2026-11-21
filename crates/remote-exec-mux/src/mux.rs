@@ -104,6 +104,17 @@ impl StreamAbortGuard {
         Ok(())
     }
 
+    /// Release a stream after its authoritative result has been received or
+    /// sent. FIN is still driven to completion, but its failure or cancellation
+    /// cannot turn that committed result into an abort intent.
+    pub async fn finish_terminal_ref<W: tokio::io::AsyncWrite + Unpin>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        self.0.take();
+        tokio::io::AsyncWriteExt::shutdown(writer).await
+    }
+
     /// A typed error is a normal terminal reply when its frame and FIN complete.
     pub async fn reject<W: crate::FrameWrite + tokio::io::AsyncWrite + Unpin>(
         self,
@@ -120,7 +131,7 @@ impl StreamAbortGuard {
         error: &remote_exec_proto::error::Error,
     ) -> Result<(), MuxError> {
         crate::write_error(writer, error).await?;
-        self.finish_ref(writer).await?;
+        self.finish_terminal_ref(writer).await?;
         Ok(())
     }
 }

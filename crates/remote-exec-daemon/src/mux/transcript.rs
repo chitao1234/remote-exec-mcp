@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::AppState;
 
 /// Serve one `TranscriptOpen` stream for the lifetime of a transcript.
+#[tracing::instrument(skip_all, fields(broker_id = %broker_id, session_id = %open.public_session_id))]
 pub(crate) async fn serve(
     mut stream: MuxStream,
     open: TranscriptOpen,
@@ -74,13 +75,7 @@ pub(crate) async fn serve(
             reject(
                 &mut guard,
                 &mut stream,
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    RpcErrorCode::TranscriptExists
-                } else if error.kind() == std::io::ErrorKind::NotFound {
-                    RpcErrorCode::TranscriptNotFound
-                } else {
-                    RpcErrorCode::Internal
-                },
+                store_error_code(&error),
                 &format!("failed to open transcript: {error}"),
             )
             .await;
@@ -176,7 +171,7 @@ pub(crate) async fn serve(
                         reject(
                             &mut guard,
                             &mut stream,
-                            RpcErrorCode::Internal,
+                            store_error_code(&error),
                             &format!("failed to append transcript output: {error}"),
                         )
                         .await;
@@ -219,9 +214,10 @@ pub(crate) async fn serve(
                 {
                     Ok(opened) => opened,
                     Err(error) => {
-                        reject_invalid(
+                        reject(
                             &mut guard,
                             &mut stream,
+                            store_error_code(&error),
                             &format!("failed to save transcript gap: {error}"),
                         )
                         .await;
@@ -264,11 +260,7 @@ pub(crate) async fn serve(
                         reject(
                             &mut guard,
                             &mut stream,
-                            if error.kind() == std::io::ErrorKind::NotFound {
-                                RpcErrorCode::TranscriptNotFound
-                            } else {
-                                RpcErrorCode::Internal
-                            },
+                            store_error_code(&error),
                             &format!("failed to read transcript: {error}"),
                         )
                         .await;
@@ -331,13 +323,14 @@ pub(crate) async fn serve(
                         .await
                         .is_ok()
                         {
-                            let _ = guard.finish_ref(&mut stream).await;
+                            super::reply::finish(&mut guard, &mut stream).await;
                         }
                     }
                     Err(error) => {
-                        reject_invalid(
+                        reject(
                             &mut guard,
                             &mut stream,
+                            store_error_code(&error),
                             &format!("failed to seal transcript: {error}"),
                         )
                         .await;
@@ -350,6 +343,15 @@ pub(crate) async fn serve(
                 break;
             }
         }
+    }
+}
+
+fn store_error_code(error: &std::io::Error) -> RpcErrorCode {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => RpcErrorCode::TranscriptNotFound,
+        std::io::ErrorKind::AlreadyExists => RpcErrorCode::TranscriptExists,
+        std::io::ErrorKind::InvalidInput => RpcErrorCode::BadRequest,
+        _ => RpcErrorCode::Internal,
     }
 }
 
@@ -376,9 +378,9 @@ async fn reject(
     code: RpcErrorCode,
     message: &str,
 ) {
-    let _ = guard
-        .reject_ref(stream, &DomainError::new(code, message))
-        .await;
+    let error = DomainError::new(code, message).with_operation("transcript");
+    super::reply::report_failure("transcript", &error);
+    let _ = guard.reject_ref(stream, &error).await;
 }
 
 async fn reject_invalid(guard: &mut StreamAbortGuard, stream: &mut MuxStream, message: &str) {

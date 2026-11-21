@@ -89,7 +89,12 @@ pub(crate) async fn handle_frame(
             }
         }
         Ok(Some(Err(error))) => {
-            let _ = guard.reject_ref(&mut stream, &error).await;
+            let error = if error.operation.is_none() {
+                error.with_operation(format!("{operation:?}"))
+            } else {
+                error
+            };
+            super::reply::reject(&mut guard, &mut stream, &error, &cancel).await;
         }
         Ok(None) => {}
         Err(_) => {

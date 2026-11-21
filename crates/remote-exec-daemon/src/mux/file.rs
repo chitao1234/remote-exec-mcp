@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use remote_exec_mux::{FrameRead, MuxStream, write_message, write_owned_frame};
+use remote_exec_mux::{FrameRead, MuxStream, write_owned_frame};
 use remote_exec_proto::{
     error::Error,
     generated::{contract::MessageKind, messages::message},
@@ -9,6 +9,7 @@ use remote_exec_proto::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::reply;
 use crate::AppState;
 
 pub(super) async fn serve_read(
@@ -27,37 +28,63 @@ pub(super) async fn serve_read(
             .await
             .map_err(Error::from)?;
         while let Some(chunk) = source.next_chunk().await.map_err(Error::from)? {
-            write_owned_frame(
+            if let Some(summary) = source.completion() {
+                return Ok(Some((Some(chunk), summary)));
+            }
+            if let Err(error) = write_owned_frame(
                 &mut stream,
                 MessageKind::RawData,
                 remote_exec_proto::message_codec::MessageBody::new(chunk),
             )
             .await
-            .map_err(io_error)?;
+            {
+                tracing::debug!(%error, "file reply data transport failed");
+                return Ok(None);
+            }
         }
-        let summary = source.completion().expect("file source completed");
-        write_message::<message::FileReadComplete>(
-            &mut stream,
-            &FileReadComplete {
-                lines_returned: summary.lines_returned,
-                total_lines: summary.total_lines,
-                eof: summary.eof,
-            },
-        )
-        .await
-        .map_err(io_error)?;
-        Ok::<_, Error>(())
+        Ok::<_, Error>(Some((
+            None,
+            source.completion().expect("file source completed"),
+        )))
     };
     let result = tokio::select! {
         _ = cancel.cancelled() => return,
         result = tokio::time::timeout(timeout, operation) => result.unwrap_or_else(|_| Err(Error::new(RpcErrorCode::RequestTimeout, "file read timed out"))),
     };
     match result {
-        Ok(()) => {
-            let _ = guard.finish_ref(&mut stream).await;
+        Ok(Some((last, summary))) => {
+            if let Some(chunk) = last {
+                let sent = tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    sent = write_owned_frame(&mut stream, MessageKind::RawData,
+                        remote_exec_proto::message_codec::MessageBody::new(chunk)) => sent,
+                };
+                if let Err(error) = sent {
+                    tracing::debug!(%error, "final file reply data transport failed");
+                    return;
+                }
+            }
+            reply::success::<message::FileReadComplete>(
+                &mut guard,
+                &mut stream,
+                &FileReadComplete {
+                    lines_returned: summary.lines_returned,
+                    total_lines: summary.total_lines,
+                    eof: summary.eof,
+                },
+                &cancel,
+            )
+            .await;
         }
+        Ok(None) => {}
         Err(error) => {
-            let _ = guard.reject_ref(&mut stream, &error).await;
+            reply::reject_after_data(
+                &mut guard,
+                &mut stream,
+                &error.with_operation("file_read"),
+                &cancel,
+            )
+            .await;
         }
     }
 }
@@ -78,7 +105,7 @@ pub(super) async fn serve_write(
     let prepare_cancel = cancel.child_token();
     let prepare = remote_exec_host::file::open_file_write_cancellable(
         state,
-        request.path,
+        request.path.clone(),
         request.max_bytes,
         request.content_bytes,
         Some(&prepare_cancel),
@@ -91,7 +118,13 @@ pub(super) async fn serve_write(
     let mut destination = match prepared {
         Some(Ok(Ok(destination))) => destination,
         Some(Ok(Err(error))) => {
-            reject_before_deadline(&mut guard, &mut stream, Error::from(error), deadline).await;
+            reply::reject(
+                &mut guard,
+                &mut stream,
+                &Error::from(error).with_operation("file_write_open"),
+                &cancel,
+            )
+            .await;
             return;
         }
         expired => {
@@ -100,10 +133,12 @@ pub(super) async fn serve_write(
             // Join it and release that physical owner rather than dropping an
             // in-flight operation just because its caller stopped waiting.
             if let Ok(destination) = prepare.await {
-                let _ = destination.abort().await;
+                if let Err(error) = destination.abort().await {
+                    tracing::warn!(path = %request.path, cause = %error, "file write preparation cleanup failed");
+                }
             }
             if expired.is_some() && !cancel.is_cancelled() {
-                reject_before_deadline(&mut guard, &mut stream, write_timeout(), deadline).await;
+                reply::reject(&mut guard, &mut stream, &write_timeout(), &cancel).await;
             }
             return;
         }
@@ -137,57 +172,56 @@ pub(super) async fn serve_write(
     };
     let response = match result {
         None => {
-            let _ = destination.abort().await;
+            if let Err(error) = destination.abort().await {
+                tracing::warn!(path = %request.path, cause = %error, "cancelled file write cleanup failed");
+            }
             return;
         }
         Some(Err(error)) => {
             // A cancelled/failed waiter does not outlive the accepted OS write.
-            let _ = destination.abort().await;
-            reject_before_deadline(&mut guard, &mut stream, error, deadline).await;
+            if let Err(cleanup) = destination.abort().await {
+                tracing::warn!(path = %request.path, cause = %cleanup, "failed file write cleanup failed");
+            }
+            reply::reject(
+                &mut guard,
+                &mut stream,
+                &error.with_operation("file_write"),
+                &cancel,
+            )
+            .await;
             return;
         }
-        // finish consumes the last physical owner; allow its already accepted
-        // flush to end, then check the same deadline before publishing a result.
+        // Accepted finish owns the final flush/close. Its actual result is
+        // authoritative, including when physical completion crosses the timer.
         Some(Ok(())) => destination.finish().await.map_err(Error::from),
     };
     if cancel.is_cancelled() {
         return;
     }
-    if tokio::time::Instant::now() >= deadline {
-        reject_before_deadline(&mut guard, &mut stream, write_timeout(), deadline).await;
-        return;
-    }
     match response {
         Ok(response) => {
-            let response = async {
-                write_message::<message::FileWriteResponse>(&mut stream, &response).await?;
-                guard
-                    .finish_ref(&mut stream)
-                    .await
-                    .map_err(remote_exec_mux::FrameError::Io)
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => {},
-                _ = tokio::time::timeout_at(deadline, response) => {},
-            }
+            reply::success::<message::FileWriteResponse>(
+                &mut guard,
+                &mut stream,
+                &response,
+                &cancel,
+            )
+            .await
         }
         Err(error) => {
-            reject_before_deadline(&mut guard, &mut stream, error, deadline).await;
+            reply::reject(
+                &mut guard,
+                &mut stream,
+                &error.with_operation("file_write_finish"),
+                &cancel,
+            )
+            .await
         }
     }
 }
 
 fn write_timeout() -> Error {
-    Error::new(RpcErrorCode::RequestTimeout, "file write timed out")
-}
-
-async fn reject_before_deadline(
-    guard: &mut remote_exec_mux::StreamAbortGuard,
-    stream: &mut MuxStream,
-    error: Error,
-    deadline: tokio::time::Instant,
-) {
-    let _ = tokio::time::timeout_at(deadline, guard.reject_ref(stream, &error)).await;
+    Error::new(RpcErrorCode::RequestTimeout, "file write timed out").with_operation("file_write")
 }
 
 fn io_error(error: remote_exec_mux::FrameError) -> Error {
@@ -218,7 +252,7 @@ mod tests {
             let (server, mut inbound, _) = remote_exec_mux::start_server(Box::new(server_io), yamux::Config::default());
             let request = FileWriteStart { path: "deadline.txt".into(), content_bytes: 1, max_bytes: 128 };
             let mut caller = client.open_stream().await.unwrap();
-            write_message::<message::FileWriteStart>(&mut caller, &request).await.unwrap();
+            remote_exec_mux::write_message::<message::FileWriteStart>(&mut caller, &request).await.unwrap();
             let mut accepted = inbound.recv().await.unwrap();
             remote_exec_mux::read_frame(&mut accepted).await.unwrap();
 
@@ -241,6 +275,10 @@ mod tests {
                 .await
                 .expect("preparation must not start a fresh receive timeout")
                 .unwrap();
+            let (kind, body) = remote_exec_mux::read_frame(&mut caller).await.unwrap();
+            assert_eq!(kind, MessageKind::Error);
+            let error = remote_exec_proto::message_codec::decode::<message::Error>(&body, 0).unwrap();
+            assert_eq!(error.code, "request_timeout");
             assert!(!root.path().join("deadline.txt").exists(),
                 "expired queued preparation must not create or truncate its destination");
             client.close();

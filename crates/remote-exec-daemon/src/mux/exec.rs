@@ -18,6 +18,7 @@ use remote_exec_proto::wire_contract::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::reply;
 use crate::AppState;
 
 /// Metadata waits for the physical input lane before any request payload is
@@ -35,13 +36,10 @@ pub(crate) async fn serve_write(
     stream.set_raw_data_limit(start.content_bytes);
     let mut guard = stream.abort_guard();
     let started = tokio::time::Instant::now();
-    let response_deadline = started + timeout;
     let owner = match ownership.exec_owner(&broker_id) {
         Ok(owner) => owner,
         Err(error) => {
-            let _ =
-                tokio::time::timeout_at(response_deadline, guard.reject_ref(&mut stream, &error))
-                    .await;
+            reply::reject(&mut guard, &mut stream, &error, &cancel).await;
             return;
         }
     };
@@ -65,9 +63,7 @@ pub(crate) async fn serve_write(
     let mut input = match input {
         Ok(input) => input,
         Err(error) => {
-            let _ =
-                tokio::time::timeout_at(response_deadline, guard.reject_ref(&mut stream, &error))
-                    .await;
+            reply::reject(&mut guard, &mut stream, &error, &cancel).await;
             return;
         }
     };
@@ -123,24 +119,10 @@ pub(crate) async fn serve_write(
     }
     match response {
         Ok(response) => {
-            let sending = async {
-                write_message::<msg::ExecWriteResponse>(&mut stream, &response).await?;
-                guard
-                    .finish_ref(&mut stream)
-                    .await
-                    .map_err(remote_exec_mux::FrameError::Io)
-            };
-            tokio::select! {
-                _ = cancel.cancelled() => {},
-                _ = tokio::time::timeout_at(response_deadline, sending) => {},
-            }
+            reply::success::<msg::ExecWriteResponse>(&mut guard, &mut stream, &response, &cancel)
+                .await
         }
-        Err(error) => {
-            tokio::select! {
-                _ = cancel.cancelled() => {},
-                _ = tokio::time::timeout_at(response_deadline, guard.reject_ref(&mut stream, &error)) => {},
-            }
-        }
+        Err(error) => reply::reject(&mut guard, &mut stream, &error, &cancel).await,
     }
 }
 
@@ -411,9 +393,14 @@ async fn serve_output(
                 }
             }
             result = flush_frame(&mut writer), if pending.is_some() => {
-                if result.is_err() { break; }
+                if let Err(error) = result {
+                    tracing::debug!(%error, session_id = %attach.daemon_session_id, "exec output transport failed");
+                    break;
+                }
                 if matches!(pending.take(), Some(MessageKind::ExecTerminal | MessageKind::ExecReadFailure)) {
-                    let _ = guard.finish_ref(&mut writer).await;
+                    if let Err(error) = guard.finish_terminal_ref(&mut writer).await {
+                        tracing::debug!(%error, "exec terminal FIN cleanup failed");
+                    }
                     return;
                 }
             }
@@ -421,10 +408,30 @@ async fn serve_output(
                 let Some(event) = event else { break; };
                 let mut message = match encode_event(event, minor) {
                     Ok(frame) => frame,
-                    Err(_) => break,
+                    Err(error) => {
+                        let error = DomainError::internal(RpcErrorCode::Internal,
+                            format!("failed to encode exec output event: {error}"))
+                            .with_operation("exec_output_encode");
+                        reply::report_failure("exec_output_encode", &error);
+                        match message_codec::encode::<msg::ExecReadFailure>(
+                            &remote_exec_proto::wire_contract::ExecReadFailure {
+                                error: remote_exec_mux::domain_to_wire(&error),
+                                known_terminal: output.state().terminal,
+                            }, minor) {
+                            Ok(message) => message.into(),
+                            Err(error) => {
+                                tracing::error!(%error, "failed to encode exec read failure");
+                                break;
+                            }
+                        }
+                    }
                 };
                 let kind = message.kind();
-                if writer.enqueue_owned_frame(kind, message.body_mut()).is_err() { break; }
+                if let Err(error) = writer.enqueue_owned_frame(kind, message.body_mut()) {
+                    tracing::error!(%error, session_id = %attach.daemon_session_id,
+                        "exec output frame admission failed");
+                    break;
+                }
                 pending = Some(kind);
             }
         }
