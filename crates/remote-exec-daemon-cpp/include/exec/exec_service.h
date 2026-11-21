@@ -26,6 +26,7 @@ struct MuxBrokerOwner;
 struct MuxConnectionLease;
 using ExecOwner = std::shared_ptr<MuxBrokerOwner>;
 struct ExecControlWork;
+struct ExecCleanupWork;
 struct ExecStartWork;
 struct ProcessExitResult;
 class ProcessSession;
@@ -172,6 +173,7 @@ private:
     ) const;
     std::shared_ptr<ExecLaunch> spawn_session(ExecStartRequestSpec spec);
     void drain_session(const std::shared_ptr<ExecSession>& session);
+    void drain_native_output(const std::shared_ptr<ExecSession>& session);
     void capture_output(const std::shared_ptr<ExecSession>& session);
     void attach_output(const std::shared_ptr<ExecSession>& session);
     void start_exit_waiter(const std::shared_ptr<ExecSession>& session);
@@ -180,6 +182,17 @@ private:
         const ProcessExitResult& result
     );
     void finish_output(const std::shared_ptr<ExecSession>& session);
+    void finish_native_output(
+        const std::shared_ptr<ExecSession>& session,
+        const std::shared_ptr<ExecCleanupWork>& work
+    );
+    void stop_output_reader(const std::shared_ptr<ExecSession>& session);
+    void join_output_reader(const std::shared_ptr<ExecSession>& session);
+    void record_capture_failure(
+        const std::shared_ptr<ExecSession>& session,
+        const char* operation,
+        const std::string& message
+    );
     void join_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void detach_output(const std::shared_ptr<ExecSession>& session);
     void check_owner_evictions();

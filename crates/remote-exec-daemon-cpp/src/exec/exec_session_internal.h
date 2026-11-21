@@ -1,0 +1,80 @@
+#pragma once
+
+#include <deque>
+#include <exception>
+#include <thread>
+
+#include "exec/exec_service.h"
+#include "exec/process_session.h"
+
+struct ExecCloseRequest;
+struct ExecFinalizeWork;
+struct ExecReaderWork;
+struct ExecRetirementWork;
+
+struct ExecControlWork {
+    enum class Phase { Queued, Active, WaitingPool, Running, Finished };
+    std::shared_ptr<ExecWriteRequestSpec> prepared;
+    ExecCallback done;
+    std::function<void(const std::shared_ptr<ExecControlWork>&)> ready;
+    ExecCallback consumed;
+    std::shared_ptr<ExecRpcOutcome> failure;
+    std::weak_ptr<ExecSession> session;
+    std::uint64_t expected = 0U;
+    std::uint64_t received = 0U;
+    std::string carry;
+    bool last_was_cr = false;
+    bool input_finished = false;
+    bool poll_only = false;
+    std::atomic<bool> input_started{false};
+    std::shared_ptr<ExecRequestInterest> interest;
+    std::shared_ptr<MuxConnectionLease> lease;
+    std::size_t offset = 0U;
+    Phase phase = Phase::Queued;
+    EventLoop::Timer timer;
+};
+
+struct ExecCaptureBatch {
+    std::string bytes;
+    bool eof = false;
+    std::exception_ptr failure;
+    std::shared_ptr<ExecCaptureAcceptance> acceptance;
+};
+struct ExecCleanupWork {
+    enum class Phase { Running, Complete };
+    Phase phase = Phase::Running;
+    std::thread worker;
+    std::exception_ptr failure;
+};
+
+struct ExecSession {
+    std::string id;
+    ExecOwner owner;
+    BasicMutex handoff_mutex;
+    std::shared_ptr<ExecRequestInterest> creation;
+    bool provisional() {
+        BasicLockGuard lock(handoff_mutex);
+        return creation != nullptr;
+    }
+    std::unique_ptr<ProcessSession> process;
+    std::shared_ptr<ExecReplayLog> output;
+    std::atomic<std::uint64_t> last_touched{0U};
+    std::uint64_t started_at_ms = 0U;
+    bool accepts_stdin = false; // Immutable launch capability, not a lifecycle mirror.
+    bool output_finished = false;
+    std::shared_ptr<const ProcessExitResult> process_exit;
+    std::shared_ptr<ExecCloseRequest> close;
+    std::shared_ptr<ExecCaptureBatch> capture;
+    std::shared_ptr<ExecCleanupWork> cleanup;
+    std::shared_ptr<ExecCleanupWork> output_finish;
+    std::shared_ptr<ExecFinalizeWork> finalize;
+    std::shared_ptr<ExecRetirementWork> retirement;
+    std::shared_ptr<ExecReaderWork> reader;
+    std::shared_ptr<const remote_exec::wire::Error> capture_failure;
+    int output_fd = -1;
+    bool output_registered = false;
+    EventLoop::Timer drain_timer;
+    std::string decode_carry;
+    std::thread exit_waiter;
+    std::deque<std::shared_ptr<ExecControlWork>> controls;
+};
