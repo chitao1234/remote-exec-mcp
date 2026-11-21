@@ -2,6 +2,7 @@
 
 #include "platform/socket.h"
 
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -565,6 +566,67 @@ int set_socket_ipv6_only(SOCKET socket) {
         sizeof(yes)
     );
 #endif
+}
+
+int recv_bounded(SOCKET client, char* data, std::size_t remaining, int flags) {
+    return recv(client, data, static_cast<int>(bounded_socket_io_size(remaining)), flags);
+}
+
+int send_bounded(SOCKET client, const char* data, std::size_t remaining, int flags) {
+    return send(client, data, static_cast<int>(bounded_socket_io_size(remaining)), flags);
+}
+
+int recvfrom_bounded(
+    SOCKET socket,
+    char* data,
+    std::size_t size,
+    sockaddr* peer_address,
+    socklen_t* peer_len
+) {
+    return recvfrom(
+        socket,
+        data,
+        static_cast<int>(bounded_socket_io_size(size)),
+        0,
+        peer_address,
+        peer_len
+    );
+}
+
+int sendto_bounded(
+    SOCKET socket,
+    const char* data,
+    std::size_t size,
+    const sockaddr* peer_address,
+    socklen_t peer_len
+) {
+    if (size > static_cast<std::size_t>(INT_MAX)) {
+        WSASetLastError(WSAEMSGSIZE);
+        return -1;
+    }
+    return sendto(socket, data, static_cast<int>(size), 0, peer_address, peer_len);
+}
+
+int connect_socket(SOCKET socket, const sockaddr* address, socklen_t address_len) {
+    return connect(socket, address, static_cast<int>(address_len));
+}
+
+SOCKET accept_socket(SOCKET listener, sockaddr* peer_address, socklen_t* peer_len) {
+    return accept(listener, peer_address, peer_len);
+}
+
+SOCKET accept_socket_cloexec(SOCKET listener, sockaddr* peer_address, socklen_t* peer_len) {
+    SOCKET client = accept_socket(listener, peer_address, peer_len);
+    if (client == INVALID_SOCKET) {
+        return client;
+    }
+    if (set_socket_cloexec(client)) {
+        return client;
+    }
+    const int cloexec_error = last_socket_error();
+    close_socket(client);
+    WSASetLastError(cloexec_error);
+    return INVALID_SOCKET;
 }
 
 int bind_socket(SOCKET socket, const sockaddr* address, socklen_t address_len) {

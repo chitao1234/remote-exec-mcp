@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
+#include <climits>
 #include <cstring>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -22,7 +23,19 @@
 #include "platform/posix_signal.h"
 #include "remote_exec_cpp_config.h"
 
+#if REMOTE_EXEC_CPP_HAVE_ACCEPT4 && REMOTE_EXEC_CPP_HAVE_SOCK_CLOEXEC
+extern "C" int accept4(int, sockaddr*, socklen_t*, int);
+#endif
+
 namespace {
+
+int send_without_sigpipe_flags(int flags) {
+#if REMOTE_EXEC_CPP_HAVE_MSG_NOSIGNAL
+    return flags | MSG_NOSIGNAL;
+#else
+    return flags;
+#endif
+}
 
 std::string socket_error_message_from_code(const std::string& operation, int error) {
     std::ostringstream out;
@@ -357,6 +370,88 @@ int set_socket_ipv6_only(SOCKET socket) {
     return posix_eintr::retry<int>([&]() {
         return setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
     });
+}
+
+int recv_bounded(SOCKET client, char* data, std::size_t remaining, int flags) {
+    return posix_eintr::retry<int>([&]() {
+        return recv(client, data, static_cast<int>(bounded_socket_io_size(remaining)), flags);
+    });
+}
+
+int send_bounded(SOCKET client, const char* data, std::size_t remaining, int flags) {
+    const int send_flags = send_without_sigpipe_flags(flags);
+    return posix_eintr::retry<int>([&]() {
+        return send(client, data, static_cast<int>(bounded_socket_io_size(remaining)), send_flags);
+    });
+}
+
+int recvfrom_bounded(
+    SOCKET socket,
+    char* data,
+    std::size_t size,
+    sockaddr* peer_address,
+    socklen_t* peer_len
+) {
+    return posix_eintr::retry<int>([&]() {
+        return recvfrom(
+            socket,
+            data,
+            static_cast<int>(bounded_socket_io_size(size)),
+            0,
+            peer_address,
+            peer_len
+        );
+    });
+}
+
+int sendto_bounded(
+    SOCKET socket,
+    const char* data,
+    std::size_t size,
+    const sockaddr* peer_address,
+    socklen_t peer_len
+) {
+    if (size > static_cast<std::size_t>(INT_MAX)) {
+        errno = EMSGSIZE;
+        return -1;
+    }
+    const int send_flags = send_without_sigpipe_flags(0);
+    return posix_eintr::retry<int>([&]() {
+        return sendto(socket, data, static_cast<int>(size), send_flags, peer_address, peer_len);
+    });
+}
+
+int connect_socket(SOCKET socket, const sockaddr* address, socklen_t address_len) {
+    return posix_eintr::retry<int>([&]() { return connect(socket, address, address_len); });
+}
+
+SOCKET accept_socket(SOCKET listener, sockaddr* peer_address, socklen_t* peer_len) {
+    return posix_eintr::retry<int>([&]() { return accept(listener, peer_address, peer_len); });
+}
+
+SOCKET accept_socket_cloexec(SOCKET listener, sockaddr* peer_address, socklen_t* peer_len) {
+#if REMOTE_EXEC_CPP_HAVE_ACCEPT4 && REMOTE_EXEC_CPP_HAVE_SOCK_CLOEXEC
+    SOCKET accepted_with_flags = posix_eintr::retry<int>([&]() {
+        return accept4(listener, peer_address, peer_len, SOCK_CLOEXEC);
+    });
+    if (accepted_with_flags != INVALID_SOCKET) {
+        return accepted_with_flags;
+    }
+    if (errno != EINVAL && errno != ENOSYS) {
+        return INVALID_SOCKET;
+    }
+#endif
+    SOCKET client = accept_socket(listener, peer_address, peer_len);
+    if (client == INVALID_SOCKET) {
+        return client;
+    }
+    if (set_socket_cloexec(client)) {
+        return client;
+    }
+    const int cloexec_error = last_socket_error();
+    close_socket(client);
+    errno = cloexec_error;
+    return INVALID_SOCKET;
 }
 
 int bind_socket(SOCKET socket, const sockaddr* address, socklen_t address_len) {
