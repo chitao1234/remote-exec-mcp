@@ -1066,7 +1066,24 @@ void MuxForwardManager::Impl::remove_forward_async(
     const std::function<void()>& done
 ) {
     EventLoop* loop = options_.loop;
-    registry->remove(broker_id, id, [loop, done]() { loop->post(done); });
+    registry->remove(broker_id, id, [loop, done, id]() {
+        loop->post([done, id]() {
+            if (!done)
+                return;
+            try {
+                done();
+            } catch (...) {
+                log_message(
+                    LOG_ERROR,
+                    "forward",
+                    LogMessageBuilder("forward removal result notification failed")
+                        .quoted_field("forward_id", id)
+                        .quoted_field("reason", exception_message(std::current_exception()))
+                        .str()
+                );
+            }
+        });
+    });
 }
 void MuxForwardManager::Impl::remove_forward(const std::string& id) {
     remove_forward_async(id, []() {});
@@ -2521,7 +2538,28 @@ void MuxForwardManager::register_forward_async(
     const ForwardRegister& registration,
     const RegisterDone& done
 ) {
-    impl_->register_forward_async(registration, done);
+    impl_->register_forward_async(
+        registration,
+        [done](const remote_exec::wire::ForwardRegisterAck& result) {
+            if (!done)
+                return;
+            try {
+                done(result);
+            } catch (...) {
+                // The role's authoritative transition has already completed.
+                // A failed result consumer cannot revise it or skip another
+                // waiter attached to the same preparation.
+                log_message(
+                    LOG_ERROR,
+                    "forward",
+                    LogMessageBuilder("forward registration result notification failed")
+                        .quoted_field("forward_id", result.forward_id)
+                        .quoted_field("reason", exception_message(std::current_exception()))
+                        .str()
+                );
+            }
+        }
+    );
 }
 void MuxForwardManager::cancel_registration(const std::string& id, ForwardRole role) {
     impl_->cancel_registration(id, role);

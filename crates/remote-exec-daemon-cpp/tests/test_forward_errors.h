@@ -179,11 +179,135 @@ inline void bind_failure_keeps_the_management_error() {
     worker.join();
 }
 
+inline void failed_registration_waiter_keeps_the_committed_result() {
+    EventLoop loop;
+    BlockingPool pool(1U, 8U);
+    DaemonConfig config;
+    auto ownership = std::make_shared<MuxOwnership>(1U);
+    auto registry = std::make_shared<MuxForwardRegistry>(ownership, &loop, 3600000U);
+    registry->set_self(registry);
+    MuxForwardManager::Options options;
+    options.limits = &config.port_forward_limits;
+    options.loop = &loop;
+    options.pool = &pool;
+    options.registry = registry;
+    auto manager = std::make_shared<MuxForwardManager>(options);
+    manager->set_owner("result-owner", ownership, remote_exec::contract::kMaxProtocolMinor);
+    std::thread worker([&]() { loop.run(); });
+    remote_exec::wire::ForwardRegister request;
+    request.forward_id = "result-listener";
+    request.role = remote_exec::wire::ForwardRole::Listen;
+    request.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+    request.listen_endpoint = "127.0.0.1:0";
+    request.connect_endpoint = "127.0.0.1:9";
+    const auto registered = std::make_shared<std::promise<remote_exec::wire::ForwardRegisterAck>>();
+    auto registration = registered->get_future();
+    {
+        PoolGate gate(pool, 1U);
+        on_loop(loop, [&]() {
+            manager->register_forward_async(
+                request,
+                [](const remote_exec::wire::ForwardRegisterAck& ack) {
+                    TEST_ASSERT(!ack.error.has);
+                    throw std::runtime_error("first result consumer failed");
+                }
+            );
+            manager->register_forward_async(
+                request,
+                [registered](const remote_exec::wire::ForwardRegisterAck& ack) {
+                    registered->set_value(ack);
+                }
+            );
+        });
+        gate.release();
+    }
+    TEST_ASSERT(registration.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto ack = registration.get();
+    TEST_ASSERT(!ack.error.has && ack.listen_endpoint.has);
+    // The listener committed before either callback, and remains usable.
+    UniqueSocket peer(connect_port_forward_socket(ack.listen_endpoint.value, "tcp", 1000U));
+    peer.reset();
+    on_loop(loop, [&]() {
+        manager->register_forward_async(
+            request,
+            [](const remote_exec::wire::ForwardRegisterAck& result) {
+                TEST_ASSERT(!result.error.has);
+                throw std::runtime_error("already committed result consumer failed");
+            }
+        );
+        manager->remove_forward_async(request.forward_id, []() {
+            throw std::runtime_error("removal result consumer failed");
+        });
+    });
+    // Removal notification is queued after physical retirement. A later owner
+    // callback still runs even when that external result consumer throws.
+    on_loop(loop, []() {});
+    std::string error;
+    TEST_ASSERT(ownership->reserve_forward("result-owner", &error));
+    ownership->release_forward("result-owner");
+    on_loop(loop, [&]() {
+        manager->close();
+        registry->shutdown();
+    });
+    pool.stop();
+    on_loop(loop, [&]() {
+        manager.reset();
+        loop.stop();
+    });
+    worker.join();
+}
+
+inline void failed_activation_notification_keeps_the_committed_connection() {
+    EventLoop loop;
+    DaemonConfig config;
+    config.target = "activation-result";
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "activation-result-instance";
+    MuxService service(config, metadata, nullptr, nullptr, {&loop}, [](std::size_t) {});
+    SOCKET pair[2];
+    test_net::connected_pair(pair);
+    TEST_ASSERT(socket_set_nonblocking(pair[0], true));
+    unsigned activated = 0U;
+    bool closed = false;
+    service.adopt_reverse(
+        31U,
+        make_socket_stream(UniqueSocket(pair[0])),
+        [&](bool, const std::string&) { closed = true; },
+        [&]() {
+            ++activated;
+            throw std::runtime_error("activation result observer failed");
+        }
+    );
+    std::thread worker([&]() { loop.run(); });
+    reset_pending_events();
+    Connection client(Mode::Client);
+    std::uint32_t control;
+    TEST_ASSERT(client.open_stream(&control));
+    send_fixture(client, pair[1], control, MessageKind::Hello, hello_body("result-broker"));
+    MessageKind kind;
+    std::vector<std::uint8_t> welcome;
+    TEST_ASSERT(read_one(client, pair[1], control, &kind, &welcome));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+    activate_candidate(client, pair[1], control, welcome);
+    native_ping(client, pair[1], 6731U);
+    on_loop(loop, [&]() {
+        TEST_ASSERT(activated == 1U && !closed);
+        const auto lease = service.observe("result-broker");
+        TEST_ASSERT(lease && lease->valid.load());
+        service.close_all();
+        loop.stop();
+    });
+    worker.join();
+    close_socket(pair[1]);
+}
+
 inline void run() {
     refused_connect_preserves_the_native_result();
     failed_dial_does_not_strand_retirement(remote_exec::wire::ForwardProtocol::Tcp);
     failed_dial_does_not_strand_retirement(remote_exec::wire::ForwardProtocol::Udp);
     bind_failure_keeps_the_management_error();
+    failed_registration_waiter_keeps_the_committed_result();
+    failed_activation_notification_keeps_the_committed_connection();
 }
 
 } // namespace forward_error_test

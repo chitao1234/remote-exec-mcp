@@ -1,6 +1,7 @@
 #include "mux/mux_service.h"
 
 #include "core/event_loop.h"
+#include "core/exception_message.h"
 #include "core/logging.h"
 #include "exec/exec_service.h"
 #include "platform/platform.h"
@@ -360,8 +361,22 @@ void MuxService::on_activated(std::uint64_t id) {
         if (found != reverse_callbacks_.end())
             activated = std::move(found->second.activated);
     }
-    if (activated)
-        activated();
+    if (activated) {
+        // The lease is installed and Activated is transport-owned. This
+        // observation must not turn that committed connection into a failure.
+        try {
+            activated();
+        } catch (...) {
+            log_message(
+                LOG_ERROR,
+                "mux",
+                LogMessageBuilder("connection activation notification failed")
+                    .field("connection_id", id)
+                    .quoted_field("reason", exception_message(std::current_exception()))
+                    .str()
+            );
+        }
+    }
 }
 
 std::function<void()> MuxService::transcript_maintenance() const {
