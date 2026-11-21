@@ -174,6 +174,7 @@ pub fn stream_export(
     compression: TransferCompression,
 ) -> ExportStream {
     let (sender, receiver) = mpsc::channel(EXPORT_CHANNEL_DEPTH);
+    let completion = sender.clone();
     let closed = CancellationToken::new();
     let worker_closed = closed.clone();
     let worker = tokio::task::spawn_blocking(move || {
@@ -194,23 +195,36 @@ pub fn stream_export(
             &sender,
             &mut counters,
         );
-        let terminal = match result {
+        match result {
             Ok(()) => Ok(ExportEvent::Complete {
                 entries: counters.entries,
                 bytes: counters.bytes,
                 warnings: std::mem::take(&mut counters.warnings).finish(),
             }),
             Err(err) => Err(err),
-        };
-        let _ = sender.blocking_send(terminal);
-    });
-    tokio::spawn(async move {
-        if let Err(error) = worker.await {
-            tracing::error!(%error, "transfer export worker failed");
         }
-        worker_closed.cancel();
     });
+    supervise_export(worker, completion, worker_closed);
     ExportStream { receiver, closed }
+}
+
+fn supervise_export(
+    worker: tokio::task::JoinHandle<Result<ExportEvent, TransferError>>,
+    sender: mpsc::Sender<Result<ExportEvent, TransferError>>,
+    closed: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let result = worker.await.unwrap_or_else(|error| {
+            Err(TransferError::internal(format!(
+                "transfer export worker failed: {error}"
+            )))
+        });
+        // The supervisor owns the one terminal message, including worker panic.
+        // A dropped receiver is cancellation; all physical producer work has
+        // already finished before its closure receipt is published.
+        let _ = sender.send(result).await;
+        closed.cancel();
+    });
 }
 
 fn stream_prepared(
@@ -717,6 +731,39 @@ fn map_source_error(path: &Path, error: std::io::Error) -> TransferError {
             path.display()
         ))
     } else {
-        TransferError::internal(error.to_string())
+        TransferError::internal(format!(
+            "reading transfer source `{}`: {error}",
+            path.display()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worker_panic_delivers_its_terminal_error_before_channel_end() {
+        let (sender, mut receiver) = mpsc::channel(1);
+        let data = sender.clone();
+        let worker = tokio::task::spawn_blocking(move || {
+            data.blocking_send(Ok(ExportEvent::Data(b"accepted data".to_vec())))
+                .unwrap();
+            panic!("export filesystem worker panic");
+        });
+        let closed = CancellationToken::new();
+        supervise_export(worker, sender, closed.clone());
+        assert!(matches!(
+            receiver.recv().await,
+            Some(Ok(ExportEvent::Data(_)))
+        ));
+        let failure = receiver.recv().await.unwrap().err().unwrap();
+        assert!(
+            failure
+                .to_string()
+                .contains("export filesystem worker panic")
+        );
+        assert!(receiver.recv().await.is_none());
+        assert!(closed.is_cancelled());
     }
 }

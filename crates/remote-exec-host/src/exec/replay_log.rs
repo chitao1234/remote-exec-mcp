@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
+use crate::error::io_context;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::bytes::Bytes;
 
@@ -66,7 +67,10 @@ impl ReplayLog {
             .read(true)
             .write(true)
             .open(path)
-            .await?;
+            .await
+            .map_err(|error| {
+                io_context(error, format!("creating exec replay `{}`", path.display()))
+            })?;
         Ok(Self::from_file(path, file, window_bytes, capacity))
     }
 
@@ -78,7 +82,10 @@ impl ReplayLog {
             .create_new(true)
             .read(true)
             .write(true)
-            .open(path)?;
+            .open(path)
+            .map_err(|error| {
+                io_context(error, format!("creating exec replay `{}`", path.display()))
+            })?;
         Ok(Self::from_file(
             path,
             tokio::fs::File::from_std(file),
@@ -202,14 +209,27 @@ impl ReplayLog {
         let skipped = text
             .len()
             .saturating_sub(self.capacity.min(usize::MAX as u64) as usize);
+        let path = self.path.clone().expect("file replay path");
         let mut position = self.total_bytes + skipped as u64;
         let mut remaining = &text.as_bytes()[skipped..];
         while !remaining.is_empty() {
             let physical = position % self.capacity;
             let count = (remaining.len() as u64).min(self.capacity - physical) as usize;
             let file = self.file_mut()?;
-            file.seek(std::io::SeekFrom::Start(physical)).await?;
-            file.write_all(&remaining[..count]).await?;
+            file.seek(std::io::SeekFrom::Start(physical))
+                .await
+                .map_err(|error| {
+                    io_context(
+                        error,
+                        format!("seeking exec replay `{}` to {physical}", path.display()),
+                    )
+                })?;
+            file.write_all(&remaining[..count]).await.map_err(|error| {
+                io_context(
+                    error,
+                    format!("writing exec replay `{}` at {physical}", path.display()),
+                )
+            })?;
             position += count as u64;
             remaining = &remaining[count..];
         }
@@ -275,11 +295,36 @@ impl ReplayLog {
                     let file = file
                         .as_mut()
                         .ok_or_else(|| std::io::Error::other("replay log is closed"))?;
-                    file.seek(std::io::SeekFrom::Start(physical)).await?;
+                    file.seek(std::io::SeekFrom::Start(physical))
+                        .await
+                        .map_err(|error| {
+                            io_context(
+                                error,
+                                format!(
+                                    "seeking exec replay `{}` to {physical}",
+                                    self.path.as_ref().expect("file replay path").display()
+                                ),
+                            )
+                        })?;
                     let mut segment = file.take(count);
                     while segment.limit() > 0 {
-                        if segment.read_buf(&mut buffer).await? == 0 {
-                            return Err(std::io::ErrorKind::UnexpectedEof.into());
+                        if segment.read_buf(&mut buffer).await.map_err(|error| {
+                            io_context(
+                                error,
+                                format!(
+                                    "reading exec replay `{}` from {from}",
+                                    self.path.as_ref().expect("file replay path").display()
+                                ),
+                            )
+                        })? == 0
+                        {
+                            return Err(io_context(
+                                std::io::ErrorKind::UnexpectedEof.into(),
+                                format!(
+                                    "reading exec replay `{}` from {from}",
+                                    self.path.as_ref().expect("file replay path").display()
+                                ),
+                            ));
                         }
                     }
                 }
@@ -310,12 +355,20 @@ impl ReplayLog {
         // Observe the actual write result before publishing successful capture.
         // Replay has no restart reader; a shadow terminal file adds no recovery.
         match &mut self.storage {
-            Storage::File(file) => {
-                file.as_mut()
-                    .ok_or_else(|| std::io::Error::other("replay log is closed"))?
-                    .flush()
-                    .await
-            }
+            Storage::File(file) => file
+                .as_mut()
+                .ok_or_else(|| std::io::Error::other("replay log is closed"))?
+                .flush()
+                .await
+                .map_err(|error| {
+                    io_context(
+                        error,
+                        format!(
+                            "flushing exec replay `{}`",
+                            self.path.as_ref().expect("file replay path").display()
+                        ),
+                    )
+                }),
             Storage::Memory(_) => Ok(()),
         }
     }
@@ -346,10 +399,13 @@ impl ReplayLog {
         if let Storage::File(file) = &mut self.storage {
             *file = None;
         }
-        match tokio::fs::remove_file(path).await {
+        match tokio::fs::remove_file(&path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
+            Err(error) => Err(io_context(
+                error,
+                format!("removing exec replay `{}`", path.display()),
+            )),
         }
     }
 
@@ -386,8 +442,28 @@ impl ReplayLog {
                     let file = file
                         .as_mut()
                         .ok_or_else(|| std::io::Error::other("replay log is closed"))?;
-                    file.seek(std::io::SeekFrom::Start(physical)).await?;
-                    file.read_exact(&mut bytes[..count]).await?;
+                    file.seek(std::io::SeekFrom::Start(physical))
+                        .await
+                        .map_err(|error| {
+                            io_context(
+                                error,
+                                format!(
+                                    "seeking exec replay `{}` to {physical}",
+                                    self.path.as_ref().expect("file replay path").display()
+                                ),
+                            )
+                        })?;
+                    file.read_exact(&mut bytes[..count])
+                        .await
+                        .map_err(|error| {
+                            io_context(
+                                error,
+                                format!(
+                                    "reading exec replay `{}` at {physical}",
+                                    self.path.as_ref().expect("file replay path").display()
+                                ),
+                            )
+                        })?;
                     offset += count as u64;
                     bytes = &mut bytes[count..];
                 }

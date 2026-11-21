@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::config::{ExecReplayConfig, ExecReplayStorage};
+use crate::error::io_context;
 
 use super::replay_log::ReplayLog;
 
@@ -76,11 +77,24 @@ impl ReplayRoot {
             let old = root.join(&self.inner.daemon_id);
             match std::fs::symlink_metadata(&old) {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                    std::fs::remove_dir_all(old)?;
+                    std::fs::remove_dir_all(&old).map_err(|error| {
+                        io_context(
+                            error,
+                            format!("removing old exec replay directory `{}`", old.display()),
+                        )
+                    })?;
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(io_context(
+                        error,
+                        format!(
+                            "preparing exec replay directory `{}`",
+                            self.inner.config.dir.display()
+                        ),
+                    ));
+                }
             }
         }
         Ok(())
@@ -89,7 +103,12 @@ impl ReplayRoot {
     fn prepare(&self) -> std::io::Result<Run> {
         self.cleanup_legacy()?;
         let daemon_dir = daemon_directory(&self.inner.config.dir, &self.inner.daemon_id);
-        std::fs::create_dir_all(&daemon_dir)?;
+        std::fs::create_dir_all(&daemon_dir).map_err(|error| {
+            io_context(
+                error,
+                format!("creating exec replay directory `{}`", daemon_dir.display()),
+            )
+        })?;
         restrict_to_owner(&daemon_dir);
         // The process-lifetime daemon owner serializes restarts. Directory
         // creation still claims this run exclusively instead of truncating a
@@ -106,11 +125,24 @@ impl ReplayRoot {
                         return Err(std::io::Error::other("replay run namespace is exhausted"));
                     }
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(io_context(
+                        error,
+                        format!(
+                            "preparing exec replay directory `{}`",
+                            self.inner.config.dir.display()
+                        ),
+                    ));
+                }
             }
         };
         restrict_to_owner(&path);
-        for item in std::fs::read_dir(&daemon_dir)? {
+        for item in std::fs::read_dir(&daemon_dir).map_err(|error| {
+            io_context(
+                error,
+                format!("listing exec replay directory `{}`", daemon_dir.display()),
+            )
+        })? {
             let item = item?;
             let current = item.file_name().to_string_lossy().eq_ignore_ascii_case(
                 path.file_name()
@@ -119,7 +151,15 @@ impl ReplayRoot {
                     .expect("hexadecimal run name"),
             );
             if !current && item.file_type()?.is_dir() {
-                std::fs::remove_dir_all(item.path())?;
+                std::fs::remove_dir_all(item.path()).map_err(|error| {
+                    io_context(
+                        error,
+                        format!(
+                            "removing stale exec replay directory `{}`",
+                            item.path().display()
+                        ),
+                    )
+                })?;
             }
         }
         Ok(Run { path, next_file: 0 })

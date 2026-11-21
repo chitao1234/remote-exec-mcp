@@ -62,6 +62,30 @@ fn file(size: u64) -> EntryStart {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn destination_metadata_io_failure_is_not_treated_as_absence() {
+    let root = tempfile::tempdir().unwrap();
+    let parent = root.path().join("ordinary-file");
+    std::fs::write(&parent, b"kept").unwrap();
+    let destination = parent.join("child");
+    let result = prepare_import(&context(), request(&destination, 1)).await;
+    let error = match result {
+        Ok(_) => panic!("non-directory ancestor must fail preparation"),
+        Err(error) => error,
+    };
+    assert!(
+        error.message.contains("inspecting transfer destination"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert_eq!(std::fs::read(parent).unwrap(), b"kept");
+}
+
 #[tokio::test]
 async fn first_collision_keeps_typed_cause_without_counting_an_unwritten_file() {
     let temp = tempfile::tempdir().unwrap();

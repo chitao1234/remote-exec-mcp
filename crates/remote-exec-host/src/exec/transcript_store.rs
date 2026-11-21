@@ -177,6 +177,8 @@ struct Archive {
     inactive: std::sync::atomic::AtomicBool,
     total: Arc<std::sync::atomic::AtomicU64>,
     owner_total: Arc<std::sync::atomic::AtomicU64>,
+    // Diagnostics belong to this archive's maintenance, not its write result.
+    maintenance_failure: std::sync::Mutex<Option<String>>,
 }
 
 impl Archive {
@@ -194,6 +196,33 @@ impl Archive {
             operation: Arc::new(Mutex::new(entry)),
             total,
             owner_total,
+            maintenance_failure: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn maintenance_failed(&self, id: &TranscriptKey, operation: &str, error: &std::io::Error) {
+        // Owner quota and global retention may reach the same failed cleanup.
+        // Their scheduling labels must not turn it into alternating warnings.
+        let reason = error.to_string();
+        let mut previous = self
+            .maintenance_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if previous.as_ref() != Some(&reason) {
+            tracing::warn!(session_id = %id, %operation, %reason, "transcript maintenance failed; retaining cleanup ownership");
+            *previous = Some(reason);
+        }
+    }
+
+    fn maintenance_recovered(&self, id: &TranscriptKey) {
+        if self
+            .maintenance_failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .is_some()
+        {
+            tracing::info!(session_id = %id, "transcript maintenance recovered");
         }
     }
 
@@ -457,7 +486,13 @@ impl TranscriptStore {
                 .read(true)
                 .append(true)
                 .open(&entry.path)
-                .await?;
+                .await
+                .map_err(|error| {
+                    crate::error::io_context(
+                        error,
+                        format!("opening transcript payload `{}`", entry.path.display()),
+                    )
+                })?;
             if file.metadata().await?.len() != retained_bytes(&entry) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -487,7 +522,12 @@ impl TranscriptStore {
         // A missing half-pair is damage, not expiration. In particular, do not
         // rebuild at zero merely because an external unlink removed a payload.
         for path in [&entry.path, &record_metadata_path(&entry.path)] {
-            tokio::fs::metadata(path).await.map_err(missing_payload)?;
+            tokio::fs::metadata(path).await.map_err(|error| {
+                missing_payload(crate::error::io_context(
+                    error,
+                    format!("inspecting transcript file `{}`", path.display()),
+                ))
+            })?;
         }
         Ok(open_result(&entry))
     }
@@ -683,7 +723,12 @@ impl TranscriptStore {
             earliest_offset = entry.earliest_offset;
         }
         drop(entry);
-        rotations.extend(self.maintain_if_due().await?);
+        match self.maintain_if_due().await {
+            Ok(maintenance) => rotations.extend(maintenance),
+            Err(error) => {
+                tracing::warn!(%error, "transcript maintenance failed after committed append")
+            }
+        }
         Ok(TranscriptAppendResult {
             through_offset,
             earliest_offset,
@@ -1044,12 +1089,13 @@ impl TranscriptStore {
                 entry = match self.remove_owned(archive.clone(), entry).await {
                     Ok(entry) => entry,
                     Err(error) => {
-                        tracing::warn!(session_id = %id, %error, "failed to remove transcript history; retaining cleanup ownership");
+                        archive.maintenance_failed(id, "remove history", &error);
                         failed.insert(id.clone());
                         continue;
                     }
                 };
                 drop(entry);
+                archive.maintenance_recovered(id);
                 if !self.remove_from_catalog(id, archive).await {
                     continue;
                 }
@@ -1079,7 +1125,7 @@ impl TranscriptStore {
             let entry = match self.recover_pending_append(archive.clone(), entry).await {
                 Ok(entry) => entry,
                 Err(error) => {
-                    tracing::warn!(session_id = %id, %error, "failed to recover transcript for quota rotation");
+                    archive.maintenance_failed(id, "recover before quota rotation", &error);
                     failed.insert(id.clone());
                     continue;
                 }
@@ -1098,7 +1144,7 @@ impl TranscriptStore {
             {
                 Ok(target) => target,
                 Err(error) => {
-                    tracing::warn!(session_id = %id, %error, "failed to locate transcript quota boundary");
+                    archive.maintenance_failed(id, "locate quota boundary", &error);
                     failed.insert(id.clone());
                     continue;
                 }
@@ -1106,7 +1152,7 @@ impl TranscriptStore {
             let freed_bytes = match self.compact(archive.clone(), entry, target).await {
                 Ok((_, freed)) => freed,
                 Err(error) => {
-                    tracing::warn!(session_id = %id, %error, "failed to rotate transcript for quota");
+                    archive.maintenance_failed(id, "rotate for quota", &error);
                     failed.insert(id.clone());
                     continue;
                 }
@@ -1114,6 +1160,7 @@ impl TranscriptStore {
             if freed_bytes == 0 {
                 break;
             }
+            archive.maintenance_recovered(id);
             rotations.push(TranscriptRotation {
                 broker_id: id.broker_id.clone(),
                 session_id: id.session_id.clone(),
@@ -1132,9 +1179,9 @@ impl TranscriptStore {
         use std::sync::atomic::Ordering::Relaxed;
         let target_bytes = self.root.max_bytes_per_broker - self.root.max_bytes_per_broker / 4;
         let mut rotations = Vec::new();
+        let mut failed = std::collections::HashSet::new();
         while total.load(Relaxed) > target_bytes {
-            // The catalog is only held to select an archive. Its operation
-            // lock is acquired afterwards, and no two archives are held.
+            // Select under the catalog, then own exactly one archive operation.
             let candidate = self
                 .root
                 .entries
@@ -1142,7 +1189,9 @@ impl TranscriptStore {
                 .await
                 .iter()
                 .filter(|(key, archive)| {
-                    key.broker_id == owner && archive.retained.load(Relaxed) > 0
+                    key.broker_id == owner
+                        && !failed.contains(*key)
+                        && archive.retained.load(Relaxed) > 0
                 })
                 .min_by_key(|(_, archive)| {
                     (
@@ -1154,27 +1203,29 @@ impl TranscriptStore {
             let Some((key, archive)) = candidate else {
                 break;
             };
-            let entry = archive.operation.clone().lock_owned().await;
-            let entry = self.recover_pending_append(archive.clone(), entry).await?;
-            if total.load(Relaxed) <= target_bytes {
-                break;
-            }
-            if entry.removed {
-                continue;
-            }
-            if entry.seal.is_some() {
-                let freed_bytes = retained_bytes(&entry);
-                let entry = self.remove_owned(archive.clone(), entry).await?;
-                drop(entry);
-                if self.remove_from_catalog(&key, &archive).await {
-                    rotations.push(TranscriptRotation {
-                        broker_id: key.broker_id,
-                        session_id: key.session_id,
-                        freed_bytes,
-                        removed: true,
-                    });
+            let result: std::io::Result<Option<TranscriptRotation>> = async {
+                let entry = archive.operation.clone().lock_owned().await;
+                let entry = self.recover_pending_append(archive.clone(), entry).await?;
+                if total.load(Relaxed) <= target_bytes {
+                    return Ok(None);
                 }
-            } else {
+                if entry.removed || entry.seal.is_some() {
+                    let freed_bytes = retained_bytes(&entry);
+                    let entry = if entry.removed {
+                        entry
+                    } else {
+                        self.remove_owned(archive.clone(), entry).await?
+                    };
+                    drop(entry);
+                    return Ok(self.remove_from_catalog(&key, &archive).await.then(|| {
+                        TranscriptRotation {
+                            broker_id: key.broker_id.clone(),
+                            session_id: key.session_id.clone(),
+                            freed_bytes,
+                            removed: true,
+                        }
+                    }));
+                }
                 let retained = retained_bytes(&entry);
                 let required = total
                     .load(Relaxed)
@@ -1184,16 +1235,25 @@ impl TranscriptStore {
                 let target = self
                     .aligned_offset(&entry, logical_offset(&entry, required))
                     .await?;
-                let (_, freed_bytes) = self.compact(archive, entry, target).await?;
-                if freed_bytes == 0 {
-                    break;
-                }
-                rotations.push(TranscriptRotation {
-                    broker_id: key.broker_id,
-                    session_id: key.session_id,
+                let (_, freed_bytes) = self.compact(archive.clone(), entry, target).await?;
+                Ok((freed_bytes > 0).then(|| TranscriptRotation {
+                    broker_id: key.broker_id.clone(),
+                    session_id: key.session_id.clone(),
                     freed_bytes,
                     removed: false,
-                });
+                }))
+            }
+            .await;
+            match result {
+                Ok(Some(rotation)) => {
+                    archive.maintenance_recovered(&key);
+                    rotations.push(rotation);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    archive.maintenance_failed(&key, "owner quota maintenance", &error);
+                    failed.insert(key);
+                }
             }
         }
         Ok(rotations)
@@ -1439,6 +1499,8 @@ impl TranscriptStore {
 
 fn remove_entry_files(entry: &Entry, remove_owner_directory: bool) -> std::io::Result<()> {
     let metadata = record_metadata_path(&entry.path);
+    let mut first_failure = None;
+    let mut additional_failures = Vec::new();
     for path in [
         &entry.path,
         &metadata,
@@ -1448,15 +1510,37 @@ fn remove_entry_files(entry: &Entry, remove_owner_directory: bool) -> std::io::R
         match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(error) => {
+                let error = crate::error::io_context(
+                    error,
+                    format!("removing transcript file `{}`", path.display()),
+                );
+                if first_failure.is_none() {
+                    first_failure = Some(error);
+                } else {
+                    additional_failures.push(error.to_string());
+                }
+            }
         }
     }
     // A shared daemon root may see many broker identities over its lifetime.
     // Remove an empty owner directory, but never the dedicated store root.
-    if remove_owner_directory {
+    if remove_owner_directory && first_failure.is_none() {
         let _ = std::fs::remove_dir(entry.path.parent().expect("broker directory"));
     }
-    Ok(())
+    first_failure.map_or(Ok(()), |error| {
+        if additional_failures.is_empty() {
+            Err(error)
+        } else {
+            Err(crate::error::io_context(
+                error,
+                format!(
+                    "transcript deletion also failed for {}",
+                    additional_failures.join("; ")
+                ),
+            ))
+        }
+    })
 }
 
 fn cleanup_unpublished_files(directory: &Path) -> std::io::Result<()> {
@@ -1498,7 +1582,7 @@ fn missing_payload(error: std::io::Error) -> std::io::Error {
     if error.kind() == std::io::ErrorKind::NotFound {
         std::io::Error::new(
             std::io::ErrorKind::InvalidData,
-            "transcript metadata or payload is missing",
+            crate::error::io_context(error, "transcript metadata or payload is missing"),
         )
     } else {
         error
@@ -1546,8 +1630,13 @@ fn compact_entry(entry: &mut Entry, target: u64) -> std::io::Result<u64> {
         std::fs::rename(&temp_path, &entry.path)
     };
     if let Err(error) = rewrite() {
-        entry.output = Some(TranscriptOutput::Failed(error.kind(), error.to_string()));
-        let _ = std::fs::remove_file(temp_path);
+        // The original payload and mapping are still authoritative. A failed
+        // temporary rewrite must not make its healthy append writer sticky.
+        if let Err(cleanup) = std::fs::remove_file(&temp_path) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(path = %temp_path.display(), %cleanup, "failed to remove abandoned transcript rewrite");
+            }
+        }
         return Err(error);
     }
     entry.gaps.retain(|gap| gap.to_offset > target);
@@ -2638,6 +2727,10 @@ mod tests {
             "failed physical deletion cannot release quota"
         );
         assert!(
+            !super::metadata_path(root.path(), "failed").exists(),
+            "a payload removal failure must not skip remaining cleanup paths"
+        );
+        assert!(
             store.seal("failed", &completed_seal(8)).await.is_err(),
             "failure remains sticky while retained"
         );
@@ -2657,6 +2750,73 @@ mod tests {
             }]
         );
         store.seal("healthy", &completed_seal(8)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn temporary_compaction_failure_keeps_original_output_recoverable() {
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = config(root.path());
+        limits.per_session_bytes = 8;
+        let store = TranscriptStore::open(limits).await.unwrap();
+        let opened = store.create_session("rewrite-retry").await.unwrap();
+        store.append("rewrite-retry", 0, b"abcdefgh").await.unwrap();
+        let temporary = opened.path.with_extension("log.tmp");
+        std::fs::create_dir(&temporary).unwrap();
+        assert!(
+            store.append("rewrite-retry", 8, b"i").await.is_err(),
+            "the required current-archive cap still decides this append result"
+        );
+        assert_eq!(std::fs::read(&opened.path).unwrap(), b"abcdefghi");
+        let archive = store.find("rewrite-retry").await.unwrap();
+        assert!(!matches!(
+            archive.operation.lock().await.output,
+            Some(super::TranscriptOutput::Failed(..))
+        ));
+        std::fs::remove_dir(temporary).unwrap();
+        let result = store.append("rewrite-retry", 9, b"!").await.unwrap();
+        assert_eq!(result.through_offset, 10);
+        store
+            .seal("rewrite-retry", &completed_seal(10))
+            .await
+            .unwrap();
+        assert_eq!(store.read("rewrite-retry", 0, 99).await.unwrap(), b"efghi!");
+    }
+
+    #[tokio::test]
+    async fn owner_maintenance_keeps_committed_append_and_successful_rotations() {
+        let root = tempfile::tempdir().unwrap();
+        let limits = TranscriptConfig {
+            dir: root.path().to_path_buf(),
+            per_session_bytes: 128,
+            max_entries: 16,
+            total_bytes: 2048,
+            ..Default::default()
+        };
+        let store = TranscriptStore::open_with_owner_limit(limits, 16)
+            .await
+            .unwrap()
+            .for_broker("owner")
+            .unwrap();
+        let old = store.create_session("blocked-old").await.unwrap();
+        store.append("blocked-old", 0, b"12345678").await.unwrap();
+        store.seal("blocked-old", &completed_seal(8)).await.unwrap();
+        store.create_session("healthy").await.unwrap();
+        store.append("healthy", 0, b"abcdefgh").await.unwrap();
+        std::fs::remove_file(&old.path).unwrap();
+        std::fs::create_dir(&old.path).unwrap();
+        let result = store.append("healthy", 8, b"i").await.unwrap();
+        assert_eq!(result.through_offset, 9);
+        assert!(
+            result
+                .rotations
+                .iter()
+                .any(|rotation| rotation.session_id == "healthy" && !rotation.removed)
+        );
+        assert!(
+            store.find("blocked-old").await.is_ok(),
+            "failed physical cleanup retains its accounting owner"
+        );
+        assert_eq!(store.read("healthy", 0, 99).await.unwrap(), b"fghi");
     }
 
     #[tokio::test]

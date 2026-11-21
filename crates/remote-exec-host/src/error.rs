@@ -3,6 +3,35 @@ use std::fmt;
 use remote_exec_proto::error::Error;
 use remote_exec_proto::rpc::RpcErrorCode;
 
+#[derive(Debug)]
+struct IoContext {
+    operation: String,
+    source: std::io::Error,
+}
+
+impl fmt::Display for IoContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "{}: {}", self.operation, self.source)
+    }
+}
+
+impl std::error::Error for IoContext {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Add a filesystem operation without erasing its kind or native error source.
+pub(crate) fn io_context(error: std::io::Error, operation: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(
+        error.kind(),
+        IoContext {
+            operation: operation.into(),
+            source: error,
+        },
+    )
+}
+
 pub type HostRpcError = Error;
 
 pub(crate) fn bad_request(code: RpcErrorCode, message: impl Into<String>) -> HostRpcError {
@@ -246,5 +275,33 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::InvalidInput);
         assert_eq!(err.code.as_str(), "file_decode_failed");
         assert_eq!(err.message, "not text");
+    }
+}
+
+#[cfg(test)]
+mod io_context_tests {
+    #[test]
+    fn keeps_kind_and_native_error_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let original = std::fs::File::open(directory.path().join("absent")).unwrap_err();
+        let code = original.raw_os_error();
+        let wrapped = super::io_context(original, "opening replay test path");
+        assert_eq!(wrapped.kind(), std::io::ErrorKind::NotFound);
+        assert!(wrapped.to_string().contains("opening replay test path"));
+        let mut source = std::error::Error::source(&wrapped);
+        let mut found = false;
+        while let Some(error) = source {
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|error| error.raw_os_error() == code)
+            {
+                found = true;
+            }
+            source = error.source();
+        }
+        assert!(
+            found,
+            "native failure must remain reachable in the source chain"
+        );
     }
 }

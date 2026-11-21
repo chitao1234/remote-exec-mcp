@@ -288,7 +288,19 @@ fn prepare_plan(
             )
         })?;
     let destination = resolved.into_path_buf();
-    let destination_metadata = fs::symlink_metadata(&destination).ok();
+    let destination_metadata = match fs::symlink_metadata(&destination) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(destination_path_error(crate::error::io_context(
+                error,
+                format!(
+                    "inspecting transfer destination `{}`",
+                    destination.display()
+                ),
+            )));
+        }
+    };
     let destination_is_dir = destination_metadata
         .as_ref()
         .map(|metadata| metadata.is_dir())
@@ -687,12 +699,24 @@ impl Writer {
 
     fn failure(&mut self, error: DomainError) -> DomainError {
         self.current.take();
+        // Best-effort mode restoration releases what this failed operation
+        // still owns. It must not revise the already determined partial result.
+        let partial = self.partial();
         if !self.stop.is_cancelled() {
             for index in 0..self.directory_modes.len() {
-                let _ = self.finalize_directories(index);
+                while !self.directory_modes[index].is_empty() && !self.stop.is_cancelled() {
+                    if let Err(cleanup) = self.finalize_directories(index) {
+                        if self.stop.is_cancelled() {
+                            break;
+                        }
+                        let failed = self.directory_modes[index].pop();
+                        let path = failed.as_ref().map(|(path, _)| path.display().to_string());
+                        tracing::warn!(?path, %cleanup, "failed to restore transfer directory mode after primary failure");
+                    }
+                }
             }
         }
-        remote_exec_proto::transfer::with_partial(error, &self.partial())
+        remote_exec_proto::transfer::with_partial(error, &partial)
     }
 
     fn begin_root(&mut self, root_index: u32, name: &str) -> Result<(), TransferError> {
