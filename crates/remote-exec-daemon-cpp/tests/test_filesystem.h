@@ -636,6 +636,30 @@ private:
 inline path unique_test_root(const std::string& name) {
     static std::atomic<unsigned long> sequence(0UL);
     const path temporary = temp_directory_path();
+#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_WINDOWS_NT31)
+    (void)name;
+    const unsigned long process = current_process_id();
+    for (unsigned long attempt = 0U; attempt < 4096U; ++attempt) {
+        const unsigned long serial = sequence.fetch_add(1UL, std::memory_order_relaxed);
+        char component[9];
+        std::snprintf(
+            component,
+            sizeof(component),
+            "T%04lX%03lX",
+            (process ^ (process >> 16U)) & 0xffffUL,
+            serial & 0xfffUL
+        );
+        const path candidate = temporary / component;
+        const remote_exec_win32::NativeString native = native_from_utf8(candidate.string());
+        if (remote_exec_win32::create_directory_native(native.c_str())) {
+            return candidate;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            throw_last_error(remote_exec_win32::native_api_name("CreateDirectory"), candidate);
+        }
+    }
+    throw std::runtime_error("unable to allocate a short unique NT31 test directory");
+#else
     const std::string prefix = name + "-" + std::to_string(current_process_id()) + "-";
     // Claim the directory atomically. PIDs can be reused between test runs,
     // and the same test may need multiple roots within one process.
@@ -660,6 +684,7 @@ inline path unique_test_root(const std::string& name) {
         }
 #endif
     }
+#endif
 }
 
 } // namespace test_fs

@@ -717,13 +717,25 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
 
 void test_unique_test_roots_do_not_reuse_existing_files() {
     const auto first = test_fs::unique_test_root("cpp-unique-test-root");
-    test_fs::write_file_bytes(first / "existing.txt", "previous test output");
+    const auto existing = first
+                          / (
+#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_WINDOWS_NT31)
+                              "EXIST.TXT"
+#else
+                              "existing.txt"
+#endif
+                          );
+    test_fs::write_file_bytes(existing, "previous test output");
     const auto second = test_fs::unique_test_root("cpp-unique-test-root");
     TEST_ASSERT(first != second);
+#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_WINDOWS_NT31)
+    TEST_ASSERT(first.filename().string().size() <= 8U);
+    TEST_ASSERT(second.filename().string().size() <= 8U);
+#endif
     TEST_ASSERT(test_fs::is_directory(first));
     TEST_ASSERT(test_fs::is_directory(second));
-    TEST_ASSERT(test_fs::read_file_bytes(first / "existing.txt") == "previous test output");
-    TEST_ASSERT(!test_fs::exists(second / "existing.txt"));
+    TEST_ASSERT(test_fs::read_file_bytes(existing) == "previous test output");
+    TEST_ASSERT(!test_fs::exists(second / existing.filename()));
     test_fs::remove_all(first);
     test_fs::remove_all(second);
 }
