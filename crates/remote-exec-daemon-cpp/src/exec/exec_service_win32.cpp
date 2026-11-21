@@ -1,6 +1,13 @@
 #include "exec_session_internal.h"
 
+#include "core/blocking_pool.h"
 #include "core/exception_message.h"
+#include "mux/mux_ownership.h"
+#include "rpc/exec_request_utils.h"
+
+using exec_service_detail::catalog_error;
+using exec_service_detail::outcome_from_exception;
+using exec_service_detail::request_availability;
 
 struct ExecReaderWork {
     enum class Interest { Capture, Finish, Abandon };
@@ -130,4 +137,54 @@ void ExecService::stop_output_reader(const std::shared_ptr<ExecSession>& session
 void ExecService::join_output_reader(const std::shared_ptr<ExecSession>& session) {
     if (session->reader && session->reader->worker.joinable())
         session->reader->worker.join();
+}
+
+void ExecService::write_native_input(
+    const std::shared_ptr<ExecSession>& session,
+    const std::shared_ptr<ExecControlWork>& work
+) {
+    work->phase = ExecControlWork::Phase::Running;
+    const bool posted = pool_->post([this, session, work]() {
+        ExecRpcOutcome result = request_availability(session->owner, work->lease);
+        try {
+            if (!result.has_error && work->interest->cancelled.load())
+                result = catalog_error("stdin_write_timeout", "stdin control was cancelled");
+            if (!result.has_error) {
+                work->input_started.store(true);
+                session->process->write_stdin(work->prepared->chars);
+                result = acknowledgement(session);
+            }
+        } catch (...) {
+            result = outcome_from_exception("exec/write", std::current_exception());
+        }
+        session_loop_->post([this, session, work, result]() {
+            if (session->controls.empty() || session->controls.front() != work)
+                return;
+            work->phase = ExecControlWork::Phase::Active;
+            if (result.has_error) {
+                work->failure = std::make_shared<ExecRpcOutcome>(result);
+                work->interest->cancelled.store(true);
+            }
+            if (result.has_error || work->interest->cancelled.load())
+                pump_controls(session);
+            else
+                complete_input_chunk(session);
+        });
+    });
+    if (!posted) {
+        work->phase = ExecControlWork::Phase::WaitingPool;
+        pool_->when_available([this, session, work]() {
+            session_loop_->post([this, session, work]() {
+                if (session->controls.empty() || session->controls.front() != work)
+                    return;
+                work->phase = ExecControlWork::Phase::Active;
+                pump_controls(session);
+            });
+        });
+    }
+}
+
+void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
+    if (session->exit_waiter.joinable())
+        session->exit_waiter.join();
 }

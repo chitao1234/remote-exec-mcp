@@ -1,5 +1,9 @@
 #include "exec_session_internal.h"
 
+#include <algorithm>
+
+#include "core/exception_message.h"
+#include "core/logging.h"
 #include "rpc/exec_request_utils.h"
 
 void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
@@ -75,4 +79,45 @@ void ExecService::stop_output_reader(const std::shared_ptr<ExecSession>& session
 
 void ExecService::join_output_reader(const std::shared_ptr<ExecSession>& session) {
     (void)session;
+}
+
+void ExecService::write_native_input(
+    const std::shared_ptr<ExecSession>& session,
+    const std::shared_ptr<ExecControlWork>& work
+) {
+    auto& spec = *work->prepared;
+    for (unsigned batch = 0U; batch < 4U && work->offset < spec.chars.size(); ++batch) {
+        work->input_started.store(true);
+        const auto count = session->process->write_stdin_some(
+            spec.chars.data() + work->offset,
+            std::min<std::size_t>(65536U, spec.chars.size() - work->offset)
+        );
+        work->offset += count;
+        if (!count)
+            break;
+    }
+    if (work->offset < spec.chars.size()) {
+        update_output_interest(session);
+        return;
+    }
+    complete_input_chunk(session);
+}
+
+void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
+    if (session->exit_waiter.joinable())
+        session->exit_waiter.join();
+    else {
+        // The shared reaper also owns delivery of the source notification.
+        // Join that handoff before the service/loop can be destroyed.
+        int code = 1, signal = 0;
+        try {
+            session->process->wait_for_exit(&code, &signal);
+        } catch (...) {
+            log_message(
+                LOG_WARN,
+                "exec_wait",
+                "session=" + session->id + ": " + exception_message(std::current_exception())
+            );
+        }
+    }
 }

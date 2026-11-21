@@ -150,6 +150,10 @@ private:
     void admit_starts();
     void launch_start(const std::shared_ptr<ExecStartWork>& work);
     void pump_controls(const std::shared_ptr<ExecSession>& session);
+    void write_native_input(
+        const std::shared_ptr<ExecSession>& session,
+        const std::shared_ptr<ExecControlWork>& work
+    );
     void finish_control(const std::shared_ptr<ExecSession>& session, const ExecRpcOutcome& result);
     void complete_input_chunk(const std::shared_ptr<ExecSession>& session);
 

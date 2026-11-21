@@ -59,6 +59,10 @@ ExecRpcOutcome error_outcome(
     return outcome;
 }
 
+} // namespace
+
+namespace exec_service_detail {
+
 ExecRpcOutcome catalog_error(const char* wire, const std::string& message) {
     const remote_exec::contract::ErrorSpec* spec = rpc_error_spec(wire);
     return error_outcome(spec->kind, spec->wire, message, spec->retryable);
@@ -119,7 +123,11 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
     return catalog_error("internal_error", "exec request failed");
 }
 
-} // namespace
+} // namespace exec_service_detail
+
+using exec_service_detail::catalog_error;
+using exec_service_detail::outcome_from_exception;
+using exec_service_detail::request_availability;
 
 struct ExecStartWork {
     remote_exec::wire::ExecOpen request;
@@ -871,63 +879,7 @@ void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
                 complete_input_chunk(session);
             return;
         }
-#ifndef _WIN32
-        for (unsigned batch = 0U; batch < 4U && work->offset < spec.chars.size(); ++batch) {
-            work->input_started.store(true);
-            const auto count = session->process->write_stdin_some(
-                spec.chars.data() + work->offset,
-                std::min<std::size_t>(65536U, spec.chars.size() - work->offset)
-            );
-            work->offset += count;
-            if (!count)
-                break;
-        }
-        if (work->offset < spec.chars.size()) {
-            update_output_interest(session);
-            return;
-        }
-        complete_input_chunk(session);
-#else
-        work->phase = ExecControlWork::Phase::Running;
-        const bool posted = pool_->post([this, session, work]() {
-            ExecRpcOutcome result = request_availability(session->owner, work->lease);
-            try {
-                if (!result.has_error && work->interest->cancelled.load())
-                    result = catalog_error("stdin_write_timeout", "stdin control was cancelled");
-                if (!result.has_error) {
-                    work->input_started.store(true);
-                    session->process->write_stdin(work->prepared->chars);
-                    result = acknowledgement(session);
-                }
-            } catch (...) {
-                result = outcome_from_exception("exec/write", std::current_exception());
-            }
-            session_loop_->post([this, session, work, result]() {
-                if (session->controls.empty() || session->controls.front() != work)
-                    return;
-                work->phase = ExecControlWork::Phase::Active;
-                if (result.has_error) {
-                    work->failure = std::make_shared<ExecRpcOutcome>(result);
-                    work->interest->cancelled.store(true);
-                }
-                if (result.has_error || work->interest->cancelled.load())
-                    pump_controls(session);
-                else
-                    complete_input_chunk(session);
-            });
-        });
-        if (!posted) {
-            work->phase = ExecControlWork::Phase::WaitingPool;
-            pool_->when_available([this, session, work]() {
-                session_loop_->post([this, session, work]() {
-                    if (session->controls.empty() || session->controls.front() != work)
-                        return;
-                    work->phase = ExecControlWork::Phase::Active;
-                    pump_controls(session);
-                });
-            });
-        }
-#endif
+        write_native_input(session, work);
     } catch (...) {
         work->failure = std::make_shared<ExecRpcOutcome>(
             outcome_from_exception("exec/write", std::current_exception())
@@ -1201,26 +1153,6 @@ void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
             maybe_complete(session);
         }
     );
-}
-void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
-    if (session->exit_waiter.joinable())
-        session->exit_waiter.join();
-#ifndef _WIN32
-    else {
-        // The shared reaper also owns delivery of the source notification.
-        // Join that handoff before the service/loop can be destroyed.
-        int code = 1, signal = 0;
-        try {
-            session->process->wait_for_exit(&code, &signal);
-        } catch (...) {
-            log_message(
-                LOG_WARN,
-                "exec_wait",
-                "session=" + session->id + ": " + exception_message(std::current_exception())
-            );
-        }
-    }
-#endif
 }
 void ExecService::stop_async(
     const std::string& id,

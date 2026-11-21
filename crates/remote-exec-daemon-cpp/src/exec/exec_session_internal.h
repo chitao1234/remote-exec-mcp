@@ -78,3 +78,14 @@ struct ExecSession {
     std::thread exit_waiter;
     std::deque<std::shared_ptr<ExecControlWork>> controls;
 };
+
+namespace exec_service_detail {
+
+ExecRpcOutcome catalog_error(const char* wire, const std::string& message);
+ExecRpcOutcome request_availability(
+    const ExecOwner& owner,
+    const std::shared_ptr<MuxConnectionLease>& lease
+);
+ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr error);
+
+} // namespace exec_service_detail

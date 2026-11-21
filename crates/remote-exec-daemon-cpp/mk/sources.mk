@@ -260,7 +260,7 @@ POSIX_BASE_SRCS_NO_MAIN = \
 	$(PATH_UTILS_POSIX_SRCS) \
 	$(SOURCE_PREFIX)src/runtime/shutdown_wait_posix.cpp \
 	$(SANDBOX_POSIX_SRCS) \
-	$(SOURCE_PREFIX)src/exec/exec_output_posix.cpp \
+	$(SOURCE_PREFIX)src/exec/exec_service_posix.cpp \
 	$(SHELL_POLICY_POSIX_SRCS) \
 	$(STATE_POSIX_SRCS) \
 	$(SOCKET_POSIX_SRCS) \
@@ -273,7 +273,7 @@ WINDOWS_BASE_SRCS_NO_MAIN = \
 	$(SOURCE_PREFIX)src/runtime/shutdown_wait_win32.cpp \
 	$(PATH_COMPARE_WINDOWS_SRCS) \
 	$(SANDBOX_WINDOWS_SRCS) \
-	$(SOURCE_PREFIX)src/exec/exec_output_win32.cpp \
+	$(SOURCE_PREFIX)src/exec/exec_service_win32.cpp \
 	$(SHELL_POLICY_WINDOWS_SRCS) \
 	$(STATE_WINDOWS_SRCS) \
 	$(SOCKET_WINDOWS_SRCS) \
