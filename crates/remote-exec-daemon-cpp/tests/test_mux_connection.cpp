@@ -143,6 +143,90 @@ using namespace test_mux_peer;
 
 namespace {
 
+class AuthenticatedPrincipalStream : public Stream {
+public:
+    AuthenticatedPrincipalStream(const std::shared_ptr<Stream>& inner, std::string principal)
+        : inner_(inner), principal_(std::move(principal)) {}
+    SOCKET native_fd() const override { return inner_->native_fd(); }
+    IoStatus handshake() override { return inner_->handshake(); }
+    ReadResult read(char* data, std::size_t size) override { return inner_->read(data, size); }
+    WriteResult write(const char* data, std::size_t size) override {
+        return inner_->write(data, size);
+    }
+    void close() override { inner_->close(); }
+    int wanted_events() const override { return inner_->wanted_events(); }
+    int read_events() const override { return inner_->read_events(); }
+    int write_events() const override { return inner_->write_events(); }
+    bool buffered_read() const override { return inner_->buffered_read(); }
+    int transport_events() const override { return inner_->transport_events(); }
+    WriteResult progress_transport(int events) override {
+        return inner_->progress_transport(events);
+    }
+    const std::string& authenticated_broker_id() const override { return principal_; }
+
+private:
+    std::shared_ptr<Stream> inner_;
+    std::string principal_;
+};
+
+bool mux_hello_is_accepted(
+    const DaemonConfig& config,
+    const std::string& authenticated_broker_id,
+    const std::vector<std::string>& allowed_brokers,
+    const std::string& hello_broker_id
+) {
+    SOCKET sockets[2];
+    test_net::connected_pair(sockets);
+    TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
+
+    EventLoop loop;
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "tls-policy-instance";
+    MuxSession::Options options;
+    options.config = &config;
+    options.metadata = &metadata;
+    options.allowed_brokers = allowed_brokers;
+    const auto authenticated_stream = std::make_shared<AuthenticatedPrincipalStream>(
+        make_socket_stream(UniqueSocket(sockets[0])),
+        authenticated_broker_id
+    );
+    const auto connection =
+        std::make_shared<MuxConnection>(1U, 0U, authenticated_stream, &loop, nullptr, options);
+    connection->start("");
+    std::thread loop_thread([&loop]() { loop.run(); });
+
+    Connection client(Mode::Client);
+    reset_pending_events();
+    std::uint32_t control = 0U;
+    TEST_ASSERT(client.open_stream(&control));
+    pump(client, sockets[1]);
+    send_fixture(client, sockets[1], control, MessageKind::Hello, hello_body(hello_broker_id));
+    MessageKind response_kind = MessageKind::Error;
+    std::vector<std::uint8_t> response_body;
+    const bool accepted = read_one(client, sockets[1], control, &response_kind, &response_body);
+    if (accepted)
+        TEST_ASSERT(response_kind == MessageKind::Welcome);
+
+    on_loop(loop, [&]() {
+        connection->close();
+        loop.stop();
+    });
+    loop_thread.join();
+    close_socket(sockets[1]);
+    return accepted;
+}
+
+void test_mux_hello_enforces_authenticated_broker_policy() {
+    DaemonConfig config;
+    TEST_ASSERT(!mux_hello_is_accepted(config, "broker-a", {}, "broker-b"));
+    TEST_ASSERT(mux_hello_is_accepted(config, "broker-a", {"broker-a"}, "broker-a"));
+    TEST_ASSERT(!mux_hello_is_accepted(config, "", {"broker-a"}, "broker-b"));
+
+    config.connection_mode = ConnectionMode::Reverse;
+    config.expected_broker_id = "broker-a";
+    TEST_ASSERT(!mux_hello_is_accepted(config, "", {}, "broker-b"));
+}
+
 MuxSendResult send_owned(
     const std::shared_ptr<MuxConnection>& connection,
     std::uint32_t id,
@@ -208,6 +292,48 @@ public:
 };
 
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
+struct TlsPinExchangeResult {
+    std::string server_failure;
+    std::string client_failure;
+};
+
+TlsPinExchangeResult run_tls_pinned_client_certificate_case(const std::string& pinned_cert) {
+    SOCKET sockets[2];
+    test_net::connected_pair(sockets);
+    for (const auto socket : sockets)
+        TEST_ASSERT(socket_set_nonblocking(socket, true));
+
+    DaemonConfig config = tls_shared_test::configuration();
+    config.tls_pinned_client_cert_pem = pinned_cert;
+    const auto server =
+        make_tls_server_stream(UniqueSocket(sockets[0]), make_tls_server_context(config));
+    const auto client = make_tls_client_stream(
+        UniqueSocket(sockets[1]),
+        make_tls_client_context(config),
+        "localhost"
+    );
+    auto server_exchange = std::async(std::launch::async, [server]() {
+        const auto failure = tls_shared_test::exchange(server, 's', 'c');
+        server->close();
+        return failure;
+    });
+    const auto client_failure = tls_shared_test::exchange(client, 'c', 's');
+    client->close();
+    return TlsPinExchangeResult{server_exchange.get(), client_failure};
+}
+
+void test_tls_pinned_client_certificate() {
+    const auto matching = run_tls_pinned_client_certificate_case("tests/fixtures/tls/client.pem");
+    TEST_ASSERT(matching.server_failure.empty());
+    TEST_ASSERT(matching.client_failure.empty());
+
+    const auto mismatching =
+        run_tls_pinned_client_certificate_case("tests/fixtures/tls/other-client.pem");
+    TEST_ASSERT(
+        mismatching.server_failure.find("pinned TLS peer certificate mismatch") != std::string::npos
+    );
+}
+
 void test_tls_bidirectional_backpressure() {
     SOCKET sockets[2];
     test_net::connected_pair(sockets);
@@ -4284,6 +4410,7 @@ int main(int argc, char** argv) {
     test_typed_message_binding();
     test_message_factories_reject_unsendable_payloads();
     run_tls_peer_policy_tests();
+    test_mux_hello_enforces_authenticated_broker_policy();
     forward_error_test::run();
     test_ownership_quotas();
     test_forward_connection_budget_preserves_tcp_bytes_and_fin();
@@ -4291,6 +4418,7 @@ int main(int argc, char** argv) {
     test_forward_registry_sweep_expiry();
     test_forward_role_retirement_across_loops();
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
+    test_tls_pinned_client_certificate();
     test_tls_bidirectional_backpressure();
     test_tls_context_shared_across_connection_threads();
 #endif
