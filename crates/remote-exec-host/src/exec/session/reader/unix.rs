@@ -46,8 +46,11 @@ impl Drop for PollWake {
 
 impl PollWait {
     pub(crate) fn ready(&self, fd: RawFd, events: nix::libc::c_short) -> io::Result<bool> {
-        // Native poll is level-triggered. Raw exec descriptors must not
-        // rely on AsyncFd rearming Mio's poll selector (Tokio #8620).
+        // Native poll gives exec pipes and PTYs level-triggered readiness and
+        // lets cancellation wake this wait independently of EOF. Tokio 1.54
+        // fixed child stdio (Tokio #8042). Raw descriptors using AsyncFd have a
+        // separate rearm issue (Tokio #8620). Before switching backends, verify
+        // repeated I/O after WouldBlock with Mio's poll selector.
         let mut descriptors = [
             nix::libc::pollfd {
                 fd: self.socket.as_raw_fd(),
