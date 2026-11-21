@@ -13,7 +13,9 @@ TRANSFER_SRCS = \
 	$(SOURCE_PREFIX)src/transfer/transfer_ops_fs.cpp \
 	$(SOURCE_PREFIX)src/transfer/transfer_glob.cpp
 
-TRANSFER_STREAM_SRCS = $(SOURCE_PREFIX)src/transfer/transfer_stream.cpp
+TRANSFER_STREAM_SRCS = \
+	$(SOURCE_PREFIX)src/transfer/transfer_stream.cpp \
+	$(SOURCE_PREFIX)src/transfer/transfer_paths.cpp
 
 POLICY_SRCS = \
 	$(SOURCE_PREFIX)src/policy/path_authority.cpp \
@@ -22,34 +24,57 @@ POLICY_SRCS = \
 	$(SOURCE_PREFIX)src/policy/file_ops.cpp \
 	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp
 
+SANDBOX_POSIX_SRCS = $(SOURCE_PREFIX)src/policy/sandbox_canonicalize_posix.cpp
+PATH_COMPARE_WINDOWS_SRCS = $(SOURCE_PREFIX)src/policy/path_compare_win32.cpp
+SANDBOX_WINDOWS_SRCS = $(SOURCE_PREFIX)src/policy/sandbox_canonicalize_win32.cpp
+
 RPC_FAILURE_SRCS = $(SOURCE_PREFIX)src/rpc/rpc_failures.cpp
 
 MUX_RPC_SRCS = $(SOURCE_PREFIX)src/rpc/mux_rpc.cpp
 
 PATCH_SRCS = $(SOURCE_PREFIX)src/patch/patch_engine.cpp
 
-APPLY_PATCH_CLI_SRCS = \
+APPLY_PATCH_CLI_COMMON_SRCS = \
 	$(SOURCE_PREFIX)src/apply_patch_main.cpp \
 	$(PATCH_SRCS) \
 	$(PLATFORM_SRCS) \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
-	$(PATH_UTILS_SRCS) \
 	$(SOURCE_PREFIX)src/policy/path_authority.cpp \
 	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp \
 	$(SOURCE_PREFIX)src/policy/path_compare.cpp \
 	$(LOGGING_SRCS) \
 	$(SOURCE_PREFIX)src/platform/host_path.cpp
 
+APPLY_PATCH_CLI_SRCS = \
+	$(APPLY_PATCH_CLI_COMMON_SRCS) \
+	$(PATH_UTILS_POSIX_SRCS) \
+	$(SANDBOX_POSIX_SRCS)
+
 WINDOWS_APPLY_PATCH_CLI_SRCS = \
-	$(APPLY_PATCH_CLI_SRCS) \
+	$(APPLY_PATCH_CLI_COMMON_SRCS) \
+	$(PATH_UTILS_WINDOWS_SRCS) \
+	$(PATH_COMPARE_WINDOWS_SRCS) \
+	$(SANDBOX_WINDOWS_SRCS) \
 	$(WIN32_ERROR_SRCS)
 
 IMAGE_SRCS = $(SOURCE_PREFIX)src/image/image_ops.cpp
 
-CONFIG_SRCS = \
-	$(SOURCE_PREFIX)src/core/config.cpp \
-	$(SOURCE_PREFIX)src/core/state_lock.cpp
+CONFIG_SRCS = $(SOURCE_PREFIX)src/core/config.cpp
+
+STATE_COMMON_SRCS = \
+	$(SOURCE_PREFIX)src/core/state_lock.cpp \
+	$(SOURCE_PREFIX)src/core/state_paths.cpp \
+	$(SOURCE_PREFIX)src/core/uuid.cpp
+STATE_POSIX_SRCS = \
+	$(STATE_COMMON_SRCS) \
+	$(SOURCE_PREFIX)src/core/state_paths_posix.cpp \
+	$(SOURCE_PREFIX)src/core/state_lock_posix.cpp
+STATE_WINDOWS_SRCS = \
+	$(STATE_COMMON_SRCS) \
+	$(SOURCE_PREFIX)src/core/state_paths_win32.cpp \
+	$(SOURCE_PREFIX)src/core/state_lock_win32.cpp \
+	$(SOURCE_PREFIX)src/core/uuid_win32.cpp
 
 LOGGING_SRCS = $(SOURCE_PREFIX)src/core/logging.cpp
 
@@ -105,7 +130,8 @@ UCHARDET_SRCS = \
 
 TEXT_ENCODING_SRCS = $(TEXT_ENCODING_LIB_SRCS) $(UCHARDET_SRCS)
 
-SHELL_POLICY_SRCS = $(SOURCE_PREFIX)src/core/shell_policy.cpp
+SHELL_POLICY_POSIX_SRCS = $(SOURCE_PREFIX)src/core/shell_policy_posix.cpp
+SHELL_POLICY_WINDOWS_SRCS = $(SOURCE_PREFIX)src/core/shell_policy_win32.cpp
 
 CAPABILITIES_SRCS = $(SOURCE_PREFIX)src/capabilities/daemon_capabilities.cpp
 
@@ -162,7 +188,13 @@ MUX_SRCS = \
 
 BASE64_SRCS = $(SOURCE_PREFIX)src/codec/base64_codec.cpp
 
-PATH_UTILS_SRCS = $(SOURCE_PREFIX)src/platform/path_utils.cpp
+PATH_UTILS_COMMON_SRCS = $(SOURCE_PREFIX)src/platform/path_utils.cpp
+PATH_UTILS_POSIX_SRCS = \
+	$(PATH_UTILS_COMMON_SRCS) \
+	$(SOURCE_PREFIX)src/platform/path_utils_posix.cpp
+PATH_UTILS_WINDOWS_SRCS = \
+	$(PATH_UTILS_COMMON_SRCS) \
+	$(SOURCE_PREFIX)src/platform/path_utils_win32.cpp
 
 WIN32_ERROR_SRCS = $(SOURCE_PREFIX)src/platform/win32_error.cpp
 
@@ -210,8 +242,6 @@ BASE_COMMON_SRCS_NO_MAIN = \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
 	$(PLATFORM_SRCS) \
-	$(PATH_UTILS_SRCS) \
-	$(SHELL_POLICY_SRCS) \
 	$(RUNTIME_SRCS) \
 	$(CAPABILITIES_SRCS) \
 	$(PATCH_SRCS) \
@@ -228,11 +258,26 @@ BASE_COMMON_SRCS_NO_MAIN = \
 
 POSIX_BASE_SRCS_NO_MAIN = \
 	$(BASE_COMMON_SRCS_NO_MAIN) \
+	$(SOURCE_PREFIX)src/transfer/transfer_paths_posix.cpp \
+	$(PATH_UTILS_POSIX_SRCS) \
+	$(SOURCE_PREFIX)src/runtime/shutdown_wait_posix.cpp \
+	$(SANDBOX_POSIX_SRCS) \
+	$(SOURCE_PREFIX)src/exec/exec_service_posix.cpp \
+	$(SHELL_POLICY_POSIX_SRCS) \
+	$(STATE_POSIX_SRCS) \
 	$(SOCKET_POSIX_SRCS) \
 	$(BASIC_MUTEX_POSIX_SRCS)
 
 WINDOWS_BASE_SRCS_NO_MAIN = \
 	$(BASE_COMMON_SRCS_NO_MAIN) \
+	$(SOURCE_PREFIX)src/transfer/transfer_paths_win32.cpp \
+	$(PATH_UTILS_WINDOWS_SRCS) \
+	$(SOURCE_PREFIX)src/runtime/shutdown_wait_win32.cpp \
+	$(PATH_COMPARE_WINDOWS_SRCS) \
+	$(SANDBOX_WINDOWS_SRCS) \
+	$(SOURCE_PREFIX)src/exec/exec_service_win32.cpp \
+	$(SHELL_POLICY_WINDOWS_SRCS) \
+	$(STATE_WINDOWS_SRCS) \
 	$(SOCKET_WINDOWS_SRCS) \
 	$(WIN32_ERROR_SRCS) \
 	$(BASIC_MUTEX_WINDOWS_SRCS)
@@ -242,33 +287,46 @@ POSIX_SRCS = \
 	$(SOURCE_PREFIX)src/main.cpp \
 	$(POSIX_PROCESS_SESSION_SRCS)
 
-HOST_PATCH_SRCS = \
+PATCH_TEST_COMMON_SRCS = \
 	$(SOURCE_PREFIX)tests/test_patch.cpp \
 	$(PATCH_SRCS) \
 	$(PLATFORM_SRCS) \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
-	$(PATH_UTILS_SRCS) \
 	$(SOURCE_PREFIX)src/policy/path_authority.cpp \
 	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp \
 	$(SOURCE_PREFIX)src/policy/path_compare.cpp \
 	$(LOGGING_SRCS) \
 	$(SOURCE_PREFIX)src/platform/host_path.cpp
 
+HOST_PATCH_SRCS = \
+	$(PATCH_TEST_COMMON_SRCS) \
+	$(PATH_UTILS_POSIX_SRCS) \
+	$(SANDBOX_POSIX_SRCS)
+
 WINDOWS_PATCH_TEST_SRCS = \
-	$(HOST_PATCH_SRCS) \
+	$(PATCH_TEST_COMMON_SRCS) \
+	$(PATH_UTILS_WINDOWS_SRCS) \
+	$(PATH_COMPARE_WINDOWS_SRCS) \
+	$(SANDBOX_WINDOWS_SRCS) \
 	$(WIN32_ERROR_SRCS)
 
-HOST_CONFIG_SRCS = \
+CONFIG_TEST_COMMON_SRCS = \
 	$(SOURCE_PREFIX)tests/test_config.cpp \
 	$(CONFIG_SRCS) \
-	$(PATH_UTILS_SRCS) \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
 	$(SOURCE_PREFIX)src/platform/host_path.cpp
 
+HOST_CONFIG_SRCS = \
+	$(CONFIG_TEST_COMMON_SRCS) \
+	$(PATH_UTILS_POSIX_SRCS) \
+	$(STATE_POSIX_SRCS)
+
 WINDOWS_CONFIG_TEST_SRCS = \
-	$(HOST_CONFIG_SRCS) \
+	$(CONFIG_TEST_COMMON_SRCS) \
+	$(PATH_UTILS_WINDOWS_SRCS) \
+	$(STATE_WINDOWS_SRCS) \
 	$(WIN32_ERROR_SRCS)
 
 HOST_BASIC_MUTEX_TEST_COMMON_SRCS = \
@@ -328,12 +386,12 @@ EXEC_REPLAY_RUNTIME_SRCS = \
 
 HOST_EXEC_REPLAY_SRCS = \
 	$(EXEC_REPLAY_RUNTIME_SRCS) \
-	$(SOURCE_PREFIX)src/core/state_lock.cpp \
+	$(STATE_POSIX_SRCS) \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
 	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
 	$(PLATFORM_SRCS) \
 	$(EXEC_REPLAY_SRCS) \
-	$(PATH_UTILS_SRCS) \
+	$(PATH_UTILS_POSIX_SRCS) \
 	$(SOURCE_PREFIX)src/platform/host_path.cpp \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
@@ -343,12 +401,12 @@ HOST_EXEC_REPLAY_SRCS = \
 WINDOWS_EXEC_REPLAY_TEST_SRCS = \
 	$(EXEC_REPLAY_RUNTIME_SRCS) \
 	$(SOCKET_WINDOWS_SRCS) \
-	$(SOURCE_PREFIX)src/core/state_lock.cpp \
+	$(STATE_WINDOWS_SRCS) \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
 	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
 	$(PLATFORM_SRCS) \
 	$(EXEC_REPLAY_SRCS) \
-	$(PATH_UTILS_SRCS) \
+	$(PATH_UTILS_WINDOWS_SRCS) \
 	$(SOURCE_PREFIX)src/platform/host_path.cpp \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \

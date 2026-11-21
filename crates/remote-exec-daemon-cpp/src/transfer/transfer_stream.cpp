@@ -18,6 +18,7 @@
 #include "transfer/transfer_warnings.h"
 #include "transfer_filesystem.h"
 #include "transfer_glob.h"
+#include "transfer_paths.h"
 
 namespace transfer_stream {
 
@@ -41,148 +42,6 @@ void set_lifecycle_observer_for_testing(const std::function<void(bool)>& observe
 }
 #endif
 
-static void transfer_path_limit(const TransferLimitConfig& limits, const std::string& path) {
-    if (path.size() > limits.max_path_bytes)
-        throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
-            "transfer path exceeds transfer_limits.max_path_bytes"
-        );
-}
-static void metadata_admit(
-    const TransferLimitConfig& limits,
-    std::uint64_t& count,
-    const std::string& name
-) {
-    if (count >= limits.max_entries)
-        throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
-            "transfer directory metadata exceeds transfer_limits.max_entries"
-        );
-    transfer_path_limit(limits, name);
-    ++count;
-}
-
-// Resolve native spelling once per directory. POSIX aliases are matched by
-// no-follow identity; exact hardlink names remain distinct directory entries.
-struct DestinationNames {
-    typedef std::pair<unsigned long long, unsigned long long> Identity;
-    struct Directory {
-        Directory() : loaded(false), indexed(false), names(), identities(), by_name(), lookups() {}
-        bool loaded;
-        bool indexed;
-        std::set<std::string> names;
-        std::map<Identity, std::set<std::string>> identities;
-        std::map<std::string, Identity> by_name;
-        std::map<std::string, std::string> lookups;
-    };
-    std::map<std::string, Directory> directories;
-    TransferLimitConfig limits;
-    std::uint64_t metadata_entries;
-    explicit DestinationNames(const TransferLimitConfig& value)
-        : directories(), limits(value), metadata_entries(0U) {}
-
-    static std::string parent(const std::string& path) {
-        return path_utils::parent_directory(path);
-    }
-    static std::string leaf(const std::string& path) { return path_utils::leaf_name(path); }
-    void index_name(Directory& directory, const std::string& parent, const std::string& name) {
-        const auto previous = directory.by_name.find(name);
-        if (previous != directory.by_name.end()) {
-            directory.identities[previous->second].erase(name);
-            directory.by_name.erase(previous);
-        }
-        path_utils::FileIdentity identity;
-        if (path_utils::file_identity_no_follow(path_utils::join_path(parent, name), &identity)) {
-            const Identity key(identity.device, identity.file);
-            directory.identities[key].insert(name);
-            directory.by_name[name] = key;
-        }
-    }
-    std::string actual(const std::string& path) {
-        const std::string parent = DestinationNames::parent(path);
-        const std::string name = leaf(path);
-        if (parent.empty() || name.empty())
-            return name;
-        Directory& directory = directories[parent];
-        const auto cached = directory.lookups.find(name);
-        if (cached != directory.lookups.end())
-            return cached->second;
-#ifdef _WIN32
-        std::string native;
-        if (path_utils::native_entry_name(path, &native)) {
-            metadata_admit(limits, metadata_entries, name);
-            directory.lookups[name] = native;
-            return native;
-        }
-        // Missing spellings are not cached: creating another alias may make
-        // this exact spelling resolve to it on the next lookup.
-        return name;
-#else
-        path_utils::FileIdentity identity;
-        if (!path_utils::file_identity_no_follow(path, &identity))
-            return name;
-        if (!directory.loaded) {
-            const auto entries = path_utils::read_directory_entries(
-                parent,
-                [this, &directory](const std::string& entry) {
-                    if (directory.names.count(entry) == 0U)
-                        metadata_admit(limits, metadata_entries, entry);
-                },
-                true
-            );
-            for (std::size_t i = 0; i < entries.size(); ++i)
-                directory.names.insert(entries[i].name);
-            directory.loaded = true;
-        }
-        if (directory.names.count(name) != 0U) {
-            directory.lookups[name] = name;
-            return name;
-        }
-        if (!directory.indexed) {
-            for (const auto& entry : directory.names)
-                index_name(directory, parent, entry);
-            directory.indexed = true;
-        }
-        const auto found = directory.identities.find(Identity(identity.device, identity.file));
-        if (found == directory.identities.end() || found->second.empty()) {
-            throw TransferFailure(
-                TransferRpcCode::DestinationExists,
-                "destination entry spelling changed during transfer"
-            );
-        }
-        if (found->second.size() != 1U) {
-            throw TransferFailure(
-                TransferRpcCode::DestinationExists,
-                "destination alias has ambiguous hardlink names"
-            );
-        }
-        const std::string native = *found->second.begin();
-        directory.lookups[name] = native;
-        return native;
-#endif
-    }
-    void remember(const std::string& path) {
-        const std::string parent = DestinationNames::parent(path);
-        const std::string name = leaf(path);
-        Directory& directory = directories[parent];
-#ifdef _WIN32
-        std::string native;
-        if (path_utils::native_entry_name(path, &native)) {
-            if (directory.lookups.count(name) == 0U)
-                metadata_admit(limits, metadata_entries, name);
-            directory.lookups[name] = native;
-        }
-#else
-        if (directory.names.count(name) == 0U)
-            metadata_admit(limits, metadata_entries, name);
-        directory.names.insert(name);
-        directory.lookups[name] = name;
-        if (directory.indexed)
-            index_name(directory, parent, name);
-#endif
-    }
-};
-
 namespace {
 
 const std::size_t EXPORT_CHUNK_BYTES = 256U * 1024U;
@@ -194,11 +53,11 @@ void check_stop(const std::shared_ptr<StopSignal>& stop) {
 }
 
 std::string basename_of(const std::string& path) {
-    return DestinationNames::leaf(path);
+    return path_utils::leaf_name(path);
 }
 
 std::string parent_of(const std::string& path) {
-    return DestinationNames::parent(path);
+    return path_utils::parent_directory(path);
 }
 
 bool path_exists_no_follow(const std::string& path) {
@@ -222,33 +81,7 @@ void validate_component(const std::string& part) {
     if (part.find('\0') != std::string::npos) {
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer path contains NUL");
     }
-#ifdef _WIN32
-    if (part.find_first_of("\\<>:\"|?*") != std::string::npos
-        || (!part.empty() && (part.back() == '.' || part.back() == ' '))) {
-        throw TransferFailure(
-            TransferRpcCode::DestinationUnsupported,
-            "transfer path component cannot be represented on Windows: `" + part + "`"
-        );
-    }
-    for (const unsigned char ch : part) {
-        if (ch < 32U)
-            throw TransferFailure(
-                TransferRpcCode::DestinationUnsupported,
-                "transfer path component contains a Windows control character"
-            );
-    }
-    std::string stem = part.substr(0U, part.find('.'));
-    for (char& ch : stem)
-        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
-    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL"
-        || (stem.size() == 4U && (stem.substr(0U, 3U) == "COM" || stem.substr(0U, 3U) == "LPT")
-            && stem[3] >= '1' && stem[3] <= '9')) {
-        throw TransferFailure(
-            TransferRpcCode::DestinationUnsupported,
-            "transfer path component is a reserved Windows device name"
-        );
-    }
-#endif
+    validate_native_component(part);
 }
 
 std::string trim_relative(const std::string& value) {
@@ -404,59 +237,6 @@ std::vector<remote_exec::wire::TransferWarning> to_wire_warnings(
     return result;
 }
 
-std::string actual_components(const std::string& path, DestinationNames& names) {
-#ifdef _WIN32
-    (void)names;
-    path_utils::AbsolutePathPrefix prefix;
-    if (!path_utils::parse_absolute_path_prefix(path, &prefix))
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer root path is not absolute");
-    std::string result = prefix.value;
-    if (result.size() >= 2U && result[1] == ':')
-        result[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(result[0])));
-    std::size_t begin = prefix.start;
-    for (std::size_t i = begin; i <= path.size(); ++i) {
-        if (i != path.size() && !path_utils::is_separator(path[i]))
-            continue;
-        const std::string part = path.substr(begin, i - begin);
-        begin = i + 1U;
-        if (!part.empty()) {
-            std::string actual;
-            const std::string probe = path_utils::join_path(result, part);
-            result = path_utils::join_path(
-                result,
-                path_utils::native_entry_name(probe, &actual) ? actual : part
-            );
-        }
-    }
-    return result;
-#else
-    (void)names;
-    return path;
-#endif
-}
-
-std::string entry_location(const std::string& path, DestinationNames& names) {
-    const std::string leaf = DestinationNames::leaf(path);
-    const std::string parent = parent_of(path);
-    if (leaf.empty() || leaf == "." || leaf == ".." || parent.empty()) {
-        return actual_components(canonicalize_for_sandbox(path), names);
-    }
-    const std::string canonical_parent = actual_components(canonicalize_for_sandbox(parent), names);
-    const std::string probe = path_utils::join_path(canonical_parent, leaf);
-#ifdef _WIN32
-    std::string actual;
-    return path_utils::join_path(
-        canonical_parent,
-        path_utils::native_entry_name(probe, &actual) ? actual : leaf
-    );
-#else
-    path_utils::PathMetadata metadata;
-    if (path_utils::path_metadata_no_follow(probe, &metadata) && !metadata.is_symlink)
-        return canonicalize_for_sandbox(probe);
-    return probe;
-#endif
-}
-
 bool contains_path(const std::string& parent, const std::string& child) {
     if (parent == child)
         return true;
@@ -478,7 +258,7 @@ void authorize_destination(
     if (sandbox_is_unrestricted(paths.active_sandbox, SANDBOX_WRITE))
         return;
     const std::string parent = parent_of(path);
-    const std::string leaf = DestinationNames::leaf(path);
+    const std::string leaf = path_utils::leaf_name(path);
     if (parent.empty() || leaf.empty() || leaf == "." || leaf == "..") {
         authorize_path(paths.active_sandbox, SANDBOX_WRITE, path);
         return;
@@ -532,7 +312,6 @@ PreparedExport prepare_export(
             (void)authority.resolve_cached_from("", path, SANDBOX_READ, auth_cache.get());
         };
     }
-    DestinationNames names(config.transfer_limits);
     for (std::size_t i = 0U; i < open.sources.size(); ++i) {
         check_stop(stop);
         const std::string source =
@@ -551,8 +330,8 @@ PreparedExport prepare_export(
         root.kind = kind;
         root.source_path.has = true;
         root.source_path.value = kind == remote_exec::wire::RootKind::Symlink
-                                     ? entry_location(source, names)
-                                     : actual_components(canonicalize_for_sandbox(source), names);
+                                     ? entry_location(source)
+                                     : actual_components(canonicalize_for_sandbox(source));
         result.roots.push_back(root);
         ExportRoot prepared;
         prepared.path = source;
@@ -967,11 +746,10 @@ PreparedImport prepare_import(
         }
     }
 
-    DestinationNames names(config.transfer_limits);
     std::vector<std::string> positions;
     for (std::size_t i = 0U; i < plan.root_paths.size(); ++i) {
         check_stop(stop);
-        const std::string position = entry_location(plan.root_paths[i], names);
+        const std::string position = entry_location(plan.root_paths[i]);
         for (const auto& previous : positions) {
             if (paths_overlap(position, previous)) {
                 throw TransferFailure(
@@ -994,7 +772,7 @@ PreparedImport prepare_import(
             }
             // Both source and target positions use no-follow leaves. A target
             // symlink will be replaced, so its referent is not a destination.
-            const std::string source = entry_location(root.source_path.value, names);
+            const std::string source = entry_location(root.source_path.value);
             for (std::size_t i = 0U; i < positions.size(); ++i) {
                 if (paths_overlap(source, positions[i])) {
                     throw TransferFailure(
@@ -1122,10 +900,9 @@ void ImportWriter::begin_root(std::uint32_t root_index, const std::string& name)
             "transfer root name does not match the plan"
         );
     }
-    const std::string position = entry_location(plan_.root_paths[root_index], *names_);
+    const std::string position = entry_location(plan_.root_paths[root_index]);
     for (std::size_t i = 0U; i < roots_started_.size(); ++i) {
-        if (roots_started_[i]
-            && paths_overlap(position, entry_location(plan_.root_paths[i], *names_))) {
+        if (roots_started_[i] && paths_overlap(position, entry_location(plan_.root_paths[i]))) {
             throw TransferFailure(
                 TransferRpcCode::DestinationExists,
                 "transfer destination roots identify the same entry"
@@ -1442,9 +1219,9 @@ void ImportWriter::remove_unwritten(const std::string& root, const std::set<std:
             while (!rel.empty() && path_utils::is_separator(rel[0])) {
                 rel.erase(0U, 1U);
             }
-#ifdef _WIN32
-            std::replace(rel.begin(), rel.end(), '\\', '/');
-#endif
+            const char separator = path_utils::native_separator();
+            if (separator != '/')
+                std::replace(rel.begin(), rel.end(), separator, '/');
             if (written.find(rel) == written.end()) {
                 remove_existing(child);
             } else if (is_directory_no_follow(child)) {

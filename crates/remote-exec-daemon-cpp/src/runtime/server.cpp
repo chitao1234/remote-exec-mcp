@@ -3,14 +3,9 @@
 #include <string>
 #include <thread>
 
-#ifndef _WIN32
-#include <csignal>
-#include <poll.h>
-#include <unistd.h>
-#endif
-
 #include "core/logging.h"
 #include "core/state_lock.h"
+#include "core/state_paths.h"
 #include "core/stdio_retry.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
@@ -18,90 +13,7 @@
 #include "runtime/reactor_server.h"
 #include "runtime/server.h"
 
-#ifdef _WIN32
-#include "runtime/console_shutdown.h"
-#endif
-
-#ifndef _WIN32
-#include "platform/posix_eintr.h"
-#include "platform/posix_fd.h"
-#include "platform/posix_signal.h"
-#endif
-
-#ifndef _WIN32
-namespace {
-
-int g_shutdown_pipe_read = -1;
-int g_shutdown_pipe_write = -1;
-volatile sig_atomic_t g_shutdown_requested = 0;
-
-void shutdown_signal_handler(int) {
-    g_shutdown_requested = 1;
-    if (g_shutdown_pipe_write >= 0) {
-        posix_fd::write_signal_safe_wakeup_byte(g_shutdown_pipe_write);
-    }
-}
-
-bool install_shutdown_signal_handlers() {
-    int fds[2];
-    if (posix_fd::create_cloexec_pipe(fds) != 0) {
-        return false;
-    }
-    g_shutdown_pipe_read = fds[0];
-    g_shutdown_pipe_write = fds[1];
-    if (!posix_fd::set_nonblocking(fds[0]) || !posix_fd::set_nonblocking(fds[1])) {
-        posix_fd::close_ignoring_errors(fds[0]);
-        posix_fd::close_ignoring_errors(fds[1]);
-        g_shutdown_pipe_read = -1;
-        g_shutdown_pipe_write = -1;
-        return false;
-    }
-
-    if (posix_signal::install_handler(SIGTERM, shutdown_signal_handler, 0) != 0
-        || posix_signal::install_handler(SIGINT, shutdown_signal_handler, 0) != 0) {
-        posix_fd::close_ignoring_errors(fds[0]);
-        posix_fd::close_ignoring_errors(fds[1]);
-        g_shutdown_pipe_read = -1;
-        g_shutdown_pipe_write = -1;
-        return false;
-    }
-    return true;
-}
-
-void wait_for_shutdown_signal() {
-    struct pollfd pfd;
-    pfd.fd = g_shutdown_pipe_read;
-    pfd.events = POLLIN;
-    pfd.revents = 0;
-    if (!g_shutdown_requested) {
-        (void)posix_eintr::poll_forever_until(&pfd, 1, []() { return g_shutdown_requested != 0; });
-    }
-}
-
-void wake_shutdown_waiter() {
-    shutdown_signal_handler(0);
-}
-
-} // namespace
-#else
-namespace {
-
-void wait_for_shutdown_signal() {
-    if (!console_shutdown_detail::wait())
-        log_message(
-            LOG_ERROR,
-            "server",
-            "waiting for console shutdown failed: Win32 error " + std::to_string(GetLastError())
-        );
-}
-
-void wake_shutdown_waiter() {
-    console_shutdown_detail::wake();
-}
-
-} // namespace
-
-#endif
+#include "runtime/shutdown_wait.h"
 
 static void write_test_bound_addr_file(const DaemonConfig& config, unsigned short bound_port) {
     if (config.test_bound_addr_file.empty()) {
@@ -118,17 +30,11 @@ static void write_test_bound_addr_file(const DaemonConfig& config, unsigned shor
 }
 
 int run_server(const DaemonConfig& config) {
-#ifdef _WIN32
-    // A terminating console callback may return only after every runtime
-    // resource below has been destroyed, including Winsock and the state lock.
-    console_shutdown_detail::Registration shutdown_registration;
-#endif
+    ShutdownWait shutdown;
     StateLock state_lock(daemon_state_dir(config));
     NetworkSession network;
-#ifndef _WIN32
-    if (!install_shutdown_signal_handlers())
+    if (!shutdown.install_signal_handlers())
         throw std::runtime_error("failed to install shutdown signal handlers");
-#endif
 
     ReactorServer server(config);
     std::string start_error;
@@ -161,19 +67,19 @@ int run_server(const DaemonConfig& config) {
         .quoted_field("daemon_instance_id", server.metadata().daemon_instance_id);
     log_message(LOG_INFO, "server", message.str());
 
-    std::thread shutdown_thread([&server]() {
-        wait_for_shutdown_signal();
+    std::thread shutdown_thread([&server, &shutdown]() {
+        shutdown.wait();
         server.request_stop();
     });
 
     try {
         server.run();
     } catch (...) {
-        wake_shutdown_waiter();
+        shutdown.wake();
         shutdown_thread.join();
         throw;
     }
-    wake_shutdown_waiter();
+    shutdown.wake();
     shutdown_thread.join();
 
     log_message(LOG_INFO, "server", "shutdown complete");

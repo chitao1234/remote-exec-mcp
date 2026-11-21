@@ -3,13 +3,6 @@
 #include <cstddef>
 #include <string>
 
-#ifdef _WIN32
-#include "platform/win32_socket_compat.h"
-#else
-#include <sys/socket.h>
-#include <sys/types.h>
-#endif
-
 #include "core/config.h"
 #include "platform/socket.h"
 

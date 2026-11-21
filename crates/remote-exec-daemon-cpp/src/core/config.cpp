@@ -13,6 +13,7 @@
 #include "core/state_lock.h"
 #include "core/stdio_retry.h"
 #include "core/text_utils.h"
+#include "core/uuid.h"
 #include "platform/host_path.h"
 #include "platform/path_utils.h"
 #include "platform/scoped_file.h"

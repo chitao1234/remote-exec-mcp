@@ -1,7 +1,6 @@
 #include "runtime/reactor_server.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
@@ -26,9 +25,7 @@
 #include "runtime/route_context.h"
 #include "tls/tls_connection_transport.h"
 
-#ifdef _WIN32
-#include "platform/win32_socket_compat.h"
-#else
+#ifndef _WIN32
 #include <netinet/in.h>
 #endif
 
@@ -80,14 +77,6 @@ bool split_host_port(const std::string& address, std::string* host, std::string*
     *host = host_value;
     *service = service_value;
     return true;
-}
-
-bool connect_in_progress_error(int error) {
-#ifdef _WIN32
-    return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS;
-#else
-    return error == EINPROGRESS || error == EWOULDBLOCK || error == EAGAIN;
-#endif
 }
 
 std::string make_instance_id() {
@@ -316,7 +305,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 on_connected();
                 return;
             }
-            if (!connect_in_progress_error(last_socket_error())) {
+            if (!reactor_connect_in_progress_error(last_socket_error())) {
                 address_failure = socket_error_message("reverse broker TCP connect");
                 socket.reset();
                 continue;
@@ -1094,15 +1083,9 @@ void ReactorServer::accept_ready() {
             if (would_block_error(error)) {
                 return;
             }
-#ifdef _WIN32
-            if (error == WSAECONNABORTED) {
+            if (accept_connection_aborted_error(error)) {
                 continue;
             }
-#else
-            if (error == ECONNABORTED) {
-                continue;
-            }
-#endif
             log_message(LOG_WARN, "server", socket_error_message("accept", error));
             return;
         }

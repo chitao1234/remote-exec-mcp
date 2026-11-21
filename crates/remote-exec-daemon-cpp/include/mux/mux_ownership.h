@@ -7,7 +7,7 @@
 #include <map>
 #include <string>
 
-#include "core/state_lock.h"
+#include "core/uuid.h"
 #include "platform/basic_mutex.h"
 
 // The lifetime of one principal's retained resources, shared across reconnects.

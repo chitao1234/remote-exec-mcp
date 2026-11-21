@@ -82,13 +82,22 @@ async fn attachment_replay_failure_does_not_stop_a_running_native_root() {
     let output = session.output_handle();
     let mut changes = output.subscribe();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while output.state().total_bytes == 0 {
+        // The test harness can emit a banner before the fixture starts.
+        // Wait for the fixture's last write before truncating the replay.
+        loop {
+            let replay = output.read(0, 1024).await.unwrap();
+            if replay
+                .text
+                .split_once("fixture-child:")
+                .is_some_and(|(_, line)| line.contains('\n'))
+            {
+                break;
+            }
             changes.changed().await.unwrap();
         }
     })
     .await
     .unwrap();
-    output.read(0, 1024).await.unwrap(); // Join the replay's accepted write.
     std::fs::OpenOptions::new()
         .write(true)
         .open(output.replay_path().unwrap())
