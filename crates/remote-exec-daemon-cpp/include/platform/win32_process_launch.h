@@ -30,6 +30,7 @@ inline NativeString explicit_exec_application(const std::string& shell) {
     const bool path_like = shell.find_first_of("/\\:") != std::string::npos;
     const auto name = native_from_utf8(shell, "exec shell resolution");
     std::vector<NativeChar> buffer(MAX_PATH);
+    NativeChar* file_part = nullptr;
     if (!path_like) {
         const auto extension = native_from_ascii(".exe");
         for (;;) {
@@ -43,7 +44,7 @@ inline NativeString explicit_exec_application(const std::string& shell) {
                 extension.c_str(),
                 static_cast<DWORD>(buffer.size()),
                 buffer.data(),
-                nullptr
+                &file_part
             );
             if (!length) {
                 const DWORD error = GetLastError();
@@ -66,7 +67,7 @@ inline NativeString explicit_exec_application(const std::string& shell) {
             executable.c_str(),
             static_cast<DWORD>(buffer.size()),
             buffer.data(),
-            nullptr
+            &file_part
         );
         if (!length) {
             const DWORD error = GetLastError();
