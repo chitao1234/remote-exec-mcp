@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -636,19 +637,20 @@ private:
 inline path unique_test_root(const std::string& name) {
     static std::atomic<unsigned long> sequence(0UL);
     const path temporary = temp_directory_path();
-#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_WINDOWS_NT31)
-    (void)name;
+#ifdef _WIN32
     const unsigned long process = current_process_id();
     for (unsigned long attempt = 0U; attempt < 4096U; ++attempt) {
         const unsigned long serial = sequence.fetch_add(1UL, std::memory_order_relaxed);
+        std::uint32_t hash = 2166136261U;
+        const auto mix = [&hash](unsigned char value) { hash = (hash ^ value) * 16777619U; };
+        for (const unsigned char value : name)
+            mix(value);
+        for (unsigned shift = 0U; shift < sizeof(process) * 8U; shift += 8U)
+            mix(static_cast<unsigned char>(process >> shift));
+        for (unsigned shift = 0U; shift < sizeof(serial) * 8U; shift += 8U)
+            mix(static_cast<unsigned char>(serial >> shift));
         char component[9];
-        std::snprintf(
-            component,
-            sizeof(component),
-            "T%04lX%03lX",
-            (process ^ (process >> 16U)) & 0xffffUL,
-            serial & 0xfffUL
-        );
+        std::snprintf(component, sizeof(component), "T%07lX", hash & 0x0fffffffUL);
         const path candidate = temporary / component;
         const remote_exec_win32::NativeString native = native_from_utf8(candidate.string());
         if (remote_exec_win32::create_directory_native(native.c_str())) {
@@ -658,7 +660,7 @@ inline path unique_test_root(const std::string& name) {
             throw_last_error(remote_exec_win32::native_api_name("CreateDirectory"), candidate);
         }
     }
-    throw std::runtime_error("unable to allocate a short unique NT31 test directory");
+    throw std::runtime_error("unable to allocate a unique short test directory");
 #else
     const std::string prefix = name + "-" + std::to_string(current_process_id()) + "-";
     // Claim the directory atomically. PIDs can be reused between test runs,
