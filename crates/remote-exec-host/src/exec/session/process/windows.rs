@@ -1,9 +1,44 @@
-use std::os::windows::io::OwnedHandle;
+use std::os::windows::io::{AsHandle, BorrowedHandle, OwnedHandle};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use super::super::output_pump::SessionExit;
 use super::super::reader::native_wait::NativeWait;
 use super::{ExitResult, SessionChild, SessionProcess, wait_error};
+
+impl SessionChild {
+    fn with_process_handle<T>(
+        &self,
+        work: impl FnOnce(BorrowedHandle<'_>) -> T,
+    ) -> anyhow::Result<T> {
+        Ok(match self {
+            Self::Pipe(child) => work(child.as_handle()),
+            Self::Pty(pty) => {
+                let raw = pty
+                    .child
+                    .as_raw_handle()
+                    .ok_or_else(|| anyhow::anyhow!("PTY process handle unavailable"))?;
+                work(unsafe { BorrowedHandle::borrow_raw(raw) })
+            }
+            #[cfg(feature = "winpty")]
+            Self::Winpty(pty) => return pty.with_process_handle(work),
+        })
+    }
+
+    fn duplicate_process_handle(&self) -> anyhow::Result<OwnedHandle> {
+        match self {
+            Self::Pipe(child) => Ok(child.as_handle().try_clone_to_owned()?),
+            Self::Pty(pty) => {
+                let handle = pty
+                    .child
+                    .as_raw_handle()
+                    .ok_or_else(|| anyhow::anyhow!("PTY does not expose its process handle"))?;
+                Ok(unsafe { BorrowedHandle::borrow_raw(handle) }.try_clone_to_owned()?)
+            }
+            #[cfg(feature = "winpty")]
+            Self::Winpty(pty) => pty.duplicate_process_handle(),
+        }
+    }
+}
 
 pub(super) struct ProcessState {
     wait: StdMutex<Option<NativeWait>>,
@@ -253,13 +288,12 @@ impl LaunchGuard {
 impl Drop for LaunchGuard {
     fn drop(&mut self) {
         if let Some(handle) = self.handle.take() {
-            use std::os::windows::io::AsHandle;
             stop_failed_windows_launch(handle.as_handle());
         }
     }
 }
 
-fn stop_failed_windows_launch(handle: std::os::windows::io::BorrowedHandle<'_>) {
+fn stop_failed_windows_launch(handle: BorrowedHandle<'_>) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
     use windows_sys::Win32::System::Threading::{

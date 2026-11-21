@@ -4,6 +4,15 @@ use std::time::Duration;
 use super::super::output_pump::SessionExit;
 use super::{ExitResult, SessionChild, SessionProcess, wait_error};
 
+impl SessionChild {
+    fn process_id(&self) -> Option<u32> {
+        match self {
+            SessionChild::Pty(pty) => pty.child.process_id(),
+            SessionChild::Pipe(child) => Some(child.id()),
+        }
+    }
+}
+
 pub(super) struct ProcessState {
     pid: nix::unistd::Pid,
     changes: StdMutex<Option<tokio::signal::unix::Signal>>,
