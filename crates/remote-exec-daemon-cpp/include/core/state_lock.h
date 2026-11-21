@@ -15,10 +15,12 @@ public:
     StateLock& operator=(const StateLock&) = delete;
 
 private:
+    void acquire(const std::string& state_dir, const std::string& path);
+
 #ifdef _WIN32
-    void* handle_;
+    void* handle_ = nullptr;
 #else
-    int fd_;
+    int fd_ = -1;
 #endif
 };
 
@@ -33,9 +35,9 @@ public:
 
 private:
 #ifdef _WIN32
-    void* handle_;
+    void* handle_ = nullptr;
 #else
-    int fd_;
+    int fd_ = -1;
 #endif
 };
 
