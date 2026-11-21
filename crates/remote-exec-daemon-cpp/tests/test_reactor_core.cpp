@@ -356,7 +356,13 @@ void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
                     size - offset,
                     0
                 );
-                TEST_ASSERT(count > 0);
+                if (count <= 0)
+                    TEST_FAIL_MESSAGE(
+                        "reverse bootstrap attempt " + std::to_string(attempt)
+                        + " registration read at " + std::to_string(offset) + "/"
+                        + std::to_string(size) + ": "
+                        + (count == 0 ? "unexpected EOF" : socket_error_message("recv"))
+                    );
                 offset += static_cast<std::size_t>(count);
             }
             return bytes;
@@ -643,7 +649,9 @@ void test_event_loop() {
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
-    if (argc == 2 && std::string(argv[1]) == "--exec-cancel-worker")
+    if ((argc == 2 && std::string(argv[1]) == "--exec-cancel-worker")
+        || (argc == 3 && std::string(argv[1]) == "/C"
+            && std::string(argv[2]) == "--exec-cancel-worker"))
         return run_windows_output_cancel_worker();
     if (argc == 2 && std::string(argv[1]) == "--exec-cancel") {
         test_windows_output_reader_cancel();
@@ -657,6 +665,10 @@ int main(int argc, char** argv) {
     }
 #endif
     NetworkSession network;
+    if (argc == 2 && std::string(argv[1]) == "--reverse-bootstrap") {
+        test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
+        return 0;
+    }
     const bool network_only = argc == 2 && std::string(argv[1]) == "--network";
     if (argc != 1 && !network_only)
         return 2;

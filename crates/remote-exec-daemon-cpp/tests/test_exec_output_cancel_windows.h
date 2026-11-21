@@ -116,11 +116,13 @@ inline void test_windows_output_reader_cancel() {
         const auto workdir = root / std::to_string(variant);
         test_fs::create_directories(workdir);
         set_windows_missing_pipe_eof_for_test(variant == 1U);
+        // Own the sleeping writer itself. A shell-launched grandchild would
+        // make this I/O cancellation test depend on Toolhelp tree discovery,
+        // which is unavailable on NT 3.x and NT 4.
         const auto process = ProcessSession::launch(
-            test_commands::quote_shell_path(test_commands::executable_path())
-                + " --exec-cancel-worker",
+            "--exec-cancel-worker",
             workdir.string(),
-            platform::resolve_default_shell(""),
+            test_commands::executable_path().string(),
             "",
             false,
             tty,
