@@ -90,6 +90,9 @@ public:
     const std::string& path() const { return output_path_; }
     void mark_discard();
     bool discard_files(std::string* failure = nullptr);
+#ifdef REMOTE_EXEC_CPP_TESTING
+    void fail_next_trim_for_testing();
+#endif
 
 private:
     void changed_locked();
@@ -131,4 +134,7 @@ private:
     bool retention_active_;
     std::uint64_t retention_floor_;
     std::atomic<bool> discard_;
+#ifdef REMOTE_EXEC_CPP_TESTING
+    bool fail_next_trim_for_testing_ = false;
+#endif
 };

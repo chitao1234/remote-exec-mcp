@@ -215,10 +215,23 @@ bool ExecReplayLog::append_memory_locked(std::string text) {
 
 bool ExecReplayLog::trim_to(std::uint64_t through_offset) {
     BasicLockGuard lock(mutex_);
+#ifdef REMOTE_EXEC_CPP_TESTING
+    if (fail_next_trim_for_testing_) {
+        fail_next_trim_for_testing_ = false;
+        return false;
+    }
+#endif
     if (retention_active_)
         through_offset = std::min(through_offset, retention_floor_);
     return trim_to_locked(through_offset);
 }
+
+#ifdef REMOTE_EXEC_CPP_TESTING
+void ExecReplayLog::fail_next_trim_for_testing() {
+    BasicLockGuard lock(mutex_);
+    fail_next_trim_for_testing_ = true;
+}
+#endif
 
 bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset) {
     const std::uint64_t target = std::min(through_offset, total_bytes_.load());

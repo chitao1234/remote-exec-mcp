@@ -2589,6 +2589,160 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(quick_output.exit_code == 7);
     TEST_ASSERT(quick_output.output.find("mux-exec-ok") != std::string::npos);
 
+    const std::string progress_text(131072U, '0');
+    remote_exec::wire::ExecStartRequest progress_request;
+    progress_request.cmd = "printf '%0131072d' 0; exec sleep 30";
+    progress_request.tty = false;
+    const auto progress_session =
+        exec_control(client, client_fd, MessageKind::ExecOpen, progress_request);
+    const auto progress_output = exec.find_output(progress_session.daemon_session_id);
+    TEST_ASSERT(progress_output);
+    const std::uint64_t output_deadline = platform::monotonic_ms() + 3000U;
+    while (progress_output->total_bytes() != progress_text.size()
+           && platform::monotonic_ms() < output_deadline)
+        platform::sleep_ms(1UL);
+    TEST_ASSERT(progress_output->total_bytes() == progress_text.size());
+    TEST_ASSERT(!progress_output->terminal());
+
+    const auto progress_stream = started_exec_streams.at(progress_session.daemon_session_id);
+    started_exec_streams.erase(progress_session.daemon_session_id);
+    MessageKind progress_kind = MessageKind::Error;
+    std::vector<std::uint8_t> progress_body;
+    TEST_ASSERT(read_one(client, client_fd, progress_stream, &progress_kind, &progress_body));
+    TEST_ASSERT(progress_kind == MessageKind::ReplayInfo);
+    TEST_ASSERT(read_one(client, client_fd, progress_stream, &progress_kind, &progress_body));
+    TEST_ASSERT(progress_kind == MessageKind::ExecOutputChunk);
+    remote_exec::wire::ExecOutputChunk initial_chunk;
+    std::string progress_error;
+    TEST_ASSERT(
+        remote_exec::wire::decode(
+            test_wire_fixture::json(progress_kind, progress_body),
+            &initial_chunk,
+            &progress_error
+        )
+    );
+    TEST_ASSERT(initial_chunk.text == progress_text);
+
+    const auto send_progress = [&](std::uint64_t through_offset) {
+        remote_exec::wire::ExecProgress progress;
+        progress.through_offset = through_offset;
+        send_fixture(
+            client,
+            client_fd,
+            progress_stream,
+            MessageKind::ExecProgress,
+            remote_exec::wire::encode(progress).dump()
+        );
+    };
+    const auto wait_for_earliest = [&](std::uint64_t expected) {
+        const std::uint64_t deadline = platform::monotonic_ms() + 3000U;
+        while (progress_output->earliest_offset() < expected && platform::monotonic_ms() < deadline)
+            platform::sleep_ms(1UL);
+        TEST_ASSERT(progress_output->earliest_offset() == expected);
+    };
+
+    send_progress(2048U);
+    native_ping(client, client_fd, 501U);
+    wait_for_earliest(2048U);
+    const auto after_first_trim = progress_output->read(0U, 64U);
+    TEST_ASSERT(after_first_trim.from_offset == 2048U);
+    TEST_ASSERT(after_first_trim.bytes == std::string(64U, '0'));
+
+    {
+        PoolGate blocked(pool, 1U);
+        send_progress(4096U);
+        send_progress(8192U);
+        send_progress(6144U);
+        native_ping(client, client_fd, 502U);
+        TEST_ASSERT(progress_output->earliest_offset() == 2048U);
+        blocked.release();
+        wait_for_earliest(8192U);
+    }
+    const auto after_coalesced_trim = progress_output->read(0U, 64U);
+    TEST_ASSERT(after_coalesced_trim.from_offset == 8192U);
+    TEST_ASSERT(after_coalesced_trim.bytes == std::string(64U, '0'));
+
+    progress_output->fail_next_trim_for_testing();
+    send_progress(10240U);
+    native_ping(client, client_fd, 503U);
+    const auto trim_barrier = std::make_shared<std::promise<void>>();
+    auto trim_attempted = trim_barrier->get_future();
+    progress_output->enqueue_io(
+        []() {},
+        [trim_barrier](std::exception_ptr failure) {
+            TEST_ASSERT(!failure);
+            trim_barrier->set_value();
+        }
+    );
+    TEST_ASSERT(trim_attempted.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(progress_output->earliest_offset() == 8192U);
+
+    send_progress(10240U);
+    native_ping(client, client_fd, 504U);
+    wait_for_earliest(10240U);
+    const auto after_recovered_trim = progress_output->read(0U, 64U);
+    TEST_ASSERT(after_recovered_trim.from_offset == 10240U);
+    TEST_ASSERT(after_recovered_trim.bytes == std::string(64U, '0'));
+
+    std::uint32_t invalid_progress_stream = 0U;
+    TEST_ASSERT(client.open_stream(&invalid_progress_stream));
+    pump(client, client_fd);
+    remote_exec::wire::ExecResume progress_resume;
+    progress_resume.daemon_session_id = progress_session.daemon_session_id;
+    progress_resume.from_offset = 10240U;
+    send_fixture(
+        client,
+        client_fd,
+        invalid_progress_stream,
+        MessageKind::ExecOpen,
+        remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(progress_resume)).dump()
+    );
+    TEST_ASSERT(
+        read_one(client, client_fd, invalid_progress_stream, &progress_kind, &progress_body)
+    );
+    TEST_ASSERT(progress_kind == MessageKind::ExecOpened);
+    remote_exec::wire::ExecProgress invalid_progress;
+    invalid_progress.through_offset = progress_output->total_bytes() + 1U;
+    send_fixture(
+        client,
+        client_fd,
+        invalid_progress_stream,
+        MessageKind::ExecProgress,
+        remote_exec::wire::encode(invalid_progress).dump()
+    );
+    Event invalid_progress_reset;
+    TEST_ASSERT(wait_event(
+        client,
+        client_fd,
+        EventType::StreamReset,
+        invalid_progress_stream,
+        3000U,
+        &invalid_progress_reset
+    ));
+    native_ping(client, client_fd, 505U);
+    TEST_ASSERT(exec.find_output(progress_session.daemon_session_id));
+
+    remote_exec::wire::ExecStop stop_progress;
+    stop_progress.cause = remote_exec::wire::ExecCloseCause::Stopped;
+    stop_progress.daemon_session_id = progress_session.daemon_session_id;
+    std::uint32_t stop_progress_stream = 0U;
+    TEST_ASSERT(client.open_stream(&stop_progress_stream));
+    send_fixture(
+        client,
+        client_fd,
+        stop_progress_stream,
+        MessageKind::ExecStop,
+        remote_exec::wire::encode(stop_progress).dump()
+    );
+    TEST_ASSERT(read_one(client, client_fd, stop_progress_stream, &progress_kind, &progress_body));
+    TEST_ASSERT(progress_kind == MessageKind::ExecStopped);
+    const CollectedExec remaining_progress_output =
+        collect_exec(client, client_fd, progress_session.daemon_session_id);
+    TEST_ASSERT(remaining_progress_output.output.size() == progress_text.size() - 10240U);
+    TEST_ASSERT(
+        remaining_progress_output.output == std::string(progress_text.size() - 10240U, '0')
+    );
+
     // Release must cover the exact final offset. A mismatched request cannot
     // retire replay or free source capacity.
     remote_exec::wire::ExecStartRequest terminal_request;
