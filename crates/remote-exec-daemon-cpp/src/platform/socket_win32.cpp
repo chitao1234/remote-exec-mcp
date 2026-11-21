@@ -376,6 +376,14 @@ bool connect_in_progress_socket_error(int error) {
     return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS;
 }
 
+bool reactor_connect_in_progress_error(int error) {
+    return connect_in_progress_socket_error(error);
+}
+
+bool accept_connection_aborted_error(int error) {
+    return error == WSAECONNABORTED;
+}
+
 NetworkSession::NetworkSession() {
     WSADATA wsa_data;
     if (remote_exec_win32::start_winsock(&wsa_data) != 0) {

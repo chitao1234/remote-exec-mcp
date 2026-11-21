@@ -89,6 +89,25 @@ void test_socket_capacity_and_thread_configuration() {
     TEST_ASSERT(server.shard_count() == 2U);
 }
 
+void test_native_connect_and_accept_classification() {
+#ifdef _WIN32
+    TEST_ASSERT(reactor_connect_in_progress_error(WSAEINPROGRESS));
+    TEST_ASSERT(reactor_connect_in_progress_error(WSAEWOULDBLOCK));
+    TEST_ASSERT(!reactor_connect_in_progress_error(WSAECONNREFUSED));
+    TEST_ASSERT(accept_connection_aborted_error(WSAECONNABORTED));
+    TEST_ASSERT(!accept_connection_aborted_error(WSAECONNRESET));
+#else
+    TEST_ASSERT(reactor_connect_in_progress_error(EINPROGRESS));
+    TEST_ASSERT(reactor_connect_in_progress_error(EAGAIN));
+    TEST_ASSERT(reactor_connect_in_progress_error(EWOULDBLOCK));
+    TEST_ASSERT(!reactor_connect_in_progress_error(EINTR));
+    TEST_ASSERT(connect_in_progress_socket_error(EINTR));
+    TEST_ASSERT(!connect_in_progress_socket_error(EAGAIN));
+    TEST_ASSERT(accept_connection_aborted_error(ECONNABORTED));
+    TEST_ASSERT(!accept_connection_aborted_error(ECONNRESET));
+#endif
+}
+
 void test_explicit_connect_error_preserves_the_socket_result() {
 #ifdef _WIN32
     const int refused = WSAECONNREFUSED, timed_out = WSAETIMEDOUT;
@@ -621,6 +640,7 @@ int main(int argc, char** argv) {
         return 2;
     test_reconnect_diagnostic_episodes_and_candidate_isolation();
     test_socket_capacity_and_thread_configuration();
+    test_native_connect_and_accept_classification();
     test_explicit_connect_error_preserves_the_socket_result();
     test_event_loop_observes_failed_nonblocking_connect();
     test_socket_stream_preserves_its_first_native_failure();

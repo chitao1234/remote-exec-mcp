@@ -73,7 +73,11 @@ bool would_block_error(int error);
 bool peer_disconnected_send_error(int error);
 bool receive_timeout_error(int error);
 bool udp_peer_unreachable_receive_error(int error);
+// Forwarding waits synchronously for a pending connect. The reactor instead
+// registers writability interest for the errors its nonblocking connect reports.
 bool connect_in_progress_socket_error(int error);
+bool reactor_connect_in_progress_error(int error);
+bool accept_connection_aborted_error(int error);
 std::size_t bounded_socket_io_size(std::size_t remaining);
 int recv_bounded(SOCKET client, char* data, std::size_t remaining, int flags);
 int send_bounded(SOCKET client, const char* data, std::size_t remaining, int flags);

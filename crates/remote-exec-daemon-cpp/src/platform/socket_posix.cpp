@@ -211,6 +211,14 @@ bool connect_in_progress_socket_error(int error) {
     return error == EINPROGRESS || error == EINTR;
 }
 
+bool reactor_connect_in_progress_error(int error) {
+    return error == EINPROGRESS || would_block_error(error);
+}
+
+bool accept_connection_aborted_error(int error) {
+    return error == ECONNABORTED;
+}
+
 NetworkSession::NetworkSession() {
     if (posix_signal::ignore_signal(SIGPIPE) != 0) {
         throw std::runtime_error(socket_error_message_from_code("sigaction(SIGPIPE)", errno));
