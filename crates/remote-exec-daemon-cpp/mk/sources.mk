@@ -49,13 +49,16 @@ IMAGE_SRCS = $(SOURCE_PREFIX)src/image/image_ops.cpp
 
 CONFIG_SRCS = $(SOURCE_PREFIX)src/core/config.cpp
 
-STATE_LOCK_COMMON_SRCS = $(SOURCE_PREFIX)src/core/state_lock.cpp
+STATE_LOCK_COMMON_SRCS = \
+	$(SOURCE_PREFIX)src/core/state_lock.cpp \
+	$(SOURCE_PREFIX)src/core/uuid.cpp
 STATE_LOCK_POSIX_SRCS = \
 	$(STATE_LOCK_COMMON_SRCS) \
 	$(SOURCE_PREFIX)src/core/state_lock_posix.cpp
 STATE_LOCK_WINDOWS_SRCS = \
 	$(STATE_LOCK_COMMON_SRCS) \
-	$(SOURCE_PREFIX)src/core/state_lock_win32.cpp
+	$(SOURCE_PREFIX)src/core/state_lock_win32.cpp \
+	$(SOURCE_PREFIX)src/core/uuid_win32.cpp
 
 LOGGING_SRCS = $(SOURCE_PREFIX)src/core/logging.cpp
 

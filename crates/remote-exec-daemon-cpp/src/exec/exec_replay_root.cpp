@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include "core/state_lock.h"
+#include "core/uuid.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
 
