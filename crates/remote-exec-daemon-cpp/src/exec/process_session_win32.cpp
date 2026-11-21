@@ -35,6 +35,7 @@
 #include "platform/win32_dynamic.h"
 #include "platform/win32_error.h"
 #include "platform/win32_native_string.h"
+#include "platform/win32_output_finish.h"
 #include "platform/win32_pipe_reader.h"
 #include "platform/win32_process_launch.h"
 #include "platform/win32_process_tree.h"
@@ -964,20 +965,21 @@ public:
           output_filter_(WINPTY_OUTPUT_DEBOUNCE_MS, WINPTY_OUTPUT_MAX_HOLD_MS) {}
 
     ~WinptyProcessSession() override { close_io(); }
-    void finish_output() override {
+    OutputFinish finish_output() override {
         {
             BasicLockGuard lock(stop_mutex_);
             if (!winpty_.valid())
-                return;
+                return OutputFinish::CancelReader;
             WinptyErrorHandle error;
             if (!winpty_finish_output(winpty_.get(), error.out_ptr()))
                 throw std::runtime_error(winpty_error_message("winpty_finish_output", &error));
         }
+        // The ack confirms the final scrape, not consumption of the pipe.
         // Its final scrape drains through the concurrent reader before EOF.
         // Never hold the control lock while waiting: abandonment can interrupt
         // a backpressured agent by closing its control connection.
-        if (WaitForSingleObject(agent_handle_.get(), INFINITE) != WAIT_OBJECT_0)
-            throw std::runtime_error(last_error_message("WaitForSingleObject(winpty agent)"));
+        wait_for_windows_output_agent(agent_handle_.get());
+        return OutputFinish::DrainToEof;
     }
     void close_io() override {
         output_reader_.finish(stdout_read_.get());

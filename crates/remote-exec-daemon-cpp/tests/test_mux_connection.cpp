@@ -4198,6 +4198,9 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 #endif
 #include "test_exec_input_stream.h"
 #include "test_exec_start_ownership.h"
+#ifdef _WIN32
+#include "test_exec_output_finish_windows.h"
+#endif
 #include "test_file_limits.h"
 #include "test_file_write_stream.h"
 #include "test_forward_backpressure.h"
@@ -4217,6 +4220,12 @@ int main(int argc, char** argv) {
         return fixture_exit;
 #endif
     NetworkSession network;
+#ifdef _WIN32
+    if (argc == 2 && std::string(argv[1]) == "--exec-output-finish") {
+        test_exec_output_finish_windows::run();
+        return 0;
+    }
+#endif
     if (argc == 2 && std::string(argv[1]) == "--forward-errors") {
         forward_error_test::run();
         return 0;
@@ -4296,6 +4305,9 @@ int main(int argc, char** argv) {
     test_transfer_writer_terminal_ownership();
     test_transfer_roundtrip_over_mux();
     test_exec_start_payload_ownership();
+#ifdef _WIN32
+    test_exec_output_finish_windows::run();
+#endif
     test_exec_native_lifecycle_over_mux();
     test_finite_exec_input_over_mux();
 #ifndef _WIN32

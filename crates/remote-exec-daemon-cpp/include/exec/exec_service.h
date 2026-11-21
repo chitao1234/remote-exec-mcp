@@ -28,6 +28,7 @@ using ExecOwner = std::shared_ptr<MuxBrokerOwner>;
 struct ExecControlWork;
 struct ExecStartWork;
 struct ProcessExitResult;
+class ProcessSession;
 struct ExecRequestInterest {
     std::atomic<bool> cancelled{false};
     std::function<void()> wake;
@@ -130,6 +131,7 @@ public:
     std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
 #ifdef REMOTE_EXEC_CPP_TESTING
     std::function<void(const std::shared_ptr<ExecReplayLog>&)> spawned_for_testing;
+    std::function<std::unique_ptr<ProcessSession>()> process_for_testing;
     // Call on the session loop, after the real exit waiter publishes its result.
     bool process_exited_for_testing(const std::string& id) const;
     // Call on the session loop. Only waiting preparations are observable;

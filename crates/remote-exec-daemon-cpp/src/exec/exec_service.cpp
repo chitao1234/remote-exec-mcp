@@ -646,15 +646,20 @@ std::shared_ptr<ExecLaunch> ExecService::spawn_session(ExecStartRequestSpec spec
     const auto launch = std::make_shared<ExecLaunch>();
     const auto session = launch->session;
     session->id = make_session_id();
-    session->process = ProcessSession::launch(
-        spec.cmd,
-        spec.workdir,
-        spec.shell,
-        spec.windows_posix_root,
-        spec.login_requested,
-        spec.tty_requested,
-        stdin_write_timeout_ms_
-    );
+#ifdef REMOTE_EXEC_CPP_TESTING
+    if (process_for_testing)
+        session->process = process_for_testing();
+    else
+#endif
+        session->process = ProcessSession::launch(
+            spec.cmd,
+            spec.workdir,
+            spec.shell,
+            spec.windows_posix_root,
+            spec.login_requested,
+            spec.tty_requested,
+            stdin_write_timeout_ms_
+        );
     // A successfully spawned child remains launch-owned until replay/setup
     // installs it in the source registry.
     std::string().swap(spec.cmd);
@@ -1314,14 +1319,17 @@ void ExecService::finish_output(const std::shared_ptr<ExecSession>& session) {
     // accepting its final output while this owned finish work runs.
     const auto reader = session->reader;
     work->worker = std::thread([this, session, work, reader]() {
+        OutputFinish finish = OutputFinish::CancelReader;
         try {
-            session->process->finish_output();
+            finish = session->process->finish_output();
         } catch (...) {
             work->failure = std::current_exception();
         }
-        if (reader)
-            reader->request_finish();
-        session->process->cancel_output();
+        if (finish == OutputFinish::CancelReader) {
+            if (reader)
+                reader->request_finish();
+            session->process->cancel_output();
+        }
         session_loop_->post([this, session, work]() {
             if (work->worker.joinable())
                 work->worker.join();

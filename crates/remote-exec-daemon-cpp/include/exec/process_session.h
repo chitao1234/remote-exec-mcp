@@ -29,6 +29,8 @@ struct ProcessExitResult {
     std::string failure;
 };
 
+enum class OutputFinish { CancelReader, DrainToEof };
+
 class ProcessSession {
 public:
     virtual ~ProcessSession() {}
@@ -65,7 +67,10 @@ public:
     }
     // Normal root-exit drain ends capture, without terminating descendants.
     virtual unsigned long post_exit_drain_ms() const { return 3000UL; }
-    virtual void finish_output() {}
+    // A backend which confirms its final flush closes its output writer and
+    // lets the existing reader consume every remaining byte through real EOF.
+    // Ordinary inherited pipes instead stop at the caller's drain deadline.
+    virtual OutputFinish finish_output() { return OutputFinish::CancelReader; }
     // Only called after physical readers and control work have ended.
     virtual void close_io() { cancel_output(); }
     virtual void terminate() = 0;
