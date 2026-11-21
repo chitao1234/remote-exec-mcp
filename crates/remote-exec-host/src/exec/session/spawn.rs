@@ -1,34 +1,34 @@
 use anyhow::Context;
 #[cfg(not(windows))]
 use std::io::Read;
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
 #[cfg(not(any(unix, windows)))]
 use std::sync::Mutex as StdMutex;
 
-#[cfg(not(windows))]
-use portable_pty::PtySystem;
-use portable_pty::{CommandBuilder, NativePtySystem};
+use portable_pty::CommandBuilder;
 use tokio::sync::mpsc::{Sender, channel};
 
 use crate::config::{ProcessEnvironment, WindowsPtyBackendOverride};
 use crate::exec::replay_log::ReplayLog;
 use crate::exec::replay_root::ReplayRoot;
 
-use super::capability::default_pty_size;
-#[cfg(not(windows))]
-use super::capability::supports_pty;
 use super::child::{PtySession, SessionChild};
 use super::live::{LiveSession, new_live_session};
 #[cfg(windows)]
 use super::output_pump::spawn_capture_task;
 #[cfg(not(windows))]
 use super::output_pump::spawn_capture_worker;
-use super::output_pump::{CAPTURE_QUEUE_CHUNKS, CaptureResult, CaptureWorker, SessionWriter};
+use super::output_pump::{
+    CAPTURE_QUEUE_CHUNKS, CaptureResult, CaptureWorker, SessionOutput, SessionWriter,
+};
 use remote_exec_util::panic_message;
+
+#[cfg(not(windows))]
+#[path = "spawn/posix.rs"]
+mod native;
+#[cfg(windows)]
+#[path = "spawn/windows.rs"]
+mod native;
 
 #[cfg(any(unix, windows))]
 type CaptureReader = super::reader::OutputReader;
@@ -124,23 +124,13 @@ pub fn spawn_with_windows_pty_backend_override(
     replay_root: &ReplayRoot,
 ) -> anyhow::Result<LiveSession> {
     if tty {
-        #[cfg(windows)]
-        {
-            super::windows::spawn_tty_session(
-                cmd,
-                cwd,
-                windows_pty_backend_override,
-                environment,
-                replay_root,
-            )
-        }
-
-        #[cfg(not(windows))]
-        {
-            let _ = windows_pty_backend_override;
-            anyhow::ensure!(supports_pty(), "tty is not supported on this host");
-            spawn_pty(cmd, cwd, environment, replay_root)
-        }
+        native::spawn_tty_session(
+            cmd,
+            cwd,
+            windows_pty_backend_override,
+            environment,
+            replay_root,
+        )
     } else {
         spawn_pipe(cmd, cwd, environment, replay_root)
     }
@@ -209,82 +199,34 @@ pub(super) fn spawn_pty(
     replay_root: &ReplayRoot,
 ) -> anyhow::Result<LiveSession> {
     let replay = open_replay(replay_root)?;
-    #[cfg(not(windows))]
-    let pty = NativePtySystem::default().openpty(default_pty_size())?;
-    #[cfg(windows)]
-    let (reader, writer, reader_wake) = super::reader::output_pipe()?;
-    #[cfg(windows)]
-    let (input, input_writer) = super::reader::input_pipe()?;
-    #[cfg(windows)]
-    let pty = NativePtySystem::default().openpty_with_input_output(
-        default_pty_size(),
-        input,
-        reader.clone_pipe()?,
-        writer,
-    )?;
+    let (io, pty) = native::open_pty()?;
     let mut builder = CommandBuilder::new(&cmd.program);
     if let Some(argv0) = &cmd.argv0 {
         builder.arg0(argv0);
     }
-    #[cfg(windows)]
-    if let Some(raw_arg_tail) = &cmd.windows_raw_arg_tail {
-        builder.raw_arg(raw_arg_tail);
-    } else {
-        for arg in &cmd.args {
-            builder.arg(arg);
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        for arg in &cmd.args {
-            builder.arg(arg);
-        }
-    }
+    native::set_pty_args(&mut builder, cmd);
     builder.cwd(cwd);
     super::environment::apply_overlay_builder(&mut builder, environment);
 
     let child = pty.slave.spawn_command(builder)?;
     // Guard the setup between successful spawn and installation in the source.
-    let native = SessionChild::Pty(PtySession {
+    let child = SessionChild::Pty(PtySession {
         child,
         master: pty.master,
     });
-    let mut launch = super::process::LaunchGuard::new(&native)?;
-    #[cfg(not(windows))]
-    let SessionChild::Pty(pty) = &native else {
+    let mut launch = super::process::LaunchGuard::new(&child)?;
+    let SessionChild::Pty(pty) = &child else {
         unreachable!()
     };
-    #[cfg(unix)]
-    let (writer, reader, reader_wake) = {
-        use std::os::fd::{FromRawFd, OwnedFd};
-        let fd = pty
-            .master
-            .as_raw_fd()
-            .ok_or_else(|| anyhow::anyhow!("PTY does not expose its descriptor"))?;
-        let duplicate = unsafe { nix::libc::fcntl(fd, nix::libc::F_DUPFD_CLOEXEC, 0) };
-        if duplicate < 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        let owned = unsafe { OwnedFd::from_raw_fd(duplicate) };
-        let (reader, wake) = super::reader::OutputReader::from_fd(owned)?;
-        (SessionWriter::unix_pty(reader.shared_fd()), reader, wake)
-    };
-    #[cfg(windows)]
-    let writer = SessionWriter::windows_pty(input_writer);
-    #[cfg(not(any(unix, windows)))]
-    let writer = SessionWriter::pty(pty.master.take_writer()?);
-    #[cfg(not(any(unix, windows)))]
-    let reader = pty.master.try_clone_reader()?;
+    let (writer, reader, wake) = io.attach(pty.master.as_ref())?;
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
     let reader = spawn_output_reader(reader, sender)?;
 
     launch.installed(); // new_live_session takes over launch-failure responsibility.
-    let session = new_live_session(true, native, writer, receiver, replay)?;
-    session.output_handle().add_worker(reader);
-    #[cfg(any(unix, windows))]
-    session
-        .output_handle()
-        .set_reader_cancel(move || reader_wake.cancel());
+    let session = new_live_session(true, child, writer, receiver, replay)?;
+    let output = session.output_handle();
+    output.add_worker(reader);
+    install_reader_cancel(&output, wake);
     Ok(session)
 }
 
@@ -295,16 +237,7 @@ fn spawn_pipe(
     replay_root: &ReplayRoot,
 ) -> anyhow::Result<LiveSession> {
     let replay = open_replay(replay_root)?;
-    #[cfg(not(windows))]
-    let (reader, writer) = os_pipe::pipe()?;
-    #[cfg(windows)]
-    let (reader, writer, reader_wake) = super::reader::output_pipe()?;
-    #[cfg(unix)]
-    let (reader, reader_wake) = {
-        use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
-        let fd = unsafe { OwnedFd::from_raw_fd(reader.into_raw_fd()) };
-        super::reader::OutputReader::from_fd(fd)?
-    };
+    let (reader, writer, wake) = native::capture_pipe()?;
     let stderr = writer.try_clone()?;
     let mut command = Command::new(&cmd.program);
     command
@@ -312,30 +245,7 @@ fn spawn_pipe(
         .stdin(Stdio::null())
         .stdout(Stdio::from(writer))
         .stderr(Stdio::from(stderr));
-    #[cfg(windows)]
-    if let Some(raw_arg_tail) = &cmd.windows_raw_arg_tail {
-        command.raw_arg(raw_arg_tail);
-    } else {
-        command.args(&cmd.args);
-    }
-    #[cfg(not(windows))]
-    command.args(&cmd.args);
-    #[cfg(unix)]
-    if let Some(argv0) = &cmd.argv0 {
-        command.arg0(argv0);
-    }
-    super::environment::apply_overlay_std_command(&mut command, environment);
-    #[cfg(unix)]
-    unsafe {
-        command.pre_exec(|| {
-            let result = nix::libc::setpgid(0, 0);
-            if result == 0 {
-                Ok(())
-            } else {
-                Err(std::io::Error::last_os_error())
-            }
-        });
-    }
+    native::configure_pipe_command(&mut command, cmd, environment);
     let child = command.spawn()?;
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
     let session = new_live_session(
@@ -346,15 +256,18 @@ fn spawn_pipe(
         replay,
     )?;
 
-    session
-        .output_handle()
-        .add_worker(spawn_output_reader(reader, sender)?);
-    #[cfg(any(unix, windows))]
-    session
-        .output_handle()
-        .set_reader_cancel(move || reader_wake.cancel());
+    let output = session.output_handle();
+    output.add_worker(spawn_output_reader(reader, sender)?);
+    install_reader_cancel(&output, wake);
 
     Ok(session)
+}
+
+fn install_reader_cancel(output: &SessionOutput, wake: native::ReaderWake) {
+    #[cfg(any(unix, windows))]
+    output.set_reader_cancel(move || wake.cancel());
+    #[cfg(not(any(unix, windows)))]
+    let _ = (output, wake);
 }
 
 fn spawn_output_reader(
