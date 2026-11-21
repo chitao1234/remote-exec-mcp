@@ -430,7 +430,11 @@ void test_consumed_source_chunks_release_real_storage() {
                     bytes += event.data.size();
             pump(peer, sockets[1]);
         }
-        TEST_ASSERT(bytes == target);
+        if (bytes != target)
+            TEST_FAIL_MESSAGE(
+                "source storage receive expected " + std::to_string(target) + " bytes, received "
+                + std::to_string(bytes)
+            );
     };
     receive(16U * (length - 1U));
     on_loop(loop, [&]() {
@@ -4275,6 +4279,11 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--forward-errors") {
         forward_error_test::run();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--source-storage") {
+        test_consumed_source_chunks_release_real_storage();
+        test_driver_retry_budget_and_fair_pump();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--transfer-roundtrip") {
