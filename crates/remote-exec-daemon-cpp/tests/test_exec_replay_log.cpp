@@ -32,6 +32,7 @@ test_fs::path make_root(const std::string& name) {
     return root;
 }
 
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 namespace disk_layout = remote_exec::store_layouts::cpp_transcript;
 remote_exec::id_tlv::store::Record read_disk_record(
     const test_fs::path& path,
@@ -57,6 +58,7 @@ remote_exec::id_tlv::store::Record read_disk_record(
         *minor = found_minor;
     return fields;
 }
+#endif
 
 void test_window_trims_and_reads_absolute_offsets() {
     const test_fs::path root = make_root("cpp-replay-window");
@@ -335,6 +337,8 @@ bool fits_short_paths(const std::string& root, const std::string& path) {
 }
 
 void test_replay_root_cleans_other_instances() {
+    if (test_fs::current_name_profile() == test_fs::name_profile::dos83)
+        return;
     const auto root = make_root("cpp-replay-root");
     ExecReplayConfig config;
     config.dir = root.string();
@@ -431,6 +435,7 @@ void test_replay_final_owner_removes_unregistered_capture() {
     test_fs::remove_all(root);
 }
 
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_root_lock_has_a_short_name_and_one_owner() {
     const auto root = make_root("cpp-transcript-lock");
     TranscriptStore::Config config;
@@ -710,6 +715,8 @@ void test_transcript_invalid_utf8_does_not_publish_a_seal() {
 #endif
 }
 
+#endif
+
 void test_replay_changes_notify_only_on_real_progress() {
     const auto root = make_root("cpp-replay-notifications");
     ExecReplayLog log((root / "00000000.bin").string(), 1024U);
@@ -754,6 +761,7 @@ void test_discard_requires_actual_file_removal_and_can_retry() {
     TEST_ASSERT(log.discard_files());
 }
 
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_cleanup_tries_all_paths_and_retains_failed_entry() {
     const auto root = make_root("cpp-transcript-cleanup-errors");
     TranscriptStore::Config config;
@@ -961,6 +969,8 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
 }
 
 #ifndef _WIN32
+#endif
+
 void test_failed_replay_write_does_not_publish_or_read_invalid_output() {
     if (!test_fs::exists(test_fs::path("/dev/full")))
         return;
@@ -1131,11 +1141,15 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
 } // namespace
 
 int main() {
-    test_capture_acceptance_wakes_without_polling_and_completes_once();
-    test_seal_preserves_typed_failure_and_rejects_conflicts();
-    test_transcript_cleanup_tries_all_paths_and_retains_failed_entry();
-    test_owner_maintenance_failure_preserves_completed_archive_results();
-    test_rotation_temporary_failure_keeps_original_archive_retryable();
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+    if (test_fs::transcript_store_supported()) {
+        test_capture_acceptance_wakes_without_polling_and_completes_once();
+        test_seal_preserves_typed_failure_and_rejects_conflicts();
+        test_transcript_cleanup_tries_all_paths_and_retains_failed_entry();
+        test_owner_maintenance_failure_preserves_completed_archive_results();
+        test_rotation_temporary_failure_keeps_original_archive_retryable();
+    }
+#endif
 #ifndef _WIN32
     test_source_io_waits_for_pool_capacity_and_serializes_work();
     test_source_io_delivers_failures_and_continues_serial_work();
@@ -1143,12 +1157,16 @@ int main() {
     test_failed_replay_write_does_not_publish_or_read_invalid_output();
 #endif
     test_discard_requires_actual_file_removal_and_can_retry();
-    test_transcript_root_lock_has_a_short_name_and_one_owner();
-    test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
-    test_transcript_future_minor_fields_survive_reopen_checkpoint();
-    test_transcript_unknown_major_and_legacy_metadata_are_rejected();
-    test_transcript_control_characters_survive_metadata_reopen();
-    test_transcript_invalid_utf8_does_not_publish_a_seal();
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+    if (test_fs::transcript_store_supported()) {
+        test_transcript_root_lock_has_a_short_name_and_one_owner();
+        test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
+        test_transcript_future_minor_fields_survive_reopen_checkpoint();
+        test_transcript_unknown_major_and_legacy_metadata_are_rejected();
+        test_transcript_control_characters_survive_metadata_reopen();
+        test_transcript_invalid_utf8_does_not_publish_a_seal();
+    }
+#endif
     test_replay_changes_notify_only_on_real_progress();
     test_window_trims_and_reads_absolute_offsets();
     test_ack_trim_moves_the_earliest_offset();

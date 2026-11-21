@@ -241,7 +241,8 @@ static void assert_lazy_patch_lines(const fs::path& root) {
     write_text(path, std::string(PATCH_MAX_FILE_BYTES, '\n'));
     apply_patch(
         root.string(),
-        "*** Begin Patch\n*** Update File: many-lines.txt\n@@\n-\n-\n+\n*** End Patch\n"
+        "*** Begin Patch\n*** Update File: " + fs::name_string("many-lines.txt")
+            + "\n@@\n-\n-\n+\n*** End Patch\n"
     );
     const auto result = read_text(path);
     TEST_ASSERT(result.size() == PATCH_MAX_FILE_BYTES - 1U);
@@ -252,16 +253,17 @@ static void assert_lazy_patch_lines(const fs::path& root) {
     const auto context = std::string(512U * 1024U, '\n');
     apply_patch(
         root.string(),
-        "*** Begin Patch\n*** Update File: many-context-lines.txt\n@@\n" + context
-            + "+middle\n*** End Patch\n"
+        "*** Begin Patch\n*** Update File: " + fs::name_string("many-context-lines.txt") + "\n@@\n"
+            + context + "+middle\n*** End Patch\n"
     );
     TEST_ASSERT(read_text(context_path) == context + "middle\n" + context);
 
     write_text(root / "hunk-after-change.txt", "before\nold\ntail\n");
     apply_patch(
         root.string(),
-        "*** Begin Patch\n*** Update File: hunk-after-change.txt\n@@\n-old\n+first\n+second\n@@ "
-        "tail\n+inserted\n*** End Patch\n"
+        "*** Begin Patch\n*** Update File: " + fs::name_string("hunk-after-change.txt")
+            + "\n@@\n-old\n+first\n+second\n@@ "
+              "tail\n+inserted\n*** End Patch\n"
     );
     TEST_ASSERT(
         read_text(root / "hunk-after-change.txt") == "before\nfirst\nsecond\ninserted\ntail\n"
@@ -271,7 +273,8 @@ static void assert_lazy_patch_lines(const fs::path& root) {
 static void assert_borrowed_patch_control_lines(const fs::path& root) {
     const std::string long_line(1024U * 1024U, 'x');
     const auto add_patch =
-        "*** Begin Patch\n*** Add File: long-added-line.txt\n+" + long_line + "\n*** End Patch\n";
+        "*** Begin Patch\n*** Add File: " + fs::name_string("long-added-line.txt") + "\n+"
+        + long_line + "\n*** End Patch\n";
     {
         allocation_probe::Capture capture;
         apply_patch(root.string(), add_patch);
@@ -286,8 +289,8 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
     write_text(root / "long-implicit-line.txt", long_line + "\n");
     apply_patch(
         root.string(),
-        "*** Begin Patch\n*** Update File: long-implicit-line.txt\n-" + long_line
-            + "\n+replacement\n*** End Patch\n"
+        "*** Begin Patch\n*** Update File: " + fs::name_string("long-implicit-line.txt") + "\n-"
+            + long_line + "\n+replacement\n*** End Patch\n"
     );
     TEST_ASSERT(read_text(root / "long-implicit-line.txt") == "replacement\n");
 
@@ -300,14 +303,15 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
                                    "\xe3\x80\x80";
     write_text(root / "unicode-control-old.txt", "keep\nold\n");
     const auto literal = whitespace + "*** End Patch" + whitespace;
-    const auto patch = whitespace + "*** Begin Patch" + whitespace + "\n" + whitespace
-                       + "*** Environment ID:" + whitespace + "borrowed-environment" + whitespace
-                       + "\n" + whitespace + "*** Update File: unicode-control-old.txt" + whitespace
-                       + "\n" + whitespace + "*** Move to: unicode-control-new.txt" + whitespace
-                       + "\n" + whitespace + "@@ keep" + whitespace + "\n-old\n+new\n" + whitespace
-                       + "*** End of File" + whitespace + "\n" + whitespace + "\n" + whitespace
-                       + "*** Add File: unicode-content.txt" + whitespace + "\n+" + literal + "\n"
-                       + whitespace + "*** End Patch" + whitespace + "\n";
+    const auto patch =
+        whitespace + "*** Begin Patch" + whitespace + "\n" + whitespace + "*** Environment ID:"
+        + whitespace + "borrowed-environment" + whitespace + "\n" + whitespace
+        + "*** Update File: " + fs::name_string("unicode-control-old.txt") + "" + whitespace + "\n"
+        + whitespace + "*** Move to: " + fs::name_string("unicode-control-new.txt") + ""
+        + whitespace + "\n" + whitespace + "@@ keep" + whitespace + "\n-old\n+new\n" + whitespace
+        + "*** End of File" + whitespace + "\n" + whitespace + "\n" + whitespace
+        + "*** Add File: " + fs::name_string("unicode-content.txt") + "" + whitespace + "\n+"
+        + literal + "\n" + whitespace + "*** End Patch" + whitespace + "\n";
     const auto result = apply_patch(root.string(), patch);
     TEST_ASSERT(result.environment_id == "borrowed-environment");
     TEST_ASSERT(!fs::exists(root / "unicode-control-old.txt"));
@@ -316,21 +320,22 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
 
     expect_patch_failure(
         root,
-        "\xe2\x80\x8b*** Begin Patch\n*** Add File: zero-width-header.txt\n+x\n*** End Patch\n"
+        "\xe2\x80\x8b*** Begin Patch\n*** Add File: " + fs::name_string("zero-width-header.txt")
+            + "\n+x\n*** End Patch\n"
     );
     TEST_ASSERT(!fs::exists(root / "zero-width-header.txt"));
     expect_patch_failure(
         root,
         "*** Begin Patch\n*** Environment ID:" + whitespace
-            + "\n*** Add File: empty-unicode-id.txt\n+x\n*** End Patch\n"
+            + "\n*** Add File: " + fs::name_string("empty-unicode-id.txt") + "\n+x\n*** End Patch\n"
     );
     TEST_ASSERT(!fs::exists(root / "empty-unicode-id.txt"));
 
     try {
         apply_patch(
             root.string(),
-            "*** Begin Patch\n*** Add File: whitespace-after-stars.txt\n+x\n*** " + whitespace
-                + "\n*** End Patch\n"
+            "*** Begin Patch\n*** Add File: " + fs::name_string("whitespace-after-stars.txt")
+                + "\n+x\n*** " + whitespace + "\n*** End Patch\n"
         );
         TEST_FAIL_MESSAGE("a whitespace-only suffix is not a structural patch line");
     } catch (const std::runtime_error& error) {
@@ -341,8 +346,8 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
     // Complete syntax still precedes execution, including after large content.
     expect_patch_failure(
         root,
-        "*** Begin Patch\n*** Add File: malformed-long-footer.txt\n+" + long_line
-            + "\n*** End Patch\nunexpected trailer\n"
+        "*** Begin Patch\n*** Add File: " + fs::name_string("malformed-long-footer.txt") + "\n+"
+            + long_line + "\n*** End Patch\nunexpected trailer\n"
     );
     TEST_ASSERT(!fs::exists(root / "malformed-long-footer.txt"));
 }
@@ -356,14 +361,16 @@ static void assert_patch_update_preserves_existing_mode(const fs::path& root) {
     TEST_ASSERT(link(script.string().c_str(), alias.string().c_str()) == 0);
 
     const std::string patch = "*** Begin Patch\n"
-                              "*** Update File: script.sh\n"
-                              "@@\n"
-                              "-exit 0\n"
-                              "+exit 1\n"
-                              "*** End Patch\n";
+                              "*** Update File: "
+                              + fs::name_string("script.sh")
+                              + "\n"
+                                "@@\n"
+                                "-exit 0\n"
+                                "+exit 1\n"
+                                "*** End Patch\n";
 
     PatchApplyResult result = apply_patch(root.string(), patch);
-    TEST_ASSERT(result.output.find("M script.sh") != std::string::npos);
+    TEST_ASSERT(result.output.find("M " + fs::name_string("script.sh")) != std::string::npos);
 
     struct stat st;
     TEST_ASSERT(stat(script.string().c_str(), &st) == 0);
@@ -378,9 +385,11 @@ static void assert_patch_writes_follow_symlinks(const fs::path& root) {
     fs::create_symlink(fs::path("symlink-target.txt"), link);
 
     const std::string add_patch = "*** Begin Patch\n"
-                                  "*** Add File: symlink.txt\n"
-                                  "+new\n"
-                                  "*** End Patch\n";
+                                  "*** Add File: "
+                                  + fs::name_string("symlink.txt")
+                                  + "\n"
+                                    "+new\n"
+                                    "*** End Patch\n";
     PatchApplyResult add_result = apply_patch(root.string(), add_patch);
     TEST_ASSERT(add_result.updated_paths.size() == 1);
     TEST_ASSERT(add_result.updated_paths[0] == "A symlink.txt");
@@ -389,11 +398,13 @@ static void assert_patch_writes_follow_symlinks(const fs::path& root) {
 
     write_text(target, "before\n");
     const std::string update_patch = "*** Begin Patch\n"
-                                     "*** Update File: symlink.txt\n"
-                                     "@@\n"
-                                     "-before\n"
-                                     "+after\n"
-                                     "*** End Patch\n";
+                                     "*** Update File: "
+                                     + fs::name_string("symlink.txt")
+                                     + "\n"
+                                       "@@\n"
+                                       "-before\n"
+                                       "+after\n"
+                                       "*** End Patch\n";
     PatchApplyResult update_result = apply_patch(root.string(), update_patch);
     TEST_ASSERT(update_result.updated_paths.size() == 1);
     TEST_ASSERT(update_result.updated_paths[0] == "M symlink.txt");
@@ -421,7 +432,8 @@ static void assert_multibyte_utf8_detection() {
 #endif
 
 static void assert_patch_size_limits(const fs::path& root) {
-    const std::string prefix = "*** Begin Patch\n*** Add File: exact-input.txt\n+";
+    const std::string prefix =
+        "*** Begin Patch\n*** Add File: " + fs::name_string("exact-input.txt") + "\n+";
     const std::string suffix = "\n*** End Patch\n";
     const std::string exact_input =
         prefix + std::string(PATCH_MAX_INPUT_BYTES - prefix.size() - suffix.size(), 'a') + suffix;
@@ -441,7 +453,8 @@ static void assert_patch_size_limits(const fs::path& root) {
     write_text(boundary, contents);
     const auto exact_update = apply_patch(
         root.string(),
-        "*** Begin Patch\n*** Update File: file-at-limit.txt\n@@\n-old\n+new\n*** End Patch\n"
+        "*** Begin Patch\n*** Update File: " + fs::name_string("file-at-limit.txt")
+            + "\n@@\n-old\n+new\n*** End Patch\n"
     );
     TEST_ASSERT(exact_update.updated_paths.size() == 1U);
     contents.replace(0U, 3U, "new");
@@ -452,8 +465,9 @@ static void assert_patch_size_limits(const fs::path& root) {
     try {
         apply_patch(
             root.string(),
-            "*** Begin Patch\n*** Update File: file-at-limit.txt\n@@\n-new\n+new\n+extra\n*** End "
-            "Patch\n"
+            "*** Begin Patch\n*** Update File: " + fs::name_string("file-at-limit.txt")
+                + "\n@@\n-new\n+new\n+extra\n*** End "
+                  "Patch\n"
         );
     } catch (const PatchLimitError&) {
         limited = true;
@@ -466,8 +480,11 @@ static void assert_patch_size_limits(const fs::path& root) {
     try {
         apply_patch(
             root.string(),
-            "*** Begin Patch\n*** Update File: file-at-limit.txt\n"
-            "*** Move to: move-limit-destination.txt\n@@\n-new\n+new\n+extra\n*** End Patch\n"
+            "*** Begin Patch\n*** Update File: " + fs::name_string("file-at-limit.txt")
+                + "\n"
+                  "*** Move to: "
+                + fs::name_string("move-limit-destination.txt")
+                + "\n@@\n-new\n+new\n+extra\n*** End Patch\n"
         );
     } catch (const PatchLimitError&) {
         limited = true;
@@ -483,12 +500,17 @@ static void assert_patch_size_limits(const fs::path& root) {
     try {
         apply_patch(
             root.string(),
-            "*** Begin Patch\n*** Add File: before-limit.txt\n+kept\n"
-            "*** Update File: file-over-limit.txt\n@@\n-new\n+changed\n*** End Patch\n"
+            "*** Begin Patch\n*** Add File: " + fs::name_string("before-limit.txt")
+                + "\n+kept\n"
+                  "*** Update File: "
+                + fs::name_string("file-over-limit.txt") + "\n@@\n-new\n+changed\n*** End Patch\n"
         );
     } catch (const PatchApplyPartialError& error) {
         limited = error.limit_exceeded();
-        TEST_ASSERT(error.updated_paths() == std::vector<std::string>({"A before-limit.txt"}));
+        TEST_ASSERT(
+            error.updated_paths()
+            == std::vector<std::string>({"A " + fs::name_string("before-limit.txt")})
+        );
     }
     TEST_ASSERT(limited);
     TEST_ASSERT(read_text(root / "before-limit.txt") == "kept\n");
@@ -496,7 +518,8 @@ static void assert_patch_size_limits(const fs::path& root) {
     TEST_ASSERT(
         apply_patch(
             root.string(),
-            "*** Begin Patch\n*** Delete File: file-over-limit.txt\n*** End Patch\n"
+            "*** Begin Patch\n*** Delete File: " + fs::name_string("file-over-limit.txt")
+                + "\n*** End Patch\n"
         )
             .updated_paths.size()
         == 1U
@@ -518,14 +541,18 @@ int main() {
 
     write_text(root / "hello.txt", "hello\n");
     const std::string update_patch = "*** Begin Patch\n"
-                                     "*** Update File: hello.txt\n"
-                                     "@@\n"
-                                     "-hello\n"
-                                     "+hello xp\n"
-                                     "*** End Patch\n";
+                                     "*** Update File: "
+                                     + fs::name_string("hello.txt")
+                                     + "\n"
+                                       "@@\n"
+                                       "-hello\n"
+                                       "+hello xp\n"
+                                       "*** End Patch\n";
 
     PatchApplyResult update_result = apply_patch(root.string(), update_patch);
-    TEST_ASSERT(update_result.output.find("M hello.txt") != std::string::npos);
+    TEST_ASSERT(
+        update_result.output.find("M " + fs::name_string("hello.txt")) != std::string::npos
+    );
     TEST_ASSERT(update_result.updated_paths.size() == 1);
     TEST_ASSERT(update_result.updated_paths[0] == "M hello.txt");
     TEST_ASSERT(read_text(root / "hello.txt") == "hello xp\n");
@@ -536,14 +563,16 @@ int main() {
 
     write_text(root / "crlf.txt", "hello\r\nworld\r\n");
     const std::string crlf_patch = "*** Begin Patch\n"
-                                   "*** Update File: crlf.txt\n"
-                                   "@@\n"
-                                   "-hello\n"
-                                   "+hello xp\n"
-                                   "*** End Patch\n";
+                                   "*** Update File: "
+                                   + fs::name_string("crlf.txt")
+                                   + "\n"
+                                     "@@\n"
+                                     "-hello\n"
+                                     "+hello xp\n"
+                                     "*** End Patch\n";
 
     PatchApplyResult crlf_result = apply_patch(root.string(), crlf_patch);
-    TEST_ASSERT(crlf_result.output.find("M crlf.txt") != std::string::npos);
+    TEST_ASSERT(crlf_result.output.find("M " + fs::name_string("crlf.txt")) != std::string::npos);
     TEST_ASSERT(read_text(root / "crlf.txt") == "hello xp\r\nworld\r\n");
 
     const std::string empty_patch = "*** Begin Patch\n*** End Patch\n";
@@ -553,9 +582,11 @@ int main() {
 
     const std::string environment_id_patch = "*** Begin Patch\n"
                                              "*** Environment ID: another-environment\n"
-                                             "*** Add File: environment-id.txt\n"
-                                             "+created\n"
-                                             "*** End Patch\n";
+                                             "*** Add File: "
+                                             + fs::name_string("environment-id.txt")
+                                             + "\n"
+                                               "+created\n"
+                                               "*** End Patch\n";
     PatchApplyResult environment_id_result = apply_patch(root.string(), environment_id_patch);
     TEST_ASSERT(environment_id_result.environment_id == "another-environment");
     TEST_ASSERT(read_text(root / "environment-id.txt") == "created\n");
@@ -567,52 +598,66 @@ int main() {
 
     write_text(root / "blank-context.txt", "before\n\nafter\n");
     const std::string blank_context_patch = "*** Begin Patch\n"
-                                            "*** Update File: blank-context.txt\n"
-                                            " before\n"
-                                            "\n"
-                                            "-after\n"
-                                            "+changed\n"
-                                            "*** End Patch\n";
+                                            "*** Update File: "
+                                            + fs::name_string("blank-context.txt")
+                                            + "\n"
+                                              " before\n"
+                                              "\n"
+                                              "-after\n"
+                                              "+changed\n"
+                                              "*** End Patch\n";
 
     PatchApplyResult blank_context_result = apply_patch(root.string(), blank_context_patch);
-    TEST_ASSERT(blank_context_result.output.find("M blank-context.txt") != std::string::npos);
+    TEST_ASSERT(
+        blank_context_result.output.find("M " + fs::name_string("blank-context.txt"))
+        != std::string::npos
+    );
     TEST_ASSERT(read_text(root / "blank-context.txt") == "before\n\nchanged\n");
 
     write_text(root / "eof-separator.txt", "old\n");
     const std::string eof_separator_patch = "*** Begin Patch\n"
-                                            "*** Update File: eof-separator.txt\n"
-                                            "@@\n"
-                                            " old\n"
-                                            "+after\n"
-                                            "*** End of File\n"
-                                            "\n"
-                                            "@@\n"
-                                            "+final\n"
-                                            "*** End Patch\n";
+                                            "*** Update File: "
+                                            + fs::name_string("eof-separator.txt")
+                                            + "\n"
+                                              "@@\n"
+                                              " old\n"
+                                              "+after\n"
+                                              "*** End of File\n"
+                                              "\n"
+                                              "@@\n"
+                                              "+final\n"
+                                              "*** End Patch\n";
 
     PatchApplyResult eof_separator_result = apply_patch(root.string(), eof_separator_patch);
-    TEST_ASSERT(eof_separator_result.output.find("M eof-separator.txt") != std::string::npos);
+    TEST_ASSERT(
+        eof_separator_result.output.find("M " + fs::name_string("eof-separator.txt"))
+        != std::string::npos
+    );
     TEST_ASSERT(read_text(root / "eof-separator.txt") == "old\nafter\nfinal\n");
 
-    const std::string unicode_whitespace_patch =
-        "\xC2\xA0*** Begin Patch\xE3\x80\x80\n"
-        "\xE2\x80\x83*** Add File: unicode-whitespace.txt\xE2\x80\x82\n"
-        "+created\n"
-        "\xE2\x80\xAF*** End Patch\xE1\x9A\x80\n";
+    const std::string unicode_whitespace_patch = "\xC2\xA0*** Begin Patch\xE3\x80\x80\n"
+                                                 "\xE2\x80\x83*** Add File: "
+                                                 + fs::name_string("unicode-whitespace.txt")
+                                                 + "\xE2\x80\x82\n"
+                                                   "+created\n"
+                                                   "\xE2\x80\xAF*** End Patch\xE1\x9A\x80\n";
     PatchApplyResult unicode_whitespace_result =
         apply_patch(root.string(), unicode_whitespace_patch);
     TEST_ASSERT(
-        unicode_whitespace_result.output.find("A unicode-whitespace.txt") != std::string::npos
+        unicode_whitespace_result.output.find("A " + fs::name_string("unicode-whitespace.txt"))
+        != std::string::npos
     );
     TEST_ASSERT(read_text(root / "unicode-whitespace.txt") == "created\n");
 
     const std::string add_patch = "*** Begin Patch\n"
-                                  "*** Add File: new.txt\n"
-                                  "+new file\n"
-                                  "*** End Patch\n";
+                                  "*** Add File: "
+                                  + fs::name_string("new.txt")
+                                  + "\n"
+                                    "+new file\n"
+                                    "*** End Patch\n";
 
     PatchApplyResult add_result = apply_patch(root.string(), add_patch);
-    TEST_ASSERT(add_result.output.find("A new.txt") != std::string::npos);
+    TEST_ASSERT(add_result.output.find("A " + fs::name_string("new.txt")) != std::string::npos);
     TEST_ASSERT(read_text(root / "new.txt") == "new file\n");
 
     const fs::path absolute_path = root / "absolute.txt";
@@ -632,9 +677,11 @@ int main() {
     const fs::path windows_posix_workdir = windows_posix_root / "work";
     fs::create_directories(windows_posix_workdir);
     const std::string windows_posix_patch = "*** Begin Patch\n"
-                                            "*** Add File: /work/rooted.txt\n"
-                                            "+rooted file\n"
-                                            "*** End Patch\n";
+                                            "*** Add File: /work/"
+                                            + fs::name_string("rooted.txt")
+                                            + "\n"
+                                              "+rooted file\n"
+                                              "*** End Patch\n";
     PatchApplyResult windows_posix_result = apply_patch(
         windows_posix_workdir.string(),
         windows_posix_patch,
@@ -659,132 +706,175 @@ int main() {
     TEST_ASSERT(read_text(absolute_path) == "absolute update\n");
 
     const std::string move_patch = "*** Begin Patch\n"
-                                   "*** Update File: new.txt\n"
-                                   "*** Move to: moved.txt\n"
-                                   "@@\n"
-                                   "-new file\n"
-                                   "+moved file\n"
-                                   "*** End Patch\n";
+                                   "*** Update File: "
+                                   + fs::name_string("new.txt")
+                                   + "\n"
+                                     "*** Move to: "
+                                   + fs::name_string("moved.txt")
+                                   + "\n"
+                                     "@@\n"
+                                     "-new file\n"
+                                     "+moved file\n"
+                                     "*** End Patch\n";
 
     PatchApplyResult move_result = apply_patch(root.string(), move_patch);
-    TEST_ASSERT(move_result.output.find("M moved.txt") != std::string::npos);
+    TEST_ASSERT(move_result.output.find("M " + fs::name_string("moved.txt")) != std::string::npos);
     TEST_ASSERT(!fs::exists(root / "new.txt"));
     TEST_ASSERT(read_text(root / "moved.txt") == "moved file\n");
 
     const std::string delete_patch = "*** Begin Patch\n"
-                                     "*** Delete File: moved.txt\n"
-                                     "*** End Patch\n";
+                                     "*** Delete File: "
+                                     + fs::name_string("moved.txt")
+                                     + "\n"
+                                       "*** End Patch\n";
 
     PatchApplyResult delete_result = apply_patch(root.string(), delete_patch);
-    TEST_ASSERT(delete_result.output.find("D moved.txt") != std::string::npos);
+    TEST_ASSERT(
+        delete_result.output.find("D " + fs::name_string("moved.txt")) != std::string::npos
+    );
     TEST_ASSERT(!fs::exists(root / "moved.txt"));
 
     write_text(root / "missing-header.txt", "before\nmiddle\n");
     const std::string missing_header_patch = "*** Begin Patch\n"
-                                             "*** Update File: missing-header.txt\n"
-                                             "-before\n"
-                                             "+after\n"
-                                             "*** End Patch\n";
+                                             "*** Update File: "
+                                             + fs::name_string("missing-header.txt")
+                                             + "\n"
+                                               "-before\n"
+                                               "+after\n"
+                                               "*** End Patch\n";
 
     PatchApplyResult missing_header_result = apply_patch(root.string(), missing_header_patch);
-    TEST_ASSERT(missing_header_result.output.find("M missing-header.txt") != std::string::npos);
+    TEST_ASSERT(
+        missing_header_result.output.find("M " + fs::name_string("missing-header.txt"))
+        != std::string::npos
+    );
     TEST_ASSERT(read_text(root / "missing-header.txt") == "after\nmiddle\n");
 
     write_text(root / "plain-add.txt", "alpha\nbeta\n");
     const std::string plain_add_patch = "*** Begin Patch\n"
-                                        "*** Update File: plain-add.txt\n"
-                                        "+gamma\n"
-                                        "*** End Patch\n";
+                                        "*** Update File: "
+                                        + fs::name_string("plain-add.txt")
+                                        + "\n"
+                                          "+gamma\n"
+                                          "*** End Patch\n";
 
     PatchApplyResult plain_add_result = apply_patch(root.string(), plain_add_patch);
-    TEST_ASSERT(plain_add_result.output.find("M plain-add.txt") != std::string::npos);
+    TEST_ASSERT(
+        plain_add_result.output.find("M " + fs::name_string("plain-add.txt")) != std::string::npos
+    );
     TEST_ASSERT(read_text(root / "plain-add.txt") == "alpha\nbeta\ngamma\n");
 
     write_text(root / "eof.txt", "before\nmiddle\nbefore\n");
     const std::string eof_patch = "*** Begin Patch\n"
-                                  "*** Update File: eof.txt\n"
-                                  "@@\n"
-                                  "-before\n"
-                                  "+after\n"
-                                  "*** End of File\n"
-                                  "*** End Patch\n";
+                                  "*** Update File: "
+                                  + fs::name_string("eof.txt")
+                                  + "\n"
+                                    "@@\n"
+                                    "-before\n"
+                                    "+after\n"
+                                    "*** End of File\n"
+                                    "*** End Patch\n";
 
     PatchApplyResult eof_result = apply_patch(root.string(), eof_patch);
-    TEST_ASSERT(eof_result.output.find("M eof.txt") != std::string::npos);
+    TEST_ASSERT(eof_result.output.find("M " + fs::name_string("eof.txt")) != std::string::npos);
     TEST_ASSERT(read_text(root / "eof.txt") == "before\nmiddle\nafter\n");
 
     write_text(root / "eof-fail.txt", "before\nmiddle\ntail\n");
     const std::string eof_fail_patch = "*** Begin Patch\n"
-                                       "*** Update File: eof-fail.txt\n"
-                                       "@@\n"
-                                       "-before\n"
-                                       "+after\n"
-                                       "*** End of File\n"
-                                       "*** End Patch\n";
+                                       "*** Update File: "
+                                       + fs::name_string("eof-fail.txt")
+                                       + "\n"
+                                         "@@\n"
+                                         "-before\n"
+                                         "+after\n"
+                                         "*** End of File\n"
+                                         "*** End Patch\n";
 
     expect_patch_failure(root, eof_fail_patch);
     TEST_ASSERT(read_text(root / "eof-fail.txt") == "before\nmiddle\ntail\n");
 
     write_text(root / "append.txt", "before\ntail\n");
     const std::string append_patch = "*** Begin Patch\n"
-                                     "*** Update File: append.txt\n"
-                                     "@@ tail\n"
-                                     "+after\n"
-                                     "*** End of File\n"
-                                     "*** End Patch\n";
+                                     "*** Update File: "
+                                     + fs::name_string("append.txt")
+                                     + "\n"
+                                       "@@ tail\n"
+                                       "+after\n"
+                                       "*** End of File\n"
+                                       "*** End Patch\n";
 
     PatchApplyResult append_result = apply_patch(root.string(), append_patch);
-    TEST_ASSERT(append_result.output.find("M append.txt") != std::string::npos);
+    TEST_ASSERT(
+        append_result.output.find("M " + fs::name_string("append.txt")) != std::string::npos
+    );
     TEST_ASSERT(read_text(root / "append.txt") == "before\ntail\nafter\n");
 
     write_text(root / "append-repeat.txt", "before\ntail\nmiddle\ntail\n");
     const std::string append_repeat_patch = "*** Begin Patch\n"
-                                            "*** Update File: append-repeat.txt\n"
-                                            "@@ tail\n"
-                                            "+after\n"
-                                            "*** End of File\n"
-                                            "*** End Patch\n";
+                                            "*** Update File: "
+                                            + fs::name_string("append-repeat.txt")
+                                            + "\n"
+                                              "@@ tail\n"
+                                              "+after\n"
+                                              "*** End of File\n"
+                                              "*** End Patch\n";
 
     PatchApplyResult append_repeat_result = apply_patch(root.string(), append_repeat_patch);
-    TEST_ASSERT(append_repeat_result.output.find("M append-repeat.txt") != std::string::npos);
+    TEST_ASSERT(
+        append_repeat_result.output.find("M " + fs::name_string("append-repeat.txt"))
+        != std::string::npos
+    );
     TEST_ASSERT(read_text(root / "append-repeat.txt") == "before\ntail\nmiddle\ntail\nafter\n");
 
     write_text(root / "repeat.txt", "a\nmarker\nb\nmarker\nc\n");
     const std::string repeat_patch = "*** Begin Patch\n"
-                                     "*** Update File: repeat.txt\n"
-                                     "@@ marker\n"
-                                     "+first\n"
-                                     "@@ marker\n"
-                                     "+second\n"
-                                     "*** End Patch\n";
+                                     "*** Update File: "
+                                     + fs::name_string("repeat.txt")
+                                     + "\n"
+                                       "@@ marker\n"
+                                       "+first\n"
+                                       "@@ marker\n"
+                                       "+second\n"
+                                       "*** End Patch\n";
 
     PatchApplyResult repeat_result = apply_patch(root.string(), repeat_patch);
-    TEST_ASSERT(repeat_result.output.find("M repeat.txt") != std::string::npos);
+    TEST_ASSERT(
+        repeat_result.output.find("M " + fs::name_string("repeat.txt")) != std::string::npos
+    );
     TEST_ASSERT(read_text(root / "repeat.txt") == "a\nfirst\nmarker\nb\nsecond\nmarker\nc\n");
 
     write_text(root / "repeat-replace.txt", "old\nmarker\nold\nmarker\nold\n");
     const std::string repeat_replace_patch = "*** Begin Patch\n"
-                                             "*** Update File: repeat-replace.txt\n"
-                                             "@@ marker\n"
-                                             "-old\n"
-                                             "+first\n"
-                                             "@@ marker\n"
-                                             "-old\n"
-                                             "+second\n"
-                                             "*** End Patch\n";
+                                             "*** Update File: "
+                                             + fs::name_string("repeat-replace.txt")
+                                             + "\n"
+                                               "@@ marker\n"
+                                               "-old\n"
+                                               "+first\n"
+                                               "@@ marker\n"
+                                               "-old\n"
+                                               "+second\n"
+                                               "*** End Patch\n";
 
     PatchApplyResult repeat_replace_result = apply_patch(root.string(), repeat_replace_patch);
-    TEST_ASSERT(repeat_replace_result.output.find("M repeat-replace.txt") != std::string::npos);
+    TEST_ASSERT(
+        repeat_replace_result.output.find("M " + fs::name_string("repeat-replace.txt"))
+        != std::string::npos
+    );
     TEST_ASSERT(read_text(root / "repeat-replace.txt") == "old\nmarker\nfirst\nmarker\nsecond\n");
 
     write_text(root / "partial-first.txt", "before\n");
     const std::string partial_patch = "*** Begin Patch\n"
-                                      "*** Update File: partial-first.txt\n"
-                                      "@@\n"
-                                      "-before\n"
-                                      "+after\n"
-                                      "*** Delete File: missing.txt\n"
-                                      "*** End Patch\n";
+                                      "*** Update File: "
+                                      + fs::name_string("partial-first.txt")
+                                      + "\n"
+                                        "@@\n"
+                                        "-before\n"
+                                        "+after\n"
+                                        "*** Delete File: "
+                                      + fs::name_string("missing.txt")
+                                      + "\n"
+                                        "*** End Patch\n";
 
     expect_patch_failure(root, partial_patch);
     TEST_ASSERT(read_text(root / "partial-first.txt") == "after\n");
@@ -792,12 +882,16 @@ int main() {
     write_text(root / "partial-dir-first.txt", "before\n");
     fs::create_directories(root / "partial-dir");
     const std::string partial_dir_patch = "*** Begin Patch\n"
-                                          "*** Update File: partial-dir-first.txt\n"
-                                          "@@\n"
-                                          "-before\n"
-                                          "+after\n"
-                                          "*** Delete File: partial-dir\n"
-                                          "*** End Patch\n";
+                                          "*** Update File: "
+                                          + fs::name_string("partial-dir-first.txt")
+                                          + "\n"
+                                            "@@\n"
+                                            "-before\n"
+                                            "+after\n"
+                                            "*** Delete File: "
+                                          + fs::name_string("partial-dir")
+                                          + "\n"
+                                            "*** End Patch\n";
 
     expect_patch_failure(root, partial_dir_patch);
     TEST_ASSERT(read_text(root / "partial-dir-first.txt") == "after\n");
@@ -805,15 +899,19 @@ int main() {
     write_text(root / "partial-hunk-first.txt", "before\n");
     write_text(root / "partial-hunk-second.txt", "unchanged\n");
     const std::string partial_hunk_patch = "*** Begin Patch\n"
-                                           "*** Update File: partial-hunk-first.txt\n"
-                                           "@@\n"
-                                           "-before\n"
-                                           "+after\n"
-                                           "*** Update File: partial-hunk-second.txt\n"
-                                           "@@\n"
-                                           "-missing\n"
-                                           "+changed\n"
-                                           "*** End Patch\n";
+                                           "*** Update File: "
+                                           + fs::name_string("partial-hunk-first.txt")
+                                           + "\n"
+                                             "@@\n"
+                                             "-before\n"
+                                             "+after\n"
+                                             "*** Update File: "
+                                           + fs::name_string("partial-hunk-second.txt")
+                                           + "\n"
+                                             "@@\n"
+                                             "-missing\n"
+                                             "+changed\n"
+                                             "*** End Patch\n";
 
     expect_patch_failure(root, partial_hunk_patch);
     TEST_ASSERT(read_text(root / "partial-hunk-first.txt") == "after\n");
@@ -822,83 +920,128 @@ int main() {
     write_text(root / "partial-parent-first.txt", "before\n");
     write_text(root / "partial-blocked", "not a directory\n");
     const std::string partial_parent_patch = "*** Begin Patch\n"
-                                             "*** Update File: partial-parent-first.txt\n"
-                                             "@@\n"
-                                             "-before\n"
-                                             "+after\n"
-                                             "*** Add File: partial-blocked/child.txt\n"
-                                             "+child\n"
-                                             "*** End Patch\n";
+                                             "*** Update File: "
+                                             + fs::name_string("partial-parent-first.txt")
+                                             + "\n"
+                                               "@@\n"
+                                               "-before\n"
+                                               "+after\n"
+                                               "*** Add File: "
+                                             + fs::name_string("partial-blocked/child.txt")
+                                             + "\n"
+                                               "+child\n"
+                                               "*** End Patch\n";
 
     expect_patch_failure(root, partial_parent_patch);
     TEST_ASSERT(read_text(root / "partial-parent-first.txt") == "after\n");
     TEST_ASSERT(!fs::exists(root / "partial-blocked" / "child.txt"));
 
     const std::string add_then_update_patch = "*** Begin Patch\n"
-                                              "*** Add File: planned.txt\n"
-                                              "+before\n"
-                                              "*** Update File: planned.txt\n"
-                                              "@@\n"
-                                              "-before\n"
-                                              "+after\n"
-                                              "*** End Patch\n";
+                                              "*** Add File: "
+                                              + fs::name_string("planned.txt")
+                                              + "\n"
+                                                "+before\n"
+                                                "*** Update File: "
+                                              + fs::name_string("planned.txt")
+                                              + "\n"
+                                                "@@\n"
+                                                "-before\n"
+                                                "+after\n"
+                                                "*** End Patch\n";
 
     PatchApplyResult add_then_update_result = apply_patch(root.string(), add_then_update_patch);
-    TEST_ASSERT(add_then_update_result.output.find("A planned.txt") != std::string::npos);
-    TEST_ASSERT(add_then_update_result.output.find("M planned.txt") != std::string::npos);
+    TEST_ASSERT(
+        add_then_update_result.output.find("A " + fs::name_string("planned.txt"))
+        != std::string::npos
+    );
+    TEST_ASSERT(
+        add_then_update_result.output.find("M " + fs::name_string("planned.txt"))
+        != std::string::npos
+    );
     TEST_ASSERT(read_text(root / "planned.txt") == "after\n");
 
     write_text(root / "planned-delete.txt", "before\n");
     const std::string update_then_delete_patch = "*** Begin Patch\n"
-                                                 "*** Update File: planned-delete.txt\n"
-                                                 "@@\n"
-                                                 "-before\n"
-                                                 "+after\n"
-                                                 "*** Delete File: planned-delete.txt\n"
-                                                 "*** End Patch\n";
+                                                 "*** Update File: "
+                                                 + fs::name_string("planned-delete.txt")
+                                                 + "\n"
+                                                   "@@\n"
+                                                   "-before\n"
+                                                   "+after\n"
+                                                   "*** Delete File: "
+                                                 + fs::name_string("planned-delete.txt")
+                                                 + "\n"
+                                                   "*** End Patch\n";
 
     PatchApplyResult update_then_delete_result =
         apply_patch(root.string(), update_then_delete_patch);
-    TEST_ASSERT(update_then_delete_result.output.find("M planned-delete.txt") != std::string::npos);
-    TEST_ASSERT(update_then_delete_result.output.find("D planned-delete.txt") != std::string::npos);
+    TEST_ASSERT(
+        update_then_delete_result.output.find("M " + fs::name_string("planned-delete.txt"))
+        != std::string::npos
+    );
+    TEST_ASSERT(
+        update_then_delete_result.output.find("D " + fs::name_string("planned-delete.txt"))
+        != std::string::npos
+    );
     TEST_ASSERT(!fs::exists(root / "planned-delete.txt"));
 
     write_text(root / "planned-move-old.txt", "before\n");
     const std::string move_then_update_patch = "*** Begin Patch\n"
-                                               "*** Update File: planned-move-old.txt\n"
-                                               "*** Move to: planned-move-new.txt\n"
-                                               "@@\n"
-                                               "-before\n"
-                                               "+middle\n"
-                                               "*** Update File: planned-move-new.txt\n"
-                                               "@@\n"
-                                               "-middle\n"
-                                               "+after\n"
-                                               "*** End Patch\n";
+                                               "*** Update File: "
+                                               + fs::name_string("planned-move-old.txt")
+                                               + "\n"
+                                                 "*** Move to: "
+                                               + fs::name_string("planned-move-new.txt")
+                                               + "\n"
+                                                 "@@\n"
+                                                 "-before\n"
+                                                 "+middle\n"
+                                                 "*** Update File: "
+                                               + fs::name_string("planned-move-new.txt")
+                                               + "\n"
+                                                 "@@\n"
+                                                 "-middle\n"
+                                                 "+after\n"
+                                                 "*** End Patch\n";
 
     PatchApplyResult move_then_update_result = apply_patch(root.string(), move_then_update_patch);
-    TEST_ASSERT(move_then_update_result.output.find("M planned-move-new.txt") != std::string::npos);
+    TEST_ASSERT(
+        move_then_update_result.output.find("M " + fs::name_string("planned-move-new.txt"))
+        != std::string::npos
+    );
     TEST_ASSERT(!fs::exists(root / "planned-move-old.txt"));
     TEST_ASSERT(read_text(root / "planned-move-new.txt") == "after\n");
 
     const std::string add_then_delete_patch = "*** Begin Patch\n"
-                                              "*** Add File: planned-transient.txt\n"
-                                              "+hello\n"
-                                              "*** Delete File: planned-transient.txt\n"
-                                              "*** End Patch\n";
+                                              "*** Add File: "
+                                              + fs::name_string("planned-transient.txt")
+                                              + "\n"
+                                                "+hello\n"
+                                                "*** Delete File: "
+                                              + fs::name_string("planned-transient.txt")
+                                              + "\n"
+                                                "*** End Patch\n";
 
     PatchApplyResult add_then_delete_result = apply_patch(root.string(), add_then_delete_patch);
-    TEST_ASSERT(add_then_delete_result.output.find("A planned-transient.txt") != std::string::npos);
-    TEST_ASSERT(add_then_delete_result.output.find("D planned-transient.txt") != std::string::npos);
+    TEST_ASSERT(
+        add_then_delete_result.output.find("A " + fs::name_string("planned-transient.txt"))
+        != std::string::npos
+    );
+    TEST_ASSERT(
+        add_then_delete_result.output.find("D " + fs::name_string("planned-transient.txt"))
+        != std::string::npos
+    );
     TEST_ASSERT(!fs::exists(root / "planned-transient.txt"));
 
     const fs::path blocked_path = root / "blocked.txt";
     fs::create_directories(blocked_path);
     write_text(blocked_path / "child.txt", "child\n");
     const std::string blocked_add_patch = "*** Begin Patch\n"
-                                          "*** Add File: blocked.txt\n"
-                                          "+blocked\n"
-                                          "*** End Patch\n";
+                                          "*** Add File: "
+                                          + fs::name_string("blocked.txt")
+                                          + "\n"
+                                            "+blocked\n"
+                                            "*** End Patch\n";
 
     expect_patch_failure(root, blocked_add_patch);
     TEST_ASSERT(!fs::exists(root / "blocked.txt.tmp"));
@@ -918,11 +1061,13 @@ int main() {
         "\x8e\x9f\x82\xcc\x8d\x73\x82\xc5\x82\xb7\x81\x42\x0a"
     );
     const std::string legacy_patch = "*** Begin Patch\n"
-                                     "*** Update File: legacy-sjis.txt\n"
-                                     "@@\n"
-                                     "-価格を反映します。\n"
-                                     "+価格を更新します。\n"
-                                     "*** End Patch\n";
+                                     "*** Update File: "
+                                     + fs::name_string("legacy-sjis.txt")
+                                     + "\n"
+                                       "@@\n"
+                                       "-価格を反映します。\n"
+                                       "+価格を更新します。\n"
+                                       "*** End Patch\n";
 
     PatchApplyOptions autodetect_options;
     autodetect_options.allow_encoding_autodetect = true;
@@ -931,8 +1076,9 @@ int main() {
     try {
         apply_patch_with_options(
             root.string(),
-            "*** Begin Patch\n*** Update File: legacy-sjis.txt\n@@\n"
-            "-価格を反映します。\n+価格\xf0\x9f\x99\x82\n*** End Patch\n",
+            "*** Begin Patch\n*** Update File: " + fs::name_string("legacy-sjis.txt")
+                + "\n@@\n"
+                  "-価格を反映します。\n+価格\xf0\x9f\x99\x82\n*** End Patch\n",
             nullptr,
             std::string(),
             autodetect_options
@@ -949,7 +1095,9 @@ int main() {
         std::string(),
         autodetect_options
     );
-    TEST_ASSERT(legacy_result.output.find("M legacy-sjis.txt") != std::string::npos);
+    TEST_ASSERT(
+        legacy_result.output.find("M " + fs::name_string("legacy-sjis.txt")) != std::string::npos
+    );
     // The rewritten file keeps the Shift_JIS bytes for the new first line and
     // the untouched second line, so it is still not valid UTF-8.
     TEST_ASSERT(
@@ -969,11 +1117,13 @@ int main() {
         "\x8e\x9f\x82\xcc\x8d\x73\x82\xc5\x82\xb7\x81\x42\x0a"
     );
     const std::string legacy_plain_patch = "*** Begin Patch\n"
-                                           "*** Update File: legacy-plain.txt\n"
-                                           "@@\n"
-                                           "-価格を反映します。\n"
-                                           "+価格を更新します。\n"
-                                           "*** End Patch\n";
+                                           "*** Update File: "
+                                           + fs::name_string("legacy-plain.txt")
+                                           + "\n"
+                                             "@@\n"
+                                             "-価格を反映します。\n"
+                                             "+価格を更新します。\n"
+                                             "*** End Patch\n";
     expect_patch_failure(root, legacy_plain_patch);
     TEST_ASSERT(
         fs::read_file_bytes(legacy_plain_path)

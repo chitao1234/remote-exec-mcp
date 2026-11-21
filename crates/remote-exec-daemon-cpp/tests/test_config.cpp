@@ -791,7 +791,9 @@ int main() {
         );
         TEST_ASSERT(generated_text.find("# leading comment") != std::string::npos);
         TEST_ASSERT(generated_text.find("daemon_id = ") != std::string::npos);
-        TEST_ASSERT(daemon_state_dir(first).find(first.daemon_id) != std::string::npos);
+        if (test_fs::current_name_profile() != test_fs::name_profile::dos83) {
+            TEST_ASSERT(daemon_state_dir(first).find(first.daemon_id) != std::string::npos);
+        }
 
         const fs::path explicit_path = root / "explicit-id.ini";
         write_text(

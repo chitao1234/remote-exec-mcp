@@ -733,6 +733,22 @@ void test_unique_test_roots_do_not_reuse_existing_files() {
     test_fs::remove_all(second);
 }
 
+void test_test_name_profile_codec() {
+    const std::string logical = "codec-long-file.txt";
+    const std::string mapped = test_fs::name_string(logical);
+    TEST_ASSERT(test_fs::name_string(mapped) == mapped);
+    if (test_fs::current_name_profile() == test_fs::name_profile::dos83) {
+        TEST_ASSERT(mapped != logical);
+        TEST_ASSERT(mapped.size() <= 12U);
+        TEST_ASSERT(mapped.find('.') != std::string::npos);
+    } else {
+        TEST_ASSERT(mapped == logical);
+    }
+    const std::string directory = test_fs::name_string("child-dir");
+    if (test_fs::current_name_profile() == test_fs::name_profile::dos83)
+        TEST_ASSERT(directory.size() <= 8U);
+}
+
 void test_handshake_control_and_metadata() {
     const test_fs::path root = test_fs::unique_test_root("cpp-mux-file-rpc");
     test_fs::create_directories(root);
@@ -876,7 +892,14 @@ void test_handshake_control_and_metadata() {
     std::uint32_t write_stream = 0U;
     TEST_ASSERT(client.open_stream(&write_stream));
     pump(client, client_fd);
-    send_file_write(client, client_fd, write_stream, "mux-file.txt", "alpha\nbeta\n", 1024U);
+    send_file_write(
+        client,
+        client_fd,
+        write_stream,
+        test_fs::name_string("mux-file.txt"),
+        "alpha\nbeta\n",
+        1024U
+    );
     MessageKind write_kind = MessageKind::Error;
     std::vector<std::uint8_t> write_body;
     TEST_ASSERT(read_one(client, client_fd, write_stream, &write_kind, &write_body));
@@ -888,7 +911,7 @@ void test_handshake_control_and_metadata() {
     TEST_ASSERT(client.open_stream(&read_stream));
     pump(client, client_fd);
     remote_exec::wire::FileReadRequest read_request;
-    read_request.path = "mux-file.txt";
+    read_request.path = test_fs::name_string("mux-file.txt");
     read_request.limit = 10U;
     read_request.max_bytes = 1024U;
     send_tlv(client, client_fd, read_stream, MessageKind::FileReadRequest, read_request);
@@ -1198,7 +1221,7 @@ void test_handshake_control_and_metadata() {
     // Every truncated request prefix must fail without dispatching the write,
     // while the next complete request on this same connection still succeeds.
     remote_exec::wire::FileWriteStart mutation_request;
-    mutation_request.path = "uncommitted.txt";
+    mutation_request.path = test_fs::name_string("uncommitted.txt");
     mutation_request.content_bytes = 5U;
     mutation_request.max_bytes = 1024U;
     const auto mutation = remote_exec::mux::encode_envelope(
@@ -1240,6 +1263,7 @@ void test_handshake_control_and_metadata() {
     close_socket(client_fd);
 }
 
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_sink_over_mux() {
     const test_fs::path root = test_fs::unique_test_root("cpp-transcript-sink");
     test_fs::create_directory_if_missing(root.string());
@@ -1609,6 +1633,8 @@ void test_transcript_rotation_releases_quota_over_mux() {
     }
     test_fs::remove_all(root);
 }
+
+#endif
 
 void test_transfer_writer_terminal_ownership() {
     const auto root = test_fs::unique_test_root("cpp-transfer-owner");
@@ -2651,7 +2677,8 @@ void test_exec_rpc_over_mux() {
     // directory entry keeps physical cleanup owned until a later release retry.
     const auto capture_gate = root / "capture-release";
     remote_exec::wire::ExecStartRequest capture_request;
-    capture_request.cmd = "while [ ! -f capture-release ]; do sleep 0.01; done";
+    capture_request.cmd =
+        "while [ ! -f " + test_fs::name_string("capture-release") + " ]; do sleep 0.01; done";
     capture_request.tty = false;
     const auto capture_session =
         exec_control(client, client_fd, MessageKind::ExecOpen, capture_request);
@@ -3708,7 +3735,7 @@ void test_exec_global_cap_reports_daemon_details() {
         const auto reply = std::make_shared<std::promise<ExecRpcOutcome>>();
         auto outcome = reply->get_future();
         remote_exec::wire::ExecStartRequest request;
-        request.cmd = "touch replaced-pool-job-started";
+        request.cmd = "touch " + test_fs::name_string("replaced-pool-job-started");
         exec.start_async(
             remote_exec::wire::ExecOpen::start(std::move(request)),
             owner_a,
@@ -3775,7 +3802,7 @@ void test_exec_global_cap_reports_daemon_details() {
         }
         on_loop(loop, [&]() {
             remote_exec::wire::ExecStartRequest request;
-            request.cmd = "touch replaced-lease-started";
+            request.cmd = "touch " + test_fs::name_string("replaced-lease-started");
             exec.start_async(
                 remote_exec::wire::ExecOpen::start(std::move(request)),
                 owner_a,
@@ -3847,7 +3874,11 @@ void test_exec_global_cap_reports_daemon_details() {
     // A blocked PTY write never holds a fetch/activity ACK behind stdin or
     // occupies shared workers. The backend deadline ends the physical write.
     const auto ready_file = root / "stdin-ready";
-    const auto tty = start("stty raw -echo; touch stdin-ready; exec sleep 30", owner_b, true);
+    const auto tty = start(
+        "stty raw -echo; touch " + test_fs::name_string("stdin-ready") + "; exec sleep 30",
+        owner_b,
+        true
+    );
     TEST_ASSERT(!tty.has_error);
     const auto ready_deadline = platform::monotonic_ms() + 3000U;
     while (!test_fs::exists(ready_file) && platform::monotonic_ms() < ready_deadline)
@@ -4099,6 +4130,7 @@ void test_forward_quota_details_over_mux() {
     test_fs::remove_all(root);
 }
 
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
     const test_fs::path root = test_fs::unique_test_root("cpp-transcript-quota");
     test_fs::create_directory_if_missing(root.string());
@@ -4197,6 +4229,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
     store.reset();
     test_fs::remove_all(root);
 }
+#endif
 
 #ifndef _WIN32
 #include "test_exec_abandon.h"
@@ -4213,7 +4246,9 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 #include "test_image_limits.h"
 #include "test_mux_exec_native.h"
 #include "test_mux_session_lifecycle.h"
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 #include "test_mux_transcript_lifecycle.h"
+#endif
 #include "test_rpc_backpressure.h"
 #include "test_streamed_response.h"
 #include "test_transfer_lifecycle.h"
@@ -4233,6 +4268,7 @@ int main(int argc, char** argv) {
 #endif
     if (argc == 2 && std::string(argv[1]) == "--unique-test-roots") {
         test_unique_test_roots_do_not_reuse_existing_files();
+        test_test_name_profile_codec();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--forward-errors") {
@@ -4244,7 +4280,10 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--receive-input") {
-        test_transcript_sink_over_mux();
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+        if (test_fs::transcript_store_supported())
+            test_transcript_sink_over_mux();
+#endif
         run_file_write_stream_tests();
         test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap();
         return 0;
@@ -4281,6 +4320,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     test_unique_test_roots_do_not_reuse_existing_files();
+    test_test_name_profile_codec();
     test_typed_message_binding();
     test_message_factories_reject_unsendable_payloads();
     run_tls_peer_policy_tests();
@@ -4298,7 +4338,10 @@ int main(int argc, char** argv) {
     test_activation_notification_requires_the_committed_activated_reply();
     test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued();
     test_pool_preserves_admitted_cleanup_when_full_and_stopping();
-    test_mux_transcript_lifecycle();
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+    if (test_fs::transcript_store_supported())
+        test_mux_transcript_lifecycle();
+#endif
     run_transfer_lifecycle_tests();
     run_file_limit_tests();
     run_file_write_stream_tests();
@@ -4309,8 +4352,12 @@ int main(int argc, char** argv) {
     test_driver_retry_budget_and_fair_pump();
     test_candidate_commit_fences_queued_rpc_without_renewing_owner();
     test_handshake_control_and_metadata();
-    test_transcript_sink_over_mux();
-    test_transcript_rotation_releases_quota_over_mux();
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+    if (test_fs::transcript_store_supported()) {
+        test_transcript_sink_over_mux();
+        test_transcript_rotation_releases_quota_over_mux();
+    }
+#endif
     test_transfer_writer_terminal_ownership();
     test_transfer_roundtrip_over_mux();
     test_exec_start_payload_ownership();
@@ -4329,6 +4376,9 @@ int main(int argc, char** argv) {
     test_exec_global_cap_reports_daemon_details();
 #endif
     test_forward_quota_details_over_mux();
-    test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux();
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+    if (test_fs::transcript_store_supported())
+        test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux();
+#endif
     return 0;
 }

@@ -109,8 +109,12 @@ int main() {
     )cached_authority.resolve_cached_from(default_workdir, "allowed/ok.txt", SANDBOX_WRITE, &cache);
     bool denied_child = false;
     try {
-        (void)cached_authority
-            .resolve_cached_from(default_workdir, "allowed/.git/config", SANDBOX_WRITE, &cache);
+        (void)cached_authority.resolve_cached_from(
+            default_workdir,
+            fs::name_string("allowed/.git/config"),
+            SANDBOX_WRITE,
+            &cache
+        );
     } catch (const SandboxError&) {
         denied_child = true;
     }
