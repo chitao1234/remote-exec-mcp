@@ -1,13 +1,16 @@
 #include "test_assert.h"
 #include <algorithm>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "platform/host_path.h"
 #include "platform/path_utils.h"
 #ifndef _WIN32
 #include <unistd.h>
 #endif
+#include "../src/transfer/transfer_glob.h"
 #include "policy/filesystem_sandbox.h"
 #include "policy/path_authority.h"
 #include "policy/path_compare.h"
@@ -870,6 +873,145 @@ void run_transfer_destination_boundary_cases() {
     fs::remove_all(root);
 }
 
+void test_transfer_glob_matcher() {
+    struct MatchCase {
+        const char* pattern;
+        const char* path;
+        bool directory;
+        bool excluded;
+    };
+    const MatchCase cases[] = {
+        {"**/*.log", "error.log", false, true},
+        {"**/*.log", "nested/error.log", false, true},
+        {"**/*.log", "nested/error.txt", false, false},
+        {".git/**", ".git", true, true},
+        {".git/**", ".git/config", false, true},
+        {".git/**", "git/config", false, false},
+        {"src/[ab].rs", "src/a.rs", false, true},
+        {"src/[ab].rs", "src/b.rs", false, true},
+        {"src/[ab].rs", "src/c.rs", false, false},
+        {"[!a]", "a", false, false},
+        {"[!a]", "b", false, true},
+        {"?", "a", false, true},
+        {"?", "ab", false, false},
+        {"?", "nested/a", false, false},
+        {"**", "nested/deep/file", false, true},
+        {"cache/", "cache", false, false},
+        {"cache/", "cache", true, true},
+        {"cache/", "cache/child", false, false},
+        {"", "file", false, false},
+    };
+
+    for (std::size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        const transfer_glob::Matcher matcher(std::vector<std::string>{cases[index].pattern});
+        const bool excluded = cases[index].directory
+                                  ? matcher.is_excluded_directory(cases[index].path)
+                                  : matcher.is_excluded_path(cases[index].path);
+        TEST_ASSERT(excluded == cases[index].excluded);
+    }
+
+    const transfer_glob::Matcher empty;
+    TEST_ASSERT(!empty.is_excluded_path("file"));
+    TEST_ASSERT(!empty.is_excluded_directory("directory"));
+
+    bool invalid_pattern_rejected = false;
+    try {
+        (void)transfer_glob::Matcher(std::vector<std::string>{"["});
+    } catch (const TransferFailure& failure) {
+        invalid_pattern_rejected =
+            failure.code == TransferRpcCode::TransferFailed
+            && std::string(failure.what()).find("unterminated character class")
+                   != std::string::npos;
+    }
+    TEST_ASSERT(invalid_pattern_rejected);
+}
+
+void test_transfer_excludes_export_and_import() {
+    const fs::path root = fs::unique_test_root("cpp-transfer-exclude-integration");
+    const fs::path source = root / "source";
+    const fs::path destination = root / "destination";
+    fs::create_directories(source / "nested");
+    fs::create_directories(source / ".git");
+    fs::create_directories(source / "src");
+    fs::create_directories(source / "cache");
+    fs::write_file_bytes(source / "keep.txt", "kept");
+    fs::write_file_bytes(source / "error.log", "excluded root log");
+    fs::write_file_bytes(source / "nested" / "error.log", "excluded nested log");
+    fs::write_file_bytes(source / ".git" / "config", "excluded metadata");
+    fs::write_file_bytes(source / "src" / "a.rs", "excluded a");
+    fs::write_file_bytes(source / "src" / "b.rs", "excluded b");
+    fs::write_file_bytes(source / "src" / "c.rs", "kept c");
+    fs::write_file_bytes(source / "cache" / "entry.txt", "excluded directory");
+
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    const PathResolutionContext paths(root.string(), "", nullptr);
+    remote_exec::wire::ExportOpen request;
+    request.sources.push_back(source.string());
+    request.exclude = {"**/*.log", ".git/**", "src/[ab].rs", "cache/"};
+    const auto prepared =
+        transfer_stream::prepare_export(config, paths, "source-instance", request);
+    auto import_request = transfer_destination(destination);
+    import_request.roots = prepared.roots;
+    const auto import_plan = transfer_stream::prepare_import(config, paths, import_request);
+    transfer_stream::ExportStream exported(prepared, import_plan.accept.root_plan, {});
+    transfer_stream::ImportWriter imported(import_plan);
+
+    std::set<std::string> exported_paths;
+    remote_exec::wire::TransferComplete completion;
+    transfer_stream::ExportStep step;
+    std::string error;
+    bool complete = false;
+    while (!complete) {
+        TEST_ASSERT(exported.next(&step, &error));
+        TEST_ASSERT(error.empty());
+        switch (step.kind) {
+        case transfer_stream::ExportStep::RootStart:
+            imported.begin_root(step.root_start.root_index, step.root_start.name);
+            break;
+        case transfer_stream::ExportStep::EntryStart:
+            exported_paths.insert(step.entry_start.rel_path);
+            imported.begin_entry(step.entry_start);
+            break;
+        case transfer_stream::ExportStep::Data:
+            imported.data(step.data);
+            break;
+        case transfer_stream::ExportStep::EntryEnd:
+            imported.end_entry();
+            break;
+        case transfer_stream::ExportStep::Complete:
+            completion = imported.finish();
+            complete = true;
+            break;
+        }
+    }
+
+    TEST_ASSERT(completion.files == 2U);
+    TEST_ASSERT(completion.directories == 3U);
+    TEST_ASSERT(completion.bytes == 10U);
+    TEST_ASSERT(exported_paths.count("keep.txt") == 1U);
+    TEST_ASSERT(exported_paths.count("nested") == 1U);
+    TEST_ASSERT(exported_paths.count("src/c.rs") == 1U);
+    TEST_ASSERT(exported_paths.count("error.log") == 0U);
+    TEST_ASSERT(exported_paths.count("nested/error.log") == 0U);
+    TEST_ASSERT(exported_paths.count(".git") == 0U);
+    TEST_ASSERT(exported_paths.count(".git/config") == 0U);
+    TEST_ASSERT(exported_paths.count("src/a.rs") == 0U);
+    TEST_ASSERT(exported_paths.count("src/b.rs") == 0U);
+    TEST_ASSERT(exported_paths.count("cache") == 0U);
+    TEST_ASSERT(exported_paths.count("cache/entry.txt") == 0U);
+    TEST_ASSERT(fs::read_file_bytes(destination / "keep.txt") == "kept");
+    TEST_ASSERT(fs::is_directory(destination / "nested"));
+    TEST_ASSERT(fs::read_file_bytes(destination / "src" / "c.rs") == "kept c");
+    TEST_ASSERT(!fs::exists(destination / "error.log"));
+    TEST_ASSERT(!fs::exists(destination / "nested" / "error.log"));
+    TEST_ASSERT(!fs::exists(destination / ".git"));
+    TEST_ASSERT(!fs::exists(destination / "src" / "a.rs"));
+    TEST_ASSERT(!fs::exists(destination / "src" / "b.rs"));
+    TEST_ASSERT(!fs::exists(destination / "cache"));
+    fs::remove_all(root);
+}
+
 #ifndef _WIN32
 remote_exec::wire::TransferComplete copy_streamed_tree(
     const DaemonConfig& config,
@@ -1362,6 +1504,8 @@ int main() {
     test_cached_authorization_preserves_drive_root(root);
 #endif
 
+    test_transfer_glob_matcher();
+    test_transfer_excludes_export_and_import();
     run_transfer_destination_boundary_cases();
     run_transfer_content_and_completion_cases();
     run_transfer_local_limit_cases();
