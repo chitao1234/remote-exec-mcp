@@ -32,9 +32,9 @@ bool code_page_available(unsigned int code_page) {
 }
 
 // Carry tests need the OS to reject incomplete sequences. Some code pages
-// (notably GB18030 on XP) report ERROR_INVALID_FLAGS and fall back to a
-// lenient conversion that accepts partial bytes, so the test is not
-// applicable there.
+// (notably GB18030 on XP) report ERROR_INVALID_FLAGS; NT 3.1 reports
+// ERROR_INVALID_PARAMETER for that strict flag. Both need lenient conversion,
+// so strict incomplete-byte rejection is not applicable there.
 bool code_page_detects_incomplete_sequences(unsigned int code_page, const std::string& partial) {
     if (!code_page_available(code_page)) {
         return false;
@@ -51,7 +51,8 @@ bool code_page_detects_incomplete_sequences(unsigned int code_page, const std::s
     if (result > 0) {
         return false;
     }
-    return GetLastError() != ERROR_INVALID_FLAGS;
+    const DWORD error = GetLastError();
+    return error != ERROR_INVALID_FLAGS && error != ERROR_INVALID_PARAMETER;
 }
 
 std::string raw_from_code_page(unsigned int code_page, const std::wstring& wide) {
@@ -175,6 +176,32 @@ void test_code_page_decode() {
     );
     assert_code_page_decode(950U, "\xA7\x41\xA6\x6E", "\xE4\xBD\xA0\xE5\xA5\xBD");
     assert_code_page_decode(949U, "\xC7\xD1\xB1\xDB", "\xED\x95\x9C\xEA\xB8\x80");
+}
+
+void test_installed_code_pages_decode_high_bytes() {
+    // Availability must not be inferred through the decoder under test: an
+    // unsupported strict flag used to skip every installed NT 3.1 code page.
+    for (const UINT code_page : {GetACP(), GetOEMCP()}) {
+        const auto raw =
+            raw_from_code_page(code_page, std::wstring(L"caf") + static_cast<wchar_t>(0x00e9U));
+        wchar_t decoded[8] = {};
+        const int length = MultiByteToWideChar(
+            code_page,
+            0U,
+            raw.data(),
+            static_cast<int>(raw.size()),
+            decoded,
+            8
+        );
+        TEST_ASSERT(length > 0);
+        const auto expected = win32_utf8::utf8_from_wide(std::wstring(decoded, length));
+        TEST_ASSERT(utf8_from_windows_code_page_for_test(code_page, raw) == expected);
+        std::string carry;
+        TEST_ASSERT(
+            decode_console_output_for_test(code_page, 99999U, &carry, raw, true) == expected
+        );
+        TEST_ASSERT(carry.empty());
+    }
 }
 
 void assert_decode_split_carry(
@@ -393,6 +420,7 @@ int main() {
     test_utf8_to_wide();
     test_invalid_utf8_to_wide();
     test_code_page_decode();
+    test_installed_code_pages_decode_high_bytes();
     test_decode_carry();
     test_utf8_stream_split_chunks();
     test_utf8_stream_preserves_valid_multibyte_sequences();

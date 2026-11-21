@@ -65,25 +65,30 @@ std::string utf8_from_wide(const std::wstring& wide) {
     return win32_utf8::utf8_from_wide(wide);
 }
 
+int code_page_wide_length(UINT code_page, const char* raw, int size, DWORD* flags) {
+    *flags = MB_ERR_INVALID_CHARS;
+    int length = MultiByteToWideChar(code_page, *flags, raw, size, nullptr, 0);
+    if (length <= 0) {
+        const DWORD error = GetLastError();
+        // NT 3.1 reports INVALID_PARAMETER for the unsupported strict flag;
+        // newer systems use INVALID_FLAGS. A retry with no flags still rejects
+        // unavailable code pages and other invalid conversion parameters.
+        if (error == ERROR_INVALID_FLAGS || error == ERROR_INVALID_PARAMETER) {
+            *flags = 0U;
+            length = MultiByteToWideChar(code_page, *flags, raw, size, nullptr, 0);
+        }
+    }
+    return length;
+}
+
 std::string utf8_from_code_page(UINT code_page, const std::string& raw) {
     if (raw.empty()) {
         return "";
     }
 
-    DWORD flags = MB_ERR_INVALID_CHARS;
-    int wide_length =
-        MultiByteToWideChar(code_page, flags, raw.data(), static_cast<int>(raw.size()), nullptr, 0);
-    if (wide_length <= 0 && GetLastError() == ERROR_INVALID_FLAGS) {
-        flags = 0;
-        wide_length = MultiByteToWideChar(
-            code_page,
-            flags,
-            raw.data(),
-            static_cast<int>(raw.size()),
-            nullptr,
-            0
-        );
-    }
+    DWORD flags = 0U;
+    const int wide_length =
+        code_page_wide_length(code_page, raw.data(), static_cast<int>(raw.size()), &flags);
     if (wide_length <= 0) {
         throw std::runtime_error(last_error_message("MultiByteToWideChar"));
     }
@@ -112,15 +117,8 @@ bool code_page_decodes(UINT code_page, const char* raw, std::size_t raw_size) {
         return false;
     }
 
-    DWORD flags = MB_ERR_INVALID_CHARS;
-    int wide_length =
-        MultiByteToWideChar(code_page, flags, raw, static_cast<int>(raw_size), nullptr, 0);
-    if (wide_length <= 0 && GetLastError() == ERROR_INVALID_FLAGS) {
-        flags = 0;
-        wide_length =
-            MultiByteToWideChar(code_page, flags, raw, static_cast<int>(raw_size), nullptr, 0);
-    }
-    return wide_length > 0;
+    DWORD flags = 0U;
+    return code_page_wide_length(code_page, raw, static_cast<int>(raw_size), &flags) > 0;
 }
 
 unsigned int max_code_page_char_size(UINT code_page) {
