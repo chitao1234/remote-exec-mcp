@@ -1,74 +1,22 @@
+#include "platform/platform.h"
+
 #include <cstdlib>
 #include <stdexcept>
-#include <string>
-#include <vector>
 
-#ifdef _WIN32
-#include <cctype>
-#include <windows.h>
-#else
-#include <errno.h>
 #ifndef __ANDROID__
 #include <pwd.h>
 #endif
-#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#endif
 
-#include "core/shell_policy_internal.h"
-#include "platform/host_path.h"
 #include "platform/path_utils.h"
-#include "platform/platform.h"
-#include "policy/path_compare.h"
-#ifndef _WIN32
 #include "platform/posix_fd.h"
 #include "platform/posix_process.h"
-#endif
-#include "core/text_utils.h"
 
-#ifndef _WIN32
 extern char** environ;
-#endif
 
 namespace {
 
-#ifdef _WIN32
-using platform_detail::is_windows_bash_family;
-using platform_detail::is_windows_cmd_family;
-using platform_detail::is_windows_command_family;
-using platform_detail::shell_basename_lower;
-
-bool is_windows_powershell_family(const std::string& lower) {
-    return lower == "powershell.exe" || lower == "powershell" || lower == "pwsh.exe"
-           || lower == "pwsh";
-}
-
-bool is_windows_nt_version(DWORD version) {
-    return (version & 0x80000000UL) == 0;
-}
-
-std::string windows_default_shell_for_version(DWORD version) {
-    return is_windows_nt_version(version) ? "cmd.exe" : "command.com";
-}
-
-std::string windows_default_shell_fallback() {
-    return windows_default_shell_for_version(GetVersion());
-}
-
-std::string resolve_windows_shell_path(
-    const std::string& shell,
-    const std::string& windows_posix_root
-) {
-    std::string resolved;
-    if (host_path::resolve_absolute_input(shell, windows_posix_root, &resolved)) {
-        return resolved;
-    }
-    return shell;
-}
-#endif
-
-#ifndef _WIN32
 bool is_path_like(const std::string& command) {
     return command.find('/') != std::string::npos || command.find('\\') != std::string::npos
            || platform::is_absolute_path(command);
@@ -154,7 +102,6 @@ std::string passwd_shell() {
     return entry->pw_shell;
 }
 #endif
-#endif
 
 } // namespace
 
@@ -164,16 +111,6 @@ std::string resolve_default_shell(
     const std::string& configured_default_shell,
     const std::string& windows_posix_root
 ) {
-#ifdef _WIN32
-    if (!configured_default_shell.empty()) {
-        return resolve_windows_shell_path(configured_default_shell, windows_posix_root);
-    }
-    const char* comspec = std::getenv("COMSPEC");
-    if (comspec != nullptr && comspec[0] != '\0') {
-        return comspec;
-    }
-    return windows_default_shell_fallback();
-#else
     (void)windows_posix_root;
     if (!configured_default_shell.empty()) {
         const std::string resolved = validate_unix_shell_candidate(configured_default_shell);
@@ -224,7 +161,6 @@ std::string resolve_default_shell(
         "no usable default shell found; tried SHELL, passwd shell, bash, sh, and /bin/sh"
     );
 #endif
-#endif
 }
 
 std::string selected_shell(
@@ -233,27 +169,16 @@ std::string selected_shell(
     const std::string& windows_posix_root
 ) {
     const std::string shell = shell_override.empty() ? default_shell : shell_override;
-#ifdef _WIN32
-    return resolve_windows_shell_path(shell, windows_posix_root);
-#else
     (void)windows_posix_root;
     return shell;
-#endif
 }
 
 bool should_set_chere_invoking(const std::string& shell, const std::string& windows_posix_root) {
+    (void)shell;
+    (void)windows_posix_root;
 #ifdef __CYGWIN__
-    (void)shell;
-    (void)windows_posix_root;
     return true;
-#elif defined(_WIN32)
-    if (platform_detail::is_windows_bash_family(platform_detail::shell_basename_lower(shell))) {
-        return true;
-    }
-    return !windows_posix_root.empty() && host_path_is_within(shell, windows_posix_root);
 #else
-    (void)shell;
-    (void)windows_posix_root;
     return false;
 #endif
 }
@@ -266,46 +191,11 @@ std::vector<std::string> shell_argv(
     std::vector<std::string> argv;
     argv.push_back(shell);
 
-#ifdef _WIN32
-    const std::string lower = shell_basename_lower(shell);
-    if (is_windows_powershell_family(lower)) {
-        if (!login) {
-            argv.push_back("-NoProfile");
-        }
-        argv.push_back("-Command");
-        argv.push_back(command);
-        return argv;
-    }
-    if (is_windows_bash_family(lower)) {
-        if (login) {
-            argv.push_back("-l");
-        }
-        argv.push_back("-c");
-        argv.push_back(command);
-        return argv;
-    }
-    if (is_windows_cmd_family(lower)) {
-        if (!login) {
-            argv.push_back("/D");
-        }
-        argv.push_back("/C");
-        argv.push_back(command);
-        return argv;
-    }
-    if (is_windows_command_family(lower)) {
-        argv.push_back("/C");
-        argv.push_back(command);
-        return argv;
-    }
-    argv.push_back("/C");
-    argv.push_back(command);
-#else
     if (login) {
         argv.push_back("-l");
     }
     argv.push_back("-c");
     argv.push_back(command);
-#endif
 
     return argv;
 }

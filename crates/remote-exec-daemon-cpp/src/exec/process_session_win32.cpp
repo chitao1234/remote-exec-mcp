@@ -21,7 +21,6 @@
 
 #include "core/exception_message.h"
 #include "core/logging.h"
-#include "core/shell_policy_internal.h"
 #include "core/text_utils.h"
 #include "core/uuid.h"
 #include "exec/console_output.h"
@@ -40,6 +39,7 @@
 #include "platform/win32_process_launch.h"
 #include "platform/win32_process_tree.h"
 #include "platform/win32_scoped.h"
+#include "platform/win32_shell.h"
 #include "platform/win32_utf8.h"
 #include "win32_pipe_io.h"
 
