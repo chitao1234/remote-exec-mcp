@@ -68,9 +68,11 @@ STATE_COMMON_SRCS = \
 	$(SOURCE_PREFIX)src/core/uuid.cpp
 STATE_POSIX_SRCS = \
 	$(STATE_COMMON_SRCS) \
+	$(SOURCE_PREFIX)src/core/state_paths_posix.cpp \
 	$(SOURCE_PREFIX)src/core/state_lock_posix.cpp
 STATE_WINDOWS_SRCS = \
 	$(STATE_COMMON_SRCS) \
+	$(SOURCE_PREFIX)src/core/state_paths_win32.cpp \
 	$(SOURCE_PREFIX)src/core/state_lock_win32.cpp \
 	$(SOURCE_PREFIX)src/core/uuid_win32.cpp
 
