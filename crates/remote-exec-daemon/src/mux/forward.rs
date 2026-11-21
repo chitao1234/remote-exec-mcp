@@ -137,6 +137,19 @@ impl RelayDiagnostics {
 
 fn routine_relay_end(error: &anyhow::Error) -> bool {
     if let Some(domain) = error.downcast_ref::<DomainError>() {
+        // A reset during setup means traffic never reached an established relay.
+        if matches!(
+            RpcErrorCode::from_wire_value(domain.code.as_str()),
+            Some(
+                RpcErrorCode::PortConnectFailed
+                    | RpcErrorCode::PortBindFailed
+                    | RpcErrorCode::PortInUse
+                    | RpcErrorCode::UnknownEndpoint
+                    | RpcErrorCode::InvalidEndpoint
+            )
+        ) {
+            return false;
+        }
         return domain.system.as_ref().is_some_and(|system| {
             matches!(
                 system.kind.as_str(),
@@ -1618,6 +1631,21 @@ mod lifecycle_tests {
     use crate::ownership::{Ownership, OwnershipLimits};
     use std::time::Duration;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn setup_reset_remains_visible_while_connected_reset_is_routine() {
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        for setup in [
+            system_error::connect_error("127.0.0.1:1", &reset),
+            system_error::bind_error("127.0.0.1:1", &reset),
+            system_error::resolve_error("endpoint:1", &reset),
+        ] {
+            assert!(!routine_relay_end(&setup.into()));
+        }
+        assert!(routine_relay_end(
+            &system_error::read_error("127.0.0.1:1", &reset).into()
+        ));
+    }
 
     fn manager(limit: usize) -> Arc<ForwardManager> {
         let ownership = Ownership::new(OwnershipLimits {
