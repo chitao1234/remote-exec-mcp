@@ -11,6 +11,7 @@
 
 #include "core/logging.h"
 #include "core/state_lock.h"
+#include "core/state_paths.h"
 #include "core/stdio_retry.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"

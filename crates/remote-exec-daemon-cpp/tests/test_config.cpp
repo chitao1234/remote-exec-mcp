@@ -12,6 +12,7 @@
 
 #include "core/config.h"
 #include "core/state_lock.h"
+#include "core/state_paths.h"
 #include "platform/path_utils.h"
 #include "test_contract_fixtures.h"
 #include "test_filesystem.h"
