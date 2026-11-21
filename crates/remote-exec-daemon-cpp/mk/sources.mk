@@ -25,6 +25,7 @@ POLICY_SRCS = \
 	$(SOURCE_PREFIX)src/policy/filesystem_sandbox.cpp
 
 SANDBOX_POSIX_SRCS = $(SOURCE_PREFIX)src/policy/sandbox_canonicalize_posix.cpp
+PATH_COMPARE_WINDOWS_SRCS = $(SOURCE_PREFIX)src/policy/path_compare_win32.cpp
 SANDBOX_WINDOWS_SRCS = $(SOURCE_PREFIX)src/policy/sandbox_canonicalize_win32.cpp
 
 RPC_FAILURE_SRCS = $(SOURCE_PREFIX)src/rpc/rpc_failures.cpp
@@ -53,6 +54,7 @@ APPLY_PATCH_CLI_SRCS = \
 WINDOWS_APPLY_PATCH_CLI_SRCS = \
 	$(APPLY_PATCH_CLI_COMMON_SRCS) \
 	$(PATH_UTILS_WINDOWS_SRCS) \
+	$(PATH_COMPARE_WINDOWS_SRCS) \
 	$(SANDBOX_WINDOWS_SRCS) \
 	$(WIN32_ERROR_SRCS)
 
@@ -269,6 +271,7 @@ WINDOWS_BASE_SRCS_NO_MAIN = \
 	$(SOURCE_PREFIX)src/transfer/transfer_paths_win32.cpp \
 	$(PATH_UTILS_WINDOWS_SRCS) \
 	$(SOURCE_PREFIX)src/runtime/shutdown_wait_win32.cpp \
+	$(PATH_COMPARE_WINDOWS_SRCS) \
 	$(SANDBOX_WINDOWS_SRCS) \
 	$(SOURCE_PREFIX)src/exec/exec_output_win32.cpp \
 	$(SHELL_POLICY_WINDOWS_SRCS) \
@@ -302,6 +305,7 @@ HOST_PATCH_SRCS = \
 WINDOWS_PATCH_TEST_SRCS = \
 	$(PATCH_TEST_COMMON_SRCS) \
 	$(PATH_UTILS_WINDOWS_SRCS) \
+	$(PATH_COMPARE_WINDOWS_SRCS) \
 	$(SANDBOX_WINDOWS_SRCS) \
 	$(WIN32_ERROR_SRCS)
 
