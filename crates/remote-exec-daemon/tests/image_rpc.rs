@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use image::{GenericImageView, ImageFormat};
-use remote_exec_proto::generated::{contract::MessageKind, messages::rpc};
+use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{ImageReadRequest, ImageReadResponse};
 use remote_exec_test_support::images::{blank_png, large_png, png_at_file_size};
 use support::test_helpers::DEFAULT_TEST_TARGET;
@@ -98,7 +98,7 @@ async fn image_read_round_trips_real_large_png_and_exact_image_byte_limit() {
                 },
             )
             .await;
-        let response = remote_exec_mux::read_response_tlv::<rpc::ImageRead>(&mut stream)
+        let response = remote_exec_mux::image::read_image_response(&mut stream, 20 * 1024 * 1024)
             .await
             .unwrap();
         assert_eq!(response.mime_type, "image/png");
@@ -106,6 +106,42 @@ async fn image_read_round_trips_real_large_png_and_exact_image_byte_limit() {
         assert!(response.bytes.0 == original, "original image bytes changed");
     }
     drop(mux);
+}
+
+#[tokio::test]
+async fn prepared_image_survives_backpressure_beyond_the_operation_deadline() {
+    use std::time::Duration;
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "request_timeout_ms = 500",
+    )
+    .await;
+    let original = large_png();
+    tokio::fs::write(fixture.workdir.join("slow.png"), original)
+        .await
+        .unwrap();
+    let mux = fixture.connect_mux().await;
+    let mut stream = mux
+        .write_request(
+            MessageKind::ImageReadRequest,
+            &ImageReadRequest {
+                path: "slow.png".into(),
+                workdir: None,
+                detail: None,
+            },
+        )
+        .await;
+    let (kind, first) = remote_exec_mux::read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::RawData);
+    // Receiving the first data frame proves preparation finished. Hold the
+    // receive window beyond the operation deadline, then resume the same image.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let rest = remote_exec_mux::image::read_image_response(&mut stream, 20 * 1024 * 1024)
+        .await
+        .unwrap();
+    assert_eq!(first, original[..first.len()]);
+    assert_eq!(rest.bytes.0, original[first.len()..]);
+    assert_eq!(rest.mime_type, "image/png");
 }
 
 #[tokio::test]

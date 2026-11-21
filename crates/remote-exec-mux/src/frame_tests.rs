@@ -122,10 +122,9 @@ impl AsyncRead for ControlledIo {
 fn incomplete_large_frame_grows_only_with_received_bytes_and_preserves_spare_capacity() {
     let io = ControlledIo::default();
     let mut reader = FramedRead::new(io.clone());
-    let body_size = 16 * 1024 * 1024;
+    let body_size = 4 * 1024 * 1024;
     let header =
-        remote_exec_proto::envelope::encode_header(MessageKind::ImageReadResponse, body_size)
-            .unwrap();
+        remote_exec_proto::envelope::encode_header(MessageKind::RawData, body_size).unwrap();
     io.feed(&header);
     cancel_pending(read_frame(&mut reader));
     assert!(reader.receive.body.is_empty());
@@ -542,21 +541,16 @@ fn invalid_outbound_length_never_enters_the_send_queue() {
 }
 
 #[test]
-fn image_length_is_checked_after_kind_and_before_allocating_a_body() {
+fn oversized_length_is_rejected_before_allocating_a_body() {
     use super::FrameRead;
-    let header = remote_exec_proto::envelope::encode_header(
-        MessageKind::ImageReadResponse,
-        20 * 1024 * 1024,
-    )
-    .unwrap();
+    // Canonical varint of a 20 MiB envelope, followed by its message kind.
+    let header = [0x81, 0x80, 0x80, 0x0a, MessageKind::RawData.id()];
     let io = ControlledIo::default();
     let mut reader = FramedRead::new(io.clone());
-    // A length alone cannot authorize the large image allocation. Cancellation
-    // here must retain the prefix and still leave the body unallocated.
-    io.feed(&header[..header.len() - 1]);
+    io.feed(&header[..header.len() - 2]);
     cancel_pending(read_frame(&mut reader));
     assert_eq!(reader.receive.body.capacity(), 0);
-    io.feed(&[MessageKind::FileReadComplete.id()]);
+    io.feed(&header[header.len() - 2..]);
     assert!(matches!(
         ready(read_frame(&mut reader)),
         Err(FrameError::TooLarge)
@@ -566,9 +560,9 @@ fn image_length_is_checked_after_kind_and_before_allocating_a_body() {
 }
 
 #[tokio::test]
-async fn image_frames_larger_than_the_ordinary_limit_survive_cancelled_reads() {
-    let payload = vec![0xa5; 9 * 1024 * 1024];
-    let wire = encode_frame(MessageKind::ImageReadResponse, &payload).unwrap();
+async fn large_frames_survive_cancelled_reads() {
+    let payload = vec![0xa5; 4 * 1024 * 1024];
+    let wire = encode_frame(MessageKind::RawData, &payload).unwrap();
     let io = ControlledIo::default();
     let mut reader = FramedRead::new(io.clone());
     for part in wire.chunks(128 * 1024) {
@@ -582,7 +576,7 @@ async fn image_frames_larger_than_the_ordinary_limit_survive_cancelled_reads() {
     // ready. Use the runtime so that self-wakes are polled to completion.
     assert_eq!(
         read_frame(&mut reader).await.unwrap(),
-        (MessageKind::ImageReadResponse, payload)
+        (MessageKind::RawData, payload)
     );
 }
 

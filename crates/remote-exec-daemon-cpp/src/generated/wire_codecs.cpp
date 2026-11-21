@@ -3129,6 +3129,40 @@ Json encode(const Hello& value) {
     return out;
 }
 
+bool decode(const Json& value, ImageReadComplete* out, std::string* error) {
+    if (!value.is_object()) {
+        return fail("ImageReadComplete must be an object", error);
+    }
+    {
+        const auto it = value.find("mime_type");
+        if (it == value.end()) {
+            return fail("ImageReadComplete.mime_type is required", error);
+        }
+        if (!decode_string(*it, &out->mime_type, "ImageReadComplete.mime_type", error)) {
+            return false;
+        }
+    }
+    {
+        const auto it = value.find("detail");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_string(*it, &out->detail.value, "ImageReadComplete.detail", error)) {
+                return false;
+            }
+            out->detail.has = true;
+        }
+    }
+    return true;
+}
+
+Json encode(const ImageReadComplete& value) {
+    Json out = Json::object();
+    out["mime_type"] = value.mime_type;
+    if (value.detail.has) {
+        out["detail"] = value.detail.value;
+    }
+    return out;
+}
+
 bool decode(const Json& value, ImageReadRequest* out, std::string* error) {
     if (!value.is_object()) {
         return fail("ImageReadRequest must be an object", error);

@@ -14,60 +14,81 @@
 #include "platform/platform.h"
 #include "policy/file_ops.h"
 #include "policy/path_authority.h"
+#include "rpc/error_context.h"
 #include "rpc/file_request_utils.h"
 #include "rpc/rpc_failures.h"
 #include "rpc/server_request_utils.h"
 
 namespace {
 
-class FileResponseProducer : public MuxRpc::Result::Producer {
+class ImageResponseProducer : public MuxRpc::Result::Producer {
 public:
-    FileResponseProducer(
-        remote_exec::contract::MessageKind kind,
-        std::vector<std::uint8_t> prefix,
-        std::shared_ptr<RpcFileSource> source,
-        std::vector<std::uint8_t> suffix
+    ImageResponseProducer(
+        ImageReadResult image,
+        remote_exec::wire::ImageReadComplete metadata,
+        std::string path,
+        std::uint16_t minor
     )
-        : source_(std::move(source)), suffix_(std::move(suffix)), remaining_(source_->length) {
-        const auto total = static_cast<std::uint64_t>(prefix.size()) + remaining_ + suffix_.size();
-        if (total >= remote_exec::contract::message_max_envelope_bytes(kind))
-            throw std::length_error("streamed response exceeds the envelope limit");
-        header_ = remote_exec::mux::encode_envelope_prefix(kind, static_cast<std::size_t>(total));
-        header_.insert(header_.end(), prefix.begin(), prefix.end());
-    }
+        : source_(std::move(image.source)),
+          terminal_(
+              mux_session_detail::encode_message<
+                  remote_exec::contract::MessageKind::ImageReadComplete>(metadata, minor)
+                  .take_envelope(minor)
+          ),
+          path_(std::move(path)), remaining_(source_->length), minor_(minor) {}
+    const char* operation() const override { return "image_read"; }
     MuxRpc::Result::Chunk next(std::size_t max_bytes) override {
-        if (!header_.empty())
-            return {OwnedBytes(std::move(header_)), remaining_ == 0U && suffix_.empty()};
         if (remaining_) {
-            const auto count =
-                static_cast<std::size_t>(std::min<std::uint64_t>(remaining_, max_bytes));
+            const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(
+                remaining_,
+                max_bytes > terminal_.retained_size() + 16U
+                    ? max_bytes - terminal_.retained_size() - 16U
+                    : 0U
+            ));
             if (!count)
-                throw std::invalid_argument("streamed response read size is zero");
+                throw std::invalid_argument("image response read size is zero");
             std::vector<std::uint8_t> bytes(count);
-            if (stdio_retry::fread_some(
-                    source_->file.get(),
-                    reinterpret_cast<char*>(bytes.data()),
-                    count
-                )
-                != count)
-                throw std::runtime_error("streamed response source ended before its declared size");
+            errno = 0;
+            const auto received = stdio_retry::fread_some(
+                source_->file.get(),
+                reinterpret_cast<char*>(bytes.data()),
+                count
+            );
+            const auto saved_error = errno;
+            if (received != count) {
+                std::string cause = "image read `" + path_ + "` at offset "
+                                    + std::to_string(source_->length - remaining_) + ": expected "
+                                    + std::to_string(count) + " bytes, received "
+                                    + std::to_string(received);
+                if (std::ferror(source_->file.get()) && saved_error)
+                    cause += ": " + errno_error::message_from_errno(saved_error);
+                else
+                    cause += ": source ended before its declared size";
+                throw ImageFailure(ImageRpcCode::Internal, cause);
+            }
             remaining_ -= count;
-            return {OwnedBytes(std::move(bytes)), remaining_ == 0U && suffix_.empty()};
+            auto frames = mux_session_detail::EncodedMessage::raw_data(std::move(bytes))
+                              .take_envelope(minor_);
+            if (!remaining_)
+                frames.append(std::move(terminal_));
+            return {std::move(frames), remaining_ == 0U, {}};
         }
-        return {OwnedBytes(std::move(suffix_)), true};
+        return {std::move(terminal_), true, {}};
     }
 
 private:
     std::shared_ptr<RpcFileSource> source_;
-    std::vector<std::uint8_t> header_;
-    std::vector<std::uint8_t> suffix_;
+    OwnedBytes terminal_;
+    std::string path_;
     std::uint64_t remaining_;
+    std::uint16_t minor_;
 };
 
 class TextReadProducer : public MuxRpc::Result::Producer {
 public:
     TextReadProducer(std::unique_ptr<FileReadStream> source, std::uint16_t minor)
         : source_(std::move(source)), minor_(minor) {}
+    const char* operation() const override { return "file_read"; }
     MuxRpc::Result::Chunk next(std::size_t) override {
         try {
             std::string bytes;
@@ -89,30 +110,18 @@ public:
                     .take_envelope(minor_),
                 true
             };
-        } catch (const FileFailure& error) {
-            return failure(file_error_code_name(error.code), error.what());
-        } catch (const std::exception& error) {
-            return failure("internal_error", error.what());
+        } catch (...) {
+            return {
+                OwnedBytes(),
+                true,
+                std::unique_ptr<remote_exec::wire::Error>(
+                    new remote_exec::wire::Error(rpc_failure(std::current_exception()))
+                )
+            };
         }
     }
 
 private:
-    MuxRpc::Result::Chunk failure(const char* code, const std::string& message) {
-        remote_exec::wire::Error error;
-        const auto spec = rpc_error_spec(code);
-        error.kind = remote_exec::contract::error_kind_name(spec->kind);
-        error.code = spec->wire;
-        error.message = message;
-        error.retryable = spec->retryable;
-        return {
-            mux_session_detail::encode_message<remote_exec::contract::MessageKind::Error>(
-                error,
-                minor_
-            )
-                .take_envelope(minor_),
-            true
-        };
-    }
     std::unique_ptr<FileReadStream> source_;
     std::uint16_t minor_;
 };
@@ -154,22 +163,6 @@ MuxRpc::Result make_error(
 }
 
 } // namespace
-
-MuxRpc::Result MuxRpc::Result::streamed(
-    remote_exec::contract::MessageKind kind,
-    std::vector<std::uint8_t> prefix,
-    std::shared_ptr<RpcFileSource> source,
-    std::vector<std::uint8_t> suffix
-) {
-    return produced(
-        std::make_shared<FileResponseProducer>(
-            kind,
-            std::move(prefix),
-            std::move(source),
-            std::move(suffix)
-        )
-    );
-}
 
 void MuxRpc::Result::defer_cleanup(BlockingPool* pool) {
     if (!producer_ || !pool)
@@ -232,8 +225,8 @@ MuxRpc::Result MuxRpc::dispatch(
     if (request_kind == remote_exec::contract::MessageKind::ImageReadRequest) {
         remote_exec::wire::ImageReadRequest request;
         std::string error;
-        if (!mux_session_detail::decode_message<remote_exec::contract::RpcTraits<
-                remote_exec::contract::RpcOperation::ImageRead>::kRequestKind>(
+        if (!mux_session_detail::decode_message<
+                remote_exec::contract::MessageKind::ImageReadRequest>(
                 request_kind,
                 body,
                 &request,
@@ -302,11 +295,15 @@ MuxRpc::Result MuxRpc::file_read(
             std::make_shared<TextReadProducer>(open_file_read(paths_, text_decode_, spec), minor)
         );
     } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what(), minor);
+        return make_error("sandbox_denied", exception_message(std::current_exception()), minor);
     } catch (const FileFailure& failure) {
-        return make_error(file_error_code_name(failure.code), failure.what(), minor);
+        return make_error(
+            file_error_code_name(failure.code),
+            exception_message(std::current_exception()),
+            minor
+        );
     } catch (const std::exception& error) {
-        return make_error("internal_error", error.what(), minor);
+        return make_error("internal_error", exception_message(std::current_exception()), minor);
     }
 }
 
@@ -346,11 +343,15 @@ MuxRpc::Result MuxRpc::file_edit(
         response.line_count = outcome.line_count;
         return Result::success<remote_exec::contract::RpcOperation::FileEdit>(response, minor);
     } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what(), minor);
+        return make_error("sandbox_denied", exception_message(std::current_exception()), minor);
     } catch (const FileFailure& failure) {
-        return make_error(file_error_code_name(failure.code), failure.what(), minor);
+        return make_error(
+            file_error_code_name(failure.code),
+            exception_message(std::current_exception()),
+            minor
+        );
     } catch (const std::exception& error) {
-        return make_error("internal_error", error.what(), minor);
+        return make_error("internal_error", exception_message(std::current_exception()), minor);
     }
 }
 
@@ -365,35 +366,27 @@ MuxRpc::Result MuxRpc::image_read(
         const std::string path = authority.resolve_from(base, request.path, SANDBOX_READ);
         ImageReadResult image = read_image_original(authority, path);
 
-        remote_exec::wire::ImageReadResponse metadata;
+        remote_exec::wire::ImageReadComplete metadata;
         metadata.mime_type = std::move(image.mime_type);
         metadata.detail = request.detail;
-        std::vector<std::uint8_t> prefix;
-        remote_exec::id_tlv::Codec<remote_exec::wire::ImageReadResponse>::write_stream_prefix(
-            &prefix,
-            metadata,
-            image.source->length,
-            minor
-        );
-        std::vector<std::uint8_t> suffix;
-        remote_exec::id_tlv::Codec<remote_exec::wire::ImageReadResponse>::write_stream_suffix(
-            &suffix,
-            metadata,
-            image.source->length,
-            minor
-        );
-        return Result::streamed(
-            remote_exec::contract::MessageKind::ImageReadResponse,
-            std::move(prefix),
-            std::move(image.source),
-            std::move(suffix)
+        return Result::produced(
+            std::make_shared<ImageResponseProducer>(
+                std::move(image),
+                std::move(metadata),
+                path,
+                minor
+            )
         );
     } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what(), minor);
+        return make_error("sandbox_denied", exception_message(std::current_exception()), minor);
     } catch (const ImageFailure& failure) {
-        return make_error(image_error_code_name(failure.code), failure.what(), minor);
+        return make_error(
+            image_error_code_name(failure.code),
+            exception_message(std::current_exception()),
+            minor
+        );
     } catch (const std::exception& error) {
-        return make_error("internal_error", error.what(), minor);
+        return make_error("internal_error", exception_message(std::current_exception()), minor);
     }
 }
 
@@ -431,9 +424,9 @@ MuxRpc::Result MuxRpc::patch_apply(
         }
         return Result::success<remote_exec::contract::RpcOperation::PatchApply>(response, minor);
     } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", error.what(), minor);
+        return make_error("sandbox_denied", exception_message(std::current_exception()), minor);
     } catch (const PatchApplyPartialError& error) {
-        std::string message = error.what();
+        std::string message = exception_message(std::current_exception());
         message += "\nPartial success. Updated the following files:\n";
         for (const auto& path : error.updated_paths())
             message += path + "\n";
@@ -444,8 +437,12 @@ MuxRpc::Result MuxRpc::patch_apply(
             error.updated_paths()
         );
     } catch (const PatchLimitError& error) {
-        return make_error("patch_limit_exceeded", error.what(), minor);
+        return make_error(
+            "patch_limit_exceeded",
+            exception_message(std::current_exception()),
+            minor
+        );
     } catch (const std::exception& error) {
-        return make_error("patch_failed", error.what(), minor);
+        return make_error("patch_failed", exception_message(std::current_exception()), minor);
     }
 }

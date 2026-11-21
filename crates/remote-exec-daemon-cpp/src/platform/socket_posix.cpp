@@ -27,7 +27,7 @@ namespace {
 std::string socket_error_message_from_code(const std::string& operation, int error) {
     std::ostringstream out;
     out << operation << " failed";
-    out << ": " << errno_error::message_from_errno(error);
+    out << ": " << errno_error::message_from_errno(error) << " (errno " << error << ")";
     return out.str();
 }
 

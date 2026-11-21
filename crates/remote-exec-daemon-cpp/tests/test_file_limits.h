@@ -28,6 +28,18 @@ inline void run_file_limit_tests() {
     TEST_ASSERT(initial.lines_returned == 1U);
     TEST_ASSERT(initial.has_total_lines && initial.total_lines == 1U && initial.eof);
 
+    auto missing = read;
+    missing.path = "missing.txt";
+    bool missing_failed = false;
+    try {
+        (void)read_file_text(paths, settings, missing);
+    } catch (const FileFailure& error) {
+        missing_failed = error.code == FileRpcCode::Missing;
+        TEST_ASSERT(std::string(error.what()).find("missing.txt") != std::string::npos);
+        TEST_ASSERT(std::string(error.what()).find("errno") != std::string::npos);
+    }
+    TEST_ASSERT(missing_failed);
+
     FileEditRequestSpec edit;
     edit.path = read.path;
     edit.old_string = "abc";
@@ -174,6 +186,8 @@ inline void run_file_limit_tests() {
         unrepresentable->finish();
     } catch (const FileFailure& error) {
         encode_rejected = error.code == FileRpcCode::WriteFailed;
+        TEST_ASSERT(std::string(error.what()).find("cannot be represented") != std::string::npos);
+        TEST_ASSERT(std::string(error.what()).find("bounded.txt") != std::string::npos);
     }
     TEST_ASSERT(encode_rejected);
     unrepresentable.reset();

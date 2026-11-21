@@ -11,14 +11,17 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
+#include "core/exception_message.h"
 #include "core/logging.h"
 #include "core/utf8_text.h"
 #include "platform/path_utils.h"
+#include "platform/platform.h"
 
 namespace {
 
 bool seek_file(FILE* file, std::uint64_t offset) {
     if (offset > static_cast<std::uint64_t>(std::numeric_limits<long>::max())) {
+        errno = EOVERFLOW;
         return false;
     }
     return std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0;
@@ -26,7 +29,21 @@ bool seek_file(FILE* file, std::uint64_t offset) {
 
 ScopedFile create_replay_file(const std::string& path, std::uint64_t window_bytes) {
     ExecReplayLog::validate_window(window_bytes);
-    return ScopedFile(path_utils::open_file_exclusive(path));
+    ScopedFile file(path_utils::open_file_exclusive(path));
+    if (!file.valid()) {
+        const int error = errno;
+        throw std::runtime_error(
+            errno_error::operation_failed("create exec replay `" + path + "`", error)
+        );
+    }
+    return file;
+}
+
+std::string replay_io_failure(const char* operation, const std::string& path, int error) {
+    const auto context = std::string(operation) + " exec replay `" + path + "`";
+    if (!error)
+        return context + " failed without an errno value";
+    return errno_error::operation_failed(context, error) + " (errno " + std::to_string(error) + ")";
 }
 
 } // namespace
@@ -54,8 +71,11 @@ ExecReplayLog::ExecReplayLog(const std::string& path, std::uint64_t window_bytes
             remove_file();
         throw;
     }
-    if (!file_.valid())
-        throw std::runtime_error("failed to create exec replay log `" + output_path_ + "`");
+    if (!file_.valid()) {
+        // The opening caller captures its own error before transferring a
+        // valid file. An invalid adopted FILE has no trustworthy last errno.
+        throw std::runtime_error("exec replay allocator supplied no file `" + output_path_ + "`");
+    }
 }
 
 ExecReplayLog::ExecReplayLog(std::uint64_t memory_window_bytes)
@@ -69,7 +89,17 @@ ExecReplayLog::ExecReplayLog(std::uint64_t memory_window_bytes)
 ExecReplayLog::~ExecReplayLog() {
     // Failed setup and a dropped shutdown handoff have no registry entry to
     // retire. Normal retirement still retries deletion before releasing quota.
-    remove_file();
+    try {
+        std::string failure;
+        if (!remove_file(&failure))
+            log_message(LOG_WARN, "exec_cleanup", failure);
+    } catch (...) {
+        log_message(
+            LOG_WARN,
+            "exec_cleanup",
+            "replay destruction: " + exception_message(std::current_exception())
+        );
+    }
 }
 
 void ExecReplayLog::close_file() {
@@ -82,15 +112,19 @@ bool ExecReplayLog::seek_to(std::uint64_t offset) {
 
 bool ExecReplayLog::append(const std::string& text) {
     BasicLockGuard lock(mutex_);
-    if (terminal_ || discard_ || (!memory_mode_ && !file_.valid()))
+    if (terminal_ || discard_)
         return false;
+    if (!memory_mode_ && !file_.valid())
+        throw std::runtime_error("cannot append closed exec replay `" + output_path_ + "`");
     return memory_mode_ ? append_memory_locked(text) : append_file_locked(text);
 }
 
 bool ExecReplayLog::append(std::string&& text) {
     BasicLockGuard lock(mutex_);
-    if (terminal_ || discard_ || (!memory_mode_ && !file_.valid()))
+    if (terminal_ || discard_)
         return false;
+    if (!memory_mode_ && !file_.valid())
+        throw std::runtime_error("cannot append closed exec replay `" + output_path_ + "`");
     return memory_mode_ ? append_memory_locked(std::move(text)) : append_file_locked(text);
 }
 
@@ -100,7 +134,7 @@ bool ExecReplayLog::append_file_locked(const std::string& text) {
     }
     const auto before = total_bytes_.load();
     if (text.size() > std::numeric_limits<std::uint64_t>::max() - before)
-        return false;
+        throw std::overflow_error("exec replay output offset overflow");
     // Replay has no externally visible file format or restart recovery. Keep
     // only the newest circular capacity, including three UTF-8 boundary bytes.
     const auto skipped =
@@ -112,19 +146,28 @@ bool ExecReplayLog::append_file_locked(const std::string& text) {
         const auto physical = position % capacity_;
         const auto count =
             static_cast<std::size_t>(std::min<std::uint64_t>(remaining, capacity_ - physical));
-        if (!seek_to(physical) || std::fwrite(bytes, 1U, count, file_.get()) != count) {
-            log_message(LOG_WARN, "exec_replay", "failed to append exec replay output");
+        const bool positioned = seek_to(physical);
+        if (positioned)
+            errno = 0;
+        const auto written = positioned ? std::fwrite(bytes, 1U, count, file_.get()) : 0U;
+        if (!positioned || written != count) {
+            const int error = errno;
+            const auto failure =
+                replay_io_failure(positioned ? "fwrite" : "fseek", output_path_, error)
+                + " at offset " + std::to_string(position) + " (wrote " + std::to_string(written)
+                + "/" + std::to_string(count) + " bytes)";
             close_file(); // A failed circular write can invalidate retained bytes.
-            return false;
+            throw std::runtime_error(failure);
         }
         position += count;
         bytes += count;
         remaining -= count;
     }
     if (std::fflush(file_.get()) != 0) {
-        log_message(LOG_WARN, "exec_replay", "failed to flush exec replay output");
+        const int error = errno;
+        const auto failure = replay_io_failure("fflush", output_path_, error);
         close_file();
-        return false;
+        throw std::runtime_error(failure);
     }
     total_bytes_.store(before + static_cast<std::uint64_t>(text.size()));
     changed_locked();
@@ -132,9 +175,8 @@ bool ExecReplayLog::append_file_locked(const std::string& text) {
         total_bytes_.load() > window_bytes_ ? total_bytes_.load() - window_bytes_ : 0U;
     if (window_floor > earliest_offset_) {
         if (!trim_to_locked(window_floor)) {
-            log_message(LOG_WARN, "exec_replay", "failed to trim the exec replay window");
             close_file();
-            return false;
+            throw std::runtime_error("failed to trim exec replay window `" + output_path_ + "`");
         }
     }
     return true;
@@ -145,7 +187,7 @@ bool ExecReplayLog::append_memory_locked(std::string text) {
         return true;
     const auto before = total_bytes_.load();
     if (text.size() > std::numeric_limits<std::uint64_t>::max() - before)
-        return false;
+        throw std::overflow_error("exec replay output offset overflow");
     const auto skipped =
         text.size() > capacity_ ? text.size() - static_cast<std::size_t>(capacity_) : 0U;
     std::string retained;
@@ -211,7 +253,17 @@ bool ExecReplayLog::finish_capture() {
     BasicLockGuard lock(mutex_);
     // Publish the terminal only after observing the actual output write result.
     // There is no reader for an on-disk terminal shadow and no replay recovery.
-    return memory_mode_ || (file_.valid() && std::fflush(file_.get()) == 0);
+    if (memory_mode_)
+        return true;
+    if (!file_.valid())
+        throw std::runtime_error(
+            "exec replay is closed before capture completion `" + output_path_ + "`"
+        );
+    if (std::fflush(file_.get()) != 0) {
+        const int error = errno;
+        throw std::runtime_error(replay_io_failure("fflush", output_path_, error));
+    }
+    return true;
 }
 
 void ExecReplayLog::publish_terminal(const remote_exec::wire::SourceTerminal& terminal) {
@@ -225,16 +277,21 @@ void ExecReplayLog::publish_terminal(const remote_exec::wire::SourceTerminal& te
 }
 
 struct ExecReplayLog::IoWork {
-    explicit IoWork(const std::function<void()>& value) : run(value) {}
+    IoWork(const std::function<void()>& value, const std::function<void(std::exception_ptr)>& done)
+        : run(value), completed(done) {}
     std::function<void()> run;
+    std::function<void(std::exception_ptr)> completed;
 };
 
 void ExecReplayLog::configure_io(EventLoop* owner, BlockingPool* pool) {
     io_owner_ = owner;
     io_pool_ = pool;
 }
-void ExecReplayLog::enqueue_io(const std::function<void()>& work) {
-    const auto job = std::make_shared<IoWork>(work);
+void ExecReplayLog::enqueue_io(
+    const std::function<void()>& work,
+    const std::function<void(std::exception_ptr)>& completed
+) {
+    const auto job = std::make_shared<IoWork>(work, completed);
     bool dispatch = false;
     {
         BasicLockGuard lock(io_mutex_);
@@ -265,19 +322,13 @@ void ExecReplayLog::dispatch_io(const std::shared_ptr<IoWork>& job) {
     }
     const auto self = shared_from_this();
     if (!pool->post([self, job]() {
-            // A job must return its own typed result to its owner on every path.
+            std::exception_ptr failure;
             try {
                 job->run();
-            } catch (const std::exception& error) {
-                log_message(
-                    LOG_ERROR,
-                    "exec_replay",
-                    std::string("I/O owner failed: ") + error.what()
-                );
             } catch (...) {
-                log_message(LOG_ERROR, "exec_replay", "I/O owner failed with unknown exception");
+                failure = std::current_exception();
             }
-            self->io_owner_->post([self, job]() {
+            self->io_owner_->post([self, job, failure]() {
                 std::shared_ptr<IoWork> next;
                 {
                     BasicLockGuard lock(self->io_mutex_);
@@ -292,6 +343,7 @@ void ExecReplayLog::dispatch_io(const std::shared_ptr<IoWork>& job) {
                 }
                 if (next)
                     self->dispatch_io(next);
+                job->completed(failure);
             });
         })) {
         pool->when_available([self, job]() {
@@ -352,10 +404,7 @@ ExecReplayLog::ReadResult ExecReplayLog::read(
         max_bytes > std::numeric_limits<std::size_t>::max() - 3U ? max_bytes : max_bytes + 3U;
     const std::uint64_t available = std::min<std::uint64_t>(total_bytes_.load() - from, lookahead);
     result.bytes.resize(static_cast<std::size_t>(available));
-    if (!read_at(from, &result.bytes[0], result.bytes.size())) {
-        result.bytes.clear();
-        return result;
-    }
+    read_at(from, &result.bytes[0], result.bytes.size());
     auto end = std::min(max_bytes, result.bytes.size());
     while (end > 0U && end < result.bytes.size()
            && utf8_text::is_continuation_byte(static_cast<unsigned char>(result.bytes[end])))
@@ -379,8 +428,7 @@ bool ExecReplayLog::utf8_boundary_at_or_before(std::uint64_t target, std::uint64
         target > 3U ? std::max(target - 3U, earliest_offset_) : earliest_offset_;
     char buffer[4];
     const std::size_t received = static_cast<std::size_t>(target - start + 1U);
-    if (!read_at(start, buffer, received))
-        return false;
+    read_at(start, buffer, received);
     for (std::size_t back = 0U; back < received; ++back) {
         const std::uint64_t candidate = target - static_cast<std::uint64_t>(back);
         if (candidate <= earliest_offset_) {
@@ -399,14 +447,17 @@ bool ExecReplayLog::utf8_boundary_at_or_before(std::uint64_t target, std::uint64
     return true;
 }
 
-bool ExecReplayLog::read_at(std::uint64_t offset, char* bytes, std::size_t size) const {
+void ExecReplayLog::read_at(std::uint64_t offset, char* bytes, std::size_t size) const {
     if (memory_mode_) {
         auto block = std::find_if(memory_.begin(), memory_.end(), [&](const MemoryBlock& value) {
             return offset < value.start + static_cast<std::uint64_t>(value.length);
         });
         while (size > 0U) {
             if (block == memory_.end() || offset < block->start)
-                return false;
+                throw std::logic_error(
+                    "exec replay memory is missing captured bytes at offset "
+                    + std::to_string(offset)
+                );
             const auto skip = static_cast<std::size_t>(offset - block->start);
             const auto count = std::min(size, block->length - skip);
             std::memcpy(bytes, block->owner->data() + block->offset + skip, count);
@@ -416,35 +467,65 @@ bool ExecReplayLog::read_at(std::uint64_t offset, char* bytes, std::size_t size)
             if (skip + count == block->length)
                 ++block;
         }
-        return true;
+        return;
     }
     while (size > 0U) {
         const auto physical = offset % capacity_;
         const auto count =
             static_cast<std::size_t>(std::min<std::uint64_t>(size, capacity_ - physical));
-        if (!file_.valid() || !seek_file(file_.get(), physical)
-            || std::fread(bytes, 1U, count, file_.get()) != count)
-            return false;
+        if (!file_.valid())
+            throw std::runtime_error("cannot read closed exec replay `" + output_path_ + "`");
+        if (!seek_file(file_.get(), physical)) {
+            const int error = errno;
+            throw std::runtime_error(
+                replay_io_failure("fseek", output_path_, error) + " at offset "
+                + std::to_string(offset)
+            );
+        }
+        errno = 0;
+        const auto received = std::fread(bytes, 1U, count, file_.get());
+        if (received != count) {
+            const int error = errno;
+            const auto cause = std::ferror(file_.get())
+                                   ? replay_io_failure("fread", output_path_, error)
+                                   : "unexpected EOF reading exec replay `" + output_path_ + "`";
+            throw std::runtime_error(
+                cause + " at offset " + std::to_string(offset) + " (read "
+                + std::to_string(received) + "/" + std::to_string(count) + " bytes)"
+            );
+        }
         offset += count;
         bytes += count;
         size -= count;
     }
-    return true;
 }
 
-bool ExecReplayLog::remove_file() {
+bool ExecReplayLog::remove_file(std::string* failure) {
     if (memory_mode_) {
         memory_.clear();
         earliest_offset_ = total_bytes_.load();
         changed_locked();
         return true;
     }
-    bool removed = file_.close() == 0;
+    bool removed = true;
+    std::string message;
+    if (file_.close() != 0) {
+        const int error = errno;
+        message = replay_io_failure("fclose", output_path_, error);
+        removed = false;
+    }
     // A previous attempt can already have removed a subset of these paths.
     // Missing is success; ordinary permission/type/nonempty failures retain
     // the service's cleanup ownership for a later bounded retry.
-    if (!path_utils::remove_path(output_path_) && errno != ENOENT)
+    if (!path_utils::remove_path(output_path_) && errno != ENOENT) {
+        const int error = errno;
+        if (!message.empty())
+            message += "; ";
+        message += replay_io_failure("remove", output_path_, error);
         removed = false;
+    }
+    if (failure)
+        *failure = std::move(message);
     return removed;
 }
 
@@ -454,9 +535,9 @@ void ExecReplayLog::mark_discard() {
     changed_locked();
 }
 
-bool ExecReplayLog::discard_files() {
+bool ExecReplayLog::discard_files(std::string* failure) {
     BasicLockGuard lock(mutex_);
-    return remove_file();
+    return remove_file(failure);
 }
 
 void ExecReplayLog::changed_locked() {

@@ -12,35 +12,32 @@
 #include <utility>
 #include <vector>
 
+#include "core/exception_message.h"
 #include "core/logging.h"
 #include "core/stdio_retry.h"
 #include "core/text_file.h"
 #include "core/utf8_text.h"
 #include "platform/path_utils.h"
+#include "platform/platform.h"
 #include "platform/scoped_file.h"
 #include "policy/path_authority.h"
 #include "rpc/file_request_utils.h"
 #include "rpc/server_request_utils.h"
 #include "runtime/route_context.h"
 
-#ifdef _WIN32
-#include <windows.h>
-#endif
-
 namespace {
 
 std::string system_error_detail() {
-#ifdef _WIN32
-    const unsigned long error = GetLastError();
-    std::ostringstream out;
-    out << "win32 error " << error;
-    return out.str();
-#else
-    const int error = errno;
-    std::ostringstream out;
-    out << std::strerror(error) << " (errno " << error << ")";
-    return out.str();
-#endif
+    // These operations use CRT stdio/path wrappers, which report errno on
+    // Windows too. GetLastError here can describe an unrelated old API call.
+    const int code = errno;
+    return code ? errno_error::message_from_errno(code) + " (errno " + std::to_string(code) + ")"
+                : "I/O failure without an errno value";
+}
+
+[[noreturn]] void file_io_failed(FileRpcCode code, const char* operation, const std::string& path) {
+    const auto cause = system_error_detail();
+    throw FileFailure(code, std::string(operation) + " file `" + path + "`: " + cause);
 }
 
 void enforce_max_bytes(const std::string& path, std::uint64_t length, std::uint64_t max_bytes);
@@ -87,7 +84,8 @@ std::string read_file_bytes(
 void require_regular_file(const std::string& path, std::uint64_t max_bytes) {
     path_utils::PathMetadata metadata;
     if (!path_utils::path_metadata(path, &metadata)) {
-        throw FileFailure(FileRpcCode::Missing, "unable to locate file `" + path + "`");
+        const bool missing = errno == ENOENT || errno == ENOTDIR;
+        file_io_failed(missing ? FileRpcCode::Missing : FileRpcCode::ReadFailed, "stat", path);
     }
     if (!metadata.is_regular_file) {
         throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
@@ -114,18 +112,19 @@ TextFile decode_text(
     } catch (const TextFileError& ex) {
         switch (ex.kind()) {
         case TextFileError::TOO_LARGE:
-            throw FileFailure(FileRpcCode::TooLarge, ex.what());
+            throw FileFailure(FileRpcCode::TooLarge, exception_message(std::current_exception()));
         case TextFileError::READ_FAILED:
             throw FileFailure(
                 FileRpcCode::ReadFailed,
-                "unable to read file `" + path + "`: " + ex.what()
+                "unable to read file `" + path + "`: " + exception_message(std::current_exception())
             );
         case TextFileError::DECODE_FAILED:
         case TextFileError::ENCODE_FAILED:
         case TextFileError::BINARY:
             throw FileFailure(
                 FileRpcCode::DecodeFailed,
-                "unable to decode file `" + path + "` as text: " + ex.what()
+                "unable to decode file `" + path
+                    + "` as text: " + exception_message(std::current_exception())
             );
         }
     }
@@ -149,11 +148,12 @@ DetectedTextEncoding probe_encoding(
         if (error.kind() == TextFileError::READ_FAILED)
             throw FileFailure(
                 FileRpcCode::ReadFailed,
-                "unable to read file `" + path + "`: " + error.what()
+                "unable to read file `" + path + "`: " + exception_message(std::current_exception())
             );
         throw FileFailure(
             FileRpcCode::DecodeFailed,
-            "unable to decode file `" + path + "` as text: " + error.what()
+            "unable to decode file `" + path
+                + "` as text: " + exception_message(std::current_exception())
         );
     }
 }
@@ -187,14 +187,12 @@ void write_encoded_pieces(
     } catch (const TextFileError& error) {
         throw FileFailure(
             FileRpcCode::WriteFailed,
-            "unable to encode updated text for file `" + path + "`: " + error.what()
+            "unable to encode updated text for file `" + path
+                + "`: " + exception_message(std::current_exception())
         );
     }
     if (output.close() != 0)
-        throw FileFailure(
-            FileRpcCode::WriteFailed,
-            "unable to write file `" + path + "`: " + system_error_detail()
-        );
+        file_io_failed(FileRpcCode::WriteFailed, "fclose after write", path);
 }
 
 std::uint64_t normalize_offset(bool has_offset, std::uint64_t offset) {
@@ -319,10 +317,10 @@ struct FileReadStream::Impl {
             "unable to read file `" + path + "`: " + system_error_detail()
         );
     }
-    void decode_failed() const {
+    void decode_failed(const std::string& cause = "invalid or incomplete Unicode") const {
         throw FileFailure(
             FileRpcCode::DecodeFailed,
-            "unable to decode file `" + path + "` as text: invalid or incomplete Unicode"
+            "unable to decode file `" + path + "` as text: " + cause
         );
     }
     int byte() {
@@ -344,7 +342,7 @@ struct FileReadStream::Impl {
                         [&](const char* bytes, std::size_t count) { decoded.append(bytes, count); }
                     );
                 } catch (const TextFileError&) {
-                    decode_failed();
+                    decode_failed(exception_message(std::current_exception()));
                 }
             }
             return static_cast<unsigned char>(decoded[decoded_at++]);
@@ -512,13 +510,15 @@ std::unique_ptr<FileReadStream> open_file_read(
     const auto path = authority.resolve(request.path, SANDBOX_READ);
     // File size does not constrain a selected range; actual formatted output does.
     path_utils::PathMetadata metadata;
-    if (!authority.stat(path, &metadata))
-        throw FileFailure(FileRpcCode::Missing, "unable to locate file `" + path + "`");
+    if (!authority.stat(path, &metadata)) {
+        const bool missing = errno == ENOENT || errno == ENOTDIR;
+        file_io_failed(missing ? FileRpcCode::Missing : FileRpcCode::ReadFailed, "stat", path);
+    }
     if (!metadata.is_regular_file)
         throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
     auto file = authority.open_read(path);
     if (!file.valid())
-        throw FileFailure(FileRpcCode::ReadFailed, "unable to read file `" + path + "`");
+        file_io_failed(FileRpcCode::ReadFailed, "open for read", path);
     return std::unique_ptr<FileReadStream>(new FileReadStream(
         std::unique_ptr<FileReadStream::Impl>(
             new FileReadStream::Impl(std::move(file), path, settings, request)
@@ -635,7 +635,8 @@ void FileWriteStream::write(const char* data, std::size_t size) {
     } catch (const TextFileError& error) {
         throw FileFailure(
             FileRpcCode::WriteFailed,
-            "unable to encode updated text for file `" + impl_->path + "`: " + error.what()
+            "unable to encode updated text for file `" + impl_->path
+                + "`: " + exception_message(std::current_exception())
         );
     }
 }
@@ -646,10 +647,7 @@ FileWriteOutcome FileWriteStream::finish() {
             "file write input is truncated or ends in incomplete UTF-8"
         );
     if (impl_->file.close() != 0)
-        throw FileFailure(
-            FileRpcCode::WriteFailed,
-            "unable to write file `" + impl_->path + "`: " + system_error_detail()
-        );
+        file_io_failed(FileRpcCode::WriteFailed, "fclose after write", impl_->path);
     FileWriteOutcome result;
     result.created = impl_->created;
     result.line_count = impl_->lines + (impl_->received && !impl_->last_newline ? 1U : 0U);
@@ -755,7 +753,8 @@ FileEditOutcome edit_file_text(
     } catch (const TextFileError& error) {
         throw FileFailure(
             FileRpcCode::WriteFailed,
-            "unable to encode updated text for file `" + path + "`: " + error.what()
+            "unable to encode updated text for file `" + path
+                + "`: " + exception_message(std::current_exception())
         );
     }
     auto original = file.take_text();

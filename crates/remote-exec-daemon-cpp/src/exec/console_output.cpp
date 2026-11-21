@@ -1,3 +1,4 @@
+#include "core/exception_message.h"
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -34,7 +35,8 @@ void log_console_decode_fallback_once(
     log_message(
         LOG_WARN,
         "console_output",
-        std::string("console output decode failed; falling back to ") + fallback + ": " + ex.what()
+        std::string("console output decode failed; falling back to ") + fallback + ": "
+            + exception_message(std::current_exception())
     );
 }
 

@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cctype>
 #include <string>
 #include <vector>
@@ -8,6 +9,7 @@
 #include <windows.h>
 #endif
 
+#include "core/exception_message.h"
 #include "core/logging.h"
 #include "platform/path_utils.h"
 #include "policy/path_compare.h"
@@ -57,7 +59,7 @@ std::wstring wide_from_utf8(const std::string& value) {
     try {
         return win32_utf8::wide_from_utf8(value);
     } catch (const std::exception&) {
-        throw std::runtime_error("unable to decode UTF-8 path");
+        std::throw_with_nested(std::runtime_error("unable to decode UTF-8 path"));
     }
 }
 
@@ -143,11 +145,14 @@ bool component_equal(const std::string& left, const std::string& right) {
                )
                == CSTR_EQUAL;
 #endif
-    } catch (const std::exception& ex) {
+    } catch (const std::exception&) {
+        static std::atomic<bool> warned(false);
+        if (warned.exchange(true))
+            return ascii_case_equal(left, right);
         LogMessageBuilder message("Windows path comparison fallback to ASCII case folding");
         message.quoted_field("left", preview_text(left, LOG_PREVIEW_LIMIT))
             .quoted_field("right", preview_text(right, LOG_PREVIEW_LIMIT))
-            .raw(std::string("error=") + ex.what());
+            .raw(std::string("error=") + exception_message(std::current_exception()));
         log_message(LOG_WARN, "path_policy", message.str());
         return ascii_case_equal(left, right);
     }

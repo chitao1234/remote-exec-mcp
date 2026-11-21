@@ -124,27 +124,18 @@ mod tests {
     }
 
     #[test]
-    fn image_envelope_allowance_does_not_expand_other_message_types() {
-        let large_body = 20 * 1024 * 1024;
-        let header = super::encode_header(MessageKind::ImageReadResponse, large_body).unwrap();
-        assert_eq!(super::decode_length(&header).unwrap().0, large_body + 1);
-        assert_eq!(decode_frame(&header), Err(EnvelopeError::Truncated));
+    fn images_use_the_same_envelope_limit_as_other_messages() {
         for kind in [
             MessageKind::RawData,
+            MessageKind::ImageReadComplete,
             MessageKind::PatchApplyRequest,
-            MessageKind::FileReadComplete,
         ] {
             assert_eq!(
-                super::encode_header(kind, large_body),
+                super::encode_header(kind, 20 * 1024 * 1024),
                 Err(EnvelopeError::TooLarge)
             );
-            let mut wrong_kind = header.clone();
-            *wrong_kind.last_mut().unwrap() = kind.id();
-            assert_eq!(decode_frame(&wrong_kind), Err(EnvelopeError::TooLarge));
         }
-        assert_eq!(
-            super::encode_header(MessageKind::ImageReadResponse, 32 * 1024 * 1024),
-            Err(EnvelopeError::TooLarge)
-        );
+        // The retired whole-image response must not be accepted in protocol 7.
+        assert_eq!(decode_frame(&[1, 41]), Err(EnvelopeError::InvalidKind));
     }
 }

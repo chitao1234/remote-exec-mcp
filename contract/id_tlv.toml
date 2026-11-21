@@ -1033,3 +1033,11 @@ presence = "required"
 [struct.FileWriteStart.fields.max_bytes]
 id = 3
 presence = "required"
+
+[struct.ImageReadComplete]
+[struct.ImageReadComplete.fields.mime_type]
+id = 1
+presence = "required"
+[struct.ImageReadComplete.fields.detail]
+id = 2
+presence = "optional"

@@ -4,6 +4,7 @@
 
 #ifndef _WIN32
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "core/encoding_detect.h"
@@ -31,6 +32,43 @@ static void expect_patch_failure(const fs::path& root, const std::string& patch)
     }
     TEST_ASSERT(threw);
 }
+
+#ifndef _WIN32
+static void test_encoding_probe_preserves_native_read_failures() {
+    int handles[2];
+    TEST_ASSERT(::pipe(handles) == 0);
+    ::close(handles[1]);
+    FILE* input = ::fdopen(handles[0], "rb");
+    TEST_ASSERT(input);
+    std::string failure;
+    try {
+        (void)detect_file_encoding(input, true, 1024U);
+    } catch (const TextFileError& error) {
+        TEST_ASSERT(error.kind() == TextFileError::READ_FAILED);
+        failure = error.what();
+    }
+    std::fclose(input);
+    TEST_ASSERT(failure.find("fseek text file") != std::string::npos);
+    TEST_ASSERT(failure.find("errno") != std::string::npos);
+
+    const auto root = fs::unique_test_root("cpp-encoding-read-error");
+    fs::create_directories(root);
+    const auto path = (root / "writeonly").string();
+    FILE* output = std::fopen(path.c_str(), "wb");
+    TEST_ASSERT(output);
+    failure.clear();
+    try {
+        (void)detect_file_encoding(output, true, 1024U);
+    } catch (const TextFileError& error) {
+        TEST_ASSERT(error.kind() == TextFileError::READ_FAILED);
+        failure = error.what();
+    }
+    std::fclose(output);
+    TEST_ASSERT(failure.find("fread text file") != std::string::npos);
+    TEST_ASSERT(failure.find("errno") != std::string::npos);
+    fs::remove_all(root);
+}
+#endif
 
 static void assert_text_ownership_and_chunk_encoding() {
     std::string input(256U * 1024U, 'x');
@@ -467,6 +505,10 @@ static void assert_patch_size_limits(const fs::path& root) {
 }
 
 int main() {
+#ifndef _WIN32
+    test_encoding_probe_preserves_native_read_failures();
+#endif
+
     const fs::path root = make_test_root();
     assert_text_ownership_and_chunk_encoding();
     assert_streaming_encoding_detection(root);

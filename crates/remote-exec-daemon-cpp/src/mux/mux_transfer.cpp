@@ -13,6 +13,7 @@
 #include "core/logging.h"
 #include "mux/envelope.h"
 #include "mux/mux_session_io.h"
+#include "rpc/error_context.h"
 #include "rpc/mux_rpc.h"
 #include "rpc/rpc_failures.h"
 #include "transfer/transfer_stream.h"
@@ -81,10 +82,11 @@ public:
         EventLoop* owner,
         const std::shared_ptr<MuxConnectionLease>& identity,
         bool receiving,
-        std::uint16_t protocol_minor
+        std::uint16_t protocol_minor,
+        std::uint32_t stream_id
     )
         : pool(value), loop(owner), lease(identity), importing(receiving), minor(protocol_minor),
-          stop(new transfer_stream::StopSignal([identity]() {
+          stream_id(stream_id), stop(new transfer_stream::StopSignal([identity]() {
               return !identity || !identity->valid.load() || identity->owner->expired.load();
           })) {}
 
@@ -124,6 +126,7 @@ public:
     const std::shared_ptr<MuxConnectionLease> lease;
     const bool importing;
     const std::uint16_t minor;
+    const std::uint32_t stream_id;
     const std::shared_ptr<transfer_stream::StopSignal> stop;
     // The following fields are touched only by an accepted worker/finalizer.
     transfer_stream::PreparedExport prepared;
@@ -139,10 +142,15 @@ private:
                 log_message(
                     LOG_WARN,
                     "transfer",
-                    std::string("transfer abort failed: ") + error.what()
+                    std::string("transfer abort failed: ")
+                        + exception_message(std::current_exception())
                 );
             } catch (...) {
-                log_message(LOG_WARN, "transfer", "transfer abort failed");
+                log_message(
+                    LOG_WARN,
+                    "transfer",
+                    "transfer abort failed: " + exception_message(std::current_exception())
+                );
             }
             writer.reset();
         }
@@ -201,16 +209,23 @@ private:
                 throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
             work->run(*this, *result);
         } catch (const TransferFailure& failure) {
-            failed(*result, error_value(failure.code, failure.what()));
+            failed(*result, error_value(failure.code, exception_message(std::current_exception())));
         } catch (const SandboxError& failure) {
-            auto error = error_value(TransferRpcCode::Internal, failure.what());
+            auto error =
+                error_value(TransferRpcCode::Internal, exception_message(std::current_exception()));
             error.kind = "permission_denied";
             error.code = "sandbox_denied";
             failed(*result, error);
         } catch (const std::exception& failure) {
-            failed(*result, error_value(TransferRpcCode::Internal, failure.what()));
+            failed(
+                *result,
+                error_value(TransferRpcCode::Internal, exception_message(std::current_exception()))
+            );
         } catch (...) {
-            failed(*result, error_value(TransferRpcCode::Internal, "transfer worker failed"));
+            failed(
+                *result,
+                error_value(TransferRpcCode::Internal, exception_message(std::current_exception()))
+            );
         }
         // Publish completion only after the actual backend is gone on terminal
         // or cancelled work. No owner-loop callback is needed for this cleanup.
@@ -244,17 +259,21 @@ private:
             if (writer) {
                 try {
                     partial = writer->abort();
-                } catch (const std::exception& cleanup_error) {
+                } catch (...) {
                     log_message(
                         LOG_WARN,
                         "transfer",
-                        std::string("partial summary failed: ") + cleanup_error.what()
+                        std::string("partial summary failed: ")
+                            + exception_message(std::current_exception())
                     );
                     partial.destination_state = remote_exec::wire::DestinationState::Partial;
                 }
             }
             add_partial(error, partial);
         }
+        error.operation.has = true;
+        error.operation.value = importing ? "transfer_import" : "transfer_export";
+        report_rpc_failure("transfer", stream_id, error);
         result.kind = TransferResult::Kind::Failed;
         result.output.reset(new TransferFrame(frame(
             encode_message<remote_exec::contract::MessageKind::Error>(error, minor),
@@ -305,7 +324,7 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
             stream_id,
             remote_exec::contract::ErrorKind::InvalidInput,
             "bad_request",
-            error.what(),
+            exception_message(std::current_exception()),
             false
         );
         streams_.erase(stream_id);
@@ -319,7 +338,8 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
         options_.loop,
         options_.connection_lease,
         false,
-        protocol_minor_
+        protocol_minor_,
+        stream_id
     );
     transfer_exports_[stream_id] = state;
     streams_.erase(stream_id);
@@ -377,7 +397,8 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
     try {
         open = decode_body<remote_exec::contract::MessageKind::ImportOpen>(body, protocol_minor_);
     } catch (const std::exception& failure) {
-        auto error = error_value(TransferRpcCode::BadRequest, failure.what());
+        auto error =
+            error_value(TransferRpcCode::BadRequest, exception_message(std::current_exception()));
         remote_exec::wire::TransferComplete partial;
         partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
         add_partial(error, partial);
@@ -393,7 +414,8 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
         options_.loop,
         options_.connection_lease,
         true,
-        protocol_minor_
+        protocol_minor_,
+        stream_id
     );
     transfer_imports_[stream_id] = state;
     streams_.erase(stream_id);

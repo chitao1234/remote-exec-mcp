@@ -211,6 +211,9 @@ Json encode(const GapInfo& value);
 bool decode(const Json& value, Hello* out, std::string* error);
 Json encode(const Hello& value);
 
+bool decode(const Json& value, ImageReadComplete* out, std::string* error);
+Json encode(const ImageReadComplete& value);
+
 bool decode(const Json& value, ImageReadRequest* out, std::string* error);
 Json encode(const ImageReadRequest& value);
 

@@ -91,6 +91,17 @@ pub async fn read_response_json<T: DeserializeOwned>(
 ) -> Result<T, remote_exec_mux::RpcError> {
     use remote_exec_proto::generated::messages::{RpcOperation, message};
     let guard = stream.abort_guard();
+    if request_kind == MessageKind::ImageReadRequest {
+        let response = remote_exec_mux::image::read_image_response(stream, 20 * 1024 * 1024).await;
+        if matches!(&response, Ok(_) | Err(remote_exec_mux::RpcError::Remote(_))) {
+            guard.disarm();
+        }
+        return response.and_then(|response| {
+            serde_json::to_value(response)
+                .and_then(serde_json::from_value)
+                .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()))
+        });
+    }
     if request_kind == MessageKind::FileReadRequest {
         let response = remote_exec_mux::file::read_file_response(stream, u64::MAX).await;
         if matches!(&response, Ok(_) | Err(remote_exec_mux::RpcError::Remote(_))) {

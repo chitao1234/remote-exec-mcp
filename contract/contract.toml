@@ -5,7 +5,7 @@
 
 [protocol]
 magic = "REXIDTLV"
-major = 6
+major = 7
 min_minor = 0
 max_minor = 0
 
@@ -557,11 +557,7 @@ name = "ImageReadRequest"
 id = 40
 payload = "rpc::ImageReadRequest"
 
-[[message]]
-name = "ImageReadResponse"
-max_envelope_bytes = 33554432
-id = 41
-payload = "rpc::ImageReadResponse"
+# Message id 41 held the removed single-envelope image response.
 
 [[message]]
 name = "FileReadRequest"
@@ -657,6 +653,11 @@ name = "FileWriteStart"
 id = 65
 payload = "wire_contract::FileWriteStart"
 
+[[message]]
+name = "ImageReadComplete"
+id = 66
+payload = "wire_contract::ImageReadComplete"
+
 # One request and one response on an ordinary RPC stream. ExecOpen and
 # ExecRelease and streamed file/stdin operations have dedicated stream owners.
 
@@ -669,11 +670,6 @@ response = "ExecStopped"
 name = "PatchApply"
 request = "PatchApplyRequest"
 response = "PatchApplyResponse"
-
-[[rpc]]
-name = "ImageRead"
-request = "ImageReadRequest"
-response = "ImageReadResponse"
 
 [[rpc]]
 name = "FileEdit"

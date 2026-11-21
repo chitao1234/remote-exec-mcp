@@ -10,6 +10,7 @@
 
 #include "core/state_lock.h"
 #include "platform/path_utils.h"
+#include "platform/platform.h"
 
 namespace {
 
@@ -70,6 +71,13 @@ std::shared_ptr<ExecReplayLog> ExecReplayRoot::open() {
         ScopedFile file(path_utils::open_file_exclusive(path));
         if (!file.valid() && errno == EEXIST)
             continue;
+        if (!file.valid()) {
+            const int error = errno;
+            throw std::runtime_error(
+                errno_error::operation_failed("create exec replay `" + path + "`", error)
+                + " (errno " + std::to_string(error) + ")"
+            );
+        }
         return std::make_shared<ExecReplayLog>(path, config_.window_bytes, std::move(file));
     }
     throw std::runtime_error("replay file namespace is exhausted");
@@ -97,10 +105,23 @@ void ExecReplayRoot::cleanup_legacy() {
         if (!path_utils::path_metadata_no_follow(old, &metadata)) {
             if (errno == ENOENT)
                 continue;
-            throw std::runtime_error("failed to inspect old exec replay directory `" + old + "`");
+            const int error = errno;
+            throw std::runtime_error(
+                errno_error::operation_failed(
+                    "inspect old exec replay directory `" + old + "`",
+                    error
+                )
+            );
         }
-        if (metadata.is_directory && !metadata.is_symlink && !path_utils::remove_tree(old))
-            throw std::runtime_error("failed to remove old exec replay directory `" + old + "`");
+        if (metadata.is_directory && !metadata.is_symlink && !path_utils::remove_tree(old)) {
+            const int error = errno;
+            throw std::runtime_error(
+                errno_error::operation_failed(
+                    "remove old exec replay directory `" + old + "`",
+                    error
+                )
+            );
+        }
     }
 }
 
@@ -119,8 +140,12 @@ void ExecReplayRoot::prepare() {
         run = path_utils::join_path(daemon_dir_, short_name(slot));
         if (path_utils::create_directory_exclusive(run))
             break;
-        if (errno != EEXIST)
-            throw std::runtime_error("failed to create exec replay run `" + run + "`");
+        if (errno != EEXIST) {
+            const int error = errno;
+            throw std::runtime_error(
+                errno_error::operation_failed("create exec replay run `" + run + "`", error)
+            );
+        }
         ++slot;
         if (slot == candidate)
             throw std::runtime_error("replay run namespace is exhausted");
@@ -136,8 +161,15 @@ void ExecReplayRoot::prepare() {
         }
         if (observed == short_name(slot) || !entry.is_directory || entry.is_symlink)
             continue;
-        if (!path_utils::remove_tree(path))
-            throw std::runtime_error("failed to remove stale exec replay directory `" + path + "`");
+        if (!path_utils::remove_tree(path)) {
+            const int error = errno;
+            throw std::runtime_error(
+                errno_error::operation_failed(
+                    "remove stale exec replay directory `" + path + "`",
+                    error
+                )
+            );
+        }
     }
     run_dir_ = run;
 }

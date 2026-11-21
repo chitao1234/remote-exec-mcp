@@ -10,6 +10,7 @@
 #include "core/worker_notify.h"
 #include "mux/envelope.h"
 #include "mux/mux_session_io.h"
+#include "rpc/error_context.h"
 
 using namespace mux_session_detail;
 
@@ -17,7 +18,9 @@ namespace {
 using remote_exec::contract::MessageKind;
 
 struct TranscriptJob {
-    MessageKind kind;
+    MessageKind kind = MessageKind::Error;
+    std::uint32_t stream_id = 0U;
+    std::string archive;
     std::uint16_t minor;
     OwnedBytes body;
     std::uint64_t append_from = 0U;
@@ -49,6 +52,11 @@ struct TranscriptJob {
         error.code = code;
         error.message = message;
         error.retryable = retryable;
+        error.operation.has = true;
+        error.operation.value = this->kind == MessageKind::Error
+                                    ? "transcript"
+                                    : remote_exec::contract::message_kind_name(this->kind);
+        report_rpc_failure("transcript", stream_id, error, archive);
         typed<MessageKind::Error>(error, true);
     }
 };
@@ -110,6 +118,8 @@ void MuxSession::submit_transcript(
     const auto state = found->second;
     if (state->stage == TranscriptSinkState::Stage::Reading) {
         state->job = std::make_shared<TranscriptJob>();
+        state->job->stream_id = stream_id;
+        state->job->archive = state->session_id;
         state->job->kind = kind;
         state->job->minor = protocol_minor_;
         state->job->body = std::move(body);
@@ -127,10 +137,18 @@ void MuxSession::submit_transcript(
     const auto active = [lease, cancelled]() {
         return !cancelled->load() && lease && lease->valid.load() && !lease->owner->expired.load();
     };
-    if (closed_ || !active() || !options_.pool->accepting()) {
+    if (closed_ || !active()) {
         drop_transcript_sink(stream_id);
-        if (!closed_ && options_.reset)
-            options_.reset(stream_id);
+        return;
+    }
+    if (!options_.pool->accepting()) {
+        fail_transcript(
+            stream_id,
+            "unavailable",
+            "transcript worker is shutting down",
+            remote_exec::contract::ErrorKind::Unavailable,
+            true
+        );
         return;
     }
     const auto job = state->job;
@@ -349,10 +367,8 @@ void MuxSession::submit_transcript(
                         return;
                     job->error("internal_error", store_error);
                 }
-            } catch (const std::exception& error) {
-                job->error("internal_error", error.what());
             } catch (...) {
-                job->error("internal_error", "transcript operation failed");
+                job->error("internal_error", exception_message(std::current_exception()));
             }
             job->body.clear();
             loop->post([weak, job, active, stream_id]() {
@@ -386,10 +402,18 @@ void MuxSession::submit_transcript(
                 const auto found = self->transcript_sinks_.find(stream_id);
                 if (found == self->transcript_sinks_.end() || found->second->job != job)
                     return;
-                if (!active() || !self->options_.pool->accepting()) {
+                if (!active()) {
                     self->drop_transcript_sink(stream_id);
-                    if (self->options_.reset)
-                        self->options_.reset(stream_id);
+                    return;
+                }
+                if (!self->options_.pool->accepting()) {
+                    self->fail_transcript(
+                        stream_id,
+                        "unavailable",
+                        "transcript worker is shutting down",
+                        remote_exec::contract::ErrorKind::Unavailable,
+                        true
+                    );
                     return;
                 }
                 self->submit_transcript(stream_id, found->second->job->kind, OwnedBytes());
@@ -410,6 +434,9 @@ void MuxSession::fail_transcript(
         return;
     const auto state = found->second;
     state->job = std::make_shared<TranscriptJob>();
+    state->job->stream_id = stream_id;
+    state->job->archive = state->session_id;
+    state->job->minor = protocol_minor_;
     state->job->error(code, message, kind, retryable);
     state->stage = TranscriptSinkState::Stage::Sending;
     process_transcript_sink(stream_id);

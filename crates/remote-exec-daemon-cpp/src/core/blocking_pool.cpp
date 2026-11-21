@@ -4,7 +4,26 @@
 #include <string>
 #include <utility>
 
+#include "core/exception_message.h"
 #include "core/logging.h"
+
+namespace {
+void notify_available(const std::vector<std::function<void()>>& callbacks) {
+    for (const auto& notify : callbacks) {
+        try {
+            notify();
+        } catch (...) {
+            // This is an infrastructure fallback, not completion of the
+            // retained operation. Keep notifying independent owners.
+            log_message(
+                LOG_ERROR,
+                "blocking_pool",
+                "availability notification failed: " + exception_message(std::current_exception())
+            );
+        }
+    }
+}
+} // namespace
 
 BlockingPool::BlockingPool(std::size_t workers, std::size_t max_queue)
     : max_queue_(max_queue == 0U ? 1U : max_queue), stopping_(false), live_workers_(0U) {
@@ -94,8 +113,7 @@ void BlockingPool::stop() {
         stopping_ = true;
         available.swap(available_);
     }
-    for (const auto& notify : available)
-        notify();
+    notify_available(available);
     cond_.broadcast();
     for (std::size_t i = 0; i < threads_.size(); ++i) {
         if (threads_[i].joinable()) {
@@ -123,14 +141,16 @@ void BlockingPool::worker_loop() {
             available.swap(available_);
         }
 
-        for (const auto& notify : available)
-            notify();
+        notify_available(available);
         try {
             task();
-        } catch (const std::exception& ex) {
-            log_message(LOG_ERROR, "blocking_pool", std::string("task failed: ") + ex.what());
         } catch (...) {
-            log_message(LOG_ERROR, "blocking_pool", "task failed with an unknown exception");
+            log_message(
+                LOG_ERROR,
+                "blocking_pool",
+                "task escaped its completion boundary: "
+                    + exception_message(std::current_exception())
+            );
         }
     }
 }

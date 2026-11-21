@@ -183,11 +183,6 @@ template <> struct MessageTraits<MessageKind::ImageReadRequest> {
     static constexpr MessageKind kKind = MessageKind::ImageReadRequest;
     static constexpr bool kTlv = true;
 };
-template <> struct MessageTraits<MessageKind::ImageReadResponse> {
-    using Payload = wire::ImageReadResponse;
-    static constexpr MessageKind kKind = MessageKind::ImageReadResponse;
-    static constexpr bool kTlv = true;
-};
 template <> struct MessageTraits<MessageKind::FileReadRequest> {
     using Payload = wire::FileReadRequest;
     static constexpr MessageKind kKind = MessageKind::FileReadRequest;
@@ -278,11 +273,15 @@ template <> struct MessageTraits<MessageKind::FileWriteStart> {
     static constexpr MessageKind kKind = MessageKind::FileWriteStart;
     static constexpr bool kTlv = true;
 };
+template <> struct MessageTraits<MessageKind::ImageReadComplete> {
+    using Payload = wire::ImageReadComplete;
+    static constexpr MessageKind kKind = MessageKind::ImageReadComplete;
+    static constexpr bool kTlv = true;
+};
 
 enum class RpcOperation {
     ExecStop,
     PatchApply,
-    ImageRead,
     FileEdit,
 };
 template <RpcOperation Operation> struct RpcTraits;
@@ -297,14 +296,6 @@ template <> struct RpcTraits<RpcOperation::ExecStop> {
 template <> struct RpcTraits<RpcOperation::PatchApply> {
     using RequestMessage = MessageTraits<MessageKind::PatchApplyRequest>;
     using ResponseMessage = MessageTraits<MessageKind::PatchApplyResponse>;
-    using Request = RequestMessage::Payload;
-    using Response = ResponseMessage::Payload;
-    static constexpr MessageKind kRequestKind = RequestMessage::kKind;
-    static constexpr MessageKind kResponseKind = ResponseMessage::kKind;
-};
-template <> struct RpcTraits<RpcOperation::ImageRead> {
-    using RequestMessage = MessageTraits<MessageKind::ImageReadRequest>;
-    using ResponseMessage = MessageTraits<MessageKind::ImageReadResponse>;
     using Request = RequestMessage::Payload;
     using Response = ResponseMessage::Payload;
     static constexpr MessageKind kRequestKind = RequestMessage::kKind;
@@ -327,9 +318,6 @@ inline bool rpc_operation_from_request_kind(MessageKind kind, RpcOperation* out)
     case MessageKind::PatchApplyRequest:
         *out = RpcOperation::PatchApply;
         return true;
-    case MessageKind::ImageReadRequest:
-        *out = RpcOperation::ImageRead;
-        return true;
     case MessageKind::FileEditRequest:
         *out = RpcOperation::FileEdit;
         return true;
@@ -343,8 +331,6 @@ inline MessageKind rpc_request_kind(RpcOperation operation) {
         return MessageKind::ExecStop;
     case RpcOperation::PatchApply:
         return MessageKind::PatchApplyRequest;
-    case RpcOperation::ImageRead:
-        return MessageKind::ImageReadRequest;
     case RpcOperation::FileEdit:
         return MessageKind::FileEditRequest;
     }
@@ -356,8 +342,6 @@ inline MessageKind rpc_response_kind(RpcOperation operation) {
         return MessageKind::ExecStopped;
     case RpcOperation::PatchApply:
         return MessageKind::PatchApplyResponse;
-    case RpcOperation::ImageRead:
-        return MessageKind::ImageReadResponse;
     case RpcOperation::FileEdit:
         return MessageKind::FileEditResponse;
     }

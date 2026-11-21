@@ -41,6 +41,7 @@
 #include "platform/socket.h"
 #include "port_forward/port_forward_error.h"
 #include "port_forward/port_forward_socket_ops.h"
+#include "rpc/error_context.h"
 #include "rpc/mux_rpc.h"
 #include "rpc/rpc_failures.h"
 #include "runtime/app_state.h"
@@ -85,18 +86,27 @@ void test_typed_message_binding() {
     failure.code = "bad_request";
     failure.message = "invalid request";
     const auto failed = MuxRpc::Result::failure(failure, 0U);
-    TEST_ASSERT(failed.message().kind() == MessageKind::Error);
-    remote_exec::wire::Error decoded_failure;
-    TEST_ASSERT(
-        decode_message<MessageKind::Error>(
-            failed.message().kind(),
-            failed.message().body(),
-            &decoded_failure,
-            0U,
-            &error
-        )
-    );
-    TEST_ASSERT(decoded_failure.code == failure.code);
+    TEST_ASSERT(failed.error() && failed.error()->code == failure.code);
+    TEST_ASSERT(failed.error()->message == failure.message);
+    try {
+        try {
+            throw std::runtime_error("native read failed with errno 5");
+        } catch (...) {
+            std::throw_with_nested(FileFailure(FileRpcCode::ReadFailed, "reading selected range"));
+        }
+    } catch (...) {
+        const auto nested = rpc_failure(std::current_exception());
+        TEST_ASSERT(nested.code == "file_read_failed");
+        TEST_ASSERT(nested.message.find("selected range") != std::string::npos);
+        TEST_ASSERT(nested.message.find("errno 5") != std::string::npos);
+    }
+    try {
+        throw 17;
+    } catch (...) {
+        const auto unknown = rpc_failure(std::current_exception());
+        TEST_ASSERT(unknown.code == "internal_error");
+        TEST_ASSERT(unknown.message.find("non-standard") != std::string::npos);
+    }
 }
 
 void test_message_factories_reject_unsendable_payloads() {
@@ -768,8 +778,9 @@ void test_handshake_control_and_metadata() {
     const auto refused = make_socket_stream(UniqueSocket(refused_fds[0]));
     TEST_ASSERT(!service.adopt(2U, 0U, refused, std::string()));
     bool reverse_refused = false;
-    service.adopt_reverse(3U, refused, [&reverse_refused](bool hello) {
+    service.adopt_reverse(3U, refused, [&reverse_refused](bool hello, const std::string& failure) {
         TEST_ASSERT(!hello);
+        TEST_ASSERT(failure.find("adopt") != std::string::npos);
         reverse_refused = true;
     });
     TEST_ASSERT(reverse_refused);
@@ -2718,10 +2729,13 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(original_terminal && *original_terminal->outcome.as_exited()->as_code() == 7);
     const auto damaged = std::make_shared<std::promise<void>>();
     auto damaged_ready = damaged->get_future();
-    read_output->enqueue_io([read_output, damaged]() {
-        TEST_ASSERT(read_output->discard_files());
-        damaged->set_value();
-    });
+    read_output->enqueue_io(
+        [read_output]() { TEST_ASSERT(read_output->discard_files()); },
+        [damaged](std::exception_ptr failure) {
+            TEST_ASSERT(!failure);
+            damaged->set_value();
+        }
+    );
     TEST_ASSERT(damaged_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
     remote_exec::wire::ExecResume resume;
     resume.daemon_session_id = read_session.daemon_session_id;

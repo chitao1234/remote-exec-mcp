@@ -13,6 +13,7 @@
 #include "platform/deadline.h"
 #include "platform/platform.h"
 #include "policy/file_ops.h"
+#include "rpc/error_context.h"
 #include "rpc/file_request_utils.h"
 #include "rpc/rpc_failures.h"
 
@@ -197,22 +198,15 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
                         break;
                     }
                     }
-                } catch (const SandboxError& error) {
-                    work->error.reset(
-                        new remote_exec::wire::Error(write_error("sandbox_denied", error.what()))
-                    );
-                } catch (const FileFailure& error) {
-                    work->error.reset(new remote_exec::wire::Error(
-                        write_error(file_error_code_name(error.code), error.what())
-                    ));
-                } catch (const std::exception& error) {
-                    work->error.reset(
-                        new remote_exec::wire::Error(write_error("internal_error", error.what()))
-                    );
                 } catch (...) {
-                    work->error.reset(new remote_exec::wire::Error(
-                        write_error("internal_error", "file write worker failed")
-                    ));
+                    work->error.reset(
+                        new remote_exec::wire::Error(rpc_failure(std::current_exception()))
+                    );
+                    work->error->operation.has = true;
+                    work->error->operation.value =
+                        work->operation == FileWriteWork::Operation::Open     ? "file_write_open"
+                        : work->operation == FileWriteWork::Operation::Finish ? "file_write_finish"
+                                                                              : "file_write";
                 }
             work->bytes.clear();
             loop->post([weak, work, stream_id]() {
@@ -283,6 +277,12 @@ void MuxSession::fail_file_write(std::uint32_t stream_id, const remote_exec::wir
     const auto found = streams_.find(stream_id);
     if (found == streams_.end())
         return;
+    report_rpc_failure(
+        "file_write",
+        stream_id,
+        error,
+        found->second.file_write ? found->second.file_write->request.path : std::string()
+    );
     cancel_file_write(stream_id);
     cancel_rpc_timer(stream_id);
     if (found->second.file_write && found->second.file_write->input.owner())

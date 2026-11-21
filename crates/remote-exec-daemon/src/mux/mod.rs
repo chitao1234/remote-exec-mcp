@@ -4,6 +4,7 @@ use remote_exec_proto::message_codec;
 mod exec;
 mod file;
 mod forward;
+mod image;
 mod registry;
 mod rpc;
 mod transcript;
@@ -387,6 +388,12 @@ pub(crate) async fn serve_stream(
                                 Ok((MessageKind::FileReadRequest, body)) => {
                                     match message_codec::decode::<msg::FileReadRequest>(&body, minor) {
                                         Ok(request) => { guard.disarm(); file::serve_read(stream, request, state, cancel, request_timeout).await; }
+                                        Err(error) => { let _ = guard.reject_ref(&mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
+                                    }
+                                }
+                                Ok((MessageKind::ImageReadRequest, body)) => {
+                                    match message_codec::decode::<msg::ImageReadRequest>(&body, minor) {
+                                        Ok(request) => { guard.disarm(); image::serve_read(stream, request, state, cancel, request_timeout).await; }
                                         Err(error) => { let _ = guard.reject_ref(&mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
                                     }
                                 }

@@ -34,7 +34,7 @@ public:
     ~MuxConnection();
 
     void start(const std::string& initial_input);
-    void close();
+    void close(const std::string& failure = {});
     void request_close();
     bool closed() const;
     bool hello_complete() const;
@@ -97,6 +97,9 @@ private:
         int wait = 0;
     };
     void on_events(int bits);
+    void fail(const char* stage, const std::string& reason);
+    void fail_transport(const char* stage);
+    void close_core();
     void start_session();
     void request_pump(bool rescan = true);
     void wake_senders();

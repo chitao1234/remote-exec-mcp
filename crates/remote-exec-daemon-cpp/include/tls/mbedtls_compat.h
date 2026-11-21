@@ -158,7 +158,7 @@ inline std::string error_string(const std::string& operation, int result) {
 #else
     mbedtls_strerror(result, text, sizeof(text));
 #endif
-    return operation + ": " + text;
+    return operation + ": " + text + " (" + std::to_string(result) + ")";
 }
 inline void check(int result, const char* operation) {
     if (result != 0)

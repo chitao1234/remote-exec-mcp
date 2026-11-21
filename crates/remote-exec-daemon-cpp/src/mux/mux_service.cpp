@@ -105,12 +105,12 @@ bool MuxService::adopt_internal(
 void MuxService::adopt_reverse(
     std::uint64_t id,
     const std::shared_ptr<Stream>& stream,
-    const std::function<void(bool)>& on_closed,
+    const std::function<void(bool, const std::string&)>& on_closed,
     const std::function<void()>& on_activated
 ) {
     if (!stream) {
         if (on_closed) {
-            on_closed(false);
+            on_closed(false, "reverse connection has no stream");
         }
         return;
     }
@@ -120,7 +120,7 @@ void MuxService::adopt_reverse(
     }
     if (!adopt_internal(id, 0U, stream, std::string(), false)) {
         stream->close();
-        this->on_closed(id);
+        this->on_closed(id, "failed to adopt reverse mux connection");
     }
 }
 
@@ -288,8 +288,8 @@ void MuxService::evict_owner(const std::shared_ptr<MuxBrokerOwner>& owner) {
     }
 }
 
-void MuxService::on_closed(std::uint64_t id) {
-    std::function<void(bool)> reverse_closed;
+void MuxService::on_closed(std::uint64_t id, const std::string& failure) {
+    std::function<void(bool, const std::string&)> reverse_closed;
     bool reverse_hello_complete = false;
     bool listener_closed = false;
     std::size_t listener_shard = 0U;
@@ -338,7 +338,17 @@ void MuxService::on_closed(std::uint64_t id) {
         on_listener_closed_(listener_shard);
     }
     if (reverse_closed) {
-        reverse_closed(reverse_hello_complete);
+        reverse_closed(reverse_hello_complete, failure);
+    } else if (!failure.empty()) {
+        log_message(
+            LOG_WARN,
+            "mux",
+            LogMessageBuilder("mux connection failed")
+                .field("connection_id", id)
+                .field("shard", listener_shard)
+                .quoted_field("reason", failure)
+                .str()
+        );
     }
 }
 
@@ -360,7 +370,6 @@ std::function<void()> MuxService::transcript_maintenance() const {
         if (!store)
             return;
         std::string error;
-        if (!store->maintain(&error))
-            log_message(LOG_WARN, "transcript", error);
+        (void)store->maintain(&error); // The store owns suppressed maintenance diagnostics.
     };
 }

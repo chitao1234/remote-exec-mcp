@@ -13,6 +13,7 @@
 #include "capabilities/daemon_capabilities.h"
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
+#include "core/exception_message.h"
 #include "core/logging.h"
 #include "exec/exec_service.h"
 #include "exec/process_session.h"
@@ -142,8 +143,9 @@ SOCKET create_listener_socket(const DaemonConfig& config) {
         throw std::runtime_error(message);
     }
     if (!socket_set_nonblocking(listener, true)) {
+        const auto message = socket_error_message("setting listener non-blocking");
         close_socket(listener);
-        throw std::runtime_error("failed to set listener non-blocking");
+        throw std::runtime_error(message);
     }
     return listener;
 }
@@ -378,8 +380,8 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             } else {
                 stream = make_socket_stream(std::move(socket));
             }
-        } catch (const std::exception& error) {
-            fail(std::string("reverse TLS peer handshake failed: ") + error.what(), true);
+        } catch (...) {
+            fail("reverse stream setup: " + exception_message(std::current_exception()), true);
             return;
         }
         state = Handshaking;
@@ -401,7 +403,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             return;
         }
         if (result != IoStatus::Ok) {
-            fail("reverse TLS peer handshake failed", true);
+            fail("reverse TLS peer handshake failed: " + stream->failure(), true);
             return;
         }
         state = WritingRegistration;
@@ -428,7 +430,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 return;
             }
             fail(
-                "reverse TLS or registration write failed",
+                "reverse registration write failed: " + stream->failure(),
                 server->config_.reverse_transport == Transport::Tls
             );
             return;
@@ -500,7 +502,9 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 return;
             }
             fail(
-                "reverse TLS or registration read failed",
+                result.status == IoStatus::Eof
+                    ? "reverse acknowledgement ended during registration"
+                    : "reverse registration read failed: " + stream->failure(),
                 server->config_.reverse_transport == Transport::Tls
             );
             return;
@@ -532,7 +536,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         server->mux_->adopt_reverse(
             mux_id,
             handed,
-            [self](bool hello_complete) {
+            [self](bool hello_complete, const std::string& failure) {
                 self->server->reverse_mux_active_ = false;
                 if (self->server->shutting_down_.load()) {
                     self->finished = true;
@@ -540,13 +544,13 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 }
                 if (!hello_complete) {
                     self->server->reverse_mux_connect_in_progress_ = true;
-                    self->fail("broker rejected mux Hello", true);
+                    self->fail(failure.empty() ? "broker rejected mux Hello" : failure, true);
                     return;
                 }
                 self->server->reverse_candidate_failed(
                     self->candidate_index(),
                     self->candidate_label(),
-                    "reverse mux connection closed; reconnecting",
+                    failure.empty() ? "reverse mux connection closed; reconnecting" : failure,
                     false
                 );
                 self->finish_failed();
@@ -790,9 +794,9 @@ bool ReactorServer::start(std::string* error) {
 
     try {
         listener_.reset(create_listener_socket(config_));
-    } catch (const std::exception& ex) {
+    } catch (...) {
         if (error != nullptr) {
-            *error = ex.what();
+            *error = exception_message(std::current_exception());
         }
         return false;
     }
@@ -813,10 +817,60 @@ void ReactorServer::run() {
     if (loops_.empty()) {
         return;
     }
-    for (std::size_t i = 1; i < loops_.size(); ++i) {
-        loop_threads_.push_back(std::thread([this, i]() { loops_[i]->run(); }));
+    std::exception_ptr failure;
+    const auto run_loop = [this, &failure](std::size_t shard) {
+        try {
+            loops_[shard]->run();
+            if (!shutting_down_.load())
+                throw std::runtime_error("event loop stopped without server shutdown");
+        } catch (...) {
+            const auto cause = std::current_exception();
+            {
+                BasicLockGuard lock(connections_mutex_);
+                if (!failure)
+                    failure = cause;
+            }
+            log_message(
+                LOG_ERROR,
+                "server",
+                LogMessageBuilder("event loop failed")
+                    .field("shard", shard)
+                    .quoted_field("reason", exception_message(cause))
+                    .str()
+            );
+            shutting_down_.store(true);
+            // This loop has unwound. Close its descriptors here, on their
+            // owning thread, before coordinating cleanup on the other loops.
+            try {
+                stop_shard(shard);
+            } catch (...) {
+                log_message(
+                    LOG_ERROR,
+                    "server",
+                    LogMessageBuilder("failed event loop cleanup failed")
+                        .field("shard", shard)
+                        .quoted_field("reason", exception_message(std::current_exception()))
+                        .str()
+                );
+            }
+            request_stop();
+        }
+    };
+    try {
+        for (std::size_t i = 1; i < loops_.size(); ++i) {
+            loop_threads_.push_back(std::thread([run_loop, i]() { run_loop(i); }));
+        }
+        run_loop(0U);
+    } catch (...) {
+        // Thread creation can fail after earlier shards have started.
+        const auto cause = std::current_exception();
+        {
+            BasicLockGuard lock(connections_mutex_);
+            if (!failure)
+                failure = cause;
+        }
+        request_stop();
     }
-    loops_[0]->run();
     shutting_down_.store(true);
     // A backend failure may return without the ordinary stop callback.
     if (mux_)
@@ -829,6 +883,8 @@ void ReactorServer::run() {
     }
     loop_threads_.clear();
     finalize();
+    if (failure)
+        std::rethrow_exception(failure);
 }
 
 void ReactorServer::request_stop() {
@@ -1047,12 +1103,14 @@ void ReactorServer::accept_ready() {
                 continue;
             }
 #endif
-            log_message(LOG_WARN, "server", socket_error_message("accept"));
+            log_message(LOG_WARN, "server", socket_error_message("accept", error));
             return;
         }
 
         if (!prepare_mux_socket(accepted)) {
+            const auto reason = socket_error_message("preparing accepted mux socket");
             close_socket(accepted);
+            log_message(LOG_WARN, "server", reason);
             continue;
         }
 
@@ -1063,12 +1121,12 @@ void ReactorServer::accept_ready() {
             } else {
                 stream = make_socket_stream(UniqueSocket(accepted));
             }
-        } catch (const std::exception& ex) {
+        } catch (...) {
             // The factory owns accepted through UniqueSocket, including failure.
             log_message(
                 LOG_WARN,
                 "server",
-                std::string("client stream setup failed: ") + ex.what()
+                "client stream setup failed: " + exception_message(std::current_exception())
             );
             continue;
         }

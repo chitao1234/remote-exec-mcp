@@ -7,6 +7,7 @@ pub mod file;
 pub mod finite_input;
 pub mod frame;
 pub mod handshake;
+pub mod image;
 pub mod liveness;
 pub mod mux;
 pub mod rpc;

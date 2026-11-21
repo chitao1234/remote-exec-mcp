@@ -6,6 +6,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "core/exception_message.h"
 #include "exec/posix_child_reaper.h"
 #include "test_assert.h"
 
@@ -142,4 +143,48 @@ inline void test_posix_child_reaper() {
     const auto cancelled_result = wait_posix_child_exit(cancelled_start);
     TEST_ASSERT(cancelled_result.failure.empty());
     TEST_ASSERT(cancelled_result.signal == SIGTERM);
+
+    // A failed observer handoff must be visible to joiners without changing
+    // the immutable process exit or preventing the remaining notifications.
+    int complete[2];
+    TEST_ASSERT(::pipe(complete) == 0);
+    const pid_t observed = ::fork();
+    TEST_ASSERT(observed >= 0);
+    if (!observed) {
+        ::close(complete[1]);
+        ::alarm(10U);
+        char release;
+        if (::read(complete[0], &release, 1U) != 1)
+            _exit(3);
+        _exit(19);
+    }
+    ::close(complete[0]);
+    const auto delivery = register_posix_child(observed);
+    observe_posix_child_exit(delivery, [](const ProcessExitResult&) {
+        try {
+            throw std::runtime_error("source loop handoff failed");
+        } catch (...) {
+            std::throw_with_nested(std::runtime_error("exit notification"));
+        }
+    });
+    std::promise<ProcessExitResult> notified;
+    auto notification = notified.get_future();
+    observe_posix_child_exit(delivery, [&notified](const ProcessExitResult& result) {
+        notified.set_value(result);
+    });
+    TEST_ASSERT(::write(complete[1], &exit_now, 1U) == 1);
+    ::close(complete[1]);
+    TEST_ASSERT(notification.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+    TEST_ASSERT(notification.get().exit_code == 19);
+    std::string handoff_failure;
+    try {
+        (void)wait_posix_child_exit(delivery);
+    } catch (...) {
+        handoff_failure = exception_message(std::current_exception());
+    }
+    TEST_ASSERT(handoff_failure.find("exit notification") != std::string::npos);
+    TEST_ASSERT(handoff_failure.find("source loop handoff failed") != std::string::npos);
+    ProcessExitResult actual;
+    TEST_ASSERT(poll_posix_child_exit(delivery, &actual));
+    TEST_ASSERT(actual.exit_code == 19 && actual.failure.empty());
 }

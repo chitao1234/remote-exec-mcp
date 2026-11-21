@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/exception_message.h"
 #include "platform/platform.h"
 #include "port_forward/port_forward_socket_ops.h"
 #include "tls/openssl_compat.h"
@@ -86,8 +87,13 @@ std::string verify_peer(
     const std::vector<unsigned char>& expected_ip,
     const std::string& deferred_host
 ) {
-    if (SSL_get_verify_result(ssl) != X509_V_OK) {
-        throw std::runtime_error("TLS peer certificate verification failed");
+    const long verify_result = SSL_get_verify_result(ssl);
+    if (verify_result != X509_V_OK) {
+        throw std::runtime_error(
+            std::string("TLS peer certificate verification failed: ")
+            + X509_verify_cert_error_string(verify_result) + " (" + std::to_string(verify_result)
+            + ")"
+        );
     }
     std::unique_ptr<X509, decltype(&X509_free)> certificate(
         openssl_compat::peer_certificate(ssl),
@@ -202,7 +208,7 @@ public:
     )
         : socket_(std::move(socket)), ssl_(ssl), context_(context),
           expected_ip_(std::move(expected_ip)), deferred_host_(std::move(deferred_host)),
-          server_(server), handshake_done_(false), failed_(false), error_(), want_(0),
+          server_(server), handshake_done_(false), failed_(false), want_(0),
           continuation_(Continuation::None), read_wait_(IO_READ), write_wait_(IO_WRITE) {
         SSL_set_mode(ssl_, SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
         BIO* ssl_side = nullptr;
@@ -255,9 +261,15 @@ public:
                 if (sent > 0) {
                     ciphertext_offset_ += static_cast<std::size_t>(sent);
                     progress += static_cast<std::size_t>(sent);
-                } else if (!would_block_error(last_socket_error())) {
-                    failed_ = true;
-                    return WriteResult(IoStatus::Error, 0U);
+                } else {
+                    const int error = sent < 0 ? last_socket_error() : 0;
+                    if (sent == 0 || !would_block_error(error)) {
+                        fail(
+                            sent == 0 ? "TLS transport send made no progress"
+                                      : socket_error_message("TLS transport send", error)
+                        );
+                        return WriteResult(IoStatus::Error, 0U);
+                    }
                 }
             }
         }
@@ -269,16 +281,19 @@ public:
                 const int received = recv_bounded(socket_.get(), incoming, available, 0);
                 if (received > 0) {
                     if (BIO_write(network_bio_, incoming, received) != received) {
-                        failed_ = true;
+                        fail(openssl_compat::error_string("TLS transport BIO_write"));
                         return WriteResult(IoStatus::Error, 0U);
                     }
                     progress += static_cast<std::size_t>(received);
                 } else if (received == 0) {
                     peer_eof_ = true;
                     (void)BIO_shutdown_wr(network_bio_);
-                } else if (!would_block_error(last_socket_error())) {
-                    failed_ = true;
-                    return WriteResult(IoStatus::Error, 0U);
+                } else {
+                    const int error = last_socket_error();
+                    if (!would_block_error(error)) {
+                        fail(socket_error_message("TLS transport recv", error));
+                        return WriteResult(IoStatus::Error, 0U);
+                    }
                 }
             }
         }
@@ -336,11 +351,13 @@ public:
             continuation_ = Continuation::None;
             return ReadResult(IoStatus::Eof, 0U);
         }
-        fail("TLS read");
+        fail_ssl("TLS read", error);
         return ReadResult(IoStatus::Error, 0U);
     }
 
     WriteResult write(const char* data, std::size_t size) override {
+        if (!size)
+            return WriteResult(IoStatus::Ok, 0U);
         if (progress_transport(IO_READ | IO_WRITE).status == IoStatus::Error)
             return WriteResult(IoStatus::Error, 0U);
         if (continuation_ == Continuation::None
@@ -372,7 +389,7 @@ public:
             continuation_ = Continuation::Write;
             return WriteResult(IoStatus::WouldBlock, 0U);
         }
-        fail("TLS write");
+        fail_ssl("TLS write", error);
         return WriteResult(IoStatus::Error, 0U);
     }
 
@@ -409,8 +426,8 @@ private:
             try {
                 authenticated_broker_id_ =
                     verify_peer(ssl_, context_->policy(), expected_ip_, deferred_host_);
-            } catch (const std::exception& ex) {
-                fail(ex.what());
+            } catch (...) {
+                fail("TLS peer authorization: " + exception_message(std::current_exception()));
                 return IoStatus::Error;
             }
             handshake_done_ = true;
@@ -422,13 +439,21 @@ private:
             want_ = error == SSL_ERROR_WANT_READ ? IO_READ : IO_WRITE;
             return IoStatus::WouldBlock;
         }
-        fail(server_ ? "TLS server handshake" : "TLS client handshake");
+        fail_ssl(server_ ? "TLS server handshake" : "TLS client handshake", error);
         return IoStatus::Error;
     }
 
-    void fail(const std::string& operation) {
+    void fail_ssl(const std::string& operation, int ssl_error) {
+        fail(
+            openssl_compat::error_string(
+                operation + " (SSL_get_error=" + std::to_string(ssl_error) + ")"
+            )
+            + (peer_eof_ ? "; peer closed transport" : "")
+        );
+    }
+    void fail(std::string failure) {
+        record_failure(std::move(failure));
         failed_ = true;
-        error_ = openssl_compat::error_string(operation);
         want_ = 0;
     }
 
@@ -449,7 +474,6 @@ private:
     bool server_;
     bool handshake_done_;
     bool failed_;
-    std::string error_;
     enum class Continuation { None, Read, Write };
     int want_; // Compatibility for serial reverse registration, never mux dispatch.
     Continuation continuation_;

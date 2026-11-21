@@ -23,8 +23,15 @@ public:
     class Result {
     public:
         struct Chunk {
+            Chunk(
+                OwnedBytes bytes = {},
+                bool finish = false,
+                std::unique_ptr<remote_exec::wire::Error> error = {}
+            )
+                : bytes(std::move(bytes)), finish(finish), error(std::move(error)) {}
             OwnedBytes bytes;
             bool finish;
+            std::unique_ptr<remote_exec::wire::Error> error;
         };
         class Producer {
         public:
@@ -32,15 +39,10 @@ public:
             // Called serially by read jobs. The returned allocation belongs to
             // this result and is moved through transport before requesting more.
             virtual Chunk next(std::size_t max_bytes) = 0;
+            virtual const char* operation() const { return "rpc_response"; }
             std::atomic<bool> cancelled{false};
         };
 
-        static Result streamed(
-            remote_exec::contract::MessageKind kind,
-            std::vector<std::uint8_t> prefix,
-            std::shared_ptr<RpcFileSource> source,
-            std::vector<std::uint8_t> suffix = {}
-        );
         static Result produced(std::shared_ptr<Producer> source) {
             return Result(std::move(source));
         }
@@ -55,13 +57,8 @@ public:
             );
         }
 
-        static Result failure(const remote_exec::wire::Error& error, std::uint16_t minor) {
-            return Result(
-                mux_session_detail::encode_message<remote_exec::contract::MessageKind::Error>(
-                    error,
-                    minor
-                )
-            );
+        static Result failure(const remote_exec::wire::Error& error, std::uint16_t) {
+            return Result(error);
         }
 
         template <remote_exec::contract::RpcOperation Operation>
@@ -78,7 +75,7 @@ public:
             );
         }
 
-        const mux_session_detail::EncodedMessage& message() const { return *message_; }
+        const remote_exec::wire::Error* error() const { return error_.get(); }
         mux_session_detail::EncodedMessage take_message() { return std::move(*message_); }
         std::shared_ptr<Producer> take_producer() { return std::move(producer_); }
         // Arrange descriptor destruction on a cleanup worker, including when a
@@ -89,9 +86,12 @@ public:
         explicit Result(mux_session_detail::EncodedMessage message)
             : message_(new mux_session_detail::EncodedMessage(std::move(message))) {}
         explicit Result(std::shared_ptr<Producer> producer) : producer_(std::move(producer)) {}
+        explicit Result(const remote_exec::wire::Error& error)
+            : error_(new remote_exec::wire::Error(error)) {}
 
         std::unique_ptr<mux_session_detail::EncodedMessage> message_;
         std::shared_ptr<Producer> producer_;
+        std::unique_ptr<remote_exec::wire::Error> error_;
     };
 
     MuxRpc(const DaemonConfig& config, const AppMetadata& metadata, const AppSandboxState& sandbox);

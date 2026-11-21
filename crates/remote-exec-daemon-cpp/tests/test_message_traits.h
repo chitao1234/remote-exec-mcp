@@ -60,8 +60,8 @@ static_assert(
 );
 static_assert(
     std::is_same<
-        decltype(&MuxRpc::Result::success<RpcOperation::ImageRead>),
-        MuxRpc::Result (*)(const remote_exec::wire::ImageReadResponse&, std::uint16_t)>::value
+        decltype(&MuxRpc::Result::success<RpcOperation::FileEdit>),
+        MuxRpc::Result (*)(const remote_exec::wire::FileEditResponse&, std::uint16_t)>::value
         && !std::is_default_constructible<MuxRpc::Result>::value,
     "RPC results are constructed only with a bound response or error"
 );

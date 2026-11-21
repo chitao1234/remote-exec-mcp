@@ -15,6 +15,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "core/exception_message.h"
 #include "core/logging.h"
 #include "core/text_utils.h"
 #include "exec/control_sequence_filter.h"
@@ -555,11 +556,12 @@ std::unique_ptr<ProcessSession> adopt_posix_process(
                     int ignored = 0;
                     (void)posix_process::wait_pid(pid, &ignored, 0);
                 }
-            } catch (const std::exception& error) {
+            } catch (...) {
                 log_message(
                     LOG_ERROR,
                     "process_session",
-                    std::string("launch cleanup failed: ") + error.what()
+                    std::string("launch cleanup failed: ")
+                        + exception_message(std::current_exception())
                 );
             }
         }

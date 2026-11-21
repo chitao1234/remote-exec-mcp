@@ -110,9 +110,6 @@ pub fn encode_typed_body_json(
         MessageKind::ImageReadRequest => {
             encode_value::<<message::ImageReadRequest as Message>::Payload>(fixture, minor)
         }
-        MessageKind::ImageReadResponse => {
-            encode_value::<<message::ImageReadResponse as Message>::Payload>(fixture, minor)
-        }
         MessageKind::FileReadRequest => {
             encode_value::<<message::FileReadRequest as Message>::Payload>(fixture, minor)
         }
@@ -166,6 +163,9 @@ pub fn encode_typed_body_json(
         }
         MessageKind::FileWriteStart => {
             encode_value::<<message::FileWriteStart as Message>::Payload>(fixture, minor)
+        }
+        MessageKind::ImageReadComplete => {
+            encode_value::<<message::ImageReadComplete as Message>::Payload>(fixture, minor)
         }
     }
 }
@@ -270,9 +270,6 @@ pub fn decode_typed_body_json(
         MessageKind::ImageReadRequest => {
             decode_value::<<message::ImageReadRequest as Message>::Payload>(body, minor)
         }
-        MessageKind::ImageReadResponse => {
-            decode_value::<<message::ImageReadResponse as Message>::Payload>(body, minor)
-        }
         MessageKind::FileReadRequest => {
             decode_value::<<message::FileReadRequest as Message>::Payload>(body, minor)
         }
@@ -324,6 +321,9 @@ pub fn decode_typed_body_json(
         }
         MessageKind::FileWriteStart => {
             decode_value::<<message::FileWriteStart as Message>::Payload>(body, minor)
+        }
+        MessageKind::ImageReadComplete => {
+            decode_value::<<message::ImageReadComplete as Message>::Payload>(body, minor)
         }
     }
 }

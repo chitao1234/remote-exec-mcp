@@ -1,3 +1,4 @@
+#include "core/exception_message.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -135,7 +136,10 @@ remote_exec_win32::NativeString native_from_utf8_path(const std::string& value) 
     try {
         return remote_exec_win32::native_from_utf8(value, "sandbox path");
     } catch (const std::exception& ex) {
-        throw SandboxError(std::string("unable to convert path for Win32: ") + ex.what());
+        throw SandboxError(
+            std::string("unable to convert path for Win32: ")
+            + exception_message(std::current_exception())
+        );
     }
 }
 
@@ -143,7 +147,10 @@ std::string utf8_from_native_path(const remote_exec_win32::NativeString& value) 
     try {
         return remote_exec_win32::utf8_from_native(value, "sandbox path");
     } catch (const std::exception& ex) {
-        throw SandboxError(std::string("unable to convert Win32 path to UTF-8: ") + ex.what());
+        throw SandboxError(
+            std::string("unable to convert Win32 path to UTF-8: ")
+            + exception_message(std::current_exception())
+        );
     }
 }
 
@@ -353,7 +360,7 @@ std::string compile_root(
     } catch (const SandboxError& ex) {
         throw SandboxError(
             std::string("sandbox ") + access_label(access) + "." + list_label + " path `"
-            + normalized + "` is invalid: " + ex.what()
+            + normalized + "` is invalid: " + exception_message(std::current_exception())
         );
     }
 }

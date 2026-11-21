@@ -139,15 +139,6 @@ async fn dispatch(
                 minor,
             )
         }
-        RpcOperation::ImageRead => {
-            let request = decode::<rpc::ImageRead>(&body, minor)?;
-            drop(body);
-            message_codec::encode_owned::<<rpc::ImageRead as Rpc>::ResponseMessage>(
-                remote_exec_host::image::read_image_local(state.clone(), request).await?,
-                minor,
-            )
-            .map_err(|error| DomainError::new(RpcErrorCode::Internal, error.to_string()))
-        }
         RpcOperation::FileEdit => {
             let request = decode::<rpc::FileEdit>(&body, minor)?;
             drop(body);

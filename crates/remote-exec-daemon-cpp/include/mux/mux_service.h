@@ -47,7 +47,7 @@ public:
     void adopt_reverse(
         std::uint64_t id,
         const std::shared_ptr<Stream>& stream,
-        const std::function<void(bool)>& on_closed,
+        const std::function<void(bool, const std::string&)>& on_closed,
         const std::function<void()>& on_activated = {}
     );
     void close_all();
@@ -62,7 +62,7 @@ public:
         const std::string& principal,
         const std::shared_ptr<MuxConnectionLease>& observed
     );
-    void on_closed(std::uint64_t id);
+    void on_closed(std::uint64_t id, const std::string& failure = {});
     void on_activated(std::uint64_t id);
 #ifdef REMOTE_EXEC_CPP_TESTING
     void expire_detached_forwards_for_testing(std::uint64_t now_ms);
@@ -93,7 +93,7 @@ private:
     std::map<std::uint64_t, std::shared_ptr<MuxConnection>> active_;
     std::map<std::uint64_t, std::size_t> listener_connections_;
     struct ReverseCallbacks {
-        std::function<void(bool)> closed;
+        std::function<void(bool, const std::string&)> closed;
         std::function<void()> activated;
     };
     std::map<std::uint64_t, ReverseCallbacks> reverse_callbacks_;

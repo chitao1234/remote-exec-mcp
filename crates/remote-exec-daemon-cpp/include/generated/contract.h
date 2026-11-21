@@ -11,7 +11,7 @@ namespace remote_exec {
 namespace contract {
 
 constexpr char kProtocolMagic[] = "REXIDTLV";
-constexpr std::uint16_t kProtocolMajor = 6;
+constexpr std::uint16_t kProtocolMajor = 7;
 constexpr std::uint16_t kMinProtocolMinor = 0;
 constexpr std::uint16_t kMaxProtocolMinor = 0;
 constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);
@@ -34,7 +34,7 @@ constexpr std::uint64_t kMaxPreviewTokens = 250000ULL;
 constexpr std::uint64_t kMaxReverseRegistrationBytes = 16384ULL;
 } // namespace limits
 
-constexpr std::uint64_t kMaxMessageBytes = 33554432ULL;
+constexpr std::uint64_t kMaxMessageBytes = 8388608ULL;
 
 enum class MessageKind {
     Hello,
@@ -72,7 +72,6 @@ enum class MessageKind {
     PatchApplyRequest,
     PatchApplyResponse,
     ImageReadRequest,
-    ImageReadResponse,
     FileReadRequest,
     FileWriteResponse,
     FileEditRequest,
@@ -91,12 +90,11 @@ enum class MessageKind {
     Activated,
     FileReadComplete,
     FileWriteStart,
+    ImageReadComplete,
 };
 
 inline std::uint64_t message_max_envelope_bytes(MessageKind kind) {
     switch (kind) {
-    case MessageKind::ImageReadResponse:
-        return 33554432ULL;
     default:
         break;
     }
@@ -175,8 +173,6 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 39;
     case MessageKind::ImageReadRequest:
         return 40;
-    case MessageKind::ImageReadResponse:
-        return 41;
     case MessageKind::FileReadRequest:
         return 42;
     case MessageKind::FileWriteResponse:
@@ -213,6 +209,8 @@ inline std::uint8_t message_kind_id(MessageKind kind) {
         return 64;
     case MessageKind::FileWriteStart:
         return 65;
+    case MessageKind::ImageReadComplete:
+        return 66;
     }
     return 0;
 }
@@ -289,8 +287,6 @@ inline std::uint16_t message_kind_since_minor(MessageKind kind) {
         return 0;
     case MessageKind::ImageReadRequest:
         return 0;
-    case MessageKind::ImageReadResponse:
-        return 0;
     case MessageKind::FileReadRequest:
         return 0;
     case MessageKind::FileWriteResponse:
@@ -326,6 +322,8 @@ inline std::uint16_t message_kind_since_minor(MessageKind kind) {
     case MessageKind::FileReadComplete:
         return 0;
     case MessageKind::FileWriteStart:
+        return 0;
+    case MessageKind::ImageReadComplete:
         return 0;
     }
     return 0;
@@ -403,8 +401,6 @@ inline const char* message_kind_name(MessageKind kind) {
         return "PatchApplyResponse";
     case MessageKind::ImageReadRequest:
         return "ImageReadRequest";
-    case MessageKind::ImageReadResponse:
-        return "ImageReadResponse";
     case MessageKind::FileReadRequest:
         return "FileReadRequest";
     case MessageKind::FileWriteResponse:
@@ -441,6 +437,8 @@ inline const char* message_kind_name(MessageKind kind) {
         return "FileReadComplete";
     case MessageKind::FileWriteStart:
         return "FileWriteStart";
+    case MessageKind::ImageReadComplete:
+        return "ImageReadComplete";
     }
     return "";
 }
@@ -552,9 +550,6 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
     case 40:
         *out = MessageKind::ImageReadRequest;
         return true;
-    case 41:
-        *out = MessageKind::ImageReadResponse;
-        return true;
     case 42:
         *out = MessageKind::FileReadRequest;
         return true;
@@ -608,6 +603,9 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
         return true;
     case 65:
         *out = MessageKind::FileWriteStart;
+        return true;
+    case 66:
+        *out = MessageKind::ImageReadComplete;
         return true;
     }
     return false;

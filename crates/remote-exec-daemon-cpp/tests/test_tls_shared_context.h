@@ -58,7 +58,7 @@ inline std::string exchange(const std::shared_ptr<Stream>& stream, char sent, ch
     const auto failure = [&](const char* stage, IoStatus status) {
         std::ostringstream message;
         message << stage << " status=" << status_name(status) << " written=" << written
-                << " received=" << received;
+                << " received=" << received << " cause=" << stream->failure();
         return message.str();
     };
     while ((written < payload.size() || received < payload.size())

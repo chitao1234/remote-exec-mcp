@@ -113,6 +113,34 @@ inline std::vector<std::uint8_t> large_image() {
     return image;
 }
 
+inline remote_exec::wire::ImageReadResponse decode_completed_image(
+    const std::vector<std::uint8_t>& frames
+) {
+    remote_exec::wire::ImageReadResponse result;
+    std::size_t offset = 0U;
+    bool complete = false;
+    while (offset < frames.size()) {
+        MessageKind kind;
+        std::vector<std::uint8_t> body;
+        std::size_t consumed;
+        const std::vector<std::uint8_t> remaining(frames.begin() + offset, frames.end());
+        TEST_ASSERT(remote_exec::mux::decode_envelope(remaining, &kind, &body, &consumed));
+        offset += consumed;
+        TEST_ASSERT(!complete);
+        if (kind == MessageKind::RawData) {
+            result.bytes.insert(result.bytes.end(), body.begin(), body.end());
+        } else {
+            TEST_ASSERT(kind == MessageKind::ImageReadComplete);
+            const auto metadata = decode_tlv<remote_exec::wire::ImageReadComplete>(body);
+            result.mime_type = metadata.mime_type;
+            result.detail = metadata.detail;
+            complete = true;
+        }
+    }
+    TEST_ASSERT(complete);
+    return result;
+}
+
 } // namespace streamed_response_tests
 
 void test_twenty_mib_image_streams_through_a_smaller_connection_budget() {
@@ -126,19 +154,26 @@ void test_twenty_mib_image_streams_through_a_smaller_connection_budget() {
     fixture.hold_initial_window(stream, &received);
     TEST_ASSERT(fixture.client.consume_stream(stream, received.size()));
     pump(fixture.client, fixture.peer.get());
-    MessageKind kind;
-    std::vector<std::uint8_t> body;
-    std::size_t consumed = 0U;
+    std::size_t offset = 0U;
     for (;;) {
+        MessageKind kind;
+        std::vector<std::uint8_t> body;
+        std::size_t consumed;
+        const std::vector<std::uint8_t> remaining(received.begin() + offset, received.end());
         const auto status =
-            remote_exec::mux::decode_envelope_status(received, &kind, &body, &consumed);
+            remote_exec::mux::decode_envelope_status(remaining, &kind, &body, &consumed);
         TEST_ASSERT(status != remote_exec::mux::EnvelopeStatus::Invalid);
-        if (status == remote_exec::mux::EnvelopeStatus::Ok)
-            break;
-        fixture.receive(stream, &received, true);
+        if (status == remote_exec::mux::EnvelopeStatus::Ok) {
+            offset += consumed;
+            if (kind == MessageKind::ImageReadComplete)
+                break;
+            TEST_ASSERT(kind == MessageKind::RawData);
+        } else {
+            fixture.receive(stream, &received, true);
+        }
     }
-    TEST_ASSERT(kind == MessageKind::ImageReadResponse && consumed == received.size());
-    const auto decoded = decode_tlv<remote_exec::wire::ImageReadResponse>(body);
+    TEST_ASSERT(offset == received.size());
+    const auto decoded = streamed_response_tests::decode_completed_image(received);
     TEST_ASSERT(decoded.bytes == image);
     TEST_ASSERT(decoded.mime_type == "image/png");
     TEST_ASSERT(decoded.detail.has && decoded.detail.value == "original");
@@ -241,24 +276,20 @@ void test_image_response_uses_small_independent_fragments_and_waits_for_drain() 
             break;
     }
     on_loop(fixture.loop, [&]() {
-        MessageKind kind;
-        std::vector<std::uint8_t> body;
-        std::size_t consumed;
-        TEST_ASSERT(remote_exec::mux::decode_envelope(received, &kind, &body, &consumed));
-        TEST_ASSERT(kind == MessageKind::ImageReadResponse && consumed == received.size());
-        const auto decoded = decode_tlv<remote_exec::wire::ImageReadResponse>(body);
+        const auto decoded = streamed_response_tests::decode_completed_image(received);
         TEST_ASSERT(decoded.bytes == image);
         TEST_ASSERT(decoded.mime_type == "image/png");
         TEST_ASSERT(decoded.detail.has && decoded.detail.value == "original");
-        TEST_ASSERT(fragments == 5U); // Small TLV header, three blocks and tail.
+        TEST_ASSERT(fragments >= 4U); // Last data and terminal share one producer result.
         TEST_ASSERT(fixture.resets.load() == 0U);
     });
 }
 
-void test_image_response_truncation_resets_instead_of_publishing_success() {
+void test_image_response_truncation_returns_error_without_publishing_success() {
     std::atomic<bool> sent(false);
     std::size_t queued = 0U;
     unsigned fragments = 0U;
+    std::string failure;
     auto image = image_limit_tests::png(1U, 1U);
     image.resize(2U * 64U * 1024U, 0x55U);
     TransferHarness fixture;
@@ -267,7 +298,16 @@ void test_image_response_truncation_resets_instead_of_publishing_success() {
     on_loop(fixture.loop, [&]() {
         fixture.queued_bytes = [&](std::uint32_t id) { return id == 3U ? queued : 0U; };
         fixture.send_override = [&](std::uint32_t, OwnedBytes& bytes, bool finish) {
-            TEST_ASSERT(!finish);
+            if (finish) {
+                MessageKind kind;
+                std::vector<std::uint8_t> body;
+                std::size_t consumed;
+                TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
+                TEST_ASSERT(kind == MessageKind::Error);
+                const auto error = decode_tlv<remote_exec::wire::Error>(body);
+                TEST_ASSERT(error.code == "internal_error");
+                failure = error.message;
+            }
             ++fragments;
             queued = bytes.size();
             bytes.clear();
@@ -286,9 +326,83 @@ void test_image_response_truncation_resets_instead_of_publishing_success() {
     });
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(fragments == 1U);
-        TEST_ASSERT(fixture.resets.load() == 1U);
+        TEST_ASSERT(fragments == 2U);
+        TEST_ASSERT(failure.find("offset") != std::string::npos);
+        TEST_ASSERT(failure.find("image.png") != std::string::npos);
+        TEST_ASSERT(fixture.resets.load() == 0U);
     });
+}
+
+void test_streamed_image_timeout_is_an_error_and_known_success_survives_backpressure() {
+    for (const bool completed : {false, true}) {
+        TransferHarness fixture;
+        auto image = image_limit_tests::png(1U, 1U);
+        if (!completed)
+            image.resize(4U * 64U * 1024U, 0x55U);
+        image_limit_tests::write(fixture.root / "image.png", image);
+        std::atomic<bool> observed(false);
+        std::atomic<bool> elapsed(false);
+        bool release = false;
+        std::size_t queued = 0U;
+        std::vector<std::uint8_t> result;
+        EventLoop::Timer checkpoint;
+        on_loop(fixture.loop, [&]() {
+            fixture.config.request_timeout_ms = 100U;
+            fixture.queued_bytes = [&](std::uint32_t) { return queued; };
+            fixture.send_override = [&](std::uint32_t, OwnedBytes& bytes, bool finish) {
+                if (completed) {
+                    TEST_ASSERT(finish);
+                    const auto decoded =
+                        streamed_response_tests::decode_completed_image(bytes.flatten());
+                    TEST_ASSERT(decoded.bytes == image);
+                    if (!release) {
+                        if (!checkpoint)
+                            checkpoint = fixture.loop.add_timer(
+                                platform::monotonic_ms() + 200U,
+                                [&](EventLoop::TimerKey key) {
+                                    if (checkpoint.consume(key))
+                                        elapsed.store(true);
+                                }
+                            );
+                        return MuxSendResult::Backpressured;
+                    }
+                } else if (finish) {
+                    MessageKind kind;
+                    std::vector<std::uint8_t> body;
+                    std::size_t consumed;
+                    TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
+                    TEST_ASSERT(kind == MessageKind::Error);
+                    TEST_ASSERT(
+                        decode_tlv<remote_exec::wire::Error>(body).code == "request_timeout"
+                    );
+                    observed.store(true);
+                }
+                const auto frame = bytes.flatten();
+                result.insert(result.end(), frame.begin(), frame.end());
+                queued += bytes.size();
+                bytes.clear();
+                if (completed)
+                    observed.store(true);
+                return MuxSendResult::Accepted;
+            };
+            fixture.session->on_stream_opened(3U);
+        });
+        fixture.feed(3U, MessageKind::ImageReadRequest, Json{{"path", "image.png"}});
+        if (completed) {
+            TEST_ASSERT(test_assert::wait_until_true(elapsed, 3000U));
+            on_loop(fixture.loop, [&]() {
+                TEST_ASSERT(!observed.load());
+                release = true;
+                fixture.session->on_stream_writable(3U);
+            });
+        }
+        TEST_ASSERT(test_assert::wait_until_true(observed, 3000U));
+        fixture.drain_work();
+        on_loop(fixture.loop, [&]() {
+            TEST_ASSERT(fixture.resets.load() == 0U);
+            checkpoint.cancel();
+        });
+    }
 }
 
 class CleanupObservedResponse : public MuxRpc::Result::Producer {
@@ -324,6 +438,7 @@ void run_streamed_response_tests() {
     test_twenty_mib_image_streams_through_a_smaller_connection_budget();
     test_backpressured_image_cancel_and_disconnect_release_the_file();
     test_image_response_uses_small_independent_fragments_and_waits_for_drain();
-    test_image_response_truncation_resets_instead_of_publishing_success();
+    test_image_response_truncation_returns_error_without_publishing_success();
+    test_streamed_image_timeout_is_an_error_and_known_success_survives_backpressure();
     test_response_source_cleanup_remains_worker_owned_when_pool_is_full();
 }

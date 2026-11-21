@@ -15,7 +15,9 @@
 #endif
 #include <vector>
 
+#include "core/exception_message.h"
 #include "core/logging.h"
+#include "core/stdio_retry.h"
 #include "core/utf8_text.h"
 #include "generated/store_layouts.h"
 #include "platform/path_utils.h"
@@ -54,11 +56,30 @@ std::uint64_t wall_time_ms() {
 
 // Own only a file successfully opened by this operation. The stream is
 // declared after this guard, so Windows closes it before removing the path.
+std::string file_failure(const char* operation, const std::string& path, int error) {
+    const auto context = std::string(operation) + " `" + path + "`";
+    if (!error)
+        return context + " failed without an errno value";
+    return errno_error::operation_failed(context, error) + " (errno " + std::to_string(error) + ")";
+}
+
+bool failed(std::string* error, const std::string& message) {
+    if (error)
+        *error = message;
+    return false;
+}
+
 struct TemporaryFile {
     explicit TemporaryFile(const std::string& value) : path(value), owned(false) {}
     ~TemporaryFile() {
-        if (owned)
-            (void)path_utils::remove_path(path);
+        if (owned && !path_utils::remove_path(path) && errno != ENOENT) {
+            const int code = errno;
+            log_message(
+                LOG_WARN,
+                "transcript",
+                file_failure("remove temporary transcript", path, code)
+            );
+        }
     }
     std::string path;
     bool owned;
@@ -166,62 +187,88 @@ void move_legacy_path(const std::string& source, const std::string& destination)
     if (!path_utils::path_metadata_no_follow(source, &metadata)) {
         if (errno == ENOENT)
             return;
-        throw std::runtime_error("failed to inspect legacy transcript `" + source + "`");
+        const int code = errno;
+        throw std::runtime_error(file_failure("inspect legacy transcript", source, code));
     }
     if (path_utils::path_metadata_no_follow(destination, &metadata))
         throw std::runtime_error(
             "both legacy and current transcript paths exist: `" + source + "` and `" + destination
             + "`"
         );
-    if (errno != ENOENT || !path_utils::rename_path(source, destination))
-        throw std::runtime_error("failed to migrate transcript `" + source + "`");
+    if (errno != ENOENT || !path_utils::rename_path(source, destination)) {
+        const int code = errno;
+        throw std::runtime_error(
+            file_failure("migrate transcript", source, code) + " to `" + destination + "`"
+        );
+    }
 }
 
-bool read_metadata_bytes(const std::string& path, std::string* text) {
-    FILE* file = path_utils::open_file(path, "rb");
-    if (file == nullptr) {
-        return false;
+bool read_metadata_bytes(const std::string& path, std::string* text, std::string* error) {
+    ScopedFile file(path_utils::open_file(path, "rb"));
+    if (!file.valid()) {
+        const int code = errno;
+        return failed(error, file_failure("open transcript metadata", path, code));
     }
     text->clear();
     char buffer[4096];
     for (;;) {
-        const std::size_t read = std::fread(buffer, 1U, sizeof(buffer), file);
-        if (text->size() + read > remote_exec::id_tlv::store::MAX_METADATA_BYTES) {
-            std::fclose(file);
-            return false;
-        }
+        errno = 0;
+        const auto read = std::fread(buffer, 1U, sizeof(buffer), file.get());
+        const int code = errno;
+        if (std::ferror(file.get()))
+            return failed(error, file_failure("fread transcript metadata", path, code));
+        if (text->size() + read > remote_exec::id_tlv::store::MAX_METADATA_BYTES)
+            return failed(error, "transcript metadata exceeds size limit `" + path + "`");
         text->append(buffer, read);
-        if (read < sizeof(buffer)) {
-            break;
-        }
+        if (read < sizeof(buffer))
+            return true;
     }
-    const bool failed = std::ferror(file) != 0;
-    std::fclose(file);
-    return !failed;
 }
 
 bool read_range(
     const std::string& path,
     std::uint64_t offset,
     std::size_t length,
-    std::string* bytes
+    std::string* bytes,
+    std::string* error
 ) {
+    errno = 0;
     std::ifstream input(path.c_str(), std::ios::binary);
     if (!input) {
-        return false;
+        const int code = errno;
+        return failed(error, file_failure("open transcript for read", path, code));
     }
+    errno = 0;
     input.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
     if (!input) {
-        return false;
+        const int code = errno;
+        return failed(
+            error,
+            file_failure("seek transcript", path, code) + " at offset " + std::to_string(offset)
+        );
     }
-    if (length == 0U) {
+    if (!length) {
         bytes->clear();
         return true;
     }
     bytes->assign(length, '\0');
+    errno = 0;
     input.read(&(*bytes)[0], static_cast<std::streamsize>(length));
-    bytes->resize(static_cast<std::size_t>(input.gcount()));
-    return !input.bad() && bytes->size() == length;
+    const int code = errno;
+    const auto count = static_cast<std::size_t>(input.gcount());
+    bytes->resize(count);
+    if (input.bad())
+        return failed(
+            error,
+            file_failure("read transcript", path, code) + " at offset " + std::to_string(offset)
+        );
+    if (count != length)
+        return failed(
+            error,
+            "unexpected EOF reading transcript `" + path + "` at offset " + std::to_string(offset)
+                + " (read " + std::to_string(count) + "/" + std::to_string(length) + " bytes)"
+        );
+    return true;
 }
 
 std::uint64_t floor_utf8_boundary(
@@ -236,9 +283,15 @@ std::uint64_t floor_utf8_boundary(
     }
     std::string window;
     const std::uint64_t start = relative > 3U ? relative - 3U : 0U;
-    if (!read_range(path, start, static_cast<std::size_t>(relative - start + 1U), &window)) {
-        return earliest_offset + start;
-    }
+    std::string failure;
+    if (!read_range(
+            path,
+            start,
+            static_cast<std::size_t>(relative - start + 1U),
+            &window,
+            &failure
+        ))
+        throw std::runtime_error(failure);
     std::size_t index = window.size();
     while (index > 0U && (static_cast<unsigned char>(window[index - 1U]) & 0xC0U) == 0x80U) {
         --index;
@@ -258,8 +311,9 @@ bool recover_utf8_tail(
         return true;
     const auto start = *size > 4U ? *size - 4U : 0U;
     std::string tail;
-    if (!read_range(path, start, static_cast<std::size_t>(*size - start), &tail))
-        return false;
+    std::string failure;
+    if (!read_range(path, start, static_cast<std::size_t>(*size - start), &tail, &failure))
+        throw std::runtime_error(failure);
     std::size_t lead = tail.size() - 1U;
     while (lead > 0U && utf8_text::is_continuation_byte(static_cast<unsigned char>(tail[lead])))
         --lead;
@@ -279,19 +333,27 @@ bool recover_utf8_tail(
     if (complete < checkpoint_size)
         return false;
     ScopedFile file(path_utils::open_file(path, "r+b"));
-    if (!file.valid())
-        return false;
+    if (!file.valid()) {
+        const int code = errno;
+        throw std::runtime_error(file_failure("open transcript tail recovery", path, code));
+    }
 #ifdef _WIN32
     if (complete > static_cast<std::uint64_t>(std::numeric_limits<long>::max())
-        || _chsize(_fileno(file.get()), static_cast<long>(complete)) != 0)
-        return false;
+        || _chsize(_fileno(file.get()), static_cast<long>(complete)) != 0) {
+        const int code = errno;
+        throw std::runtime_error(file_failure("truncate transcript tail", path, code));
+    }
 #else
     if (complete > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())
-        || ftruncate(fileno(file.get()), static_cast<off_t>(complete)) != 0)
-        return false;
+        || ftruncate(fileno(file.get()), static_cast<off_t>(complete)) != 0) {
+        const int code = errno;
+        throw std::runtime_error(file_failure("truncate transcript tail", path, code));
+    }
 #endif
-    if (file.close() != 0)
-        return false;
+    if (file.close() != 0) {
+        const int code = errno;
+        throw std::runtime_error(file_failure("close transcript tail recovery", path, code));
+    }
     *size = complete;
     return true;
 }
@@ -393,37 +455,53 @@ void TranscriptStore::publish_accounting(Entry& entry) {
     entry.inactive.store(bool(entry.seal) || !entry.io_error.empty());
 }
 bool TranscriptStore::flush(Entry& entry, std::string* error) {
-    if (entry.io_error.empty() && entry.output.valid() && std::fflush(entry.output.get()) != 0)
-        entry.io_error = "failed to flush transcript output";
+    if (entry.io_error.empty() && entry.output.valid() && std::fflush(entry.output.get()) != 0) {
+        const int code = errno;
+        entry.io_error = file_failure("fflush transcript", entry.path, code);
+    }
     if (entry.io_error.empty())
         return true;
-    if (error)
-        *error = entry.io_error;
-    return false;
+    return failed(error, entry.io_error);
 }
 bool TranscriptStore::close_output(Entry& entry, std::string* error) {
-    const bool flushed = flush(entry, error);
-    if (entry.output.close() != 0 && entry.io_error.empty())
-        entry.io_error = "failed to close transcript output";
-    return flushed && flush(entry, error);
+    (void)flush(entry, error);
+    if (entry.output.close() != 0) {
+        const int code = errno;
+        const auto cause = file_failure("fclose transcript", entry.path, code);
+        if (entry.io_error.empty())
+            entry.io_error = cause;
+        else
+            log_message(LOG_WARN, "transcript", cause);
+    }
+    return flush(entry, error);
 }
 bool TranscriptStore::remove_entry(Entry& entry, std::string* error) {
-    // Failed output has no further useful writer, but still owns file cleanup.
-    (void)entry.output.close();
-    if ((!path_utils::remove_path(entry.path) && errno != ENOENT)
-        || (!path_utils::remove_path(metadata_path(config_, entry.broker_id, entry.id))
-            && errno != ENOENT)
-        || (!path_utils::remove_path(entry.path + ".tmp") && errno != ENOENT)
-        || (!path_utils::remove_path(metadata_path(config_, entry.broker_id, entry.id) + ".tmp")
-            && errno != ENOENT)) {
-        if (error)
-            *error = "failed to remove retained transcript";
-        return false;
+    // Closing an archive for retirement only releases its writer. Deletion
+    // still proceeds, and cleanup cannot rewrite an already published seal.
+    if (entry.output.close() != 0) {
+        const int code = errno;
+        log_message(
+            LOG_WARN,
+            "transcript",
+            file_failure("fclose retired transcript", entry.path, code)
+        );
     }
+    std::string failure;
+    const auto sidecar = metadata_path(config_, entry.broker_id, entry.id);
+    const std::string paths[] = {entry.path, sidecar, entry.path + ".tmp", sidecar + ".tmp"};
+    for (const auto& path : paths) {
+        if (!path_utils::remove_path(path) && errno != ENOENT) {
+            const int code = errno;
+            if (!failure.empty())
+                failure += "; ";
+            failure += file_failure("remove retained transcript", path, code);
+        }
+    }
+    if (!failure.empty())
+        return failed(error, failure);
     entry.retired.store(true);
     publish_accounting(entry);
-    // An unused owner directory carries no state of its own. A concurrent
-    // archive or owner marker simply makes this best-effort rmdir fail.
+    // A concurrent archive/owner marker can keep this directory occupied.
     (void)path_utils::remove_directory(owner_path(config_, entry.broker_id));
     return true;
 }
@@ -497,21 +575,23 @@ bool TranscriptStore::maintain(std::string* error) {
             if (owner.second->retained.load() > config_.max_transcript_bytes_per_broker)
                 over_quota.push_back(owner.first);
     }
-    bool healthy = true;
-    for (const auto& owner : over_quota)
-        if (!maintain_owner(owner, error))
-            healthy = false;
-    return maintenance(error) && healthy;
+    std::string owner_failure;
+    for (const auto& owner : over_quota) {
+        std::string current;
+        if (!maintain_owner(owner, &current) && owner_failure.empty())
+            owner_failure = current;
+    }
+    return maintenance(error, owner_failure);
 }
 
-bool TranscriptStore::maintenance(std::string* error) {
+bool TranscriptStore::maintenance(std::string* error, const std::string& owner_failure) {
     const auto now = wall_time_ms();
     const auto clock = platform::monotonic_ms();
     const auto previous = last_cleanup_ms_.load();
     const bool check_ttl =
         config_.ttl_seconds > 0U && (clock - previous >= 1000U || previous == 0U);
     if (!check_ttl && retained_bytes_.load() <= config_.total_bytes
-        && entry_count_.load() <= config_.max_entries)
+        && entry_count_.load() <= config_.max_entries && owner_failure.empty())
         return true;
     if (check_ttl)
         last_cleanup_ms_.store(clock);
@@ -524,8 +604,8 @@ bool TranscriptStore::maintenance(std::string* error) {
     std::sort(entries.begin(), entries.end(), [](const Candidate& a, const Candidate& b) {
         return a.first < b.first;
     });
-    bool healthy = true;
-    std::string failure;
+    bool healthy = owner_failure.empty();
+    std::string failure = owner_failure;
     std::size_t count = entries.size();
     for (const auto& candidate : entries) {
         const auto& entry = candidate.second;
@@ -588,11 +668,26 @@ bool TranscriptStore::maintenance(std::string* error) {
     if (!healthy) {
         if (error)
             *error = failure;
-        // Ordinary operations must not fail because unrelated old history is
-        // temporarily undeletable. The store-level timer owns future retries.
-        if (check_ttl)
-            log_message(LOG_WARN, "transcript", failure);
     }
+    // Reporting state belongs to this store and uses its existing catalog
+    // lock; no archive operation lock is held here.
+    LogLevel level = LOG_DEBUG;
+    ReconnectDiagnostics::Recovery recovery{false, 0U, 0U};
+    {
+        BasicLockGuard catalog(mutex_);
+        if (!healthy)
+            level = maintenance_diagnostics_.failed(clock, failure, false);
+        else
+            recovery = maintenance_diagnostics_.activated(clock);
+    }
+    if (!healthy)
+        log_message(level, "transcript", "maintenance: " + failure);
+    else if (recovery.recovered)
+        log_message(
+            LOG_INFO,
+            "transcript",
+            "maintenance recovered; suppressed=" + std::to_string(recovery.suppressed)
+        );
     return healthy;
 }
 
@@ -626,10 +721,10 @@ bool TranscriptStore::open_session_locked(
         const auto sidecar = metadata_path(config_, entry.broker_id, entry.id);
         const bool payload_exists = path_utils::path_metadata_no_follow(entry.path, &metadata);
         if (!payload_exists && errno != ENOENT)
-            return fail("failed to inspect transcript payload");
+            return fail(file_failure("inspect transcript payload", entry.path, errno));
         const bool metadata_exists = path_utils::path_metadata_no_follow(sidecar, &metadata);
         if (!metadata_exists && errno != ENOENT)
-            return fail("failed to inspect transcript metadata");
+            return fail(file_failure("inspect transcript metadata", sidecar, errno));
         if (payload_exists || metadata_exists)
             return fail(
                 mode == OpenMode::New ? "transcript already exists"
@@ -644,16 +739,21 @@ bool TranscriptStore::open_session_locked(
             path_utils::create_parent_directories(entry.path);
             entry.output.reset(path_utils::open_file_exclusive(entry.path));
         }
-        if (!entry.output.valid())
-            return fail("failed to create transcript", mode == OpenMode::New && errno == EEXIST);
+        if (!entry.output.valid()) {
+            const int code = errno;
+            return fail(
+                file_failure("create transcript", entry.path, code),
+                mode == OpenMode::New && code == EEXIST
+            );
+        }
         entry.total_bytes = entry.earliest_offset = mode == OpenMode::Continue ? from_offset : 0U;
         entry.file_bytes = 0U;
         entry.initialized = true;
         entry.last_touched_ms = wall_time_ms();
-        if (!persist(entry))
-            return fail("failed to persist transcript metadata");
-    } else if (entry.checkpoint_pending && !persist(entry)) {
-        return fail("failed to retry transcript mapping checkpoint");
+        if (!persist(entry, error))
+            return false;
+    } else if (entry.checkpoint_pending && !persist(entry, error)) {
+        return false;
     }
     if (!flush(entry, error))
         return false;
@@ -692,7 +792,7 @@ bool TranscriptStore::append_locked(
         entry.output.reset(path_utils::open_file(entry.path, "ab"));
     if (!entry.output.valid()) {
         if (error)
-            *error = "failed to open transcript for append";
+            *error = file_failure("open transcript for append", entry.path, errno);
         return false;
     }
     std::size_t skipped = static_cast<std::size_t>(skip);
@@ -705,10 +805,11 @@ bool TranscriptStore::append_locked(
             return;
         const auto written =
             std::fwrite(part.data + consumed, 1U, part.size - consumed, entry.output.get());
+        const int code = errno;
         entry.total_bytes += written;
         entry.file_bytes += written;
         if (written != part.size - consumed)
-            entry.io_error = "failed to append transcript output";
+            entry.io_error = file_failure("fwrite transcript", entry.path, code);
     };
     if (fragments)
         fragments->for_each(write_part);
@@ -722,9 +823,7 @@ bool TranscriptStore::append_locked(
         return false;
     // A continuous suffix is recoverable from the data file length. Only a
     // mapping change needs an immediate metadata checkpoint.
-    if (freed && !persist(entry)) {
-        if (error)
-            *error = "failed to persist transcript rotation";
+    if (freed && !persist(entry, error)) {
         return false;
     }
     return true;
@@ -762,9 +861,7 @@ bool TranscriptStore::record_gap_locked(
         entry.gaps.push_back(TranscriptGap(entry.total_bytes, to_offset, reason));
     entry.total_bytes = to_offset;
     entry.last_touched_ms = wall_time_ms();
-    if (!persist(entry)) {
-        if (error)
-            *error = "failed to persist transcript gap";
+    if (!persist(entry, error)) {
         return false;
     }
     return true;
@@ -783,9 +880,7 @@ bool TranscriptStore::rotate_for_quota_locked(
         return false;
     if (freed_bytes)
         *freed_bytes = freed;
-    if (freed && !persist(entry)) {
-        if (error)
-            *error = "failed to persist transcript rotation";
+    if (freed && !persist(entry, error)) {
         return false;
     }
     return true;
@@ -823,11 +918,8 @@ bool TranscriptStore::read_locked(
     if (bytes) {
         bytes->clear();
         if (available
-            && !read_range(entry.path, physical, static_cast<std::size_t>(available), bytes)) {
-            if (error)
-                *error = "failed to read transcript";
+            && !read_range(entry.path, physical, static_cast<std::size_t>(available), bytes, error))
             return false;
-        }
     }
     if (from)
         *from = start;
@@ -873,10 +965,8 @@ bool TranscriptStore::seal_locked(
         return false;
     entry.seal = std::make_shared<const remote_exec::wire::TranscriptSeal>(value);
     entry.last_touched_ms = wall_time_ms();
-    if (!persist(entry)) {
+    if (!persist(entry, error)) {
         entry.seal.reset();
-        if (error)
-            *error = "failed to persist transcript seal";
         return false;
     }
     return true;
@@ -946,8 +1036,9 @@ void TranscriptStore::load_existing() {
                 continue;
             const std::string path = path_utils::join_path(dir, info.name);
             std::string bytes;
-            if (!read_metadata_bytes(path, &bytes))
-                throw std::runtime_error("failed to read transcript metadata `" + path + "`");
+            std::string metadata_error;
+            if (!read_metadata_bytes(path, &bytes, &metadata_error))
+                throw std::runtime_error(metadata_error);
             const auto holder = std::make_shared<Entry>();
             Entry& entry = *holder;
             layout::Root saved;
@@ -997,19 +1088,33 @@ void TranscriptStore::load_existing() {
             }
             std::uint64_t file_size = 0U;
             path_utils::PathMetadata file_metadata;
-            if (!path_utils::path_metadata(entry.path, &file_metadata)
-                || !file_metadata.is_regular_file) {
+            if (!path_utils::path_metadata(entry.path, &file_metadata)) {
+                const int code = errno;
                 throw std::runtime_error(
-                    "transcript metadata has no readable payload `" + path + "`"
+                    "transcript metadata has no readable payload `" + path
+                    + "`: " + file_failure("stat transcript payload", entry.path, code)
+                );
+            }
+            if (!file_metadata.is_regular_file) {
+                throw std::runtime_error(
+                    "transcript metadata has no readable payload `" + path
+                    + "`: payload is not a regular file `" + entry.path + "`"
                 );
             }
             file_size = file_metadata.size;
             std::uint64_t modified = 0U, sidecar_modified = 0U;
-            if (!path_utils::modified_time_ms(entry.path, &modified)
-                || !path_utils::modified_time_ms(current_metadata, &sidecar_modified))
+            if (!path_utils::modified_time_ms(entry.path, &modified)) {
+                const int code = errno;
                 throw std::runtime_error(
-                    "failed to inspect transcript modification time `" + path + "`"
+                    file_failure("stat transcript modification time", entry.path, code)
                 );
+            }
+            if (!path_utils::modified_time_ms(current_metadata, &sidecar_modified)) {
+                const int code = errno;
+                throw std::runtime_error(
+                    file_failure("stat transcript modification time", current_metadata, code)
+                );
+            }
             modified = std::max(modified, sidecar_modified);
             entry.last_touched_ms = modified;
             if (entry.earliest_offset > entry.total_bytes || file_size < retained_bytes(entry)
@@ -1121,7 +1226,12 @@ bool TranscriptStore::rotate_to(
     if (freed_bytes != nullptr) {
         *freed_bytes = 0U;
     }
-    const std::uint64_t aligned = aligned_offset(*entry, target);
+    std::uint64_t aligned;
+    try {
+        aligned = aligned_offset(*entry, target);
+    } catch (...) {
+        return failed(error, exception_message(std::current_exception()));
+    }
     if (aligned <= entry->earliest_offset) {
         return true;
     }
@@ -1150,7 +1260,7 @@ bool TranscriptStore::rotate_to(
     return true;
 }
 
-bool TranscriptStore::persist(Entry& entry) const {
+bool TranscriptStore::persist(Entry& entry, std::string* error) const {
     entry.checkpoint_pending = true;
     std::string bytes;
     try {
@@ -1172,36 +1282,36 @@ bool TranscriptStore::persist(Entry& entry) const {
                 entry.persistent_fields
             }
                 .encode_file(entry.schema_minor);
-    } catch (const std::exception& error) {
-        // Encoding and I/O failures share the existing checkpoint rollback.
-        log_message(
-            LOG_WARN,
-            "transcript",
-            std::string("failed to encode metadata: ") + error.what()
+    } catch (...) {
+        return failed(
+            error,
+            "encode transcript metadata `" + metadata_path(config_, entry.broker_id, entry.id)
+                + "`: " + exception_message(std::current_exception())
         );
-        return false;
     }
-    const std::string path = metadata_path(config_, entry.broker_id, entry.id);
-    const std::string temp = path + ".tmp";
-    std::ofstream metadata(temp.c_str(), std::ios::binary | std::ios::trunc);
-    if (!metadata) {
-        return false;
+    const auto path = metadata_path(config_, entry.broker_id, entry.id);
+    const auto temp = path + ".tmp";
+    TemporaryFile cleanup(temp);
+    ScopedFile metadata(path_utils::open_file(temp, "wb"));
+    if (!metadata.valid()) {
+        const int code = errno;
+        return failed(error, file_failure("open transcript metadata", temp, code));
     }
-    metadata.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
-    if (!metadata) {
-        metadata.close();
-        path_utils::remove_path(temp);
-        return false;
+    cleanup.owned = true;
+    errno = 0;
+    if (!stdio_retry::fwrite_all(metadata.get(), bytes.data(), bytes.size())) {
+        const int code = errno;
+        return failed(error, file_failure("fwrite transcript metadata", temp, code));
     }
-    metadata.close();
-    if (!metadata) {
-        path_utils::remove_path(temp);
-        return false;
+    if (metadata.close() != 0) {
+        const int code = errno;
+        return failed(error, file_failure("fclose transcript metadata", temp, code));
     }
     if (!path_utils::rename_path(temp, path)) {
-        path_utils::remove_path(temp);
-        return false;
+        const int code = errno;
+        return failed(error, file_failure("replace transcript metadata", path, code));
     }
+    cleanup.owned = false;
     entry.checkpoint_pending = false;
     return true;
 }
@@ -1224,47 +1334,72 @@ bool TranscriptStore::enforce_session_cap(
 bool TranscriptStore::rewrite_suffix(Entry* entry, std::uint64_t from_offset, std::string* error) {
     if (!close_output(*entry, error))
         return false;
+    errno = 0;
     std::ifstream source(entry->path.c_str(), std::ios::binary);
-    source.seekg(static_cast<std::streamoff>(physical_offset(*entry, from_offset)));
-    const std::string temp = entry->path + ".tmp";
-    TemporaryFile cleanup(temp);
-    std::ofstream output(temp.c_str(), std::ios::binary | std::ios::trunc);
-    cleanup.owned = bool(output);
-    if (!source || !output) {
-        if (error)
-            *error = "failed to open transcript rotation files";
-        return false;
+    if (!source) {
+        const int code = errno;
+        return failed(error, file_failure("open transcript rotation source", entry->path, code));
     }
+    errno = 0;
+    source.seekg(static_cast<std::streamoff>(physical_offset(*entry, from_offset)));
+    if (!source) {
+        const int code = errno;
+        return failed(error, file_failure("seek transcript rotation source", entry->path, code));
+    }
+    const auto temp = entry->path + ".tmp";
+    TemporaryFile cleanup(temp);
+    errno = 0;
+    std::ofstream output(temp.c_str(), std::ios::binary | std::ios::trunc);
+    if (!output) {
+        const int code = errno;
+        return failed(error, file_failure("open transcript rotation destination", temp, code));
+    }
+    cleanup.owned = true;
     auto remaining = retained_bytes(*entry) - physical_offset(*entry, from_offset);
     char buffer[64U * 1024U];
     while (remaining) {
         const auto chunk =
             static_cast<std::size_t>(std::min<std::uint64_t>(remaining, sizeof(buffer)));
+        errno = 0;
         source.read(buffer, static_cast<std::streamsize>(chunk));
-        if (source.gcount() != static_cast<std::streamsize>(chunk)) {
-            if (error)
-                *error = "failed to read transcript rotation";
-            return false;
-        }
+        const int read_code = errno;
+        if (source.gcount() != static_cast<std::streamsize>(chunk))
+            return failed(
+                error,
+                (source.bad()
+                     ? file_failure("read transcript rotation source", entry->path, read_code)
+                     : "unexpected EOF reading transcript rotation source `" + entry->path + "`")
+                    + " (expected " + std::to_string(chunk) + " bytes)"
+            );
+        errno = 0;
         output.write(buffer, static_cast<std::streamsize>(chunk));
         if (!output) {
-            if (error)
-                *error = "failed to write transcript rotation";
-            return false;
+            const int code = errno;
+            return failed(error, file_failure("write transcript rotation destination", temp, code));
         }
         remaining -= chunk;
     }
     source.close();
+    errno = 0;
     output.flush();
-    output.close();
-    if (!output || !path_utils::rename_path(temp, entry->path)) {
-        path_utils::remove_path(temp);
-        if (error)
-            *error = "failed to replace transcript";
-        return false;
+    if (!output) {
+        const int code = errno;
+        return failed(error, file_failure("flush transcript rotation destination", temp, code));
     }
+    errno = 0;
+    output.close();
+    if (!output) {
+        const int code = errno;
+        return failed(error, file_failure("close transcript rotation destination", temp, code));
+    }
+    if (!path_utils::rename_path(temp, entry->path)) {
+        const int code = errno;
+        return failed(error, file_failure("replace transcript after rotation", entry->path, code));
+    }
+    cleanup.owned = false;
     return true;
 }
+
 std::uint64_t TranscriptStore::aligned_offset(const Entry& entry, std::uint64_t offset) const {
     if (offset >= entry.total_bytes)
         return entry.total_bytes;
@@ -1336,10 +1471,11 @@ bool TranscriptStore::perform(
             return false;
         break;
     }
-    const bool owner_healthy = maintain_owner(broker_id, &error);
+    std::string owner_error;
+    const bool owner_healthy = maintain_owner(broker_id, &owner_error);
     (void)maintenance(&error);
     if (!owner_healthy && failure)
-        *failure = error;
+        *failure = owner_error;
     return owner_healthy;
 }
 

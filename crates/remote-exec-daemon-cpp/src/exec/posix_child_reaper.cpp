@@ -1,6 +1,7 @@
 #ifndef _WIN32
 
 #include "exec/posix_child_reaper.h"
+#include "core/exception_message.h"
 
 #include <atomic>
 #include <cerrno>
@@ -57,6 +58,7 @@ struct PosixChildRecord {
     std::shared_ptr<StopWork> stop;
     std::vector<std::function<void(const ProcessExitResult&)>> observers;
     std::shared_ptr<ExitDelivery> delivery;
+    std::exception_ptr delivery_failure;
 };
 
 namespace {
@@ -223,20 +225,24 @@ private:
             if (delivery) {
                 // Source callbacks only hand the immutable result to their
                 // owner. Never execute them under a registry or child lock.
+                std::exception_ptr delivery_failure;
                 for (const auto& observer : delivery->observers) {
                     try {
                         observer(*completed);
-                    } catch (const std::exception& error) {
+                    } catch (...) {
+                        const auto failure = std::current_exception();
+                        if (!delivery_failure)
+                            delivery_failure = failure;
                         log_message(
                             LOG_ERROR,
                             "posix_child_reaper",
-                            std::string("exit observer failed: ") + error.what()
+                            "pid=" + std::to_string(child->pid)
+                                + " exit observer failed: " + exception_message(failure)
                         );
-                    } catch (...) {
-                        log_message(LOG_ERROR, "posix_child_reaper", "exit observer failed");
                     }
                 }
                 BasicLockGuard lock(child->mutex);
+                child->delivery_failure = delivery_failure;
                 child->delivery.reset();
                 child->changed.broadcast();
             }
@@ -316,6 +322,8 @@ ProcessExitResult wait_posix_child_exit(const PosixChild& child) {
     BasicLockGuard lock(child->mutex);
     while (!child->result || child->delivery)
         child->changed.wait(child->mutex);
+    if (child->delivery_failure)
+        std::rethrow_exception(child->delivery_failure);
     return *child->result;
 }
 

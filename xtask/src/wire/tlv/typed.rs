@@ -15,9 +15,9 @@ fn codec_policy(name: &str) -> CodecPolicy {
     match name {
         "ImageReadResponse" => CodecPolicy {
             owned_payload: Some("bytes"),
-            stream_payload: Some("bytes"),
             rust_view: true,
             cpp_view: true,
+            ..Default::default()
         },
         "ExecOutputChunk" => CodecPolicy {
             owned_payload: Some("text"),

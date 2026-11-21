@@ -537,6 +537,37 @@ async fn view_image_returns_text_only_errors_without_input_image_content() {
 }
 
 #[tokio::test]
+async fn view_image_does_not_publish_data_before_success_terminal() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    fixture
+        .set_image_read_response(support::stub_daemon::StubImageReadResponse::PartialError(
+            DomainError::new(RpcErrorCode::Internal, "image read failed at offset 65536"),
+        ))
+        .await;
+    let result = fixture
+        .raw_tool_result(
+            "view_image",
+            serde_json::json!({
+                "target": DEFAULT_TEST_TARGET, "path": "chart.png"
+            }),
+        )
+        .await;
+    assert!(result.is_error);
+    assert!(
+        result
+            .text_output()
+            .contains("image read failed at offset 65536")
+    );
+    assert!(
+        result
+            .raw_content
+            .iter()
+            .all(|content| content["type"] == "text")
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn view_image_invalid_detail_matches_daemon_message() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     fixture

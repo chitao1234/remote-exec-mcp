@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "core/event_loop.h"
+#include "core/exception_message.h"
 #include "core/logging.h"
 #include "mux/mux_service.h"
 #include "platform/deadline.h"
@@ -76,13 +77,13 @@ void MuxConnection::start(const std::string& initial_input) {
     }
     started_ = true;
     if (!stream_ || loop_ == nullptr || fd_ == INVALID_SOCKET) {
-        close();
+        fail("setup", "connection has no stream, event loop, or socket");
         return;
     }
 
     const auto self = shared_from_this();
     if (!loop_->add(fd_, IO_READ, [self](int bits) { self->on_events(bits); })) {
-        close();
+        fail("setup", "failed to register socket with event loop");
         return;
     }
     const auto timeout = session_options_.config ? session_options_.config->tls_handshake_timeout_ms
@@ -94,15 +95,14 @@ void MuxConnection::start(const std::string& initial_input) {
             if (const auto connection = weak.lock()) {
                 if (!connection->setup_timer_.consume(fired))
                     return;
-                log_message(LOG_WARN, "mux", "TLS handshake timed out");
-                connection->close();
+                connection->fail("TLS handshake", "timed out");
             }
         }
     );
     if (!initial_input.empty()) {
         core_.on_input(OwnedBytes(std::string(initial_input)));
         if (core_.failed() || core_.closed()) {
-            close();
+            close_core();
             return;
         }
     }
@@ -190,15 +190,14 @@ void MuxConnection::start_session() {
             std::shared_ptr<MuxConnection> connection = weak.lock();
             if (connection && connection->setup_timer_.consume(fired)
                 && !connection->hello_complete()) {
-                log_message(LOG_WARN, "mux", "mux Hello timed out");
-                connection->close();
+                connection->fail("Hello", "timed out");
             }
         });
 
     dispatch_events();
 }
 
-void MuxConnection::close() {
+void MuxConnection::close(const std::string& failure) {
     if (closed_) {
         return;
     }
@@ -212,15 +211,35 @@ void MuxConnection::close() {
     if (setup_timer_ && loop_ != nullptr) {
         loop_->cancel_timer(setup_timer_);
     }
+    const auto cleanup_failed = [this](const char* stage) {
+        log_message(
+            LOG_ERROR,
+            "mux",
+            LogMessageBuilder("connection cleanup failed")
+                .field("connection_id", id_)
+                .field("shard", shard_index_)
+                .quoted_field("stage", stage)
+                .quoted_field("reason", exception_message(std::current_exception()))
+                .str()
+        );
+    };
     if (session_) {
-        session_->on_connection_closed();
+        try {
+            session_->on_connection_closed();
+        } catch (...) {
+            cleanup_failed("session");
+        }
         session_.reset();
     }
     if (loop_ != nullptr && fd_ != INVALID_SOCKET)
         loop_->remove(fd_);
     // End TLS continuations before releasing the stable pending-write backing.
     if (stream_) {
-        stream_->close();
+        try {
+            stream_->close();
+        } catch (...) {
+            cleanup_failed("stream");
+        }
         stream_.reset();
     }
     pending_.clear();
@@ -229,9 +248,42 @@ void MuxConnection::close() {
     network_bytes_ = 0U;
     application_headers_ = 0U;
     if (service_ != nullptr) {
-        service_->on_closed(id_);
+        service_->on_closed(id_, failure);
+    } else if (!failure.empty()) {
+        log_message(
+            LOG_WARN,
+            "mux",
+            LogMessageBuilder("mux connection failed")
+                .field("connection_id", id_)
+                .field("shard", shard_index_)
+                .quoted_field("reason", failure)
+                .str()
+        );
     }
     (void)keep_alive;
+}
+
+void MuxConnection::fail(const char* stage, const std::string& reason) {
+    if (closed_)
+        return;
+    // Keep per-attempt identities out of the reverse candidate's diagnostic
+    // fingerprint, so identical failures remain suppressed across reconnects.
+    close(std::string(stage) + ": " + reason);
+}
+
+void MuxConnection::fail_transport(const char* stage) {
+    fail(
+        stage,
+        stream_ && !stream_->failure().empty() ? stream_->failure()
+                                               : "stream failed without a cause"
+    );
+}
+
+void MuxConnection::close_core() {
+    if (core_.failed())
+        fail("yamux", core_.last_error());
+    else
+        close();
 }
 
 void MuxConnection::request_close() {
@@ -282,7 +334,13 @@ void MuxConnection::request_pump(bool rescan) {
     loop_->post([weak]() {
         if (const auto self = weak.lock()) {
             self->pump_posted_ = false;
-            self->pump();
+            try {
+                self->pump();
+            } catch (...) {
+                if (self->closed_)
+                    throw;
+                self->fail("connection callback", exception_message(std::current_exception()));
+            }
         }
     });
 }
@@ -303,7 +361,10 @@ void MuxConnection::pump() {
     for (std::size_t turn = 0U; turn < PUMP_TURNS && !closed_; ++turn) {
         const auto transport = stream_->progress_transport(ready_events_);
         if (transport.status == IoStatus::Error || transport.status == IoStatus::Eof) {
-            close();
+            if (transport.status == IoStatus::Error)
+                fail_transport("transport progress");
+            else
+                close();
             return;
         }
         bool progress = transport.bytes != 0U;
@@ -316,7 +377,7 @@ void MuxConnection::pump() {
                 return;
             }
             if (handshake != IoStatus::Ok) {
-                close();
+                fail_transport("TLS handshake");
                 return;
             }
             start_session();
@@ -334,7 +395,7 @@ void MuxConnection::pump() {
         if (closed_)
             return;
         if (core_.failed() || core_.closed()) {
-            close();
+            close_core();
             return;
         }
         append_core_output();
@@ -367,7 +428,7 @@ bool MuxConnection::read_once() {
     if (result.status == IoStatus::Ok && result.bytes) {
         core_.on_input(OwnedBytes::from_read(read_buffer_, result.bytes));
         if (core_.failed() || core_.closed()) {
-            close(); // A parsed fatal terminates the entire batch before dispatch.
+            close_core(); // A parsed fatal terminates the batch before dispatch.
             return false;
         }
         dispatch_events();
@@ -377,7 +438,12 @@ bool MuxConnection::read_once() {
         ready_events_ &= ~stream_->read_events();
         return false;
     }
-    close();
+    if (result.status == IoStatus::Error)
+        fail_transport("read");
+    else if (result.status == IoStatus::Ok)
+        fail("read", "stream made no progress");
+    else
+        close();
     return false;
 }
 bool MuxConnection::write_once() {
@@ -413,7 +479,10 @@ bool MuxConnection::write_once() {
         ready_events_ &= ~chunk.wait;
         return false;
     }
-    close();
+    if (result.status == IoStatus::Error)
+        fail_transport("write");
+    else
+        fail("write", "stream closed or made no progress during write");
     return false;
 }
 
@@ -489,7 +558,7 @@ void MuxConnection::append_core_output() {
         output_.emplace_back(std::move(frame));
     }
     if (buffered_bytes() > CONNECTION_BUDGET)
-        close(); // Required control traffic exhausted its finite reserved space.
+        fail("yamux output", "required control traffic exhausted the connection budget");
 }
 void MuxConnection::discard_pending(std::uint32_t id) {
     const auto found = pending_.find(id);
@@ -548,8 +617,7 @@ void MuxConnection::dispatch_events() {
             close();
             return;
         case remote_exec::mux::EventType::Error:
-            log_message(LOG_WARN, "mux", "yamux connection failed: " + core_.last_error());
-            close();
+            fail("yamux", core_.last_error());
             return;
         }
         if (closed_) {
@@ -585,8 +653,7 @@ void MuxConnection::probe_liveness() {
         pending_ping_ = 0U;
         ++missed_pongs_;
         if (missed_pongs_ >= session_options_.config->liveness_missed_pongs) {
-            log_message(LOG_WARN, "mux", "broker native yamux liveness timed out");
-            close();
+            fail("liveness", "broker native yamux liveness timed out");
             return;
         }
     }
@@ -596,7 +663,10 @@ void MuxConnection::probe_liveness() {
     }
     pending_ping_ = ping_sequence_;
     if (!core_.ping(pending_ping_)) {
-        close();
+        if (core_.failed())
+            close_core();
+        else
+            fail("liveness", "unable to send yamux ping");
         return;
     }
     schedule_liveness(true);

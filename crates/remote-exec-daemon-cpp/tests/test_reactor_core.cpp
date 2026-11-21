@@ -24,7 +24,10 @@
 #include "core/byte_buffer.h"
 #include "core/event_loop.h"
 #include "core/event_loop_timer_queue.h"
+#include "core/exception_message.h"
+#include "core/stream.h"
 #include "mux/handshake_codec.h"
+#include "mux/mux_connection.h"
 #include "mux/yamux.h"
 #include "platform/platform.h"
 #include "platform/socket.h"
@@ -98,6 +101,108 @@ void test_explicit_connect_error_preserves_the_socket_result() {
     const auto second = socket_error_message("reverse broker TCP connect", timed_out);
     TEST_ASSERT(first != second);
     TEST_ASSERT(first.find("reverse broker TCP connect") != std::string::npos);
+}
+
+void test_socket_stream_preserves_its_first_native_failure() {
+    UniqueSocket socket(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    TEST_ASSERT(socket.valid());
+    const auto stream = make_socket_stream(std::move(socket));
+    char byte = 0;
+    TEST_ASSERT(stream->read(&byte, 0U).status == IoStatus::Ok);
+    TEST_ASSERT(stream->write(&byte, 0U).status == IoStatus::Ok);
+    TEST_ASSERT(stream->failure().empty());
+    // Reading an unconnected TCP socket produces a real native error, rather
+    // than the synthetic "already closed" branch in the stream wrapper.
+    TEST_ASSERT(stream->read(&byte, 1U).status == IoStatus::Error);
+    const auto first = stream->failure();
+    TEST_ASSERT(first.find("recv") != std::string::npos);
+    TEST_ASSERT(first != "recv on a closed socket");
+    stream->close();
+    TEST_ASSERT(stream->read(&byte, 1U).status == IoStatus::Error);
+    TEST_ASSERT(stream->failure() == first);
+
+    SOCKET pair[2];
+    test_net::connected_pair(pair);
+    const auto healthy = make_socket_stream(UniqueSocket(pair[0]));
+    TEST_ASSERT(socket_set_nonblocking(healthy->native_fd(), true));
+    TEST_ASSERT(healthy->read(&byte, 1U).status == IoStatus::WouldBlock);
+    TEST_ASSERT(healthy->failure().empty());
+    close_socket(pair[1]);
+    TEST_ASSERT(healthy->read(&byte, 1U).status == IoStatus::Eof);
+    TEST_ASSERT(healthy->failure().empty());
+}
+
+class CloseFailureStream : public Stream {
+public:
+    explicit CloseFailureStream(UniqueSocket socket)
+        : source_(make_socket_stream(std::move(socket))) {}
+    SOCKET native_fd() const override { return source_->native_fd(); }
+    ReadResult read(char* bytes, std::size_t size) override { return source_->read(bytes, size); }
+    WriteResult write(const char* bytes, std::size_t size) override {
+        return source_->write(bytes, size);
+    }
+    void close() override {
+        ++closes;
+        source_->close();
+        throw std::runtime_error("injected cleanup failure");
+    }
+    unsigned closes = 0U;
+
+private:
+    std::shared_ptr<Stream> source_;
+};
+
+void test_connection_cleanup_failure_does_not_interrupt_teardown() {
+    SOCKET pair[2];
+    test_net::connected_pair(pair);
+    EventLoop loop;
+    const auto source = std::make_shared<CloseFailureStream>(UniqueSocket(pair[0]));
+    const auto connection =
+        std::make_shared<MuxConnection>(1U, 0U, source, &loop, nullptr, MuxSession::Options());
+    connection->start("");
+    TEST_ASSERT(loop.watched_socket_count() == 1U);
+    connection->close();
+    TEST_ASSERT(connection->closed());
+    TEST_ASSERT(loop.watched_socket_count() == 0U);
+    connection->close();
+    TEST_ASSERT(source->closes == 1U);
+    close_socket(pair[1]);
+}
+
+void test_failed_shard_preserves_cause_and_closes_on_its_owner() {
+    DaemonConfig config;
+    config.target = "failed-shard";
+    config.default_workdir = ".";
+    config.io_threads = 2U;
+    ReactorServer server(config);
+    std::vector<std::thread::id> closed(2U);
+    std::thread::id failing_owner;
+    server.shard_closed_for_testing([&](std::size_t shard) {
+        closed[shard] = std::this_thread::get_id();
+    });
+    server.loop_for_testing(1U)->post([&]() {
+        failing_owner = std::this_thread::get_id();
+        try {
+            throw std::runtime_error("native callback cause");
+        } catch (...) {
+            std::throw_with_nested(std::runtime_error("callback handoff failed"));
+        }
+    });
+    auto result = std::async(std::launch::async, [&]() {
+        try {
+            server.run();
+        } catch (...) {
+            return exception_message(std::current_exception());
+        }
+        return std::string();
+    });
+    TEST_ASSERT(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto message = result.get();
+    TEST_ASSERT(message.find("callback handoff failed") != std::string::npos);
+    TEST_ASSERT(message.find("native callback cause") != std::string::npos);
+    TEST_ASSERT(closed[1] == failing_owner);
+    TEST_ASSERT(closed[0] != std::thread::id());
+    TEST_ASSERT(closed[0] != closed[1]);
 }
 
 void test_byte_buffer() {
@@ -480,6 +585,8 @@ int main(int argc, char** argv) {
     test_reconnect_diagnostic_episodes_and_candidate_isolation();
     test_socket_capacity_and_thread_configuration();
     test_explicit_connect_error_preserves_the_socket_result();
+    test_socket_stream_preserves_its_first_native_failure();
+    test_connection_cleanup_failure_does_not_interrupt_teardown();
     test_byte_buffer();
     test_timer_cancellation_and_arm_identity();
     test_timer_added_to_an_idle_loop_wakes_it();
@@ -487,6 +594,7 @@ int main(int argc, char** argv) {
     test_event_loop();
     test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
     test_shutdown_waits_for_each_shards_owner_cleanup();
+    test_failed_shard_preserves_cause_and_closes_on_its_owner();
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
     test_tls_handshake_deadlines();
     tls_timeout_test::client_rejects_a_mismatched_dns_name();

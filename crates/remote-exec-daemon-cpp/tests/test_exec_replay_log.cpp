@@ -2,6 +2,7 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
+#include "core/exception_message.h"
 #include "core/utf8_text.h"
 #include <atomic>
 #include <cerrno>
@@ -685,7 +686,9 @@ void test_transcript_invalid_utf8_does_not_publish_a_seal() {
         lost.error.value.message = "invalid UTF-8: \xff";
         invalid.completion = remote_exec::wire::BrokerCompletion::source_lost(lost);
         TEST_ASSERT(!store.seal("test-broker", "source", invalid, &error));
-        TEST_ASSERT(!error.empty());
+        TEST_ASSERT(error.find("encode transcript metadata") != std::string::npos);
+        TEST_ASSERT(error.find("UTF-8") != std::string::npos);
+        TEST_ASSERT(error.find("source.tlv") != std::string::npos);
         TEST_ASSERT(store.open_session("test-broker", "source", &opened, &error));
         TEST_ASSERT(!opened.seal);
         TEST_ASSERT(store.seal("test-broker", "source", valid, &error));
@@ -749,6 +752,44 @@ void test_discard_requires_actual_file_removal_and_can_retry() {
     TEST_ASSERT(log.discard_files());
     TEST_ASSERT(!test_fs::exists(destination));
     TEST_ASSERT(log.discard_files());
+}
+
+void test_transcript_cleanup_tries_all_paths_and_retains_failed_entry() {
+    const auto root = make_root("cpp-transcript-cleanup-errors");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    config.max_entries = 1U;
+    config.ttl_seconds = 0U;
+    TranscriptStore store(config);
+    TranscriptOpenResult opened;
+    std::string error;
+    TEST_ASSERT(store.create_session("test-broker", "one", &opened, &error));
+    TEST_ASSERT(store.append("test-broker", "one", 0U, "old", &error));
+    TEST_ASSERT(store.seal("test-broker", "one", test_exec::seal(3U), &error));
+    const auto payload = test_fs::path(opened.path);
+    const auto owner = root / "@746573742d62726f6b6572";
+    const auto metadata = owner / "one.tlv";
+    test_fs::remove_all(payload);
+    test_fs::create_directories(payload);
+    test_fs::write_file_bytes(payload / "blocker", "keep");
+    test_fs::write_file_bytes(owner / "one.log.tmp", "old temporary payload");
+    test_fs::write_file_bytes(owner / "one.tlv.tmp", "old temporary metadata");
+    // The failed old archive is unrelated to this successful new operation.
+    TEST_ASSERT(store.create_session("test-broker", "two", &opened, &error));
+    TEST_ASSERT(test_fs::exists(payload));
+    TEST_ASSERT(!test_fs::exists(metadata));
+    TEST_ASSERT(!test_fs::exists(owner / "one.log.tmp"));
+    TEST_ASSERT(!test_fs::exists(owner / "one.tlv.tmp"));
+    TEST_ASSERT(store.retained_bytes_for_broker("test-broker") == 3U);
+    TEST_ASSERT(!store.maintain(&error));
+    TEST_ASSERT(error.find("remove retained transcript") != std::string::npos);
+    TEST_ASSERT(error.find("one.log") != std::string::npos);
+    TEST_ASSERT(error.find("errno") != std::string::npos);
+    TEST_ASSERT(store.open_session("test-broker", "two", &opened, &error));
+    test_fs::remove_all(payload);
+    TEST_ASSERT(store.maintain(&error));
+    TEST_ASSERT(store.retained_bytes_for_broker("test-broker") == 0U);
+    TEST_ASSERT(store.open_session("test-broker", "two", &opened, &error));
 }
 
 void test_capture_acceptance_wakes_without_polling_and_completes_once() {
@@ -817,6 +858,9 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
     test_fs::create_directories(temporary);
     test_fs::write_file_bytes(temporary / "blocker", "keep");
     TEST_ASSERT(!reopened.seal("test-broker", "blocked", test_exec::seal(0U), &error));
+    TEST_ASSERT(error.find("open transcript metadata") != std::string::npos);
+    TEST_ASSERT(error.find("blocked.tlv.tmp") != std::string::npos);
+    TEST_ASSERT(error.find("errno") != std::string::npos);
     // Reopening retries an incomplete checkpoint, so the real I/O failure
     // must stay visible until its cause is removed.
     TEST_ASSERT(!reopened.open_session("test-broker", "blocked", &opened, &error));
@@ -830,6 +874,9 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
         const auto temporary = root / "@746573742d62726f6b6572" / "close-failure.tlv.tmp";
         test_fs::create_symlink(test_fs::path("/dev/full"), temporary);
         TEST_ASSERT(!reopened.seal("test-broker", "close-failure", test_exec::seal(0U), &error));
+        TEST_ASSERT(error.find("fclose transcript metadata") != std::string::npos);
+        TEST_ASSERT(error.find("close-failure.tlv.tmp") != std::string::npos);
+        TEST_ASSERT(error.find("errno") != std::string::npos);
         test_fs::remove_all(temporary);
         TEST_ASSERT(reopened.open_session("test-broker", "close-failure", &opened, &error));
         TEST_ASSERT(!opened.seal);
@@ -846,12 +893,99 @@ void test_failed_replay_write_does_not_publish_or_read_invalid_output() {
     const auto path = root / "00000000.bin";
     test_fs::create_symlink(test_fs::path("/dev/full"), path);
     ExecReplayLog log(path.string(), 8U, ScopedFile(path_utils::open_file(path.string(), "w+b")));
-    TEST_ASSERT(!log.append("unwritten"));
+    std::string failure;
+    try {
+        (void)log.append("unwritten");
+    } catch (...) {
+        failure = exception_message(std::current_exception());
+    }
+    TEST_ASSERT(failure.find("00000000.bin") != std::string::npos);
+    TEST_ASSERT(
+        failure.find("fwrite") != std::string::npos || failure.find("fflush") != std::string::npos
+    );
     TEST_ASSERT(log.total_bytes() == 0U);
     TEST_ASSERT(log.read(0U, 100U).bytes.empty());
-    TEST_ASSERT(!log.append("later"));
+    bool closed_failure = false;
+    try {
+        (void)log.append("later");
+    } catch (const std::exception&) {
+        closed_failure = true;
+    }
+    TEST_ASSERT(closed_failure);
     log.mark_discard();
     TEST_ASSERT(log.discard_files());
+}
+
+void test_replay_read_failure_is_not_empty_output() {
+    const auto root = make_root("cpp-replay-read-failure");
+    const auto path = root / "00000000.bin";
+    ExecReplayLog log(path.string(), 1024U);
+    TEST_ASSERT(log.append("captured bytes"));
+    log.publish_terminal(test_exec::terminal(14U));
+    // Truncation after capture must not look like a source with no new bytes.
+    test_fs::write_file_bytes(path, "");
+    std::string failure;
+    try {
+        (void)log.read(0U, 100U);
+    } catch (...) {
+        failure = exception_message(std::current_exception());
+    }
+    TEST_ASSERT(failure.find("EOF") != std::string::npos);
+    TEST_ASSERT(failure.find("00000000.bin") != std::string::npos);
+    TEST_ASSERT(failure.find("offset 0") != std::string::npos);
+    TEST_ASSERT(log.total_bytes() == 14U);
+    TEST_ASSERT(log.terminal() && log.terminal()->final_offset == 14U);
+    TEST_ASSERT(log.read(14U, 100U).bytes.empty()); // Genuine end remains empty.
+}
+
+void test_source_io_delivers_failures_and_continues_serial_work() {
+    EventLoop loop;
+    TEST_ASSERT(loop.valid());
+    BlockingPool pool(1U, 4U);
+    const auto output = std::make_shared<ExecReplayLog>(1024U);
+    output->configure_io(&loop, &pool);
+    std::atomic<unsigned> completions(0U);
+    std::thread owner([&loop]() { loop.run(); });
+    const auto owner_id = owner.get_id();
+    output->enqueue_io(
+        []() {
+            try {
+                throw std::runtime_error("read failed at native boundary");
+            } catch (...) {
+                std::throw_with_nested(std::runtime_error("capture append"));
+            }
+        },
+        [owner_id, &completions](std::exception_ptr failure) {
+            TEST_ASSERT(std::this_thread::get_id() == owner_id);
+            const auto message = exception_message(failure);
+            TEST_ASSERT(message.find("capture append") != std::string::npos);
+            TEST_ASSERT(message.find("native boundary") != std::string::npos);
+            TEST_ASSERT(++completions == 1U);
+        }
+    );
+    output->enqueue_io(
+        []() { throw 17; },
+        [owner_id, &completions](std::exception_ptr failure) {
+            TEST_ASSERT(std::this_thread::get_id() == owner_id);
+            TEST_ASSERT(exception_message(failure).find("non-standard") != std::string::npos);
+            TEST_ASSERT(++completions == 2U);
+        }
+    );
+    std::promise<void> done;
+    auto ready = done.get_future();
+    output->enqueue_io(
+        [output]() { TEST_ASSERT(output->append("after failure")); },
+        [&completions, &done](std::exception_ptr failure) {
+            TEST_ASSERT(!failure);
+            TEST_ASSERT(++completions == 3U);
+            done.set_value();
+        }
+    );
+    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(output->read(0U, 100U).bytes == "after failure");
+    loop.stop();
+    owner.join();
+    TEST_ASSERT(completions.load() == 3U);
 }
 
 void test_source_io_waits_for_pool_capacity_and_serializes_work() {
@@ -873,27 +1007,35 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
     output->configure_io(&loop, &pool);
     std::atomic<unsigned> completed(0U);
     std::thread owner([&loop]() { loop.run(); });
-    output->enqueue_io([output, &completed]() {
-        TEST_ASSERT(output->append("first"));
-        TEST_ASSERT(++completed == 1U);
-    });
-    output->enqueue_io([output, &completed]() {
-        TEST_ASSERT(output->read(0U, 100U).bytes == "first");
-        TEST_ASSERT(output->append("second"));
-        TEST_ASSERT(++completed == 2U);
-    });
+    output->enqueue_io(
+        [output, &completed]() {
+            TEST_ASSERT(output->append("first"));
+            TEST_ASSERT(++completed == 1U);
+        },
+        [](std::exception_ptr failure) { TEST_ASSERT(!failure); }
+    );
+    output->enqueue_io(
+        [output, &completed]() {
+            TEST_ASSERT(output->read(0U, 100U).bytes == "first");
+            TEST_ASSERT(output->append("second"));
+            TEST_ASSERT(++completed == 2U);
+        },
+        [](std::exception_ptr failure) { TEST_ASSERT(!failure); }
+    );
     const auto done = std::make_shared<std::promise<void>>();
     auto ready = done->get_future();
-    output->enqueue_io([output, &loop, &completed, done]() {
-        const auto terminal = test_exec::terminal(11U);
-        TEST_ASSERT(output->finish_capture());
-        TEST_ASSERT(!output->terminal());
-        TEST_ASSERT(++completed == 3U);
-        loop.post([output, terminal, done]() {
-            output->publish_terminal(terminal);
+    output->enqueue_io(
+        [output, &completed]() {
+            TEST_ASSERT(output->finish_capture());
+            TEST_ASSERT(!output->terminal());
+            TEST_ASSERT(++completed == 3U);
+        },
+        [output, done](std::exception_ptr failure) {
+            TEST_ASSERT(!failure);
+            output->publish_terminal(test_exec::terminal(11U));
             done->set_value();
-        });
-    });
+        }
+    );
     TEST_ASSERT(completed.load() == 0U);
     TEST_ASSERT(!output->terminal());
     release->set_value();
@@ -916,8 +1058,11 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
 int main() {
     test_capture_acceptance_wakes_without_polling_and_completes_once();
     test_seal_preserves_typed_failure_and_rejects_conflicts();
+    test_transcript_cleanup_tries_all_paths_and_retains_failed_entry();
 #ifndef _WIN32
     test_source_io_waits_for_pool_capacity_and_serializes_work();
+    test_source_io_delivers_failures_and_continues_serial_work();
+    test_replay_read_failure_is_not_empty_output();
     test_failed_replay_write_does_not_publish_or_read_invalid_output();
 #endif
     test_discard_requires_actual_file_removal_and_can_retry();

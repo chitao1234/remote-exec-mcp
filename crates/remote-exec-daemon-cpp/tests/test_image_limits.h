@@ -231,18 +231,8 @@ inline void test_image_envelope_keeps_ordinary_limits_and_partial_headers() {
     using remote_exec::mux::EnvelopeReader;
     using remote_exec::mux::EnvelopeStatus;
 
-    remote_exec::wire::ImageReadResponse image;
-    image.mime_type = "image/png";
-    image.bytes = png(1U, 1U);
-    image.bytes.resize(8U * 1024U * 1024U + 17U, 0x55U);
-    const auto body = remote_exec::id_tlv::encode(image, 0U);
-    const auto header =
-        remote_exec::mux::encode_envelope_prefix(MessageKind::ImageReadResponse, body.size());
-    TEST_ASSERT(!header.empty());
-    TEST_ASSERT(
-        remote_exec::mux::encode_envelope_prefix(MessageKind::FileEditResponse, body.size()).empty()
-    );
-
+    const auto body = png(1U, 1U);
+    const auto header = remote_exec::mux::encode_envelope_prefix(MessageKind::RawData, body.size());
     EnvelopeReader reader;
     Envelope envelope;
     for (const auto byte : header) {
@@ -251,33 +241,19 @@ inline void test_image_envelope_keeps_ordinary_limits_and_partial_headers() {
     }
     TEST_ASSERT(reader.append(OwnedBytes(std::vector<std::uint8_t>(body))));
     TEST_ASSERT(reader.next(0U, &envelope) == EnvelopeStatus::Ok);
-    TEST_ASSERT(envelope.kind == MessageKind::ImageReadResponse);
+    TEST_ASSERT(envelope.kind == MessageKind::RawData);
     TEST_ASSERT(envelope.body.flatten() == body);
     TEST_ASSERT(reader.empty());
-
-    // The same declared length must fail as soon as an ordinary message kind
-    // arrives. The reader must not wait for or assemble the promised body.
-    auto ordinary = header;
-    ordinary.back() = remote_exec::contract::message_kind_id(MessageKind::FileEditResponse);
-    EnvelopeReader rejected;
-    for (std::size_t index = 0U; index < ordinary.size(); ++index) {
-        TEST_ASSERT(rejected.append(OwnedBytes(std::vector<std::uint8_t>{ordinary[index]})));
-        TEST_ASSERT(
-            rejected.next(0U, &envelope)
-            == (index + 1U == ordinary.size() ? EnvelopeStatus::Invalid : EnvelopeStatus::Truncated)
-        );
-    }
-    MessageKind kind = MessageKind::Error;
+    for (const auto kind : {MessageKind::RawData, MessageKind::ImageReadComplete})
+        TEST_ASSERT(remote_exec::mux::encode_envelope_prefix(kind, 20U * 1024U * 1024U).empty());
+    const std::vector<std::uint8_t> retired{1U, 41U};
+    MessageKind kind;
     std::vector<std::uint8_t> decoded;
-    std::size_t consumed = 0U;
+    std::size_t consumed;
     TEST_ASSERT(
-        remote_exec::mux::decode_envelope_status(ordinary, &kind, &decoded, &consumed)
+        remote_exec::mux::decode_envelope_status(retired, &kind, &decoded, &consumed)
         == EnvelopeStatus::Invalid
     );
-
-    EnvelopeReader prefix_and_kind;
-    TEST_ASSERT(prefix_and_kind.append(OwnedBytes(std::move(ordinary))));
-    TEST_ASSERT(prefix_and_kind.next(0U, &envelope) == EnvelopeStatus::Invalid);
 }
 
 } // namespace image_limit_tests

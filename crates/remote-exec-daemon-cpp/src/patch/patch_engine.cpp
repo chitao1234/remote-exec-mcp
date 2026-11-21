@@ -10,17 +10,13 @@
 #include <utility>
 #include <vector>
 
-#ifdef _WIN32
-#include <windows.h>
-
-#include "platform/win32_error.h"
-#endif
-
+#include "core/exception_message.h"
 #include "core/stdio_retry.h"
 #include "core/text_file.h"
 #include "patch/patch_engine.h"
 #include "platform/host_path.h"
 #include "platform/path_utils.h"
+#include "platform/platform.h"
 #include "platform/scoped_file.h"
 #include "policy/filesystem_sandbox.h"
 #include "policy/path_authority.h"
@@ -297,15 +293,9 @@ bool paths_equal(const std::string& left, const std::string& right) {
 }
 
 std::string system_error_detail() {
-#ifdef _WIN32
-    const unsigned long error = GetLastError();
-    return error_message_from_code("file operation", error);
-#else
-    const int error = errno;
-    std::ostringstream out;
-    out << std::strerror(error) << " (errno " << error << ")";
-    return out.str();
-#endif
+    const int code = errno;
+    return code ? errno_error::message_from_errno(code) + " (errno " + std::to_string(code) + ")"
+                : "I/O failure without an errno value";
 }
 
 void enforce_patch_file_size(const std::string& path, std::uint64_t length) {
@@ -795,7 +785,8 @@ void require_metadata_or_missing(
         *exists = false;
         return;
     }
-    throw std::runtime_error("unable to stat " + path);
+    const auto cause = system_error_detail();
+    throw std::runtime_error("unable to stat " + path + ": " + cause);
 }
 
 void ensure_writable_file_target(const PathAuthority& authority, const std::string& path) {
@@ -825,8 +816,12 @@ void execute_action(
     const auto source = authority.resolve_cached_from(root, action.path, SANDBOX_WRITE, auth_cache);
     if (action.kind == PatchKind::Delete) {
         path_utils::PathMetadata metadata;
-        if (!authority.stat(source, &metadata) || !metadata.is_regular_file)
-            throw std::runtime_error("unable to read " + source);
+        if (!authority.stat(source, &metadata)) {
+            const auto cause = system_error_detail();
+            throw std::runtime_error("unable to stat " + source + ": " + cause);
+        }
+        if (!metadata.is_regular_file)
+            throw std::runtime_error("patch target is not a file: " + source);
         remove_file_required(authority, source);
         return;
     }
@@ -841,7 +836,7 @@ void execute_action(
                 encoding = detect_file_encoding(existing.get(), true, PATCH_MAX_FILE_BYTES);
             } catch (const TextFileError& error) {
                 if (error.kind() == TextFileError::TOO_LARGE)
-                    throw PatchLimitError(error.what());
+                    throw PatchLimitError(exception_message(std::current_exception()));
                 throw;
             }
         }
@@ -850,8 +845,12 @@ void execute_action(
         return;
     }
     path_utils::PathMetadata metadata;
-    if (!authority.stat(source, &metadata) || !metadata.is_regular_file)
-        throw std::runtime_error("unable to read " + source);
+    if (!authority.stat(source, &metadata)) {
+        const auto cause = system_error_detail();
+        throw std::runtime_error("unable to stat " + source + ": " + cause);
+    }
+    if (!metadata.is_regular_file)
+        throw std::runtime_error("patch target is not a file: " + source);
     auto current =
         TextFile::from_bytes(read_text_file(authority, source), options.allow_encoding_autodetect);
     const auto destination =
@@ -942,19 +941,31 @@ PatchApplyResult apply_patch_view_with_options(
             summary.push_back(prefix + (action.move_to.empty() ? action.path : action.move_to));
         } catch (const PatchLimitError& error) {
             if (summary.empty())
-                throw PatchLimitError(action_failure_message(parsed.actions[i], error.what()));
+                throw PatchLimitError(action_failure_message(
+                    parsed.actions[i],
+                    exception_message(std::current_exception())
+                ));
             throw PatchApplyPartialError(
-                action_failure_message(parsed.actions[i], error.what()),
+                action_failure_message(
+                    parsed.actions[i],
+                    exception_message(std::current_exception())
+                ),
                 summary,
                 true
             );
         } catch (const SandboxError& error) {
-            const auto message = action_failure_message(parsed.actions[i], error.what());
+            const auto message = action_failure_message(
+                parsed.actions[i],
+                exception_message(std::current_exception())
+            );
             if (summary.empty())
                 throw SandboxError(message);
             throw PatchApplyPartialError(message, summary);
-        } catch (const std::exception& error) {
-            const auto message = action_failure_message(parsed.actions[i], error.what());
+        } catch (...) {
+            const auto message = action_failure_message(
+                parsed.actions[i],
+                exception_message(std::current_exception())
+            );
             if (summary.empty())
                 throw std::runtime_error(message);
             throw PatchApplyPartialError(message, summary);

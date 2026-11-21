@@ -1,3 +1,4 @@
+#include "core/exception_message.h"
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -157,10 +158,14 @@ int main(int argc, char* argv[]) {
         return run(argc, argv);
     } catch (const PatchApplyPartialError& error) {
         print_partial_success(error.updated_paths());
-        write_stderr(std::string("apply_patch: ") + error.what() + "\n");
+        write_stderr(
+            std::string("apply_patch: ") + exception_message(std::current_exception()) + "\n"
+        );
         return 1;
-    } catch (const std::exception& error) {
-        write_stderr(std::string("apply_patch: ") + error.what() + "\n");
+    } catch (...) {
+        write_stderr(
+            std::string("apply_patch: ") + exception_message(std::current_exception()) + "\n"
+        );
         return 1;
     }
 }

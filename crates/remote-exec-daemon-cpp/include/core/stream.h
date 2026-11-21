@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include "core/event_loop.h"
 #include "platform/socket.h"
@@ -45,6 +46,12 @@ public:
     virtual ReadResult read(char* data, std::size_t size) = 0;
     virtual WriteResult write(const char* data, std::size_t size) = 0;
     virtual void close() = 0;
+    // The first hard failure is captured at its native call site. It survives
+    // close and later operations; the owning connection reports it once.
+    const std::string& failure() const {
+        static const std::string empty;
+        return failure_ ? *failure_ : empty;
+    }
     // After WouldBlock, the direction this stream needs in order to make
     // progress. Plain sockets return 0; TLS can need the opposite direction
     // from the operation that blocked.
@@ -64,6 +71,15 @@ public:
         static const std::string empty;
         return empty;
     }
+
+protected:
+    void record_failure(std::string failure) {
+        if (!failure_)
+            failure_.reset(new const std::string(std::move(failure)));
+    }
+
+private:
+    std::unique_ptr<const std::string> failure_;
 };
 
 std::shared_ptr<Stream> make_socket_stream(UniqueSocket socket);

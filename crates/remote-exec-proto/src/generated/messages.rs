@@ -278,13 +278,6 @@ pub mod message {
     }
     impl TlvMessage for ImageReadRequest {}
     #[derive(Debug, Clone, Copy)]
-    pub struct ImageReadResponse;
-    impl Message for ImageReadResponse {
-        type Payload = crate::rpc::ImageReadResponse;
-        const KIND: MessageKind = MessageKind::ImageReadResponse;
-    }
-    impl TlvMessage for ImageReadResponse {}
-    #[derive(Debug, Clone, Copy)]
     pub struct FileReadRequest;
     impl Message for FileReadRequest {
         type Payload = crate::rpc::FileReadRequest;
@@ -410,13 +403,19 @@ pub mod message {
         const KIND: MessageKind = MessageKind::FileWriteStart;
     }
     impl TlvMessage for FileWriteStart {}
+    #[derive(Debug, Clone, Copy)]
+    pub struct ImageReadComplete;
+    impl Message for ImageReadComplete {
+        type Payload = crate::wire_contract::ImageReadComplete;
+        const KIND: MessageKind = MessageKind::ImageReadComplete;
+    }
+    impl TlvMessage for ImageReadComplete {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RpcOperation {
     ExecStop,
     PatchApply,
-    ImageRead,
     FileEdit,
 }
 impl RpcOperation {
@@ -424,7 +423,6 @@ impl RpcOperation {
         match self {
             Self::ExecStop => MessageKind::ExecStop,
             Self::PatchApply => MessageKind::PatchApplyRequest,
-            Self::ImageRead => MessageKind::ImageReadRequest,
             Self::FileEdit => MessageKind::FileEditRequest,
         }
     }
@@ -432,7 +430,6 @@ impl RpcOperation {
         match self {
             Self::ExecStop => MessageKind::ExecStopped,
             Self::PatchApply => MessageKind::PatchApplyResponse,
-            Self::ImageRead => MessageKind::ImageReadResponse,
             Self::FileEdit => MessageKind::FileEditResponse,
         }
     }
@@ -440,7 +437,6 @@ impl RpcOperation {
         match kind {
             MessageKind::ExecStop => Some(Self::ExecStop),
             MessageKind::PatchApplyRequest => Some(Self::PatchApply),
-            MessageKind::ImageReadRequest => Some(Self::ImageRead),
             MessageKind::FileEditRequest => Some(Self::FileEdit),
             _ => None,
         }
@@ -462,13 +458,6 @@ pub mod rpc {
         type RequestMessage = message::PatchApplyRequest;
         type ResponseMessage = message::PatchApplyResponse;
         const OPERATION: RpcOperation = RpcOperation::PatchApply;
-    }
-    #[derive(Debug, Clone, Copy)]
-    pub struct ImageRead;
-    impl Rpc for ImageRead {
-        type RequestMessage = message::ImageReadRequest;
-        type ResponseMessage = message::ImageReadResponse;
-        const OPERATION: RpcOperation = RpcOperation::ImageRead;
     }
     #[derive(Debug, Clone, Copy)]
     pub struct FileEdit;

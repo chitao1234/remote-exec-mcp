@@ -35,6 +35,16 @@ ImageFailure internal_image_failure(const std::string& message) {
     return ImageFailure(ImageRpcCode::Internal, message);
 }
 
+[[noreturn]] void image_io_failed(const char* operation, const std::string& path) {
+    const int code = errno;
+    const auto context = std::string(operation) + " image `" + path + "`";
+    throw internal_image_failure(
+        code
+            ? errno_error::operation_failed(context, code) + " (errno " + std::to_string(code) + ")"
+            : context + " failed without an errno value"
+    );
+}
+
 void check_image_bytes(const std::string& path, std::uint64_t size) {
     if (size > MAX_IMAGE_BYTES)
         throw ImageFailure(
@@ -47,21 +57,32 @@ void check_image_bytes(const std::string& path, std::uint64_t size) {
 // small headers and seeks over metadata; pixel data is read by response jobs.
 class ImageHeader {
 public:
-    ImageHeader(FILE* file, std::uint64_t size) : file_(file), size_(size) {}
+    ImageHeader(FILE* file, std::uint64_t size, const std::string& path)
+        : file_(file), size_(size), path_(path) {}
     std::uint64_t size() const { return size_; }
     bool read(std::uint64_t offset, std::uint8_t* bytes, std::size_t count) {
         if (offset > size_ || count > size_ - offset)
             return false;
         if (position_ != offset && std::fseek(file_, static_cast<long>(offset), SEEK_SET) != 0)
-            return false;
+            image_io_failed("fseek image header", path_);
+        errno = 0;
         const auto received = stdio_retry::fread_some(file_, reinterpret_cast<char*>(bytes), count);
+        if (std::ferror(file_))
+            image_io_failed("fread image header", path_);
         position_ = offset + received;
-        return received == count;
+        if (received != count)
+            throw decode_failed_image(
+                "unexpected EOF reading image header `" + path_ + "` at offset "
+                + std::to_string(offset) + " (read " + std::to_string(received) + "/"
+                + std::to_string(count) + " bytes)"
+            );
+        return true;
     }
 
 private:
     FILE* file_;
     std::uint64_t size_;
+    const std::string& path_;
     std::uint64_t position_ = 0U;
 };
 
@@ -82,6 +103,7 @@ std::uint64_t require_regular_image_file(const PathAuthority& authority, const s
 
     throw internal_image_failure(
         "unable to access image at `" + path + "`: " + errno_error::message_from_errno(error_code)
+        + " (errno " + std::to_string(error_code) + ")"
     );
 }
 
@@ -202,20 +224,22 @@ ImageReadResult read_image_original(const PathAuthority& authority, const std::s
     (void)require_regular_image_file(authority, path);
     ScopedFile input = authority.open_read(path);
     if (!input.valid())
-        throw internal_image_failure("unable to read image at `" + path + "`");
+        image_io_failed("open for read", path);
     // Determine the length of the opened descriptor. Do not reopen the path or
     // scan the entire file before sending its declared byte range.
     if (std::fseek(input.get(), 0L, SEEK_END) != 0)
-        throw internal_image_failure("unable to determine image size at `" + path + "`");
+        image_io_failed("fseek for size", path);
     const auto length = std::ftell(input.get());
-    if (length < 0 || std::fseek(input.get(), 0L, SEEK_SET) != 0)
-        throw internal_image_failure("unable to determine image size at `" + path + "`");
+    if (length < 0)
+        image_io_failed("ftell for size", path);
+    if (std::fseek(input.get(), 0L, SEEK_SET) != 0)
+        image_io_failed("fseek before image header", path);
     check_image_bytes(path, static_cast<std::uint64_t>(length));
-    ImageHeader header(input.get(), static_cast<std::uint64_t>(length));
+    ImageHeader header(input.get(), static_cast<std::uint64_t>(length), path);
     ImageReadResult result;
     result.mime_type = inspect_image(path, header);
     if (std::fseek(input.get(), 0L, SEEK_SET) != 0)
-        throw internal_image_failure("unable to rewind image at `" + path + "`");
+        image_io_failed("fseek after image header", path);
     result.source =
         std::make_shared<RpcFileSource>(std::move(input), static_cast<std::uint64_t>(length));
     return result;

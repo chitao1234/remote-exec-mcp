@@ -1,3 +1,4 @@
+#include "core/exception_message.h"
 #include <cstdio>
 #include <exception>
 
@@ -21,12 +22,13 @@ int main(int argc, char** argv) {
             "loaded daemon-cpp config for target `" + config.target + "`"
         );
         return run_server(config);
-    } catch (const std::exception& ex) {
+    } catch (...) {
         // log_message is suppressed when LOG_OFF is configured; keep the
         // fprintf so fatal startup errors always reach stderr regardless of
         // the configured log level.
-        log_message(LOG_ERROR, "main", ex.what());
-        std::fprintf(stderr, "%s\n", ex.what());
+        const auto cause = exception_message(std::current_exception());
+        log_message(LOG_ERROR, "main", cause);
+        std::fprintf(stderr, "%s\n", cause.c_str());
         return 1;
     }
 }

@@ -2,6 +2,7 @@
 
 #include "core/id_tlv_store.h"
 #include "core/owned_bytes.h"
+#include "core/reconnect_diagnostics.h"
 #include "core/state_lock.h"
 #include "generated/wire_types.h"
 #include <atomic>
@@ -317,7 +318,7 @@ private:
     std::vector<std::shared_ptr<Entry>> entry_snapshot() const;
     std::vector<std::shared_ptr<Entry>> owner_entry_snapshot(const std::string& broker_id) const;
     void publish_accounting(Entry& entry);
-    bool maintenance(std::string* error);
+    bool maintenance(std::string* error, const std::string& owner_failure = {});
     bool maintain_owner(const std::string& broker_id, std::string* error);
     bool flush(Entry& entry, std::string* error);
     bool close_output(Entry& entry, std::string* error);
@@ -335,11 +336,12 @@ private:
         std::uint64_t* freed_bytes,
         std::string* error
     );
-    bool persist(Entry& entry) const;
+    bool persist(Entry& entry, std::string* error) const;
 
     // Declared first so the lifetime lock outlives all open payload files.
     std::unique_ptr<StateLock> root_lock_;
     mutable BasicMutex mutex_;
+    ReconnectDiagnostics maintenance_diagnostics_;
     Config config_;
     // Catalog lock never nests with Entry::mutex; cached statistics are only
     // maintenance hints, rechecked under the selected archive's operation lock.

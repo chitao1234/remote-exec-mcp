@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/exception_message.h"
+
 #ifdef _WIN32
 
 #include <cstring>
@@ -158,7 +160,8 @@ inline NativeString native_from_utf8(const std::string& value, const char* conte
     } catch (const std::exception& ex) {
         throw std::runtime_error(
             std::string("unable to convert UTF-8 text for ")
-            + (context == nullptr ? "Win32 call" : context) + ": " + ex.what()
+            + (context == nullptr ? "Win32 call" : context) + ": "
+            + exception_message(std::current_exception())
         );
     }
 }
@@ -174,7 +177,8 @@ inline std::string utf8_from_native(const NativeString& value, const char* conte
     } catch (const std::exception& ex) {
         throw std::runtime_error(
             std::string("unable to convert Win32 text to UTF-8 for ")
-            + (context == nullptr ? "Win32 call" : context) + ": " + ex.what()
+            + (context == nullptr ? "Win32 call" : context) + ": "
+            + exception_message(std::current_exception())
         );
     }
 }

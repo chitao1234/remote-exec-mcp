@@ -579,6 +579,22 @@ async fn handle_stub_stream(
         let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
         return Ok(());
     }
+    if kind == MessageKind::ImageReadRequest {
+        let request: ImageReadRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
+        if matches!(
+            &*state.image_read_response.lock().await,
+            StubImageReadResponse::PartialError(_)
+        ) {
+            remote_exec_mux::write_frame(stream, MessageKind::RawData, b"uncommitted image bytes")
+                .await?;
+        }
+        match stub_daemon_image::image_read(state, request).await {
+            Ok(response) => remote_exec_mux::image::write_image_response(stream, response).await?,
+            Err(error) => remote_exec_mux::write_error(stream, &error).await?,
+        }
+        let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
+        return Ok(());
+    }
     let Some(operation) = remote_exec_mux::RpcOperation::from_request_kind(kind) else {
         let error = remote_exec_proto::error::Error::new(
             remote_exec_proto::rpc::RpcErrorCode::BadRequest,
@@ -596,14 +612,6 @@ async fn handle_stub_stream(
             write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::PatchApply>(
                 stream,
                 patch_apply(state, request).await,
-            )
-            .await?;
-        }
-        remote_exec_mux::RpcOperation::ImageRead => {
-            let request: ImageReadRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
-            write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::ImageRead>(
-                stream,
-                stub_daemon_image::image_read(state, request).await,
             )
             .await?;
         }

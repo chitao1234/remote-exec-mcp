@@ -1,4 +1,5 @@
 #include "platform/path_utils.h"
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cctype>
@@ -8,6 +9,7 @@
 #include <vector>
 
 #ifdef _WIN32
+#include "platform/win32_error.h"
 #include "platform/win32_native_string.h"
 #include <direct.h>
 #include <io.h>
@@ -124,7 +126,11 @@ public:
 
     ~ScopedFindHandle() {
         if (handle_ != INVALID_HANDLE_VALUE) {
+            const int saved_errno = errno;
+            const DWORD saved_error = GetLastError();
             FindClose(handle_);
+            errno = saved_errno;
+            SetLastError(saved_error);
         }
     }
 
@@ -148,7 +154,9 @@ public:
 
     ~ScopedDirHandle() {
         if (dir_ != nullptr) {
+            const int saved_errno = errno;
             closedir(dir_);
+            errno = saved_errno;
         }
     }
 
@@ -334,7 +342,11 @@ void make_directory_if_missing(const std::string& path) {
     if (posix_eintr::retry<int>([&]() { return mkdir(path.c_str(), 0777); }) != 0
         && errno != EEXIST) {
 #endif
-        throw std::runtime_error("unable to create directory " + path);
+        const int code = errno;
+        throw std::runtime_error(
+            errno_error::operation_failed("mkdir `" + path + "`", code) + " (errno "
+            + std::to_string(code) + ")"
+        );
     }
 }
 
@@ -629,12 +641,22 @@ bool remove_tree(const std::string& path) {
     }
     const std::vector<DirectoryEntryInfo> entries = read_directory_entries(path);
     bool removed = true;
+    int failure = 0;
     for (std::size_t i = 0; i < entries.size(); ++i) {
         if (!remove_tree(join_path(path, entries[i].name))) {
+            if (!failure)
+                failure = errno;
             removed = false;
         }
     }
-    return remove_directory(path) && removed;
+    if (!remove_directory(path)) {
+        if (!failure)
+            failure = errno;
+        removed = false;
+    }
+    if (!removed)
+        errno = failure;
+    return removed;
 }
 
 bool rename_path(const std::string& source, const std::string& destination) {
@@ -792,8 +814,11 @@ std::vector<DirectoryEntryInfo> read_directory_entries(
     remote_exec_win32::NativeFindData find_data;
     ScopedFindHandle handle(remote_exec_win32::find_first_file_native(pattern.c_str(), &find_data));
     if (!handle.valid()) {
-        errno = last_error_to_errno(GetLastError());
-        throw std::runtime_error("unable to read directory " + path);
+        const DWORD code = GetLastError();
+        errno = last_error_to_errno(code);
+        throw std::runtime_error(
+            error_message_from_code("FindFirstFile", code) + " reading directory `" + path + "`"
+        );
     }
 
     do {
@@ -821,12 +846,19 @@ std::vector<DirectoryEntryInfo> read_directory_entries(
     const DWORD last_error = GetLastError();
     if (last_error != ERROR_NO_MORE_FILES) {
         errno = last_error_to_errno(last_error);
-        throw std::runtime_error("unable to read directory " + path);
+        throw std::runtime_error(
+            error_message_from_code("FindNextFile", last_error) + " reading directory `" + path
+            + "`"
+        );
     }
 #else
     ScopedDirHandle dir(posix_eintr::retry_null<DIR*>([&]() { return opendir(path.c_str()); }));
     if (dir.get() == nullptr) {
-        throw std::runtime_error("unable to read directory " + path);
+        const int code = errno;
+        throw std::runtime_error(
+            errno_error::operation_failed("opendir `" + path + "`", code) + " (errno "
+            + std::to_string(code) + ")"
+        );
     }
 
     dirent* entry = nullptr;
@@ -847,7 +879,11 @@ std::vector<DirectoryEntryInfo> read_directory_entries(
         if (!path_metadata_no_follow(child, &metadata)) {
             if (skip_missing && errno == ENOENT)
                 continue;
-            throw std::runtime_error("unable to stat path " + child);
+            const int code = errno;
+            throw std::runtime_error(
+                errno_error::operation_failed("lstat `" + child + "`", code) + " (errno "
+                + std::to_string(code) + ")"
+            );
         }
         entries.push_back(
             DirectoryEntryInfo{
@@ -860,7 +896,11 @@ std::vector<DirectoryEntryInfo> read_directory_entries(
         errno = 0;
     }
     if (errno != 0) {
-        throw std::runtime_error("unable to read directory " + path);
+        const int code = errno;
+        throw std::runtime_error(
+            errno_error::operation_failed("readdir `" + path + "`", code) + " (errno "
+            + std::to_string(code) + ")"
+        );
     }
 #endif
 

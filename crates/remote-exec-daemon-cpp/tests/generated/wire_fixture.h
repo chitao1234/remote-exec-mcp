@@ -209,12 +209,6 @@ inline std::vector<std::uint8_t> encode_typed_body_json(
             fixture,
             minor
         );
-    case MessageKind::ImageReadResponse:
-        return encode_value<
-            remote_exec::contract::MessageTraits<MessageKind::ImageReadResponse>::Payload>(
-            fixture,
-            minor
-        );
     case MessageKind::FileReadRequest:
         return encode_value<
             remote_exec::contract::MessageTraits<MessageKind::FileReadRequest>::Payload>(
@@ -316,6 +310,12 @@ inline std::vector<std::uint8_t> encode_typed_body_json(
     case MessageKind::FileWriteStart:
         return encode_value<
             remote_exec::contract::MessageTraits<MessageKind::FileWriteStart>::Payload>(
+            fixture,
+            minor
+        );
+    case MessageKind::ImageReadComplete:
+        return encode_value<
+            remote_exec::contract::MessageTraits<MessageKind::ImageReadComplete>::Payload>(
             fixture,
             minor
         );
@@ -510,12 +510,6 @@ inline Json decode_typed_body_json(
             body,
             minor
         );
-    case MessageKind::ImageReadResponse:
-        return json_value<
-            remote_exec::contract::MessageTraits<MessageKind::ImageReadResponse>::Payload>(
-            body,
-            minor
-        );
     case MessageKind::FileReadRequest:
         return json_value<
             remote_exec::contract::MessageTraits<MessageKind::FileReadRequest>::Payload>(
@@ -613,6 +607,12 @@ inline Json decode_typed_body_json(
     case MessageKind::FileWriteStart:
         return json_value<
             remote_exec::contract::MessageTraits<MessageKind::FileWriteStart>::Payload>(
+            body,
+            minor
+        );
+    case MessageKind::ImageReadComplete:
+        return json_value<
+            remote_exec::contract::MessageTraits<MessageKind::ImageReadComplete>::Payload>(
             body,
             minor
         );

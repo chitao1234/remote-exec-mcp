@@ -4108,6 +4108,58 @@ impl Value for crate::wire_contract::Hello {
         })
     }
 }
+impl Value for crate::wire_contract::ImageReadComplete {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        let value = &self.mime_type;
+        value.check_minor(_minor)?;
+        if let Some(value) = &self.detail {
+            value.check_minor(_minor)?;
+        }
+        Ok(())
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        let mut length = 0;
+        let value = &self.mime_type;
+        length += field_len(1, value, _minor);
+        if let Some(value) = &self.detail {
+            length += field_len(2, value, _minor);
+        }
+        length
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        let value = &self.mime_type;
+        field(_output, 1, value, _minor);
+        if let Some(value) = &self.detail {
+            field(_output, 2, value, _minor);
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        let mut mime_type = None;
+        let mut detail = None;
+        let mut reader = Reader::new(_bytes);
+        while let Some(item) = reader.next_field()? {
+            match item.id {
+                1 => {
+                    if mime_type.is_some() {
+                        return Err(CodecError::DuplicateField(1));
+                    }
+                    mime_type = Some(Value::read_value(item.payload, _minor)?);
+                }
+                2 => {
+                    if detail.is_some() {
+                        return Err(CodecError::DuplicateField(2));
+                    }
+                    detail = Some(Value::read_value(item.payload, _minor)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(Self {
+            mime_type: mime_type.ok_or(CodecError::MissingField(1))?,
+            detail,
+        })
+    }
+}
 impl Value for crate::rpc::ImageReadRequest {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         let value = &self.path;

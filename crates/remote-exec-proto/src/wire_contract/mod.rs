@@ -194,3 +194,11 @@ pub struct FileWriteStart {
     pub content_bytes: u64,
     pub max_bytes: u64,
 }
+
+/// Commits one image after all independently framed image bytes were read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ImageReadComplete {
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}

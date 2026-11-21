@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-#include "core/logging.h"
+#include "core/exception_message.h"
 #include "platform/socket.h"
 #ifdef REMOTE_EXEC_CPP_HAS_WOLFSSL
 #include "tls/wolfssl_compat.h"
@@ -128,9 +128,15 @@ public:
             if (sent > 0) {
                 outgoing_.consume(static_cast<std::size_t>(sent));
                 progress += static_cast<std::size_t>(sent);
-            } else if (sent == 0 || !would_block_error(last_socket_error())) {
-                phase_ = Phase::Failed;
-                return WriteResult(IoStatus::Error, 0U);
+            } else {
+                const int error = sent < 0 ? last_socket_error() : 0;
+                if (sent == 0 || !would_block_error(error)) {
+                    fail(
+                        sent == 0 ? "TLS transport send made no progress"
+                                  : socket_error_message("TLS transport send", error)
+                    );
+                    return WriteResult(IoStatus::Error, 0U);
+                }
             }
         }
         if ((events & IO_READ) && !peer_eof_ && incoming_.space()) {
@@ -148,9 +154,12 @@ public:
                 // Drain already-received encrypted/plain bytes before surfacing
                 // EOF. Reconnect belongs to the connection owner, not this TLS context.
                 peer_eof_ = true;
-            } else if (!would_block_error(last_socket_error())) {
-                phase_ = Phase::Failed;
-                return WriteResult(IoStatus::Error, 0U);
+            } else {
+                const int error = last_socket_error();
+                if (!would_block_error(error)) {
+                    fail(socket_error_message("TLS transport recv", error));
+                    return WriteResult(IoStatus::Error, 0U);
+                }
             }
         }
         return WriteResult(IoStatus::Ok, progress);
@@ -193,8 +202,7 @@ public:
         continuation_ = Continuation::None;
         if (tls_native::eof(received))
             return ReadResult(IoStatus::Eof, 0U);
-        log_message(LOG_DEBUG, "tls", tls_native::error_string("TLS read", received));
-        phase_ = Phase::Failed;
+        fail(tls_native::error_string("TLS read", received));
         return ReadResult(IoStatus::Error, 0U);
     }
 
@@ -236,8 +244,7 @@ public:
             continuation_ = Continuation::Write;
             return WriteResult(IoStatus::WouldBlock, 0U);
         }
-        log_message(LOG_DEBUG, "tls", tls_native::error_string("TLS write", sent));
-        phase_ = Phase::Failed;
+        fail(tls_native::error_string("TLS write", sent));
         return WriteResult(IoStatus::Error, 0U);
     }
     void close() override {
@@ -253,6 +260,11 @@ public:
 private:
     enum class Phase { Handshake, Active, Failed, Closed };
     enum class Continuation { None, Read, Write };
+    void fail(std::string failure) {
+        record_failure(std::move(failure));
+        phase_ = Phase::Failed;
+        want_ = 0;
+    }
     static int send_ciphertext(void* user, const unsigned char* data, std::size_t size) {
         auto& self = *static_cast<BufferedTlsStream*>(user);
         const auto accepted = self.outgoing_.append(data, size);
@@ -278,9 +290,8 @@ private:
             try {
                 authenticated_broker_id_ =
                     authorize_tls_peer(context_->policy_, native_->verified_peer_der());
-            } catch (const std::exception& ex) {
-                log_message(LOG_DEBUG, "tls", ex.what());
-                phase_ = Phase::Failed;
+            } catch (...) {
+                fail("TLS peer authorization: " + exception_message(std::current_exception()));
                 return IoStatus::Error;
             }
             phase_ = Phase::Active;
@@ -291,8 +302,7 @@ private:
             want_ = tls_native::needs_write(result) ? IO_WRITE : IO_READ;
             return IoStatus::WouldBlock;
         }
-        log_message(LOG_DEBUG, "tls", tls_native::error_string("TLS handshake", result));
-        phase_ = Phase::Failed;
+        fail(tls_native::error_string("TLS handshake", result));
         return IoStatus::Error;
     }
     ReadResult copy_plaintext(char* data, std::size_t size) {

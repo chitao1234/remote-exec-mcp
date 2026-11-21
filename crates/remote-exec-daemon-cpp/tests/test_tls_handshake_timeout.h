@@ -201,6 +201,11 @@ inline void client_rejects_a_mismatched_dns_name() {
         return status;
     }));
     TEST_ASSERT(status == IoStatus::Error);
+    const auto failure = peer->failure();
+    TEST_ASSERT(!failure.empty());
+    TEST_ASSERT(failure.find("TLS") != std::string::npos);
+    peer->close();
+    TEST_ASSERT(peer->failure() == failure);
 }
 
 inline void reverse_handshake_timeout_retries() {

@@ -700,6 +700,12 @@ struct Hello {
     std::string broker_id{};
 };
 
+// Commits one image after all independently framed image bytes were read.
+struct ImageReadComplete {
+    std::string mime_type{};
+    Optional<std::string> detail{};
+};
+
 struct ImageReadRequest {
     std::string path{};
     Optional<std::string> workdir{};

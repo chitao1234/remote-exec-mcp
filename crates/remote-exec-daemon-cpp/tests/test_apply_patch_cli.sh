@@ -56,7 +56,8 @@ missing_status=$?
 set -e
 test "$missing_status" -eq 1
 test ! -s "$test_root/missing.stdout"
-grep -F 'failed to update `missing.txt`: unable to read ./missing.txt' "$test_root/missing.stderr"
+grep -F 'failed to update `missing.txt`: unable to stat ./missing.txt' "$test_root/missing.stderr"
+grep -F '(errno 2)' "$test_root/missing.stderr"
 
 printf '%s\n' 'not a directory' > "$test_root/blocked"
 set +e

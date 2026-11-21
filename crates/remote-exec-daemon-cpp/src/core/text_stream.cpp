@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -9,6 +10,7 @@
 #include "core/encoding_detect.h"
 #include "core/stdio_retry.h"
 #include "core/utf8_text.h"
+#include "platform/platform.h"
 
 namespace {
 
@@ -18,10 +20,20 @@ void decode_failed(const char* message) {
     throw TextFileError(TextFileError::DECODE_FAILED, message);
 }
 
+[[noreturn]] void read_failed(const char* operation) {
+    const int code = errno;
+    throw TextFileError(
+        TextFileError::READ_FAILED,
+        code ? errno_error::operation_failed(operation, code) + " (errno " + std::to_string(code)
+                   + ")"
+             : std::string(operation) + " failed without an errno value"
+    );
+}
+
 void rewind_file(FILE* file) {
     std::clearerr(file);
     if (std::fseek(file, 0L, SEEK_SET) != 0)
-        throw TextFileError(TextFileError::READ_FAILED, "unable to rewind text file");
+        read_failed("fseek text file");
 }
 
 std::size_t sequence_size(
@@ -129,14 +141,15 @@ std::uint64_t scan(FILE* file, std::uint64_t max_bytes, Visitor visitor) {
             buffer.size(),
             remaining + (remaining != std::numeric_limits<std::uint64_t>::max())
         ));
+        errno = 0;
         const auto received = stdio_retry::fread_some(file, buffer.data(), wanted);
+        if (std::ferror(file))
+            read_failed("fread text file");
         if (received > remaining)
             throw TextFileError(TextFileError::TOO_LARGE, "text file exceeds the read byte limit");
         read += received;
         visitor(buffer.data(), received, received < wanted);
         if (received < wanted) {
-            if (std::ferror(file))
-                throw TextFileError(TextFileError::READ_FAILED, "unable to read text file");
             return read;
         }
     }

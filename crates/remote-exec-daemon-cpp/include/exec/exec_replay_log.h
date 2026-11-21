@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <memory>
@@ -42,7 +43,12 @@ public:
     // waits; availability notification is its only retry path.
     void configure_io(EventLoop* owner, BlockingPool* pool);
     void stop_io();
-    void enqueue_io(const std::function<void()>& work);
+    // The completion runs on owner even when the worker throws. Accepted work
+    // must not leave its capture/read/finalize owner waiting for a callback.
+    void enqueue_io(
+        const std::function<void()>& work,
+        const std::function<void(std::exception_ptr)>& completed
+    );
     bool finish_capture();
     void publish_terminal(const remote_exec::wire::SourceTerminal& terminal);
 
@@ -83,7 +89,7 @@ public:
 
     const std::string& path() const { return output_path_; }
     void mark_discard();
-    bool discard_files();
+    bool discard_files(std::string* failure = nullptr);
 
 private:
     void changed_locked();
@@ -93,10 +99,10 @@ private:
     bool append_file_locked(const std::string& text);
     bool append_memory_locked(std::string text);
     bool utf8_boundary_at_or_before(std::uint64_t target, std::uint64_t* aligned);
-    bool read_at(std::uint64_t offset, char* bytes, std::size_t size) const;
+    void read_at(std::uint64_t offset, char* bytes, std::size_t size) const;
     struct IoWork;
     void dispatch_io(const std::shared_ptr<IoWork>& work);
-    bool remove_file();
+    bool remove_file(std::string* failure = nullptr);
 
     mutable BasicMutex mutex_;
     std::map<std::uint64_t, std::function<void()>> subscribers_;

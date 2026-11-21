@@ -292,16 +292,26 @@ fn render_rust(contract: &Contract) -> String {
     }
     out.push_str("}\n\n");
     out.push_str("impl MessageKind {\n");
-    out.push_str("    pub fn max_envelope_bytes(self) -> u64 {\n        match self {\n");
-    for message in &contract.message {
-        if let Some(limit) = message.max_envelope_bytes {
-            out.push_str(&format!(
-                "            Self::{} => {},\n",
-                message.name, limit
-            ));
+    if contract
+        .message
+        .iter()
+        .any(|message| message.max_envelope_bytes.is_some())
+    {
+        out.push_str("    pub fn max_envelope_bytes(self) -> u64 {\n        match self {\n");
+        for message in &contract.message {
+            if let Some(limit) = message.max_envelope_bytes {
+                out.push_str(&format!(
+                    "            Self::{} => {},\n",
+                    message.name, limit
+                ));
+            }
         }
+        out.push_str("            _ => limits::MAX_ENVELOPE_BYTES,\n        }\n    }\n\n");
+    } else {
+        out.push_str(
+            "    pub fn max_envelope_bytes(self) -> u64 { limits::MAX_ENVELOPE_BYTES }\n\n",
+        );
     }
-    out.push_str("            _ => limits::MAX_ENVELOPE_BYTES,\n        }\n    }\n\n");
     out.push_str("    pub fn id(self) -> u8 {\n        match self {\n");
     for message in &contract.message {
         out.push_str(&format!(

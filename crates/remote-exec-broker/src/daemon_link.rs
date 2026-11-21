@@ -1069,12 +1069,29 @@ impl DaemonLink {
         request: &remote_exec_proto::rpc::ImageReadRequest,
         timeout: Duration,
     ) -> Result<crate::image_data::ImageData, DaemonClientError> {
-        self.rpc_decode_with_timeout::<remote_exec_proto::generated::messages::rpc::ImageRead, _>(
-            request,
-            timeout,
-            crate::image_data::ImageData::decode,
-        )
+        let _busy = RpcInFlight::new(&self.in_flight);
+        tokio::time::timeout(timeout, async {
+            let mut stream = self.open_stream().await?;
+            let mut abort = stream.take_abort_guard();
+            write_message::<msg::ImageReadRequest>(&mut stream, request)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            let result = remote_exec_mux::image::read_image_response(
+                &mut stream,
+                remote_exec_host::image::MAX_IMAGE_BYTES,
+            )
+            .await;
+            if result.is_ok() || matches!(&result, Err(RpcError::Remote(_))) {
+                let _ = abort.finish_ref(&mut stream).await;
+            }
+            result
+                .map(crate::image_data::ImageData::from)
+                .map_err(map_rpc_error)
+        })
         .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!("image read RPC timed out"))
+        })?
     }
 
     pub(crate) async fn file_read_with_timeout(

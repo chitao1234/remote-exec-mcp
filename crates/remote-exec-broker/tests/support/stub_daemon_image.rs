@@ -8,6 +8,8 @@ pub enum StubImageReadResponse {
     Success(ImageReadResponse),
     #[allow(dead_code, reason = "Shared across broker integration test crates")]
     Error(DomainError),
+    #[allow(dead_code, reason = "Shared across broker integration test crates")]
+    PartialError(DomainError),
 }
 
 pub(crate) async fn set_image_read_response(
@@ -26,6 +28,8 @@ pub(super) async fn image_read(
             response.detail = req.detail.filter(|value| value == "original");
             Ok(response)
         }
-        StubImageReadResponse::Error(error) => Err(error),
+        StubImageReadResponse::Error(error) | StubImageReadResponse::PartialError(error) => {
+            Err(error)
+        }
     }
 }

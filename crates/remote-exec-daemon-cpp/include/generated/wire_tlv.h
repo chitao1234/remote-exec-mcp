@@ -6325,6 +6325,87 @@ template <> struct Codec<wire::Hello> {
         return true;
     }
 };
+template <> struct Codec<wire::ImageReadComplete> {
+    using Type = wire::ImageReadComplete;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (!Codec<std::string>::check(value.mime_type, minor, error))
+            return false;
+        if (value.detail.has) {
+            if (!Codec<std::string>::check(value.detail.value, minor, error))
+                return false;
+        }
+        return true;
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        std::size_t length = 0U;
+        length += field_size(1U, value.mime_type, minor);
+        if (value.detail.has) {
+            length += field_size(2U, value.detail.value, minor);
+        }
+        return length;
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        field(out, 1U, value.mime_type, minor);
+        if (value.detail.has) {
+            field(out, 2U, value.detail.value, minor);
+        }
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        Type value;
+        bool seen[2] = {};
+        Reader reader(bytes.data, bytes.size);
+        Field item;
+        for (;;) {
+            const auto result = reader.next(&item);
+            if (result == Result::End)
+                break;
+            if (result == Result::Invalid)
+                return invalid(error, "invalid field framing");
+            switch (item.id) {
+            case 1U:
+                if (seen[0])
+                    return invalid(error, "duplicate ImageReadComplete.mime_type");
+                seen[0] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.mime_type,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 2U:
+                if (seen[1])
+                    return invalid(error, "duplicate ImageReadComplete.detail");
+                seen[1] = true;
+                if (!Codec<std::string>::read(
+                        View{item.payload, item.length},
+                        &value.detail.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.detail.has = true;
+                break;
+            default:
+                break;
+            }
+        }
+        if (!seen[0])
+            return invalid(error, "missing ImageReadComplete.mime_type");
+        *out = std::move(value);
+        return true;
+    }
+};
 template <> struct Codec<wire::ImageReadRequest> {
     using Type = wire::ImageReadRequest;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
@@ -6526,34 +6607,6 @@ template <> struct Codec<wire::ImageReadResponse> {
             return invalid(error, "missing ImageReadResponse.bytes");
         *out = std::move(value);
         return true;
-    }
-    static void write_stream_prefix(
-        std::vector<std::uint8_t>* out,
-        const Type& value,
-        std::uint64_t payload_bytes,
-        std::uint16_t minor
-    ) {
-        (void)out;
-        (void)value;
-        (void)payload_bytes;
-        (void)minor;
-        if (value.detail.has) {
-            field(out, 2U, value.detail.value, minor);
-        }
-        field(out, 3U, value.mime_type, minor);
-        write_uvarint(out, 4U);
-        write_uvarint(out, payload_bytes);
-    }
-    static void write_stream_suffix(
-        std::vector<std::uint8_t>* out,
-        const Type& value,
-        std::uint64_t payload_bytes,
-        std::uint16_t minor
-    ) {
-        (void)out;
-        (void)value;
-        (void)payload_bytes;
-        (void)minor;
     }
 };
 inline OwnedBytes encode_owned(wire::ImageReadResponse&& value, std::uint16_t minor) {
