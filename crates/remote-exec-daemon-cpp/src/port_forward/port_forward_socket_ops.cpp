@@ -4,72 +4,10 @@
 #include <sstream>
 #include <vector>
 
-#ifdef _WIN32
-#include "platform/win32_socket_compat.h"
-#else
-#include <arpa/inet.h>
-#include <cerrno>
-#include <netdb.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/types.h>
-#include <unistd.h>
-#endif
-
 #include "port_forward/port_forward_endpoint.h"
 #include "port_forward/port_forward_error.h"
-#ifndef _WIN32
-#include "platform/posix_fd.h"
-#endif
 
 namespace {
-
-std::string system_error_name(int error) {
-#ifdef _WIN32
-    switch (error) {
-    case WSAEADDRINUSE:
-        return "address_in_use";
-    case WSAEACCES:
-        return "permission_denied";
-    case WSAEADDRNOTAVAIL:
-        return "address_not_available";
-    case WSAECONNREFUSED:
-        return "connection_refused";
-    case WSAECONNRESET:
-        return "connection_reset";
-    case WSAETIMEDOUT:
-        return "timed_out";
-    case WSAENETUNREACH:
-        return "network_unreachable";
-    case WSAEHOSTUNREACH:
-        return "host_unreachable";
-    default:
-        return "other";
-    }
-#else
-    switch (error) {
-    case EADDRINUSE:
-        return "address_in_use";
-    case EACCES:
-    case EPERM:
-        return "permission_denied";
-    case EADDRNOTAVAIL:
-        return "address_not_available";
-    case ECONNREFUSED:
-        return "connection_refused";
-    case ECONNRESET:
-        return "connection_reset";
-    case ETIMEDOUT:
-        return "timed_out";
-    case ENETUNREACH:
-        return "network_unreachable";
-    case EHOSTUNREACH:
-        return "host_unreachable";
-    default:
-        return "other";
-    }
-#endif
-}
 
 remote_exec::wire::Optional<remote_exec::wire::SystemContext> system_error_context(
     const std::string& endpoint,
@@ -91,7 +29,7 @@ remote_exec::wire::Optional<remote_exec::wire::SystemContext> system_error_conte
 
 PortForwardError bind_error(const std::string& endpoint, const std::string& operation) {
     const int error_code = last_socket_error();
-    const std::string name = system_error_name(error_code);
+    const std::string name = socket_error_kind(error_code);
     const auto system = system_error_context(endpoint, name, error_code);
     const std::string code = name == "address_in_use" ? "port_in_use" : "port_bind_failed";
     return PortForwardError(code, socket_error_message(operation, error_code), system);
@@ -105,7 +43,7 @@ PortForwardError connect_error(
     return PortForwardError(
         "port_connect_failed",
         socket_error_message(operation, error_code),
-        system_error_context(endpoint, system_error_name(error_code), error_code)
+        system_error_context(endpoint, socket_error_kind(error_code), error_code)
     );
 }
 
@@ -114,7 +52,7 @@ PortForwardError local_socket_error(const std::string& operation) {
     return PortForwardError(
         "port_bind_failed",
         socket_error_message(operation, error_code),
-        system_error_context("", system_error_name(error_code), error_code)
+        system_error_context("", socket_error_kind(error_code), error_code)
     );
 }
 
@@ -198,16 +136,10 @@ std::vector<SocketAddress> resolve_endpoint(
 } // namespace
 
 void set_socket_nonblocking(SOCKET socket, bool enabled) {
-#ifdef _WIN32
-    u_long mode = enabled ? 1UL : 0UL;
-    if (ioctlsocket(socket, FIONBIO, &mode) != 0) {
-        throw connect_error("", "ioctlsocket", last_socket_error());
+    if (!socket_set_nonblocking(socket, enabled)) {
+        const int error = last_socket_error();
+        throw connect_error("", socket_nonblocking_operation(), error);
     }
-#else
-    if (!posix_fd::set_nonblocking(socket, enabled)) {
-        throw connect_error("", "fcntl", last_socket_error());
-    }
-#endif
 }
 
 namespace {
@@ -240,12 +172,7 @@ bool tcp_connect_with_timeout(
     }
 
     if (!wait_for_connect(socket, timeout_ms, endpoint)) {
-#ifdef _WIN32
-        const int timeout_error = WSAETIMEDOUT;
-#else
-        const int timeout_error = ETIMEDOUT;
-#endif
-        throw connect_error(endpoint, "TCP connect", timeout_error);
+        throw connect_error(endpoint, "TCP connect", socket_timeout_error());
     }
 
     int socket_error = 0;
@@ -253,11 +180,7 @@ bool tcp_connect_with_timeout(
         throw connect_error(endpoint, "getsockopt(TCP connect)", last_socket_error());
     }
     if (socket_error != 0) {
-#ifdef _WIN32
-        WSASetLastError(socket_error);
-#else
-        errno = socket_error;
-#endif
+        set_last_socket_error(socket_error);
         return false;
     }
     set_socket_nonblocking(socket, false);
@@ -335,7 +258,7 @@ SOCKET bind_port_forward_socket(const std::string& endpoint, const std::string& 
         throw PortForwardError(
             "port_bind_failed",
             message,
-            system_error_context(endpoint, system_error_name(error_code), error_code)
+            system_error_context(endpoint, socket_error_kind(error_code), error_code)
         );
     }
 

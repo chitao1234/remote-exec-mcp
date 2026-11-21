@@ -308,8 +308,43 @@ bool socket_set_nonblocking(SOCKET socket, bool enabled) {
     return ioctlsocket(socket, FIONBIO, &mode) == 0;
 }
 
+const char* socket_nonblocking_operation() {
+    return "ioctlsocket";
+}
+
 int last_socket_error() {
     return WSAGetLastError();
+}
+
+void set_last_socket_error(int error) {
+    WSASetLastError(error);
+}
+
+int socket_timeout_error() {
+    return WSAETIMEDOUT;
+}
+
+const char* socket_error_kind(int error) {
+    switch (error) {
+    case WSAEADDRINUSE:
+        return "address_in_use";
+    case WSAEACCES:
+        return "permission_denied";
+    case WSAEADDRNOTAVAIL:
+        return "address_not_available";
+    case WSAECONNREFUSED:
+        return "connection_refused";
+    case WSAECONNRESET:
+        return "connection_reset";
+    case WSAETIMEDOUT:
+        return "timed_out";
+    case WSAENETUNREACH:
+        return "network_unreachable";
+    case WSAEHOSTUNREACH:
+        return "host_unreachable";
+    default:
+        return "other";
+    }
 }
 
 std::string socket_error_message(const std::string& operation) {

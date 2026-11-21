@@ -130,8 +130,44 @@ bool socket_set_nonblocking(SOCKET socket, bool enabled) {
     return posix_fd::set_nonblocking(socket, enabled);
 }
 
+const char* socket_nonblocking_operation() {
+    return "fcntl";
+}
+
 int last_socket_error() {
     return errno;
+}
+
+void set_last_socket_error(int error) {
+    errno = error;
+}
+
+int socket_timeout_error() {
+    return ETIMEDOUT;
+}
+
+const char* socket_error_kind(int error) {
+    switch (error) {
+    case EADDRINUSE:
+        return "address_in_use";
+    case EACCES:
+    case EPERM:
+        return "permission_denied";
+    case EADDRNOTAVAIL:
+        return "address_not_available";
+    case ECONNREFUSED:
+        return "connection_refused";
+    case ECONNRESET:
+        return "connection_reset";
+    case ETIMEDOUT:
+        return "timed_out";
+    case ENETUNREACH:
+        return "network_unreachable";
+    case EHOSTUNREACH:
+        return "host_unreachable";
+    default:
+        return "other";
+    }
 }
 
 std::string socket_error_message(const std::string& operation) {
