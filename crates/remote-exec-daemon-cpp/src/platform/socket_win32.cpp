@@ -364,10 +364,6 @@ bool peer_disconnected_send_error(int error) {
     return error == WSAECONNABORTED || error == WSAECONNRESET || error == WSAESHUTDOWN;
 }
 
-bool receive_timeout_error(int error) {
-    return error == WSAETIMEDOUT || error == WSAEWOULDBLOCK;
-}
-
 bool udp_peer_unreachable_receive_error(int error) {
     return error == WSAECONNRESET;
 }
@@ -456,25 +452,6 @@ std::string numeric_socket_address(const sockaddr* address, socklen_t address_le
     }
     return std::string(host) + ":" + std::string(service);
 #endif
-}
-
-int wait_socket_readable_or_wakeup(SOCKET socket, SOCKET wakeup_fd, unsigned long timeout_ms) {
-    fd_set readfds;
-    FD_ZERO(&readfds);
-    FD_SET(socket, &readfds);
-    FD_SET(wakeup_fd, &readfds);
-
-    timeval timeout;
-    timeout.tv_sec = static_cast<long>(timeout_ms / 1000UL);
-    timeout.tv_usec = static_cast<long>((timeout_ms % 1000UL) * 1000UL);
-    const int ready = select(0, &readfds, nullptr, nullptr, &timeout);
-    if (ready <= 0) {
-        return ready;
-    }
-    if (FD_ISSET(wakeup_fd, &readfds)) {
-        return -1;
-    }
-    return ready;
 }
 
 int wait_socket_readable(SOCKET socket, unsigned long timeout_ms) {

@@ -196,22 +196,6 @@ bool set_path_mode(const std::string& path, unsigned int mode) {
            == 0;
 }
 
-bool add_executable_bits(FILE* file) {
-    if (file == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
-    const int fd = fileno(file);
-    if (fd < 0) {
-        return false;
-    }
-    struct stat st;
-    if (posix_eintr::retry<int>([&]() { return fstat(fd, &st); }) != 0) {
-        return false;
-    }
-    return posix_eintr::retry<int>([&]() { return fchmod(fd, st.st_mode | 0111); }) == 0;
-}
-
 bool read_symlink_target(const std::string& path, std::string* target) {
     if (target == nullptr) {
         errno = EINVAL;

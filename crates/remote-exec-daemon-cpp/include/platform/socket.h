@@ -71,7 +71,6 @@ int socket_timeout_error();
 const char* socket_error_kind(int error);
 bool would_block_error(int error);
 bool peer_disconnected_send_error(int error);
-bool receive_timeout_error(int error);
 bool udp_peer_unreachable_receive_error(int error);
 // Forwarding waits synchronously for a pending connect. The reactor instead
 // registers writability interest for the errors its nonblocking connect reports.
@@ -116,7 +115,6 @@ SOCKET accept_socket_cloexec(SOCKET listener, sockaddr* peer_address, socklen_t*
 void set_socket_timeout_ms(SOCKET socket, unsigned long timeout_ms);
 bool socket_set_nonblocking(SOCKET socket, bool enabled);
 const char* socket_nonblocking_operation();
-int wait_socket_readable_or_wakeup(SOCKET socket, SOCKET wakeup_fd, unsigned long timeout_ms);
 int wait_socket_readable(SOCKET socket, unsigned long timeout_ms);
 int wait_socket_writable(SOCKET socket, unsigned long timeout_ms);
 int socket_error_option(SOCKET socket, int* socket_error);

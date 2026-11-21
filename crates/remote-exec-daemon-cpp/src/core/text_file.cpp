@@ -356,10 +356,6 @@ TextFile TextFile::from_bytes(std::string bytes, bool allow_autodetect) {
     return candidate;
 }
 
-std::string TextFile::encode(const std::string& text) const {
-    return encode_text(encoding_, text);
-}
-
 void decode_text_block(
     const DetectedTextEncoding& encoding,
     const char* bytes,

@@ -145,9 +145,7 @@ POSIX_PROCESS_SESSION_SRCS = \
 	$(PROCESS_ENVIRONMENT_SRCS) \
 	$(POSIX_CHILD_REAPER_SRCS)
 
-RUNTIME_SRCS = \
-	$(SOURCE_PREFIX)src/runtime/server.cpp \
-	$(SOURCE_PREFIX)src/runtime/daemon_thread.cpp
+RUNTIME_SRCS = $(SOURCE_PREFIX)src/runtime/server.cpp
 
 PLATFORM_SRCS = $(SOURCE_PREFIX)src/platform/platform.cpp
 
@@ -185,8 +183,6 @@ MUX_SRCS = \
 	$(SOURCE_PREFIX)src/mux/mux_transcript.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_transfer.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_service.cpp
-
-BASE64_SRCS = $(SOURCE_PREFIX)src/codec/base64_codec.cpp
 
 PATH_UTILS_COMMON_SRCS = $(SOURCE_PREFIX)src/platform/path_utils.cpp
 PATH_UTILS_POSIX_SRCS = \
@@ -248,7 +244,6 @@ BASE_COMMON_SRCS_NO_MAIN = \
 	$(ROUTE_SRCS) \
 	$(PORT_FORWARD_SRCS) \
 	$(MUX_SRCS) \
-	$(BASE64_SRCS) \
 	$(TRANSFER_SRCS) \
 	$(TRANSFER_STREAM_SRCS) \
 	$(POLICY_SRCS) \

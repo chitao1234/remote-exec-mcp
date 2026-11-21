@@ -409,15 +409,6 @@ bool set_path_mode(const std::string& path, unsigned int mode) {
 #endif
 }
 
-bool add_executable_bits(FILE* file) {
-    if (file == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
-    (void)file;
-    return true;
-}
-
 bool read_symlink_target(const std::string& path, std::string* target) {
     if (target == nullptr) {
         errno = EINVAL;

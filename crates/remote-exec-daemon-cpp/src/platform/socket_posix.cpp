@@ -199,10 +199,6 @@ bool peer_disconnected_send_error(int error) {
     return error == EPIPE || error == ECONNRESET || error == ENOTCONN;
 }
 
-bool receive_timeout_error(int error) {
-    return error == EAGAIN || error == EWOULDBLOCK;
-}
-
 bool udp_peer_unreachable_receive_error(int error) {
     return error == ECONNREFUSED;
 }
@@ -300,27 +296,6 @@ std::string numeric_socket_address(const sockaddr* address, socklen_t address_le
         return "[" + std::string(host) + "]:" + std::string(service);
     }
     return std::string(host) + ":" + std::string(service);
-}
-
-int wait_socket_readable_or_wakeup(SOCKET socket, SOCKET wakeup_fd, unsigned long timeout_ms) {
-    struct pollfd fds[2];
-    fds[0].fd = socket;
-    fds[0].events = POLLIN;
-    fds[0].revents = 0;
-    fds[1].fd = wakeup_fd;
-    fds[1].events = POLLIN;
-    fds[1].revents = 0;
-
-    const int ready = posix_eintr::poll_for_ms(fds, 2, timeout_ms);
-    if (ready > 0) {
-        if (fds[1].revents & (POLLIN | POLLHUP | POLLNVAL | POLLERR)) {
-            return -1;
-        }
-        if (fds[0].revents & (POLLNVAL | POLLERR)) {
-            return -1;
-        }
-    }
-    return ready;
 }
 
 int wait_socket_readable(SOCKET socket, unsigned long timeout_ms) {
