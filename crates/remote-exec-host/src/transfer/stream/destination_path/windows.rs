@@ -1,0 +1,65 @@
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Default)]
+pub(super) struct EntryNames;
+
+impl EntryNames {
+    pub(super) fn existing_name(
+        &mut self,
+        path: &Path,
+        _metadata: &fs::Metadata,
+        _metadata_limit: u64,
+    ) -> io::Result<OsString> {
+        windows_entry_name(path)
+    }
+
+    pub(super) fn remember(&mut self, _path: &Path) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn same_entry(left: &Path, right: &Path) -> bool {
+    left == right
+}
+
+pub(super) fn resolve_spelling(path: &mut PathBuf) -> io::Result<()> {
+    if path.file_name().is_some() && fs::symlink_metadata(&*path).is_ok() {
+        let name = windows_entry_name(path)?;
+        path.set_file_name(name);
+    }
+    Ok(())
+}
+
+fn windows_entry_name(path: &Path) -> io::Result<OsString> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{FindClose, FindFirstFileW, WIN32_FIND_DATAW};
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if path
+        .file_name()
+        .is_some_and(|name| name.encode_wide().any(|c| c == 42 || c == 63))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "destination name contains a wildcard",
+        ));
+    }
+    wide.push(0);
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut data) };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        FindClose(handle);
+    }
+    let end = data
+        .cFileName
+        .iter()
+        .position(|c| *c == 0)
+        .unwrap_or(data.cFileName.len());
+    Ok(OsString::from_wide(&data.cFileName[..end]))
+}
