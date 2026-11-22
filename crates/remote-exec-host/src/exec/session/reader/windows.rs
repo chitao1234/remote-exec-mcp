@@ -340,6 +340,28 @@ mod tests {
     use std::time::Duration;
 
     #[tokio::test]
+    async fn output_pipe_preserves_the_last_bytes_before_writer_eof() {
+        let (mut reader, mut writer, _cancel) = output_pipe().unwrap();
+        writer.write_all(b"last").unwrap();
+        drop(writer);
+        let mut bytes = [0; 8];
+        let count = tokio::time::timeout(Duration::from_secs(3), reader.read(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes[..count], b"last");
+        for _ in 0..2 {
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(3), reader.read(&mut bytes))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn cancellation_joins_a_blocked_read_without_writer_eof() {
         let (mut reader, mut writer, cancel) = output_pipe().unwrap();
         writer.write_all(b"ready").unwrap();

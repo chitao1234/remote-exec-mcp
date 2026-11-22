@@ -71,7 +71,7 @@ pub(crate) struct StubDaemonState {
     pub(super) exec_start_warnings: Arc<Mutex<Vec<ExecWarning>>>,
     pub(super) exec_start_calls: Arc<Mutex<usize>>,
     pub(super) target_info_calls: Arc<Mutex<usize>>,
-    pub(super) last_exec_write_request: Arc<Mutex<Option<ExecWriteRequest>>>,
+    pub(crate) last_exec_write_request: Arc<Mutex<Option<ExecWriteRequest>>>,
     pub(super) last_patch_request: Arc<Mutex<Option<PatchApplyRequest>>>,
     pub(super) last_file_read_request: Arc<Mutex<Option<remote_exec_proto::rpc::FileReadRequest>>>,
     pub(super) last_file_write_request:

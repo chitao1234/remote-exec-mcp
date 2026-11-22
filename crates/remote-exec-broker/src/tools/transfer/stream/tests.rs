@@ -481,6 +481,52 @@ async fn source_completion_body_is_validated_before_forwarding() {
 }
 
 #[tokio::test]
+async fn malformed_source_entries_abort_the_relay_and_keep_the_destination_snapshot() {
+    for kind in [
+        MessageKind::RootStart,
+        MessageKind::EntryStart,
+        MessageKind::EntryEnd,
+    ] {
+        let (source, mut source_peer) = pair(64);
+        let (destination, mut destination_peer) = pair(64);
+        let task = tokio::spawn(async move {
+            relay(
+                source,
+                destination,
+                &accept(),
+                CancellationToken::new(),
+                Duration::from_secs(2),
+            )
+            .await
+        });
+        assert_eq!(
+            read_frame(&mut source_peer).await.unwrap().0,
+            MessageKind::TransferAccept
+        );
+        write_frame(&mut source_peer, kind, &[0xff]).await.unwrap();
+        let (reply, body) =
+            tokio::time::timeout(Duration::from_secs(2), read_frame(&mut destination_peer))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(reply, MessageKind::Error, "{kind:?}");
+        let cause = decode_wire_error(&body, 0).unwrap();
+        assert_eq!(cause.code.as_str(), "bad_request");
+        assert!(
+            cause.message.contains("invalid transfer source message"),
+            "{cause}"
+        );
+        let snapshot = TransferComplete {
+            destination_state: DestinationState::Partial,
+            ..complete()
+        };
+        let expected = remote_exec_proto::transfer::with_partial(cause, &snapshot);
+        write_error(&mut destination_peer, &expected).await.unwrap();
+        assert_eq!(result(task).await.unwrap_err(), expected);
+    }
+}
+
+#[tokio::test]
 async fn setup_deadline_drops_only_that_stream_and_later_transfer_recovers() {
     let (link, _handle, mut inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
     let open = ExportOpen {

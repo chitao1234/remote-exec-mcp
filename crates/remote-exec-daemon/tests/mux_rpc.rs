@@ -408,6 +408,99 @@ async fn streamed_write_reset_or_short_fin_never_publishes_success_and_recovers(
 }
 
 #[tokio::test]
+async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry() {
+    use std::time::Duration;
+
+    use remote_exec_mux::{RpcError, write_frame};
+    use remote_exec_proto::rpc::{FileWriteRequest, FileWriteResponse};
+    use remote_exec_proto::wire_contract::FileWriteStart;
+    use tokio::io::AsyncWriteExt;
+
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let path = "prefix.txt";
+    let mut truncated =
+        remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"tail").unwrap();
+    truncated.pop();
+    for (frame, code, message) in [
+        (
+            remote_exec_proto::envelope::encode_frame(MessageKind::EntryEnd, &[]).unwrap(),
+            "bad_request",
+            "unexpected file write frame",
+        ),
+        (
+            remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"too much").unwrap(),
+            "bad_request",
+            "exceeds its input limit",
+        ),
+        (
+            remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"tail!").unwrap(),
+            "bad_request",
+            "exceeds its declared input length",
+        ),
+        (
+            remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"\xff").unwrap(),
+            "file_write_failed",
+            "unable to encode updated text",
+        ),
+        (truncated, "file_write_failed", "truncated"),
+    ] {
+        let mut stream = mux
+            .write_request(
+                MessageKind::FileWriteStart,
+                &FileWriteStart {
+                    path: path.into(),
+                    content_bytes: 6,
+                    max_bytes: 64,
+                },
+            )
+            .await;
+        write_frame(&mut stream, MessageKind::RawData, b"ab")
+            .await
+            .unwrap();
+        stream.write_all(&frame).await.unwrap();
+        stream.shutdown().await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_response_json::<FileWriteResponse>(&mut stream, MessageKind::FileWriteStart),
+        )
+        .await
+        .expect("rejected file write must finish");
+        let Err(RpcError::Remote(error)) = result else {
+            panic!("expected a typed file write rejection: {result:?}");
+        };
+        assert_eq!(error.code.as_str(), code);
+        assert_eq!(error.operation.as_deref(), Some("file_write"));
+        assert!(error.message.contains(message), "{error}");
+        assert_eq!(std::fs::read(fixture.workdir.join(path)).unwrap(), b"ab");
+
+        let mut retry = mux
+            .write_request(
+                MessageKind::FileWriteStart,
+                &FileWriteRequest {
+                    path: path.into(),
+                    content: "recovered\n".into(),
+                    max_bytes: 64,
+                },
+            )
+            .await;
+        let recovered: FileWriteResponse = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_response_json(&mut retry, MessageKind::FileWriteStart),
+        )
+        .await
+        .expect("a subsequent write must complete on the same connection")
+        .unwrap();
+        assert!(!recovered.created);
+        assert_eq!(recovered.line_count, 1);
+        assert_eq!(
+            std::fs::read(fixture.workdir.join(path)).unwrap(),
+            b"recovered\n"
+        );
+    }
+}
+
+#[tokio::test]
 async fn streamed_write_retains_unicode_decoder_state_between_data_messages() {
     use remote_exec_proto::rpc::FileWriteResponse;
     use remote_exec_proto::wire_contract::FileWriteStart;

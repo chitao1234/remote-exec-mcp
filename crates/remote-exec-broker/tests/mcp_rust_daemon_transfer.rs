@@ -118,6 +118,86 @@ async fn transfer_files_streams_directory_between_rust_daemons() {
     cluster.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_applies_rust_daemon_root_symlink_modes_and_reports_skipped_children() {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::symlink;
+    use support::shared::transfer::exact_transfer;
+
+    let cluster = spawn_mux_cluster().await;
+    let source = cluster.daemon_a.workdir.join("source");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::write(source.join("target"), b"payload").unwrap();
+    let link = source.join("link");
+    symlink("target", &link).unwrap();
+
+    for mode in ["preserve", "follow", "skip"] {
+        let destination = cluster.daemon_b.workdir.join(mode);
+        let mut input = exact_transfer(
+            cluster.daemon_a.target.as_str(),
+            &link,
+            cluster.daemon_b.target.as_str(),
+            &destination,
+            "merge",
+            false,
+        );
+        input["symlink_mode"] = mode.into();
+        let result = cluster.broker.raw_call_tool("transfer_files", input).await;
+        if mode == "skip" {
+            assert!(result.is_error, "{}", result.text_output());
+            assert_eq!(
+                result.structured_content["error"]["code"],
+                "transfer_source_unsupported"
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(destination).unwrap_err().kind(),
+                ErrorKind::NotFound
+            );
+        } else {
+            assert!(!result.is_error, "{}", result.text_output());
+            assert_eq!(result.structured_content["files_copied"], 1);
+            if mode == "preserve" {
+                assert_eq!(
+                    std::fs::read_link(destination).unwrap(),
+                    std::path::Path::new("target")
+                );
+            } else {
+                assert!(std::fs::symlink_metadata(&destination).unwrap().is_file());
+                assert_eq!(std::fs::read(destination).unwrap(), b"payload");
+            }
+        }
+    }
+
+    let destination = cluster.daemon_b.workdir.join("tree");
+    let mut input = exact_transfer(
+        cluster.daemon_a.target.as_str(),
+        &source,
+        cluster.daemon_b.target.as_str(),
+        &destination,
+        "merge",
+        false,
+    );
+    input["symlink_mode"] = "skip".into();
+    let result = cluster.broker.call_tool("transfer_files", input).await;
+    assert_eq!(result.structured_content["files_copied"], 1);
+    assert_eq!(
+        std::fs::read(destination.join("target")).unwrap(),
+        b"payload"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(destination.join("link"))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+    let warnings = result.structured_content["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0]["code"], "transfer_skipped_symlink");
+    assert!(warnings[0]["message"].as_str().unwrap().contains("link"));
+    cluster.shutdown().await;
+}
+
 #[tokio::test]
 async fn transfer_files_places_multiple_remote_sources_into_destination_directory() {
     let cluster = spawn_mux_cluster().await;

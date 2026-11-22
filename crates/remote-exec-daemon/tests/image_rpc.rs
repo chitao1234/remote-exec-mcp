@@ -234,6 +234,52 @@ async fn image_conversion_has_a_separate_source_byte_budget() {
 }
 
 #[tokio::test]
+async fn image_conversion_reports_a_png_that_exceeds_the_output_budget() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let (width, height) = (4096u16, 4000u16);
+    // An indexed TGA fits the source budget at one byte per pixel. Its
+    // uncorrelated palette colors expand to three bytes per pixel in PNG.
+    let mut tga = vec![0; 18];
+    tga[1] = 1; // Color map present.
+    tga[2] = 1; // Uncompressed indexed pixels.
+    tga[5..7].copy_from_slice(&256u16.to_le_bytes());
+    tga[7] = 24;
+    tga[12..14].copy_from_slice(&width.to_le_bytes());
+    tga[14..16].copy_from_slice(&height.to_le_bytes());
+    tga[16] = 8;
+    let mut random = 0x93a1_7d2bu32;
+    let mut next_color = || {
+        random ^= random << 13;
+        random ^= random >> 17;
+        random ^= random << 5;
+        random.to_le_bytes()
+    };
+    for _ in 0..256 {
+        tga.extend_from_slice(&next_color()[..3]);
+    }
+    for _ in 0..u32::from(width) * u32::from(height) {
+        tga.push(next_color()[0]);
+    }
+    assert!(tga.len() < 16 * 1024 * 1024);
+    tokio::fs::write(fixture.workdir.join("indexed.tga"), tga)
+        .await
+        .unwrap();
+    let error = fixture
+        .rpc_error(
+            "/v1/image/read",
+            &ImageReadRequest {
+                path: "indexed.tga".into(),
+                workdir: None,
+                detail: None,
+            },
+        )
+        .await;
+    assert_eq!(error.wire_code(), "image_limit_exceeded");
+    assert!(error.message.contains("encoded image"), "{error}");
+    assert!(error.message.contains("20971520"), "{error}");
+}
+
+#[tokio::test]
 async fn image_read_preserves_small_png_jpeg_and_webp_bytes_by_default() {
     assert_passthrough("small", "png", ImageFormat::Png, "image/png", 64, 64).await;
     assert_passthrough("small", "jpg", ImageFormat::Jpeg, "image/jpeg", 64, 64).await;

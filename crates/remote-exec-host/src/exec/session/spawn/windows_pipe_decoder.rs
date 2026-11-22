@@ -370,6 +370,14 @@ mod tests {
     }
 
     #[test]
+    fn windows_pipe_decoder_finishes_a_truncated_utf8_sequence_once() {
+        let mut decoder = WindowsPipeDecoder::with_code_pages(65001, 65001);
+        assert_eq!(decoder.push(b"ok\xe4\xbd"), Some("ok".into()));
+        assert_eq!(decoder.finish(), Some("\u{fffd}".into()));
+        assert_eq!(decoder.finish(), None);
+    }
+
+    #[test]
     fn windows_pipe_decoder_carries_split_utf8_during_utf8_fallback() {
         let mut decoder = WindowsPipeDecoder::with_code_pages(99999, 99998);
 

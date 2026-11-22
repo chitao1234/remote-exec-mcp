@@ -62,6 +62,259 @@ fn file(size: u64) -> EntryStart {
     }
 }
 
+#[tokio::test]
+async fn invalid_import_plans_leave_the_destination_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("missing");
+    let destination = parent.join("target");
+    let existing = temp.path().join("existing");
+    std::fs::write(&existing, b"keep").unwrap();
+    for (case, code, message) in [
+        ("root count", "transfer_limit_exceeded", "root count"),
+        ("name bytes", "transfer_limit_exceeded", "root name"),
+        ("no roots", "bad_request", "no source roots"),
+        ("unexpanded", "bad_request", "must be expanded"),
+        (
+            "compression",
+            "transfer_compression_unsupported",
+            "does not support transfer compression",
+        ),
+        ("exact", "bad_request", "accepts one source root"),
+        (
+            "non-directory",
+            "transfer_destination_unsupported",
+            "must be a directory",
+        ),
+        (
+            "invalid name",
+            "bad_request",
+            "not a valid destination name",
+        ),
+        (
+            "duplicate name",
+            "transfer_destination_exists",
+            "duplicate transfer source root",
+        ),
+        (
+            "missing location",
+            "bad_request",
+            "requires a source root location",
+        ),
+        (
+            "relative location",
+            "bad_request",
+            "source root location must be absolute",
+        ),
+    ] {
+        let mut context = context();
+        let mut open = request(&destination, 2);
+        open.overwrite = TransferOverwrite::Replace;
+        match case {
+            "root count" => context.limits.max_entries = 1,
+            "name bytes" => {
+                context.limits.max_path_bytes = 1;
+                for root in &mut open.roots {
+                    root.name = "é".into();
+                }
+            }
+            "no roots" => open.roots.clear(),
+            "unexpanded" => open.roots[0].kind = RootKind::Multiple,
+            "compression" => {
+                context.supports_compression = false;
+                open.compression = TransferCompression::Zstd;
+            }
+            "exact" => open.mode = TransferMode::Exact,
+            "non-directory" => open.destination = existing.display().to_string(),
+            "invalid name" => open.roots[0].name = "../escape".into(),
+            "duplicate name" => open.roots[1].name = open.roots[0].name.clone(),
+            "missing location" => open.source_endpoint_id = "host-tests/instance".into(),
+            "relative location" => {
+                open.source_endpoint_id = "host-tests/instance".into();
+                open.roots[0].source_path = Some("relative".into());
+            }
+            _ => unreachable!(),
+        }
+        let Err(error) = prepare_import(&context, open).await else {
+            panic!("accepted invalid import plan: {case}");
+        };
+        assert_eq!(error.code.as_str(), code, "{case}");
+        assert!(error.message.contains(message), "{case}: {error}");
+        let snapshot = partial(&error);
+        assert_eq!(
+            snapshot.destination_state,
+            DestinationState::Unchanged,
+            "{case}"
+        );
+        assert_eq!(snapshot.bytes, 0, "{case}");
+        assert!(snapshot.committed_roots.is_empty(), "{case}");
+        assert!(!parent.exists(), "{case}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep", "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hardlinked_destination_roots_are_rejected_during_preparation() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("root-0");
+    let second = temp.path().join("root-1");
+    std::fs::write(&first, b"original").unwrap();
+    std::fs::hard_link(&first, &second).unwrap();
+    let mut open = request(temp.path(), 2);
+    open.overwrite = TransferOverwrite::Replace;
+    let Err(error) = prepare_import(&context(), open).await else {
+        panic!("destination roots that alias each other were accepted");
+    };
+    assert_eq!(error.code.as_str(), "transfer_destination_exists");
+    assert!(error.message.contains("destination roots overlap"));
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert!(partial(&error).committed_roots.is_empty());
+    for path in [first, second] {
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+}
+
+#[tokio::test]
+async fn import_rejects_wrong_root_and_escaping_entries_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let sentinel = temp.path().join("sentinel");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    for (index, message) in [(99, "unknown root"), (0, "does not match the plan")] {
+        let (_, writer) = prepare_import(&context(), request(&destination, 1))
+            .await
+            .unwrap();
+        let error = writer.begin_root(index, "wrong".into()).await.unwrap_err();
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert!(error.message.contains(message), "{error}");
+        assert_eq!(
+            partial(&error).destination_state,
+            DestinationState::Unchanged
+        );
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+    }
+    for path in ["../sentinel".to_string(), sentinel.display().to_string()] {
+        let (accept, writer) = prepare_import(&context(), request(&destination, 1))
+            .await
+            .unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        let error = writer
+            .begin_entry(EntryStart {
+                rel_path: path,
+                ..file(4)
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert_eq!(
+            partial(&error).destination_state,
+            DestinationState::Unchanged
+        );
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+    }
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn import_rejects_entry_boundaries_and_an_oversize_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let mut context = context();
+    context.limits.max_entry_bytes = 3;
+
+    let (accept, writer) = prepare_import(&context, request(&destination, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let error = writer.end_entry().await.unwrap_err();
+    assert_eq!(error.code.as_str(), "bad_request");
+    assert!(error.message.contains("ended without starting"));
+    assert!(!destination.exists());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+
+    let (accept, writer) = prepare_import(&context, request(&destination, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let error = writer.begin_entry(file(4)).await.unwrap_err();
+    assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
+    assert!(!destination.exists());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+
+    let (accept, writer) = prepare_import(&context, request(&destination, 2))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(3)).await.unwrap();
+    writer.write_data(b"ab".to_vec()).await.unwrap();
+    let error = writer
+        .begin_root(1, accept.root_plan[1].clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "bad_request");
+    assert!(error.message.contains("root changed during an open entry"));
+    assert_eq!(partial(&error).bytes, 2);
+    assert!(partial(&error).committed_roots.is_empty());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert_eq!(std::fs::read(destination.join("root-0")).unwrap(), b"ab");
+    assert!(!destination.join("root-1").exists());
+}
+
+#[tokio::test]
+async fn malformed_compressed_pieces_never_publish_unfinished_bytes() {
+    let frame = zstd::bulk::compress(b"data", 3).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    for (overlap, message) in [
+        (false, "continuation has no start"),
+        (true, "overlaps a pending message"),
+    ] {
+        let destination = temp
+            .path()
+            .join(if overlap { "overlap" } else { "continuation" });
+        let mut open = request(&destination, 1);
+        open.compression = TransferCompression::Zstd;
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        writer.begin_entry(file(4)).await.unwrap();
+        if overlap {
+            writer
+                .write_data_piece(frame.clone(), frame.len(), true, false)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::metadata(&destination).unwrap().len(), 0);
+        }
+        let error = writer
+            .write_data_piece(frame.clone(), frame.len(), overlap, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert!(error.message.contains(message), "{error}");
+        assert_eq!(partial(&error).bytes, 0);
+        assert!(partial(&error).committed_roots.is_empty());
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+        assert_eq!(std::fs::read(destination).unwrap(), b"");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn destination_metadata_io_failure_is_not_treated_as_absence() {
@@ -144,6 +397,262 @@ async fn incomplete_file_keeps_actual_bytes_and_the_original_terminal_error() {
     assert_eq!(std::fs::read(destination).unwrap(), b"half");
 }
 
+#[tokio::test]
+async fn invalid_import_sequence_keeps_written_bytes_and_skips_replace_pruning() {
+    #[derive(Debug)]
+    enum Scenario {
+        DataWithoutFile,
+        Duplicate,
+        EntryWhileOpen,
+        EntryForInactiveRoot,
+        FinishWhileOpen,
+    }
+
+    for (scenario, code, message) in [
+        (
+            Scenario::DataWithoutFile,
+            "bad_request",
+            "without a file entry",
+        ),
+        (
+            Scenario::Duplicate,
+            "transfer_destination_exists",
+            "duplicate transfer entry",
+        ),
+        (
+            Scenario::EntryWhileOpen,
+            "bad_request",
+            "entry already open",
+        ),
+        (
+            Scenario::EntryForInactiveRoot,
+            "bad_request",
+            "entry referenced an unknown root",
+        ),
+        (
+            Scenario::FinishWhileOpen,
+            "bad_request",
+            "during an open entry",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let stale = destination.join("stale");
+        std::fs::write(&stale, b"keep").unwrap();
+        let mut open = request(
+            &destination,
+            if matches!(scenario, Scenario::EntryForInactiveRoot) {
+                2
+            } else {
+                1
+            },
+        );
+        open.overwrite = TransferOverwrite::Replace;
+        open.roots[0].kind = RootKind::Directory;
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        let mut entry = file(8);
+        entry.rel_path = "payload".into();
+        let (error, bytes, files) = match scenario {
+            Scenario::DataWithoutFile => (
+                writer.write_data(b"stray".to_vec()).await.unwrap_err(),
+                b"".as_slice(),
+                0,
+            ),
+            Scenario::Duplicate => {
+                writer.begin_entry(entry.clone()).await.unwrap();
+                writer.write_data(b"complete".to_vec()).await.unwrap();
+                writer.end_entry().await.unwrap();
+                (
+                    writer.begin_entry(entry).await.unwrap_err(),
+                    b"complete".as_slice(),
+                    1,
+                )
+            }
+            Scenario::EntryForInactiveRoot => {
+                entry.root_index = 1;
+                (
+                    writer.begin_entry(entry).await.unwrap_err(),
+                    b"".as_slice(),
+                    0,
+                )
+            }
+            Scenario::EntryWhileOpen | Scenario::FinishWhileOpen => {
+                writer.begin_entry(entry.clone()).await.unwrap();
+                writer.write_data(b"half".to_vec()).await.unwrap();
+                let error = if matches!(scenario, Scenario::EntryWhileOpen) {
+                    entry.rel_path = "unexpected".into();
+                    writer.begin_entry(entry).await.unwrap_err()
+                } else {
+                    writer.finish().await.unwrap_err()
+                };
+                (error, b"half".as_slice(), 0)
+            }
+        };
+        let snapshot = partial(&error);
+        assert_eq!(error.code.as_str(), code, "{scenario:?}");
+        assert!(error.message.contains(message), "{scenario:?}: {error}");
+        assert_eq!(snapshot.bytes, bytes.len() as u64);
+        assert_eq!(snapshot.files, files);
+        assert!(snapshot.committed_roots.is_empty());
+        let payload = destination.join("payload");
+        if bytes.is_empty() {
+            assert_eq!(snapshot.destination_state, DestinationState::Unchanged);
+            assert!(!payload.exists());
+        } else {
+            assert_eq!(snapshot.destination_state, DestinationState::Partial);
+            assert_eq!(std::fs::read(payload).unwrap(), bytes);
+        }
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+        assert_eq!(std::fs::read(stale).unwrap(), b"keep");
+        assert!(!destination.join("unexpected").exists());
+    }
+}
+
+#[tokio::test]
+async fn missing_symlink_target_is_rejected_before_replacing_an_existing_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("existing");
+    std::fs::write(&destination, b"keep").unwrap();
+    let mut open = request(&destination, 1);
+    open.overwrite = TransferOverwrite::Replace;
+    open.roots[0].kind = RootKind::Symlink;
+    let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let mut entry = file(0);
+    entry.kind = EntryKind::Symlink;
+    let error = writer.begin_entry(entry).await.unwrap_err();
+    assert_eq!(error.code.as_str(), "bad_request");
+    assert!(error.message.contains("symlink entry is missing a target"));
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert_eq!(partial(&error).bytes, 0);
+    assert!(partial(&error).committed_roots.is_empty());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert_eq!(std::fs::read(destination).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn plain_archive_budget_counts_across_roots_and_preserves_earlier_commits() {
+    for budget in [3, 4] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        let first = destination.join("root-0");
+        let second = destination.join("root-1");
+        let mut context = context();
+        context.limits.max_archive_bytes = budget;
+        context.limits.max_entry_bytes = 2;
+        let (accept, writer) = prepare_import(&context, request(&destination, 2))
+            .await
+            .unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        writer.begin_entry(file(2)).await.unwrap();
+        writer.write_data(b"ab".to_vec()).await.unwrap();
+        writer.end_entry().await.unwrap();
+        writer
+            .begin_root(1, accept.root_plan[1].clone())
+            .await
+            .unwrap();
+        writer
+            .begin_entry(EntryStart {
+                root_index: 1,
+                ..file(2)
+            })
+            .await
+            .unwrap();
+        let result = writer.write_data(b"cd".to_vec()).await;
+        assert_eq!(std::fs::read(&first).unwrap(), b"ab");
+        if budget == 4 {
+            result.unwrap();
+            writer.end_entry().await.unwrap();
+            let summary = writer.finish().await.unwrap();
+            assert_eq!(summary.bytes, 4);
+            assert_eq!(
+                summary.committed_roots,
+                [first.display().to_string(), second.display().to_string()]
+            );
+            assert_eq!(std::fs::read(second).unwrap(), b"cd");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
+            assert!(error.message.contains("max_archive_bytes"));
+            assert_eq!(partial(&error).bytes, 2);
+            assert_eq!(partial(&error).files, 1);
+            assert_eq!(partial(&error).destination_state, DestinationState::Partial);
+            assert_eq!(
+                partial(&error).committed_roots,
+                [first.display().to_string()]
+            );
+            assert_eq!(writer.completed().await.unwrap_err(), error);
+            assert_eq!(std::fs::read(second).unwrap(), b"");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn destination_name_scan_obeys_the_metadata_budget_before_overwriting() {
+    for budget in [2, 3] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let existing = destination.join("existing");
+        std::fs::write(&existing, b"old").unwrap();
+        for name in ["sibling-a", "sibling-b"] {
+            std::fs::write(destination.join(name), b"keep").unwrap();
+        }
+        let mut context = context();
+        context.limits.max_entries = budget;
+        let mut open = request(&destination, 1);
+        open.roots[0].kind = RootKind::Directory;
+        let (accept, writer) = prepare_import(&context, open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        let result = writer
+            .begin_entry(EntryStart {
+                rel_path: "existing".into(),
+                ..file(3)
+            })
+            .await;
+        if budget == 3 {
+            result.unwrap();
+            writer.write_data(b"new".to_vec()).await.unwrap();
+            writer.end_entry().await.unwrap();
+            assert_eq!(writer.finish().await.unwrap().files, 1);
+            assert_eq!(std::fs::read(existing).unwrap(), b"new");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
+            assert!(error.message.contains("destination name metadata"));
+            assert_eq!(
+                partial(&error).destination_state,
+                DestinationState::Unchanged
+            );
+            assert_eq!(partial(&error).bytes, 0);
+            assert!(partial(&error).committed_roots.is_empty());
+            assert_eq!(writer.completed().await.unwrap_err(), error);
+            assert_eq!(std::fs::read(existing).unwrap(), b"old");
+        }
+        for name in ["sibling-a", "sibling-b"] {
+            assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"keep");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn destination_write_failure_never_commits_a_file_or_publishes_success() {
@@ -214,6 +723,134 @@ async fn cancellation_owns_worker_exit_and_prevents_later_entry_creation() {
         DestinationState::Unchanged
     );
     assert!(!destination.parent().unwrap().exists());
+}
+
+#[tokio::test]
+async fn cancelled_import_reports_the_written_prefix_and_can_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let open = request(&destination, 1);
+    let (accept, writer) = prepare_import(&context(), open.clone()).await.unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(6)).await.unwrap();
+    writer.write_data(b"pre".to_vec()).await.unwrap();
+    writer.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), writer.completed())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "transfer_failed");
+    assert!(error.message.contains("cancelled"));
+    assert_eq!(partial(&error).destination_state, DestinationState::Partial);
+    assert_eq!(partial(&error).bytes, 3);
+    assert!(partial(&error).committed_roots.is_empty());
+    assert_eq!(std::fs::read(&destination).unwrap(), b"pre");
+
+    let (accept, retry) = prepare_import(&context(), open).await.unwrap();
+    retry
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    retry.begin_entry(file(4)).await.unwrap();
+    retry.write_data(b"done".to_vec()).await.unwrap();
+    retry.end_entry().await.unwrap();
+    assert_eq!(retry.finish().await.unwrap().committed_roots.len(), 1);
+    assert_eq!(std::fs::read(destination).unwrap(), b"done");
+}
+
+#[tokio::test]
+#[cfg(windows)]
+async fn windows_import_rejects_device_and_aliased_names_without_overwriting() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    let existing = destination.join("MixedCase.txt");
+    std::fs::write(&existing, b"sentinel").unwrap();
+    for name in ["NUL.txt", "COM1.bin", "bad.", "bad "] {
+        let mut open = request(&destination, 2);
+        open.roots[0].name = name.into();
+        let Err(error) = prepare_import(&context(), open).await else {
+            panic!("Windows accepted the destination name {name:?}");
+        };
+        assert_eq!(error.code.as_str(), "transfer_destination_unsupported");
+        assert_eq!(
+            partial(&error).destination_state,
+            DestinationState::Unchanged
+        );
+    }
+    let mut open = request(&destination, 2);
+    open.roots[0].name = "MixedCase.txt".into();
+    open.roots[1].name = "mixedcase.TXT".into();
+    let Err(error) = prepare_import(&context(), open).await else {
+        panic!("Windows accepted two roots for the same entry");
+    };
+    assert_eq!(error.code.as_str(), "transfer_destination_exists");
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert_eq!(std::fs::read(existing).unwrap(), b"sentinel");
+    assert_eq!(std::fs::read_dir(destination).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn transfer_sandbox_denies_destination_roots_and_source_entries() {
+    use remote_exec_host::sandbox::compile_filesystem_sandbox;
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::sandbox::FilesystemSandbox;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("tree");
+    std::fs::create_dir(&parent).unwrap();
+    let denied = parent.join("denied");
+    std::fs::write(&denied, b"sentinel").unwrap();
+    let mut sandbox = FilesystemSandbox::default();
+    sandbox.read.deny.push(denied.display().to_string());
+    sandbox.write.deny.push(denied.display().to_string());
+    let mut context = context();
+    context.sandbox = Some(compile_filesystem_sandbox(&sandbox).unwrap());
+
+    let mut open = request(&denied, 1);
+    open.overwrite = TransferOverwrite::Replace;
+    let Err(error) = prepare_import(&context, open).await else {
+        panic!("sandbox allowed import over the sentinel");
+    };
+    assert_eq!(error.code.as_str(), "sandbox_denied");
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert_eq!(std::fs::read(&denied).unwrap(), b"sentinel");
+
+    let prepare = |path: &std::path::Path| {
+        prepare_export(
+            &context,
+            vec![path.display().to_string()],
+            TransferSymlinkMode::Preserve,
+            Vec::new(),
+        )
+    };
+    let Err(error) = prepare(&denied).await else {
+        panic!("sandbox allowed a denied source root");
+    };
+    assert_eq!(error.code(), RpcErrorCode::SandboxDenied);
+    let prepared = prepare(&parent).await.unwrap();
+    let mut stream = stream_export(prepared, vec!["tree".into()], TransferCompression::None);
+    let error = loop {
+        match stream.recv().await.expect("export terminal result") {
+            Ok(ExportEvent::RootStart { .. } | ExportEvent::EntryEnd) => {}
+            Ok(ExportEvent::EntryStart(entry)) => assert_eq!(entry.kind, EntryKind::Directory),
+            Err(error) => break error,
+            _ => panic!("sandbox allowed data or successful completion"),
+        }
+    };
+    assert_eq!(error.code(), RpcErrorCode::SandboxDenied);
+    assert!(stream.recv().await.is_none());
 }
 
 #[tokio::test]
@@ -616,6 +1253,167 @@ async fn relative_path_limit_counts_utf8_bytes_and_rejects_before_mutation() {
 }
 
 #[tokio::test]
+async fn export_checks_root_count_and_each_byte_budget() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let names = ["first", "second"];
+    let sources: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, b"ab").unwrap();
+            path.display().to_string()
+        })
+        .collect();
+    for (roots, entry, archive, expected_bytes, exceeded) in [
+        (1, 2, 4, 0, Some("source root count")),
+        (2, 1, 4, 0, Some("max_entry_bytes")),
+        (2, 2, 3, 2, Some("max_archive_bytes")),
+        (2, 2, 4, 4, None),
+    ] {
+        let mut context = context();
+        context.limits.max_entries = roots;
+        context.limits.max_entry_bytes = entry;
+        context.limits.max_archive_bytes = archive;
+        let prepared = prepare_export(
+            &context,
+            sources.clone(),
+            TransferSymlinkMode::Preserve,
+            Vec::new(),
+        )
+        .await;
+        if roots == 1 {
+            let Err(error) = prepared else {
+                panic!("too many roots were prepared");
+            };
+            assert_eq!(error.code(), RpcErrorCode::TransferLimitExceeded);
+            assert!(error.to_string().contains(exceeded.unwrap()));
+            continue;
+        }
+        let prepared = prepared.unwrap();
+        assert_eq!(prepared.roots.len(), 2);
+        let mut stream = stream_export(
+            prepared,
+            names.into_iter().map(str::to_string).collect(),
+            TransferCompression::None,
+        );
+        let mut streamed = 0;
+        loop {
+            match stream.recv().await.expect("export terminal result") {
+                Ok(ExportEvent::Data(data)) => streamed += data.len(),
+                Ok(ExportEvent::Complete {
+                    entries,
+                    bytes,
+                    warnings,
+                }) => {
+                    assert_eq!(exceeded, None);
+                    assert_eq!(entries, 2);
+                    assert_eq!(bytes, 4);
+                    assert!(warnings.is_empty());
+                    break;
+                }
+                Err(error) => {
+                    assert_eq!(error.code(), RpcErrorCode::TransferLimitExceeded);
+                    assert!(error.to_string().contains(exceeded.unwrap()), "{error}");
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+        assert_eq!(streamed, expected_bytes);
+        assert!(stream.recv().await.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn export_follow_rejects_a_fifo_link_root_and_warns_for_a_fifo_link_child() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fifo = temp.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let tree = temp.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let link = tree.join("link");
+    std::os::unix::fs::symlink(&fifo, &link).unwrap();
+
+    for mode in [TransferSymlinkMode::Follow, TransferSymlinkMode::Skip] {
+        let Err(error) = prepare_export(
+            &context(),
+            vec![fifo.display().to_string()],
+            mode,
+            Vec::new(),
+        )
+        .await
+        else {
+            panic!("a FIFO cannot be a source root");
+        };
+        assert_eq!(error.code(), RpcErrorCode::TransferSourceUnsupported);
+    }
+
+    let Err(error) = prepare_export(
+        &context(),
+        vec![link.display().to_string()],
+        TransferSymlinkMode::Follow,
+        Vec::new(),
+    )
+    .await
+    else {
+        panic!("a FIFO referent cannot be a source root");
+    };
+    assert_eq!(error.code(), RpcErrorCode::TransferSourceUnsupported);
+
+    let child_fifo = tree.join("child-fifo");
+    nix::unistd::mkfifo(&child_fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let prepared = prepare_export(
+        &context(),
+        vec![tree.display().to_string()],
+        TransferSymlinkMode::Follow,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let mut stream = stream_export(prepared, vec!["tree".into()], TransferCompression::None);
+    while let Some(event) = stream.recv().await {
+        match event.unwrap() {
+            ExportEvent::EntryStart(entry) => assert_eq!(entry.kind, EntryKind::Directory),
+            ExportEvent::Complete {
+                entries,
+                bytes,
+                warnings,
+            } => {
+                assert_eq!(entries, 1);
+                assert_eq!(bytes, 0);
+                assert_eq!(warnings.len(), 2);
+                assert!(
+                    warnings
+                        .iter()
+                        .all(|warning| warning.code == "transfer_skipped_unsupported_entry")
+                );
+                for path in ["link", "child-fifo"] {
+                    assert!(
+                        warnings
+                            .iter()
+                            .any(|warning| warning.message.contains(path))
+                    );
+                }
+                assert!(stream.recv().await.is_none());
+                return;
+            }
+            ExportEvent::Data(_) => panic!("a FIFO referent cannot produce transfer data"),
+            _ => {}
+        }
+    }
+    panic!("export ended without a completion result");
+}
+
+#[tokio::test]
 async fn owned_export_keeps_tiny_files_and_tail_allocations_small() {
     use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
     use remote_exec_proto::transfer::{TRANSFER_CHUNK_BYTES, TransferSymlinkMode};
@@ -671,6 +1469,89 @@ async fn closing_an_export_with_backpressure_waits_for_its_producer_and_file_han
 }
 
 #[tokio::test]
+async fn source_size_changes_during_streaming_do_not_commit_the_destination_root() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::transfer::{TRANSFER_CHUNK_BYTES, TransferSymlinkMode};
+
+    for grow in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        let source_file = std::fs::File::create(&source).unwrap();
+        // The producer queues at most eight events. The first data message
+        // proves the file is open, and the remaining chunks keep it streaming.
+        let declared = 32 * TRANSFER_CHUNK_BYTES as u64;
+        source_file.set_len(declared).unwrap();
+        let prepared = prepare_export(
+            &context(),
+            vec![source.display().to_string()],
+            TransferSymlinkMode::Preserve,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let mut open = request(&destination, 1);
+        open.roots = prepared.roots.clone();
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        let mut stream = stream_export(prepared, accept.root_plan, TransferCompression::None);
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut started_data = false;
+            loop {
+                let result = match stream.recv().await.unwrap().unwrap() {
+                    ExportEvent::RootStart { root_index, name } => {
+                        writer.begin_root(root_index, name).await
+                    }
+                    ExportEvent::EntryStart(entry) => {
+                        assert_eq!(entry.size, declared);
+                        writer.begin_entry(entry).await
+                    }
+                    ExportEvent::Data(bytes) => {
+                        if !started_data {
+                            source_file
+                                .set_len(if grow { declared + 1 } else { 0 })
+                                .unwrap();
+                            started_data = true;
+                        }
+                        writer.write_data(bytes).await
+                    }
+                    ExportEvent::EntryEnd => writer.end_entry().await,
+                    ExportEvent::Complete { .. } => {
+                        panic!("transfer completed after the source changed")
+                    }
+                };
+                if let Err(error) = result {
+                    stream.stop().await;
+                    break error;
+                }
+            }
+        })
+        .await
+        .expect("source and destination workers must finish after a size mismatch");
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+        let snapshot = partial(&error);
+        assert_eq!(snapshot.destination_state, DestinationState::Partial);
+        assert_eq!(snapshot.files, 0);
+        assert!(snapshot.committed_roots.is_empty());
+        assert_eq!(
+            std::fs::metadata(destination).unwrap().len(),
+            snapshot.bytes
+        );
+        if grow {
+            assert!(
+                error.message.contains("more bytes than declared"),
+                "{error}"
+            );
+            assert_eq!(snapshot.bytes, declared);
+        } else {
+            assert!(error.message.contains("declared"), "{error}");
+            assert!((1..declared).contains(&snapshot.bytes));
+        }
+    }
+}
+
+#[tokio::test]
 async fn disappearing_export_source_reports_failure_without_a_success_terminal() {
     use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
     use remote_exec_proto::rpc::RpcErrorCode;
@@ -699,6 +1580,57 @@ async fn disappearing_export_source_reports_failure_without_a_success_terminal()
     };
     assert_eq!(error.code(), RpcErrorCode::TransferSourceMissing);
     assert!(stream.recv().await.is_none());
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.stop())
+        .await
+        .unwrap();
+    temp.close().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn export_read_failure_after_prepare_is_a_typed_source_error() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::write(&source, b"prepared but unreadable").unwrap();
+    let prepared = prepare_export(
+        &context(),
+        vec![source.display().to_string()],
+        TransferSymlinkMode::Preserve,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let original = std::fs::metadata(&source).unwrap().permissions();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&source).is_ok() {
+        // An elevated test user cannot exercise this filesystem denial.
+        std::fs::set_permissions(&source, original).unwrap();
+        return;
+    }
+    let mut stream = stream_export(prepared, vec!["source".into()], TransferCompression::None);
+    assert!(matches!(
+        stream.recv().await.unwrap().unwrap(),
+        ExportEvent::RootStart { root_index: 0, .. }
+    ));
+    let error = loop {
+        match stream.recv().await.unwrap() {
+            Err(error) => break error,
+            Ok(ExportEvent::EntryStart(_)) => continue,
+            Ok(_) => panic!("unreadable source emitted an unexpected event"),
+        }
+    };
+    assert_eq!(error.code(), RpcErrorCode::Internal);
+    assert!(
+        error.to_string().contains("reading transfer source"),
+        "{error}"
+    );
+    assert!(stream.recv().await.is_none());
+    std::fs::set_permissions(&source, original).unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), stream.stop())
         .await
         .unwrap();

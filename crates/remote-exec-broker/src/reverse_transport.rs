@@ -86,6 +86,13 @@ pub(crate) struct ReverseTargetConnection {
 }
 
 impl ReverseTargetConnection {
+    #[cfg(test)]
+    pub(crate) fn from_test_link(link: Arc<crate::daemon_link::DaemonLink>) -> Self {
+        let mux_link = crate::daemon_client::DaemonLinkSlot::default();
+        mux_link.install(link);
+        Self { mux_link }
+    }
+
     pub(crate) fn mux_link(&self) -> crate::daemon_client::DaemonLinkSlot {
         self.mux_link.clone()
     }

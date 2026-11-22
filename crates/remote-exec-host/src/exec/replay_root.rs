@@ -277,6 +277,55 @@ mod tests {
     }
 
     #[test]
+    fn replay_file_collisions_preserve_existing_data_through_namespace_exhaustion() {
+        let root = tempfile::tempdir().unwrap();
+        let replay = ReplayRoot::new(config(root.path()), "daemon-a".into());
+        let first = replay.open().unwrap();
+        let run = first.path().unwrap().parent().unwrap();
+        let occupied = run.join("00000001.bin");
+        std::fs::write(&occupied, b"reserved").unwrap();
+        let next = replay.open().unwrap();
+        assert_eq!(next.path().unwrap(), run.join("00000002.bin"));
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"reserved");
+
+        // Jump to the final slot so exhaustion can be checked without filling
+        // the replay directory with every possible name.
+        replay.inner.run.lock().unwrap().as_mut().unwrap().next_file = u64::from(u32::MAX);
+        let last = run.join("ffffffff.bin");
+        std::fs::write(&last, b"last capture").unwrap();
+        for _ in 0..2 {
+            let Err(error) = replay.open() else {
+                panic!("an exhausted replay namespace accepted another capture");
+            };
+            assert_eq!(error.kind(), std::io::ErrorKind::Other);
+            assert_eq!(error.to_string(), "replay file namespace is exhausted");
+            assert_eq!(std::fs::read(&last).unwrap(), b"last capture");
+        }
+    }
+
+    #[test]
+    fn replay_root_creation_can_retry_after_a_file_blocks_its_directory() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("replay");
+        std::fs::write(&root, b"keep this file").unwrap();
+        let replay = ReplayRoot::new(config(&root), "daemon-a".into());
+        let Err(error) = replay.open() else {
+            panic!("replay root is a regular file");
+        };
+        assert!(error.to_string().contains("creating exec replay directory"));
+        assert_eq!(std::fs::read(&root).unwrap(), b"keep this file");
+
+        std::fs::rename(&root, temp.path().join("kept")).unwrap();
+        let capture = replay.open().unwrap();
+        assert!(capture.path().unwrap().starts_with(&root));
+        assert!(capture.path().unwrap().is_file());
+        assert_eq!(
+            std::fs::read(temp.path().join("kept")).unwrap(),
+            b"keep this file"
+        );
+    }
+
+    #[test]
     fn legacy_cleanup_is_limited_to_the_exact_uuid_owner() {
         let root = tempfile::tempdir().unwrap();
         let id = "9d2fd858-1907-477d-a284-91847613dd84";

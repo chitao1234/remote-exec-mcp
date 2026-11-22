@@ -316,3 +316,75 @@ fn wide_path(path: &Path) -> Vec<u16> {
         .chain(iter::once(0))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::Security::{
+        ACCESS_ALLOWED_ACE, Authorization::GetNamedSecurityInfoW, GetAce,
+        GetSecurityDescriptorControl,
+    };
+
+    #[test]
+    fn private_key_creation_and_hardening_install_a_protected_allowlist() {
+        let temp = tempfile::tempdir().unwrap();
+        let key = temp.path().join("private-key.pem");
+        let mut expected = vec![
+            current_user_sid().unwrap(),
+            well_known_sid(WinLocalSystemSid).unwrap(),
+            well_known_sid(WinBuiltinAdministratorsSid).unwrap(),
+        ];
+        expected.sort_unstable();
+        expected.dedup();
+        for create in [true, false] {
+            if create {
+                write_text_file(&key, "key material", PRIVATE_KEY_MODE).unwrap();
+            } else {
+                let other = temp.path().join("key-before-hardening");
+                std::fs::write(&other, "key material").unwrap();
+                harden_path_if_private_key(&other, PRIVATE_KEY_MODE).unwrap();
+                std::fs::remove_file(&key).unwrap();
+                std::fs::rename(other, &key).unwrap();
+            }
+            let mut acl: *mut ACL = ptr::null_mut();
+            let mut descriptor = ptr::null_mut();
+            assert_eq!(
+                unsafe {
+                    GetNamedSecurityInfoW(
+                        wide_path(&key).as_ptr(),
+                        SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        &mut acl,
+                        ptr::null_mut(),
+                        &mut descriptor,
+                    )
+                },
+                ERROR_SUCCESS
+            );
+            assert!(!acl.is_null());
+            let mut controls = 0;
+            let mut revision = 0;
+            assert_ne!(
+                unsafe { GetSecurityDescriptorControl(descriptor, &mut controls, &mut revision) },
+                0
+            );
+            let mut actual = Vec::new();
+            for index in 0..u32::from(unsafe { (*acl).AceCount }) {
+                let mut ace = ptr::null_mut();
+                assert_ne!(unsafe { GetAce(acl, index, &mut ace) }, 0);
+                let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+                assert_eq!(ace.Header.AceType, 0); // ACCESS_ALLOWED_ACE_TYPE
+                assert_eq!(ace.Mask, FILE_ALL_ACCESS);
+                actual.push(copy_sid(ptr::addr_of!(ace.SidStart).cast_mut().cast()).unwrap());
+            }
+            unsafe { LocalFree(descriptor) };
+            actual.sort_unstable();
+            actual.dedup();
+            assert_eq!(controls & SE_DACL_PROTECTED, SE_DACL_PROTECTED);
+            assert_eq!(actual, expected);
+            assert_eq!(std::fs::read_to_string(&key).unwrap(), "key material");
+        }
+    }
+}

@@ -1,9 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use remote_exec_proto::rpc::{
-    ExecControlResponse, ExecStartRequest, ExecWarning, ExecWriteRequest, RpcErrorCode,
-};
+use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWarning, RpcErrorCode};
 use remote_exec_proto::wire_contract::ExecStopped;
 use tokio_util::sync::CancellationToken;
 
@@ -69,61 +67,6 @@ pub async fn exec_start_prepared_local_for_owner(
         },
         creation,
     ))
-}
-
-pub async fn exec_write_local(
-    state: Arc<AppState>,
-    req: ExecWriteRequest,
-) -> Result<ExecControlResponse, HostRpcError> {
-    let owner = local_owner(&state);
-    exec_write_for_owner(state, req, owner, CancellationToken::new()).await
-}
-
-pub async fn exec_write_for_owner(
-    state: Arc<AppState>,
-    req: ExecWriteRequest,
-    owner: ExecOwner,
-    connection: CancellationToken,
-) -> Result<ExecControlResponse, HostRpcError> {
-    let request_cancel = CancellationToken::new();
-    let _interest = request_cancel.clone().drop_guard();
-    let deadline = tokio::time::Instant::now() + EXEC_WRITE_SESSION_LOCK_TIMEOUT;
-    let metadata = remote_exec_proto::wire_contract::ExecWriteStart {
-        daemon_session_id: req.daemon_session_id,
-        content_bytes: req.chars.len() as u64,
-        pty_size: req.pty_size,
-    };
-    let worker_state = state.clone();
-    let (done, result) = tokio::sync::oneshot::channel();
-    state
-        .background_tasks
-        .spawn("exec-stdin-control", async move {
-            let outcome = async {
-                let mut input = prepare_exec_input(
-                    worker_state,
-                    metadata,
-                    owner,
-                    connection,
-                    request_cancel,
-                    deadline,
-                )
-                .await?;
-                for chunk in req.chars.as_bytes().chunks(64 * 1024) {
-                    if let Err(error) = input.write_chunk(chunk).await {
-                        input.abort().await;
-                        return Err(error);
-                    }
-                }
-                input.finish().await
-            }
-            .await;
-            let _ = done.send(outcome);
-            Ok(())
-        })
-        .await;
-    result
-        .await
-        .map_err(|_| internal_error(anyhow::anyhow!("session control owner ended")))?
 }
 
 /// A finite input operation owns only one bounded block at a time. The physical
@@ -734,6 +677,87 @@ mod tests {
             assert_eq!(result.code.as_str(), code.wire_value());
             assert_eq!(result.operation.as_deref(), Some("exec_write"));
         }
+    }
+
+    #[tokio::test]
+    async fn stdin_control_rejects_a_full_queue_and_a_wait_expiry_then_reuses_the_lane() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            crate::build_runtime_state(crate::HostRuntimeConfig {
+                target: "control-test".into(),
+                daemon_id: "control-test".into(),
+                default_workdir: temp.path().to_path_buf(),
+                windows_posix_root: None,
+                sandbox: None,
+                enable_transfer_compression: false,
+                transfer_limits: Default::default(),
+                max_open_sessions: 1,
+                allow_login_shell: false,
+                allow_exec: true,
+                allow_apply_patch: false,
+                pty: crate::PtyMode::Auto,
+                default_shell: None,
+                yield_time: Default::default(),
+                exec_replay: crate::ExecReplayConfig {
+                    dir: temp.path().join("replay"),
+                    ..Default::default()
+                },
+                port_forward_limits: Default::default(),
+                experimental_apply_patch_target_encoding_autodetect: false,
+                process_environment: crate::ProcessEnvironment::capture_current(),
+            })
+            .unwrap(),
+        );
+        let process = session::spawn_test_session(
+            &["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            temp.path(),
+            true,
+            &state.config.process_environment,
+        )
+        .unwrap();
+        let reservation = state.sessions.reserve_slot("owner").await.unwrap();
+        state
+            .sessions
+            .insert_reserved("queued".into(), process, reservation);
+        let owner = ExecOwner::new("owner".into(), CancellationToken::new(), 1);
+        let prepare = |budget| {
+            prepare_exec_input(
+                state.clone(),
+                remote_exec_proto::wire_contract::ExecWriteStart {
+                    daemon_session_id: "queued".into(),
+                    content_bytes: 0,
+                    pty_size: Some(remote_exec_proto::rpc::ExecPtySize { rows: 32, cols: 96 }),
+                },
+                owner.clone(),
+                CancellationToken::new(),
+                CancellationToken::new(),
+                tokio::time::Instant::now() + budget,
+            )
+        };
+        let mut permits = Vec::new();
+        while let Ok(permit) = state.sessions.reserve_control("queued").await {
+            permits.push(permit);
+        }
+        assert!(!permits.is_empty());
+        let Err(error) = prepare(Duration::from_secs(2)).await else {
+            panic!("control was accepted with every queue slot held");
+        };
+        assert_eq!(error.code.as_str(), RpcErrorCode::DaemonBusy.wire_value());
+        drop(permits);
+
+        let held = state.sessions.lock("queued").await.unwrap();
+        let Err(error) = prepare(Duration::from_millis(100)).await else {
+            panic!("control was accepted while the source lock was held");
+        };
+        assert_eq!(
+            error.code.as_str(),
+            RpcErrorCode::ExecSessionLockTimeout.wire_value()
+        );
+        drop(held);
+        let control = prepare(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(control.finish().await.unwrap().daemon_session_id, "queued");
+
+        state.sessions.evict("queued").await.unwrap();
     }
 
     #[tokio::test]

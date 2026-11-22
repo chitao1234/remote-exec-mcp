@@ -313,3 +313,32 @@ fn stop_failed_windows_launch(handle: BorrowedHandle<'_>) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{process::Command, time::Duration};
+
+    #[tokio::test]
+    async fn native_process_wait_publishes_exit_code_and_allows_repeated_stop() {
+        let child = Command::new("cmd.exe")
+            .args(["/d", "/c", "exit /b 19"])
+            .spawn()
+            .unwrap();
+        let process = SessionProcess::new(SessionChild::Pipe(Box::new(child))).unwrap();
+        let (sender, mut exit) = tokio::sync::watch::channel(None);
+        let mut worker = process.observe(sender);
+        let status = tokio::time::timeout(Duration::from_secs(5), exit.wait_for(Option::is_some))
+            .await
+            .unwrap()
+            .unwrap()
+            .clone()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, SessionExit::Exited(19));
+        worker.join().await.unwrap();
+        process.stop().await.unwrap();
+        process.close().await;
+        assert_eq!(process.result(), Some(Ok(SessionExit::Exited(19))));
+    }
+}

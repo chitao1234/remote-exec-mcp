@@ -259,7 +259,7 @@ fn apply_quiet_test_logging(command: &mut tokio::process::Command, explicit_env:
     command.env("REMOTE_EXEC_LOG", filter);
 }
 
-async fn spawn_broker_child(
+pub(super) async fn spawn_broker_child(
     config_path: &Path,
 ) -> rmcp::service::RunningService<rmcp::RoleClient, DummyClientHandler> {
     spawn_broker_child_with_env(config_path, &[]).await

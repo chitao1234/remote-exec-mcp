@@ -268,6 +268,30 @@ mod tests {
     use super::{ImageOutput, MAX_IMAGE_BYTES};
 
     #[test]
+    fn png_encoding_reports_an_output_limit_for_incompressible_pixels() {
+        let (width, height) = (2560, 2304);
+        let mut pixels = vec![0; width * height * 4];
+        let mut random = 0x93a1_7d2bu32;
+        for pixel in pixels.chunks_exact_mut(4) {
+            random ^= random << 13;
+            random ^= random >> 17;
+            random ^= random << 5;
+            pixel.copy_from_slice(&random.to_le_bytes());
+        }
+        let image = image::RgbaImage::from_raw(width as u32, height as u32, pixels).unwrap();
+        let error = super::encode_processed_image(
+            std::path::Path::new("converted.tga"),
+            &image::DynamicImage::ImageRgba8(image),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code(),
+            remote_exec_proto::rpc::RpcErrorCode::ImageLimitExceeded
+        );
+        assert!(error.to_string().contains("encoded image"));
+    }
+
+    #[test]
     fn image_encoding_budget_checks_seeked_writes_before_growing_the_output() {
         let mut output = ImageOutput {
             bytes: Cursor::new(Vec::new()),

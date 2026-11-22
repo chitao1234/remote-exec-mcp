@@ -3,10 +3,50 @@ use std::time::Duration;
 
 use crate::support::rpc_codec::read_response_json;
 
-use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::wire_contract::Activate;
+use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MessageKind};
+use remote_exec_proto::wire_contract::{Activate, Hello};
 
 mod support;
+
+#[tokio::test]
+async fn unsupported_minor_range_closes_only_the_candidate_and_reconnects() {
+    let fixture = support::spawn::spawn_daemon("minor-range").await;
+    let incumbent = fixture.connect_mux_as("owner").await.unwrap();
+    let tcp = tokio::net::TcpStream::connect(fixture.addr).await.unwrap();
+    let (candidate, _, _) = remote_exec_mux::start_client(Box::new(tcp), Default::default());
+    let mut control = candidate.open_stream().await.unwrap();
+    remote_exec_mux::write_hello(
+        &mut control,
+        &Hello {
+            min_minor: MAX_PROTOCOL_MINOR + 1,
+            max_minor: MAX_PROTOCOL_MINOR + 1,
+            broker_id: "owner".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        remote_exec_mux::read_welcome(&mut control),
+    )
+    .await
+    .expect("unsupported Hello must be rejected")
+    .unwrap_err();
+    assert!(
+        matches!(error, remote_exec_mux::MuxError::Frame(_)),
+        "{error}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), candidate.wait_closed())
+        .await
+        .unwrap();
+    incumbent.assert_alive().await;
+
+    let replacement = fixture.connect_mux_as("owner").await.unwrap();
+    replacement.assert_alive().await;
+    tokio::time::timeout(Duration::from_secs(2), incumbent.client.wait_closed())
+        .await
+        .unwrap();
+}
 
 #[tokio::test]
 async fn uncommitted_candidates_cannot_fence_the_incumbent_or_dispatch_business() {

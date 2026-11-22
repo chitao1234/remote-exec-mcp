@@ -1357,6 +1357,72 @@ mod recovery_tests {
     use crate::session_store::TranscriptEndpoint;
 
     #[tokio::test]
+    async fn stdin_checks_the_saved_daemon_and_current_exec_capability_before_dispatch() {
+        use crate::{
+            config::TargetConfig,
+            daemon_client::{DaemonClient, DaemonIdentityDirectory},
+            daemon_link::health_tests::peer_link_with_exec_support,
+            reverse_transport::ReverseTargetConnection,
+            target::{TargetBackend, TargetHandle},
+        };
+        use remote_exec_proto::{error::Error, rpc::RpcErrorCode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config: BrokerConfig = serde_json::from_value(serde_json::json!({
+            "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
+            "exec_output":{"dir":dir.path().join("transcripts")},
+        })).unwrap();
+        let mut state = crate::build_state(config.into_validated().unwrap())
+            .await
+            .unwrap();
+        let (link, _peer, mut inbound, _gate) = peer_link_with_exec_support(false).await;
+        let info = link.cached_info();
+        let config: TargetConfig = toml::from_str(r#"base_url = "reverse""#).unwrap();
+        let client = DaemonClient::new(
+            "test",
+            &config,
+            Some(ReverseTargetConnection::from_test_link(link)),
+            "broker",
+            Default::default(),
+            DaemonIdentityDirectory::default().target("test"),
+        )
+        .unwrap();
+        state.targets.insert(
+            "test".into(),
+            TargetHandle::unavailable(TargetBackend::remote(client), None),
+        );
+        for daemon in ["removed-daemon", &info.daemon_id] {
+            let record = state
+                .sessions
+                .insert_new(
+                    "test".into(),
+                    daemon.into(),
+                    "private".into(),
+                    info.daemon_instance_id.clone(),
+                    TranscriptEndpoint::EmbeddedLocal,
+                )
+                .await
+                .unwrap();
+            let Err(error) = state
+                .write_exec_session(&record.session_id, None, "must not be sent".into(), None)
+                .await
+            else {
+                panic!("stdin accepted a session with unavailable exec");
+            };
+            if daemon == "removed-daemon" {
+                assert!(error.to_string().contains("not configured"), "{error}");
+            } else {
+                let error = error.downcast_ref::<Error>().unwrap();
+                assert_eq!(error.code.as_str(), RpcErrorCode::ExecDisabled.wire_value());
+            }
+            assert!(matches!(
+                inbound.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn new_exec_retries_a_retained_archive_name_before_starting_a_source() {
         let dir = tempfile::tempdir().unwrap();
         let config: BrokerConfig = serde_json::from_value(serde_json::json!({

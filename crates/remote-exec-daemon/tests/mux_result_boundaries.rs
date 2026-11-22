@@ -51,6 +51,109 @@ async fn finite_read_timeout_follows_accepted_data_with_a_typed_error() {
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
+async fn resetting_a_backpressured_file_read_releases_the_source_descriptor() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let path = fixture.workdir.join("cancel-read.txt");
+    tokio::fs::write(&path, b"data\n".repeat(512 * 1024))
+        .await
+        .unwrap();
+    let mux = fixture.connect_mux().await;
+    let mut stream = mux
+        .write_request(
+            MessageKind::FileReadRequest,
+            &FileReadRequest {
+                path: "cancel-read.txt".into(),
+                offset: None,
+                limit: 512 * 1024,
+                max_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .await;
+    let (kind, bytes) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::RawData);
+    assert!(!bytes.is_empty());
+    assert!(support::has_open_descriptor(&path));
+    stream.abort_handle().abort();
+    let closed = support::test_helpers::poll_until_ready(
+        Duration::from_secs(4),
+        Duration::from_millis(10),
+        || async { !support::has_open_descriptor(&path) },
+        || false,
+    )
+    .await;
+    assert_eq!(closed, support::test_helpers::ReadinessWaitOutcome::Ready);
+    mux.assert_alive().await;
+}
+
+#[tokio::test]
+async fn malformed_file_text_after_streamed_data_returns_a_typed_error() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let path = "late-decode.txt";
+    let prefix = "x".repeat(40 * 1024);
+    let mut content = prefix.as_bytes().to_vec();
+    content.extend_from_slice(b"\n\xe2\x82");
+    tokio::fs::write(fixture.workdir.join(path), content)
+        .await
+        .unwrap();
+    let mux = fixture.connect_mux().await;
+    let mut request = FileReadRequest {
+        path: path.into(),
+        offset: None,
+        limit: 2,
+        max_bytes: 64 * 1024,
+    };
+    let mut stream = mux
+        .write_request(MessageKind::FileReadRequest, &request)
+        .await;
+    let (bytes, error) = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut bytes = Vec::new();
+        loop {
+            let (kind, body) = read_frame(&mut stream).await.unwrap();
+            match kind {
+                MessageKind::RawData => bytes.extend_from_slice(&body),
+                MessageKind::Error => {
+                    let error =
+                        message_codec::decode::<message::Error>(&body, stream.protocol_minor())
+                            .unwrap();
+                    assert!(matches!(
+                        read_frame(&mut stream).await,
+                        Err(remote_exec_mux::FrameError::Eof)
+                    ));
+                    return (bytes, error);
+                }
+                _ => panic!("unexpected file read reply {kind:?}"),
+            }
+        }
+    })
+    .await
+    .expect("a late decode error must terminate the response");
+    assert!(!bytes.is_empty());
+    assert!(format!("1: {prefix}").as_bytes().starts_with(&bytes));
+    assert_eq!(error.code, "file_decode_failed");
+    assert_eq!(error.operation.as_deref(), Some("file_read"));
+    assert!(error.message.contains(path));
+
+    request.limit = 1;
+    let mut retry = mux
+        .write_request(MessageKind::FileReadRequest, &request)
+        .await;
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        remote_exec_mux::file::read_file_response(&mut retry, request.max_bytes),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        response.output,
+        format!("1: {prefix}\n\n(showing lines 1-1; total lines unknown)")
+    );
+    assert_eq!(response.lines_returned, 1);
+    assert!(!response.eof);
+}
+
+#[tokio::test]
 async fn completed_read_keeps_success_while_its_final_data_is_backpressured() {
     let fixture =
         spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, "request_timeout_ms = 500")

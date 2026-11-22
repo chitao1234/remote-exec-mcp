@@ -597,6 +597,7 @@ mod tests {
     #[cfg(not(feature = "broker-tls"))]
     #[tokio::test]
     async fn build_state_rejects_https_targets_when_broker_tls_feature_disabled() {
+        let tempdir = tempfile::tempdir().unwrap();
         let mut targets = BTreeMap::new();
         targets.insert(
             DEFAULT_TEST_TARGET.to_string(),

@@ -1,10 +1,11 @@
 use remote_exec_mux::{
-    BoxedIo, BoxedIoStream, MuxState, RpcOperation, read_hello, read_request, read_response_tlv,
-    start_client, start_server, write_hello, write_request, write_response, write_welcome,
+    BoxedIo, BoxedIoStream, MuxError, MuxState, RpcOperation, activate, read_frame, read_hello,
+    read_request, read_response_tlv, read_welcome, start_client, start_server, write_frame,
+    write_hello, write_message, write_request, write_response, write_welcome,
 };
-use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR};
+use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
 use remote_exec_proto::generated::messages::{message as msg, rpc};
-use remote_exec_proto::wire_contract::{Hello, Welcome};
+use remote_exec_proto::wire_contract::{Activate, Activated, Hello, Welcome};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use yamux::Config;
@@ -509,4 +510,97 @@ async fn handshake_errors_are_read_as_baseline_messages() {
             "{message}"
         );
     }
+}
+
+#[tokio::test]
+async fn hello_and_welcome_reject_wrong_kinds_and_malformed_error_replies() {
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (client, _, _) = start_client(boxed(client_io), Config::default());
+    let (_server, mut inbound, _) = start_server(boxed(server_io), Config::default());
+    for kind in [MessageKind::RawData, MessageKind::Error] {
+        for expecting_welcome in [false, true] {
+            let mut sender = client.open_stream().await.unwrap();
+            write_frame(&mut sender, kind, &[]).await.unwrap();
+            let mut receiver = inbound.recv().await.unwrap();
+            let error = if expecting_welcome {
+                read_welcome(&mut receiver).await.unwrap_err()
+            } else {
+                read_hello(&mut receiver).await.unwrap_err()
+            };
+            if kind == MessageKind::Error {
+                assert!(matches!(error, MuxError::Codec(_)), "{error}");
+            } else {
+                let expected = if expecting_welcome {
+                    "Welcome"
+                } else {
+                    "Hello"
+                };
+                assert!(
+                    matches!(&error, MuxError::Protocol(message)
+                        if message == &format!("expected {expected}, received RawData")),
+                    "{error}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_activation_resets_its_stream_and_allows_a_fresh_exchange() {
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (client, _, _) = start_client(boxed(client_io), Config::default());
+    let (_server, mut inbound, _) = start_server(boxed(server_io), Config::default());
+    for (reply_id, failure) in [
+        (None, Some("expected Activated")),
+        (
+            Some("other-connection"),
+            Some("activation acknowledgement belongs to another connection"),
+        ),
+        (Some("candidate"), None),
+    ] {
+        let mut stream = client.open_stream().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let reply = async {
+                let mut peer = inbound.recv().await.unwrap();
+                let (kind, body) = read_frame(&mut peer).await.unwrap();
+                assert_eq!(kind, MessageKind::Activate);
+                let request = remote_exec_proto::message_codec::decode::<msg::Activate>(
+                    &body,
+                    peer.protocol_minor(),
+                )
+                .unwrap();
+                let Activate { connection_id } = request;
+                assert_eq!(connection_id, "candidate");
+                if let Some(reply_id) = reply_id {
+                    write_message::<msg::Activated>(
+                        &mut peer,
+                        &Activated {
+                            connection_id: reply_id.into(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                } else {
+                    write_frame(&mut peer, MessageKind::RawData, &[])
+                        .await
+                        .unwrap();
+                }
+                peer
+            };
+            let (result, peer) = tokio::join!(activate(&mut stream, "candidate"), reply);
+            if let Some(expected) = failure {
+                assert!(
+                    matches!(&result, Err(MuxError::Protocol(message)) if message == expected),
+                    "{result:?}"
+                );
+                peer.abort_handle().closed().await;
+            } else {
+                result.unwrap();
+                assert!(!peer.get_ref().get_ref().is_closed());
+            }
+        })
+        .await
+        .expect("activation exchange must finish and reset rejected streams");
+    }
+    client.ping(Duration::from_secs(1)).await.unwrap();
 }

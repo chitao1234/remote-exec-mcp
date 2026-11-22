@@ -2,6 +2,38 @@ use super::*;
 use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 
 #[tokio::test]
+async fn restored_stdin_is_never_dispatched_to_a_replacement_daemon() {
+    let mut fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let started = fixture.call_tool(
+        "exec_command",
+        serde_json::json!({"target": DEFAULT_TEST_TARGET, "cmd": "echo ready", "yield_time_ms": 250}),
+    ).await;
+    let session_id = started.structured_content["session_id"].as_str().unwrap();
+    let (addr, replacement) =
+        support::stub_daemon::spawn_named_plain_mux_stub_daemon("replacement").await;
+    let path = fixture._tempdir.path().join("broker.toml");
+    let mut config: toml::Value = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let target = &mut config["targets"][DEFAULT_TEST_TARGET];
+    target["base_url"] = toml::Value::String(format!("http://{addr}"));
+    target["expected_daemon_name"] = toml::Value::String("replacement".into());
+    std::fs::write(path, toml::to_string(&config).unwrap()).unwrap();
+    fixture.restart().await;
+    let result = fixture.raw_call_tool(
+        "write_stdin",
+        serde_json::json!({"session_id": session_id, "chars": "must not be sent", "yield_time_ms": 250}),
+    ).await;
+    assert_eq!(
+        result.structured_content["error"]["code"],
+        "stdin_closed",
+        "{}",
+        result.text_output()
+    );
+    assert!(fixture.last_exec_write_request().await.is_none());
+    assert!(replacement.last_exec_write_request.lock().await.is_none());
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn write_stdin_routes_by_public_session_id_without_echoing_the_original_command() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let started = fixture

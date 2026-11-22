@@ -1327,7 +1327,48 @@ async fn daemon_instance_change_publishes_lost_without_discarding_the_archive() 
             let output_path = std::path::PathBuf::from(
                 started.structured_content["output_path"].as_str().unwrap(),
             );
+            let wrong_target = cluster
+                .broker
+                .raw_call_tool(
+                    "write_stdin",
+                    serde_json::json!({
+                        "session_id": session_id, "target": cluster.daemon_b.target,
+                        "chars": "wrong target\n", "yield_time_ms": 250,
+                    }),
+                )
+                .await;
+            assert!(wrong_target.is_error, "{}", wrong_target.text_output());
+            assert!(
+                wrong_target.text_output().contains("session does not belong to target"),
+                "{}",
+                wrong_target.text_output()
+            );
             cluster.daemon_a.restart().await;
+            let rejected = remote_exec_test_support::test_helpers::poll_until_ready(
+                RECONCILE_TIMEOUT,
+                Duration::from_millis(50),
+                || async {
+                    let result = cluster
+                        .broker
+                        .raw_call_tool(
+                            "write_stdin",
+                            serde_json::json!({
+                                "session_id": session_id, "chars": "stale input\n", "yield_time_ms": 250,
+                            }),
+                        )
+                        .await;
+                    assert!(result.is_error, "{}", result.text_output());
+                    if result.structured_content["error"]["code"] == "stdin_closed" {
+                        assert!(result.text_output().contains("poll without input"));
+                        true
+                    } else {
+                        false
+                    }
+                },
+                || false,
+            )
+            .await;
+            assert_eq!(rejected, remote_exec_test_support::test_helpers::ReadinessWaitOutcome::Ready);
             let lost = remote_exec_test_support::test_helpers::poll_until_ready(
                 RECONCILE_TIMEOUT,
                 Duration::from_millis(50),
@@ -2493,6 +2534,13 @@ async fn removed_exec_endpoint_after_restart_returns_lost_with_its_saved_output(
             .remove(DEFAULT_TEST_TARGET);
         std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
         cluster.broker.restart().await;
+        let rejected = cluster.broker.raw_call_tool(
+            "write_stdin", serde_json::json!({
+                "session_id": session_id, "chars": "stale input", "yield_time_ms": 250,
+            }),
+        ).await;
+        assert!(rejected.is_error, "{}", rejected.text_output());
+        assert_eq!(rejected.structured_content["error"]["code"], "stdin_closed", "{}", rejected.text_output());
         let lost = cluster
             .broker
             .call_tool(

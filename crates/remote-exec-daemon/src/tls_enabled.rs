@@ -428,4 +428,82 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("not allowlisted"));
     }
+
+    #[tokio::test]
+    async fn tls12_checks_client_pin_and_rejects_multiple_broker_principals() {
+        use rustls::pki_types::ServerName;
+        use std::time::Duration;
+
+        crate::tls::install_crypto_provider().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let broker_id = "00000000-0000-4000-8000-0000000000a1";
+        let certs = remote_exec_test_support::certs::write_test_certs_for_spec(
+            temp.path(),
+            &remote_exec_pki::DevInitSpec {
+                broker_id: Some(broker_id.into()),
+                ca_common_name: "test-ca".into(),
+                broker_common_name: "test-broker".into(),
+                daemon_specs: vec![remote_exec_pki::DaemonCertSpec::localhost("builder-a")],
+            },
+        );
+        let valid = std::fs::read(&certs.client_cert).unwrap();
+        remote_exec_test_support::certs::replace_broker_uri_sans(
+            &certs,
+            &[
+                "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000a1",
+                "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000a2",
+            ],
+        );
+        let ambiguous = std::fs::read(&certs.client_cert).unwrap();
+        let pin = temp.path().join("pinned-clients.pem");
+        std::fs::write(&pin, [&valid[..], &ambiguous[..]].concat()).unwrap();
+        let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "target": "builder-a", "default_workdir": temp.path(),
+            "transport": "tls", "allowed_brokers": [broker_id],
+            "tls": {
+                "cert_pem": certs.daemon_cert, "key_pem": certs.daemon_key,
+                "ca_pem": certs.ca_cert, "pinned_client_cert_pem": pin,
+            }
+        }))
+        .unwrap();
+        let acceptor =
+            tokio_rustls::TlsAcceptor::from(Arc::new(super::server_config(&config).await.unwrap()));
+        let roots = super::load_roots(&std::fs::read(&certs.ca_cert).unwrap()).unwrap();
+        let key = std::fs::read(&certs.client_key).unwrap();
+        for (certificate, expected) in [(ambiguous, false), (valid, true)] {
+            let config =
+                rustls::ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+                    .with_root_certificates(roots.clone())
+                    .with_client_auth_cert(
+                        super::load_certs(&certificate).unwrap(),
+                        super::load_key(&key).unwrap(),
+                    )
+                    .unwrap();
+            let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+            let (left, right) = tokio::io::duplex(32 * 1024);
+            let (client, server) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(
+                    connector.connect(ServerName::try_from("localhost").unwrap(), left),
+                    acceptor.accept(right)
+                )
+            })
+            .await
+            .unwrap();
+            if expected {
+                let server = server.unwrap();
+                assert_eq!(
+                    server.get_ref().1.protocol_version(),
+                    Some(rustls::ProtocolVersion::TLSv1_2)
+                );
+                assert!(client.is_ok());
+            } else {
+                let error = server.unwrap_err();
+                assert!(
+                    error.to_string().contains("multiple principal URI SANs"),
+                    "{error}"
+                );
+                assert!(client.is_err());
+            }
+        }
+    }
 }

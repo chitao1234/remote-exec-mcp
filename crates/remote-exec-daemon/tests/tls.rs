@@ -1,6 +1,179 @@
 #![cfg(feature = "tls")]
 
+use std::{future::pending, path::Path, time::Duration};
+
+use remote_exec_daemon::config::{
+    DaemonConfig, DaemonTransport, ProcessEnvironment, PtyMode, TlsConfig,
+};
+use remote_exec_test_support::certs::{TestCerts, write_test_certs};
+use tokio::io::AsyncReadExt;
+
 mod support;
+
+fn config_for_listener(
+    listener: &tokio::net::TcpListener,
+    workdir: &Path,
+    certs: &TestCerts,
+) -> DaemonConfig {
+    let mut config = support::spawn::base_daemon_config(
+        "builder-a",
+        listener.local_addr().unwrap(),
+        workdir,
+        PtyMode::None,
+        ProcessEnvironment::capture_current(),
+    );
+    config.transport = DaemonTransport::Tls;
+    config.tls = Some(TlsConfig {
+        cert_pem: certs.daemon_cert.clone(),
+        key_pem: certs.daemon_key.clone(),
+        ca_pem: certs.ca_cert.clone(),
+        pinned_client_cert_pem: None,
+    });
+    config
+}
+
+#[tokio::test]
+async fn listener_reports_missing_malformed_and_mismatched_tls_credentials() {
+    let temp = tempfile::tempdir().unwrap();
+    let workdir = temp.path().join("workdir");
+    std::fs::create_dir(&workdir).unwrap();
+    let certs = write_test_certs(temp.path());
+    let bad_cert = temp.path().join("bad-cert.pem");
+    std::fs::write(
+        &bad_cert,
+        b"-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let missing_key = temp.path().join("missing-key.pem");
+    for (cert, key) in [
+        (&certs.daemon_cert, &missing_key),
+        (&bad_cert, &certs.daemon_key),
+        (&certs.daemon_cert, &certs.daemon_cert),
+        (&certs.daemon_cert, &certs.client_key),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config_for_listener(&listener, &workdir, &certs);
+        let tls = config.tls.as_mut().unwrap();
+        tls.cert_pem = cert.clone();
+        tls.key_pem = key.clone();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            remote_exec_daemon::run_until_on_listener(
+                config.into_validated().unwrap(),
+                listener,
+                pending(),
+            ),
+        )
+        .await
+        .expect("invalid TLS credentials must fail daemon startup")
+        .unwrap_err();
+        if key == &missing_key {
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        } else if cert == &bad_cert {
+            assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::InvalidData
+            );
+        } else if key == cert {
+            assert!(
+                format!("{error:#}").contains("missing private key"),
+                "{error:#}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    error.downcast_ref::<rustls::Error>(),
+                    Some(rustls::Error::InconsistentKeys(
+                        rustls::InconsistentKeys::KeyMismatch
+                    ))
+                ),
+                "{error:#}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn listener_rejects_an_empty_client_certificate_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let workdir = temp.path().join("workdir");
+    std::fs::create_dir(&workdir).unwrap();
+    let certs = write_test_certs(temp.path());
+    let empty_pin = temp.path().join("empty.pem");
+    std::fs::write(&empty_pin, []).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = config_for_listener(&listener, &workdir, &certs);
+    config.tls.as_mut().unwrap().pinned_client_cert_pem = Some(empty_pin);
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        remote_exec_daemon::run_until_on_listener(
+            config.into_validated().unwrap(),
+            listener,
+            pending(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("pinned_client_cert_pem must contain at least one certificate")
+    );
+}
+
+#[tokio::test]
+async fn silent_tls_peer_releases_its_connection_slot_after_handshake_timeout() {
+    let temp = tempfile::tempdir().unwrap();
+    let workdir = temp.path().join("workdir");
+    std::fs::create_dir(&workdir).unwrap();
+    let certs = write_test_certs(temp.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = config_for_listener(&listener, &workdir, &certs);
+    config.max_connections = 1;
+    remote_exec_daemon::install_crypto_provider().unwrap();
+    let client_tls = support::fixture::TlsClientConfig::from_certs(&certs, "localhost");
+    let (shutdown, stop) = tokio::sync::oneshot::channel();
+    let server = remote_exec_daemon::run_until_on_listener(
+        config.into_validated().unwrap(),
+        listener,
+        async {
+            let _ = stop.await;
+        },
+    );
+    let client = async {
+        let mut silent = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let rejected = tokio::time::timeout(
+            Duration::from_secs(3),
+            support::fixture::connect_io(addr, Some(&client_tls)),
+        )
+        .await
+        .expect("a full listener should reject the new transport promptly");
+        assert!(rejected.is_err(), "silent peer should occupy the only slot");
+        let bytes_read = tokio::time::timeout(Duration::from_secs(15), silent.read(&mut [0u8]))
+            .await
+            .expect("silent TLS peer retained its slot past the handshake deadline")
+            .unwrap();
+        assert_eq!(bytes_read, 0);
+
+        let mux = tokio::time::timeout(Duration::from_secs(3), async {
+            let io = support::fixture::connect_io(addr, Some(&client_tls))
+                .await
+                .unwrap();
+            support::mux_client::connect_io(io, "after-tls-timeout").await
+        })
+        .await
+        .expect("a valid TLS client should acquire the released slot");
+        mux.assert_alive().await;
+        shutdown.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(server, client);
+    result.unwrap();
+}
 
 #[tokio::test]
 async fn welcome_metadata_is_available_over_mutual_tls() {

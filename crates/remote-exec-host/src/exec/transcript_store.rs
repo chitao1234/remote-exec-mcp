@@ -2612,6 +2612,82 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reopening_a_shortened_payload_rejects_an_append_without_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let opened = store.create_session("short-payload").await.unwrap();
+        store.append("short-payload", 0, b"hello").await.unwrap();
+        let archive = store.find("short-payload").await.unwrap();
+        archive.operation.lock().await.output.take();
+        let metadata = super::record_metadata_path(&opened.path);
+        let saved_metadata = std::fs::read(&metadata).unwrap();
+        std::fs::write(&opened.path, b"he").unwrap();
+
+        let error = store.append("short-payload", 5, b"new").await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "transcript file does not match its cursor"
+        );
+        assert_eq!(std::fs::read(&opened.path).unwrap(), b"he");
+        assert_eq!(std::fs::read(&metadata).unwrap(), saved_metadata);
+        assert_eq!(archive.operation.lock().await.total_bytes, 5);
+    }
+
+    #[tokio::test]
+    async fn continuation_refuses_files_that_appeared_outside_the_catalog() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TranscriptStore::open(config(root.path())).await.unwrap();
+        let payload = store.directory().join("orphan.log");
+        let metadata = super::record_metadata_path(&payload);
+        std::fs::create_dir_all(store.directory()).unwrap();
+        std::fs::write(&payload, b"unowned").unwrap();
+        std::fs::write(&metadata, b"unowned metadata").unwrap();
+
+        let error = store.continue_session("orphan", 7).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(
+            error.to_string(),
+            "transcript files exist without a catalog entry"
+        );
+        assert_eq!(std::fs::read(payload).unwrap(), b"unowned");
+        assert_eq!(std::fs::read(metadata).unwrap(), b"unowned metadata");
+        assert!(store.find("orphan").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn seal_rejects_a_terminal_boundary_different_from_the_capture_cursor() {
+        let root = tempfile::tempdir().unwrap();
+        let config = config(root.path());
+        let store = TranscriptStore::open(config.clone()).await.unwrap();
+        let opened = store.create_session("boundary").await.unwrap();
+        store.append("boundary", 0, b"out").await.unwrap();
+        let metadata = super::record_metadata_path(&opened.path);
+        let saved_metadata = std::fs::read(&metadata).unwrap();
+        let wrong = remote_exec_proto::wire_contract::TranscriptSeal {
+            captured_through: 3,
+            ..completed_seal(4)
+        };
+
+        let error = store.seal("boundary", &wrong).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error.to_string(),
+            "transcript seal does not match source terminal boundary"
+        );
+        assert!(store.open_session("boundary").await.unwrap().seal.is_none());
+        assert_eq!(std::fs::read(&metadata).unwrap(), saved_metadata);
+        assert_eq!(std::fs::read(&opened.path).unwrap(), b"out");
+        store.seal("boundary", &completed_seal(3)).await.unwrap();
+        drop(store);
+        let store = TranscriptStore::open(config).await.unwrap();
+        assert_eq!(
+            store.open_session("boundary").await.unwrap().seal,
+            Some(completed_seal(3))
+        );
+    }
+
     fn hold_file_worker() -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
         let (started_tx, started_rx) = std::sync::mpsc::channel();
         let (release, wait) = std::sync::mpsc::channel();

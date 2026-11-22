@@ -353,6 +353,44 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_is_denied_during_sandbox_configuration_and_authorization() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::os::unix::fs::symlink("second", &first).unwrap();
+        std::os::unix::fs::symlink("first", &second).unwrap();
+
+        let config = FilesystemSandbox {
+            write: SandboxPathList {
+                allow: Some(vec![first.display().to_string()]),
+                deny: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let error = compile_filesystem_sandbox(&config).unwrap_err();
+        assert!(matches!(error, SandboxError::Denied { .. }));
+        assert!(error.to_string().contains("sandbox write.allow"));
+
+        let mut config = config;
+        config.write.allow = Some(vec![temp.path().display().to_string()]);
+        let compiled = compile_filesystem_sandbox(&config).unwrap();
+        for path in [first.clone(), first.join("missing/child")] {
+            let error = authorize_path(Some(&compiled), SandboxAccess::Write, &path).unwrap_err();
+            assert!(matches!(error, SandboxError::Denied { .. }));
+            assert!(error.to_string().contains("unable to canonicalize"));
+        }
+        assert!(
+            authorize_path(
+                Some(&compiled),
+                SandboxAccess::Write,
+                &temp.path().join("missing/child")
+            )
+            .is_ok()
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_paths_compare_case_insensitively() {

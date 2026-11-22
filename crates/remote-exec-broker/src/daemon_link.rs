@@ -936,7 +936,7 @@ impl DaemonLink {
         Self::finish_exec_stream(stream, abort).await
     }
     async fn finish_exec_stream(
-        mut stream: MuxStream,
+        mut stream: remote_exec_mux::Framed<impl AsyncRead + AsyncWrite + Send + Unpin + 'static>,
         mut abort: remote_exec_mux::StreamAbortGuard,
     ) -> Result<crate::exec_stream::ExecStream, DaemonClientError> {
         let minor = stream.protocol_minor();
@@ -1701,6 +1701,76 @@ mod inbound_tests {
     async fn congested_route_does_not_block_other_forward_routes() {
         check_routes(false).await;
     }
+
+    #[tokio::test]
+    async fn rejected_prefaces_reclaim_capacity_without_closing_the_link() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, mut inbound, _) = start_client(Box::new(client_io), Config::default());
+        let (server, _incoming, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Config::default());
+        let (sender, mut ready) = mpsc::channel(1);
+        let routes = Arc::new(Mutex::new(HashMap::from([("ready".into(), sender)])));
+        let dispatcher = tokio::spawn(async move {
+            run_inbound_dispatcher(&mut inbound, routes, MIN_PROTOCOL_MINOR).await;
+        });
+
+        let mut held = Vec::new();
+        for _ in 0..65 {
+            let mut stream = server.open_stream().await.unwrap();
+            stream.write_all(&[0x80]).await.unwrap();
+            held.push(stream);
+        }
+        let excess = held.pop().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), excess.abort_handle().closed())
+            .await
+            .expect("the sixty-fifth pending preface must be rejected");
+        assert!(
+            held.iter()
+                .all(|stream| !stream.get_ref().get_ref().is_closed())
+        );
+        client.ping(Duration::from_secs(2)).await.unwrap();
+
+        tokio::time::timeout(CONTROL_TIMEOUT + Duration::from_secs(3), async {
+            for stream in &held {
+                stream.abort_handle().closed().await;
+            }
+        })
+        .await
+        .expect("partial prefaces must time out and release admission");
+
+        for forward_id in ["unknown", "ready"] {
+            let mut stream = server.open_stream().await.unwrap();
+            write_message::<msg::ForwardAccept>(
+                &mut stream,
+                &ForwardAccept {
+                    forward_id: forward_id.into(),
+                    stream_seq: 1,
+                    peer: "127.0.0.1:1234".into(),
+                },
+            )
+            .await
+            .unwrap();
+            if forward_id == "unknown" {
+                tokio::time::timeout(Duration::from_secs(3), stream.abort_handle().closed())
+                    .await
+                    .unwrap();
+                assert!(ready.is_empty());
+            } else {
+                let accepted = tokio::time::timeout(Duration::from_secs(3), ready.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(accepted.accept.forward_id, "ready");
+            }
+        }
+        client.ping(Duration::from_secs(2)).await.unwrap();
+        server.close();
+        client.close();
+        tokio::time::timeout(Duration::from_secs(3), dispatcher)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -2280,6 +2350,7 @@ pub(crate) mod health_tests {
     use crate::daemon_client::DaemonLinkSlot;
     use crate::target::CachedTargetHealthStatus;
     use futures_util::task::AtomicWaker;
+    use remote_exec_proto::{error::Error as DomainError, rpc::RpcErrorCode};
     use std::sync::atomic::AtomicU8;
 
     #[derive(Default)]
@@ -2359,11 +2430,12 @@ pub(crate) mod health_tests {
         }
     }
 
-    pub(crate) async fn peer_link() -> (
-        Arc<DaemonLink>,
+    async fn peer_candidate() -> (
+        DaemonLink,
         MuxHandle,
         mpsc::Receiver<MuxStream>,
         Arc<PauseGate>,
+        MuxStream,
     ) {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let gate = Arc::new(PauseGate::default());
@@ -2389,7 +2461,34 @@ pub(crate) mod health_tests {
         )
         .await
         .unwrap();
-        let mut link = connecting.await.unwrap().unwrap();
+        (
+            connecting.await.unwrap().unwrap(),
+            handle,
+            inbound,
+            gate,
+            control,
+        )
+    }
+
+    pub(crate) async fn peer_link() -> (
+        Arc<DaemonLink>,
+        MuxHandle,
+        mpsc::Receiver<MuxStream>,
+        Arc<PauseGate>,
+    ) {
+        peer_link_with_exec_support(true).await
+    }
+
+    pub(crate) async fn peer_link_with_exec_support(
+        supports_exec: bool,
+    ) -> (
+        Arc<DaemonLink>,
+        MuxHandle,
+        mpsc::Receiver<MuxStream>,
+        Arc<PauseGate>,
+    ) {
+        let (mut link, handle, inbound, gate, mut control) = peer_candidate().await;
+        Arc::make_mut(&mut link.info).capabilities.supports_exec = supports_exec;
         let activation = tokio::spawn(async move {
             link.activate().await.unwrap();
             link
@@ -2412,6 +2511,66 @@ pub(crate) mod health_tests {
         let link = Arc::new(activation.await.unwrap());
         drop(control);
         (link, handle, inbound, gate)
+    }
+
+    #[tokio::test]
+    async fn rejected_activation_closes_the_candidate_and_preserves_the_typed_error() {
+        let (incumbent, _peer, _inbound, _gate) = peer_link().await;
+        for (reply, expected_detail) in [
+            ("error", "activation refused"),
+            ("kind", "unexpected daemon activation response"),
+            ("id", "daemon activated another candidate connection"),
+            ("silence", "daemon activation timed out"),
+        ] {
+            let (mut candidate, peer, _inbound, _gate, mut control) = peer_candidate().await;
+            if reply == "silence" {
+                candidate.activation.as_mut().unwrap().1 =
+                    tokio::time::Instant::now() + Duration::from_millis(500);
+            }
+            let activation = tokio::spawn(async move { candidate.activate().await });
+            assert_eq!(
+                read_frame(&mut control).await.unwrap().0,
+                MessageKind::Activate
+            );
+            match reply {
+                "error" => remote_exec_mux::write_error(
+                    &mut control,
+                    &DomainError::new(RpcErrorCode::BadRequest, "activation refused"),
+                )
+                .await
+                .unwrap(),
+                "kind" => {
+                    remote_exec_mux::write_frame(&mut control, MessageKind::RawData, b"unexpected")
+                        .await
+                        .unwrap()
+                }
+                "id" => write_message::<msg::Activated>(
+                    &mut control,
+                    &Activated {
+                        connection_id: "different".into(),
+                    },
+                )
+                .await
+                .unwrap(),
+                "silence" => {}
+                _ => unreachable!(),
+            }
+            let error = tokio::time::timeout(Duration::from_secs(3), activation)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            match reply {
+                "error" => assert!(error.is_rpc_error_code(RpcErrorCode::BadRequest)),
+                "silence" => assert!(matches!(error, DaemonClientError::RequestTimeout(_))),
+                _ => assert!(matches!(error, DaemonClientError::ConnectionRejected(_))),
+            }
+            assert!(error.to_string().contains(expected_detail), "{error:#}");
+            tokio::time::timeout(Duration::from_secs(3), peer.wait_closed())
+                .await
+                .unwrap();
+            incumbent.ping().await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -2520,6 +2679,137 @@ mod error_delivery_tests {
     use crate::exec_stream::ExecEvent;
     use std::future::Future;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct FailingProgressIo {
+        input: std::io::Cursor<Vec<u8>>,
+        input_consumed: Arc<tokio::sync::Notify>,
+        fail_flush: tokio::sync::oneshot::Receiver<()>,
+        flush_failed: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncRead for FailingProgressIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::task::ready!(Pin::new(&mut self.input).poll_read(cx, buf))?;
+            if self.input.position() == self.input.get_ref().len() as u64 {
+                self.input_consumed.notify_one();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for FailingProgressIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::task::ready!(Pin::new(&mut self.fail_flush).poll(cx)).unwrap();
+            self.flush_failed.notify_one();
+            Poll::Ready(Err(std::io::Error::other(
+                "injected saved-progress flush failure",
+            )))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_progress_flush_failure_preserves_pending_exec_results() {
+        use remote_exec_mux::{Framed, FramedWrite};
+        use remote_exec_proto::wire_contract::{
+            ExecReadFailure, ProcessExit, ReplayInfo, SourceOutcome, SourceTerminal,
+        };
+
+        let (link, _handle, _inbound, _gate) = super::health_tests::peer_link().await;
+        for read_failure in [false, true] {
+            let terminal = SourceTerminal {
+                final_offset: 6,
+                outcome: SourceOutcome::Exited(ProcessExit::Code(7)),
+                wall_time_ms: 42,
+            };
+            let failure = ExecReadFailure {
+                error: remote_exec_proto::error::Error::unknown(
+                    "read_failed",
+                    "source became unavailable",
+                )
+                .into(),
+                known_terminal: Some(terminal.clone()),
+            };
+            let mut input_bytes = Vec::new();
+            let mut input = FramedWrite::new(&mut input_bytes);
+            write_message::<msg::ReplayInfo>(
+                &mut input,
+                &ReplayInfo {
+                    earliest_offset: 0,
+                    total_bytes: 6,
+                },
+            )
+            .await
+            .unwrap();
+            if read_failure {
+                write_message::<msg::ExecReadFailure>(&mut input, &failure)
+                    .await
+                    .unwrap();
+            } else {
+                write_message::<msg::ExecTerminal>(&mut input, &terminal)
+                    .await
+                    .unwrap();
+            }
+            let input_consumed = Arc::new(tokio::sync::Notify::new());
+            let flush_failed = Arc::new(tokio::sync::Notify::new());
+            let (fail, fail_flush) = tokio::sync::oneshot::channel();
+            let stream = Framed::new(FailingProgressIo {
+                input: std::io::Cursor::new(input_bytes),
+                input_consumed: input_consumed.clone(),
+                fail_flush,
+                flush_failed: flush_failed.clone(),
+            });
+            let lane = link.handle.open_stream().await.unwrap();
+            let mut events = DaemonLink::finish_exec_stream(stream, lane.abort_guard())
+                .await
+                .unwrap();
+            events.saved(6);
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                // Keep Replay in the one-slot event queue until the next
+                // complete frame is pending and the progress flush has failed.
+                input_consumed.notified().await;
+                fail.send(()).unwrap();
+                flush_failed.notified().await;
+                assert!(matches!(events.recv().await, Some(ExecEvent::Replay(_))));
+                match events.recv().await {
+                    Some(ExecEvent::Terminal(received)) if !read_failure => {
+                        assert_eq!(received, terminal)
+                    }
+                    Some(ExecEvent::ReadFailure(received)) if read_failure => {
+                        assert_eq!(received, failure)
+                    }
+                    event => {
+                        panic!("saved-progress failure displaced the source result: {event:?}")
+                    }
+                }
+                assert!(events.recv().await.is_none());
+            })
+            .await
+            .expect("saved-progress flush and terminal delivery must both finish");
+        }
+    }
 
     struct DelayedShutdown {
         stream: MuxStream,
