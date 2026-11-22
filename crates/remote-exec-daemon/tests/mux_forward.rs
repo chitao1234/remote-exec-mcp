@@ -91,6 +91,42 @@ async fn send_datagram(stream: &mut remote_exec_mux::MuxStream, peer: &str, byte
 }
 
 #[tokio::test]
+async fn reusing_a_forward_id_with_different_settings_preserves_the_listener() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mut mux = fixture.connect_mux().await;
+    let original = ForwardRegister {
+        forward_id: "fwd-test".into(),
+        role: ForwardRole::Listen,
+        protocol: ForwardProtocol::Tcp,
+        listen_endpoint: "127.0.0.1:0".into(),
+        connect_endpoint: "127.0.0.1:1234".into(),
+    };
+    mux.send_control(MessageKind::ForwardRegister, &original)
+        .await;
+    let active: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    assert!(active.error.is_none());
+    for (protocol, connect_endpoint) in [
+        (ForwardProtocol::Udp, "127.0.0.1:1234"),
+        (ForwardProtocol::Tcp, "127.0.0.1:4321"),
+    ] {
+        let changed = ForwardRegister {
+            protocol,
+            connect_endpoint: connect_endpoint.into(),
+            ..original.clone()
+        };
+        mux.send_control(MessageKind::ForwardRegister, &changed)
+            .await;
+        let rejected: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+        assert_eq!(rejected.error.unwrap().code, "forward_already_attached");
+    }
+    mux.send_control(MessageKind::ForwardRegister, &original)
+        .await;
+    let repeated: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    assert_eq!(repeated, active);
+    remove(&mut mux).await;
+}
+
+#[tokio::test]
 async fn tcp_forward_relays_through_both_daemon_roles() {
     let listen_fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let connect_fixture = spawn::spawn_daemon("builder-b").await;

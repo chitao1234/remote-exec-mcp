@@ -1701,6 +1701,76 @@ mod inbound_tests {
     async fn congested_route_does_not_block_other_forward_routes() {
         check_routes(false).await;
     }
+
+    #[tokio::test]
+    async fn rejected_prefaces_reclaim_capacity_without_closing_the_link() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, mut inbound, _) = start_client(Box::new(client_io), Config::default());
+        let (server, _incoming, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Config::default());
+        let (sender, mut ready) = mpsc::channel(1);
+        let routes = Arc::new(Mutex::new(HashMap::from([("ready".into(), sender)])));
+        let dispatcher = tokio::spawn(async move {
+            run_inbound_dispatcher(&mut inbound, routes, MIN_PROTOCOL_MINOR).await;
+        });
+
+        let mut held = Vec::new();
+        for _ in 0..65 {
+            let mut stream = server.open_stream().await.unwrap();
+            stream.write_all(&[0x80]).await.unwrap();
+            held.push(stream);
+        }
+        let excess = held.pop().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), excess.abort_handle().closed())
+            .await
+            .expect("the sixty-fifth pending preface must be rejected");
+        assert!(
+            held.iter()
+                .all(|stream| !stream.get_ref().get_ref().is_closed())
+        );
+        client.ping(Duration::from_secs(2)).await.unwrap();
+
+        tokio::time::timeout(CONTROL_TIMEOUT + Duration::from_secs(3), async {
+            for stream in &held {
+                stream.abort_handle().closed().await;
+            }
+        })
+        .await
+        .expect("partial prefaces must time out and release admission");
+
+        for forward_id in ["unknown", "ready"] {
+            let mut stream = server.open_stream().await.unwrap();
+            write_message::<msg::ForwardAccept>(
+                &mut stream,
+                &ForwardAccept {
+                    forward_id: forward_id.into(),
+                    stream_seq: 1,
+                    peer: "127.0.0.1:1234".into(),
+                },
+            )
+            .await
+            .unwrap();
+            if forward_id == "unknown" {
+                tokio::time::timeout(Duration::from_secs(3), stream.abort_handle().closed())
+                    .await
+                    .unwrap();
+                assert!(ready.is_empty());
+            } else {
+                let accepted = tokio::time::timeout(Duration::from_secs(3), ready.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(accepted.accept.forward_id, "ready");
+            }
+        }
+        client.ping(Duration::from_secs(2)).await.unwrap();
+        server.close();
+        client.close();
+        tokio::time::timeout(Duration::from_secs(3), dispatcher)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -2280,6 +2350,7 @@ pub(crate) mod health_tests {
     use crate::daemon_client::DaemonLinkSlot;
     use crate::target::CachedTargetHealthStatus;
     use futures_util::task::AtomicWaker;
+    use remote_exec_proto::{error::Error as DomainError, rpc::RpcErrorCode};
     use std::sync::atomic::AtomicU8;
 
     #[derive(Default)]
@@ -2359,11 +2430,12 @@ pub(crate) mod health_tests {
         }
     }
 
-    pub(crate) async fn peer_link() -> (
-        Arc<DaemonLink>,
+    async fn peer_candidate() -> (
+        DaemonLink,
         MuxHandle,
         mpsc::Receiver<MuxStream>,
         Arc<PauseGate>,
+        MuxStream,
     ) {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let gate = Arc::new(PauseGate::default());
@@ -2389,7 +2461,22 @@ pub(crate) mod health_tests {
         )
         .await
         .unwrap();
-        let mut link = connecting.await.unwrap().unwrap();
+        (
+            connecting.await.unwrap().unwrap(),
+            handle,
+            inbound,
+            gate,
+            control,
+        )
+    }
+
+    pub(crate) async fn peer_link() -> (
+        Arc<DaemonLink>,
+        MuxHandle,
+        mpsc::Receiver<MuxStream>,
+        Arc<PauseGate>,
+    ) {
+        let (mut link, handle, inbound, gate, mut control) = peer_candidate().await;
         let activation = tokio::spawn(async move {
             link.activate().await.unwrap();
             link
@@ -2412,6 +2499,66 @@ pub(crate) mod health_tests {
         let link = Arc::new(activation.await.unwrap());
         drop(control);
         (link, handle, inbound, gate)
+    }
+
+    #[tokio::test]
+    async fn rejected_activation_closes_the_candidate_and_preserves_the_typed_error() {
+        let (incumbent, _peer, _inbound, _gate) = peer_link().await;
+        for (reply, expected_detail) in [
+            ("error", "activation refused"),
+            ("kind", "unexpected daemon activation response"),
+            ("id", "daemon activated another candidate connection"),
+            ("silence", "daemon activation timed out"),
+        ] {
+            let (mut candidate, peer, _inbound, _gate, mut control) = peer_candidate().await;
+            if reply == "silence" {
+                candidate.activation.as_mut().unwrap().1 =
+                    tokio::time::Instant::now() + Duration::from_millis(500);
+            }
+            let activation = tokio::spawn(async move { candidate.activate().await });
+            assert_eq!(
+                read_frame(&mut control).await.unwrap().0,
+                MessageKind::Activate
+            );
+            match reply {
+                "error" => remote_exec_mux::write_error(
+                    &mut control,
+                    &DomainError::new(RpcErrorCode::BadRequest, "activation refused"),
+                )
+                .await
+                .unwrap(),
+                "kind" => {
+                    remote_exec_mux::write_frame(&mut control, MessageKind::RawData, b"unexpected")
+                        .await
+                        .unwrap()
+                }
+                "id" => write_message::<msg::Activated>(
+                    &mut control,
+                    &Activated {
+                        connection_id: "different".into(),
+                    },
+                )
+                .await
+                .unwrap(),
+                "silence" => {}
+                _ => unreachable!(),
+            }
+            let error = tokio::time::timeout(Duration::from_secs(3), activation)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            match reply {
+                "error" => assert!(error.is_rpc_error_code(RpcErrorCode::BadRequest)),
+                "silence" => assert!(matches!(error, DaemonClientError::RequestTimeout(_))),
+                _ => assert!(matches!(error, DaemonClientError::ConnectionRejected(_))),
+            }
+            assert!(error.to_string().contains(expected_detail), "{error:#}");
+            tokio::time::timeout(Duration::from_secs(3), peer.wait_closed())
+                .await
+                .unwrap();
+            incumbent.ping().await.unwrap();
+        }
     }
 
     #[tokio::test]
