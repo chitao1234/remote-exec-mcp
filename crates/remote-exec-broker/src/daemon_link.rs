@@ -936,7 +936,7 @@ impl DaemonLink {
         Self::finish_exec_stream(stream, abort).await
     }
     async fn finish_exec_stream(
-        mut stream: MuxStream,
+        mut stream: remote_exec_mux::Framed<impl AsyncRead + AsyncWrite + Send + Unpin + 'static>,
         mut abort: remote_exec_mux::StreamAbortGuard,
     ) -> Result<crate::exec_stream::ExecStream, DaemonClientError> {
         let minor = stream.protocol_minor();
@@ -2667,6 +2667,137 @@ mod error_delivery_tests {
     use crate::exec_stream::ExecEvent;
     use std::future::Future;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct FailingProgressIo {
+        input: std::io::Cursor<Vec<u8>>,
+        input_consumed: Arc<tokio::sync::Notify>,
+        fail_flush: tokio::sync::oneshot::Receiver<()>,
+        flush_failed: Arc<tokio::sync::Notify>,
+    }
+
+    impl AsyncRead for FailingProgressIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::task::ready!(Pin::new(&mut self.input).poll_read(cx, buf))?;
+            if self.input.position() == self.input.get_ref().len() as u64 {
+                self.input_consumed.notify_one();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for FailingProgressIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+            bytes: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            std::task::ready!(Pin::new(&mut self.fail_flush).poll(cx)).unwrap();
+            self.flush_failed.notify_one();
+            Poll::Ready(Err(std::io::Error::other(
+                "injected saved-progress flush failure",
+            )))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn saved_progress_flush_failure_preserves_pending_exec_results() {
+        use remote_exec_mux::{Framed, FramedWrite};
+        use remote_exec_proto::wire_contract::{
+            ExecReadFailure, ProcessExit, ReplayInfo, SourceOutcome, SourceTerminal,
+        };
+
+        let (link, _handle, _inbound, _gate) = super::health_tests::peer_link().await;
+        for read_failure in [false, true] {
+            let terminal = SourceTerminal {
+                final_offset: 6,
+                outcome: SourceOutcome::Exited(ProcessExit::Code(7)),
+                wall_time_ms: 42,
+            };
+            let failure = ExecReadFailure {
+                error: remote_exec_proto::error::Error::unknown(
+                    "read_failed",
+                    "source became unavailable",
+                )
+                .into(),
+                known_terminal: Some(terminal.clone()),
+            };
+            let mut input_bytes = Vec::new();
+            let mut input = FramedWrite::new(&mut input_bytes);
+            write_message::<msg::ReplayInfo>(
+                &mut input,
+                &ReplayInfo {
+                    earliest_offset: 0,
+                    total_bytes: 6,
+                },
+            )
+            .await
+            .unwrap();
+            if read_failure {
+                write_message::<msg::ExecReadFailure>(&mut input, &failure)
+                    .await
+                    .unwrap();
+            } else {
+                write_message::<msg::ExecTerminal>(&mut input, &terminal)
+                    .await
+                    .unwrap();
+            }
+            let input_consumed = Arc::new(tokio::sync::Notify::new());
+            let flush_failed = Arc::new(tokio::sync::Notify::new());
+            let (fail, fail_flush) = tokio::sync::oneshot::channel();
+            let stream = Framed::new(FailingProgressIo {
+                input: std::io::Cursor::new(input_bytes),
+                input_consumed: input_consumed.clone(),
+                fail_flush,
+                flush_failed: flush_failed.clone(),
+            });
+            let lane = link.handle.open_stream().await.unwrap();
+            let mut events = DaemonLink::finish_exec_stream(stream, lane.abort_guard())
+                .await
+                .unwrap();
+            events.saved(6);
+
+            tokio::time::timeout(Duration::from_secs(3), async {
+                // Keep Replay in the one-slot event queue until the next
+                // complete frame is pending and the progress flush has failed.
+                input_consumed.notified().await;
+                fail.send(()).unwrap();
+                flush_failed.notified().await;
+                assert!(matches!(events.recv().await, Some(ExecEvent::Replay(_))));
+                match events.recv().await {
+                    Some(ExecEvent::Terminal(received)) if !read_failure => {
+                        assert_eq!(received, terminal)
+                    }
+                    Some(ExecEvent::ReadFailure(received)) if read_failure => {
+                        assert_eq!(received, failure)
+                    }
+                    event => {
+                        panic!("saved-progress failure displaced the source result: {event:?}")
+                    }
+                }
+                assert!(events.recv().await.is_none());
+            })
+            .await
+            .expect("saved-progress flush and terminal delivery must both finish");
+        }
+    }
 
     struct DelayedShutdown {
         stream: MuxStream,

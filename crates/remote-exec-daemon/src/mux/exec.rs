@@ -4,7 +4,7 @@ use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
 use std::sync::Arc;
 
-use remote_exec_host::exec::session::SessionEvent;
+use remote_exec_host::exec::session::{SessionCreationInterest, SessionEvent};
 use remote_exec_mux::{
     FrameRead, MuxError, MuxStream, StreamAbortGuard, flush_frame, read_frame, write_message,
 };
@@ -137,14 +137,16 @@ pub(crate) async fn serve_open(
 ) {
     match open {
         ExecOpen::Start(request) => {
+            let creation =
+                super::rpc::start_session(&state, request, &ownership, &broker_id, &cancel);
             serve_start(
                 stream,
-                request,
-                state,
-                cancel,
-                ownership,
-                broker_id,
+                &state,
+                &cancel,
+                &ownership,
+                &broker_id,
                 request_timeout,
+                creation,
             )
             .await
         }
@@ -223,17 +225,18 @@ pub(crate) async fn serve_release(
 /// dropping the connection dispatcher cannot interrupt provisional cleanup.
 async fn serve_start(
     mut stream: MuxStream,
-    request: remote_exec_proto::rpc::ExecStartRequest,
-    state: Arc<AppState>,
-    cancel: CancellationToken,
-    ownership: crate::ownership::Ownership,
-    broker_id: String,
+    state: &AppState,
+    cancel: &CancellationToken,
+    ownership: &crate::ownership::Ownership,
+    broker_id: &str,
     request_timeout: std::time::Duration,
+    creation: impl std::future::Future<
+        Output = Result<(ExecControlResponse, SessionCreationInterest), DomainError>,
+    >,
 ) {
     let minor = stream.protocol_minor();
     let mut guard = stream.abort_guard();
     let deadline = tokio::time::Instant::now() + request_timeout;
-    let creation = super::rpc::start_session(&state, request, &ownership, &broker_id, &cancel);
     let (response, creation_interest) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
@@ -247,7 +250,7 @@ async fn serve_start(
     let session_id = response.daemon_session_id.clone();
     // Spawn may have begun before expiry or a connection replacement. The
     // creator still owns its late physical result and must not publish it.
-    if cancel.is_cancelled() || ownership.owner_token(&broker_id).is_err() {
+    if cancel.is_cancelled() || ownership.owner_token(broker_id).is_err() {
         state.abandon_exec_session(&session_id).await;
         return;
     }
@@ -269,7 +272,7 @@ async fn serve_start(
         }
         let _: ExecTakeover = message_codec::decode::<msg::ExecTakeover>(&body, minor)?;
         ownership
-            .owner_token(&broker_id)
+            .owner_token(broker_id)
             .map_err(|error| MuxError::Protocol(error.to_string()))?;
         if cancel.is_cancelled() {
             return Err(MuxError::Protocol("connection lease has ended".into()));
@@ -296,7 +299,7 @@ async fn serve_start(
         },
         output,
         attachment,
-        cancel,
+        cancel.clone(),
         guard,
     )
     .await;
@@ -486,4 +489,94 @@ fn encode_event(
         }
     };
     message.map(Into::into)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use remote_exec_proto::rpc::ExecStartRequest;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn cancellation_after_spawn_reclaims_the_unpublished_exec_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
+            "target": "spawn-cancel", "daemon_id": "spawn-cancel",
+            "default_workdir": dir.path(), "max_open_sessions": 1,
+            "exec_replay": { "dir": dir.path().join("replay") },
+        }))
+        .unwrap();
+        let state = Arc::new(remote_exec_host::build_runtime_state((&config).into()).unwrap());
+        let ownership = crate::ownership::Ownership::new(Default::default());
+        let request = || ExecStartRequest {
+            cmd: "exec sleep 30".into(),
+            workdir: None,
+            shell: None,
+            tty: false,
+            login: Some(false),
+        };
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), Default::default());
+        let (_server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Default::default());
+        let mut peer = client.open_stream().await.unwrap();
+        write_message::<msg::ExecOpen>(&mut peer, &ExecOpen::Start(request()))
+            .await
+            .unwrap();
+        let mut stream = inbound.recv().await.unwrap();
+        assert_eq!(
+            read_frame(&mut stream).await.unwrap().0,
+            MessageKind::ExecOpen
+        );
+        let cancel = CancellationToken::new();
+        let mut spawned = None;
+        let creation = async {
+            let result =
+                super::super::rpc::start_session(&state, request(), &ownership, "broker", &cancel)
+                    .await?;
+            // Cancel in the poll returning the physical spawn result, before
+            // the caller can publish ExecOpened or receive a takeover.
+            let id = &result.0.daemon_session_id;
+            let output = state.session_output(id).await.unwrap();
+            assert!(!output.state().finished());
+            spawned = Some((id.clone(), output));
+            cancel.cancel();
+            Ok(result)
+        };
+        let deadline = Duration::from_secs(5);
+        tokio::time::timeout(
+            deadline,
+            serve_start(
+                stream, &state, &cancel, &ownership, "broker", deadline, creation,
+            ),
+        )
+        .await
+        .expect("unpublished process cleanup must complete");
+        let (id, output) = spawned.expect("a real process must have started");
+        assert!(state.session_output(&id).await.is_none());
+        assert!(state.exec_session_ids_for_owner("broker").await.is_empty());
+        tokio::time::timeout(deadline, output.cancelled())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(deadline, read_frame(&mut peer))
+                .await
+                .unwrap()
+                .is_err()
+        );
+
+        let active = CancellationToken::new();
+        let (next, creation) = super::super::rpc::start_session(
+            &state,
+            request(),
+            &ownership,
+            "another-broker",
+            &active,
+        )
+        .await
+        .unwrap();
+        drop(creation);
+        state.abandon_exec_session(&next.daemon_session_id).await;
+        state.join_background_tasks().await;
+    }
 }

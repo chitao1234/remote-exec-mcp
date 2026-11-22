@@ -401,6 +401,8 @@ async fn invalid_import_sequence_keeps_written_bytes_and_skips_replace_pruning()
     enum Scenario {
         DataWithoutFile,
         Duplicate,
+        EntryWhileOpen,
+        EntryForInactiveRoot,
         FinishWhileOpen,
     }
 
@@ -416,6 +418,16 @@ async fn invalid_import_sequence_keeps_written_bytes_and_skips_replace_pruning()
             "duplicate transfer entry",
         ),
         (
+            Scenario::EntryWhileOpen,
+            "bad_request",
+            "entry already open",
+        ),
+        (
+            Scenario::EntryForInactiveRoot,
+            "bad_request",
+            "entry referenced an unknown root",
+        ),
+        (
             Scenario::FinishWhileOpen,
             "bad_request",
             "during an open entry",
@@ -426,7 +438,14 @@ async fn invalid_import_sequence_keeps_written_bytes_and_skips_replace_pruning()
         std::fs::create_dir(&destination).unwrap();
         let stale = destination.join("stale");
         std::fs::write(&stale, b"keep").unwrap();
-        let mut open = request(&destination, 1);
+        let mut open = request(
+            &destination,
+            if matches!(scenario, Scenario::EntryForInactiveRoot) {
+                2
+            } else {
+                1
+            },
+        );
         open.overwrite = TransferOverwrite::Replace;
         open.roots[0].kind = RootKind::Directory;
         let (accept, writer) = prepare_import(&context(), open).await.unwrap();
@@ -452,10 +471,24 @@ async fn invalid_import_sequence_keeps_written_bytes_and_skips_replace_pruning()
                     1,
                 )
             }
-            Scenario::FinishWhileOpen => {
-                writer.begin_entry(entry).await.unwrap();
+            Scenario::EntryForInactiveRoot => {
+                entry.root_index = 1;
+                (
+                    writer.begin_entry(entry).await.unwrap_err(),
+                    b"".as_slice(),
+                    0,
+                )
+            }
+            Scenario::EntryWhileOpen | Scenario::FinishWhileOpen => {
+                writer.begin_entry(entry.clone()).await.unwrap();
                 writer.write_data(b"half".to_vec()).await.unwrap();
-                (writer.finish().await.unwrap_err(), b"half".as_slice(), 0)
+                let error = if matches!(scenario, Scenario::EntryWhileOpen) {
+                    entry.rel_path = "unexpected".into();
+                    writer.begin_entry(entry).await.unwrap_err()
+                } else {
+                    writer.finish().await.unwrap_err()
+                };
+                (error, b"half".as_slice(), 0)
             }
         };
         let snapshot = partial(&error);
@@ -474,6 +507,7 @@ async fn invalid_import_sequence_keeps_written_bytes_and_skips_replace_pruning()
         }
         assert_eq!(writer.completed().await.unwrap_err(), error);
         assert_eq!(std::fs::read(stale).unwrap(), b"keep");
+        assert!(!destination.join("unexpected").exists());
     }
 }
 
@@ -1276,6 +1310,89 @@ async fn closing_an_export_with_backpressure_waits_for_its_producer_and_file_han
         .unwrap();
     // On Windows this also verifies that the producer closed its open file.
     temp.close().unwrap();
+}
+
+#[tokio::test]
+async fn source_size_changes_during_streaming_do_not_commit_the_destination_root() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::transfer::{TRANSFER_CHUNK_BYTES, TransferSymlinkMode};
+
+    for grow in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let destination = temp.path().join("destination");
+        let source_file = std::fs::File::create(&source).unwrap();
+        // The producer queues at most eight events. The first data message
+        // proves the file is open, and the remaining chunks keep it streaming.
+        let declared = 32 * TRANSFER_CHUNK_BYTES as u64;
+        source_file.set_len(declared).unwrap();
+        let prepared = prepare_export(
+            &context(),
+            vec![source.display().to_string()],
+            TransferSymlinkMode::Preserve,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let mut open = request(&destination, 1);
+        open.roots = prepared.roots.clone();
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        let mut stream = stream_export(prepared, accept.root_plan, TransferCompression::None);
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut started_data = false;
+            loop {
+                let result = match stream.recv().await.unwrap().unwrap() {
+                    ExportEvent::RootStart { root_index, name } => {
+                        writer.begin_root(root_index, name).await
+                    }
+                    ExportEvent::EntryStart(entry) => {
+                        assert_eq!(entry.size, declared);
+                        writer.begin_entry(entry).await
+                    }
+                    ExportEvent::Data(bytes) => {
+                        if !started_data {
+                            source_file
+                                .set_len(if grow { declared + 1 } else { 0 })
+                                .unwrap();
+                            started_data = true;
+                        }
+                        writer.write_data(bytes).await
+                    }
+                    ExportEvent::EntryEnd => writer.end_entry().await,
+                    ExportEvent::Complete { .. } => {
+                        panic!("transfer completed after the source changed")
+                    }
+                };
+                if let Err(error) = result {
+                    stream.stop().await;
+                    break error;
+                }
+            }
+        })
+        .await
+        .expect("source and destination workers must finish after a size mismatch");
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+        let snapshot = partial(&error);
+        assert_eq!(snapshot.destination_state, DestinationState::Partial);
+        assert_eq!(snapshot.files, 0);
+        assert!(snapshot.committed_roots.is_empty());
+        assert_eq!(
+            std::fs::metadata(destination).unwrap().len(),
+            snapshot.bytes
+        );
+        if grow {
+            assert!(
+                error.message.contains("more bytes than declared"),
+                "{error}"
+            );
+            assert_eq!(snapshot.bytes, declared);
+        } else {
+            assert!(error.message.contains("declared"), "{error}");
+            assert!((1..declared).contains(&snapshot.bytes));
+        }
+    }
 }
 
 #[tokio::test]

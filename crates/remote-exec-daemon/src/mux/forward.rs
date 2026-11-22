@@ -912,6 +912,7 @@ impl ForwardManager {
                         cancel,
                         connect_timeout,
                         &diagnostics,
+                        TcpStream::connect(&connect_endpoint),
                     )
                     .await
                 }
@@ -1118,13 +1119,14 @@ async fn relay_tcp_connect(
     cancel: CancellationToken,
     connect_timeout: std::time::Duration,
     diagnostics: &RelayDiagnostics,
+    connect: impl Future<Output = std::io::Result<TcpStream>>,
 ) -> anyhow::Result<()> {
     let guard = stream.abort_guard();
     let mut socket = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Ok(()),
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return Ok(()),
-        socket = tokio::time::timeout(connect_timeout, TcpStream::connect(connect_endpoint)) => {
+        socket = tokio::time::timeout(connect_timeout, connect) => {
             match socket {
                 Ok(socket) => socket.map_err(|error| {
                     anyhow::Error::new(system_error::connect_error(connect_endpoint, &error))
@@ -1862,6 +1864,100 @@ mod lifecycle_tests {
             .await
             .unwrap();
         manager.remove("next").await;
+    }
+
+    #[tokio::test]
+    async fn transport_loss_discards_an_opening_forward_and_releases_its_slot() {
+        let old = manager(1);
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let weak_listener = Arc::downgrade(&listener);
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let opening = tokio::spawn({
+            let old = old.clone();
+            async move {
+                old.register_with(registration("opening", ForwardRole::Listen), async move {
+                    started_tx.send(()).unwrap();
+                    release_rx.await.unwrap();
+                    Ok((None, Some(RetainedListener::Tcp(listener))))
+                })
+                .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            started_rx.await.unwrap();
+            let entry = record(&old, "opening", ForwardRole::Listen).await;
+            old.release_all().await;
+            assert!(opening.await.unwrap().is_err());
+            entry.closed.cancelled().await;
+            assert!(weak_listener.upgrade().is_none());
+            assert!(release_tx.send(()).is_err());
+            assert!(old.registry.entries.lock().await.is_empty());
+            old.shutdown.cancel();
+
+            let replacement = ForwardManager::new(
+                old.handle.clone(),
+                0,
+                CancellationToken::new(),
+                "replacement-connection".into(),
+                old.broker_id.clone(),
+                old.ownership.clone(),
+                old.registry.clone(),
+                ForwardRuntimeLimits {
+                    connect_timeout: Duration::from_secs(1),
+                    max_active_tcp_streams: 8,
+                    max_udp_peers: 8,
+                },
+            );
+            let replacement = Arc::new(replacement);
+            let bound = replacement
+                .register(registration("opening", ForwardRole::Listen))
+                .await
+                .unwrap();
+            assert!(bound.is_some());
+            replacement.remove("opening").await;
+        })
+        .await
+        .expect("connection cleanup must discard the pending owner before re-registration");
+    }
+
+    #[tokio::test]
+    async fn stalled_tcp_connect_preserves_the_typed_forward_error() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), Default::default());
+        let (_server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Default::default());
+        let mut peer = client.open_stream().await.unwrap();
+        remote_exec_mux::write_frame(&mut peer, MessageKind::RawData, b"start")
+            .await
+            .unwrap();
+        let mut lane = inbound.recv().await.unwrap();
+        let endpoint = "127.0.0.1:12345";
+        let diagnostics = RelayDiagnostics::new("connect-timeout".into(), ForwardRole::Connect);
+        let error = relay_tcp_connect(
+            &mut lane,
+            endpoint,
+            CancellationToken::new(),
+            Duration::ZERO,
+            &diagnostics,
+            std::future::pending(),
+        )
+        .await
+        .unwrap_err();
+        assert!(!routine_relay_end(&error));
+        let error = error.downcast::<DomainError>().unwrap();
+        assert_eq!(
+            error.code.as_str(),
+            RpcErrorCode::PortConnectFailed.wire_value()
+        );
+        let system = error.system.unwrap();
+        assert_eq!(system.kind, "timed_out");
+        assert_eq!(system.endpoint.as_deref(), Some(endpoint));
+        assert!(system.os_code.is_none());
+        tokio::time::timeout(Duration::from_secs(3), peer.abort_handle().closed())
+            .await
+            .unwrap();
+        client.ping(Duration::from_secs(3)).await.unwrap();
     }
 
     #[tokio::test]
