@@ -20,6 +20,12 @@ pub struct BrokerFixture {
 }
 
 impl BrokerFixture {
+    pub async fn restart(&mut self) {
+        self.client.close().await.unwrap();
+        self.client =
+            super::spawners::spawn_broker_child(&self._tempdir.path().join("broker.toml")).await;
+    }
+
     pub async fn shutdown(mut self) {
         tokio::time::timeout(std::time::Duration::from_secs(15), self.client.close())
             .await

@@ -611,6 +611,79 @@ async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
 }
 
 #[tokio::test]
+async fn export_rejects_an_unexpected_frame_after_data_and_keeps_the_link_usable() {
+    use std::time::Duration;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let source = fixture.workdir.join("large-source");
+    std::fs::File::create(&source)
+        .unwrap()
+        .set_len(8 * 1024 * 1024)
+        .unwrap();
+    let sources = vec![source.display().to_string()];
+    let (mut export, _) = open_export(&mux, sources.clone(), TransferCompression::None).await;
+    write_json(
+        &mut export,
+        MessageKind::TransferAccept,
+        &TransferAccept {
+            destination_mode: TransferMode::Exact,
+            resolved_destination: "unused".into(),
+            root_plan: vec!["output".into()],
+            compression: TransferCompression::None,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(
+            read_frame(&mut export).await.unwrap().0,
+            MessageKind::RootStart
+        );
+        assert_eq!(
+            read_frame(&mut export).await.unwrap().0,
+            MessageKind::EntryStart
+        );
+        assert_eq!(
+            read_frame(&mut export).await.unwrap().0,
+            MessageKind::RawData
+        );
+        remote_exec_mux::write_frame(&mut export, MessageKind::RawData, b"unexpected")
+            .await
+            .unwrap();
+        let error = loop {
+            let (kind, body) = read_frame(&mut export).await.unwrap();
+            if kind == MessageKind::Error {
+                break remote_exec_test_support::wire_fixture::decode::<
+                    remote_exec_proto::wire_contract::Error,
+                >(&body)
+                .unwrap();
+            }
+            assert_eq!(kind, MessageKind::RawData);
+        };
+        let error = remote_exec_mux::wire_to_domain(&error);
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert!(
+            error.message.contains("unexpected transfer export frame"),
+            "{error}"
+        );
+        let target = fixture.workdir.join("retry");
+        let summary = run_transfer(
+            &mux,
+            sources,
+            &target,
+            TransferMode::Exact,
+            TransferOverwrite::Merge,
+            false,
+            TransferCompression::None,
+        )
+        .await;
+        assert_eq!(summary.bytes, 8 * 1024 * 1024);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn export_peer_error_after_data_stops_the_stream_without_a_success_result() {
     use std::time::Duration;
 

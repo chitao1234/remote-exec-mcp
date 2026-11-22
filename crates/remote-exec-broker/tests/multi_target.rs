@@ -2534,6 +2534,13 @@ async fn removed_exec_endpoint_after_restart_returns_lost_with_its_saved_output(
             .remove(DEFAULT_TEST_TARGET);
         std::fs::write(&config_path, toml::to_string(&config).unwrap()).unwrap();
         cluster.broker.restart().await;
+        let rejected = cluster.broker.raw_call_tool(
+            "write_stdin", serde_json::json!({
+                "session_id": session_id, "chars": "stale input", "yield_time_ms": 250,
+            }),
+        ).await;
+        assert!(rejected.is_error, "{}", rejected.text_output());
+        assert_eq!(rejected.structured_content["error"]["code"], "stdin_closed", "{}", rejected.text_output());
         let lost = cluster
             .broker
             .call_tool(

@@ -63,3 +63,21 @@ fn windows_entry_name(path: &Path) -> io::Result<OsString> {
         .unwrap_or(data.cFileName.len());
     Ok(OsString::from_wide(&data.cFileName[..end]))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lookup_preserves_real_spelling_and_rejects_globs() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("MixedCase.txt");
+        fs::write(&original, b"sentinel").unwrap();
+        let mut alias = temp.path().join("mixedcase.txt");
+        resolve_spelling(&mut alias).unwrap();
+        assert_eq!(alias, original);
+        let error = windows_entry_name(&temp.path().join("Mixed*.txt")).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(fs::read(original).unwrap(), b"sentinel");
+    }
+}

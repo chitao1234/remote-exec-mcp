@@ -159,6 +159,24 @@ pub async fn write_encoded(
     flush_frame(writer).await
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_MESSAGE_MINOR: std::cell::Cell<Option<(MessageKind, u16)>> = const { std::cell::Cell::new(None) };
+}
+
+fn check_message_minor(kind: MessageKind, minor: u16) -> Result<(), FrameError> {
+    let since = kind.since_minor();
+    #[cfg(test)]
+    let since = TEST_MESSAGE_MINOR.with(|fixture| match fixture.get() {
+        Some((fixture_kind, fixture_minor)) if fixture_kind == kind => fixture_minor,
+        _ => since,
+    });
+    if since > minor {
+        return Err(FrameError::UnsupportedMinor { kind, minor });
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct ReceiveState {
     prefix: [u8; 10],
@@ -251,9 +269,7 @@ impl ReceiveState {
             }
             self.kind = Some(MessageKind::from_id(kind[0]).ok_or(FrameError::InvalidKind)?);
             let kind = self.kind.unwrap();
-            if kind.since_minor() > minor {
-                return Poll::Ready(Err(FrameError::UnsupportedMinor { kind, minor }));
-            }
+            check_message_minor(kind, minor)?;
             let length = self.length.unwrap();
             if length as u64 > kind.max_envelope_bytes() {
                 return Poll::Ready(Err(FrameError::TooLarge));
@@ -571,12 +587,9 @@ macro_rules! frame_read_impl {
                 if !end {
                     return Poll::Ready(Err(FrameError::Unusable));
                 }
-                if kind.since_minor() > this.protocol_minor {
+                if let Err(error) = check_message_minor(kind, this.protocol_minor) {
                     this.receive.failed = true;
-                    return Poll::Ready(Err(FrameError::UnsupportedMinor {
-                        kind,
-                        minor: this.protocol_minor,
-                    }));
+                    return Poll::Ready(Err(error));
                 }
                 Poll::Ready(Ok((kind, body)))
             }
@@ -618,12 +631,7 @@ macro_rules! frame_write_impl {
                 kind: MessageKind,
                 body: &mut MessageBody,
             ) -> Result<(), FrameError> {
-                if kind.since_minor() > self.protocol_minor {
-                    return Err(FrameError::UnsupportedMinor {
-                        kind,
-                        minor: self.protocol_minor,
-                    });
-                }
+                check_message_minor(kind, self.protocol_minor)?;
                 self.send.enqueue(kind, body)
             }
             fn poll_flush_frame(

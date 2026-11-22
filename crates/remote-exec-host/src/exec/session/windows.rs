@@ -387,6 +387,41 @@ pub(super) async fn debug_report(cmd: &SpawnCommand, cwd: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn conpty_drains_final_output_and_reports_the_native_exit_status() {
+        use super::*;
+        use std::time::Duration;
+        if !supports_pty_with_override(Some(WindowsPtyBackendOverride::PortablePty)) {
+            return;
+        }
+        let command = SpawnCommand::from_argv(&[
+            "cmd.exe".into(),
+            "/d".into(),
+            "/c".into(),
+            "echo conpty-final-output & exit /b 23".into(),
+        ])
+        .unwrap();
+        let mut session = spawn_tty_session(
+            &command,
+            &std::env::current_dir().unwrap(),
+            Some(WindowsPtyBackendOverride::PortablePty),
+            &ProcessEnvironment::capture_current(),
+            &super::super::spawn::test_replay_root(),
+        )
+        .unwrap();
+        let output = session.output_handle();
+        assert!(output.wait_finished(Duration::from_secs(10)).await);
+        assert_eq!(output.state().exit_code(), Some(23));
+        assert!(
+            session
+                .read_available()
+                .await
+                .unwrap()
+                .contains("conpty-final-output")
+        );
+        output.join_capture().await;
+    }
+
     #[cfg(feature = "winpty")]
     #[tokio::test]
     async fn winpty_output_reaches_real_agent_eof_after_final_console_drain() {

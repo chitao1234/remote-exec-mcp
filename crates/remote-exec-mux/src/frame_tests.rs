@@ -522,6 +522,65 @@ fn raw_forwarding_cannot_bypass_a_partial_frame_but_works_at_boundaries() {
 }
 
 #[test]
+fn piece_then_whole_frame_read_poison_the_receiver() {
+    let io = ControlledIo::default();
+    let data = vec![b'a'; 64 * 1024 + 1];
+    let wire = encode_frame(MessageKind::RawData, &data).unwrap();
+    let mut reader = FramedRead::new(io.clone());
+    io.feed(&wire[..wire.len() - 1]);
+    let first = ready(super::read_frame_piece(&mut reader)).unwrap();
+    assert!(first.first && !first.end);
+    assert_eq!(first.body, data[..data.len() - 1]);
+    io.feed(&wire[wire.len() - 1..]);
+    assert!(matches!(
+        ready(read_frame(&mut reader)),
+        Err(FrameError::Unusable)
+    ));
+    assert!(matches!(
+        ready(super::read_frame_piece(&mut reader)),
+        Err(FrameError::Unusable)
+    ));
+}
+
+#[test]
+fn higher_minor_rejects_reads_and_keeps_unsent_writes_reusable() {
+    let fixture = MessageKind::ImageReadComplete;
+    super::TEST_MESSAGE_MINOR.with(|minor| minor.set(Some((fixture, 1))));
+    let io = ControlledIo::default();
+    io.feed(&encode_frame(fixture, b"fixture").unwrap());
+    let mut reader = FramedRead::new(io.clone());
+    let mut writer = FramedWrite::new(io.clone());
+    assert!(
+        matches!(ready(read_frame(&mut reader)), Err(FrameError::UnsupportedMinor { kind, minor: 0 }) if kind == fixture)
+    );
+    assert!(matches!(
+        ready(read_frame(&mut reader)),
+        Err(FrameError::Unusable)
+    ));
+    let mut body = remote_exec_proto::message_codec::MessageBody::new(b"fixture".as_slice());
+    assert!(
+        matches!(writer.enqueue_owned_frame(fixture, &mut body), Err(FrameError::UnsupportedMinor { kind, minor: 0 }) if kind == fixture)
+    );
+    assert_eq!(body.len(), 7);
+    assert!(!writer.frame_pending());
+
+    io.permit_write(usize::MAX, true);
+    ready(write_frame(&mut writer, MessageKind::ExecProgress, b"ok")).unwrap();
+    assert_eq!(
+        io.output(),
+        encode_frame(MessageKind::ExecProgress, b"ok").unwrap()
+    );
+    let accepted = ControlledIo::default();
+    accepted.feed(&encode_frame(fixture, b"fixture").unwrap());
+    let mut reader = Framed::new(accepted).with_protocol_minor(1);
+    assert_eq!(
+        ready(read_frame(&mut reader)).unwrap(),
+        (fixture, b"fixture".to_vec())
+    );
+    super::TEST_MESSAGE_MINOR.with(|minor| minor.set(None));
+}
+
+#[test]
 fn invalid_outbound_length_never_enters_the_send_queue() {
     let io = ControlledIo::default();
     let mut writer = FramedWrite::new(io.clone());

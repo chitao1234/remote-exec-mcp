@@ -653,6 +653,7 @@ fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
 pub(crate) mod tests {
     use super::*;
     use remote_exec_proto::wire_contract::{TranscriptAck, TranscriptOpen};
+    use std::sync::Arc;
 
     async fn open_test_archive(
         inbound: &mut mpsc::Receiver<MuxStream>,
@@ -692,8 +693,23 @@ pub(crate) mod tests {
         mpsc::Receiver<MuxStream>,
     ) {
         let (link, peer, inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
-        let config: crate::config::TargetConfig =
+        let backend = test_backend(link, 3_000);
+        let (mut sink, manager) = RemoteTranscriptSink::start(backend.clone(), session_id.into());
+        sink.request_timeout = Duration::from_secs(3);
+        let manager = tokio::spawn(async move {
+            manager.await;
+            drop(peer);
+        });
+        (sink, manager, backend, inbound)
+    }
+
+    pub(crate) fn test_backend(
+        link: Arc<crate::daemon_link::DaemonLink>,
+        request_ms: u64,
+    ) -> TargetBackend {
+        let mut config: crate::config::TargetConfig =
             toml::from_str(r#"base_url = "reverse""#).unwrap();
+        config.timeouts.request_ms = request_ms;
         let client = crate::daemon_client::DaemonClient::new(
             "test",
             &config,
@@ -703,14 +719,7 @@ pub(crate) mod tests {
             crate::daemon_client::DaemonIdentityDirectory::default().target("test"),
         )
         .unwrap();
-        let backend = TargetBackend::remote(client);
-        let (mut sink, manager) = RemoteTranscriptSink::start(backend.clone(), session_id.into());
-        sink.request_timeout = Duration::from_secs(3);
-        let manager = tokio::spawn(async move {
-            manager.await;
-            drop(peer);
-        });
-        (sink, manager, backend, inbound)
+        TargetBackend::remote(client)
     }
 
     async fn test_sink() -> (

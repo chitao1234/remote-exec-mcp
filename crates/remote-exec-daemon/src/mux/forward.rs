@@ -1868,6 +1868,15 @@ mod lifecycle_tests {
 
     #[tokio::test]
     async fn transport_loss_discards_an_opening_forward_and_releases_its_slot() {
+        check_opening_forward_cleanup(false).await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_preparation_before_a_replacement_registers_the_forward() {
+        check_opening_forward_cleanup(true).await;
+    }
+
+    async fn check_opening_forward_cleanup(shutdown_first: bool) {
         let old = manager(1);
         let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
         let weak_listener = Arc::downgrade(&listener);
@@ -1887,8 +1896,16 @@ mod lifecycle_tests {
         tokio::time::timeout(Duration::from_secs(3), async {
             started_rx.await.unwrap();
             let entry = record(&old, "opening", ForwardRole::Listen).await;
+            if shutdown_first {
+                old.shutdown.cancel();
+            }
             old.release_all().await;
-            assert!(opening.await.unwrap().is_err());
+            let error = opening.await.unwrap().unwrap_err();
+            assert_eq!(
+                error.code.as_str(),
+                RpcErrorCode::RequestTimeout.wire_value()
+            );
+            assert!(error.message.contains("registration was cancelled"));
             entry.closed.cancelled().await;
             assert!(weak_listener.upgrade().is_none());
             assert!(release_tx.send(()).is_err());

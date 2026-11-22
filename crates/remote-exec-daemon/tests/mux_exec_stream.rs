@@ -51,6 +51,103 @@ async fn start_detached(
 }
 
 #[tokio::test]
+async fn stdin_rejects_unexpected_and_truncated_frames_after_admitting_the_writer() {
+    use tokio::io::AsyncWriteExt;
+    let fixture =
+        spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, "max_open_sessions = 1\n").await;
+    let mux = fixture.connect_mux().await;
+    let command = if cfg!(windows) {
+        "set /p TEST_INPUT="
+    } else {
+        "IFS= read -r input"
+    };
+    for truncated in [false, true] {
+        let session = start_detached(&mux, command, true).await;
+        let mut output = attach(&mux, &session.daemon_session_id, 0).await;
+        replay_info(&mut output).await;
+        let mut input = mux
+            .write_request(
+                MessageKind::ExecWriteStart,
+                &ExecWriteStart {
+                    daemon_session_id: session.daemon_session_id.clone(),
+                    content_bytes: 9,
+                    pty_size: None,
+                },
+            )
+            .await;
+        remote_exec_mux::write_frame(&mut input, MessageKind::RawData, b"x")
+            .await
+            .unwrap();
+        if truncated {
+            let bytes =
+                remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"12345678")
+                    .unwrap();
+            input.write_all(&bytes[..bytes.len() - 1]).await.unwrap();
+            input.shutdown().await.unwrap();
+        } else {
+            remote_exec_mux::write_frame(&mut input, MessageKind::ExecProgress, b"unexpected")
+                .await
+                .unwrap();
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart),
+        )
+        .await
+        .unwrap();
+        let Err(remote_exec_mux::RpcError::Remote(error)) = result else {
+            panic!("wanted a typed stdin error, got {result:?}");
+        };
+        assert_eq!(error.code.as_str(), "bad_request");
+        let expected = if truncated {
+            "stdin stream failed"
+        } else {
+            "unexpected stdin data frame"
+        };
+        assert!(error.message.contains(expected), "{error}");
+        let (_, exit) = tokio::time::timeout(Duration::from_secs(5), collect_to_exit(&mut output))
+            .await
+            .unwrap();
+        release(
+            &mux,
+            &session.daemon_session_id,
+            ExecReleaseMode::Committed(exit.final_offset),
+        )
+        .await;
+    }
+    mux.client.ping(Duration::from_secs(2)).await.unwrap();
+}
+
+#[tokio::test]
+async fn unexpected_output_control_closes_only_the_attachment() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let command = if cfg!(windows) {
+        "ping -n 20 127.0.0.1 >nul"
+    } else {
+        "sleep 30"
+    };
+    let session = start_detached(&mux, command, false).await;
+    let mut output = attach(&mux, &session.daemon_session_id, 0).await;
+    replay_info(&mut output).await;
+    remote_exec_mux::write_frame(&mut output, MessageKind::RawData, b"unexpected")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), output.abort_handle().closed())
+        .await
+        .unwrap();
+    let mut retry = attach(&mux, &session.daemon_session_id, 0).await;
+    replay_info(&mut retry).await;
+    drop(retry);
+    release(
+        &mux,
+        &session.daemon_session_id,
+        ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn stdin_metadata_rejection_does_not_wait_for_body_or_fin() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = fixture.connect_mux().await;
@@ -384,7 +481,6 @@ async fn stdin_rejects_excess_bytes_and_invalid_utf8_after_a_written_prefix() {
     assert_exec_capacity_reusable(&mux).await;
 }
 
-#[cfg(unix)]
 async fn replay_info(stream: &mut MuxStream) -> ReplayInfo {
     let (kind, _) = read_frame(stream).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOpened);

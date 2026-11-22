@@ -12,7 +12,7 @@ use std::task::Poll;
 
 use remote_exec_host::TransferError;
 use remote_exec_host::transfer::stream::{
-    ExportEvent, TransferContext, prepare_export, prepare_import, stream_export,
+    ExportEvent, ExportStream, TransferContext, prepare_export, prepare_import, stream_export,
 };
 use remote_exec_mux::{FrameWrite, MuxStream, StreamAbortGuard, read_frame, write_message};
 use remote_exec_proto::error::Error as DomainError;
@@ -111,7 +111,17 @@ pub(crate) async fn serve_export(
     if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
         return;
     }
-    let mut events = stream_export(prepared, accept.root_plan.clone(), accept.compression);
+    let events = stream_export(prepared, accept.root_plan, accept.compression);
+    send_export_events(stream, guard, events, cancel).await;
+}
+
+async fn send_export_events(
+    mut stream: MuxStream,
+    mut guard: StreamAbortGuard,
+    mut events: ExportStream,
+    cancel: CancellationToken,
+) {
+    let minor = stream.protocol_minor();
     enum Sending {
         Idle,
         Frame,
@@ -423,4 +433,64 @@ fn log_remote_error(body: &[u8], minor: u16) -> Result<(), CodecError> {
     let error = remote_exec_proto::transfer::error_from_wire(&error);
     tracing::debug!(code = %error.code.as_str(), message = %error.message, "peer reported a transfer error");
     Ok(())
+}
+
+#[cfg(test)]
+mod export_terminal_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn producer_eof_without_completion_has_a_typed_error() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), Default::default());
+        let (_server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Default::default());
+        let mut peer = client.open_stream().await.unwrap();
+        remote_exec_mux::write_frame(&mut peer, MessageKind::RawData, b"start")
+            .await
+            .unwrap();
+        let mut stream = inbound.recv().await.unwrap();
+        assert_eq!(
+            read_frame(&mut stream).await.unwrap().0,
+            MessageKind::RawData
+        );
+        let context = TransferContext {
+            daemon_id: "test".into(),
+            daemon_instance_id: "instance".into(),
+            windows_posix_root: None,
+            sandbox: None,
+            limits: Default::default(),
+            supports_compression: true,
+        };
+        let prepared = prepare_export(
+            &context,
+            Vec::new(),
+            remote_exec_proto::transfer::TransferSymlinkMode::Preserve,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let mut events = stream_export(
+            prepared,
+            Vec::new(),
+            remote_exec_proto::transfer::TransferCompression::None,
+        );
+        assert!(matches!(
+            events.recv().await,
+            Some(Ok(ExportEvent::Complete { .. }))
+        ));
+        assert!(events.recv().await.is_none());
+        let guard = stream.abort_guard();
+        send_export_events(stream, guard, events, CancellationToken::new()).await;
+        let (kind, body) = read_frame(&mut peer).await.unwrap();
+        assert_eq!(kind, MessageKind::Error);
+        let error = message_codec::decode::<msg::Error>(&body, peer.protocol_minor()).unwrap();
+        let error = remote_exec_mux::wire_to_domain(&error);
+        assert_eq!(error.code.as_str(), RpcErrorCode::Internal.wire_value());
+        assert_eq!(error.message, "transfer export stream ended unexpectedly");
+        assert!(matches!(
+            read_frame(&mut peer).await,
+            Err(remote_exec_mux::FrameError::Eof)
+        ));
+    }
 }

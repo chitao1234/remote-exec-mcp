@@ -789,6 +789,57 @@ fn write_error(path: &Path, err: std::io::Error) -> FileError {
 mod tests {
     use super::{ReadSelection, count_lines};
 
+    #[tokio::test]
+    async fn truncated_legacy_character_maps_to_file_decode_failed() {
+        use super::{FileReadStream, LegacyReadDecoder, ReadEncoding};
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("legacy.txt");
+        std::fs::write(&path, [0x82]).unwrap(); // Incomplete Shift_JIS lead byte.
+        let mut stream = FileReadStream {
+            file: tokio::fs::File::open(&path).await.unwrap(),
+            path,
+            input: vec![0; 32].into_boxed_slice(),
+            input_at: 0,
+            input_len: 0,
+            encoding: ReadEncoding::Utf8,
+            legacy: Some(LegacyReadDecoder {
+                decoder: encoding_rs::SHIFT_JIS.new_decoder_without_bom_handling(),
+                output: vec![0; 32].into_boxed_slice(),
+                at: 0,
+                len: 0,
+                finished: false,
+            }),
+            selection: ReadSelection::new(None, 2, 128),
+            summary: None,
+        };
+        let error = stream.next_chunk().await.unwrap_err();
+        assert_eq!(
+            error.code(),
+            remote_exec_proto::rpc::RpcErrorCode::FileDecodeFailed
+        );
+        assert!(stream.completion().is_none());
+    }
+
+    #[tokio::test]
+    async fn conversion_flush_io_failure_maps_to_file_write_failed() {
+        use crate::text_file::{TextEncoding, TextWriter};
+        let (writer, reader) = tokio::io::duplex(8);
+        let encoding = TextEncoding::Detected {
+            encoding: encoding_rs::UTF_16LE,
+            bom: vec![0xff, 0xfe],
+        };
+        let mut writer = TextWriter::new(writer, &encoding, None).await.unwrap();
+        writer.write("text").await.unwrap();
+        drop(reader);
+        let error = writer.finish().await.unwrap_err();
+        let error = super::text_write_encoding_error(std::path::Path::new("utf16.txt"), error);
+        assert_eq!(
+            error.code(),
+            remote_exec_proto::rpc::RpcErrorCode::FileWriteFailed
+        );
+        assert!(error.to_string().contains("unable to write file"));
+    }
+
     #[test]
     fn selected_lines_stream_crlf_and_unknown_total() {
         let mut selection = ReadSelection::new(Some(0), 2, 1024);

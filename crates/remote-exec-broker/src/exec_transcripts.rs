@@ -2520,6 +2520,215 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn exec_attachment_rejects_a_foreign_principal_and_times_out_a_silent_peer() {
+        use remote_exec_proto::generated::contract::MessageKind;
+        let (link, _peer, mut inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
+        let info = link.cached_info();
+        let backend = crate::transcript_sink::tests::test_backend(link, 200);
+        let resume = ExecResume {
+            daemon_session_id: "saved-source".into(),
+            from_offset: 3,
+        };
+        let foreign = ("another-daemon".into(), info.daemon_instance_id.clone());
+        let Err(error) = bound_exec_attach(&backend, &foreign, &resume).await else {
+            panic!("foreign principal accepted a resume");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("selects another daemon principal"),
+            "{error}"
+        );
+        assert!(matches!(
+            inbound.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+
+        let identity = (info.daemon_id.clone(), info.daemon_instance_id.clone());
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(bound_exec_attach(&backend, &identity, &resume), async {
+                let mut peer = inbound.recv().await.unwrap();
+                assert_eq!(
+                    remote_exec_mux::read_frame(&mut peer).await.unwrap().0,
+                    MessageKind::ExecOpen
+                );
+                peer.abort_handle().closed().await;
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(DaemonClientError::RequestTimeout(_))));
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn archival_read_error_preserves_the_known_terminal_from_a_source_lost_seal() {
+        use remote_exec_proto::generated::contract::MessageKind;
+        use remote_exec_proto::generated::messages::message as msg;
+        let (_root, transcripts, view, sessions) = context().await;
+        let record = sessions.snapshot(&view.public_session_id).unwrap();
+        let known = terminal(9);
+        let (sink, manager, backend, mut inbound) =
+            crate::transcript_sink::tests::test_sink_for(&view.public_session_id).await;
+        let failed = DomainError::new(RpcErrorCode::FileReadFailed, "archive read failed");
+        let responder = async {
+            for _ in 0..2 {
+                let mut peer = inbound.recv().await.unwrap();
+                assert_eq!(
+                    remote_exec_mux::read_frame(&mut peer).await.unwrap().0,
+                    MessageKind::TranscriptOpen
+                );
+                remote_exec_mux::write_message::<msg::TranscriptOpenResult>(
+                    &mut peer,
+                    &TranscriptOpenResult {
+                        path: "sealed.log".into(),
+                        received_offset: 3,
+                        total_bytes: 3,
+                        earliest_offset: 0,
+                        seal: Some(TranscriptSeal {
+                            captured_through: 3,
+                            completion: BrokerCompletion::SourceLost(ExecSourceLost {
+                                reason: ExecLossReason::ReplayUnavailable,
+                                error: None,
+                                known_terminal: Some(known.clone()),
+                            }),
+                        }),
+                    },
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    remote_exec_mux::read_frame(&mut peer).await.unwrap().0,
+                    MessageKind::TranscriptRead
+                );
+                remote_exec_mux::write_error(&mut peer, &failed)
+                    .await
+                    .unwrap();
+                tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
+            }
+        };
+        let (opened, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                transcripts.open_view(&record, sessions.clone(), ViewTranscript::Remote(sink)),
+                responder
+            )
+        })
+        .await
+        .unwrap();
+        let Err(error) = opened else {
+            panic!("archive unexpectedly read");
+        };
+        let error = error.downcast::<ArchiveFailure>().unwrap();
+        assert_eq!(error.error, failed);
+        assert_eq!(error.known_terminal, Some(known));
+        manager.await.unwrap();
+        backend.shutdown().await;
+        transcripts.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_append_failure_preserves_the_durable_cursor_and_can_retry() {
+        use remote_exec_proto::generated::{contract::MessageKind, messages::message as msg};
+        let (_root, transcripts, mut view, sessions) = context().await;
+        view.append(0, "abc").await.unwrap();
+        let (sink, manager, backend, mut inbound) =
+            crate::transcript_sink::tests::test_sink_for(&view.public_session_id).await;
+        Arc::get_mut(&mut view).unwrap().transcript = ViewTranscript::Remote(sink);
+        let failed = DomainError::new(
+            RpcErrorCode::FileWriteFailed,
+            "archive disk rejected the append",
+        );
+        for reject in [true, false] {
+            let events = vec![
+                ExecEvent::Output {
+                    from_offset: 3,
+                    text: bytes::Bytes::from_static(b"def"),
+                },
+                ExecEvent::Interrupted(DaemonClientError::Transport(anyhow::anyhow!(
+                    "end of test"
+                ))),
+            ];
+            let cancel = CancellationToken::new();
+            let responder =
+                async {
+                    let mut peer = inbound.recv().await.unwrap();
+                    let (kind, body) = remote_exec_mux::read_frame(&mut peer).await.unwrap();
+                    assert_eq!(kind, MessageKind::TranscriptOpen);
+                    let opened = remote_exec_proto::message_codec::decode::<msg::TranscriptOpen>(
+                        &body,
+                        peer.protocol_minor(),
+                    )
+                    .unwrap();
+                    assert_eq!(opened.from_offset, 3);
+                    remote_exec_mux::write_message::<msg::TranscriptOpenResult>(
+                        &mut peer,
+                        &TranscriptOpenResult {
+                            path: "archive.log".into(),
+                            received_offset: 3,
+                            total_bytes: 3,
+                            earliest_offset: 0,
+                            seal: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    let (kind, body) = remote_exec_mux::read_frame(&mut peer).await.unwrap();
+                    assert_eq!(kind, MessageKind::TranscriptAppendHeader);
+                    let append = remote_exec_proto::message_codec::decode::<
+                        msg::TranscriptAppendHeader,
+                    >(&body, peer.protocol_minor())
+                    .unwrap();
+                    assert_eq!((append.from_offset, append.length), (3, 3));
+                    assert_eq!(
+                        remote_exec_mux::read_frame(&mut peer).await.unwrap(),
+                        (MessageKind::RawData, b"def".to_vec())
+                    );
+                    if reject {
+                        remote_exec_mux::write_error(&mut peer, &failed)
+                            .await
+                            .unwrap();
+                    } else {
+                        remote_exec_mux::write_message::<msg::TranscriptAck>(
+                            &mut peer,
+                            &TranscriptAck {
+                                through_offset: 6,
+                                earliest_offset: 0,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                    }
+                };
+            let (outcome, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(
+                    relay_stream(&view, event_stream(events), &cancel),
+                    responder
+                )
+            })
+            .await
+            .unwrap();
+            let error = outcome.unwrap_err();
+            if reject {
+                assert_eq!(error.downcast::<ArchiveFailure>().unwrap().error, failed);
+                assert_eq!(view.received(), 3);
+            } else {
+                assert_eq!(view.received(), 6);
+            }
+            assert_eq!(
+                sessions
+                    .snapshot(&view.public_session_id)
+                    .unwrap()
+                    .captured_through,
+                view.received()
+            );
+        }
+        drop(view);
+        manager.await.unwrap();
+        backend.shutdown().await;
+        transcripts.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn remote_output_without_a_gap_does_not_reach_the_archive() {
         let (_root, transcripts, mut view, sessions) = context().await;
         view.append(0, "abc").await.unwrap();

@@ -73,6 +73,7 @@ async fn invalid_import_plans_leave_the_destination_untouched() {
         ("root count", "transfer_limit_exceeded", "root count"),
         ("name bytes", "transfer_limit_exceeded", "root name"),
         ("no roots", "bad_request", "no source roots"),
+        ("unexpanded", "bad_request", "must be expanded"),
         (
             "compression",
             "transfer_compression_unsupported",
@@ -117,6 +118,7 @@ async fn invalid_import_plans_leave_the_destination_untouched() {
                 }
             }
             "no roots" => open.roots.clear(),
+            "unexpanded" => open.roots[0].kind = RootKind::Multiple,
             "compression" => {
                 context.supports_compression = false;
                 open.compression = TransferCompression::Zstd;
@@ -724,6 +726,134 @@ async fn cancellation_owns_worker_exit_and_prevents_later_entry_creation() {
 }
 
 #[tokio::test]
+async fn cancelled_import_reports_the_written_prefix_and_can_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let open = request(&destination, 1);
+    let (accept, writer) = prepare_import(&context(), open.clone()).await.unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(6)).await.unwrap();
+    writer.write_data(b"pre".to_vec()).await.unwrap();
+    writer.cancel();
+    let error = tokio::time::timeout(std::time::Duration::from_secs(5), writer.completed())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "transfer_failed");
+    assert!(error.message.contains("cancelled"));
+    assert_eq!(partial(&error).destination_state, DestinationState::Partial);
+    assert_eq!(partial(&error).bytes, 3);
+    assert!(partial(&error).committed_roots.is_empty());
+    assert_eq!(std::fs::read(&destination).unwrap(), b"pre");
+
+    let (accept, retry) = prepare_import(&context(), open).await.unwrap();
+    retry
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    retry.begin_entry(file(4)).await.unwrap();
+    retry.write_data(b"done".to_vec()).await.unwrap();
+    retry.end_entry().await.unwrap();
+    assert_eq!(retry.finish().await.unwrap().committed_roots.len(), 1);
+    assert_eq!(std::fs::read(destination).unwrap(), b"done");
+}
+
+#[tokio::test]
+#[cfg(windows)]
+async fn windows_import_rejects_device_and_aliased_names_without_overwriting() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    std::fs::create_dir(&destination).unwrap();
+    let existing = destination.join("MixedCase.txt");
+    std::fs::write(&existing, b"sentinel").unwrap();
+    for name in ["NUL.txt", "COM1.bin", "bad.", "bad "] {
+        let mut open = request(&destination, 2);
+        open.roots[0].name = name.into();
+        let Err(error) = prepare_import(&context(), open).await else {
+            panic!("Windows accepted the destination name {name:?}");
+        };
+        assert_eq!(error.code.as_str(), "transfer_destination_unsupported");
+        assert_eq!(
+            partial(&error).destination_state,
+            DestinationState::Unchanged
+        );
+    }
+    let mut open = request(&destination, 2);
+    open.roots[0].name = "MixedCase.txt".into();
+    open.roots[1].name = "mixedcase.TXT".into();
+    let Err(error) = prepare_import(&context(), open).await else {
+        panic!("Windows accepted two roots for the same entry");
+    };
+    assert_eq!(error.code.as_str(), "transfer_destination_exists");
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert_eq!(std::fs::read(existing).unwrap(), b"sentinel");
+    assert_eq!(std::fs::read_dir(destination).unwrap().count(), 1);
+}
+
+#[tokio::test]
+async fn transfer_sandbox_denies_destination_roots_and_source_entries() {
+    use remote_exec_host::sandbox::compile_filesystem_sandbox;
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::sandbox::FilesystemSandbox;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("tree");
+    std::fs::create_dir(&parent).unwrap();
+    let denied = parent.join("denied");
+    std::fs::write(&denied, b"sentinel").unwrap();
+    let mut sandbox = FilesystemSandbox::default();
+    sandbox.read.deny.push(denied.display().to_string());
+    sandbox.write.deny.push(denied.display().to_string());
+    let mut context = context();
+    context.sandbox = Some(compile_filesystem_sandbox(&sandbox).unwrap());
+
+    let mut open = request(&denied, 1);
+    open.overwrite = TransferOverwrite::Replace;
+    let Err(error) = prepare_import(&context, open).await else {
+        panic!("sandbox allowed import over the sentinel");
+    };
+    assert_eq!(error.code.as_str(), "sandbox_denied");
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert_eq!(std::fs::read(&denied).unwrap(), b"sentinel");
+
+    let prepare = |path: &std::path::Path| {
+        prepare_export(
+            &context,
+            vec![path.display().to_string()],
+            TransferSymlinkMode::Preserve,
+            Vec::new(),
+        )
+    };
+    let Err(error) = prepare(&denied).await else {
+        panic!("sandbox allowed a denied source root");
+    };
+    assert_eq!(error.code(), RpcErrorCode::SandboxDenied);
+    let prepared = prepare(&parent).await.unwrap();
+    let mut stream = stream_export(prepared, vec!["tree".into()], TransferCompression::None);
+    let error = loop {
+        match stream.recv().await.expect("export terminal result") {
+            Ok(ExportEvent::RootStart { .. } | ExportEvent::EntryEnd) => {}
+            Ok(ExportEvent::EntryStart(entry)) => assert_eq!(entry.kind, EntryKind::Directory),
+            Err(error) => break error,
+            _ => panic!("sandbox allowed data or successful completion"),
+        }
+    };
+    assert_eq!(error.code(), RpcErrorCode::SandboxDenied);
+    assert!(stream.recv().await.is_none());
+}
+
+#[tokio::test]
 async fn create_parent_false_keeps_placement_and_result_semantics() {
     let temp = tempfile::tempdir().unwrap();
     let destination = temp.path().join("missing/target");
@@ -1213,6 +1343,20 @@ async fn export_follow_rejects_a_fifo_link_root_and_warns_for_a_fifo_link_child(
     let link = tree.join("link");
     std::os::unix::fs::symlink(&fifo, &link).unwrap();
 
+    for mode in [TransferSymlinkMode::Follow, TransferSymlinkMode::Skip] {
+        let Err(error) = prepare_export(
+            &context(),
+            vec![fifo.display().to_string()],
+            mode,
+            Vec::new(),
+        )
+        .await
+        else {
+            panic!("a FIFO cannot be a source root");
+        };
+        assert_eq!(error.code(), RpcErrorCode::TransferSourceUnsupported);
+    }
+
     let Err(error) = prepare_export(
         &context(),
         vec![link.display().to_string()],
@@ -1225,6 +1369,8 @@ async fn export_follow_rejects_a_fifo_link_root_and_warns_for_a_fifo_link_child(
     };
     assert_eq!(error.code(), RpcErrorCode::TransferSourceUnsupported);
 
+    let child_fifo = tree.join("child-fifo");
+    nix::unistd::mkfifo(&child_fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
     let prepared = prepare_export(
         &context(),
         vec![tree.display().to_string()],
@@ -1244,9 +1390,19 @@ async fn export_follow_rejects_a_fifo_link_root_and_warns_for_a_fifo_link_child(
             } => {
                 assert_eq!(entries, 1);
                 assert_eq!(bytes, 0);
-                assert_eq!(warnings.len(), 1);
-                assert_eq!(warnings[0].code, "transfer_skipped_unsupported_entry");
-                assert!(warnings[0].message.contains("link"));
+                assert_eq!(warnings.len(), 2);
+                assert!(
+                    warnings
+                        .iter()
+                        .all(|warning| warning.code == "transfer_skipped_unsupported_entry")
+                );
+                for path in ["link", "child-fifo"] {
+                    assert!(
+                        warnings
+                            .iter()
+                            .any(|warning| warning.message.contains(path))
+                    );
+                }
                 assert!(stream.recv().await.is_none());
                 return;
             }

@@ -260,6 +260,9 @@ async fn file_tools_reject_zero_limits_and_invalid_targets_without_mutation() {
         ("existing.txt", 0, 128, "bad_request"),
         ("existing.txt", 1, 0, "bad_request"),
         (".", 1, 128, "file_not_file"),
+        ("missing.txt", 1, 128, "file_missing"),
+        #[cfg(unix)]
+        ("existing.txt/child", 1, 128, "file_read_failed"),
     ] {
         let error = fixture
             .rpc_error(
@@ -274,18 +277,23 @@ async fn file_tools_reject_zero_limits_and_invalid_targets_without_mutation() {
             .await;
         assert_eq!(error.wire_code(), code);
     }
-    for path in ["existing.txt", "new.txt"] {
+    for (path, max_bytes, code) in [
+        ("existing.txt", 0, "bad_request"),
+        ("new.txt", 0, "bad_request"),
+        (".", 128, "file_not_file"),
+        ("existing.txt/child", 128, "file_write_failed"),
+    ] {
         let error = fixture
             .rpc_error(
                 "/v1/file/write",
                 &FileWriteRequest {
                     path: path.into(),
                     content: "replacement".into(),
-                    max_bytes: 0,
+                    max_bytes,
                 },
             )
             .await;
-        assert_eq!(error.wire_code(), "bad_request");
+        assert_eq!(error.wire_code(), code);
     }
     for (path, max_bytes, code) in [
         ("existing.txt", 0, "bad_request"),
@@ -679,6 +687,18 @@ async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
     let path = fixture.workdir.join("legacy.txt");
     let original = encoded_bytes(SHIFT_JIS, "価格を更新します。\n");
     tokio::fs::write(&path, &original).await.unwrap();
+    let read = fixture
+        .rpc_error(
+            "/v1/file/read",
+            &FileReadRequest {
+                path: "legacy.txt".into(),
+                offset: None,
+                limit: 8,
+                max_bytes: 1024,
+            },
+        )
+        .await;
+    assert_eq!(read.wire_code(), "file_decode_failed");
     let error = fixture
         .rpc_error(
             "/v1/file/write",
@@ -691,4 +711,29 @@ async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
         .await;
     assert_eq!(error.wire_code(), "file_decode_failed");
     assert_eq!(tokio::fs::read(path).await.unwrap(), original);
+}
+
+#[tokio::test]
+async fn write_budget_counts_the_encoded_utf16_output() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        support::ENCODING_AUTODETECT_CONFIG,
+    )
+    .await;
+    let path = fixture.workdir.join("utf16.txt");
+    tokio::fs::write(&path, utf16le_bom_bytes("x"))
+        .await
+        .unwrap();
+    let error = fixture
+        .rpc_error(
+            "/v1/file/write",
+            &FileWriteRequest {
+                path: "utf16.txt".into(),
+                content: "abc".into(),
+                max_bytes: 5,
+            },
+        )
+        .await;
+    assert_eq!(error.wire_code(), "file_too_large");
+    assert!(tokio::fs::metadata(path).await.unwrap().len() <= 5);
 }

@@ -2476,7 +2476,19 @@ pub(crate) mod health_tests {
         mpsc::Receiver<MuxStream>,
         Arc<PauseGate>,
     ) {
+        peer_link_with_exec_support(true).await
+    }
+
+    pub(crate) async fn peer_link_with_exec_support(
+        supports_exec: bool,
+    ) -> (
+        Arc<DaemonLink>,
+        MuxHandle,
+        mpsc::Receiver<MuxStream>,
+        Arc<PauseGate>,
+    ) {
         let (mut link, handle, inbound, gate, mut control) = peer_candidate().await;
+        Arc::make_mut(&mut link.info).capabilities.supports_exec = supports_exec;
         let activation = tokio::spawn(async move {
             link.activate().await.unwrap();
             link

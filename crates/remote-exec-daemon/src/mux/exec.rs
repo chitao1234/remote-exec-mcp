@@ -491,7 +491,7 @@ fn encode_event(
     message.map(Into::into)
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 mod tests {
     use super::*;
     use remote_exec_proto::rpc::ExecStartRequest;
@@ -499,6 +499,15 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_after_spawn_reclaims_the_unpublished_exec_source() {
+        check_spawn_cancel(false).await;
+    }
+
+    #[tokio::test]
+    async fn owner_expiry_after_spawn_reclaims_the_unpublished_exec_source() {
+        check_spawn_cancel(true).await;
+    }
+
+    async fn check_spawn_cancel(expire_owner: bool) {
         let dir = tempfile::tempdir().unwrap();
         let config: crate::config::DaemonConfig = serde_json::from_value(serde_json::json!({
             "target": "spawn-cancel", "daemon_id": "spawn-cancel",
@@ -507,9 +516,16 @@ mod tests {
         }))
         .unwrap();
         let state = Arc::new(remote_exec_host::build_runtime_state((&config).into()).unwrap());
-        let ownership = crate::ownership::Ownership::new(Default::default());
+        let ledger = crate::ownership::Ownership::new(Default::default());
+        let owner = crate::ownership::BrokerOwner::new("broker");
+        let ownership = ledger.bind(owner.clone());
         let request = || ExecStartRequest {
-            cmd: "exec sleep 30".into(),
+            cmd: if cfg!(windows) {
+                "ping -n 20 127.0.0.1 >nul"
+            } else {
+                "exec sleep 30"
+            }
+            .into(),
             workdir: None,
             shell: None,
             tty: false,
@@ -540,7 +556,11 @@ mod tests {
             let output = state.session_output(id).await.unwrap();
             assert!(!output.state().finished());
             spawned = Some((id.clone(), output));
-            cancel.cancel();
+            if expire_owner {
+                ownership.expire(&owner);
+            } else {
+                cancel.cancel();
+            }
             Ok(result)
         };
         let deadline = Duration::from_secs(5);
@@ -554,7 +574,12 @@ mod tests {
         .expect("unpublished process cleanup must complete");
         let (id, output) = spawned.expect("a real process must have started");
         assert!(state.session_output(&id).await.is_none());
-        assert!(state.exec_session_ids_for_owner("broker").await.is_empty());
+        assert!(
+            state
+                .exec_session_ids_for_owner(&owner.token)
+                .await
+                .is_empty()
+        );
         tokio::time::timeout(deadline, output.cancelled())
             .await
             .unwrap();
@@ -566,15 +591,10 @@ mod tests {
         );
 
         let active = CancellationToken::new();
-        let (next, creation) = super::super::rpc::start_session(
-            &state,
-            request(),
-            &ownership,
-            "another-broker",
-            &active,
-        )
-        .await
-        .unwrap();
+        let (next, creation) =
+            super::super::rpc::start_session(&state, request(), &ledger, "another-broker", &active)
+                .await
+                .unwrap();
         drop(creation);
         state.abandon_exec_session(&next.daemon_session_id).await;
         state.join_background_tasks().await;
