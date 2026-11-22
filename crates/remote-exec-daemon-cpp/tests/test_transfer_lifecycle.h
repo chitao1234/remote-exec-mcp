@@ -1,5 +1,6 @@
 #pragma once
 
+#include "platform/scoped_file.h"
 #include "transfer/transfer_warnings.h"
 
 // Uses the mux integration target's existing framing, loop rendezvous and pool
@@ -415,13 +416,12 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
             credited.fetch_add(count);
         };
     });
-    const std::string contents(length, 'i');
     std::size_t sent = 0U, at = 0U, frame_at = 0U;
     std::vector<std::uint8_t> frame;
     auto send_available = [&]() {
         if (frame_at == frame.size()) {
             const auto count = std::min<std::size_t>(256U * 1024U, length - at);
-            frame = request_frame(MessageKind::RawData, contents.substr(at, count));
+            frame = request_frame(MessageKind::RawData, std::string(count, 'i'));
             frame_at = 0U;
             at += count;
         }
@@ -467,7 +467,19 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
     );
     TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TransferComplete);
     fixture.drain_work();
-    TEST_ASSERT(test_fs::read_file_bytes(fixture.root / "destination") == contents);
+    {
+        ScopedFile output(test_fs::open_file(fixture.root / "destination", "rb"));
+        TEST_ASSERT(output.valid());
+        char block[16U * 1024U];
+        for (std::size_t offset = 0U; offset < length;) {
+            const auto count = std::min<std::size_t>(sizeof(block), length - offset);
+            TEST_ASSERT(std::fread(block, 1U, count, output.get()) == count);
+            TEST_ASSERT(std::all_of(block, block + count, [](char byte) { return byte == 'i'; }));
+            offset += count;
+        }
+        TEST_ASSERT(std::fgetc(output.get()) == EOF);
+        TEST_ASSERT(!std::ferror(output.get()));
+    }
     TEST_ASSERT(credited.load() >= sent);
     TEST_ASSERT(fixture.resets.load() == 0U);
 }
