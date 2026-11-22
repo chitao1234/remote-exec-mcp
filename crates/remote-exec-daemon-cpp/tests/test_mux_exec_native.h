@@ -30,7 +30,7 @@ inline void test_exec_native_lifecycle_over_mux() {
         AppSandboxState sandbox;
         MuxRpc rpc(config, metadata, sandbox);
         EventLoop loop;
-        BlockingPool pool(1U, 8U);
+        BlockingPool pool(1U, 32U);
         PathResolutionContext paths(config.default_workdir, config.windows_posix_root, nullptr);
         ExecRequestContext request(paths, metadata.capabilities, metadata.default_shell, true);
         ExecService exec(
@@ -50,6 +50,40 @@ inline void test_exec_native_lifecycle_over_mux() {
         std::thread owner([&]() { loop.run(); });
         Connection client(Mode::Client);
         UniqueSocket peer(connect_mux_service(service, loop, 1U, "native-owner", client));
+
+        {
+            PoolGate gate(pool, 1U);
+            remote_exec::wire::ExecStartRequest start;
+            start.cmd = "echo queued";
+            std::vector<std::uint32_t> queued;
+            // Fill the bounded exec start queue while preparation cannot complete.
+            for (unsigned i = 0U; i < 33U; ++i) {
+                std::uint32_t stream;
+                TEST_ASSERT(client.open_stream(&stream));
+                queued.push_back(stream);
+                send_tlv(
+                    client,
+                    peer.get(),
+                    stream,
+                    MessageKind::ExecOpen,
+                    remote_exec::wire::ExecOpen::start(start)
+                );
+            }
+            MessageKind kind;
+            std::vector<std::uint8_t> body;
+            TEST_ASSERT(read_one(client, peer.get(), queued.back(), &kind, &body));
+            TEST_ASSERT(kind == MessageKind::Error);
+            const auto error = test_wire_fixture::json(kind, body);
+            TEST_ASSERT(error.at("code") == "busy");
+            TEST_ASSERT(error.at("retryable") == true);
+            queued.pop_back();
+            for (const auto stream : queued)
+                TEST_ASSERT(client.reset_stream(stream));
+            pump(client, peer.get());
+            native_ping(client, peer.get(), 116U);
+            gate.release();
+            drain_pool_work(pool, loop);
+        }
 
         // Interrupt Start before Takeover at every relevant frame boundary.
         // The next start must regain the sole physical source slot.

@@ -4,6 +4,7 @@
 #include "test_exec_output_cancel_windows.h"
 #include "test_exec_output_windows.h"
 #else
+#include "exec/locale.h"
 #include "test_posix_child_reaper.h"
 #endif
 
@@ -38,6 +39,46 @@
 #include "test_tls_handshake_timeout.h"
 
 namespace {
+
+#ifndef _WIN32
+void test_locale_environment_plan() {
+    using Kind = LocaleStrategyKind;
+    const struct {
+        std::vector<std::string> available;
+        Kind kind;
+        const char* locale;
+    } cases[] = {
+        {{"C.utf8", "en_US.UTF-8", "  C.UTF-8\r"}, Kind::Direct, "C.UTF-8"},
+        {{"en_US.UTF-8", "C.utf8"}, Kind::Direct, "C.utf8"},
+        {{"en_US.utf8", "en_GB.UTF-8", "EN_US.UTF-8"}, Kind::HybridCType, "EN_US.UTF-8"},
+        {{"en_GB.UTF-8", "en_US.utf8"}, Kind::HybridCType, "en_US.utf8"},
+        {{"en_GB.utf8", "en_CA.UTF-8", "en_GB.UTF-8"}, Kind::HybridCType, "en_GB.UTF-8"},
+        {{"de_DE.UTF-8", "en_GB.utf8", "en_AU.utf8"}, Kind::HybridCType, "en_GB.utf8"},
+        {{"ja_JP.UTF-8", "en_CA.UTF-8", " en_AU.utf8 "}, Kind::HybridCType, "en_AU.utf8"},
+        {{"ja_JP.utf8", "de_DE.UTF-8"}, Kind::HybridCType, "de_DE.UTF-8"},
+        {{"C", "POSIX", "en_US.ISO8859-1", "en_US.UTF-8@euro", "UTF8", "  "}, Kind::LangCOnly, ""},
+        {{}, Kind::LangCOnly, ""},
+    };
+    for (const auto& item : cases) {
+        const auto plan = locale_env_plan_for_locales(item.available);
+        TEST_ASSERT(plan.strategy.kind == item.kind);
+        TEST_ASSERT(plan.strategy.locale == item.locale);
+        std::vector<std::pair<std::string, std::string>> expected;
+        switch (item.kind) {
+        case Kind::Direct:
+            expected = {{"LANG", item.locale}, {"LC_CTYPE", item.locale}, {"LC_ALL", item.locale}};
+            break;
+        case Kind::HybridCType:
+            expected = {{"LANG", "C"}, {"LC_CTYPE", item.locale}};
+            break;
+        case Kind::LangCOnly:
+            expected = {{"LANG", "C"}};
+            break;
+        }
+        TEST_ASSERT(plan.as_pairs() == expected);
+    }
+}
+#endif
 
 void test_socket_capacity_and_thread_configuration() {
     NetworkSession network;
@@ -651,6 +692,9 @@ int main(int argc, char** argv) {
     test_cached_watchers_follow_interest_and_callback_changes();
     test_event_loop();
     test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
+#ifndef _WIN32
+    test_locale_environment_plan();
+#endif
     test_shutdown_waits_for_each_shards_owner_cleanup();
     test_failed_shard_preserves_cause_and_closes_on_its_owner();
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
