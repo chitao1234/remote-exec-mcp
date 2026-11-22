@@ -6,9 +6,16 @@
 
 #ifdef _WIN32
 #include "platform/win32_socket_compat.h"
+#ifdef REMOTE_EXEC_CPP_WINSOCK1
+#define REMOTE_EXEC_CPP_HAVE_IPV6 0
+#else
+#define REMOTE_EXEC_CPP_HAVE_IPV6 1
+#endif
 #else
 #include <netdb.h>
 #include <sys/socket.h>
+
+#include "remote_exec_cpp_config.h"
 typedef int SOCKET;
 const int INVALID_SOCKET = -1;
 #endif

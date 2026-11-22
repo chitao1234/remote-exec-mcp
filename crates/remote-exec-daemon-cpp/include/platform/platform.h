@@ -5,10 +5,14 @@
 #include <string>
 #include <vector>
 
+#ifndef _WIN32
+#include "remote_exec_cpp_config.h"
+#endif
+
 namespace errno_error {
 namespace detail {
 
-#ifndef _WIN32
+#if !defined(_WIN32) && REMOTE_EXEC_CPP_HAVE_STRERROR_R
 // strerror_r has different return types on GNU (char*) vs POSIX XSI (int).
 inline std::string strerror_result(int ret, char* buffer, int errnum) {
     if (ret == 0) {
@@ -38,10 +42,12 @@ inline std::string message_from_errno(int errnum) {
         return std::string(message);
     }
     return detail::fallback_message(errnum);
-#else
+#elif REMOTE_EXEC_CPP_HAVE_STRERROR_R
     char buffer[256];
     buffer[0] = '\0';
     return detail::strerror_result(strerror_r(errnum, buffer, sizeof(buffer)), buffer, errnum);
+#else
+    return detail::fallback_message(errnum);
 #endif
 }
 

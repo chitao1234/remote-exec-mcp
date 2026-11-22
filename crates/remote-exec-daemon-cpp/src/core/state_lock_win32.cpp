@@ -1,5 +1,7 @@
 #include "core/state_lock.h"
 
+#ifndef REMOTE_EXEC_CPP_NO_FILE_LOCKS
+
 #include <cstring>
 #include <stdexcept>
 
@@ -102,3 +104,5 @@ StateLock::~StateLock() {
         CloseHandle(static_cast<HANDLE>(handle_));
     }
 }
+
+#endif

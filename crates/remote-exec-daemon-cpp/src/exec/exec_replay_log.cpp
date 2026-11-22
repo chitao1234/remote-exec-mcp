@@ -20,11 +20,15 @@
 namespace {
 
 bool seek_file(FILE* file, std::uint64_t offset) {
-    if (offset > static_cast<std::uint64_t>(std::numeric_limits<long>::max())) {
+    if (offset > MAX_FILE_OFFSET) {
         errno = EOVERFLOW;
         return false;
     }
-    return std::fseek(file, static_cast<long>(offset), SEEK_SET) == 0;
+#if !defined(_WIN32) && REMOTE_EXEC_CPP_HAVE_FSEEKO
+    return fseeko(file, static_cast<FileOffset>(offset), SEEK_SET) == 0;
+#else
+    return std::fseek(file, static_cast<FileOffset>(offset), SEEK_SET) == 0;
+#endif
 }
 
 ScopedFile create_replay_file(const std::string& path, std::uint64_t window_bytes) {
@@ -53,8 +57,7 @@ ExecReplayLog::ExecReplayLog(const std::string& path, std::uint64_t window_bytes
 }
 
 void ExecReplayLog::validate_window(std::uint64_t window_bytes) {
-    if (window_bytes == 0U
-        || window_bytes > static_cast<std::uint64_t>(std::numeric_limits<long>::max()) - 3U)
+    if (window_bytes == 0U || window_bytes > MAX_FILE_OFFSET - 3U)
         throw std::runtime_error("exec replay window is too large for this platform");
 }
 

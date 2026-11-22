@@ -2896,8 +2896,10 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(unknown.value("code", std::string()) == "unknown_session");
 
     remote_exec::wire::ExecStartRequest tty_start;
-    tty_start.cmd =
-        "printf 'TTY-READY\\n'; IFS= read -r line; printf 'LINE:%s\\n' \"$line\"; stty size";
+    tty_start.cmd = "printf 'TTY-READY\\n'; IFS= read -r line; printf 'LINE:%s\\n' \"$line\"";
+#if REMOTE_EXEC_CPP_HAVE_PTY_WINDOW_SIZE
+    tty_start.cmd += "; stty size";
+#endif
     tty_start.tty = true;
     const auto tty = exec_control(client, client_fd, MessageKind::ExecOpen, tty_start);
     // The child sets initial PTY attributes before entering its shell. Resize
@@ -2917,16 +2919,32 @@ void test_exec_rpc_over_mux() {
     tty_write.pty_size.has = true;
     tty_write.pty_size.value.rows = 30U;
     tty_write.pty_size.value.cols = 90U;
+#if REMOTE_EXEC_CPP_HAVE_PTY_WINDOW_SIZE
     // Resize with empty input is a control operation in its own right.
     const auto resized = exec_control(client, client_fd, MessageKind::ExecWriteStart, tty_write);
     TEST_ASSERT(resized.daemon_session_id == tty.daemon_session_id);
+#else
+    tty_write.chars = "this input must not reach the PTY\n";
+    std::uint32_t resize_stream = 0U;
+    TEST_ASSERT(client.open_stream(&resize_stream));
+    pump(client, client_fd);
+    send_exec_write(client, client_fd, resize_stream, tty_write);
+    TEST_ASSERT(read_one(client, client_fd, resize_stream, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::Error);
+    const Json resize_error = test_wire_fixture::json(kind, body);
+    TEST_ASSERT(resize_error.value("code", std::string()) == "tty_unsupported");
+#endif
     tty_write.pty_size.has = false;
     tty_write.chars = "hello\n";
     exec_control(client, client_fd, MessageKind::ExecWriteStart, tty_write);
     const CollectedExec tty_output = collect_exec(client, client_fd, tty.daemon_session_id);
     TEST_ASSERT(tty_output.exit_code == 0);
     TEST_ASSERT(tty_output.output.find("LINE:hello") != std::string::npos);
+#if REMOTE_EXEC_CPP_HAVE_PTY_WINDOW_SIZE
     TEST_ASSERT(tty_output.output.find("30 90") != std::string::npos);
+#else
+    TEST_ASSERT(tty_output.output.find("this input must not reach the PTY") == std::string::npos);
+#endif
 
     remote_exec::wire::ExecStartRequest color_start;
     color_start.cmd = "printf '\\033[31mred\\033[0m\\n'";
@@ -3563,6 +3581,7 @@ void test_daemon_process_lifecycle(const char* test_program) {
     const test_fs::path root = test_fs::unique_test_root("cpp-daemon-lifecycle");
     test_fs::create_directories(root);
     const test_fs::path state_dir = root / "state";
+    const test_fs::path output_dir = root / "output";
     const test_fs::path config_path = root / "daemon.ini";
     const test_fs::path bound_path = root / "bound.addr";
     const auto quoted = [](const std::string& value) { return "\"" + value + "\""; };
@@ -3573,7 +3592,8 @@ void test_daemon_process_lifecycle(const char* test_program) {
                                "test_bound_addr_file = "
                                + quoted(bound_path.string()) + "\n"
                                + "default_workdir = " + quoted(root.string()) + "\n"
-                               + "state_dir = " + quoted(state_dir.string()) + "\n";
+                               + "state_dir = " + quoted(state_dir.string()) + "\n"
+                               + "exec_output_dir = " + quoted(output_dir.string()) + "\n";
     test_fs::write_file_bytes(config_path, config);
 
     const std::string daemon = daemon_sibling_path(test_program);
@@ -3610,6 +3630,9 @@ void test_daemon_process_lifecycle(const char* test_program) {
         stop_child_for_cleanup(daemon_pid);
         TEST_FAIL_MESSAGE("daemon did not publish its bound listener address");
     }
+    TEST_ASSERT(test_fs::exists(root / "identity.lck") == file_locks_enabled());
+    TEST_ASSERT(test_fs::exists(state_dir / "state.lck") == file_locks_enabled());
+    TEST_ASSERT(test_fs::exists(output_dir / "transcr.lck") == file_locks_enabled());
 
     const SOCKET client_fd = connect_mux_client(endpoint);
     Connection client(Mode::Client);
@@ -3634,7 +3657,7 @@ void test_daemon_process_lifecycle(const char* test_program) {
     } catch (const std::runtime_error& error) {
         lock_held = std::string(error.what()).find("already in use") != std::string::npos;
     }
-    TEST_ASSERT(lock_held);
+    TEST_ASSERT(lock_held == file_locks_enabled());
 
     TEST_ASSERT(::kill(daemon_pid, SIGTERM) == 0);
     const bool exited = wait_for_child_exit(daemon_pid, 10000UL, &child_status);

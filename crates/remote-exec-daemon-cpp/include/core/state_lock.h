@@ -2,6 +2,18 @@
 
 #include <string>
 
+#ifndef _WIN32
+#include "remote_exec_cpp_config.h"
+#endif
+
+constexpr bool file_locks_enabled() {
+#ifdef REMOTE_EXEC_CPP_NO_FILE_LOCKS
+    return false;
+#else
+    return true;
+#endif
+}
+
 // Process-lifetime exclusive lock for a daemon state directory. The OS releases
 // the lock automatically if the process exits or crashes.
 class StateLock {
@@ -13,12 +25,14 @@ public:
     StateLock& operator=(const StateLock&) = delete;
 
 private:
+#ifndef REMOTE_EXEC_CPP_NO_FILE_LOCKS
     void acquire(const std::string& state_dir, const std::string& path);
 
 #ifdef _WIN32
     void* handle_ = nullptr;
 #else
     int fd_ = -1;
+#endif
 #endif
 };
 
@@ -32,9 +46,11 @@ public:
     FileLock& operator=(const FileLock&) = delete;
 
 private:
+#ifndef REMOTE_EXEC_CPP_NO_FILE_LOCKS
 #ifdef _WIN32
     void* handle_ = nullptr;
 #else
     int fd_ = -1;
+#endif
 #endif
 };

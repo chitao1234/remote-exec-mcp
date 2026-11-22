@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -95,8 +96,8 @@ enum class ExecReplayStorage { File, Memory };
 struct ExecReplayConfig {
     ExecReplayStorage storage = ExecReplayStorage::File;
     std::string dir;
-    unsigned long window_bytes = DEFAULT_EXEC_REPLAY_WINDOW_BYTES;
-    unsigned long total_bytes = DEFAULT_EXEC_REPLAY_TOTAL_BYTES;
+    std::uint64_t window_bytes = DEFAULT_EXEC_REPLAY_WINDOW_BYTES;
+    std::uint64_t total_bytes = DEFAULT_EXEC_REPLAY_TOTAL_BYTES;
 };
 
 ExecReplayConfig default_exec_replay_config();
@@ -143,13 +144,13 @@ struct DaemonConfig {
     std::string expected_broker_id;
     unsigned long max_sessions_per_broker = DEFAULT_MAX_OPEN_SESSIONS;
     unsigned long max_forward_streams_per_broker = 256UL;
-    unsigned long max_transcript_bytes_per_broker = 1073741824UL;
+    std::uint64_t max_transcript_bytes_per_broker = 1073741824UL;
     ExecReplayConfig exec_replay = default_exec_replay_config();
     // Empty disables the agent-facing transcript sink on this daemon.
     std::string exec_output_dir;
-    unsigned long exec_output_per_session_bytes = DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES;
+    std::uint64_t exec_output_per_session_bytes = DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES;
     unsigned long exec_output_max_entries = DEFAULT_EXEC_OUTPUT_MAX_ENTRIES;
-    unsigned long exec_output_total_bytes = DEFAULT_EXEC_OUTPUT_TOTAL_BYTES;
+    std::uint64_t exec_output_total_bytes = DEFAULT_EXEC_OUTPUT_TOTAL_BYTES;
     unsigned long exec_output_ttl_seconds = DEFAULT_EXEC_OUTPUT_TTL_SECONDS;
     std::size_t max_connections = DEFAULT_MAX_CONNECTIONS;
     unsigned long io_threads = DEFAULT_IO_THREADS;

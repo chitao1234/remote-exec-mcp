@@ -15,6 +15,7 @@
 #include "core/state_lock.h"
 #include "core/state_paths.h"
 #include "platform/path_utils.h"
+#include "platform/scoped_file.h"
 #include "test_contract_fixtures.h"
 #include "test_filesystem.h"
 
@@ -48,8 +49,11 @@ static void assert_shared_short_config_lock(const fs::path& root, const fs::path
     TEST_ASSERT(first.daemon_id != second.daemon_id);
     TEST_ASSERT(load_config(one.string()).daemon_id == first.daemon_id);
     TEST_ASSERT(load_config(two.string()).daemon_id == second.daemon_id);
-    TEST_ASSERT(fs::exists(directory / "identity.lck"));
-    TEST_ASSERT(path_utils::read_directory_entries(directory.string()).size() == 3U);
+    TEST_ASSERT(fs::exists(directory / "identity.lck") == file_locks_enabled());
+    TEST_ASSERT(
+        path_utils::read_directory_entries(directory.string()).size()
+        == (file_locks_enabled() ? 3U : 2U)
+    );
 
     for (const auto& name : {"identity.lck", "IDENTITY.LCK"}) {
         const auto reserved = directory / name;
@@ -952,6 +956,26 @@ int main() {
     );
     TEST_ASSERT(config_rejected(replay_overflow_path));
 
+    const fs::path large_limits_path = root / "large-limits.ini";
+    const bool large_offsets = MAX_FILE_OFFSET > 3ULL * 1024U * 1024U * 1024U;
+    write_text(
+        large_limits_path,
+        minimal_config_text(default_workdir)
+            + "max_open_sessions = 1\n"
+              "exec_replay_total_bytes = 5368709120\n"
+              "max_transcript_bytes_per_broker = 5368709120\n"
+              "exec_output_total_bytes = 5368709120\n"
+              "exec_output_per_session_bytes = 5368709120\n"
+            + (large_offsets ? "exec_replay_window_bytes = 3221225472\n" : "")
+    );
+    const DaemonConfig large_limits = load_config(large_limits_path.string());
+    TEST_ASSERT(large_limits.exec_replay.total_bytes == 5368709120ULL);
+    TEST_ASSERT(large_limits.max_transcript_bytes_per_broker == 5368709120ULL);
+    TEST_ASSERT(large_limits.exec_output_total_bytes == 5368709120ULL);
+    TEST_ASSERT(large_limits.exec_output_per_session_bytes == 5368709120ULL);
+    if (large_offsets)
+        TEST_ASSERT(large_limits.exec_replay.window_bytes == 3221225472ULL);
+
     {
         const fs::path generated_path = root / "generated-id.ini";
         write_text(generated_path, "# leading comment\n" + minimal_config_text(default_workdir));
@@ -989,7 +1013,7 @@ int main() {
         } catch (...) {
             locked = true;
         }
-        TEST_ASSERT(locked);
+        TEST_ASSERT(locked == file_locks_enabled());
 
         const fs::path empty_allowlist_path = root / "empty-allowlist.ini";
         write_text(
@@ -1026,13 +1050,13 @@ int main() {
         {
             StateLock nested_state_lock(nested_state_dir.string());
             TEST_ASSERT(test_fs::exists(nested_state_dir));
-            TEST_ASSERT(test_fs::exists(nested_state_dir / "state.lck"));
+            TEST_ASSERT(test_fs::exists(nested_state_dir / "state.lck") == file_locks_enabled());
         }
         {
             StateLock reacquired(nested_state_dir.string());
         }
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(REMOTE_EXEC_CPP_NO_FILE_LOCKS)
         const auto config_lock_path = root / "config.lck";
         {
             FileLock config_lock(config_lock_path.string());

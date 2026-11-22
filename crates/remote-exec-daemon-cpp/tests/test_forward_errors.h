@@ -54,7 +54,7 @@ inline void endpoint_boundaries() {
     try {
         (void)parse_port_forward_peer("[::1::]:80");
     } catch (const PortForwardError& error) {
-#ifdef REMOTE_EXEC_CPP_WINSOCK1
+#if !REMOTE_EXEC_CPP_HAVE_IPV6
         TEST_ASSERT(error.code() == "invalid_endpoint");
 #else
         TEST_ASSERT(error.code() == "unknown_endpoint");
@@ -66,8 +66,8 @@ inline void endpoint_boundaries() {
 }
 
 inline void ipv6_loopback_round_trip() {
-#ifdef REMOTE_EXEC_CPP_WINSOCK1
-    std::fprintf(stderr, "[  SKIPPED ] IPv6 forward (Winsock 1)\n");
+#if !REMOTE_EXEC_CPP_HAVE_IPV6
+    std::fprintf(stderr, "[  SKIPPED ] IPv6 forward (unavailable in this build)\n");
 #else
     // Probe the native loopback independently of the forwarding resolver and binder.
     {

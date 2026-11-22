@@ -14,6 +14,7 @@
 #include <thread>
 
 #include "core/config.h"
+#include "core/state_lock.h"
 #include "exec/exec_replay_log.h"
 #include "exec/exec_replay_root.h"
 #include "exec/exec_types.h"
@@ -409,8 +410,7 @@ void test_replay_final_owner_removes_unregistered_capture() {
     }
     TEST_ASSERT(!test_fs::exists(path));
     const auto invalid = root / "invalid.bin";
-    for (const auto window :
-         {std::uint64_t(0U), static_cast<std::uint64_t>(std::numeric_limits<long>::max())}) {
+    for (const auto window : {std::uint64_t(0U), MAX_FILE_OFFSET}) {
         bool rejected = false;
         try {
             ExecReplayLog log(invalid.string(), window);
@@ -422,7 +422,7 @@ void test_replay_final_owner_removes_unregistered_capture() {
     }
     ExecReplayConfig config;
     config.dir = (root / "invalid-root").string();
-    config.window_bytes = static_cast<unsigned long>(std::numeric_limits<long>::max());
+    config.window_bytes = MAX_FILE_OFFSET;
     ExecReplayRoot replay(config, "invalid-window");
     bool rejected = false;
     try {
@@ -442,14 +442,14 @@ void test_transcript_root_lock_has_a_short_name_and_one_owner() {
     config.dir = root.string();
     {
         TranscriptStore store(config);
-        TEST_ASSERT(test_fs::exists(root / "transcr.lck"));
+        TEST_ASSERT(test_fs::exists(root / "transcr.lck") == file_locks_enabled());
         bool rejected = false;
         try {
             TranscriptStore second(config);
         } catch (const std::runtime_error&) {
             rejected = true;
         }
-        TEST_ASSERT(rejected);
+        TEST_ASSERT(rejected == file_locks_enabled());
     }
     {
         TranscriptStore reopened(config);
@@ -968,9 +968,9 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
 #endif
 }
 
-#ifndef _WIN32
 #endif
 
+#ifndef _WIN32
 void test_failed_replay_write_does_not_publish_or_read_invalid_output() {
     if (!test_fs::exists(test_fs::path("/dev/full")))
         return;

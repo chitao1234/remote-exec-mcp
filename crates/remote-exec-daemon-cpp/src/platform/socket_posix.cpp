@@ -235,7 +235,11 @@ bool resolve_socket_addresses(
 
     addrinfo hints;
     std::memset(&hints, 0, sizeof(hints));
+#if REMOTE_EXEC_CPP_HAVE_IPV6
     hints.ai_family = query.family;
+#else
+    hints.ai_family = AF_INET;
+#endif
     hints.ai_socktype = query.socktype;
     hints.ai_protocol = query.protocol;
     hints.ai_flags = query.passive ? AI_PASSIVE : 0;
@@ -292,9 +296,11 @@ std::string numeric_socket_address(const sockaddr* address, socklen_t address_le
         return "unknown:0";
     }
 
+#if REMOTE_EXEC_CPP_HAVE_IPV6
     if (address->sa_family == AF_INET6) {
         return "[" + std::string(host) + "]:" + std::string(service);
     }
+#endif
     return std::string(host) + ":" + std::string(service);
 }
 
@@ -349,10 +355,15 @@ int set_socket_reuseaddr(SOCKET socket) {
 }
 
 int set_socket_ipv6_only(SOCKET socket) {
+#if REMOTE_EXEC_CPP_HAVE_IPV6 && REMOTE_EXEC_CPP_HAVE_IPV6_V6ONLY
     int yes = 1;
     return posix_eintr::retry<int>([&]() {
         return setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
     });
+#else
+    (void)socket;
+    return 0;
+#endif
 }
 
 int recv_bounded(SOCKET client, char* data, std::size_t remaining, int flags) {
@@ -465,10 +476,12 @@ unsigned short socket_bound_port_or_zero(SOCKET socket) {
         const sockaddr_in* ipv4 = reinterpret_cast<const sockaddr_in*>(&address);
         return ntohs(ipv4->sin_port);
     }
+#if REMOTE_EXEC_CPP_HAVE_IPV6
     if (address.ss_family == AF_INET6) {
         const sockaddr_in6* ipv6 = reinterpret_cast<const sockaddr_in6*>(&address);
         return ntohs(ipv6->sin6_port);
     }
+#endif
 
     return 0;
 }

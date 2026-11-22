@@ -1,6 +1,7 @@
 #include "policy/filesystem_sandbox.h"
 
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -10,6 +11,15 @@
 #include "platform/platform.h"
 
 namespace {
+
+bool resolve_existing_path(const std::string& path, std::string* result) {
+    char buffer[PATH_MAX];
+    if (realpath(path.c_str(), buffer) == nullptr) {
+        return false;
+    }
+    result->assign(buffer);
+    return true;
+}
 
 std::string unable_to_resolve_ancestor_message(const std::string& path) {
     return "unable to resolve an existing ancestor for `" + path + "`";
@@ -49,15 +59,12 @@ std::string canonicalize_posix_with_parent_components(const std::string& path) {
                 current == "/" ? current + component : current + "/" + component;
             struct stat info;
             if (::lstat(candidate.c_str(), &info) == 0) {
-                char* resolved = realpath(candidate.c_str(), nullptr);
-                if (resolved == nullptr) {
+                if (!resolve_existing_path(candidate, &current)) {
                     throw SandboxError(
                         "unable to canonicalize `" + path
                         + "`: " + errno_error::message_from_errno(errno)
                     );
                 }
-                current.assign(resolved);
-                std::free(resolved);
             } else if (errno == ENOENT) {
                 current = candidate;
             } else {
@@ -91,10 +98,8 @@ std::string canonicalize_for_sandbox(const std::string& path) {
         const bool exists = ::lstat(probe.c_str(), &info) == 0;
         if (exists) {
             errno = 0;
-            char* resolved = realpath(probe.c_str(), nullptr);
-            if (resolved != nullptr) {
-                std::string rebuilt(resolved);
-                std::free(resolved);
+            std::string rebuilt;
+            if (resolve_existing_path(probe, &rebuilt)) {
                 rebuilt = path_utils::lexical_normalize(rebuilt);
                 for (std::vector<std::string>::const_reverse_iterator it =
                          missing_components.rbegin();

@@ -1,5 +1,4 @@
 #include <cerrno>
-#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -435,7 +434,7 @@ static void validate_daemon_config(const DaemonConfig& config) {
     if (config.exec_replay.window_bytes == 0UL) {
         throw std::runtime_error("exec_replay_window_bytes must be greater than zero");
     }
-    if (config.exec_replay.window_bytes > static_cast<unsigned long>(LONG_MAX) - 3UL) {
+    if (config.exec_replay.window_bytes > MAX_FILE_OFFSET - 3U) {
         throw std::runtime_error("exec_replay_window_bytes is too large for file offsets");
     }
     if (config.exec_replay.total_bytes == 0UL) {
@@ -658,7 +657,7 @@ DaemonConfig load_config(const std::string& path) {
     config.max_forward_streams_per_broker =
         read_optional_unsigned_long(values, "max_forward_streams_per_broker", 256UL);
     config.max_transcript_bytes_per_broker =
-        read_optional_unsigned_long(values, "max_transcript_bytes_per_broker", 1073741824UL);
+        read_optional_uint64(values, "max_transcript_bytes_per_broker", 1073741824UL);
     if (config.max_sessions_per_broker == 0UL || config.max_forward_streams_per_broker == 0UL
         || config.max_transcript_bytes_per_broker == 0UL) {
         throw std::runtime_error("per-broker limits must be greater than zero");
@@ -738,20 +737,17 @@ DaemonConfig load_config(const std::string& path) {
     }
     config.exec_replay.dir =
         read_optional_string(values, "exec_replay_dir", config.exec_replay.dir);
-    config.exec_replay.window_bytes = read_optional_unsigned_long(
+    config.exec_replay.window_bytes = read_optional_uint64(
         values,
         "exec_replay_window_bytes",
         config.exec_replay.storage == ExecReplayStorage::Memory
             ? DEFAULT_MEMORY_EXEC_REPLAY_WINDOW_BYTES
             : DEFAULT_EXEC_REPLAY_WINDOW_BYTES
     );
-    config.exec_replay.total_bytes = read_optional_unsigned_long(
-        values,
-        "exec_replay_total_bytes",
-        DEFAULT_EXEC_REPLAY_TOTAL_BYTES
-    );
+    config.exec_replay.total_bytes =
+        read_optional_uint64(values, "exec_replay_total_bytes", DEFAULT_EXEC_REPLAY_TOTAL_BYTES);
     config.exec_output_dir = read_optional_string(values, "exec_output_dir", "");
-    config.exec_output_per_session_bytes = read_optional_unsigned_long(
+    config.exec_output_per_session_bytes = read_optional_uint64(
         values,
         "exec_output_per_session_bytes",
         DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES
@@ -761,11 +757,8 @@ DaemonConfig load_config(const std::string& path) {
         "exec_output_max_entries",
         DEFAULT_EXEC_OUTPUT_MAX_ENTRIES
     );
-    config.exec_output_total_bytes = read_optional_unsigned_long(
-        values,
-        "exec_output_total_bytes",
-        DEFAULT_EXEC_OUTPUT_TOTAL_BYTES
-    );
+    config.exec_output_total_bytes =
+        read_optional_uint64(values, "exec_output_total_bytes", DEFAULT_EXEC_OUTPUT_TOTAL_BYTES);
     config.exec_output_ttl_seconds = read_optional_unsigned_long(
         values,
         "exec_output_ttl_seconds",
