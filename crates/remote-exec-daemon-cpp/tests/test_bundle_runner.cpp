@@ -14,6 +14,67 @@
 
 namespace {
 
+#ifdef _WIN32
+class ChildStandardHandles {
+public:
+    ChildStandardHandles() : handles_{} {}
+    ~ChildStandardHandles() { close(); }
+
+    bool prepare(STARTUPINFOA& startup) {
+        const DWORD standards[] = {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+        const HANDLE process = GetCurrentProcess();
+        for (unsigned i = 0U; i < 3U; ++i) {
+            const HANDLE original = GetStdHandle(standards[i]);
+            if (i == 0U && (original == NULL || original == INVALID_HANDLE_VALUE)) {
+                SECURITY_ATTRIBUTES security = {sizeof(security), NULL, TRUE};
+                handles_[i] = CreateFileA(
+                    "NUL",
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    &security,
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    NULL
+                );
+                if (handles_[i] == INVALID_HANDLE_VALUE) {
+                    handles_[i] = NULL;
+                    return false;
+                }
+            } else if (!DuplicateHandle(
+                           process,
+                           original,
+                           process,
+                           &handles_[i],
+                           0U,
+                           TRUE,
+                           DUPLICATE_SAME_ACCESS
+                       )) {
+                return false;
+            }
+        }
+        startup.dwFlags |= STARTF_USESTDHANDLES;
+        startup.hStdInput = handles_[0];
+        startup.hStdOutput = handles_[1];
+        startup.hStdError = handles_[2];
+        return true;
+    }
+
+    void close() {
+        for (HANDLE& handle : handles_) {
+            if (handle != NULL) {
+                CloseHandle(handle);
+                handle = NULL;
+            }
+        }
+    }
+
+private:
+    ChildStandardHandles(const ChildStandardHandles&) = delete;
+    ChildStandardHandles& operator=(const ChildStandardHandles&) = delete;
+    HANDLE handles_[3];
+};
+#endif
+
 int run_test_command(const std::string& command) {
 #ifdef _WIN32
     std::vector<char> mutable_command(command.begin(), command.end());
@@ -22,6 +83,12 @@ int run_test_command(const std::string& command) {
     STARTUPINFOA startup;
     ZeroMemory(&startup, sizeof(startup));
     startup.cb = sizeof(startup);
+    ChildStandardHandles standard_handles;
+    if (!standard_handles.prepare(startup)) {
+        std::cerr << "run-tests: unable to prepare standard handles for '" << command << "' (error "
+                  << GetLastError() << ")\n";
+        return -1;
+    }
 
     PROCESS_INFORMATION process;
     ZeroMemory(&process, sizeof(process));
@@ -33,7 +100,7 @@ int run_test_command(const std::string& command) {
             &mutable_command[0],
             NULL,
             NULL,
-            FALSE,
+            TRUE,
             0,
             NULL,
             NULL,
@@ -44,6 +111,7 @@ int run_test_command(const std::string& command) {
                   << ")\n";
         return -1;
     }
+    standard_handles.close();
 
     DWORD exit_code = 1;
     if (WaitForSingleObject(process.hProcess, INFINITE) != WAIT_OBJECT_0
