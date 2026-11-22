@@ -4642,6 +4642,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 #include "test_mux_exec_native.h"
 #include "test_mux_session_lifecycle.h"
 #include "test_mux_transcript_lifecycle.h"
+#include "test_request_workdir.h"
 #include "test_rpc_backpressure.h"
 #include "test_streamed_response.h"
 #include "test_transfer_lifecycle.h"
@@ -4684,6 +4685,10 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--exec-native") {
         test_exec_start_payload_ownership();
         test_exec_native_lifecycle_over_mux();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--request-workdir") {
+        request_workdir_tests::run();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--streamed-response") {
@@ -4749,6 +4754,7 @@ int main(int argc, char** argv) {
 #endif
     test_exec_native_lifecycle_over_mux();
     test_finite_exec_input_over_mux();
+    request_workdir_tests::run();
 #ifndef _WIN32
     test_exec_rpc_over_mux();
     test_exec_abandon_lifecycle(argv[0]);
