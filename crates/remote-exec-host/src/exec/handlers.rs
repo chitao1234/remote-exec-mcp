@@ -1,9 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use remote_exec_proto::rpc::{
-    ExecControlResponse, ExecStartRequest, ExecWarning, ExecWriteRequest, RpcErrorCode,
-};
+use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWarning, RpcErrorCode};
 use remote_exec_proto::wire_contract::ExecStopped;
 use tokio_util::sync::CancellationToken;
 
@@ -69,61 +67,6 @@ pub async fn exec_start_prepared_local_for_owner(
         },
         creation,
     ))
-}
-
-pub async fn exec_write_local(
-    state: Arc<AppState>,
-    req: ExecWriteRequest,
-) -> Result<ExecControlResponse, HostRpcError> {
-    let owner = local_owner(&state);
-    exec_write_for_owner(state, req, owner, CancellationToken::new()).await
-}
-
-pub async fn exec_write_for_owner(
-    state: Arc<AppState>,
-    req: ExecWriteRequest,
-    owner: ExecOwner,
-    connection: CancellationToken,
-) -> Result<ExecControlResponse, HostRpcError> {
-    let request_cancel = CancellationToken::new();
-    let _interest = request_cancel.clone().drop_guard();
-    let deadline = tokio::time::Instant::now() + EXEC_WRITE_SESSION_LOCK_TIMEOUT;
-    let metadata = remote_exec_proto::wire_contract::ExecWriteStart {
-        daemon_session_id: req.daemon_session_id,
-        content_bytes: req.chars.len() as u64,
-        pty_size: req.pty_size,
-    };
-    let worker_state = state.clone();
-    let (done, result) = tokio::sync::oneshot::channel();
-    state
-        .background_tasks
-        .spawn("exec-stdin-control", async move {
-            let outcome = async {
-                let mut input = prepare_exec_input(
-                    worker_state,
-                    metadata,
-                    owner,
-                    connection,
-                    request_cancel,
-                    deadline,
-                )
-                .await?;
-                for chunk in req.chars.as_bytes().chunks(64 * 1024) {
-                    if let Err(error) = input.write_chunk(chunk).await {
-                        input.abort().await;
-                        return Err(error);
-                    }
-                }
-                input.finish().await
-            }
-            .await;
-            let _ = done.send(outcome);
-            Ok(())
-        })
-        .await;
-    result
-        .await
-        .map_err(|_| internal_error(anyhow::anyhow!("session control owner ended")))?
 }
 
 /// A finite input operation owns only one bounded block at a time. The physical
