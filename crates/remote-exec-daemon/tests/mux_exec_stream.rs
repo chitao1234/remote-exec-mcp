@@ -340,6 +340,51 @@ async fn stdin_rejects_truncated_and_invalid_utf8_after_partial_input_and_recove
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn stdin_rejects_excess_bytes_and_invalid_utf8_after_a_written_prefix() {
+    let fixture =
+        spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, "max_open_sessions = 1\n").await;
+    let mux = fixture.connect_mux().await;
+    for (invalid, message) in [
+        (b"yz".as_slice(), "stdin exceeds its declared input length"),
+        (b"\xff".as_slice(), "stdin is not valid UTF-8"),
+    ] {
+        let (id, mut output) = start_stdin_probe(&mux).await;
+        let mut input = mux
+            .write_request(
+                MessageKind::ExecWriteStart,
+                &ExecWriteStart {
+                    daemon_session_id: id.clone(),
+                    content_bytes: 2,
+                    pty_size: None,
+                },
+            )
+            .await;
+        remote_exec_mux::write_frame(&mut input, MessageKind::RawData, b"x")
+            .await
+            .unwrap();
+        expect_stdin_probe_output(&mut output, "consumed").await;
+        remote_exec_mux::write_frame(&mut input, MessageKind::RawData, invalid)
+            .await
+            .unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart),
+        )
+        .await
+        .expect("invalid stdin must be rejected before FIN")
+        .unwrap_err();
+        let remote_exec_mux::RpcError::Remote(error) = error else {
+            panic!("expected a typed stdin rejection, got {error}");
+        };
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert!(error.message.contains(message), "{error}");
+        assert_stdin_probe_stopped(&mux, &id, &mut output).await;
+    }
+    assert_exec_capacity_reusable(&mux).await;
+}
+
+#[cfg(unix)]
 async fn replay_info(stream: &mut MuxStream) -> ReplayInfo {
     let (kind, _) = read_frame(stream).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOpened);
@@ -1056,26 +1101,48 @@ async fn stop_acceptance_does_not_wait_for_output_replay_or_release() {
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn cancelled_stalled_stdin_retains_owned_stop_and_releases_capacity() {
-    let fixture = spawn::spawn_daemon_with_extra_config(
-        DEFAULT_TEST_TARGET,
-        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+async fn start_stdin_probe(mux: &support::mux_client::TestMux) -> (String, MuxStream) {
+    let response = start_detached(
+        mux,
+        "stty raw -echo; printf ready; dd bs=1 count=1 2>/dev/null >/dev/null; printf consumed; sleep 30",
+        true,
     )
     .await;
-    let mux = support::mux_client::connect(fixture.addr, "broker-stdin").await;
-    let response=start_detached(&mux,"stty raw -echo; printf ready; dd bs=1 count=1 2>/dev/null >/dev/null; printf consumed; sleep 30",true).await;
-    let mut output = attach(&mux, &response.daemon_session_id, 0).await;
+    let id = response.daemon_session_id;
+    let mut output = attach(mux, &id, 0).await;
     replay_info(&mut output).await;
-    assert_eq!(
-        read_frame(&mut output).await.unwrap().0,
-        MessageKind::ExecOutputChunk
-    );
+    expect_stdin_probe_output(&mut output, "ready").await;
+    (id, output)
+}
+
+#[cfg(unix)]
+async fn expect_stdin_probe_output(output: &mut MuxStream, expected: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut received = String::new();
+        while received.len() < expected.len() {
+            let (kind, body) = read_frame(output).await.unwrap();
+            assert_eq!(kind, MessageKind::ExecOutputChunk);
+            let chunk: ExecOutputChunk =
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            received.push_str(&chunk.text);
+        }
+        assert_eq!(received, expected);
+    })
+    .await
+    .expect("stdin probe did not produce its expected output");
+}
+
+#[cfg(unix)]
+async fn send_stalled_stdin(
+    mux: &support::mux_client::TestMux,
+    id: &str,
+    output: &mut MuxStream,
+) -> MuxStream {
     let mut input = mux
         .write_request(
             MessageKind::ExecWriteStart,
             &ExecWriteStart {
-                daemon_session_id: response.daemon_session_id.clone(),
+                daemon_session_id: id.into(),
                 content_bytes: 4 * 1024 * 1024,
                 pty_size: None,
             },
@@ -1084,32 +1151,87 @@ async fn cancelled_stalled_stdin_retains_owned_stop_and_releases_capacity() {
     remote_exec_mux::write_frame(&mut input, MessageKind::RawData, &vec![b'x'; 64 * 1024])
         .await
         .unwrap();
-    let (kind, body) = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut output))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(kind, MessageKind::ExecOutputChunk);
-    assert_eq!(
-        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
-            .unwrap()
-            .text,
-        "consumed"
-    );
-    mux.client.ping(Duration::from_secs(1)).await.unwrap();
-    drop(input);
-    let (_, exit) = tokio::time::timeout(Duration::from_secs(3), collect_to_exit(&mut output))
+    expect_stdin_probe_output(output, "consumed").await;
+    input
+}
+
+#[cfg(unix)]
+async fn assert_stdin_probe_stopped(
+    mux: &support::mux_client::TestMux,
+    id: &str,
+    output: &mut MuxStream,
+) {
+    let (text, exit) = tokio::time::timeout(Duration::from_secs(3), collect_to_exit(output))
         .await
         .unwrap();
+    assert!(text.is_empty(), "{text:?}");
+    assert!(exit.signal.is_some(), "{exit:?}");
+    release(mux, id, ExecReleaseMode::Committed(exit.final_offset)).await;
+    gone(mux, id).await;
+}
+
+#[cfg(unix)]
+async fn assert_exec_capacity_reusable(mux: &support::mux_client::TestMux) {
+    let next = start_detached(mux, "printf reused", false).await;
+    let mut output = attach(mux, &next.daemon_session_id, 0).await;
+    let (text, exit) = tokio::time::timeout(Duration::from_secs(3), collect_to_exit(&mut output))
+        .await
+        .unwrap();
+    assert_eq!(text, "reused");
     release(
-        &mux,
-        &response.daemon_session_id,
+        mux,
+        &next.daemon_session_id,
         ExecReleaseMode::Committed(exit.final_offset),
     )
     .await;
-    let next = start_detached(&mux, "printf reused", false).await;
-    let mut output = attach(&mux, &next.daemon_session_id, 0).await;
-    assert_eq!(collect_to_exit(&mut output).await.0, "reused");
-    release(&mux, &next.daemon_session_id, ExecReleaseMode::Committed(6)).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_stalled_stdin_retains_owned_stop_and_releases_capacity() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-stdin").await;
+    let (id, mut output) = start_stdin_probe(&mux).await;
+    let input = send_stalled_stdin(&mux, &id, &mut output).await;
+    mux.client.ping(Duration::from_secs(1)).await.unwrap();
+    drop(input);
+    assert_stdin_probe_stopped(&mux, &id, &mut output).await;
+    assert_exec_capacity_reusable(&mux).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn native_stdin_deadline_stops_process_and_releases_capacity() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\nrequest_timeout_ms = 1000\n",
+    )
+    .await;
+    let mux = fixture.connect_mux().await;
+    let (id, mut output) = start_stdin_probe(&mux).await;
+    let mut input = send_stalled_stdin(&mux, &id, &mut output).await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(4),
+        read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart),
+    )
+    .await
+    .expect("the stdin write deadline must interrupt native I/O")
+    .unwrap_err();
+    let remote_exec_mux::RpcError::Remote(error) = error else {
+        panic!("expected a typed stdin timeout, got {error}");
+    };
+    assert_eq!(error.code.as_str(), "stdin_write_timeout");
+    assert_eq!(error.operation.as_deref(), Some("exec_write"));
+    assert!(
+        error.message.contains("session stdin write timed out"),
+        "{error}"
+    );
+    assert_stdin_probe_stopped(&mux, &id, &mut output).await;
+    assert_exec_capacity_reusable(&mux).await;
 }
 
 #[cfg(unix)]
