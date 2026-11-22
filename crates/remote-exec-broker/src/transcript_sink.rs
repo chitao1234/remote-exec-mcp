@@ -652,7 +652,276 @@ fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remote_exec_proto::wire_contract::TranscriptAck;
+    use remote_exec_proto::wire_contract::{TranscriptAck, TranscriptOpen};
+
+    async fn open_test_archive(
+        inbound: &mut mpsc::Receiver<MuxStream>,
+        mode: TranscriptOpenMode,
+        requested_offset: u64,
+        durable_offset: u64,
+    ) -> MuxStream {
+        let mut stream = inbound.recv().await.unwrap();
+        let (kind, body) = read_frame(&mut stream).await.unwrap();
+        assert_eq!(kind, MessageKind::TranscriptOpen);
+        let request: TranscriptOpen =
+            message_codec::decode::<msg::TranscriptOpen>(&body, stream.protocol_minor()).unwrap();
+        assert_eq!(request.public_session_id, "test-archive");
+        assert_eq!(request.mode, mode);
+        assert_eq!(request.from_offset, requested_offset);
+        write_message::<msg::TranscriptOpenResult>(
+            &mut stream,
+            &TranscriptOpenResult {
+                path: "output.log".into(),
+                received_offset: durable_offset,
+                total_bytes: durable_offset,
+                earliest_offset: 0,
+                seal: None,
+            },
+        )
+        .await
+        .unwrap();
+        stream
+    }
+
+    async fn test_sink() -> (
+        RemoteTranscriptSink,
+        tokio::task::JoinHandle<()>,
+        TargetBackend,
+        mpsc::Receiver<MuxStream>,
+    ) {
+        let (link, peer, inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
+        let config: crate::config::TargetConfig =
+            toml::from_str(r#"base_url = "reverse""#).unwrap();
+        let client = crate::daemon_client::DaemonClient::new(
+            "test",
+            &config,
+            Some(crate::reverse_transport::ReverseTargetConnection::from_test_link(link)),
+            "broker",
+            Default::default(),
+            crate::daemon_client::DaemonIdentityDirectory::default().target("test"),
+        )
+        .unwrap();
+        let backend = TargetBackend::remote(client);
+        let (mut sink, manager) =
+            RemoteTranscriptSink::start(backend.clone(), "test-archive".into());
+        sink.request_timeout = Duration::from_secs(3);
+        let manager = tokio::spawn(async move {
+            manager.await;
+            drop(peer);
+        });
+        (sink, manager, backend, inbound)
+    }
+
+    #[tokio::test]
+    async fn out_of_range_append_ack_fails_waiters_and_retry_sends_only_the_missing_tail() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (sink, manager, backend, mut inbound) = test_sink().await;
+            for invalid_cursor in [2, 10] {
+                let mut first = sink
+                    .queue_append(3, bytes::Bytes::from_static(b"def"))
+                    .await
+                    .unwrap();
+                let mut second = sink
+                    .queue_append(6, bytes::Bytes::from_static(b"ghi"))
+                    .await
+                    .unwrap();
+                let mut peer =
+                    open_test_archive(&mut inbound, TranscriptOpenMode::Continue, 3, 3).await;
+                for (offset, text) in [(3, b"def"), (6, b"ghi")] {
+                    let (kind, body) = read_frame(&mut peer).await.unwrap();
+                    assert_eq!(kind, MessageKind::TranscriptAppendHeader);
+                    let header: TranscriptAppendHeader =
+                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                    assert_eq!((header.from_offset, header.length), (offset, 3));
+                    assert_eq!(
+                        read_frame(&mut peer).await.unwrap(),
+                        (MessageKind::RawData, text.to_vec())
+                    );
+                }
+                write_message::<msg::TranscriptAck>(
+                    &mut peer,
+                    &TranscriptAck {
+                        through_offset: invalid_cursor,
+                        earliest_offset: 0,
+                    },
+                )
+                .await
+                .unwrap();
+                for pending in [&mut first, &mut second] {
+                    let error = pending.wait().await.unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("acknowledgement is outside submitted output"),
+                        "{error}"
+                    );
+                }
+                peer.abort_handle().closed().await;
+            }
+
+            let mut retried = sink
+                .queue_append(3, bytes::Bytes::from_static(b"defghi"))
+                .await
+                .unwrap();
+            let mut peer =
+                open_test_archive(&mut inbound, TranscriptOpenMode::Continue, 3, 6).await;
+            let (kind, body) = read_frame(&mut peer).await.unwrap();
+            assert_eq!(kind, MessageKind::TranscriptAppendHeader);
+            let header: TranscriptAppendHeader =
+                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            assert_eq!((header.from_offset, header.length), (6, 3));
+            assert_eq!(
+                read_frame(&mut peer).await.unwrap(),
+                (MessageKind::RawData, b"ghi".to_vec())
+            );
+            write_message::<msg::TranscriptAck>(
+                &mut peer,
+                &TranscriptAck {
+                    through_offset: 9,
+                    earliest_offset: 0,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(retried.wait().await.unwrap().received_offset, 9);
+            drop(sink);
+            manager.await.unwrap();
+            backend.shutdown().await;
+        })
+        .await
+        .expect("the archive stream must reset after invalid acknowledgements and reopen on retry");
+    }
+
+    #[tokio::test]
+    async fn invalid_read_responses_reset_the_stream_and_a_later_read_recovers() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (sink, manager, backend, mut inbound) = test_sink().await;
+            let first = tokio::spawn({
+                let sink = sink.clone();
+                async move { sink.read(0, 3).await }
+            });
+            for (declared, payload) in [(4, None), (3, Some(b"ab".as_slice()))] {
+                let mut peer =
+                    open_test_archive(&mut inbound, TranscriptOpenMode::Resume, 0, 3).await;
+                assert_eq!(
+                    read_frame(&mut peer).await.unwrap().0,
+                    MessageKind::TranscriptRead
+                );
+                write_message::<msg::TranscriptReadResult>(
+                    &mut peer,
+                    &TranscriptReadResult {
+                        earliest_offset: 0,
+                        from_offset: 0,
+                        file_offset: 0,
+                        length: declared,
+                        total_bytes: 3,
+                    },
+                )
+                .await
+                .unwrap();
+                if let Some(payload) = payload {
+                    remote_exec_mux::write_frame(&mut peer, MessageKind::RawData, payload)
+                        .await
+                        .unwrap();
+                }
+                peer.abort_handle().closed().await;
+            }
+            let error = first.await.unwrap().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid transcript read payload"),
+                "{error}"
+            );
+
+            let retry = tokio::spawn({
+                let sink = sink.clone();
+                async move { sink.read(0, 3).await }
+            });
+            let mut peer = open_test_archive(&mut inbound, TranscriptOpenMode::Resume, 0, 3).await;
+            assert_eq!(
+                read_frame(&mut peer).await.unwrap().0,
+                MessageKind::TranscriptRead
+            );
+            write_message::<msg::TranscriptReadResult>(
+                &mut peer,
+                &TranscriptReadResult {
+                    earliest_offset: 0,
+                    from_offset: 0,
+                    file_offset: 0,
+                    length: 3,
+                    total_bytes: 3,
+                },
+            )
+            .await
+            .unwrap();
+            remote_exec_mux::write_frame(&mut peer, MessageKind::RawData, b"abc")
+                .await
+                .unwrap();
+            let (result, bytes) = retry.await.unwrap().unwrap();
+            assert_eq!((result.from_offset, result.total_bytes), (0, 3));
+            assert_eq!(bytes, b"abc");
+            drop(sink);
+            manager.await.unwrap();
+            backend.shutdown().await;
+        })
+        .await
+        .expect("read attempts must close and the next request must reopen the archive");
+    }
+
+    #[tokio::test]
+    async fn short_gap_ack_is_rejected_and_the_gap_can_be_retried() {
+        use remote_exec_proto::wire_contract::GapReason;
+
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let (sink, manager, backend, mut inbound) = test_sink().await;
+            let gap = GapInfo {
+                from_offset: 3,
+                to_offset: 9,
+                reason: GapReason::ReplayOverflow,
+            };
+            for cursor in [8, 9] {
+                let recording = tokio::spawn({
+                    let sink = sink.clone();
+                    let gap = gap.clone();
+                    async move { sink.record_gap(gap).await }
+                });
+                let mut peer =
+                    open_test_archive(&mut inbound, TranscriptOpenMode::Continue, 3, 3).await;
+                let (kind, body) = read_frame(&mut peer).await.unwrap();
+                assert_eq!(kind, MessageKind::ExecGap);
+                let received: GapInfo =
+                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                assert_eq!(received, gap);
+                write_message::<msg::TranscriptAck>(
+                    &mut peer,
+                    &TranscriptAck {
+                        through_offset: cursor,
+                        earliest_offset: 0,
+                    },
+                )
+                .await
+                .unwrap();
+                let result = recording.await.unwrap();
+                if cursor < gap.to_offset {
+                    let error = result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("behind its logical end"),
+                        "{error}"
+                    );
+                    peer.abort_handle().closed().await;
+                } else {
+                    let location = result.unwrap();
+                    assert_eq!((location.received_offset, location.total_bytes), (9, 9));
+                }
+            }
+            drop(sink);
+            manager.await.unwrap();
+            backend.shutdown().await;
+        })
+        .await
+        .expect("an invalid gap acknowledgement must reset the stream before retry");
+    }
 
     #[test]
     fn append_failure_fanout_keeps_domain_fields_and_non_domain_causes() {

@@ -1236,6 +1236,50 @@ async fn native_stdin_deadline_stops_process_and_releases_capacity() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn resize_only_requests_reject_non_tty_sessions_without_stopping_them() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let response = start_detached(&mux, "printf ready; sleep 30", false).await;
+    let id = &response.daemon_session_id;
+    let mut output = attach(&mux, id, 0).await;
+    replay_info(&mut output).await;
+    expect_stdin_probe_output(&mut output, "ready").await;
+    let mut control = mux
+        .write_request(
+            MessageKind::ExecWriteStart,
+            &ExecWriteStart {
+                daemon_session_id: id.clone(),
+                content_bytes: 0,
+                pty_size: Some(remote_exec_proto::rpc::ExecPtySize { rows: 32, cols: 96 }),
+            },
+        )
+        .await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        read_response_json::<ExecControlResponse>(&mut control, MessageKind::ExecWriteStart),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, remote_exec_mux::RpcError::Remote(error)
+        if error.code.as_str() == "tty_unsupported"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), read_frame(&mut output))
+            .await
+            .is_err()
+    );
+    release(
+        &mux,
+        id,
+        ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
+    )
+    .await;
+    gone(&mux, id).await;
+    assert_exec_capacity_reusable(&mux).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn replacing_connection_joins_stalled_stdin_before_reclaiming_the_session() {
     let fixture = spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,

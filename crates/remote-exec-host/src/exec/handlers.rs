@@ -680,6 +680,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stdin_control_rejects_a_full_queue_and_a_wait_expiry_then_reuses_the_lane() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            crate::build_runtime_state(crate::HostRuntimeConfig {
+                target: "control-test".into(),
+                daemon_id: "control-test".into(),
+                default_workdir: temp.path().to_path_buf(),
+                windows_posix_root: None,
+                sandbox: None,
+                enable_transfer_compression: false,
+                transfer_limits: Default::default(),
+                max_open_sessions: 1,
+                allow_login_shell: false,
+                allow_exec: true,
+                allow_apply_patch: false,
+                pty: crate::PtyMode::Auto,
+                default_shell: None,
+                yield_time: Default::default(),
+                exec_replay: crate::ExecReplayConfig {
+                    dir: temp.path().join("replay"),
+                    ..Default::default()
+                },
+                port_forward_limits: Default::default(),
+                experimental_apply_patch_target_encoding_autodetect: false,
+                process_environment: crate::ProcessEnvironment::capture_current(),
+            })
+            .unwrap(),
+        );
+        let process = session::spawn_test_session(
+            &["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+            temp.path(),
+            true,
+            &state.config.process_environment,
+        )
+        .unwrap();
+        let reservation = state.sessions.reserve_slot("owner").await.unwrap();
+        state
+            .sessions
+            .insert_reserved("queued".into(), process, reservation);
+        let owner = ExecOwner::new("owner".into(), CancellationToken::new(), 1);
+        let prepare = |budget| {
+            prepare_exec_input(
+                state.clone(),
+                remote_exec_proto::wire_contract::ExecWriteStart {
+                    daemon_session_id: "queued".into(),
+                    content_bytes: 0,
+                    pty_size: Some(remote_exec_proto::rpc::ExecPtySize { rows: 32, cols: 96 }),
+                },
+                owner.clone(),
+                CancellationToken::new(),
+                CancellationToken::new(),
+                tokio::time::Instant::now() + budget,
+            )
+        };
+        let mut permits = Vec::new();
+        while let Ok(permit) = state.sessions.reserve_control("queued").await {
+            permits.push(permit);
+        }
+        assert!(!permits.is_empty());
+        let Err(error) = prepare(Duration::from_secs(2)).await else {
+            panic!("control was accepted with every queue slot held");
+        };
+        assert_eq!(error.code.as_str(), RpcErrorCode::DaemonBusy.wire_value());
+        drop(permits);
+
+        let held = state.sessions.lock("queued").await.unwrap();
+        let Err(error) = prepare(Duration::from_millis(100)).await else {
+            panic!("control was accepted while the source lock was held");
+        };
+        assert_eq!(
+            error.code.as_str(),
+            RpcErrorCode::ExecSessionLockTimeout.wire_value()
+        );
+        drop(held);
+        let control = prepare(Duration::from_secs(2)).await.unwrap();
+        assert_eq!(control.finish().await.unwrap().daemon_session_id, "queued");
+
+        state.sessions.evict("queued").await.unwrap();
+    }
+
+    #[tokio::test]
     async fn queued_control_rechecks_owner_connection_and_request_before_resize() {
         for invalidation in ["owner", "connection", "request"] {
             let sessions = super::super::store::SessionStore::new(1);
