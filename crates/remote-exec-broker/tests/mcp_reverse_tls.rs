@@ -84,6 +84,45 @@ async fn rust_reverse_mtls_rejects_wrong_broker_principal_and_tries_the_next_add
 }
 
 #[tokio::test]
+async fn rust_reverse_mtls_tries_the_next_address_after_a_silent_peer_times_out() {
+    let root = tempfile::tempdir().unwrap();
+    let certs = certificates(root.path(), Some(BROKER_ID));
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut broker = RustReverseBroker::spawn(
+        &root.path().join("broker"),
+        BROKER_ID,
+        Some(DAEMON_ID),
+        Some(&certs),
+    )
+    .await;
+    let mut daemon = RustReverseDaemon::spawn(
+        &root.path().join("daemon"),
+        silent.local_addr().unwrap(),
+        &[broker.addr],
+        Some(BROKER_ID),
+        Some(&certs),
+        5000,
+    );
+    let (mut first, _) = tokio::time::timeout(Duration::from_secs(5), silent.accept())
+        .await
+        .expect("the daemon must attempt the primary address")
+        .unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(5), async {
+        use tokio::io::AsyncReadExt;
+        let mut hello = Vec::new();
+        first.read_to_end(&mut hello).await.unwrap();
+        hello
+    })
+    .await
+    .expect("the daemon must close the first connection without a TLS reply");
+    assert!(!received.is_empty(), "the daemon initiated TLS");
+    broker.assert_exec("reverse-mtls-timeout-fallback").await;
+    assert!(broker.target_healthy().await);
+    daemon.shutdown().await;
+    broker.shutdown().await;
+}
+
+#[tokio::test]
 async fn rust_reverse_mtls_rejects_legacy_and_foreign_broker_uris_and_tries_the_next_address() {
     for uri in [
         "urn:remote-exec:broker:00000000-0000-4000-8000-0000000000a1",

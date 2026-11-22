@@ -260,7 +260,60 @@ mod tests {
     use rustls::client::danger::ServerCertVerifier;
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
-    use super::PinnedServerCertificateVerifier;
+    use super::{PinnedServerCertificateVerifier, build_daemon_tls_connector};
+
+    #[tokio::test]
+    async fn connector_rejects_missing_malformed_and_mismatched_client_keys() {
+        crate::broker_tls::install_crypto_provider().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let certs = remote_exec_test_support::certs::write_test_certs(temp.path());
+        let malformed = temp.path().join("bad-key.pem");
+        std::fs::write(
+            &malformed,
+            b"-----BEGIN PRIVATE KEY-----\n!\n-----END PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let missing = temp.path().join("missing-key.pem");
+        let mut config: crate::config::TargetConfig =
+            toml::from_str(r#"base_url = "https://localhost:443""#).unwrap();
+        config.ca_pem = Some(certs.ca_cert);
+        config.client_cert_pem = Some(certs.client_cert.clone());
+        config.client_key_pem = Some(certs.client_key);
+        assert!(build_daemon_tls_connector(&config).await.is_ok());
+
+        for key in [&missing, &malformed, &certs.client_cert, &certs.daemon_key] {
+            config.client_key_pem = Some(key.clone());
+            let Err(error) = build_daemon_tls_connector(&config).await else {
+                panic!("loaded unusable client key {}", key.display());
+            };
+            if key == &missing || key == &malformed {
+                let expected = if key == &missing {
+                    std::io::ErrorKind::NotFound
+                } else {
+                    std::io::ErrorKind::InvalidData
+                };
+                assert_eq!(
+                    error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                    expected
+                );
+            } else if key == &certs.client_cert {
+                assert!(
+                    format!("{error:#}").contains("missing private key"),
+                    "{error:#}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        error.downcast_ref::<rustls::Error>(),
+                        Some(rustls::Error::InconsistentKeys(
+                            rustls::InconsistentKeys::KeyMismatch
+                        ))
+                    ),
+                    "{error:#}"
+                );
+            }
+        }
+    }
 
     fn daemon_certificate(daemon_id: &str) -> (CertificateDer<'static>, RootCertStore) {
         crate::broker_tls::install_crypto_provider().unwrap();
