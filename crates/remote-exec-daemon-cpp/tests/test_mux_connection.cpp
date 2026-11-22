@@ -2912,18 +2912,28 @@ void test_exec_rpc_over_mux() {
     std::vector<std::uint8_t> progress_body;
     TEST_ASSERT(read_one(client, client_fd, progress_stream, &progress_kind, &progress_body));
     TEST_ASSERT(progress_kind == MessageKind::ReplayInfo);
-    TEST_ASSERT(read_one(client, client_fd, progress_stream, &progress_kind, &progress_body));
-    TEST_ASSERT(progress_kind == MessageKind::ExecOutputChunk);
-    remote_exec::wire::ExecOutputChunk initial_chunk;
-    std::string progress_error;
-    TEST_ASSERT(
-        remote_exec::wire::decode(
-            test_wire_fixture::json(progress_kind, progress_body),
-            &initial_chunk,
-            &progress_error
-        )
-    );
-    TEST_ASSERT(initial_chunk.text == progress_text);
+    // Takeover can happen before the child has written all of its output, so
+    // the initial replay may arrive as several bounded chunks. Consume the
+    // complete prefix before sending acknowledgements.
+    std::string attached_text;
+    std::uint64_t attached_offset = 0U;
+    while (attached_text.size() < progress_text.size()) {
+        TEST_ASSERT(read_one(client, client_fd, progress_stream, &progress_kind, &progress_body));
+        TEST_ASSERT(progress_kind == MessageKind::ExecOutputChunk);
+        remote_exec::wire::ExecOutputChunk chunk;
+        std::string progress_error;
+        TEST_ASSERT(
+            remote_exec::wire::decode(
+                test_wire_fixture::json(progress_kind, progress_body),
+                &chunk,
+                &progress_error
+            )
+        );
+        TEST_ASSERT(chunk.from_offset == attached_offset);
+        attached_text += chunk.text;
+        attached_offset = chunk.from_offset + chunk.text.size();
+    }
+    TEST_ASSERT(attached_text == progress_text);
 
     const auto send_progress = [&](std::uint64_t through_offset) {
         remote_exec::wire::ExecProgress progress;
