@@ -2076,22 +2076,23 @@ mod tests {
         (root, transcripts, view, sessions)
     }
 
+    fn event_stream(values: Vec<ExecEvent>) -> ExecStream {
+        let (send, receive) = tokio::sync::mpsc::channel(1);
+        let (progress, _updates) = watch::channel(0);
+        let task = tokio::spawn(async move {
+            for value in values {
+                if send.send(value).await.is_err() {
+                    break;
+                }
+            }
+        });
+        ExecStream::new(receive, progress, task)
+    }
+
     #[tokio::test]
     async fn attachment_failure_preserves_saved_cursor_and_later_terminal_can_complete() {
-        fn stream(values: Vec<ExecEvent>) -> ExecStream {
-            let (send, receive) = tokio::sync::mpsc::channel(1);
-            let (progress, _updates) = watch::channel(0);
-            let task = tokio::spawn(async move {
-                for value in values {
-                    if send.send(value).await.is_err() {
-                        break;
-                    }
-                }
-            });
-            ExecStream::new(receive, progress, task)
-        }
         let (_root, transcripts, view, sessions) = context().await;
-        let interrupted = stream(vec![
+        let interrupted = event_stream(vec![
             ExecEvent::Replay(ReplayInfo {
                 earliest_offset: 0,
                 total_bytes: 6,
@@ -2124,7 +2125,7 @@ mod tests {
             outcome: SourceOutcome::Exited(ProcessExit::Code(17)),
             wall_time_ms: 12,
         };
-        let resumed = stream(vec![
+        let resumed = event_stream(vec![
             ExecEvent::Replay(ReplayInfo {
                 earliest_offset: 0,
                 total_bytes: 6,
@@ -2154,6 +2155,84 @@ mod tests {
         assert_eq!(
             store.read(&view.public_session_id, 0, 6).await.unwrap(),
             b"abcdef"
+        );
+        transcripts.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_source_endings_preserve_output_and_read_failure_retains_the_known_terminal() {
+        let (_root, transcripts, view, sessions) = context().await;
+        let abandon = CancellationToken::new();
+        let terminal = SourceTerminal {
+            final_offset: 6,
+            outcome: SourceOutcome::Exited(ProcessExit::Code(17)),
+            wall_time_ms: 12,
+        };
+        let eof = event_stream(vec![ExecEvent::Output {
+            from_offset: 0,
+            text: bytes::Bytes::from_static(b"abc"),
+        }]);
+        for (stream, error) in [
+            (eof, "ended before a captured terminal"),
+            (
+                event_stream(vec![ExecEvent::Output {
+                    from_offset: 4,
+                    text: bytes::Bytes::from_static(b"ef"),
+                }]),
+                "missing an explicit gap",
+            ),
+            (
+                event_stream(vec![ExecEvent::Terminal(terminal.clone())]),
+                "does not match saved logical cursor",
+            ),
+        ] {
+            let failure = relay_stream(&view, stream, &abandon).await.unwrap_err();
+            assert!(failure.to_string().contains(error), "{failure:#}");
+            assert_eq!(view.received(), 3);
+            assert_eq!(view.status(), ExecViewStatus::Running);
+            assert!(
+                sessions
+                    .snapshot(&view.public_session_id)
+                    .unwrap()
+                    .completion
+                    .is_none()
+            );
+        }
+
+        let error = remote_exec_mux::domain_to_wire(&DomainError::new(
+            RpcErrorCode::FileReadFailed,
+            "source replay could not be read",
+        ));
+        let failure = remote_exec_proto::wire_contract::ExecReadFailure {
+            error: error.clone(),
+            known_terminal: Some(terminal.clone()),
+        };
+        assert!(
+            !relay_stream(
+                &view,
+                event_stream(vec![ExecEvent::ReadFailure(failure)]),
+                &abandon
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(
+            sessions
+                .snapshot(&view.public_session_id)
+                .unwrap()
+                .completion,
+            Some(BrokerCompletion::SourceLost(ExecSourceLost {
+                reason: ExecLossReason::ReplayUnavailable,
+                error: Some(error),
+                known_terminal: Some(terminal),
+            })),
+        );
+        let ViewTranscript::Local(store) = &view.transcript else {
+            unreachable!()
+        };
+        assert_eq!(
+            store.read(&view.public_session_id, 0, 6).await.unwrap(),
+            b"abc"
         );
         transcripts.shutdown().await;
     }
@@ -2233,6 +2312,119 @@ mod tests {
     }
     async fn offer(view: &Arc<ExecView>) -> ExecFetchHandoff {
         view.prepare_fetch(Some(100)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn retention_between_archive_open_and_read_preserves_the_remote_seal() {
+        use remote_exec_proto::generated::contract::MessageKind;
+        use remote_exec_proto::generated::messages::message as msg;
+
+        let (_root, transcripts, initial, sessions) = context().await;
+        let id = &initial.public_session_id;
+        let record = sessions.snapshot(id).unwrap();
+        assert!(record.completion.is_none());
+        let completion = BrokerCompletion::Captured(terminal(8));
+        let (sink, manager, backend, mut inbound) =
+            crate::transcript_sink::tests::test_sink_for(id).await;
+        let responder = async {
+            // One initial open and one internal read retry, followed by
+            // preservation of the durable seal even though both reads failed.
+            for mode in [TranscriptOpenMode::Continue, TranscriptOpenMode::Resume] {
+                let mut peer = inbound.recv().await.unwrap();
+                let (kind, body) = remote_exec_mux::read_frame(&mut peer).await.unwrap();
+                assert_eq!(kind, MessageKind::TranscriptOpen);
+                let open: TranscriptOpen =
+                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                assert_eq!(open.public_session_id, *id);
+                assert_eq!(open.mode, mode);
+                if mode == TranscriptOpenMode::Continue {
+                    remote_exec_mux::write_message::<msg::TranscriptOpenResult>(
+                        &mut peer,
+                        &TranscriptOpenResult {
+                            path: "gone.log".into(),
+                            received_offset: 8,
+                            total_bytes: 8,
+                            earliest_offset: 0,
+                            seal: Some(TranscriptSeal {
+                                captured_through: 8,
+                                completion: completion.clone(),
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        remote_exec_mux::read_frame(&mut peer).await.unwrap().0,
+                        MessageKind::TranscriptRead
+                    );
+                }
+                remote_exec_mux::write_error(
+                    &mut peer,
+                    &DomainError::new(
+                        RpcErrorCode::TranscriptNotFound,
+                        "retention removed the archive",
+                    ),
+                )
+                .await
+                .unwrap();
+                tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
+            }
+        };
+        let (restored, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                transcripts.open_view(&record, sessions.clone(), ViewTranscript::Remote(sink)),
+                responder
+            )
+        })
+        .await
+        .unwrap();
+        let restored = restored.unwrap();
+        assert_eq!(sessions.snapshot(id).unwrap().completion, Some(completion));
+        let fetched = offer(&restored).await;
+        assert_eq!(fetched.fetch().exit_code, Some(7));
+        assert_eq!(fetched.fetch().to_offset, 8);
+        assert!(fetched.fetch().gap);
+        assert!(fetched.fetch().text.is_empty());
+        assert!(fetched.fetch().output_path.is_none());
+        drop(fetched);
+        drop(restored);
+        manager.await.unwrap();
+        backend.shutdown().await;
+        transcripts.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn remote_output_without_a_gap_does_not_reach_the_archive() {
+        let (_root, transcripts, mut view, sessions) = context().await;
+        view.append(0, "abc").await.unwrap();
+        let (sink, manager, backend, mut inbound) =
+            crate::transcript_sink::tests::test_sink_for(&view.public_session_id).await;
+        Arc::get_mut(&mut view).unwrap().transcript = ViewTranscript::Remote(sink);
+
+        let event = event_stream(vec![ExecEvent::Output {
+            from_offset: 4,
+            text: bytes::Bytes::from_static(b"ef"),
+        }]);
+        let error = relay_stream(&view, event, &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("missing an explicit gap"));
+        assert_eq!(view.received(), 3);
+        assert!(
+            sessions
+                .snapshot(&view.public_session_id)
+                .unwrap()
+                .completion
+                .is_none()
+        );
+        assert!(matches!(
+            inbound.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        drop(view);
+        manager.await.unwrap();
+        backend.shutdown().await;
+        transcripts.shutdown().await;
     }
 
     #[tokio::test]

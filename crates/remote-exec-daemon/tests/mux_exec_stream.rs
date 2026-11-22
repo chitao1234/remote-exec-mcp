@@ -497,6 +497,89 @@ async fn incomplete_takeover_is_reclaimed_at_every_byte_without_restarting() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn invalid_or_missing_takeover_stops_provisional_exec_and_releases_its_slot() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "request_timeout_ms = 1500\nmax_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = fixture.connect_mux().await;
+    for send_wrong_frame in [true, false] {
+        let (mut stream, response) =
+            provisional(&mux, "printf started; exec sleep 30", false).await;
+        let capture = source_file(&fixture);
+        if send_wrong_frame {
+            remote_exec_mux::write_frame(&mut stream, MessageKind::RawData, b"unexpected")
+                .await
+                .unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(4), read_frame(&mut stream))
+            .await
+            .expect("the daemon must close the failed takeover");
+        assert!(result.is_err(), "{result:?}");
+        gone(&mux, &response.daemon_session_id).await;
+        assert!(!capture.exists());
+    }
+    assert_exec_capacity_reusable(&mux).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn exec_start_deadline_keeps_eviction_owned_and_does_not_spawn_the_waiter() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "request_timeout_ms = 1500\nmax_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let mux = fixture.connect_mux().await;
+    let first = start_detached(&mux, "printf retained", false).await;
+    let mut output = attach(&mux, &first.daemon_session_id, 0).await;
+    assert_eq!(collect_to_exit(&mut output).await.0, "retained");
+    let capture = source_file(&fixture);
+    let fault = support::FileCleanupFault::new(&capture);
+    let mut incoming = mux
+        .write_request(MessageKind::ExecOpen, &request("touch must-not-run", false))
+        .await;
+    let error = tokio::time::timeout(
+        Duration::from_secs(4),
+        read_response_json::<ExecControlResponse>(&mut incoming, MessageKind::ExecOpen),
+    )
+    .await
+    .expect("the start deadline must expire while eviction is pending")
+    .unwrap_err();
+    assert!(matches!(error, remote_exec_mux::RpcError::Remote(error)
+        if error.code.as_str() == "request_timeout" && error.message == "exec start timed out"));
+    assert!(capture.is_dir());
+
+    fault.restore();
+    gone(&mux, &first.daemon_session_id).await;
+    assert!(!capture.exists());
+    assert_exec_capacity_reusable(&mux).await;
+    assert!(!fixture.workdir.join("must-not-run").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replacement_connection_reclaims_a_source_waiting_for_takeover() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let old = fixture.connect_mux_as("takeover-owner").await.unwrap();
+    let (_pending, response) = provisional(&old, "exec sleep 30", false).await;
+    let capture = source_file(&fixture);
+    let replacement = fixture.connect_mux_as("takeover-owner").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), old.client.wait_closed())
+        .await
+        .unwrap();
+    gone(&replacement, &response.daemon_session_id).await;
+    assert!(!capture.exists());
+    assert_exec_capacity_reusable(&replacement).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn provisional_source_uses_physical_owner_without_implicitly_completing_takeover() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let owner = support::mux_client::connect(fixture.addr, "creator").await;

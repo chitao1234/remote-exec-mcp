@@ -650,7 +650,7 @@ fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use remote_exec_proto::wire_contract::{TranscriptAck, TranscriptOpen};
 
@@ -683,7 +683,9 @@ mod tests {
         stream
     }
 
-    async fn test_sink() -> (
+    pub(crate) async fn test_sink_for(
+        session_id: &str,
+    ) -> (
         RemoteTranscriptSink,
         tokio::task::JoinHandle<()>,
         TargetBackend,
@@ -702,14 +704,22 @@ mod tests {
         )
         .unwrap();
         let backend = TargetBackend::remote(client);
-        let (mut sink, manager) =
-            RemoteTranscriptSink::start(backend.clone(), "test-archive".into());
+        let (mut sink, manager) = RemoteTranscriptSink::start(backend.clone(), session_id.into());
         sink.request_timeout = Duration::from_secs(3);
         let manager = tokio::spawn(async move {
             manager.await;
             drop(peer);
         });
         (sink, manager, backend, inbound)
+    }
+
+    async fn test_sink() -> (
+        RemoteTranscriptSink,
+        tokio::task::JoinHandle<()>,
+        TargetBackend,
+        mpsc::Receiver<MuxStream>,
+    ) {
+        test_sink_for("test-archive").await
     }
 
     #[tokio::test]
