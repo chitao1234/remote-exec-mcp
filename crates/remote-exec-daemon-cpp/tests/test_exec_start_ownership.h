@@ -7,6 +7,24 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <csignal>
+#include <unistd.h>
+
+inline pid_t read_spawned_pid(const test_fs::path& file) {
+    const auto deadline = platform::monotonic_ms() + 3000U;
+    while (platform::monotonic_ms() < deadline) {
+        if (test_fs::exists(file)) {
+            const auto text = test_fs::read_file_bytes(file);
+            if (!text.empty() && text.back() == '\n') {
+                const auto pid = static_cast<pid_t>(std::stol(text));
+                TEST_ASSERT(pid > 0 && ::kill(pid, 0) == 0);
+                return pid;
+            }
+        }
+        platform::sleep_ms(1U);
+    }
+    TEST_FAIL_MESSAGE("spawned process did not publish its PID");
+    return -1;
+}
 #endif
 
 inline void test_exec_shutdown_discards_unadopted_start() {
@@ -51,7 +69,8 @@ inline void test_exec_shutdown_discards_unadopted_start() {
         const auto broker = std::make_shared<MuxBrokerOwner>("owner");
         remote_exec::wire::ExecStartRequest request;
 #ifndef _WIN32
-        request.cmd = "printf '%s' $$ > " + test_fs::name_string("child.pid") + "; exec sleep 30";
+        request.cmd =
+            "printf '%s\\n' $$ > " + test_fs::name_string("child.pid") + "; exec sleep 30";
 #else
         request.cmd = test_commands::delay_command(30000U);
 #endif
@@ -64,17 +83,7 @@ inline void test_exec_shutdown_discards_unadopted_start() {
         TEST_ASSERT(spawn_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
         TEST_ASSERT(output && test_fs::exists(test_fs::path(output->path())));
 #ifndef _WIN32
-        const auto pid_file = root / "child.pid";
-        const auto deadline = platform::monotonic_ms() + 3000U;
-        std::string pid_text;
-        while (pid_text.empty() && platform::monotonic_ms() < deadline) {
-            if (test_fs::exists(pid_file))
-                pid_text = test_fs::read_file_bytes(pid_file);
-            platform::sleep_ms(1U);
-        }
-        TEST_ASSERT(!pid_text.empty());
-        const auto pid = static_cast<pid_t>(std::stol(pid_text));
-        TEST_ASSERT(::kill(pid, 0) == 0);
+        const auto pid = read_spawned_pid(root / "child.pid");
 #endif
         on_loop(*loop, [&]() { loop->stop(); });
         owner.join();
@@ -158,6 +167,59 @@ inline void test_exec_start_payload_ownership() {
             TEST_ASSERT(!test_fs::exists(root / "queued-started.txt"));
         }
 
+        {
+            std::promise<std::shared_ptr<ExecReplayLog>> spawned;
+            auto spawn_ready = spawned.get_future();
+            std::promise<void> release;
+            const auto released = release.get_future().share();
+            on_loop(loop, [&]() {
+                exec.spawned_for_testing = [&](const std::shared_ptr<ExecReplayLog>& output) {
+                    spawned.set_value(output);
+                    released.wait();
+                };
+            });
+            remote_exec::wire::ExecStartRequest request;
+#ifndef _WIN32
+            request.cmd =
+                "printf '%s\\n' $$ > " + test_fs::name_string("cancel.pid") + "; exec sleep 30";
+#else
+            request.cmd = test_commands::delay_command(30000U);
+#endif
+            const auto done = std::make_shared<std::promise<ExecRpcOutcome>>();
+            auto ready = done->get_future();
+            const auto interest = exec.start_async(
+                remote_exec::wire::ExecOpen::start(std::move(request)),
+                broker,
+                [done](const ExecRpcOutcome& value) { done->set_value(value); }
+            );
+            TEST_ASSERT(spawn_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            const auto output = spawn_ready.get();
+            const auto replay = test_fs::path(output->path());
+            TEST_ASSERT(test_fs::exists(replay));
+#ifndef _WIN32
+            const auto pid = read_spawned_pid(root / "cancel.pid");
+#endif
+            // The spawn worker is held after creating the process and before
+            // posting its handoff. The event loop can still cancel the request.
+            on_loop(loop, [&]() { interest->cancel(); });
+            TEST_ASSERT(
+                ready.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout
+            );
+            release.set_value();
+            const auto cancelled = outcome(ready);
+            TEST_ASSERT(cancelled.has_error && cancelled.error.code == "request_timeout");
+            TEST_ASSERT(cancelled.response.daemon_session_id.empty());
+            on_loop(loop, [&]() { exec.spawned_for_testing = {}; });
+            const auto deadline = platform::monotonic_ms() + 5000U;
+            while (test_fs::exists(replay) && platform::monotonic_ms() < deadline)
+                platform::sleep_ms(1U);
+            TEST_ASSERT(output->discarded() && !test_fs::exists(replay));
+#ifndef _WIN32
+            TEST_ASSERT(::kill(pid, 0) == -1 && errno == ESRCH);
+#endif
+        }
+
+        // Reuse the sole session slot after the cancelled spawn is retired.
         remote_exec::wire::ExecStartRequest request;
         request.cmd = test_commands::delay_command(30000U);
         const auto first = start(std::move(request));

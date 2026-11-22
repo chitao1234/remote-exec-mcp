@@ -90,6 +90,20 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     TEST_ASSERT(edited.replacements == 1U);
     TEST_ASSERT(test_fs::read_file_bytes(root / "allowed" / "new.txt") == "after\n");
 
+    const auto edit_target = root / "allowed" / "new.txt";
+    const std::string original = "first\r\nsecond\r\nsecond\r\n";
+    test_fs::write_file_bytes(edit_target, original);
+    edit.replace_all = false;
+    edit.old_string = "missing";
+    stream = send_request(client, fd, MessageKind::FileEditRequest, edit);
+    expect_error(client, fd, stream, "file_old_string_not_found");
+    TEST_ASSERT(test_fs::read_file_bytes(edit_target) == original);
+
+    edit.old_string = "second";
+    stream = send_request(client, fd, MessageKind::FileEditRequest, edit);
+    expect_error(client, fd, stream, "file_old_string_ambiguous");
+    TEST_ASSERT(test_fs::read_file_bytes(edit_target) == original);
+
     edit.path = test_fs::name_string("blocked/marker.txt");
     edit.old_string = "blocked-marker";
     stream = send_request(client, fd, MessageKind::FileEditRequest, edit);

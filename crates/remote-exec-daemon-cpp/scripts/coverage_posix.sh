@@ -38,7 +38,9 @@ reports="$run_dir/reports"
 mkdir "$reports"
 printf 'Coverage run: %s\n' "$run_dir"
 
-flags='-std=c++11 -O0 -g --coverage -fprofile-update=atomic -fprofile-dir=%q{CPP_BUNDLE_GCOV_DIR}/%p -Wall -Wextra'
+# Compile common sources with the same test hooks in both coverage binaries.
+# LCOV branch IDs depend on the compiler graph, including conditional code.
+flags='-std=c++11 -O0 -g --coverage -fprofile-update=atomic -fprofile-dir=%q{CPP_BUNDLE_GCOV_DIR}/%p -Wall -Wextra -DREMOTE_EXEC_CPP_TESTING'
 {
     printf 'Commit: '
     git -C "$project_dir" rev-parse HEAD
@@ -62,7 +64,6 @@ if ! grep -Fq -- '-fprofile-dir=%q{CPP_BUNDLE_GCOV_DIR}/%p' "$reports/build.log"
     exit 1
 fi
 
-# The test build adds REMOTE_EXEC_CPP_TESTING and changes some branch graphs.
 # Forked children can inherit counters, so retain LCOV's conservative handling
 # when a source line has both non-zero and unexecuted basic-block counts.
 # Capture the two builds independently, including objects with no run counters.
@@ -133,14 +134,15 @@ for variant in test prod; do
         --directory "$object_dir" --output-file "$run_dir/$variant.run.info"
     lcov "${lcov_options[@]}" --add-tracefile "$run_dir/$variant.initial.info" \
         --add-tracefile "$run_dir/$variant.run.info" --output-file "$reports/$variant.info"
-    genhtml "${lcov_options[@]}" --prefix "$project_dir" --title "C++ POSIX bundle ($variant objects)" \
-        --output-directory "$reports/$variant" "$reports/$variant.info"
 done
 
+lcov "${lcov_options[@]}" --add-tracefile "$reports/test.info" \
+    --add-tracefile "$reports/prod.info" --output-file "$reports/combined.info"
+genhtml "${lcov_options[@]}" --prefix "$project_dir" --title "C++ POSIX bundle" \
+    --output-directory "$reports/combined" "$reports/combined.info"
+
 {
-    printf 'Test-linked production sources\n'
-    lcov "${lcov_options[@]}" --summary "$reports/test.info"
-    printf '\nShipped daemon and apply_patch production sources\n'
-    lcov "${lcov_options[@]}" --summary "$reports/prod.info"
+    printf 'Combined coverage from test and executable runs\n'
+    lcov "${lcov_options[@]}" --summary "$reports/combined.info"
 } 2>&1 | tee "$reports/summary.txt"
 printf 'Coverage reports: %s\n' "$reports"

@@ -1370,7 +1370,11 @@ void test_handshake_control_and_metadata() {
     TEST_ASSERT(
         socket_name(udp_socket, reinterpret_cast<sockaddr*>(&udp_address), &udp_address_len) == 0
     );
-    on_loop(loop, [&config]() { config.port_forward_limits.max_udp_binds = 1U; });
+    const unsigned long udp_queue_limit = 256U;
+    on_loop(loop, [&]() {
+        config.port_forward_limits.max_udp_binds = 1U;
+        config.port_forward_limits.max_tunnel_queued_bytes = udp_queue_limit;
+    });
     remote_exec::wire::ForwardRegister udp_registration;
     udp_registration.forward_id = "fragmented-udp";
     udp_registration.role = remote_exec::wire::ForwardRole::Connect;
@@ -1408,6 +1412,57 @@ void test_handshake_control_and_metadata() {
         );
         return stream_id;
     };
+    {
+        const auto send_datagram = [&](std::uint32_t stream, const std::string& payload) {
+            remote_exec::wire::DatagramHeader header;
+            header.peer = "127.0.0.1:12345";
+            header.length = payload.size();
+            send_tlv(client, client_fd, stream, MessageKind::DatagramHeader, header);
+            const auto data = request_frame(MessageKind::RawData, payload);
+            TEST_ASSERT(client.write_stream(stream, data.data(), data.size()));
+            pump(client, client_fd);
+        };
+
+        const std::string queued_payload = "queued before UDP resolution";
+        PoolGate gate(pool, 4U);
+        const auto queued = dial_udp();
+        send_datagram(queued, queued_payload);
+        const auto cancelled = dial_udp();
+        send_datagram(cancelled, "cancel before UDP resolution");
+        TEST_ASSERT(client.reset_stream(cancelled));
+        const auto over_limit = dial_udp();
+        // The payload alone fits the queue. Its peer and header also count.
+        send_datagram(over_limit, std::string(udp_queue_limit, 'x'));
+        Event reset_over_limit;
+        TEST_ASSERT(wait_event(
+            client,
+            client_fd,
+            EventType::StreamReset,
+            over_limit,
+            3000U,
+            &reset_over_limit
+        ));
+        TEST_ASSERT(wait_socket_readable(udp_socket, 0U) == 0);
+
+        gate.release();
+        drain_pool_work(pool, loop);
+        TEST_ASSERT(wait_socket_readable(udp_socket, 3000U) > 0);
+        char received[256];
+        sockaddr_storage sender = {};
+        socklen_t sender_size = sizeof(sender);
+        const int count = recv_port_forward_datagram(
+            udp_socket,
+            received,
+            sizeof(received),
+            reinterpret_cast<sockaddr*>(&sender),
+            &sender_size
+        );
+        TEST_ASSERT(count == static_cast<int>(queued_payload.size()));
+        TEST_ASSERT(std::string(received, count) == queued_payload);
+        TEST_ASSERT(wait_socket_readable(udp_socket, 20U) == 0);
+        TEST_ASSERT(client.reset_stream(queued));
+        pump(client, client_fd);
+    }
     const std::uint32_t invalid_udp = dial_udp();
     send_fixture(
         client,
