@@ -68,7 +68,8 @@ pub struct BrokerConfig {
 
 #[derive(Clone, Deserialize)]
 pub struct AdminConfig {
-    pub password: String,
+    #[serde(default)]
+    pub password: Option<String>,
 }
 
 impl fmt::Debug for AdminConfig {
@@ -611,12 +612,6 @@ impl BrokerConfig {
             local.transfer_limits.validate()?;
         }
         self.tools.validate()?;
-        if let Some(admin) = &self.admin {
-            anyhow::ensure!(
-                !admin.password.is_empty(),
-                "admin.password must not be empty"
-            );
-        }
         self.liveness.validate()?;
         let mut seen_daemon_ids = std::collections::BTreeMap::new();
         for (name, target) in &self.targets {

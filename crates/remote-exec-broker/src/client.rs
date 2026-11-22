@@ -79,9 +79,7 @@ impl RemoteExecClient {
                 "--broker-config cannot attach to an active stdio MCP session; send the admin custom request through that session or use --broker-url"
             ),
             Connection::StreamableHttp { url } => {
-                let password = password
-                    .context("HTTP admin access requires REMOTE_EXEC_ADMIN_PASSWORD to be set")?;
-                let mut client = connect_streamable_http(&url, Some(password)).await?;
+                let mut client = connect_streamable_http(&url, password).await?;
                 let params = crate::admin::AdminRequest {
                     command,
                     password: None,

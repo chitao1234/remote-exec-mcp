@@ -313,7 +313,7 @@ impl ServerHandler for BrokerServer {
                 .and_then(|value| value.strip_prefix("Bearer ")),
             None => params.password.as_deref(),
         };
-        if !password.is_some_and(|password| self.state.admin_password_matches(password)) {
+        if !self.state.admin_password_matches(password) {
             return Err(rmcp::model::ErrorData::new(
                 ErrorCode(-32001),
                 "admin authentication failed",
@@ -414,6 +414,7 @@ mod tool_router_contract_tests {
         .unwrap();
         let state = crate::BrokerState::new(crate::state::BrokerStateInit {
             broker_id: "test-broker".into(),
+            admin_enabled: false,
             admin_password: None,
             enable_transfer_compression: true,
             exec_transcripts: None,

@@ -16,9 +16,9 @@
 
 # --- Optional broker management ---
 # Enables authenticated status and exec-session management through MCP custom
-# requests. Keep the config file readable only by the broker operator. HTTP
-# clients send REMOTE_EXEC_ADMIN_PASSWORD as a Bearer token. Stdio MCP clients
-# include the password in the custom request parameters.
+# requests. Omit password or set it to an empty string to disable authentication.
+# HTTP clients send REMOTE_EXEC_ADMIN_PASSWORD as a Bearer token when a password
+# is configured. Stdio MCP clients pass it in the custom request parameters.
 #[admin]
 #password = "replace-with-a-secret"
 

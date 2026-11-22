@@ -23,8 +23,9 @@ Connection modes:
   --broker-url URL       Connect to a running broker over streamable HTTP.
 
 Admin authentication:
-  --broker-url reads REMOTE_EXEC_ADMIN_PASSWORD from the environment.
-  A stdio MCP client can send the admin custom request over its existing session.
+  --broker-url reads REMOTE_EXEC_ADMIN_PASSWORD when a broker password is set.
+  If [admin].password is omitted or empty, authentication is disabled.
+  A stdio MCP client sends the custom request over its existing session.
 
 Exit codes:
   0 success, 2 usage/input, 3 config, 4 connection/transport, 5 tool error.

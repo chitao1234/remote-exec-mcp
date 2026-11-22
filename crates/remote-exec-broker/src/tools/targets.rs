@@ -132,6 +132,7 @@ mod tests {
         .unwrap();
         let state = BrokerState::new(BrokerStateInit {
             broker_id: "test-broker".into(),
+            admin_enabled: false,
             admin_password: None,
             enable_transfer_compression: true,
             exec_transcripts: None,

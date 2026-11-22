@@ -118,7 +118,13 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
 
     let state = BrokerState::new(BrokerStateInit {
         broker_id: config.broker_id.clone(),
-        admin_password: config.admin.as_ref().map(|admin| admin.password.clone()),
+        admin_enabled: config.admin.is_some(),
+        admin_password: config
+            .admin
+            .as_ref()
+            .and_then(|admin| admin.password.as_ref())
+            .filter(|password| !password.is_empty())
+            .cloned(),
         enable_transfer_compression: config.enable_transfer_compression,
         exec_transcripts: Some(exec_transcripts),
         local_endpoint: match &config.local {

@@ -180,6 +180,46 @@ async fn broker_admin_custom_request_works_over_stdio_mcp() {
 }
 
 #[tokio::test]
+async fn broker_admin_without_password_allows_stdio_custom_request() {
+    let fixture = support::spawners::spawn_broker_config_with_stub_daemon().await;
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.config_path)
+        .unwrap();
+    use std::io::Write;
+    writeln!(config, "\n[admin]").unwrap();
+
+    let log_path = fixture._tempdir.path().join("broker.log");
+    let mut broker =
+        support::broker_process::BrokerProcess::spawn(&fixture.config_path, &log_path).await;
+
+    use remote_exec_broker::admin::{AdminCommand, AdminRequest, AdminResponse, CUSTOM_METHOD};
+    use rmcp::model::{ClientRequest, CustomRequest, CustomResult, ServerResult};
+
+    let request = AdminRequest {
+        command: AdminCommand::Status,
+        password: None,
+    };
+    let response = broker
+        .client
+        .send_request(ClientRequest::CustomRequest(CustomRequest::new(
+            CUSTOM_METHOD,
+            Some(serde_json::to_value(request).unwrap()),
+        )))
+        .await
+        .unwrap();
+    let ServerResult::CustomResult(CustomResult(value)) = response else {
+        panic!("expected an admin custom response");
+    };
+    assert!(matches!(
+        serde_json::from_value::<AdminResponse>(value).unwrap(),
+        AdminResponse::Status(_)
+    ));
+
+    broker.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn remote_exec_cli_admin_config_mode_does_not_attach_a_stdio_broker() {
     let fixture = support::spawners::spawn_broker_config_with_stub_daemon().await;
     let output = run_cli(&[
@@ -435,6 +475,7 @@ async fn remote_exec_cli_help_describes_connection_modes() {
     assert!(stdout.contains("Connect to a running broker over streamable HTTP"));
     assert!(stdout.contains("REMOTE_EXEC_ADMIN_PASSWORD"));
     assert!(stdout.contains("existing session"));
+    assert!(stdout.contains("omitted or empty, authentication is disabled"));
 }
 
 #[tokio::test]

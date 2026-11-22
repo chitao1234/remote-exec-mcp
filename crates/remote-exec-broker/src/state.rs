@@ -29,6 +29,7 @@ pub(crate) enum LocalEndpoint {
 
 pub(crate) struct BrokerStateInit {
     pub(crate) broker_id: String,
+    pub(crate) admin_enabled: bool,
     pub(crate) admin_password: Option<String>,
     pub(crate) enable_transfer_compression: bool,
     pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
@@ -48,6 +49,7 @@ pub(crate) struct BrokerStateInit {
 #[derive(Clone)]
 pub struct BrokerState {
     pub(crate) broker_id: String,
+    admin_enabled: bool,
     admin_password: Option<std::sync::Arc<str>>,
     started_at: std::time::Instant,
     pub(crate) enable_transfer_compression: bool,
@@ -124,6 +126,7 @@ impl BrokerState {
         let owned_work = Arc::new(StdMutex::new(Some(tokio::task::JoinSet::new())));
         let state = Self {
             broker_id: init.broker_id,
+            admin_enabled: init.admin_enabled,
             admin_password: init.admin_password.map(std::sync::Arc::from),
             started_at: std::time::Instant::now(),
             enable_transfer_compression: init.enable_transfer_compression,
@@ -356,10 +359,13 @@ impl BrokerState {
         snapshots
     }
 
-    pub(crate) fn admin_password_matches(&self, password: &str) -> bool {
-        self.admin_password
-            .as_deref()
-            .is_some_and(|expected| expected.as_bytes() == password.as_bytes())
+    pub(crate) fn admin_password_matches(&self, password: Option<&str>) -> bool {
+        if !self.admin_enabled {
+            return false;
+        }
+        self.admin_password.as_deref().is_none_or(|expected| {
+            password.is_some_and(|password| expected.as_bytes() == password.as_bytes())
+        })
     }
 
     pub(crate) async fn admin_status(&self) -> crate::admin::AdminStatus {

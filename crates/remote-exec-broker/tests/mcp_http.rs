@@ -163,3 +163,34 @@ async fn broker_http_admin_requires_bearer_password() {
     client.close().await.unwrap();
     fixture.shutdown().await;
 }
+
+#[tokio::test]
+async fn broker_http_admin_without_password_is_open_only_when_enabled() {
+    let open = support::spawners::spawn_streamable_http_broker_with_stub_daemon_and_mcp_config(
+        "stateful = false\n[admin]\n",
+    )
+    .await;
+    let response = RemoteExecClient::admin(
+        Connection::StreamableHttp {
+            url: open.url.clone(),
+        },
+        None,
+        AdminCommand::Status,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(response, AdminResponse::Status(_)));
+    open.shutdown().await;
+
+    let disabled = support::spawners::spawn_streamable_http_broker_with_stub_daemon().await;
+    let response = RemoteExecClient::admin(
+        Connection::StreamableHttp {
+            url: disabled.url.clone(),
+        },
+        None,
+        AdminCommand::Status,
+    )
+    .await;
+    assert!(response.is_err(), "admin requests worked without [admin]");
+    disabled.shutdown().await;
+}
