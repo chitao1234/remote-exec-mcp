@@ -50,7 +50,7 @@ inline void expect_error(Connection& client, SOCKET fd, std::uint32_t stream, co
 
 inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::path& root) {
     remote_exec::wire::FileReadRequest read;
-    read.path = "allowed/marker.txt";
+    read.path = test_fs::name_string("allowed/marker.txt");
     read.limit = 10U;
     read.max_bytes = 1024U;
     auto stream = send_request(client, fd, MessageKind::FileReadRequest, read);
@@ -61,12 +61,12 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     );
     TEST_ASSERT(complete.lines_returned == 1U && complete.eof);
 
-    read.path = "blocked/marker.txt";
+    read.path = test_fs::name_string("blocked/marker.txt");
     stream = send_request(client, fd, MessageKind::FileReadRequest, read);
     expect_error(client, fd, stream, "sandbox_denied");
 
     TEST_ASSERT(client.open_stream(&stream));
-    send_file_write(client, fd, stream, "allowed/new.txt", "before\n", 1024U);
+    send_file_write(client, fd, stream, test_fs::name_string("allowed/new.txt"), "before\n", 1024U);
     const auto write = decode_tlv<remote_exec::wire::FileWriteResponse>(
         read_reply(client, fd, stream, MessageKind::FileWriteResponse)
     );
@@ -74,12 +74,12 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     TEST_ASSERT(test_fs::read_file_bytes(root / "allowed" / "new.txt") == "before\n");
 
     TEST_ASSERT(client.open_stream(&stream));
-    send_file_write(client, fd, stream, "blocked/new.txt", "denied\n", 1024U);
+    send_file_write(client, fd, stream, test_fs::name_string("blocked/new.txt"), "denied\n", 1024U);
     expect_error(client, fd, stream, "sandbox_denied");
     TEST_ASSERT(!test_fs::exists(root / "blocked" / "new.txt"));
 
     remote_exec::wire::FileEditRequest edit;
-    edit.path = "allowed/new.txt";
+    edit.path = test_fs::name_string("allowed/new.txt");
     edit.old_string = "before";
     edit.new_string = "after";
     edit.max_bytes = 1024U;
@@ -90,7 +90,7 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     TEST_ASSERT(edited.replacements == 1U);
     TEST_ASSERT(test_fs::read_file_bytes(root / "allowed" / "new.txt") == "after\n");
 
-    edit.path = "blocked/marker.txt";
+    edit.path = test_fs::name_string("blocked/marker.txt");
     edit.old_string = "blocked-marker";
     stream = send_request(client, fd, MessageKind::FileEditRequest, edit);
     expect_error(client, fd, stream, "sandbox_denied");
@@ -99,9 +99,10 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
 
 inline void exercise_patch_and_image(Connection& client, SOCKET fd, const test_fs::path& root) {
     remote_exec::wire::PatchApplyRequest patch;
-    patch.patch = "*** Begin Patch\n*** Add File: patch.txt\n+patched\n*** End Patch\n";
+    patch.patch = "*** Begin Patch\n*** Add File: " + test_fs::name_string("patch.txt")
+                  + "\n+patched\n*** End Patch\n";
     patch.workdir.has = true;
-    patch.workdir.value = "allowed";
+    patch.workdir.value = test_fs::name_string("allowed");
     auto stream = send_request(client, fd, MessageKind::PatchApplyRequest, patch);
     const auto applied = decode_tlv<remote_exec::wire::PatchApplyResponse>(
         read_reply(client, fd, stream, MessageKind::PatchApplyResponse)
@@ -110,7 +111,7 @@ inline void exercise_patch_and_image(Connection& client, SOCKET fd, const test_f
     TEST_ASSERT(test_fs::read_file_bytes(root / "allowed" / "patch.txt") == "patched\n");
     TEST_ASSERT(!test_fs::exists(root / "patch.txt"));
 
-    patch.workdir.value = "blocked";
+    patch.workdir.value = test_fs::name_string("blocked");
     stream = send_request(client, fd, MessageKind::PatchApplyRequest, patch);
     expect_error(client, fd, stream, "sandbox_denied");
     TEST_ASSERT(!test_fs::exists(root / "blocked" / "patch.txt"));
@@ -119,9 +120,9 @@ inline void exercise_patch_and_image(Connection& client, SOCKET fd, const test_f
     image_limit_tests::write(root / "allowed" / "image.png", png);
     image_limit_tests::write(root / "blocked" / "image.png", image_limit_tests::png(2U, 2U));
     remote_exec::wire::ImageReadRequest image;
-    image.path = "image.png";
+    image.path = test_fs::name_string("image.png");
     image.workdir.has = true;
-    image.workdir.value = "allowed";
+    image.workdir.value = test_fs::name_string("allowed");
     stream = send_request(client, fd, MessageKind::ImageReadRequest, image);
     TEST_ASSERT(read_reply(client, fd, stream, MessageKind::RawData) == png);
     const auto result = decode_tlv<remote_exec::wire::ImageReadComplete>(
@@ -129,17 +130,18 @@ inline void exercise_patch_and_image(Connection& client, SOCKET fd, const test_f
     );
     TEST_ASSERT(result.mime_type == "image/png");
 
-    image.path = "../blocked/image.png";
+    image.path = test_fs::name_string("../blocked/image.png");
     stream = send_request(client, fd, MessageKind::ImageReadRequest, image);
     expect_error(client, fd, stream, "sandbox_denied");
 }
 
 inline void exercise_exec_options(Connection& client, SOCKET fd) {
     remote_exec::wire::ExecStartRequest start;
+    const auto marker = test_commands::quote_shell_path(test_fs::name("marker.txt"));
 #ifdef _WIN32
-    start.cmd = "type marker.txt";
+    start.cmd = "type " + marker;
 #else
-    start.cmd = "printf '%s:' \"$0\"; cat marker.txt";
+    start.cmd = "printf '%s:' \"$0\"; cat " + marker;
     start.shell.has = true;
     // The alias selects the same executable with a distinct shell argv[0].
     start.shell.value = "/bin/./sh";
@@ -147,7 +149,7 @@ inline void exercise_exec_options(Connection& client, SOCKET fd) {
     start.login.has = true;
     start.login.value = false;
     start.workdir.has = true;
-    start.workdir.value = "allowed";
+    start.workdir.value = test_fs::name_string("allowed");
 
     const auto opened = exec_control(client, fd, MessageKind::ExecOpen, start);
     ExecInputRequest resize;
@@ -181,9 +183,9 @@ inline void exercise_exec_options(Connection& client, SOCKET fd) {
         );
         expect_error(client, fd, stream, code);
     };
-    start.workdir.value = "blocked";
+    start.workdir.value = test_fs::name_string("blocked");
     expect_start_error("sandbox_denied");
-    start.workdir.value = "allowed";
+    start.workdir.value = test_fs::name_string("allowed");
     start.tty = true;
     expect_start_error("tty_unsupported");
 }

@@ -384,8 +384,8 @@ static void assert_config_rejection_matrix(const fs::path& root, const fs::path&
         assert_config_rejected_with(path, item.error_fragment);
     }
 
-    const std::string relative_workdir = root.filename().string() + "-relative-workdir";
-    TEST_ASSERT(!fs::exists(fs::path(relative_workdir)));
+    const auto relative_workdir = fs::name(root.filename().string() + "-relative-workdir");
+    TEST_ASSERT(!fs::exists(relative_workdir));
     const fs::path relative_workdir_config = root / "relative-workdir.ini";
     write_text(
         relative_workdir_config,
@@ -393,7 +393,7 @@ static void assert_config_rejection_matrix(const fs::path& root, const fs::path&
         "listen_host = 127.0.0.1\n"
         "listen_port = 8181\n"
         "default_workdir = "
-            + quote_config_value(relative_workdir) + "\n"
+            + quote_config_value(relative_workdir.string()) + "\n"
     );
     assert_config_rejected_with(relative_workdir_config, "does not exist");
 }
@@ -422,10 +422,12 @@ static void assert_default_config_values(const DaemonConfig& config) {
 
 static void assert_bundled_example_loads(const fs::path& root, const fs::path& default_workdir) {
     const fs::path fixtures = test_contract::contract_fixture_root().parent_path().parent_path();
-    fs::path example_path = fixtures / "config" / "daemon-cpp.example.ini";
+    const std::string example_name = "daemon-cpp.example.ini";
+    fs::path example_path = fixtures / "config" / example_name;
     if (!fs::exists(example_path))
-        example_path =
-            fixtures / "crates" / "remote-exec-daemon-cpp" / "config" / "daemon-cpp.example.ini";
+        example_path = fixtures / "config" / fs::name(example_name);
+    if (!fs::exists(example_path))
+        example_path = fixtures / "crates" / "remote-exec-daemon-cpp" / "config" / example_name;
     std::string example = fs::read_file_bytes(example_path);
     const std::string::size_type workdir = example.find("\ndefault_workdir = ");
     TEST_ASSERT(workdir != std::string::npos);

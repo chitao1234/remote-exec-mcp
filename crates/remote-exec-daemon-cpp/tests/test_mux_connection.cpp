@@ -335,8 +335,12 @@ void test_tls_pinned_client_certificate() {
     TEST_ASSERT(matching.server_failure.empty());
     TEST_ASSERT(matching.client_failure.empty());
 
-    const auto mismatching =
-        run_tls_pinned_client_certificate_case("tests/fixtures/tls/other-client.pem");
+    const auto fixture_dir = test_fs::path::physical("tests/fixtures/tls");
+    const auto native_cert = fixture_dir / "other-client.pem";
+    const auto short_cert = fixture_dir / test_fs::name("other-client.pem");
+    const auto mismatching = run_tls_pinned_client_certificate_case(
+        test_fs::exists(native_cert) ? native_cert.string() : short_cert.string()
+    );
     TEST_ASSERT(
         mismatching.server_failure.find("pinned TLS peer certificate mismatch") != std::string::npos
     );
@@ -749,7 +753,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     auto queue_write = [&](Connection& client, SOCKET fd, const std::string& path) {
         std::uint32_t stream;
         TEST_ASSERT(client.open_stream(&stream));
-        send_file_write(client, fd, stream, path, "obsolete", 1024U);
+        send_file_write(client, fd, stream, test_fs::name_string(path), "obsolete", 1024U);
         native_ping(client, fd, 881U); // Request was admitted while its worker is held.
         return stream;
     };

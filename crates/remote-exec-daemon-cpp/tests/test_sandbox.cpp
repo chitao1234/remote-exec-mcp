@@ -947,9 +947,10 @@ void test_transfer_excludes_export_and_import() {
     DaemonConfig config;
     config.default_workdir = root.string();
     const PathResolutionContext paths(root.string(), "", nullptr);
+    const auto git_dir = fs::name_string(".git");
     remote_exec::wire::ExportOpen request;
     request.sources.push_back(source.string());
-    request.exclude = {"**/*.log", ".git/**", "src/[ab].rs", "cache/"};
+    request.exclude = {"**/*.log", git_dir + "/**", "src/[ab].rs", "cache/"};
     const auto prepared =
         transfer_stream::prepare_export(config, paths, "source-instance", request);
     auto import_request = transfer_destination(destination);
@@ -995,8 +996,8 @@ void test_transfer_excludes_export_and_import() {
     TEST_ASSERT(exported_paths.count("src/c.rs") == 1U);
     TEST_ASSERT(exported_paths.count("error.log") == 0U);
     TEST_ASSERT(exported_paths.count("nested/error.log") == 0U);
-    TEST_ASSERT(exported_paths.count(".git") == 0U);
-    TEST_ASSERT(exported_paths.count(".git/config") == 0U);
+    TEST_ASSERT(exported_paths.count(git_dir) == 0U);
+    TEST_ASSERT(exported_paths.count(git_dir + "/config") == 0U);
     TEST_ASSERT(exported_paths.count("src/a.rs") == 0U);
     TEST_ASSERT(exported_paths.count("src/b.rs") == 0U);
     TEST_ASSERT(exported_paths.count("cache") == 0U);
