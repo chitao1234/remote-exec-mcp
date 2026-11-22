@@ -1236,6 +1236,38 @@ async fn native_stdin_deadline_stops_process_and_releases_capacity() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn replacing_connection_joins_stalled_stdin_before_reclaiming_the_session() {
+    let fixture = spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
+    )
+    .await;
+    let old = fixture.connect_mux_as("stdin-owner").await.unwrap();
+    let (id, mut output) = start_stdin_probe(&old).await;
+    let _input = send_stalled_stdin(&old, &id, &mut output).await;
+    let replacement = fixture.connect_mux_as("stdin-owner").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), old.client.wait_closed())
+        .await
+        .expect("the replacement must fence the old connection");
+
+    let mut resumed = attach(&replacement, &id, 0).await;
+    let (text, exit) = tokio::time::timeout(Duration::from_secs(3), collect_to_exit(&mut resumed))
+        .await
+        .expect("the old input owner must stop the process despite losing the transport");
+    assert_eq!(text, "readyconsumed");
+    assert!(exit.signal.is_some(), "{exit:?}");
+    release(
+        &replacement,
+        &id,
+        ExecReleaseMode::Committed(exit.final_offset),
+    )
+    .await;
+    gone(&replacement, &id).await;
+    assert_exec_capacity_reusable(&replacement).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn cancelled_capacity_admission_keeps_its_shared_retirement_owner() {
     let fixture = spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
