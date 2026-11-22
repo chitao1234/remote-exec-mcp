@@ -1221,7 +1221,24 @@ void test_handshake_control_and_metadata() {
     pump(client, client_fd);
     TEST_ASSERT(wait_socket_readable(udp_socket, 3000U) > 0);
     char datagram_byte;
-    TEST_ASSERT(::recv(udp_socket, &datagram_byte, 1U, 0) == 0);
+    sockaddr_storage datagram_peer;
+    socklen_t datagram_peer_len = sizeof(datagram_peer);
+    // This receiver is bound, not connected. NT 3.1 requires recvfrom even
+    // for a zero-length datagram; recv reports WSAENOTCONN on this socket.
+    const auto empty_received = recv_port_forward_datagram(
+        udp_socket,
+        &datagram_byte,
+        1U,
+        reinterpret_cast<sockaddr*>(&datagram_peer),
+        &datagram_peer_len
+    );
+    if (empty_received != 0)
+        TEST_FAIL_MESSAGE(
+            "empty forwarded UDP datagram: recv returned " + std::to_string(empty_received)
+            + (empty_received < 0
+                   ? ": " + socket_error_message("recvfrom")
+                   : ", first byte=" + std::to_string(static_cast<unsigned char>(datagram_byte)))
+        );
     // A new source peer replaces the oldest idle peer at the local cap.
     send_fixture(
         client,
@@ -1234,7 +1251,17 @@ void test_handshake_control_and_metadata() {
     TEST_ASSERT(client.write_stream(valid_udp, next_datagram.data(), next_datagram.size()));
     pump(client, client_fd);
     TEST_ASSERT(wait_socket_readable(udp_socket, 3000U) > 0);
-    TEST_ASSERT(::recv(udp_socket, &datagram_byte, 1U, 0) == 1 && datagram_byte == 'z');
+    datagram_peer_len = sizeof(datagram_peer);
+    TEST_ASSERT(
+        recv_port_forward_datagram(
+            udp_socket,
+            &datagram_byte,
+            1U,
+            reinterpret_cast<sockaddr*>(&datagram_peer),
+            &datagram_peer_len
+        ) == 1
+        && datagram_byte == 'z'
+    );
     std::uint32_t remove_udp = 0U;
     TEST_ASSERT(client.open_stream(&remove_udp));
     send_fixture(
@@ -4319,6 +4346,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--image-stream") {
         run_streamed_response_tests();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--handshake-control") {
+        test_handshake_control_and_metadata();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--transfer-roundtrip") {
