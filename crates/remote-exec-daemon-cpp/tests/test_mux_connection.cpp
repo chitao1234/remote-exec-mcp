@@ -25,6 +25,7 @@
 #include <sys/prctl.h>
 #endif
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -44,7 +45,9 @@
 #include "mux/mux_forward.h"
 #include "mux/mux_service.h"
 #include "mux/yamux.h"
+#include "platform/path_utils.h"
 #include "platform/platform.h"
+#include "platform/scoped_file.h"
 #include "platform/socket.h"
 #include "port_forward/port_forward_endpoint.h"
 #include "port_forward/port_forward_error.h"
@@ -60,6 +63,7 @@
 #include "test_filesystem.h"
 #include "test_message_traits.h"
 #include "test_mux_peer.h"
+#include "test_tls_mux_principal.h"
 #include "test_tls_peer_policy.h"
 #include "test_tls_shared_context.h"
 #include "test_wire_fixture.h"
@@ -2114,47 +2118,36 @@ void test_transfer_roundtrip_over_mux() {
     export_open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
     export_open.compression = remote_exec::wire::TransferCompression::None;
 
-    std::uint32_t export_stream = 0U;
-    TEST_ASSERT(client.open_stream(&export_stream));
-    pump(client, client_fd);
-    send_fixture(
-        client,
-        client_fd,
-        export_stream,
-        MessageKind::ExportOpen,
-        remote_exec::wire::encode(export_open).dump()
-    );
+    const auto open_export = [&](const remote_exec::wire::ExportOpen& request,
+                                 remote_exec::wire::Roots* roots) {
+        std::uint32_t stream = 0U;
+        TEST_ASSERT(client.open_stream(&stream));
+        send_tlv(client, client_fd, stream, MessageKind::ExportOpen, request);
 
+        MessageKind kind;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, client_fd, stream, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::Roots);
+        *roots = decode_tlv<remote_exec::wire::Roots>(body);
+        TEST_ASSERT(roots->roots.size() == 1U);
+
+        remote_exec::wire::TransferAccept accept;
+        accept.compression = remote_exec::wire::TransferCompression::None;
+        accept.destination_mode = remote_exec::wire::TransferMode::Exact;
+        accept.root_plan.push_back(roots->roots.front().name);
+        send_tlv(client, client_fd, stream, MessageKind::TransferAccept, accept);
+        return stream;
+    };
+    remote_exec::wire::Roots roots;
+    const auto export_stream = open_export(export_open, &roots);
     std::vector<std::uint8_t> pending;
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
-    TEST_ASSERT(read_buffered(client, client_fd, export_stream, &pending, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::Roots);
-    remote_exec::wire::Roots roots;
-    std::string decode_error;
-    TEST_ASSERT(
-        remote_exec::wire::decode(test_wire_fixture::json(kind, body), &roots, &decode_error)
-    );
-    TEST_ASSERT(roots.roots.size() == 1U);
-
-    remote_exec::wire::TransferAccept accept;
-    accept.compression = remote_exec::wire::TransferCompression::None;
-    accept.destination_mode = remote_exec::wire::TransferMode::Exact;
-    for (std::size_t i = 0; i < roots.roots.size(); ++i) {
-        accept.root_plan.push_back(roots.roots[i].name);
-    }
-    send_fixture(
-        client,
-        client_fd,
-        export_stream,
-        MessageKind::TransferAccept,
-        remote_exec::wire::encode(accept).dump()
-    );
 
     std::vector<std::pair<MessageKind, std::vector<std::uint8_t>>> exported_frames;
     bool export_complete = false;
     for (int frame_index = 0; frame_index < 100 && !export_complete; ++frame_index) {
-        TEST_ASSERT(read_buffered(client, client_fd, export_stream, &pending, &kind, &body));
+        TEST_ASSERT(read_one(client, client_fd, export_stream, &kind, &body));
         if (kind == MessageKind::TransferComplete) {
             export_complete = true;
         } else {
@@ -2230,6 +2223,38 @@ void test_transfer_roundtrip_over_mux() {
     TEST_ASSERT(test_fs::is_directory(destination / "source" / "empty-directory"));
 #ifndef _WIN32
     TEST_ASSERT(test_fs::read_symlink(destination / "source" / "link").string() == "a.txt");
+
+    const auto fifo = source / "skip-fifo";
+    TEST_ASSERT(::mkfifo(fifo.c_str(), 0600) == 0);
+    export_open.transfer_id = "transfer-skip";
+    export_open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Skip;
+    remote_exec::wire::Roots skip_roots;
+    const auto skip_stream = open_export(export_open, &skip_roots);
+    const auto link_name = (source / "link").filename().string();
+    const auto fifo_name = fifo.filename().string();
+    bool found_file = false;
+    for (unsigned frame = 0U; frame < 100U; ++frame) {
+        TEST_ASSERT(read_one(client, client_fd, skip_stream, &kind, &body));
+        TEST_ASSERT(kind != MessageKind::Error);
+        if (kind == MessageKind::TransferComplete)
+            break;
+        if (kind == MessageKind::EntryStart) {
+            const auto entry = decode_tlv<remote_exec::wire::EntryStart>(body);
+            TEST_ASSERT(entry.rel_path != link_name && entry.rel_path != fifo_name);
+            if (entry.rel_path == "a.txt" && entry.kind == remote_exec::wire::EntryKind::File)
+                found_file = true;
+        }
+    }
+    TEST_ASSERT(found_file && kind == MessageKind::TransferComplete);
+    const auto skipped = decode_tlv<remote_exec::wire::TransferComplete>(body);
+    TEST_ASSERT(skipped.warnings.size() == 2U);
+    std::map<std::string, std::string> warnings;
+    for (const auto& warning : skipped.warnings)
+        TEST_ASSERT(warnings.emplace(warning.code, warning.message).second);
+    TEST_ASSERT(warnings.at("transfer_skipped_symlink").find(link_name) != std::string::npos);
+    TEST_ASSERT(
+        warnings.at("transfer_skipped_unsupported_entry").find(fifo_name) != std::string::npos
+    );
 #endif
 
     const auto open_import = [&](const remote_exec::wire::ImportOpen& request,
@@ -3761,6 +3786,26 @@ void stop_child_for_cleanup(pid_t child) {
     }
 }
 
+pid_t launch_test_daemon(const std::string& daemon, const std::string& config, int stderr_fd = -1) {
+    const pid_t child = ::fork();
+    TEST_ASSERT(child >= 0);
+    if (child == 0) {
+#ifdef __linux__
+        const pid_t parent = ::getppid();
+        if (::prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || ::getppid() != parent)
+            _exit(127);
+#endif
+        if (stderr_fd >= 0 && ::dup2(stderr_fd, STDERR_FILENO) < 0)
+            _exit(127);
+        if (stderr_fd >= 0 && stderr_fd != STDERR_FILENO)
+            ::close(stderr_fd);
+        ::execl(daemon.c_str(), daemon.c_str(), config.c_str(), (char*)nullptr);
+        _exit(127);
+    }
+
+    return child;
+}
+
 void test_daemon_process_lifecycle(const char* test_program) {
     const test_fs::path root = test_fs::unique_test_root("cpp-daemon-lifecycle");
     test_fs::create_directories(root);
@@ -3778,21 +3823,29 @@ void test_daemon_process_lifecycle(const char* test_program) {
                                + "default_workdir = " + quoted(root.string()) + "\n"
                                + "state_dir = " + quoted(state_dir.string()) + "\n"
                                + "exec_output_dir = " + quoted(output_dir.string()) + "\n";
-    test_fs::write_file_bytes(config_path, config);
-
     const std::string daemon = daemon_sibling_path(test_program);
-    const pid_t child = ::fork();
-    TEST_ASSERT(child >= 0);
-    if (child == 0) {
-#ifdef __linux__
-        const pid_t parent = ::getppid();
-        if (::prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || ::getppid() != parent)
-            _exit(127);
-#endif
-        ::execl(daemon.c_str(), daemon.c_str(), config_path.string().c_str(), (char*)nullptr);
-        _exit(127);
+    const auto stderr_path = root / "stderr.log";
+    test_fs::write_file_bytes(config_path, config + "exec_replay_storage = invalid\n");
+    {
+        ScopedFile diagnostic(path_utils::open_file(stderr_path.string(), "wb"));
+        TEST_ASSERT(diagnostic.valid());
+        const int descriptor = fileno(diagnostic.get());
+        TEST_ASSERT(descriptor >= 0);
+        const auto invalid = launch_test_daemon(daemon, config_path.string(), descriptor);
+        int status = 0;
+        if (!wait_for_child_exit(invalid, 10000UL, &status)) {
+            stop_child_for_cleanup(invalid);
+            TEST_FAIL_MESSAGE("daemon did not exit after rejecting its config");
+        }
+        TEST_ASSERT(WIFEXITED(status) && WEXITSTATUS(status) == 1);
     }
+    const auto diagnostic = test_fs::read_file_bytes(stderr_path);
+    TEST_ASSERT(diagnostic.find("exec_replay_storage must be") != std::string::npos);
+    TEST_ASSERT(!test_fs::exists(bound_path));
+    TEST_ASSERT(!test_fs::exists(state_dir));
 
+    test_fs::write_file_bytes(config_path, config);
+    const auto child = launch_test_daemon(daemon, config_path.string());
     pid_t daemon_pid = child;
     int child_status = 0;
     std::string endpoint;
@@ -4937,6 +4990,18 @@ int main(int argc, char** argv) {
         test_exec_native_lifecycle_over_mux();
         return 0;
     }
+#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
+    if (argc == 2 && std::string(argv[1]) == "--tls-principal") {
+        tls_mux_principal_test::run();
+        return 0;
+    }
+#endif
+#ifndef _WIN32
+    if (argc == 2 && std::string(argv[1]) == "--daemon-lifecycle") {
+        test_daemon_process_lifecycle(argv[0]);
+        return 0;
+    }
+#endif
     if (argc == 2 && std::string(argv[1]) == "--request-workdir") {
         request_workdir_tests::run();
         return 0;
@@ -4977,6 +5042,9 @@ int main(int argc, char** argv) {
     test_forward_role_retirement_across_loops();
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
     test_tls_pinned_client_certificate();
+#ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
+    tls_mux_principal_test::run();
+#endif
     test_tls_bidirectional_backpressure();
     test_tls_context_shared_across_connection_threads();
 #endif
