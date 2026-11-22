@@ -4,7 +4,10 @@ use remote_exec_proto::{
         contract::{MAX_PROTOCOL_MINOR, MessageKind},
         messages::{TlvMessage, message},
     },
-    handshake, message_codec,
+    handshake,
+    id_tlv::Reader,
+    id_tlv::value::CodecError,
+    message_codec,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -37,6 +40,42 @@ where
                 encoded.body(),
                 "{name} minor {minor}"
             );
+        }
+    }
+}
+
+fn uvarint(mut value: u64) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while value >= 0x80 {
+        bytes.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    bytes.push(value as u8);
+    bytes
+}
+
+fn tlv_duplicate_field_rejections<M: TlvMessage>(name: &str)
+where
+    M::Payload: Serialize + DeserializeOwned,
+{
+    for fixture in samples(name) {
+        let payload: M::Payload = serde_json::from_value(fixture.clone())
+            .unwrap_or_else(|error| panic!("{name} fixture: {error}"));
+        let encoded = message_codec::encode::<M>(&payload, MAX_PROTOCOL_MINOR).unwrap();
+        let body = encoded.body().to_vec();
+        let mut reader = Reader::new(&body);
+        while let Some(field) = reader.next_field().unwrap() {
+            let mut malformed = body.clone();
+            malformed.extend(uvarint(u64::from(field.id)));
+            malformed.extend(uvarint(field.payload.len() as u64));
+            malformed.extend_from_slice(field.payload);
+            match message_codec::decode::<M>(&malformed, MAX_PROTOCOL_MINOR) {
+                Err(CodecError::DuplicateField(id)) => assert_eq!(id, field.id, "{name}"),
+                // Enum payloads reject a duplicated variant tag as an invalid
+                // payload rather than DuplicateField; either way it must fail.
+                Err(_) => {}
+                Ok(_) => panic!("{name} accepted duplicate field {}", field.id),
+            }
         }
     }
 }

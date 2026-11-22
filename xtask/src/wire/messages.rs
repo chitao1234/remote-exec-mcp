@@ -223,6 +223,11 @@ fn generate_roundtrip(root: &Path, contract: &Contract, check: bool) -> Result<b
             }
             MessageEncoding::Tlv => {
                 writeln!(output, "    tlv_roundtrip::<message::{name}>(\"{name}\");").unwrap();
+                writeln!(
+                    output,
+                    "    tlv_duplicate_field_rejections::<message::{name}>(\"{name}\");"
+                )
+                .unwrap();
             }
         }
         output.push_str("}\n\n");

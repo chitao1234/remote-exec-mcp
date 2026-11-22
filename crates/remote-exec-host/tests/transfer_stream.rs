@@ -1588,6 +1588,57 @@ async fn disappearing_export_source_reports_failure_without_a_success_terminal()
 
 #[cfg(unix)]
 #[tokio::test]
+async fn export_read_failure_after_prepare_is_a_typed_source_error() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("source");
+    std::fs::write(&source, b"prepared but unreadable").unwrap();
+    let prepared = prepare_export(
+        &context(),
+        vec![source.display().to_string()],
+        TransferSymlinkMode::Preserve,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let original = std::fs::metadata(&source).unwrap().permissions();
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::File::open(&source).is_ok() {
+        // An elevated test user cannot exercise this filesystem denial.
+        std::fs::set_permissions(&source, original).unwrap();
+        return;
+    }
+    let mut stream = stream_export(prepared, vec!["source".into()], TransferCompression::None);
+    assert!(matches!(
+        stream.recv().await.unwrap().unwrap(),
+        ExportEvent::RootStart { root_index: 0, .. }
+    ));
+    let error = loop {
+        match stream.recv().await.unwrap() {
+            Err(error) => break error,
+            Ok(ExportEvent::EntryStart(_)) => continue,
+            Ok(_) => panic!("unreadable source emitted an unexpected event"),
+        }
+    };
+    assert_eq!(error.code(), RpcErrorCode::Internal);
+    assert!(
+        error.to_string().contains("reading transfer source"),
+        "{error}"
+    );
+    assert!(stream.recv().await.is_none());
+    std::fs::set_permissions(&source, original).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stream.stop())
+        .await
+        .unwrap();
+    temp.close().unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn replace_prune_failure_keeps_completed_bytes_but_does_not_commit_the_root() {
     use std::os::unix::fs::PermissionsExt;
     for write_entry in [false, true] {

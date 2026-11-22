@@ -20,150 +20,175 @@ fn message_Welcome() {
 #[allow(non_snake_case)]
 fn message_Error() {
     tlv_roundtrip::<message::Error>("Error");
+    tlv_duplicate_field_rejections::<message::Error>("Error");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecOutputChunk() {
     tlv_roundtrip::<message::ExecOutputChunk>("ExecOutputChunk");
+    tlv_duplicate_field_rejections::<message::ExecOutputChunk>("ExecOutputChunk");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecTerminal() {
     tlv_roundtrip::<message::ExecTerminal>("ExecTerminal");
+    tlv_duplicate_field_rejections::<message::ExecTerminal>("ExecTerminal");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecProgress() {
     tlv_roundtrip::<message::ExecProgress>("ExecProgress");
+    tlv_duplicate_field_rejections::<message::ExecProgress>("ExecProgress");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ReplayInfo() {
     tlv_roundtrip::<message::ReplayInfo>("ReplayInfo");
+    tlv_duplicate_field_rejections::<message::ReplayInfo>("ReplayInfo");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TranscriptOpen() {
     tlv_roundtrip::<message::TranscriptOpen>("TranscriptOpen");
+    tlv_duplicate_field_rejections::<message::TranscriptOpen>("TranscriptOpen");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TranscriptOpenResult() {
     tlv_roundtrip::<message::TranscriptOpenResult>("TranscriptOpenResult");
+    tlv_duplicate_field_rejections::<message::TranscriptOpenResult>("TranscriptOpenResult");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TranscriptAppendHeader() {
     tlv_roundtrip::<message::TranscriptAppendHeader>("TranscriptAppendHeader");
+    tlv_duplicate_field_rejections::<message::TranscriptAppendHeader>("TranscriptAppendHeader");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TranscriptAck() {
     tlv_roundtrip::<message::TranscriptAck>("TranscriptAck");
+    tlv_duplicate_field_rejections::<message::TranscriptAck>("TranscriptAck");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TranscriptRead() {
     tlv_roundtrip::<message::TranscriptRead>("TranscriptRead");
+    tlv_duplicate_field_rejections::<message::TranscriptRead>("TranscriptRead");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TranscriptReadResult() {
     tlv_roundtrip::<message::TranscriptReadResult>("TranscriptReadResult");
+    tlv_duplicate_field_rejections::<message::TranscriptReadResult>("TranscriptReadResult");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TranscriptSeal() {
     tlv_roundtrip::<message::TranscriptSeal>("TranscriptSeal");
+    tlv_duplicate_field_rejections::<message::TranscriptSeal>("TranscriptSeal");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ForwardRegister() {
     tlv_roundtrip::<message::ForwardRegister>("ForwardRegister");
+    tlv_duplicate_field_rejections::<message::ForwardRegister>("ForwardRegister");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ForwardRemove() {
     tlv_roundtrip::<message::ForwardRemove>("ForwardRemove");
+    tlv_duplicate_field_rejections::<message::ForwardRemove>("ForwardRemove");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ForwardAccept() {
     tlv_roundtrip::<message::ForwardAccept>("ForwardAccept");
+    tlv_duplicate_field_rejections::<message::ForwardAccept>("ForwardAccept");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ForwardDial() {
     tlv_roundtrip::<message::ForwardDial>("ForwardDial");
+    tlv_duplicate_field_rejections::<message::ForwardDial>("ForwardDial");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_DatagramHeader() {
     tlv_roundtrip::<message::DatagramHeader>("DatagramHeader");
+    tlv_duplicate_field_rejections::<message::DatagramHeader>("DatagramHeader");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExportOpen() {
     tlv_roundtrip::<message::ExportOpen>("ExportOpen");
+    tlv_duplicate_field_rejections::<message::ExportOpen>("ExportOpen");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_Roots() {
     tlv_roundtrip::<message::Roots>("Roots");
+    tlv_duplicate_field_rejections::<message::Roots>("Roots");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ImportOpen() {
     tlv_roundtrip::<message::ImportOpen>("ImportOpen");
+    tlv_duplicate_field_rejections::<message::ImportOpen>("ImportOpen");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TransferAccept() {
     tlv_roundtrip::<message::TransferAccept>("TransferAccept");
+    tlv_duplicate_field_rejections::<message::TransferAccept>("TransferAccept");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_RootStart() {
     tlv_roundtrip::<message::RootStart>("RootStart");
+    tlv_duplicate_field_rejections::<message::RootStart>("RootStart");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_EntryStart() {
     tlv_roundtrip::<message::EntryStart>("EntryStart");
+    tlv_duplicate_field_rejections::<message::EntryStart>("EntryStart");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_EntryEnd() {
     tlv_roundtrip::<message::EntryEnd>("EntryEnd");
+    tlv_duplicate_field_rejections::<message::EntryEnd>("EntryEnd");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TransferComplete() {
     tlv_roundtrip::<message::TransferComplete>("TransferComplete");
+    tlv_duplicate_field_rejections::<message::TransferComplete>("TransferComplete");
 }
 
 #[test]
@@ -176,154 +201,180 @@ fn message_RawData() {
 #[allow(non_snake_case)]
 fn message_ExecOpen() {
     tlv_roundtrip::<message::ExecOpen>("ExecOpen");
+    tlv_duplicate_field_rejections::<message::ExecOpen>("ExecOpen");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecOpened() {
     tlv_roundtrip::<message::ExecOpened>("ExecOpened");
+    tlv_duplicate_field_rejections::<message::ExecOpened>("ExecOpened");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecWriteStart() {
     tlv_roundtrip::<message::ExecWriteStart>("ExecWriteStart");
+    tlv_duplicate_field_rejections::<message::ExecWriteStart>("ExecWriteStart");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecWriteResponse() {
     tlv_roundtrip::<message::ExecWriteResponse>("ExecWriteResponse");
+    tlv_duplicate_field_rejections::<message::ExecWriteResponse>("ExecWriteResponse");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_PatchApplyRequest() {
     tlv_roundtrip::<message::PatchApplyRequest>("PatchApplyRequest");
+    tlv_duplicate_field_rejections::<message::PatchApplyRequest>("PatchApplyRequest");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_PatchApplyResponse() {
     tlv_roundtrip::<message::PatchApplyResponse>("PatchApplyResponse");
+    tlv_duplicate_field_rejections::<message::PatchApplyResponse>("PatchApplyResponse");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ImageReadRequest() {
     tlv_roundtrip::<message::ImageReadRequest>("ImageReadRequest");
+    tlv_duplicate_field_rejections::<message::ImageReadRequest>("ImageReadRequest");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_FileReadRequest() {
     tlv_roundtrip::<message::FileReadRequest>("FileReadRequest");
+    tlv_duplicate_field_rejections::<message::FileReadRequest>("FileReadRequest");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_FileWriteResponse() {
     tlv_roundtrip::<message::FileWriteResponse>("FileWriteResponse");
+    tlv_duplicate_field_rejections::<message::FileWriteResponse>("FileWriteResponse");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_FileEditRequest() {
     tlv_roundtrip::<message::FileEditRequest>("FileEditRequest");
+    tlv_duplicate_field_rejections::<message::FileEditRequest>("FileEditRequest");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_FileEditResponse() {
     tlv_roundtrip::<message::FileEditResponse>("FileEditResponse");
+    tlv_duplicate_field_rejections::<message::FileEditResponse>("FileEditResponse");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ForwardRegisterAck() {
     tlv_roundtrip::<message::ForwardRegisterAck>("ForwardRegisterAck");
+    tlv_duplicate_field_rejections::<message::ForwardRegisterAck>("ForwardRegisterAck");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ForwardRemoveAck() {
     tlv_roundtrip::<message::ForwardRemoveAck>("ForwardRemoveAck");
+    tlv_duplicate_field_rejections::<message::ForwardRemoveAck>("ForwardRemoveAck");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecTakeover() {
     tlv_roundtrip::<message::ExecTakeover>("ExecTakeover");
+    tlv_duplicate_field_rejections::<message::ExecTakeover>("ExecTakeover");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecGap() {
     tlv_roundtrip::<message::ExecGap>("ExecGap");
+    tlv_duplicate_field_rejections::<message::ExecGap>("ExecGap");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecStop() {
     tlv_roundtrip::<message::ExecStop>("ExecStop");
+    tlv_duplicate_field_rejections::<message::ExecStop>("ExecStop");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecStopped() {
     tlv_roundtrip::<message::ExecStopped>("ExecStopped");
+    tlv_duplicate_field_rejections::<message::ExecStopped>("ExecStopped");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecReadFailure() {
     tlv_roundtrip::<message::ExecReadFailure>("ExecReadFailure");
+    tlv_duplicate_field_rejections::<message::ExecReadFailure>("ExecReadFailure");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecRelease() {
     tlv_roundtrip::<message::ExecRelease>("ExecRelease");
+    tlv_duplicate_field_rejections::<message::ExecRelease>("ExecRelease");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ExecReleased() {
     tlv_roundtrip::<message::ExecReleased>("ExecReleased");
+    tlv_duplicate_field_rejections::<message::ExecReleased>("ExecReleased");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_TranscriptSealed() {
     tlv_roundtrip::<message::TranscriptSealed>("TranscriptSealed");
+    tlv_duplicate_field_rejections::<message::TranscriptSealed>("TranscriptSealed");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_Activate() {
     tlv_roundtrip::<message::Activate>("Activate");
+    tlv_duplicate_field_rejections::<message::Activate>("Activate");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_Activated() {
     tlv_roundtrip::<message::Activated>("Activated");
+    tlv_duplicate_field_rejections::<message::Activated>("Activated");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_FileReadComplete() {
     tlv_roundtrip::<message::FileReadComplete>("FileReadComplete");
+    tlv_duplicate_field_rejections::<message::FileReadComplete>("FileReadComplete");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_FileWriteStart() {
     tlv_roundtrip::<message::FileWriteStart>("FileWriteStart");
+    tlv_duplicate_field_rejections::<message::FileWriteStart>("FileWriteStart");
 }
 
 #[test]
 #[allow(non_snake_case)]
 fn message_ImageReadComplete() {
     tlv_roundtrip::<message::ImageReadComplete>("ImageReadComplete");
+    tlv_duplicate_field_rejections::<message::ImageReadComplete>("ImageReadComplete");
 }
