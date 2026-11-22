@@ -142,6 +142,65 @@ inline void write(const test_fs::path& path, const std::vector<std::uint8_t>& by
     TEST_ASSERT(file.close() == 0);
 }
 
+// Large pass-through images need a real file, but neither its construction nor
+// its expected contents need another image-sized allocation in the test.
+class PaddedPng {
+public:
+    explicit PaddedPng(std::size_t size, std::uint8_t fill)
+        : prefix_(png(1U, 1U)), size_(size), fill_(fill) {
+        TEST_ASSERT(size_ >= prefix_.size());
+    }
+
+    std::size_t size() const { return size_; }
+
+    void write(const test_fs::path& path) const {
+        ScopedFile file(test_fs::open_file(path, "wb"));
+        TEST_ASSERT(file.valid());
+        TEST_ASSERT(std::fwrite(prefix_.data(), 1U, prefix_.size(), file.get()) == prefix_.size());
+        std::uint8_t block[16U * 1024U];
+        std::fill(block, block + sizeof(block), fill_);
+        for (std::size_t offset = prefix_.size(); offset < size_;) {
+            const auto count = std::min<std::size_t>(sizeof(block), size_ - offset);
+            TEST_ASSERT(std::fwrite(block, 1U, count, file.get()) == count);
+            offset += count;
+        }
+        TEST_ASSERT(file.close() == 0);
+    }
+
+    void check(std::size_t offset, ByteView bytes) const {
+        TEST_ASSERT(offset <= size_ && bytes.size <= size_ - offset);
+        if (!bytes.size)
+            return;
+        const auto prefix_bytes =
+            offset < prefix_.size() ? std::min(bytes.size, prefix_.size() - offset) : 0U;
+        if (prefix_bytes)
+            TEST_ASSERT(std::equal(bytes.data, bytes.data + prefix_bytes, prefix_.data() + offset));
+        TEST_ASSERT(
+            std::all_of(bytes.data + prefix_bytes, bytes.data + bytes.size, [&](std::uint8_t byte) {
+                return byte == fill_;
+            })
+        );
+    }
+
+    void check_source(const std::shared_ptr<RpcFileSource>& source) const {
+        TEST_ASSERT(source->length == size_);
+        std::uint8_t block[16U * 1024U];
+        for (std::size_t offset = 0U; offset < size_;) {
+            const auto count = std::min<std::size_t>(sizeof(block), size_ - offset);
+            TEST_ASSERT(std::fread(block, 1U, count, source->file.get()) == count);
+            check(offset, ByteView(block, count));
+            offset += count;
+        }
+        TEST_ASSERT(std::fgetc(source->file.get()) == EOF);
+        TEST_ASSERT(!std::ferror(source->file.get()));
+    }
+
+private:
+    std::vector<std::uint8_t> prefix_;
+    std::size_t size_;
+    std::uint8_t fill_;
+};
+
 inline std::vector<std::uint8_t> read_source(const std::shared_ptr<RpcFileSource>& source) {
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(source->length));
     TEST_ASSERT(std::fread(bytes.data(), 1U, bytes.size(), source->file.get()) == bytes.size());
@@ -151,10 +210,8 @@ inline std::vector<std::uint8_t> read_source(const std::shared_ptr<RpcFileSource
 inline void expect_failure(
     const PathAuthority& authority,
     const test_fs::path& path,
-    const std::vector<std::uint8_t>& bytes,
     ImageRpcCode expected
 ) {
-    write(path, bytes);
     bool failed = false;
     try {
         read_image_original(authority, path.string());
@@ -163,6 +220,16 @@ inline void expect_failure(
         TEST_ASSERT(error.code == expected);
     }
     TEST_ASSERT(failed);
+}
+
+inline void expect_failure(
+    const PathAuthority& authority,
+    const test_fs::path& path,
+    const std::vector<std::uint8_t>& bytes,
+    ImageRpcCode expected
+) {
+    write(path, bytes);
+    expect_failure(authority, path, expected);
 }
 
 inline void test_format_headers_and_limits() {
@@ -216,16 +283,20 @@ inline void test_format_headers_and_limits() {
           webp_lossy(0U, 1U)})
         expect_failure(authority, file, bytes, ImageRpcCode::DecodeFailed);
 
-    auto exact = png(1U, 1U);
-    exact.resize(static_cast<std::size_t>(MAX_IMAGE_BYTES), 0x55U);
-    write(file, exact);
+    const PaddedPng exact(static_cast<std::size_t>(MAX_IMAGE_BYTES), 0x55U);
+    exact.write(file);
     {
         const auto image = read_image_original(authority, file.string());
         TEST_ASSERT(image.mime_type == "image/png");
-        TEST_ASSERT(read_source(image.source) == exact);
+        exact.check_source(image.source);
     }
-    exact.push_back(0U);
-    expect_failure(authority, file, exact, ImageRpcCode::LimitExceeded);
+    {
+        ScopedFile append(test_fs::open_file(file, "ab"));
+        TEST_ASSERT(append.valid());
+        TEST_ASSERT(std::fputc(0, append.get()) != EOF);
+        TEST_ASSERT(append.close() == 0);
+    }
+    expect_failure(authority, file, ImageRpcCode::LimitExceeded);
     test_fs::remove_all(root);
 }
 

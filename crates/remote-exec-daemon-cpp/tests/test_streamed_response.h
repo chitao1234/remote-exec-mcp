@@ -110,12 +110,6 @@ struct ConnectionHarness {
     }
 };
 
-inline std::vector<std::uint8_t> large_image() {
-    auto image = image_limit_tests::png(1U, 1U);
-    image.resize(20U * 1024U * 1024U, 0x5aU);
-    return image;
-}
-
 inline remote_exec::wire::ImageReadResponse decode_completed_image(
     const std::vector<std::uint8_t>& frames
 ) {
@@ -148,9 +142,9 @@ inline remote_exec::wire::ImageReadResponse decode_completed_image(
 
 void test_twenty_mib_image_streams_through_a_smaller_connection_budget() {
     streamed_response_tests::ConnectionHarness fixture;
-    const auto image = streamed_response_tests::large_image();
+    const image_limit_tests::PaddedPng image(20U * 1024U * 1024U, 0x5aU);
     TEST_ASSERT(image.size() > MuxConnection::budget_for_testing());
-    image_limit_tests::write(fixture.root / "image.png", image);
+    image.write(fixture.root / "image.png");
     const auto stream = fixture.begin_image();
     std::vector<std::uint8_t> received;
     fixture.hold_initial_window(stream, &received);
@@ -175,8 +169,7 @@ void test_twenty_mib_image_streams_through_a_smaller_connection_budget() {
             // Check every payload byte while its received backing is owned by
             // this frame. Keep only parser fragments, not another 20 MiB copy.
             frame.body.for_each([&](ByteView part) {
-                TEST_ASSERT(part.size <= image.size() - offset);
-                TEST_ASSERT(std::equal(part.data, part.data + part.size, image.data() + offset));
+                image.check(offset, part);
                 offset += part.size;
             });
         } else {
@@ -207,7 +200,7 @@ void test_backpressured_image_cancel_and_disconnect_release_the_file() {
     for (const auto disconnect : {false, true}) {
         streamed_response_tests::ConnectionHarness fixture;
         const auto path = fixture.root / "image.png";
-        image_limit_tests::write(path, streamed_response_tests::large_image());
+        image_limit_tests::PaddedPng(20U * 1024U * 1024U, 0x5aU).write(path);
         const auto stream = fixture.begin_image();
         std::vector<std::uint8_t> prefix;
         fixture.hold_initial_window(stream, &prefix);
