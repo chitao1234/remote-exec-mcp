@@ -97,6 +97,35 @@ async fn listener_reports_missing_malformed_and_mismatched_tls_credentials() {
 }
 
 #[tokio::test]
+async fn listener_rejects_an_empty_client_certificate_pin() {
+    let temp = tempfile::tempdir().unwrap();
+    let workdir = temp.path().join("workdir");
+    std::fs::create_dir(&workdir).unwrap();
+    let certs = write_test_certs(temp.path());
+    let empty_pin = temp.path().join("empty.pem");
+    std::fs::write(&empty_pin, []).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = config_for_listener(&listener, &workdir, &certs);
+    config.tls.as_mut().unwrap().pinned_client_cert_pem = Some(empty_pin);
+    let error = tokio::time::timeout(
+        Duration::from_secs(3),
+        remote_exec_daemon::run_until_on_listener(
+            config.into_validated().unwrap(),
+            listener,
+            pending(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("pinned_client_cert_pem must contain at least one certificate")
+    );
+}
+
+#[tokio::test]
 async fn silent_tls_peer_releases_its_connection_slot_after_handshake_timeout() {
     let temp = tempfile::tempdir().unwrap();
     let workdir = temp.path().join("workdir");

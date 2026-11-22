@@ -59,7 +59,14 @@ pub(crate) async fn build_daemon_tls_connector(
     let cert_chain = load_certs(&client_cert_pem)?;
     let key = load_key(&client_key_pem)?;
     let pinned = match &config.pinned_server_cert_pem {
-        Some(path) => Some(load_pinned_certs(&tokio::fs::read(path).await?)?),
+        Some(path) => {
+            let certs = load_pinned_certs(&tokio::fs::read(path).await?)?;
+            anyhow::ensure!(
+                !certs.is_empty(),
+                "pinned_server_cert_pem must contain at least one certificate"
+            );
+            Some(certs)
+        }
         None => None,
     };
 
@@ -261,6 +268,112 @@ mod tests {
     use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 
     use super::{PinnedServerCertificateVerifier, build_daemon_tls_connector};
+
+    #[tokio::test]
+    async fn explicitly_configured_server_pin_requires_a_certificate() {
+        crate::broker_tls::install_crypto_provider().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let certs = remote_exec_test_support::certs::write_test_certs(temp.path());
+        let empty = temp.path().join("empty.pem");
+        std::fs::write(&empty, []).unwrap();
+        let mut config: crate::config::TargetConfig =
+            toml::from_str(r#"base_url = "https://localhost:443""#).unwrap();
+        config.ca_pem = Some(certs.ca_cert);
+        config.client_cert_pem = Some(certs.client_cert);
+        config.client_key_pem = Some(certs.client_key);
+        for (skip_name, principal) in [
+            (false, None),
+            (true, None),
+            (false, Some("daemon-a")),
+            (true, Some("daemon-a")),
+        ] {
+            config.skip_server_name_verification = skip_name;
+            config.expected_daemon_id = principal.map(str::to_owned);
+            config.pinned_server_cert_pem = Some(empty.clone());
+            let Err(error) = build_daemon_tls_connector(&config).await else {
+                panic!("connector accepted an empty pin with {skip_name:?}, {principal:?}");
+            };
+            assert!(
+                error
+                    .to_string()
+                    .contains("pinned_server_cert_pem must contain at least one certificate")
+            );
+            config.pinned_server_cert_pem = None;
+            assert!(build_daemon_tls_connector(&config).await.is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn tls12_server_pin_rejects_a_different_trusted_leaf() {
+        use super::{load_certs, load_key, load_roots};
+        use rustls::server::WebPkiClientVerifier;
+
+        crate::broker_tls::install_crypto_provider().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let certs = remote_exec_test_support::certs::write_test_certs(temp.path());
+        let ca_pem = std::fs::read_to_string(&certs.ca_cert).unwrap();
+        let ca_key = std::fs::read_to_string(
+            certs
+                .ca_cert
+                .with_file_name(remote_exec_pki::CA_KEY_FILENAME),
+        )
+        .unwrap();
+        let ca = remote_exec_pki::load_ca_from_pem(&ca_pem, &ca_key).unwrap();
+        let alternate = ca
+            .issue_daemon_cert(&remote_exec_pki::DaemonCertSpec::localhost("builder-a"))
+            .unwrap();
+        let other_pin = temp.path().join("other.pem");
+        std::fs::write(&other_pin, alternate.cert_pem).unwrap();
+
+        let roots = load_roots(ca_pem.as_bytes()).unwrap();
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        let server =
+            rustls::ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS12])
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(
+                    load_certs(&std::fs::read(&certs.daemon_cert).unwrap()).unwrap(),
+                    load_key(&std::fs::read(&certs.daemon_key).unwrap()).unwrap(),
+                )
+                .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let mut config: crate::config::TargetConfig =
+            toml::from_str(r#"base_url = "https://localhost:443""#).unwrap();
+        config.ca_pem = Some(certs.ca_cert);
+        config.client_cert_pem = Some(certs.client_cert);
+        config.client_key_pem = Some(certs.client_key);
+        for (pin, matches) in [(other_pin, false), (certs.daemon_cert, true)] {
+            config.pinned_server_cert_pem = Some(pin);
+            let connector = build_daemon_tls_connector(&config).await.unwrap();
+            let (left, right) = tokio::io::duplex(32 * 1024);
+            let (client, server) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                tokio::join!(
+                    connector.connect(ServerName::try_from("localhost").unwrap(), left),
+                    acceptor.accept(right)
+                )
+            })
+            .await
+            .unwrap();
+            if matches {
+                let client = client.unwrap();
+                assert_eq!(
+                    client.get_ref().1.protocol_version(),
+                    Some(rustls::ProtocolVersion::TLSv1_2)
+                );
+                assert!(server.unwrap().get_ref().1.peer_certificates().is_some());
+            } else {
+                let error = client.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("pinned server certificate mismatch"),
+                    "{error}"
+                );
+                assert!(server.is_err());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn connector_rejects_missing_malformed_and_mismatched_client_keys() {
