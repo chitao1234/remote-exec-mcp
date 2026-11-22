@@ -252,6 +252,114 @@ async fn edit_rejects_empty_old_string() {
 }
 
 #[tokio::test]
+async fn file_tools_reject_zero_limits_and_invalid_targets_without_mutation() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let existing = fixture.workdir.join("existing.txt");
+    tokio::fs::write(&existing, b"original").await.unwrap();
+    for (path, limit, max_bytes, code) in [
+        ("existing.txt", 0, 128, "bad_request"),
+        ("existing.txt", 1, 0, "bad_request"),
+        (".", 1, 128, "file_not_file"),
+    ] {
+        let error = fixture
+            .rpc_error(
+                "/v1/file/read",
+                &FileReadRequest {
+                    path: path.into(),
+                    offset: None,
+                    limit,
+                    max_bytes,
+                },
+            )
+            .await;
+        assert_eq!(error.wire_code(), code);
+    }
+    for path in ["existing.txt", "new.txt"] {
+        let error = fixture
+            .rpc_error(
+                "/v1/file/write",
+                &FileWriteRequest {
+                    path: path.into(),
+                    content: "replacement".into(),
+                    max_bytes: 0,
+                },
+            )
+            .await;
+        assert_eq!(error.wire_code(), "bad_request");
+    }
+    for (path, max_bytes, code) in [
+        ("existing.txt", 0, "bad_request"),
+        (".", 128, "file_not_file"),
+        ("existing.txt", 128, "file_old_string_not_found"),
+    ] {
+        let error = fixture
+            .rpc_error(
+                "/v1/file/edit",
+                &FileEditRequest {
+                    path: path.into(),
+                    old_string: "absent".into(),
+                    new_string: "replacement".into(),
+                    replace_all: false,
+                    max_bytes,
+                },
+            )
+            .await;
+        assert_eq!(error.wire_code(), code);
+    }
+    assert_eq!(tokio::fs::read(existing).await.unwrap(), b"original");
+    assert!(!fixture.workdir.join("new.txt").exists());
+}
+
+#[tokio::test]
+async fn malformed_utf16_is_rejected_in_both_byte_orders() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        support::ENCODING_AUTODETECT_CONFIG,
+    )
+    .await;
+    let path = fixture.workdir.join("malformed.txt");
+    let request = FileReadRequest {
+        path: "malformed.txt".into(),
+        offset: None,
+        limit: 1,
+        max_bytes: 128,
+    };
+    for little_endian in [false, true] {
+        let bom = if little_endian {
+            [0xff, 0xfe]
+        } else {
+            [0xfe, 0xff]
+        };
+        for (units, tail) in [
+            (&[0x0061u16][..], &[0x00u8][..]),
+            (&[0x0061, 0xd800][..], &[][..]),
+            (&[0x0061, 0xd800, 0x0062][..], &[][..]),
+            (&[0x0061, 0xdc00][..], &[][..]),
+        ] {
+            let mut bytes = bom.to_vec();
+            for unit in units {
+                bytes.extend(if little_endian {
+                    unit.to_le_bytes()
+                } else {
+                    unit.to_be_bytes()
+                });
+            }
+            bytes.extend_from_slice(tail);
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            let error = fixture.rpc_error("/v1/file/read", &request).await;
+            assert_eq!(error.wire_code(), "file_decode_failed");
+            assert!(error.message.contains("malformed.txt"));
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
+        }
+    }
+    tokio::fs::write(&path, utf16le_bom_bytes("recovered"))
+        .await
+        .unwrap();
+    let response: FileReadResponse = fixture.rpc("/v1/file/read", &request).await;
+    assert!(response.output.starts_with("1: recovered"));
+}
+
+#[tokio::test]
 async fn read_write_and_edit_preserve_autodetected_utf16le_encoding() {
     let fixture = support::spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,

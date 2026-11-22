@@ -62,6 +62,203 @@ fn file(size: u64) -> EntryStart {
     }
 }
 
+#[tokio::test]
+async fn invalid_import_plans_leave_the_destination_untouched() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("missing");
+    let destination = parent.join("target");
+    let existing = temp.path().join("existing");
+    std::fs::write(&existing, b"keep").unwrap();
+    for (case, code, message) in [
+        ("root count", "transfer_limit_exceeded", "root count"),
+        ("name bytes", "transfer_limit_exceeded", "root name"),
+        ("no roots", "bad_request", "no source roots"),
+        (
+            "compression",
+            "transfer_compression_unsupported",
+            "does not support transfer compression",
+        ),
+        ("exact", "bad_request", "accepts one source root"),
+        (
+            "non-directory",
+            "transfer_destination_unsupported",
+            "must be a directory",
+        ),
+        (
+            "invalid name",
+            "bad_request",
+            "not a valid destination name",
+        ),
+        (
+            "duplicate name",
+            "transfer_destination_exists",
+            "duplicate transfer source root",
+        ),
+        (
+            "missing location",
+            "bad_request",
+            "requires a source root location",
+        ),
+        (
+            "relative location",
+            "bad_request",
+            "source root location must be absolute",
+        ),
+    ] {
+        let mut context = context();
+        let mut open = request(&destination, 2);
+        open.overwrite = TransferOverwrite::Replace;
+        match case {
+            "root count" => context.limits.max_entries = 1,
+            "name bytes" => {
+                context.limits.max_path_bytes = 1;
+                for root in &mut open.roots {
+                    root.name = "é".into();
+                }
+            }
+            "no roots" => open.roots.clear(),
+            "compression" => {
+                context.supports_compression = false;
+                open.compression = TransferCompression::Zstd;
+            }
+            "exact" => open.mode = TransferMode::Exact,
+            "non-directory" => open.destination = existing.display().to_string(),
+            "invalid name" => open.roots[0].name = "../escape".into(),
+            "duplicate name" => open.roots[1].name = open.roots[0].name.clone(),
+            "missing location" => open.source_endpoint_id = "host-tests/instance".into(),
+            "relative location" => {
+                open.source_endpoint_id = "host-tests/instance".into();
+                open.roots[0].source_path = Some("relative".into());
+            }
+            _ => unreachable!(),
+        }
+        let Err(error) = prepare_import(&context, open).await else {
+            panic!("accepted invalid import plan: {case}");
+        };
+        assert_eq!(error.code.as_str(), code, "{case}");
+        assert!(error.message.contains(message), "{case}: {error}");
+        let snapshot = partial(&error);
+        assert_eq!(
+            snapshot.destination_state,
+            DestinationState::Unchanged,
+            "{case}"
+        );
+        assert_eq!(snapshot.bytes, 0, "{case}");
+        assert!(snapshot.committed_roots.is_empty(), "{case}");
+        assert!(!parent.exists(), "{case}");
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep", "{case}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn hardlinked_destination_roots_are_rejected_during_preparation() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("root-0");
+    let second = temp.path().join("root-1");
+    std::fs::write(&first, b"original").unwrap();
+    std::fs::hard_link(&first, &second).unwrap();
+    let mut open = request(temp.path(), 2);
+    open.overwrite = TransferOverwrite::Replace;
+    let Err(error) = prepare_import(&context(), open).await else {
+        panic!("destination roots that alias each other were accepted");
+    };
+    assert_eq!(error.code.as_str(), "transfer_destination_exists");
+    assert!(error.message.contains("destination roots overlap"));
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert!(partial(&error).committed_roots.is_empty());
+    for path in [first, second] {
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
+}
+
+#[tokio::test]
+async fn import_rejects_wrong_root_and_escaping_entries_before_writing() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let sentinel = temp.path().join("sentinel");
+    std::fs::write(&sentinel, b"keep").unwrap();
+    for (index, message) in [(99, "unknown root"), (0, "does not match the plan")] {
+        let (_, writer) = prepare_import(&context(), request(&destination, 1))
+            .await
+            .unwrap();
+        let error = writer.begin_root(index, "wrong".into()).await.unwrap_err();
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert!(error.message.contains(message), "{error}");
+        assert_eq!(
+            partial(&error).destination_state,
+            DestinationState::Unchanged
+        );
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+    }
+    for path in ["../sentinel".to_string(), sentinel.display().to_string()] {
+        let (accept, writer) = prepare_import(&context(), request(&destination, 1))
+            .await
+            .unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        let error = writer
+            .begin_entry(EntryStart {
+                rel_path: path,
+                ..file(4)
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert_eq!(
+            partial(&error).destination_state,
+            DestinationState::Unchanged
+        );
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+    }
+    assert!(!destination.exists());
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn malformed_compressed_pieces_never_publish_unfinished_bytes() {
+    let frame = zstd::bulk::compress(b"data", 3).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    for (overlap, message) in [
+        (false, "continuation has no start"),
+        (true, "overlaps a pending message"),
+    ] {
+        let destination = temp
+            .path()
+            .join(if overlap { "overlap" } else { "continuation" });
+        let mut open = request(&destination, 1);
+        open.compression = TransferCompression::Zstd;
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        writer.begin_entry(file(4)).await.unwrap();
+        if overlap {
+            writer
+                .write_data_piece(frame.clone(), frame.len(), true, false)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::metadata(&destination).unwrap().len(), 0);
+        }
+        let error = writer
+            .write_data_piece(frame.clone(), frame.len(), overlap, true)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code.as_str(), "bad_request");
+        assert!(error.message.contains(message), "{error}");
+        assert_eq!(partial(&error).bytes, 0);
+        assert!(partial(&error).committed_roots.is_empty());
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+        assert_eq!(std::fs::read(destination).unwrap(), b"");
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn destination_metadata_io_failure_is_not_treated_as_absence() {
