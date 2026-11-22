@@ -39,6 +39,7 @@
 #include "mux/yamux.h"
 #include "platform/platform.h"
 #include "platform/socket.h"
+#include "policy/path_compare.h"
 #include "port_forward/port_forward_error.h"
 #include "port_forward/port_forward_socket_ops.h"
 #include "rpc/error_context.h"
@@ -1714,12 +1715,19 @@ void test_transfer_writer_terminal_ownership() {
     };
     const auto destination = root / "destination";
     test_fs::create_directories(destination);
-    test_fs::write_file_bytes(destination / "stale-a", "keep");
-    test_fs::write_file_bytes(destination / "stale-b", "keep");
+    const auto stale_a = destination / "stale-a";
+    const auto stale_b = destination / "stale-b";
+    test_fs::write_file_bytes(stale_a, "keep");
+    test_fs::write_file_bytes(stale_b, "keep");
     auto plan = plan_for(destination.string());
-    plan.authorizer = [stop](const std::string& path) {
-        if (path.find("stale-") != std::string::npos)
+    bool cancellation_reached = false;
+    plan.authorizer = [&](const std::string& path) {
+        // Enumeration may return a different native spelling, including FAT's
+        // uppercase names. Match the actual target paths, not logical labels.
+        if (host_path_equal(path, stale_a.string()) || host_path_equal(path, stale_b.string())) {
+            cancellation_reached = true;
             stop->cancel();
+        }
     };
     transfer_stream::ImportWriter writer(plan);
     writer.begin_root(0U, "root");
@@ -1733,27 +1741,50 @@ void test_transfer_writer_terminal_ownership() {
     bool cancelled = false;
     try {
         (void)writer.finish();
-    } catch (const TransferFailure&) {
-        cancelled = true;
+    } catch (const TransferFailure& failure) {
+        cancelled = failure.code == TransferRpcCode::TransferFailed;
     }
+    TEST_ASSERT(cancellation_reached);
     TEST_ASSERT(cancelled);
     const auto partial = writer.abort();
     TEST_ASSERT(partial.destination_state == remote_exec::wire::DestinationState::Partial);
     TEST_ASSERT(partial.files == 1U && partial.bytes == 3U);
     TEST_ASSERT(partial.committed_roots.empty());
-    TEST_ASSERT(
-        test_fs::exists(destination / "stale-a") || test_fs::exists(destination / "stale-b")
-    );
+    TEST_ASSERT(test_fs::exists(stale_a) || test_fs::exists(stale_b));
     TEST_ASSERT(read_text_file(destination / "new") == "abc");
     TEST_ASSERT(
         remote_exec::wire::encode(writer.abort()).dump()
         == remote_exec::wire::encode(partial).dump()
     );
 
+    stop->requested.store(false);
+    {
+        // A successful replacement keeps newly created native entry names and
+        // their children while removing only stale entries from enumeration.
+        transfer_stream::ImportWriter replacement(plan_for(destination.string()));
+        replacement.begin_root(0U, "root");
+        entry.kind = remote_exec::wire::EntryKind::Directory;
+        entry.rel_path = "nest";
+        entry.size = 0U;
+        replacement.begin_entry(entry);
+        replacement.end_entry();
+        entry.kind = remote_exec::wire::EntryKind::File;
+        entry.rel_path = "nest/fresh";
+        entry.size = 3U;
+        replacement.begin_entry(entry);
+        replacement.data(string_bytes("new"));
+        replacement.end_entry();
+        const auto complete = replacement.finish();
+        TEST_ASSERT(complete.destination_state == remote_exec::wire::DestinationState::Replaced);
+        TEST_ASSERT(complete.files == 1U && complete.directories == 1U && complete.bytes == 3U);
+        TEST_ASSERT(complete.committed_roots == std::vector<std::string>{destination.string()});
+        TEST_ASSERT(read_text_file(destination / "nest" / "fresh") == "new");
+        TEST_ASSERT(!test_fs::exists(stale_a) && !test_fs::exists(stale_b));
+        TEST_ASSERT(!test_fs::exists(destination / "new"));
+    }
+#ifndef _WIN32
     // A delayed buffered-write error is a failed entry, with its accepted
     // bytes retained in the one terminal snapshot.
-    stop->requested.store(false);
-#ifndef _WIN32
     auto full_plan = plan_for("/dev/full");
     full_plan.overwrite = TransferOverwrite::Merge;
     transfer_stream::ImportWriter full(full_plan);
@@ -4354,6 +4385,10 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string(argv[1]) == "--transfer-roundtrip") {
         test_transfer_roundtrip_over_mux();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--transfer-writer") {
+        test_transfer_writer_terminal_ownership();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--receive-input") {
