@@ -74,11 +74,26 @@ inline void run_file_limit_tests() {
 
     // Skipping a source line does not retain it or apply the formatted-output
     // budget to its bytes. A selected range stops before validating its suffix.
-    std::string large(32U * 1024U - 1U, 'x');
-    large += "\xf0\x9f\x99\x82\nselected\r\n";
-    large.append(2U * 1024U * 1024U, 'z');
-    large.push_back(static_cast<char>(0xff));
-    test_fs::write_file_bytes(file, large);
+    {
+        ScopedFile source(test_fs::open_file(file, "wb"));
+        TEST_ASSERT(source.valid());
+        const std::string block(16U * 1024U, 'x');
+        TEST_ASSERT(std::fwrite(block.data(), 1U, block.size(), source.get()) == block.size());
+        TEST_ASSERT(
+            std::fwrite(block.data(), 1U, block.size() - 1U, source.get()) == block.size() - 1U
+        );
+        const char selected[] = "\xf0\x9f\x99\x82\nselected\r\n";
+        TEST_ASSERT(
+            std::fwrite(selected, 1U, sizeof(selected) - 1U, source.get()) == sizeof(selected) - 1U
+        );
+        const std::string suffix(16U * 1024U, 'z');
+        for (unsigned i = 0U; i < 128U; ++i)
+            TEST_ASSERT(
+                std::fwrite(suffix.data(), 1U, suffix.size(), source.get()) == suffix.size()
+            );
+        TEST_ASSERT(std::fputc(0xff, source.get()) != EOF);
+        TEST_ASSERT(source.close() == 0);
+    }
     read.has_offset = true;
     read.offset = 2U;
     read.limit = 1U;
@@ -104,6 +119,7 @@ inline void run_file_limit_tests() {
     // The UTF-16 decoder retains byte order and surrogate state across the
     // same native read boundary used for UTF-8.
     std::string utf16("\xff\xfe", 2U);
+    utf16.reserve(32U * 1024U + 26U);
     for (std::size_t i = 0U; i < 16U * 1024U - 2U; ++i) {
         utf16.push_back('x');
         utf16.push_back('\0');
@@ -145,11 +161,27 @@ inline void run_file_limit_tests() {
         "\x89\xbf\x8a\x69\x82\xf0\x94\xbd\x89\x66\x82\xb5\x82\xdc\x82\xb7\x81\x42",
         18U
     );
-    std::string legacy("a");
-    for (std::size_t i = 0U; i < 128U * 1024U; ++i)
-        legacy += japanese;
-    legacy += "\nselected\n";
-    test_fs::write_file_bytes(file, legacy);
+    const std::size_t legacy_repetitions = 128U * 1024U;
+    const char legacy_tail[] = "\nselected\n";
+    const std::size_t legacy_size =
+        1U + legacy_repetitions * japanese.size() + sizeof(legacy_tail) - 1U;
+    {
+        ScopedFile source(test_fs::open_file(file, "wb"));
+        TEST_ASSERT(source.valid());
+        TEST_ASSERT(std::fputc('a', source.get()) != EOF);
+        std::string block;
+        const std::size_t repetitions_per_block = 512U;
+        block.reserve(repetitions_per_block * japanese.size());
+        for (std::size_t i = 0U; i < repetitions_per_block; ++i)
+            block += japanese;
+        for (std::size_t i = 0U; i < legacy_repetitions / repetitions_per_block; ++i)
+            TEST_ASSERT(std::fwrite(block.data(), 1U, block.size(), source.get()) == block.size());
+        TEST_ASSERT(
+            std::fwrite(legacy_tail, 1U, sizeof(legacy_tail) - 1U, source.get())
+            == sizeof(legacy_tail) - 1U
+        );
+        TEST_ASSERT(source.close() == 0);
+    }
     read.offset = 2U;
     read.limit = 1U;
     read.max_bytes = 128U;
@@ -166,7 +198,7 @@ inline void run_file_limit_tests() {
     TEST_ASSERT(legacy_rejected);
     const std::string updated("価格を更新します。\n");
     auto legacy_write =
-        open_file_write(paths, autodetect, "bounded.txt", legacy.size(), updated.size());
+        open_file_write(paths, autodetect, "bounded.txt", legacy_size, updated.size());
     legacy_write->write(updated.data(), 8U); // Deliberately splits a UTF-8 character.
     legacy_write->write(updated.data() + 8U, updated.size() - 8U);
     const auto legacy_done = legacy_write->finish();

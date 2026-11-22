@@ -373,31 +373,42 @@ void test_transport_rejects_an_impossible_allocation_without_a_retry_loop() {
         options
     );
     connection->start("");
-    std::uint32_t stream_id;
-    TEST_ASSERT(connection->open_stream(&stream_id));
-    std::vector<std::uint8_t> backing;
-    backing.reserve(MuxConnection::budget_for_testing());
-    backing.push_back('x');
-    OwnedBytes bytes(std::move(backing));
-    const auto pointer = bytes.front().data;
-    TEST_ASSERT(connection->send_stream(stream_id, bytes, true) == MuxSendResult::Closed);
-    TEST_ASSERT(bytes.front().data == pointer && bytes.size() == 1U);
-    TEST_ASSERT(connection->retained_for_testing(stream_id) == 0U);
-    TEST_ASSERT(!connection->closed());
     std::thread owner([&]() { loop.run(); });
+    // The rejected backing and the later near-limit metadata exercise separate
+    // admissions. Release one before constructing the other.
+    {
+        std::uint32_t stream_id;
+        on_loop(loop, [&]() { TEST_ASSERT(connection->open_stream(&stream_id)); });
+        std::vector<std::uint8_t> backing;
+        backing.reserve(MuxConnection::budget_for_testing());
+        backing.push_back('x');
+        OwnedBytes bytes(std::move(backing));
+        const auto pointer = bytes.front().data;
+        on_loop(loop, [&]() {
+            TEST_ASSERT(connection->send_stream(stream_id, bytes, true) == MuxSendResult::Closed);
+            TEST_ASSERT(bytes.front().data == pointer && bytes.size() == 1U);
+            TEST_ASSERT(connection->retained_for_testing(stream_id) == 0U);
+            TEST_ASSERT(!connection->closed());
+        });
+        on_loop(loop, [&]() {
+            TEST_ASSERT(connection->send_stream(stream_id, bytes, true) == MuxSendResult::Closed);
+            TEST_ASSERT(!connection->closed());
+        });
+    }
     on_loop(loop, [&]() {
-        TEST_ASSERT(connection->send_stream(stream_id, bytes, true) == MuxSendResult::Closed);
-        TEST_ASSERT(!connection->closed());
         // Ordinary metadata near its existing 8 MiB envelope limit still fits
         // admission together with its TLV, envelope and yamux framing. Larger
         // file payloads use a producer instead of one whole-image allocation.
         std::uint32_t metadata_stream;
         TEST_ASSERT(connection->open_stream(&metadata_stream));
-        remote_exec::wire::PatchApplyResponse response;
-        response.output.assign(remote_exec::contract::limits::kMaxEnvelopeBytes - 1024U, 'm');
-        auto metadata =
-            mux_session_detail::encode_message<MessageKind::PatchApplyResponse>(response, 0U)
-                .take_envelope(0U);
+        OwnedBytes metadata;
+        {
+            remote_exec::wire::PatchApplyResponse response;
+            response.output.assign(remote_exec::contract::limits::kMaxEnvelopeBytes - 1024U, 'm');
+            metadata =
+                mux_session_detail::encode_message<MessageKind::PatchApplyResponse>(response, 0U)
+                    .take_envelope(0U);
+        }
         const auto retained = metadata.retained_size();
         TEST_ASSERT(metadata.size() > 7U * 1024U * 1024U);
         TEST_ASSERT(
