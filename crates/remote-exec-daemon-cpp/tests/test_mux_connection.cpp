@@ -389,40 +389,67 @@ void test_consumed_source_chunks_release_real_storage() {
         nullptr,
         options
     );
-    connection->start("");
     // Retain sixteen independent large allocations with space for their
     // framing under connection admission. Stop each one a byte before release.
     const std::size_t length = 960U * 1024U;
-    const std::vector<std::uint8_t> payload(length, 'r');
-    std::vector<std::uint32_t> ids;
-    std::vector<std::uint8_t> credit;
-    for (unsigned i = 0U; i < 16U; ++i) {
-        std::uint32_t id;
-        TEST_ASSERT(connection->open_stream(&id));
-        ids.push_back(id);
-        TEST_ASSERT(send_owned(connection, id, payload, false) == MuxSendResult::Accepted);
-        remote_exec::mux::FrameHeader update;
-        update.type = remote_exec::mux::FrameType::WindowUpdate;
-        update.stream_id = id;
-        update.length =
-            static_cast<std::uint32_t>(length - remote_exec::mux::YAMUX_INITIAL_WINDOW - 1U);
-        const auto frame = remote_exec::mux::encode_frame_header(update);
-        credit.insert(credit.end(), frame.begin(), frame.end());
-    }
+    std::vector<OwnedBytes> payloads;
+    for (unsigned i = 0U; i < 16U; ++i)
+        payloads.emplace_back(std::vector<std::uint8_t>(length, 'r'));
     remote_exec::mux::Config peer_config;
     peer_config.initial_window = static_cast<std::uint32_t>(length);
     Connection peer(Mode::Client, peer_config);
+    connection->start("");
     std::thread worker([&loop]() { loop.run(); });
+    reset_pending_events();
+    std::uint32_t control;
+    TEST_ASSERT(peer.open_stream(&control));
+    send_fixture(peer, sockets[1], control, MessageKind::Hello, hello_body("source-storage"));
+    MessageKind kind;
+    std::vector<std::uint8_t> welcome;
+    TEST_ASSERT(read_one(peer, sockets[1], control, &kind, &welcome));
+    TEST_ASSERT(kind == MessageKind::Welcome);
+    activate_candidate(peer, sockets[1], control, welcome);
+    on_loop(loop, [&]() { TEST_ASSERT(connection->hello_complete()); });
+
+    std::vector<std::uint32_t> ids;
+    std::vector<std::uint8_t> credit;
+    on_loop(loop, [&]() {
+        for (auto& payload : payloads) {
+            std::uint32_t id;
+            TEST_ASSERT(connection->open_stream(&id));
+            ids.push_back(id);
+            TEST_ASSERT(connection->send_stream(id, payload, false) == MuxSendResult::Accepted);
+            TEST_ASSERT(payload.empty());
+            remote_exec::mux::FrameHeader update;
+            update.type = remote_exec::mux::FrameType::WindowUpdate;
+            update.stream_id = id;
+            update.length =
+                static_cast<std::uint32_t>(length - remote_exec::mux::YAMUX_INITIAL_WINDOW - 1U);
+            const auto frame = remote_exec::mux::encode_frame_header(update);
+            credit.insert(credit.end(), frame.begin(), frame.end());
+        }
+    });
     write_all(sockets[1], credit);
     auto receive = [&](std::size_t target) {
         std::size_t bytes = 0U;
         const auto deadline = platform::monotonic_ms() + 10000U;
         while (bytes < target && platform::monotonic_ms() < deadline) {
-            TEST_ASSERT(wait_socket_readable(sockets[1], 3000U) > 0);
+            const int ready = wait_socket_readable(sockets[1], 3000U);
+            if (ready <= 0)
+                TEST_FAIL_MESSAGE(
+                    "source storage receive readiness failed after " + std::to_string(bytes) + "/"
+                    + std::to_string(target)
+                    + " bytes: " + (ready == 0 ? "timed out" : socket_error_message("select"))
+                );
             std::uint8_t buffer[65536];
             const auto read =
                 recv_bounded(sockets[1], reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
-            TEST_ASSERT(read > 0);
+            if (read <= 0)
+                TEST_FAIL_MESSAGE(
+                    "source storage receive ended after " + std::to_string(bytes) + "/"
+                    + std::to_string(target)
+                    + " bytes: " + (read == 0 ? "EOF" : socket_error_message("recv"))
+                );
             peer.on_input(buffer, static_cast<std::size_t>(read));
             TEST_ASSERT(!peer.failed());
             for (const auto& event : peer.take_events())
@@ -4284,6 +4311,14 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--source-storage") {
         test_consumed_source_chunks_release_real_storage();
         test_driver_retry_budget_and_fair_pump();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--image-limits") {
+        run_image_limit_tests();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--image-stream") {
+        run_streamed_response_tests();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--transfer-roundtrip") {
