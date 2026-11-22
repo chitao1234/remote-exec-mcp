@@ -539,6 +539,12 @@ async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
             "invalid transfer accept",
         ),
         (
+            MessageKind::Error,
+            b"".as_slice(),
+            "bad_request",
+            "invalid transfer error",
+        ),
+        (
             MessageKind::TransferAccept,
             invalid_plan.as_slice(),
             "internal_error",
@@ -557,6 +563,23 @@ async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
         assert_eq!(error.code, code);
         assert!(error.message.contains(message), "{error:?}");
     }
+
+    let (mut refused, _) = open_export(&mux, sources.clone(), compression).await;
+    remote_exec_mux::write_error(
+        &mut refused,
+        &remote_exec_proto::error::Error::new(
+            remote_exec_proto::rpc::RpcErrorCode::TransferDestinationExists,
+            "destination refused the proposed roots",
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut refused))
+            .await
+            .unwrap(),
+        Err(remote_exec_mux::FrameError::Eof)
+    ));
 
     let (mut abandoned, _) = open_export(&mux, sources.clone(), compression).await;
     abandoned.abort_handle().abort();
