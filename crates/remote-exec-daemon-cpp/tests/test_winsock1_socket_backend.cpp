@@ -19,7 +19,7 @@ void assert_ipv6_endpoint_rejected() {
         rejected = true;
         TEST_ASSERT(ex.code() == "invalid_endpoint");
         TEST_ASSERT(std::string(ex.what()).find("IPv6 endpoint") != std::string::npos);
-        TEST_ASSERT(std::string(ex.what()).find("Winsock 1") != std::string::npos);
+        TEST_ASSERT(std::string(ex.what()).find("unsupported by this build") != std::string::npos);
     }
     TEST_ASSERT(rejected);
 }

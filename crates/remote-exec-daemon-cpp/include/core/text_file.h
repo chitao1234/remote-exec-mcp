@@ -58,10 +58,6 @@ public:
     // only UTF-8 is accepted.
     static TextFile from_bytes(std::string bytes, bool allow_autodetect);
 
-    // Encode `text` back into the original encoding. Fails when a character
-    // cannot be represented.
-    std::string encode(const std::string& text) const;
-
     const std::string& text() const { return text_; }
     std::string take_text() { return std::move(text_); }
     const DetectedTextEncoding& encoding() const { return encoding_; }

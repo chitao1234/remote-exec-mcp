@@ -1,6 +1,23 @@
 #pragma once
 
+#include <cstdint>
 #include <cstdio>
+#include <limits>
+
+#ifndef _WIN32
+#include <sys/types.h>
+
+#include "remote_exec_cpp_config.h"
+#endif
+
+// Match the offset type of the stdio seek API used by the replay log.
+#if !defined(_WIN32) && REMOTE_EXEC_CPP_HAVE_FSEEKO
+using FileOffset = off_t;
+#else
+using FileOffset = long;
+#endif
+
+constexpr std::uint64_t MAX_FILE_OFFSET = std::numeric_limits<FileOffset>::max();
 
 class ScopedFile {
 public:

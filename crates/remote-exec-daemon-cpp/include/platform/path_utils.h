@@ -78,7 +78,6 @@ bool remove_directory(const std::string& path);
 bool remove_tree(const std::string& path);
 bool rename_path(const std::string& source, const std::string& destination);
 bool set_path_mode(const std::string& path, unsigned int mode);
-bool add_executable_bits(FILE* file);
 bool read_symlink_target(const std::string& path, std::string* target);
 bool create_symlink(const std::string& target, const std::string& path);
 std::vector<DirectoryEntryInfo> read_directory_entries(

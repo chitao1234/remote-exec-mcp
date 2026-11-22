@@ -199,10 +199,6 @@ bool peer_disconnected_send_error(int error) {
     return error == EPIPE || error == ECONNRESET || error == ENOTCONN;
 }
 
-bool receive_timeout_error(int error) {
-    return error == EAGAIN || error == EWOULDBLOCK;
-}
-
 bool udp_peer_unreachable_receive_error(int error) {
     return error == ECONNREFUSED;
 }
@@ -239,7 +235,11 @@ bool resolve_socket_addresses(
 
     addrinfo hints;
     std::memset(&hints, 0, sizeof(hints));
+#if REMOTE_EXEC_CPP_HAVE_IPV6
     hints.ai_family = query.family;
+#else
+    hints.ai_family = AF_INET;
+#endif
     hints.ai_socktype = query.socktype;
     hints.ai_protocol = query.protocol;
     hints.ai_flags = query.passive ? AI_PASSIVE : 0;
@@ -296,31 +296,12 @@ std::string numeric_socket_address(const sockaddr* address, socklen_t address_le
         return "unknown:0";
     }
 
+#if REMOTE_EXEC_CPP_HAVE_IPV6
     if (address->sa_family == AF_INET6) {
         return "[" + std::string(host) + "]:" + std::string(service);
     }
+#endif
     return std::string(host) + ":" + std::string(service);
-}
-
-int wait_socket_readable_or_wakeup(SOCKET socket, SOCKET wakeup_fd, unsigned long timeout_ms) {
-    struct pollfd fds[2];
-    fds[0].fd = socket;
-    fds[0].events = POLLIN;
-    fds[0].revents = 0;
-    fds[1].fd = wakeup_fd;
-    fds[1].events = POLLIN;
-    fds[1].revents = 0;
-
-    const int ready = posix_eintr::poll_for_ms(fds, 2, timeout_ms);
-    if (ready > 0) {
-        if (fds[1].revents & (POLLIN | POLLHUP | POLLNVAL | POLLERR)) {
-            return -1;
-        }
-        if (fds[0].revents & (POLLNVAL | POLLERR)) {
-            return -1;
-        }
-    }
-    return ready;
 }
 
 int wait_socket_readable(SOCKET socket, unsigned long timeout_ms) {
@@ -387,10 +368,15 @@ int set_socket_reuseaddr(SOCKET socket) {
 }
 
 int set_socket_ipv6_only(SOCKET socket) {
+#if REMOTE_EXEC_CPP_HAVE_IPV6 && REMOTE_EXEC_CPP_HAVE_IPV6_V6ONLY
     int yes = 1;
     return posix_eintr::retry<int>([&]() {
         return setsockopt(socket, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
     });
+#else
+    (void)socket;
+    return 0;
+#endif
 }
 
 int recv_bounded(SOCKET client, char* data, std::size_t remaining, int flags) {
@@ -503,10 +489,12 @@ unsigned short socket_bound_port_or_zero(SOCKET socket) {
         const sockaddr_in* ipv4 = reinterpret_cast<const sockaddr_in*>(&address);
         return ntohs(ipv4->sin_port);
     }
+#if REMOTE_EXEC_CPP_HAVE_IPV6
     if (address.ss_family == AF_INET6) {
         const sockaddr_in6* ipv6 = reinterpret_cast<const sockaddr_in6*>(&address);
         return ntohs(ipv6->sin6_port);
     }
+#endif
 
     return 0;
 }

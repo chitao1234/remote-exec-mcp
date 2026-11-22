@@ -98,10 +98,10 @@ inline int open_path(const char* path, int flags, mode_t mode) {
     return posix_eintr::retry<int>([&]() { return open(path, flags, mode); });
 }
 
-inline int open_cloexec_path(const char* path, int flags) {
+inline int open_cloexec_path(const char* path, int flags, mode_t mode) {
     int raw_fd = -1;
 #if REMOTE_EXEC_CPP_HAVE_O_CLOEXEC
-    raw_fd = open_path(path, flags | O_CLOEXEC);
+    raw_fd = open_path(path, flags | O_CLOEXEC, mode);
     if (raw_fd >= 0) {
         return raw_fd;
     }
@@ -109,7 +109,7 @@ inline int open_cloexec_path(const char* path, int flags) {
         return -1;
     }
 #endif
-    raw_fd = open_path(path, flags);
+    raw_fd = open_path(path, flags, mode);
     if (raw_fd < 0) {
         return -1;
     }
@@ -118,8 +118,15 @@ inline int open_cloexec_path(const char* path, int flags) {
     }
     const int saved_errno = errno;
     close_ignoring_errors(raw_fd);
+    if ((flags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) {
+        (void)posix_eintr::retry<int>([&]() { return unlink(path); });
+    }
     errno = saved_errno;
     return -1;
+}
+
+inline int open_cloexec_path(const char* path, int flags) {
+    return open_cloexec_path(path, flags, 0);
 }
 
 inline ssize_t read_retry(int fd, void* data, std::size_t size) {
@@ -252,11 +259,26 @@ inline void make_controlling_terminal_best_effort(int fd) {
 }
 
 inline bool set_pty_window_size(int fd, unsigned short rows, unsigned short cols) {
-    struct winsize size;
-    std::memset(&size, 0, sizeof(size));
+#if REMOTE_EXEC_CPP_HAVE_PTY_WINDOW_SIZE
+    struct winsize size = {};
     size.ws_row = rows;
     size.ws_col = cols;
     return ioctl_retry(fd, TIOCSWINSZ, &size) == 0;
+#else
+    (void)fd;
+    (void)rows;
+    (void)cols;
+    errno = ENOSYS;
+    return false;
+#endif
+}
+
+inline bool pty_window_size_unsupported(int error) {
+#ifdef EOPNOTSUPP
+    if (error == EOPNOTSUPP)
+        return true;
+#endif
+    return error == ENOSYS || error == ENOTTY;
 }
 
 inline int poll_readable_or_hangup(int fd, unsigned long timeout_ms, bool* readable) {

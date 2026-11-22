@@ -64,11 +64,11 @@ struct ConnectionHarness {
         test_fs::remove_all(root);
     }
     void drain_work() { drain_pool_work(pool, loop); }
-    std::uint32_t begin_image() {
+    std::uint32_t begin_image(const std::string& path = "image.png") {
         std::uint32_t stream;
         TEST_ASSERT(client.open_stream(&stream));
         remote_exec::wire::ImageReadRequest request;
-        request.path = "image.png";
+        request.path = path;
         request.detail.has = true;
         request.detail.value = "original";
         send_tlv(client, peer.get(), stream, MessageKind::ImageReadRequest, request);
@@ -109,6 +109,47 @@ struct ConnectionHarness {
         });
     }
 };
+
+inline void test_image_path_errors_over_mux() {
+    ConnectionHarness harness;
+    const auto missing = harness.root / "missing.png";
+    const auto directory = harness.root / "image-dir";
+    test_fs::create_directories(directory);
+    auto expect_error = [&](const test_fs::path& path, const char* code) {
+        const auto stream = harness.begin_image(path.filename().string());
+        MessageKind kind;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(harness.client, harness.peer.get(), stream, &kind, &body));
+        TEST_ASSERT(kind == MessageKind::Error);
+        const auto error = test_wire_fixture::json(kind, body);
+        if (error.at("code") != code)
+            TEST_FAIL_MESSAGE("image " + path.filename().string() + ": " + error.dump());
+        TEST_ASSERT(
+            error.at("message").get<std::string>().find(path.filename().string())
+            != std::string::npos
+        );
+    };
+    expect_error(missing, "image_missing");
+    expect_error(directory, "image_not_file");
+#ifndef _WIN32
+    const auto loop = harness.root / "image-loop.png";
+    test_fs::create_symlink(loop.filename(), loop);
+    expect_error(loop, "internal_error");
+    if (geteuid() != 0) {
+        const auto unreadable = harness.root / "unreadable.png";
+        image_limit_tests::write(unreadable, image_limit_tests::png(1U, 1U));
+        TEST_ASSERT(path_utils::set_path_mode(unreadable.string(), 0U));
+        expect_error(unreadable, "internal_error");
+    }
+#endif
+    native_ping(harness.client, harness.peer.get(), 714U);
+}
+
+inline std::vector<std::uint8_t> large_image() {
+    auto image = image_limit_tests::png(1U, 1U);
+    image.resize(20U * 1024U * 1024U, 0x5aU);
+    return image;
+}
 
 inline remote_exec::wire::ImageReadResponse decode_completed_image(
     const std::vector<std::uint8_t>& frames
@@ -436,6 +477,7 @@ void test_response_source_cleanup_remains_worker_owned_when_pool_is_full() {
 }
 
 void run_streamed_response_tests() {
+    streamed_response_tests::test_image_path_errors_over_mux();
     test_twenty_mib_image_streams_through_a_smaller_connection_budget();
     test_backpressured_image_cancel_and_disconnect_release_the_file();
     test_image_response_uses_small_independent_fragments_and_waits_for_drain();

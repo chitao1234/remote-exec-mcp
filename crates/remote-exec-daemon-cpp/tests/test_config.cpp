@@ -1,6 +1,7 @@
 #include "test_assert.h"
 #include <algorithm>
 #include <cstdio>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <utility>
@@ -14,6 +15,7 @@
 #include "core/state_lock.h"
 #include "core/state_paths.h"
 #include "platform/path_utils.h"
+#include "platform/scoped_file.h"
 #include "test_contract_fixtures.h"
 #include "test_filesystem.h"
 
@@ -47,8 +49,11 @@ static void assert_shared_short_config_lock(const fs::path& root, const fs::path
     TEST_ASSERT(first.daemon_id != second.daemon_id);
     TEST_ASSERT(load_config(one.string()).daemon_id == first.daemon_id);
     TEST_ASSERT(load_config(two.string()).daemon_id == second.daemon_id);
-    TEST_ASSERT(fs::exists(directory / "identity.lck"));
-    TEST_ASSERT(path_utils::read_directory_entries(directory.string()).size() == 3U);
+    TEST_ASSERT(fs::exists(directory / "identity.lck") == file_locks_enabled());
+    TEST_ASSERT(
+        path_utils::read_directory_entries(directory.string()).size()
+        == (file_locks_enabled() ? 3U : 2U)
+    );
 
     for (const auto& name : {"identity.lck", "IDENTITY.LCK"}) {
         const auto reserved = directory / name;
@@ -127,6 +132,274 @@ static bool config_rejected(const fs::path& path) {
         return true;
     }
     return false;
+}
+
+static void assert_config_rejected_with(
+    const fs::path& path,
+    const std::string& expected_fragment
+) {
+    std::string error_message;
+    try {
+        (void)load_config(path.string());
+    } catch (const std::exception& error) {
+        error_message = error.what();
+    }
+    if (error_message.empty())
+        TEST_FAIL_MESSAGE("config was accepted but expected rejection: " + path.string());
+    if (error_message.find(expected_fragment) == std::string::npos) {
+        TEST_FAIL_MESSAGE(
+            "unexpected config rejection for " + path.string() + ": expected `" + expected_fragment
+            + "`, got `" + error_message + "`"
+        );
+    }
+}
+
+struct ConfigRejectionCase {
+    std::string name;
+    std::string contents;
+    std::string error_fragment;
+};
+
+static void assert_config_rejection_matrix(const fs::path& root, const fs::path& workdir) {
+    std::vector<ConfigRejectionCase> cases = {
+        {
+            "malformed-line",
+            "target builder-cpp\n",
+            "invalid config line:",
+        },
+        {
+            "missing-target",
+            "listen_host = 127.0.0.1\n"
+            "listen_port = 8181\n"
+            "default_workdir = "
+                + quote_config_value(workdir.string()) + "\n",
+            "missing required config key: target",
+        },
+        {
+            "missing-listen-host",
+            "target = builder-cpp\n"
+            "listen_port = 8181\n"
+            "default_workdir = "
+                + quote_config_value(workdir.string()) + "\n",
+            "missing required config key: listen_host",
+        },
+        {
+            "missing-listen-port",
+            "target = builder-cpp\n"
+            "listen_host = 127.0.0.1\n"
+            "default_workdir = "
+                + quote_config_value(workdir.string()) + "\n",
+            "missing required config key: listen_port",
+        },
+        {
+            "missing-default-workdir",
+            "target = builder-cpp\n"
+            "listen_host = 127.0.0.1\n"
+            "listen_port = 8181\n",
+            "missing required config key: default_workdir",
+        },
+        {
+            "invalid-listen-port-number",
+            minimal_config_text(workdir) + "listen_port = 8181x\n",
+            "invalid numeric value for listen_port",
+        },
+        {
+            "overflowed-request-timeout",
+            minimal_config_text(workdir) + "request_timeout_ms = 18446744073709551616\n",
+            "invalid numeric value for request_timeout_ms",
+        },
+        {
+            "invalid-transfer-number",
+            minimal_config_text(workdir) + "transfer_max_archive_bytes = 4bytes\n",
+            "invalid numeric value for transfer_max_archive_bytes",
+        },
+        {
+            "invalid-login-shell-boolean",
+            minimal_config_text(workdir) + "allow_login_shell = TRUE\n",
+            "invalid boolean value for allow_login_shell",
+        },
+        {
+            "invalid-exec-boolean",
+            minimal_config_text(workdir) + "allow_exec = sometimes\n",
+            "invalid boolean value for allow_exec",
+        },
+        {
+            "invalid-connection-mode",
+            minimal_config_text(workdir) + "connection_mode = datagram\n",
+            "connection_mode must be listen or reverse",
+        },
+        {
+            "invalid-listen-port-range",
+            minimal_config_text(workdir) + "listen_port = 70000\n",
+            "listen_port must be between 1 and 65535",
+        },
+        {
+            "zero-listen-port-without-test-address",
+            minimal_config_text(workdir) + "listen_port = 0\n",
+            "listen_port must be between 1 and 65535",
+        },
+        {
+            "zero-listen-port-with-empty-test-address",
+            minimal_config_text(workdir)
+                + "listen_port = 0\n"
+                  "test_bound_addr_file =\n",
+            "listen_port = 0 requires test_bound_addr_file",
+        },
+        {
+            "invalid-listen-transport",
+            minimal_config_text(workdir) + "transport = quic\n",
+            "transport must be http or tls",
+        },
+        {
+            "invalid-replay-storage",
+            minimal_config_text(workdir) + "exec_replay_storage = disk\n",
+            "exec_replay_storage must be `file` or `memory`",
+        },
+        {
+            "empty-replay-directory",
+            minimal_config_text(workdir) + "exec_replay_dir =\n",
+            "exec_replay_dir must not be empty",
+        },
+        {
+            "invalid-yield-bounds",
+            minimal_config_text(workdir)
+                + "yield_time_exec_command_default_ms = 10\n"
+                  "yield_time_exec_command_min_ms = 20\n",
+            "yield_time_exec_command_default_ms must be between "
+            "yield_time_exec_command_min_ms and yield_time_exec_command_max_ms",
+        },
+        {
+            "invalid-transfer-bounds",
+            minimal_config_text(workdir)
+                + "transfer_max_archive_bytes = 8\n"
+                  "transfer_max_entry_bytes = 9\n",
+            "transfer_max_entry_bytes must be less than or equal to "
+            "transfer_max_archive_bytes",
+        },
+    };
+
+    const std::string reverse_base = "target = builder-cpp\n"
+                                     "connection_mode = reverse\n"
+                                     "reverse_broker_host = broker.example.com\n"
+                                     "reverse_allow_insecure_http = true\n"
+                                     "default_workdir = "
+                                     + quote_config_value(workdir.string()) + "\n";
+    cases.push_back({
+        "missing-reverse-host",
+        "target = builder-cpp\n"
+        "connection_mode = reverse\n"
+        "reverse_broker_port = 9555\n"
+        "reverse_allow_insecure_http = true\n"
+        "default_workdir = "
+            + quote_config_value(workdir.string()) + "\n",
+        "missing required config key: reverse_broker_host",
+    });
+    cases.push_back({
+        "missing-reverse-port",
+        "target = builder-cpp\n"
+        "connection_mode = reverse\n"
+        "reverse_broker_host = broker.example.com\n"
+        "reverse_allow_insecure_http = true\n"
+        "default_workdir = "
+            + quote_config_value(workdir.string()) + "\n",
+        "missing required config key: reverse_broker_port",
+    });
+    cases.push_back({
+        "invalid-reverse-transport",
+        reverse_base + "reverse_broker_port = 9555\nreverse_transport = quic\n",
+        "reverse_transport must be http or tls",
+    });
+    cases.push_back({
+        "invalid-reverse-port-number",
+        reverse_base + "reverse_broker_port = 9555x\n",
+        "invalid numeric value for reverse_broker_port",
+    });
+    cases.push_back({
+        "zero-reverse-port",
+        reverse_base + "reverse_broker_port = 0\n",
+        "reverse_broker_port must be between 1 and 65535",
+    });
+    cases.push_back({
+        "oversized-reverse-port",
+        reverse_base + "reverse_broker_port = 65536\n",
+        "reverse_broker_port must be between 1 and 65535",
+    });
+
+    const char* zero_limits[][2] = {
+        {"stdin_write_timeout_ms", "stdin_write_timeout_ms must be greater than zero"},
+        {"request_timeout_ms", "request_timeout_ms must be greater than zero"},
+        {"max_open_sessions", "max_open_sessions must be greater than zero"},
+        {"max_connections", "max_connections must be greater than zero"},
+        {"io_threads", "io_threads must be greater than zero"},
+        {"blocking_workers", "blocking_workers must be greater than zero"},
+        {"max_sessions_per_broker", "per-broker limits must be greater than zero"},
+        {"max_forward_streams_per_broker", "per-broker limits must be greater than zero"},
+        {"max_transcript_bytes_per_broker", "per-broker limits must be greater than zero"},
+        {"liveness_interval_ms", "liveness settings and broker_disconnect_ttl_seconds"},
+        {"liveness_timeout_ms", "liveness settings and broker_disconnect_ttl_seconds"},
+        {"liveness_missed_pongs", "liveness settings and broker_disconnect_ttl_seconds"},
+        {"broker_disconnect_ttl_seconds", "liveness settings and broker_disconnect_ttl_seconds"},
+        {"exec_replay_window_bytes", "exec_replay_window_bytes must be greater than zero"},
+        {"exec_replay_total_bytes", "exec_replay_total_bytes must be greater than zero"},
+        {"transfer_max_archive_bytes", "transfer_max_archive_bytes must be greater than zero"},
+        {"transfer_max_entry_bytes", "transfer_max_entry_bytes must be greater than zero"},
+        {"transfer_max_entries", "transfer_max_entries must be greater than zero"},
+        {"transfer_max_path_bytes", "transfer_max_path_bytes must be greater than zero"},
+        {"port_forward_max_udp_binds", "port_forward_max_udp_binds must be greater than zero"},
+        {
+            "port_forward_max_active_tcp_streams",
+            "port_forward_max_active_tcp_streams must be greater than zero",
+        },
+        {
+            "port_forward_max_tunnel_queued_bytes",
+            "port_forward_max_tunnel_queued_bytes must be greater than zero",
+        },
+        {
+            "port_forward_connect_timeout_ms",
+            "port_forward_connect_timeout_ms must be greater than zero",
+        },
+    };
+    for (const auto& item : zero_limits) {
+        cases.push_back({
+            "zero-" + std::string(item[0]),
+            minimal_config_text(workdir) + item[0] + " = 0\n",
+            item[1],
+        });
+    }
+
+    const fs::path output_dir = root / "rejection-output-store";
+    const char* output_limit_keys[] = {
+        "exec_output_per_session_bytes",
+        "exec_output_max_entries",
+        "exec_output_total_bytes",
+    };
+    for (const auto key : output_limit_keys) {
+        cases.push_back({
+            "zero-" + std::string(key),
+            minimal_config_text(workdir) + "exec_output_dir = "
+                + quote_config_value(output_dir.string()) + "\n" + key + " = 0\n",
+            "exec_output byte and entry limits must be greater than zero",
+        });
+    }
+
+    for (const auto& item : cases) {
+        const fs::path path = root / ("rejection-" + item.name + ".ini");
+        write_text(path, item.contents);
+        assert_config_rejected_with(path, item.error_fragment);
+    }
+
+    const auto relative_workdir = fs::name(root.filename().string() + "-relative-workdir");
+    TEST_ASSERT(!fs::exists(relative_workdir));
+    const fs::path relative_workdir_config = root / "relative-workdir.ini";
+    write_text(
+        relative_workdir_config,
+        "target = builder-cpp\n"
+        "listen_host = 127.0.0.1\n"
+        "listen_port = 8181\n"
+        "default_workdir = "
+            + quote_config_value(relative_workdir.string()) + "\n"
+    );
+    assert_config_rejected_with(relative_workdir_config, "does not exist");
 }
 
 static void assert_default_config_values(const DaemonConfig& config) {
@@ -619,104 +892,12 @@ int main() {
         == DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MAX_MS
     );
 
-    const fs::path invalid_path = root / "invalid.ini";
-    write_text(invalid_path, "target builder-cpp\n");
-    TEST_ASSERT(config_rejected(invalid_path));
-
-    const fs::path invalid_worker_limit_path = root / "invalid-worker-limit.ini";
-    write_text(
-        invalid_worker_limit_path,
-        "target = builder-cpp\n"
-        "listen_host = 0.0.0.0\n"
-        "listen_port = 8181\n"
-        "default_workdir = "
-            + quote_config_value(default_workdir.string())
-            + "\n"
-              "port_forward_max_udp_binds = 0\n"
-    );
-    TEST_ASSERT(config_rejected(invalid_worker_limit_path));
-
-    const fs::path missing_workdir_config_path = root / "missing-workdir.ini";
-    write_text(missing_workdir_config_path, minimal_config_text(root / "missing-workdir"));
-    TEST_ASSERT(config_rejected(missing_workdir_config_path));
-
-    const fs::path file_workdir = root / "file-workdir";
-    write_text(file_workdir, "not a directory\n");
-    const fs::path file_workdir_config_path = root / "file-workdir.ini";
-    write_text(file_workdir_config_path, minimal_config_text(file_workdir));
-    TEST_ASSERT(config_rejected(file_workdir_config_path));
-
-    const fs::path invalid_transfer_zero_path = root / "invalid-transfer-zero.ini";
-    write_text(
-        invalid_transfer_zero_path,
-        minimal_config_text(default_workdir)
-            + "transfer_max_archive_bytes = 0\n"
-              "transfer_max_entry_bytes = 1\n"
-    );
-    TEST_ASSERT(config_rejected(invalid_transfer_zero_path));
-
-    const fs::path invalid_transfer_bounds_path = root / "invalid-transfer-bounds.ini";
-    write_text(
-        invalid_transfer_bounds_path,
-        minimal_config_text(default_workdir)
-            + "transfer_max_archive_bytes = 8\n"
-              "transfer_max_entry_bytes = 9\n"
-    );
-    TEST_ASSERT(config_rejected(invalid_transfer_bounds_path));
-
-    const char* invalid_limit_keys[] = {
-        "transfer_max_entries",
-        "transfer_max_path_bytes",
-        "stdin_write_timeout_ms",
-        "port_forward_max_udp_binds",
-        "port_forward_max_active_tcp_streams",
-        "port_forward_max_tunnel_queued_bytes",
-        "port_forward_connect_timeout_ms",
-    };
-    for (std::size_t index = 0; index < sizeof(invalid_limit_keys) / sizeof(invalid_limit_keys[0]);
-         ++index) {
-        const fs::path invalid_limit_path =
-            root / ("invalid-" + std::string(invalid_limit_keys[index]) + ".ini");
-        write_text(
-            invalid_limit_path,
-            minimal_config_text(default_workdir) + invalid_limit_keys[index] + " = 0\n"
-        );
-        TEST_ASSERT(config_rejected(invalid_limit_path));
-    }
-
-    const fs::path invalid_yield_path = root / "invalid-yield.ini";
-    write_text(
-        invalid_yield_path,
-        "target = builder-cpp\n"
-        "listen_host = 0.0.0.0\n"
-        "listen_port = 8181\n"
-        "default_workdir = "
-            + quote_config_value(default_workdir.string())
-            + "\n"
-              "yield_time_exec_command_default_ms = 10\n"
-              "yield_time_exec_command_min_ms = 20\n"
-    );
-    TEST_ASSERT(config_rejected(invalid_yield_path));
+    assert_config_rejection_matrix(root, default_workdir);
 
     const fs::path empty_daemon_id_path = root / "empty-daemon-id.ini";
     write_text(empty_daemon_id_path, minimal_config_text(default_workdir) + "daemon_id =\n");
     const DaemonConfig generated_empty_id = load_config(empty_daemon_id_path.string());
     TEST_ASSERT(!generated_empty_id.daemon_id.empty());
-
-    const fs::path invalid_port_path = root / "invalid-port.ini";
-    write_text(
-        invalid_port_path,
-        "target = builder-cpp\n"
-        "listen_host = 0.0.0.0\n"
-        "listen_port = 70000\n"
-        "default_workdir = "
-            + quote_config_value(default_workdir.string()) + "\n"
-    );
-    TEST_ASSERT(config_rejected(invalid_port_path));
-
-    const fs::path invalid_transport_path = root / "invalid-transport.ini";
-    write_text(invalid_transport_path, minimal_config_text(default_workdir) + "transport = quic\n");
-    TEST_ASSERT(config_rejected(invalid_transport_path));
 
     const fs::path missing_tls_path = root / "missing-tls-key.ini";
     write_text(
@@ -726,7 +907,7 @@ int main() {
               "tls_cert_pem = daemon.pem\n"
               "tls_ca_pem = ca.pem\n"
     );
-    TEST_ASSERT(config_rejected(missing_tls_path));
+    assert_config_rejected_with(missing_tls_path, "missing required config key: tls_key_pem");
 
     const fs::path zero_tls_timeout_path = root / "zero-tls-timeout.ini";
     write_text(
@@ -738,14 +919,10 @@ int main() {
               "tls_ca_pem = ca.pem\n"
               "tls_handshake_timeout_ms = 0\n"
     );
-    TEST_ASSERT(config_rejected(zero_tls_timeout_path));
-
-    const fs::path zero_replay_window_path = root / "zero-replay-window.ini";
-    write_text(
-        zero_replay_window_path,
-        minimal_config_text(default_workdir) + "exec_replay_window_bytes = 0\n"
+    assert_config_rejected_with(
+        zero_tls_timeout_path,
+        "tls_handshake_timeout_ms must be greater than zero"
     );
-    TEST_ASSERT(config_rejected(zero_replay_window_path));
 
     const fs::path oversubscribed_replay_path = root / "oversubscribed-replay.ini";
     write_text(
@@ -784,6 +961,26 @@ int main() {
     );
     TEST_ASSERT(config_rejected(replay_overflow_path));
 
+    const fs::path large_limits_path = root / "large-limits.ini";
+    const bool large_offsets = MAX_FILE_OFFSET > 3ULL * 1024U * 1024U * 1024U;
+    write_text(
+        large_limits_path,
+        minimal_config_text(default_workdir)
+            + "max_open_sessions = 1\n"
+              "exec_replay_total_bytes = 5368709120\n"
+              "max_transcript_bytes_per_broker = 5368709120\n"
+              "exec_output_total_bytes = 5368709120\n"
+              "exec_output_per_session_bytes = 5368709120\n"
+            + (large_offsets ? "exec_replay_window_bytes = 3221225472\n" : "")
+    );
+    const DaemonConfig large_limits = load_config(large_limits_path.string());
+    TEST_ASSERT(large_limits.exec_replay.total_bytes == 5368709120ULL);
+    TEST_ASSERT(large_limits.max_transcript_bytes_per_broker == 5368709120ULL);
+    TEST_ASSERT(large_limits.exec_output_total_bytes == 5368709120ULL);
+    TEST_ASSERT(large_limits.exec_output_per_session_bytes == 5368709120ULL);
+    if (large_offsets)
+        TEST_ASSERT(large_limits.exec_replay.window_bytes == 3221225472ULL);
+
     {
         const fs::path generated_path = root / "generated-id.ini";
         write_text(generated_path, "# leading comment\n" + minimal_config_text(default_workdir));
@@ -821,7 +1018,7 @@ int main() {
         } catch (...) {
             locked = true;
         }
-        TEST_ASSERT(locked);
+        TEST_ASSERT(locked == file_locks_enabled());
 
         const fs::path empty_allowlist_path = root / "empty-allowlist.ini";
         write_text(
@@ -858,13 +1055,13 @@ int main() {
         {
             StateLock nested_state_lock(nested_state_dir.string());
             TEST_ASSERT(test_fs::exists(nested_state_dir));
-            TEST_ASSERT(test_fs::exists(nested_state_dir / "state.lck"));
+            TEST_ASSERT(test_fs::exists(nested_state_dir / "state.lck") == file_locks_enabled());
         }
         {
             StateLock reacquired(nested_state_dir.string());
         }
 
-#ifdef _WIN32
+#if defined(_WIN32) && !defined(REMOTE_EXEC_CPP_NO_FILE_LOCKS)
         const auto config_lock_path = root / "config.lck";
         {
             FileLock config_lock(config_lock_path.string());

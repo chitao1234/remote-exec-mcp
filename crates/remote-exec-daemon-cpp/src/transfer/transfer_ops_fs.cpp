@@ -105,24 +105,9 @@ bool path_exists(const std::string& path) {
     return path_utils::path_metadata_no_follow(path, &metadata);
 }
 
-bool is_regular_file(const std::string& path) {
-    path_utils::PathMetadata metadata;
-    return path_utils::path_metadata_no_follow(path, &metadata) && metadata.is_regular_file;
-}
-
-bool is_regular_file_follow(const std::string& path) {
-    path_utils::PathMetadata metadata;
-    return path_utils::path_metadata(path, &metadata) && metadata.is_regular_file;
-}
-
 bool is_directory(const std::string& path) {
     path_utils::PathMetadata metadata;
     return path_utils::path_metadata_no_follow(path, &metadata) && metadata.is_directory;
-}
-
-bool is_directory_follow(const std::string& path) {
-    path_utils::PathMetadata metadata;
-    return path_utils::path_metadata(path, &metadata) && metadata.is_directory;
 }
 
 std::string join_path(const std::string& base, const std::string& child) {

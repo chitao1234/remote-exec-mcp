@@ -1,13 +1,17 @@
 #include "test_assert.h"
 #include <algorithm>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "platform/host_path.h"
 #include "platform/path_utils.h"
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
+#include "../src/transfer/transfer_glob.h"
 #include "policy/filesystem_sandbox.h"
 #include "policy/path_authority.h"
 #include "policy/path_compare.h"
@@ -712,17 +716,21 @@ void run_transfer_destination_boundary_cases() {
         overlap = error.code == TransferRpcCode::DestinationExists;
     }
     TEST_ASSERT(overlap && !fs::exists(tree / "copy"));
-    TEST_ASSERT(::link(source.c_str(), (root / "source-hardlink").c_str()) == 0);
-    request = transfer_destination(root / "source-hardlink", remote_exec::wire::RootKind::File);
+    const auto source_alias = root / "source-hardlink";
+    TEST_ASSERT(::link(source.c_str(), source_alias.c_str()) == 0);
+    request = transfer_destination(source_alias, remote_exec::wire::RootKind::File);
     request.roots = exported.roots;
     request.source_endpoint_id = endpoint;
     overlap = false;
     try {
         (void)transfer_stream::prepare_import(config, paths, request, {}, endpoint);
     } catch (const TransferFailure& error) {
-        overlap = error.code == TransferRpcCode::DestinationExists;
+        overlap = error.code == TransferRpcCode::DestinationExists
+                  && std::string(error.what()).find("identify the same file") != std::string::npos;
     }
-    TEST_ASSERT(overlap && fs::read_file_bytes(source) == "source must survive");
+    TEST_ASSERT(overlap);
+    TEST_ASSERT(fs::read_file_bytes(source) == "source must survive");
+    TEST_ASSERT(fs::read_file_bytes(source_alias) == "source must survive");
 #endif
 
     // Existing destination spelling, duplicate detection and stale pruning use
@@ -873,6 +881,146 @@ void run_transfer_destination_boundary_cases() {
     fs::remove_all(root);
 }
 
+void test_transfer_glob_matcher() {
+    struct MatchCase {
+        const char* pattern;
+        const char* path;
+        bool directory;
+        bool excluded;
+    };
+    const MatchCase cases[] = {
+        {"**/*.log", "error.log", false, true},
+        {"**/*.log", "nested/error.log", false, true},
+        {"**/*.log", "nested/error.txt", false, false},
+        {".git/**", ".git", true, true},
+        {".git/**", ".git/config", false, true},
+        {".git/**", "git/config", false, false},
+        {"src/[ab].rs", "src/a.rs", false, true},
+        {"src/[ab].rs", "src/b.rs", false, true},
+        {"src/[ab].rs", "src/c.rs", false, false},
+        {"[!a]", "a", false, false},
+        {"[!a]", "b", false, true},
+        {"?", "a", false, true},
+        {"?", "ab", false, false},
+        {"?", "nested/a", false, false},
+        {"**", "nested/deep/file", false, true},
+        {"cache/", "cache", false, false},
+        {"cache/", "cache", true, true},
+        {"cache/", "cache/child", false, false},
+        {"", "file", false, false},
+    };
+
+    for (std::size_t index = 0; index < sizeof(cases) / sizeof(cases[0]); ++index) {
+        const transfer_glob::Matcher matcher(std::vector<std::string>{cases[index].pattern});
+        const bool excluded = cases[index].directory
+                                  ? matcher.is_excluded_directory(cases[index].path)
+                                  : matcher.is_excluded_path(cases[index].path);
+        TEST_ASSERT(excluded == cases[index].excluded);
+    }
+
+    const transfer_glob::Matcher empty;
+    TEST_ASSERT(!empty.is_excluded_path("file"));
+    TEST_ASSERT(!empty.is_excluded_directory("directory"));
+
+    bool invalid_pattern_rejected = false;
+    try {
+        (void)transfer_glob::Matcher(std::vector<std::string>{"["});
+    } catch (const TransferFailure& failure) {
+        invalid_pattern_rejected =
+            failure.code == TransferRpcCode::TransferFailed
+            && std::string(failure.what()).find("unterminated character class")
+                   != std::string::npos;
+    }
+    TEST_ASSERT(invalid_pattern_rejected);
+}
+
+void test_transfer_excludes_export_and_import() {
+    const fs::path root = fs::unique_test_root("cpp-transfer-exclude-integration");
+    const fs::path source = root / "source";
+    const fs::path destination = root / "destination";
+    fs::create_directories(source / "nested");
+    fs::create_directories(source / ".git");
+    fs::create_directories(source / "src");
+    fs::create_directories(source / "cache");
+    fs::write_file_bytes(source / "keep.txt", "kept");
+    fs::write_file_bytes(source / "error.log", "excluded root log");
+    fs::write_file_bytes(source / "nested" / "error.log", "excluded nested log");
+    fs::write_file_bytes(source / ".git" / "config", "excluded metadata");
+    fs::write_file_bytes(source / "src" / "a.rs", "excluded a");
+    fs::write_file_bytes(source / "src" / "b.rs", "excluded b");
+    fs::write_file_bytes(source / "src" / "c.rs", "kept c");
+    fs::write_file_bytes(source / "cache" / "entry.txt", "excluded directory");
+
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    const PathResolutionContext paths(root.string(), "", nullptr);
+    const auto git_dir = fs::name_string(".git");
+    remote_exec::wire::ExportOpen request;
+    request.sources.push_back(source.string());
+    request.exclude = {"**/*.log", git_dir + "/**", "src/[ab].rs", "cache/"};
+    const auto prepared =
+        transfer_stream::prepare_export(config, paths, "source-instance", request);
+    auto import_request = transfer_destination(destination);
+    import_request.roots = prepared.roots;
+    const auto import_plan = transfer_stream::prepare_import(config, paths, import_request);
+    transfer_stream::ExportStream exported(prepared, import_plan.accept.root_plan, {});
+    transfer_stream::ImportWriter imported(import_plan);
+
+    std::set<std::string> exported_paths;
+    remote_exec::wire::TransferComplete completion;
+    transfer_stream::ExportStep step;
+    std::string error;
+    bool complete = false;
+    while (!complete) {
+        TEST_ASSERT(exported.next(&step, &error));
+        TEST_ASSERT(error.empty());
+        switch (step.kind) {
+        case transfer_stream::ExportStep::RootStart:
+            imported.begin_root(step.root_start.root_index, step.root_start.name);
+            break;
+        case transfer_stream::ExportStep::EntryStart:
+            exported_paths.insert(step.entry_start.rel_path);
+            imported.begin_entry(step.entry_start);
+            break;
+        case transfer_stream::ExportStep::Data:
+            imported.data(step.data);
+            break;
+        case transfer_stream::ExportStep::EntryEnd:
+            imported.end_entry();
+            break;
+        case transfer_stream::ExportStep::Complete:
+            completion = imported.finish();
+            complete = true;
+            break;
+        }
+    }
+
+    TEST_ASSERT(completion.files == 2U);
+    TEST_ASSERT(completion.directories == 3U);
+    TEST_ASSERT(completion.bytes == 10U);
+    TEST_ASSERT(exported_paths.count("keep.txt") == 1U);
+    TEST_ASSERT(exported_paths.count("nested") == 1U);
+    TEST_ASSERT(exported_paths.count("src/c.rs") == 1U);
+    TEST_ASSERT(exported_paths.count("error.log") == 0U);
+    TEST_ASSERT(exported_paths.count("nested/error.log") == 0U);
+    TEST_ASSERT(exported_paths.count(git_dir) == 0U);
+    TEST_ASSERT(exported_paths.count(git_dir + "/config") == 0U);
+    TEST_ASSERT(exported_paths.count("src/a.rs") == 0U);
+    TEST_ASSERT(exported_paths.count("src/b.rs") == 0U);
+    TEST_ASSERT(exported_paths.count("cache") == 0U);
+    TEST_ASSERT(exported_paths.count("cache/entry.txt") == 0U);
+    TEST_ASSERT(fs::read_file_bytes(destination / "keep.txt") == "kept");
+    TEST_ASSERT(fs::is_directory(destination / "nested"));
+    TEST_ASSERT(fs::read_file_bytes(destination / "src" / "c.rs") == "kept c");
+    TEST_ASSERT(!fs::exists(destination / "error.log"));
+    TEST_ASSERT(!fs::exists(destination / "nested" / "error.log"));
+    TEST_ASSERT(!fs::exists(destination / ".git"));
+    TEST_ASSERT(!fs::exists(destination / "src" / "a.rs"));
+    TEST_ASSERT(!fs::exists(destination / "src" / "b.rs"));
+    TEST_ASSERT(!fs::exists(destination / "cache"));
+    fs::remove_all(root);
+}
+
 #ifndef _WIN32
 remote_exec::wire::TransferComplete copy_streamed_tree(
     const DaemonConfig& config,
@@ -880,7 +1028,8 @@ remote_exec::wire::TransferComplete copy_streamed_tree(
     const fs::path& source,
     const fs::path& destination,
     remote_exec::wire::TransferSymlinkMode symlink_mode =
-        remote_exec::wire::TransferSymlinkMode::Preserve
+        remote_exec::wire::TransferSymlinkMode::Preserve,
+    remote_exec::wire::TransferComplete* exported = nullptr
 ) {
     remote_exec::wire::ExportOpen request;
     request.sources.push_back(source.string());
@@ -915,12 +1064,149 @@ remote_exec::wire::TransferComplete copy_streamed_tree(
             writer.end_entry();
             break;
         case transfer_stream::ExportStep::Complete:
+            if (exported != nullptr)
+                *exported = std::move(step.complete);
             return writer.finish();
         }
     }
 }
 
+void test_transfer_skip_warnings_and_unsupported_roots() {
+    const auto root = fs::unique_test_root("cpp-transfer-skip");
+    const auto source = root / "source";
+    const auto destination = root / "destination";
+    fs::create_directories(source);
+    fs::write_file_bytes(source / "keep.txt", "keep");
+    fs::create_symlink(fs::name("keep.txt"), source / "skipped-link");
+    const auto fifo = source / "skipped-fifo";
+    TEST_ASSERT(::mkfifo(fifo.c_str(), 0600) == 0);
+
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    const PathResolutionContext paths(root.string(), "", nullptr);
+    remote_exec::wire::TransferComplete exported;
+    const auto imported = copy_streamed_tree(
+        config,
+        paths,
+        source,
+        destination,
+        remote_exec::wire::TransferSymlinkMode::Skip,
+        &exported
+    );
+    TEST_ASSERT(exported.entries == 2U && exported.bytes == 4U);
+    TEST_ASSERT(exported.warnings.size() == 2U);
+    std::set<std::string> warning_codes;
+    for (const auto& warning : exported.warnings) {
+        warning_codes.insert(warning.code);
+        const auto name =
+            warning.code == "transfer_skipped_symlink" ? fs::name("skipped-link") : fifo.filename();
+        TEST_ASSERT(warning.message.find(name.string()) != std::string::npos);
+    }
+    TEST_ASSERT(warning_codes.count("transfer_skipped_symlink") == 1U);
+    TEST_ASSERT(warning_codes.count("transfer_skipped_unsupported_entry") == 1U);
+    TEST_ASSERT(imported.files == 1U && imported.directories == 1U && imported.bytes == 4U);
+    TEST_ASSERT(fs::read_file_bytes(destination / "keep.txt") == "keep");
+    TEST_ASSERT(!fs::exists(destination / "skipped-link"));
+    TEST_ASSERT(!fs::exists(destination / "skipped-fifo"));
+
+    for (const auto& unsupported : {source / "skipped-link", fifo}) {
+        remote_exec::wire::ExportOpen request;
+        request.sources = {unsupported.string()};
+        request.symlink_mode = remote_exec::wire::TransferSymlinkMode::Skip;
+        bool rejected = false;
+        try {
+            (void)transfer_stream::prepare_export(config, paths, "source-instance", request);
+        } catch (const TransferFailure& failure) {
+            rejected = failure.code == TransferRpcCode::SourceUnsupported;
+        }
+        TEST_ASSERT(rejected);
+    }
+    fs::remove_all(root);
+}
+
+void test_transfer_ambiguous_destination_hardlinks() {
+    const auto root = fs::unique_test_root("cpp-transfer-hardlink-alias");
+    const auto original = root / "original.txt";
+    const auto second = root / "second.txt";
+    const auto alias = root / "late-hardlink.txt";
+    fs::write_file_bytes(original, "untouched");
+    TEST_ASSERT(::link(original.c_str(), second.c_str()) == 0);
+    fs::write_file_bytes(root / "seen.txt", "old");
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    const PathResolutionContext paths(root.string(), "", nullptr);
+    const auto plan = transfer_stream::prepare_import(config, paths, transfer_destination(root));
+    transfer_stream::ImportWriter writer(plan);
+    writer.begin_root(0U, plan.accept.root_plan[0]);
+    transfer_entry(writer, remote_exec::wire::EntryKind::Directory, "");
+    transfer_entry(writer, remote_exec::wire::EntryKind::File, "seen.txt", "applied");
+
+    // Another writer publishes an alias after this import has read the directory.
+    TEST_ASSERT(::link(original.c_str(), alias.c_str()) == 0);
+    bool rejected = false;
+    try {
+        transfer_entry(
+            writer,
+            remote_exec::wire::EntryKind::File,
+            alias.filename().string(),
+            "changed"
+        );
+    } catch (const TransferFailure& failure) {
+        rejected =
+            failure.code == TransferRpcCode::DestinationExists
+            && std::string(failure.what()).find("ambiguous hardlink names") != std::string::npos;
+    }
+    TEST_ASSERT(rejected);
+    const auto partial = writer.abort();
+    TEST_ASSERT(partial.destination_state == remote_exec::wire::DestinationState::Partial);
+    TEST_ASSERT(partial.files == 1U && partial.committed_roots.empty());
+    for (const auto& name : {original, second, alias})
+        TEST_ASSERT(fs::read_file_bytes(name) == "untouched");
+    TEST_ASSERT(fs::read_file_bytes(root / "seen.txt") == "applied");
+    fs::remove_all(root);
+}
+
 #endif
+
+void test_transfer_nul_destination_components() {
+    const auto root = fs::unique_test_root("cpp-transfer-nul-path");
+    const auto destination = root / "destination";
+    const auto victim = destination / "victim";
+    fs::create_directories(destination);
+    fs::write_file_bytes(victim, "untouched");
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    const PathResolutionContext paths(root.string(), "", nullptr);
+    const std::string invalid_name = "victim" + std::string(1U, '\0') + "suffix";
+    auto request = transfer_destination(destination);
+    const auto plan = transfer_stream::prepare_import(config, paths, request);
+    transfer_stream::ImportWriter writer(plan);
+    writer.begin_root(0U, plan.accept.root_plan[0]);
+    for (const auto& path : {invalid_name, invalid_name + "/child"}) {
+        bool rejected = false;
+        try {
+            transfer_entry(writer, remote_exec::wire::EntryKind::File, path, "changed", false);
+        } catch (const TransferFailure& failure) {
+            rejected = failure.code == TransferRpcCode::BadRequest
+                       && std::string(failure.what()).find("contains NUL") != std::string::npos;
+        }
+        TEST_ASSERT(rejected);
+    }
+    TEST_ASSERT(writer.abort().destination_state == remote_exec::wire::DestinationState::Unchanged);
+
+    request.mode = remote_exec::wire::TransferMode::IntoDirectory;
+    request.roots[0].name = invalid_name;
+    bool root_rejected = false;
+    try {
+        (void)transfer_stream::prepare_import(config, paths, request);
+    } catch (const TransferFailure& failure) {
+        root_rejected = failure.code == TransferRpcCode::BadRequest
+                        && std::string(failure.what()).find("contains NUL") != std::string::npos;
+    }
+    TEST_ASSERT(root_rejected);
+    TEST_ASSERT(fs::read_file_bytes(victim) == "untouched");
+    fs::remove_all(root);
+}
 
 void run_transfer_content_and_completion_cases() {
     const fs::path root = fs::unique_test_root("cpp-transfer-content-completion");
@@ -1375,7 +1661,14 @@ int main() {
     test_cached_authorization_preserves_drive_root(root);
 #endif
 
+    test_transfer_glob_matcher();
+    test_transfer_excludes_export_and_import();
     run_transfer_destination_boundary_cases();
+    test_transfer_nul_destination_components();
+#ifndef _WIN32
+    test_transfer_skip_warnings_and_unsupported_roots();
+    test_transfer_ambiguous_destination_hardlinks();
+#endif
     run_transfer_content_and_completion_cases();
     run_transfer_local_limit_cases();
     run_shared_path_policy_cases();

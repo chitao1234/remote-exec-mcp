@@ -134,11 +134,6 @@ void verify_posix_pty_launch_setup(const PosixPtyPair& pair) {
     if (terminal_setup_error != nullptr) {
         throw std::runtime_error(errno_error::operation_failed(terminal_setup_error, errno));
     }
-    if (!posix_fd::set_pty_window_size(slave.get(), DEFAULT_PTY_ROWS, DEFAULT_PTY_COLS)) {
-        throw std::runtime_error(
-            errno_error::operation_failed("ioctl(TIOCSWINSZ on pty slave)", errno)
-        );
-    }
 }
 
 bool readable_now(int fd) {
@@ -343,7 +338,11 @@ public:
             throw ProcessPtyResizeUnsupportedError("PTY rows and cols must be greater than zero");
         }
         if (!posix_fd::set_pty_window_size(input_write_.get(), rows, cols)) {
-            throw std::runtime_error(errno_error::operation_failed("ioctl(TIOCSWINSZ)", errno));
+            const int error = errno;
+            if (posix_fd::pty_window_size_unsupported(error)) {
+                throw ProcessPtyResizeUnsupportedError("PTY window size changes are unavailable");
+            }
+            throw std::runtime_error(errno_error::operation_failed("ioctl(TIOCSWINSZ)", error));
         }
     }
 
@@ -640,7 +639,8 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
             }
             posix_fd::make_controlling_terminal_best_effort(slave_fd);
             // DragonFly rejects TIOCSWINSZ on the master until the slave side is open.
-            if (!posix_fd::set_pty_window_size(slave_fd, DEFAULT_PTY_ROWS, DEFAULT_PTY_COLS)) {
+            if (!posix_fd::set_pty_window_size(slave_fd, DEFAULT_PTY_ROWS, DEFAULT_PTY_COLS)
+                && !posix_fd::pty_window_size_unsupported(errno)) {
                 _exit(126);
             }
             if (posix_fd::dup_to(slave_fd, STDIN_FILENO) < 0

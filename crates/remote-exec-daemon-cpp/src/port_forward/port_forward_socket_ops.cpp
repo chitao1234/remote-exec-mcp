@@ -93,12 +93,11 @@ std::vector<SocketAddress> resolve_endpoint(
 ) {
     const ParsedPortForwardEndpoint parsed = endpoint_to_host_port(endpoint);
     (void)error_code;
-#ifdef REMOTE_EXEC_CPP_WINSOCK1
+#if !REMOTE_EXEC_CPP_HAVE_IPV6
     if (parsed.host.find(':') != std::string::npos) {
         throw PortForwardError(
             error_code,
-            "IPv6 endpoint `" + endpoint
-                + "` is not supported by the Winsock 1 Windows build; use an IPv4 endpoint"
+            "IPv6 endpoint `" + endpoint + "` is unsupported by this build; use an IPv4 endpoint"
         );
     }
 #endif
@@ -238,7 +237,7 @@ SOCKET bind_port_forward_socket(const std::string& endpoint, const std::string& 
         addresses,
         [](SOCKET created, const SocketAddress& current) {
             (void)set_socket_reuseaddr(created);
-#ifndef REMOTE_EXEC_CPP_WINSOCK1
+#if REMOTE_EXEC_CPP_HAVE_IPV6
             if (current.family == AF_INET6) {
                 (void)set_socket_ipv6_only(created);
             }

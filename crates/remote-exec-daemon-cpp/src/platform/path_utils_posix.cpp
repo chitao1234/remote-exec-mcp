@@ -10,6 +10,7 @@
 
 #include "platform/platform.h"
 #include "platform/posix_eintr.h"
+#include "platform/posix_fd.h"
 
 namespace path_utils {
 
@@ -85,9 +86,7 @@ FILE* open_file(const std::string& path, const char* mode) {
 }
 
 FILE* open_file_exclusive(const std::string& path) {
-    const int fd = posix_eintr::retry<int>([&]() {
-        return ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-    });
+    const int fd = posix_fd::open_cloexec_path(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     if (fd < 0)
         return nullptr;
     FILE* file = fdopen(fd, "w+b");
@@ -194,22 +193,6 @@ bool rename_path(const std::string& source, const std::string& destination) {
 bool set_path_mode(const std::string& path, unsigned int mode) {
     return posix_eintr::retry<int>([&]() { return chmod(path.c_str(), static_cast<mode_t>(mode)); })
            == 0;
-}
-
-bool add_executable_bits(FILE* file) {
-    if (file == nullptr) {
-        errno = EINVAL;
-        return false;
-    }
-    const int fd = fileno(file);
-    if (fd < 0) {
-        return false;
-    }
-    struct stat st;
-    if (posix_eintr::retry<int>([&]() { return fstat(fd, &st); }) != 0) {
-        return false;
-    }
-    return posix_eintr::retry<int>([&]() { return fchmod(fd, st.st_mode | 0111); }) == 0;
 }
 
 bool read_symlink_target(const std::string& path, std::string* target) {

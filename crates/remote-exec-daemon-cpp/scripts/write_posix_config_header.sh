@@ -17,6 +17,7 @@ trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
 : "${PROBE_CXXFLAGS:=-std=c++11 -O2 -Wall -Wextra -pthread}"
 : "${PROBE_LDFLAGS:=}"
 : "${PROBE_LDLIBS:=-pthread}"
+: "${POSIX_FILE_LOCKS:=auto}"
 
 # Apple SDKs can link weak imports for APIs newer than the deployment target.
 # Treat their availability diagnostics as probe failures so the existing POSIX
@@ -54,6 +55,109 @@ cat > "$tmp_header" <<'EOF'
  * file; this header is for build-time feature selection.
  */
 #define REMOTE_EXEC_CPP_POSIX_CONFIG_PROBED 1
+EOF
+
+# All POSIX objects depend on this header. Track the feature flags even when
+# the set of detected APIs stays the same after an ABI change.
+printf '/* Feature flags checksum: %s */\n' "$(printf '%s\n' "$PROBE_CPPFLAGS" "$PROBE_CXXFLAGS" | cksum)" >> "$tmp_header"
+
+probe_flock() {
+    probe REMOTE_EXEC_CPP_HAVE_FLOCK <<'EOF'
+#include <sys/file.h>
+int main() {
+    return flock(-1, LOCK_EX | LOCK_NB);
+}
+EOF
+}
+
+probe_fcntl_locks() {
+    probe REMOTE_EXEC_CPP_HAVE_FCNTL_LOCKS <<'EOF'
+#include <fcntl.h>
+#include <unistd.h>
+int main() {
+    struct flock lock = {};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    return fcntl(-1, F_SETLK, &lock) + fcntl(-1, F_SETLKW, &lock);
+}
+EOF
+}
+
+case "$POSIX_FILE_LOCKS" in
+    auto|flock) probe_flock ;;
+esac
+case "$POSIX_FILE_LOCKS" in
+    auto|fcntl) probe_fcntl_locks ;;
+esac
+
+case "$POSIX_FILE_LOCKS" in
+    off)
+        printf '#define REMOTE_EXEC_CPP_NO_FILE_LOCKS 1\n' >> "$tmp_header"
+        ;;
+    auto|flock|fcntl)
+        probe REMOTE_EXEC_CPP_PREFER_FCNTL_LOCKS <<'EOF'
+#if !defined(__sun)
+#error This target uses flock when available
+#endif
+int main() { return 0; }
+EOF
+        if ! grep -E '^#define REMOTE_EXEC_CPP_HAVE_(FLOCK|FCNTL_LOCKS) 1$' "$tmp_header" >/dev/null; then
+            echo "POSIX_FILE_LOCKS=$POSIX_FILE_LOCKS: no usable file lock backend (use POSIX_FILE_LOCKS=off to disable file locking)" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        echo "Invalid POSIX_FILE_LOCKS=$POSIX_FILE_LOCKS (expected auto, flock, fcntl, or off)" >&2
+        exit 2
+        ;;
+esac
+
+probe REMOTE_EXEC_CPP_HAVE_IPV6 <<'EOF'
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+int main() {
+    sockaddr_in6 address = {};
+    address.sin6_family = AF_INET6;
+    return address.sin6_addr.s6_addr[15] + address.sin6_port;
+}
+EOF
+
+probe REMOTE_EXEC_CPP_HAVE_IPV6_V6ONLY <<'EOF'
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+int main() {
+    int yes = 1;
+    return setsockopt(-1, IPPROTO_IPV6, IPV6_V6ONLY, &yes, sizeof(yes));
+}
+EOF
+
+probe REMOTE_EXEC_CPP_HAVE_PTY_WINDOW_SIZE <<'EOF'
+#include <sys/ioctl.h>
+#include <termios.h>
+int main() {
+    struct winsize size = {};
+    size.ws_row = 24;
+    size.ws_col = 80;
+    return ioctl(-1, TIOCSWINSZ, &size);
+}
+EOF
+
+probe REMOTE_EXEC_CPP_HAVE_STRERROR_R <<'EOF'
+#include <string.h>
+int main() {
+    char buffer[256];
+    (void)strerror_r(1, buffer, sizeof(buffer));
+    return 0;
+}
+EOF
+
+probe REMOTE_EXEC_CPP_HAVE_FSEEKO <<'EOF'
+#include <stdio.h>
+int main() {
+    return fseeko(stdin, 0, SEEK_SET);
+}
 EOF
 
 probe REMOTE_EXEC_CPP_HAVE_PTHREAD_CONDATTR_SETCLOCK <<'EOF'

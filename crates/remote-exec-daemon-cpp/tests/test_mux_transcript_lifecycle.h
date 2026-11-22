@@ -673,7 +673,7 @@ void test_transcript_store_root_has_one_lifetime_owner() {
         } catch (const std::runtime_error& error) {
             rejected = std::string(error.what()).find("already in use") != std::string::npos;
         }
-        TEST_ASSERT(rejected);
+        TEST_ASSERT(rejected == file_locks_enabled());
     }
     {
         TranscriptStore reopened(config);
