@@ -51,6 +51,42 @@ async fn finite_read_timeout_follows_accepted_data_with_a_typed_error() {
 }
 
 #[tokio::test]
+#[cfg(target_os = "linux")]
+async fn resetting_a_backpressured_file_read_releases_the_source_descriptor() {
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let path = fixture.workdir.join("cancel-read.txt");
+    tokio::fs::write(&path, b"data\n".repeat(512 * 1024))
+        .await
+        .unwrap();
+    let mux = fixture.connect_mux().await;
+    let mut stream = mux
+        .write_request(
+            MessageKind::FileReadRequest,
+            &FileReadRequest {
+                path: "cancel-read.txt".into(),
+                offset: None,
+                limit: 512 * 1024,
+                max_bytes: 16 * 1024 * 1024,
+            },
+        )
+        .await;
+    let (kind, bytes) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::RawData);
+    assert!(!bytes.is_empty());
+    assert!(support::has_open_descriptor(&path));
+    stream.abort_handle().abort();
+    let closed = support::test_helpers::poll_until_ready(
+        Duration::from_secs(4),
+        Duration::from_millis(10),
+        || async { !support::has_open_descriptor(&path) },
+        || false,
+    )
+    .await;
+    assert_eq!(closed, support::test_helpers::ReadinessWaitOutcome::Ready);
+    mux.assert_alive().await;
+}
+
+#[tokio::test]
 async fn malformed_file_text_after_streamed_data_returns_a_typed_error() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let path = "late-decode.txt";

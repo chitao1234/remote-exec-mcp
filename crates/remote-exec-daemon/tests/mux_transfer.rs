@@ -611,6 +611,149 @@ async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
 }
 
 #[tokio::test]
+async fn export_peer_error_after_data_stops_the_stream_without_a_success_result() {
+    use std::time::Duration;
+
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let source = fixture.workdir.join("large-source");
+    std::fs::File::create(&source)
+        .unwrap()
+        .set_len(8 * 1024 * 1024)
+        .unwrap();
+    let (mut export, _) = open_export(
+        &mux,
+        vec![source.display().to_string()],
+        TransferCompression::None,
+    )
+    .await;
+    write_json(
+        &mut export,
+        MessageKind::TransferAccept,
+        &TransferAccept {
+            destination_mode: TransferMode::Exact,
+            resolved_destination: "unused".into(),
+            root_plan: vec!["output".into()],
+            compression: TransferCompression::None,
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(
+            read_frame(&mut export).await.unwrap().0,
+            MessageKind::RootStart
+        );
+        assert_eq!(
+            read_frame(&mut export).await.unwrap().0,
+            MessageKind::EntryStart
+        );
+        assert_eq!(
+            read_frame(&mut export).await.unwrap().0,
+            MessageKind::RawData
+        );
+        remote_exec_mux::write_error(
+            &mut export,
+            &remote_exec_proto::error::Error::new(
+                remote_exec_proto::rpc::RpcErrorCode::TransferDestinationExists,
+                "destination rejected remaining data",
+            ),
+        )
+        .await
+        .unwrap();
+        loop {
+            match read_frame(&mut export).await {
+                Ok((MessageKind::RawData, _)) => {}
+                Err(remote_exec_mux::FrameError::Eof) => break,
+                other => panic!("unexpected response after export cancellation: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("export must stop and close after the peer error");
+    mux.assert_alive().await;
+}
+
+#[tokio::test]
+async fn import_reset_after_writing_a_prefix_releases_the_destination_for_retry() {
+    use remote_exec_proto::wire_contract::{EntryKind, EntryStart, RootStart};
+    use std::time::Duration;
+
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    let destination = fixture.workdir.join("destination");
+    let (mut import, accept) =
+        open_single_root_import(&mux, &destination, TransferCompression::None).await;
+    write_json(
+        &mut import,
+        MessageKind::RootStart,
+        &RootStart {
+            root_index: 0,
+            name: accept.root_plan[0].clone(),
+        },
+    )
+    .await
+    .unwrap();
+    write_json(
+        &mut import,
+        MessageKind::EntryStart,
+        &EntryStart {
+            root_index: 0,
+            rel_path: String::new(),
+            kind: EntryKind::File,
+            size: 6,
+            mode: None,
+            symlink_target: None,
+        },
+    )
+    .await
+    .unwrap();
+    write_frame(&mut import, MessageKind::RawData, b"abc")
+        .await
+        .unwrap();
+    let prefix_written = support::test_helpers::poll_until_ready(
+        Duration::from_secs(4),
+        Duration::from_millis(10),
+        || async { std::fs::read(&destination).is_ok_and(|bytes| bytes == b"abc") },
+        || false,
+    )
+    .await;
+    assert_eq!(
+        prefix_written,
+        support::test_helpers::ReadinessWaitOutcome::Ready
+    );
+    #[cfg(target_os = "linux")]
+    assert!(support::has_open_descriptor(&destination));
+    import.abort_handle().abort();
+    #[cfg(target_os = "linux")]
+    {
+        let closed = support::test_helpers::poll_until_ready(
+            Duration::from_secs(4),
+            Duration::from_millis(10),
+            || async { !support::has_open_descriptor(&destination) },
+            || false,
+        )
+        .await;
+        assert_eq!(closed, support::test_helpers::ReadinessWaitOutcome::Ready);
+    }
+    assert_eq!(std::fs::read(&destination).unwrap(), b"abc");
+    let source = fixture.workdir.join("replacement");
+    std::fs::write(&source, b"recovered").unwrap();
+    let result = run_transfer(
+        &mux,
+        vec![source.display().to_string()],
+        &destination,
+        TransferMode::Exact,
+        TransferOverwrite::Replace,
+        false,
+        TransferCompression::None,
+    )
+    .await;
+    assert_eq!(result.files, 1);
+    assert_eq!(std::fs::read(destination).unwrap(), b"recovered");
+}
+
+#[tokio::test]
 async fn compressed_import_keeps_original_raw_boundaries_across_native_pieces() {
     use remote_exec_proto::wire_contract::{EntryEnd, EntryKind, EntryStart, RootStart};
     use std::io::Write;

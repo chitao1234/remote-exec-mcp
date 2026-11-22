@@ -5,6 +5,18 @@ pub mod fixture;
 pub mod mux_client;
 pub mod spawn;
 
+#[cfg(target_os = "linux")]
+#[allow(dead_code, reason = "shared by file and transfer integration tests")]
+pub fn has_open_descriptor(path: &std::path::Path) -> bool {
+    std::fs::read_dir("/proc/self/fd").unwrap().any(|entry| {
+        entry
+            .ok()
+            .and_then(|fd| std::fs::read_link(fd.path()).ok())
+            .as_deref()
+            == Some(path)
+    })
+}
+
 /// A real file-removal fault that is undone before fixture shutdown even
 /// when an assertion fails while the source cleanup owner is waiting on it.
 #[cfg(unix)]

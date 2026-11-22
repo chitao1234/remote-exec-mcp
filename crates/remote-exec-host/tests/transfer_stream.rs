@@ -221,6 +221,60 @@ async fn import_rejects_wrong_root_and_escaping_entries_before_writing() {
 }
 
 #[tokio::test]
+async fn import_rejects_entry_boundaries_and_an_oversize_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let mut context = context();
+    context.limits.max_entry_bytes = 3;
+
+    let (accept, writer) = prepare_import(&context, request(&destination, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let error = writer.end_entry().await.unwrap_err();
+    assert_eq!(error.code.as_str(), "bad_request");
+    assert!(error.message.contains("ended without starting"));
+    assert!(!destination.exists());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+
+    let (accept, writer) = prepare_import(&context, request(&destination, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let error = writer.begin_entry(file(4)).await.unwrap_err();
+    assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
+    assert!(!destination.exists());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+
+    let (accept, writer) = prepare_import(&context, request(&destination, 2))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(3)).await.unwrap();
+    writer.write_data(b"ab".to_vec()).await.unwrap();
+    let error = writer
+        .begin_root(1, accept.root_plan[1].clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code.as_str(), "bad_request");
+    assert!(error.message.contains("root changed during an open entry"));
+    assert_eq!(partial(&error).bytes, 2);
+    assert!(partial(&error).committed_roots.is_empty());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert_eq!(std::fs::read(destination.join("root-0")).unwrap(), b"ab");
+    assert!(!destination.join("root-1").exists());
+}
+
+#[tokio::test]
 async fn malformed_compressed_pieces_never_publish_unfinished_bytes() {
     let frame = zstd::bulk::compress(b"data", 3).unwrap();
     let temp = tempfile::tempdir().unwrap();

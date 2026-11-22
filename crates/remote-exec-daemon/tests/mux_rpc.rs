@@ -438,6 +438,11 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
             "bad_request",
             "exceeds its declared input length",
         ),
+        (
+            remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"\xff").unwrap(),
+            "file_write_failed",
+            "unable to encode updated text",
+        ),
         (truncated, "file_write_failed", "truncated"),
     ] {
         let mut stream = mux
