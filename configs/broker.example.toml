@@ -14,6 +14,13 @@
 #broker_id = "00000000-0000-4000-8000-000000000000"
 #state_dir = "/var/lib/remote-exec/broker-state"
 
+# --- Optional broker management ---
+# Enables authenticated status and exec-session management. Keep the config
+# file readable only by the broker operator. The CLI uses this password with
+# --broker-config; HTTP admin requests use REMOTE_EXEC_ADMIN_PASSWORD.
+#[admin]
+#password = "replace-with-a-secret"
+
 # --- MCP result format ---
 # This example enables text-only results for clients without structuredContent
 # support; disable_structured_content defaults to false. prepend_tool_names

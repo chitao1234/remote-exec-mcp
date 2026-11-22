@@ -125,6 +125,14 @@ pub(crate) struct SessionReservation {
     pending: Option<Arc<AtomicUsize>>,
     capacity_changed: Arc<Notify>,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopRequestStatus {
+    Accepted,
+    AlreadyStopping,
+    AlreadyFinished,
+}
+
 impl SessionReservation {
     pub(crate) fn commit(mut self) {
         self.release();
@@ -244,6 +252,15 @@ impl SessionStore {
             .unwrap_or_else(|p| p.into_inner())
             .sessions
             .len()
+    }
+    pub(crate) fn records(&self) -> Vec<SessionRecord> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .values()
+            .cloned()
+            .collect()
     }
     pub fn pending_count(&self) -> usize {
         self.pending.load(Ordering::Acquire)
@@ -387,6 +404,22 @@ impl SessionStore {
             }
             record.intent = Some(cause);
             Ok(((), true))
+        })
+        .await
+    }
+    pub(crate) async fn request_stop(&self, id: &str) -> anyhow::Result<StopRequestStatus> {
+        self.update_if_changed(|file| {
+            let Some(record) = file.sessions.get_mut(id) else {
+                anyhow::bail!("unknown session {id}");
+            };
+            if record.completion.is_some() {
+                return Ok((StopRequestStatus::AlreadyFinished, false));
+            }
+            if record.intent.is_some() {
+                return Ok((StopRequestStatus::AlreadyStopping, false));
+            }
+            record.intent = Some(ExecCloseCause::Stopped);
+            Ok((StopRequestStatus::Accepted, true))
         })
         .await
     }
@@ -765,6 +798,34 @@ mod tests {
             wall_time_ms: 12,
         })
     }
+
+    #[tokio::test]
+    async fn stop_request_is_authoritative_and_distinguishes_terminal_state() {
+        let (_dir, store, record) = store().await;
+        assert_eq!(
+            store.request_stop(&record.session_id).await.unwrap(),
+            StopRequestStatus::Accepted
+        );
+        assert_eq!(
+            store.snapshot(&record.session_id).unwrap().intent,
+            Some(ExecCloseCause::Stopped)
+        );
+        assert_eq!(
+            store.request_stop(&record.session_id).await.unwrap(),
+            StopRequestStatus::AlreadyStopping
+        );
+
+        store
+            .complete(&record.session_id, 0, completion())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.request_stop(&record.session_id).await.unwrap(),
+            StopRequestStatus::AlreadyFinished
+        );
+        assert!(store.request_stop("missing").await.is_err());
+    }
+
     async fn flush(store: &SessionStore) {
         let _writer = store.persistence.lock().await;
         let snapshot = store.inner.lock().unwrap().clone();

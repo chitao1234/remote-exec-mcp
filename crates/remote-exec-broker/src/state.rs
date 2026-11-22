@@ -28,6 +28,8 @@ pub(crate) enum LocalEndpoint {
 }
 
 pub(crate) struct BrokerStateInit {
+    pub(crate) broker_id: String,
+    pub(crate) admin_password: Option<String>,
     pub(crate) enable_transfer_compression: bool,
     pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
     pub(crate) connection_rotate_after: Option<Duration>,
@@ -45,6 +47,9 @@ pub(crate) struct BrokerStateInit {
 
 #[derive(Clone)]
 pub struct BrokerState {
+    pub(crate) broker_id: String,
+    admin_password: Option<std::sync::Arc<str>>,
+    started_at: std::time::Instant,
     pub(crate) enable_transfer_compression: bool,
     pub(crate) exec_transcripts: Option<crate::exec_transcripts::ExecTranscripts>,
     pub(crate) connection_rotate_after: Option<Duration>,
@@ -118,6 +123,9 @@ impl BrokerState {
     pub(crate) fn new(init: BrokerStateInit) -> Self {
         let owned_work = Arc::new(StdMutex::new(Some(tokio::task::JoinSet::new())));
         let state = Self {
+            broker_id: init.broker_id,
+            admin_password: init.admin_password.map(std::sync::Arc::from),
+            started_at: std::time::Instant::now(),
             enable_transfer_compression: init.enable_transfer_compression,
             exec_transcripts: init.exec_transcripts,
             connection_rotate_after: init.connection_rotate_after,
@@ -346,6 +354,76 @@ impl BrokerState {
             });
         }
         snapshots
+    }
+
+    pub(crate) fn admin_password_matches(&self, password: &str) -> bool {
+        self.admin_password
+            .as_deref()
+            .is_some_and(|expected| expected.as_bytes() == password.as_bytes())
+    }
+
+    pub(crate) fn admin_enabled(&self) -> bool {
+        self.admin_password.is_some()
+    }
+
+    pub(crate) async fn admin_status(&self) -> crate::admin::AdminStatus {
+        let targets = self.target_status_snapshots().await;
+        crate::admin::AdminStatus {
+            broker_id: self.broker_id.clone(),
+            version: env!("REMOTE_EXEC_BUILD_VERSION").to_string(),
+            uptime_seconds: self.started_at.elapsed().as_secs(),
+            configured_targets: targets.len(),
+            connected_targets: targets.iter().filter(|target| target.healthy).count(),
+            sessions: self.sessions.len().await,
+            forwards: self
+                .port_forwards
+                .list(&crate::port_forward::PortForwardFilter {
+                    listen_side: None,
+                    connect_side: None,
+                    forward_ids: Vec::new(),
+                })
+                .await
+                .len(),
+        }
+    }
+
+    pub(crate) fn admin_sessions(&self, target: Option<&str>) -> Vec<crate::admin::AdminSession> {
+        let mut records = self
+            .sessions
+            .records()
+            .into_iter()
+            .filter(|record| target.is_none_or(|target| record.target == target))
+            .collect::<Vec<_>>();
+        records.sort_by_key(|record| std::cmp::Reverse(record.last_used_order));
+        records.iter().map(admin_session).collect()
+    }
+
+    pub(crate) fn admin_session(&self, session_id: &str) -> Option<crate::admin::AdminSession> {
+        self.sessions
+            .snapshot(session_id)
+            .map(|record| admin_session(&record))
+    }
+
+    pub(crate) async fn admin_stop_session(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::admin::AdminStopResult> {
+        let status = self.sessions.request_stop(session_id).await?;
+        let status = match status {
+            crate::session_store::StopRequestStatus::Accepted => {
+                crate::admin::AdminStopStatus::Accepted
+            }
+            crate::session_store::StopRequestStatus::AlreadyStopping => {
+                crate::admin::AdminStopStatus::AlreadyStopping
+            }
+            crate::session_store::StopRequestStatus::AlreadyFinished => {
+                crate::admin::AdminStopStatus::AlreadyFinished
+            }
+        };
+        Ok(crate::admin::AdminStopResult {
+            session_id: session_id.to_string(),
+            status,
+        })
     }
 
     pub(crate) fn connection_watchers(
@@ -1226,6 +1304,41 @@ impl BrokerState {
             info.daemon_id.clone(),
             info.daemon_instance_id.clone(),
         ))
+    }
+}
+
+fn admin_session(record: &crate::session_store::SessionRecord) -> crate::admin::AdminSession {
+    use remote_exec_proto::wire_contract::{BrokerCompletion, ProcessExit, SourceOutcome};
+
+    let (state, exit_code) = if let Some(completion) = &record.completion {
+        match completion {
+            BrokerCompletion::SourceLost(_) => (crate::admin::AdminSessionState::Lost, None),
+            BrokerCompletion::Captured(terminal) => match &terminal.outcome {
+                SourceOutcome::Exited(exit) => (
+                    crate::admin::AdminSessionState::Exited,
+                    Some(match exit {
+                        ProcessExit::Code(code) => *code,
+                        ProcessExit::Signal(signal) => 128 + *signal,
+                    }),
+                ),
+                SourceOutcome::CaptureFailed(_) => (crate::admin::AdminSessionState::Lost, None),
+            },
+        }
+    } else if record.intent.is_some() {
+        (crate::admin::AdminSessionState::Stopping, None)
+    } else {
+        (crate::admin::AdminSessionState::ActiveOrUnconfirmed, None)
+    };
+
+    crate::admin::AdminSession {
+        session_id: record.session_id.clone(),
+        target: record.target.clone(),
+        daemon_id: record.daemon_id.clone(),
+        state,
+        captured_through: record.captured_through,
+        delivered_through: record.delivery.through_offset(),
+        exit_code,
+        close_cause: record.intent,
     }
 }
 

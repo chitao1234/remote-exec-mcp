@@ -37,12 +37,65 @@ pub async fn run_until(
         "starting broker"
     );
     let state = build_state(config).await?;
+    let admin_listener = if state.admin_enabled() {
+        Some(crate::admin_ipc::bind(&state.broker_id).await?)
+    } else {
+        None
+    };
     let maintenance = TargetMaintenanceTask::spawn(&state);
+    let admin_cancel = CancellationToken::new();
+    let mut admin_task = admin_listener.map(|listener| {
+        let state = state.clone();
+        let cancel = admin_cancel.clone();
+        tokio::spawn(
+            async move { crate::mcp_server::serve_local_admin(state, listener, cancel).await },
+        )
+    });
     tracing::info!(
         configured_targets = state.configured_target_count(),
         "broker ready"
     );
-    let serve_result = crate::mcp_server::serve(state.clone(), &mcp, shutdown).await;
+    let (serve_result, mut admin_result) = if let Some(task) = admin_task.as_mut() {
+        tokio::select! {
+            result = crate::mcp_server::serve(
+                state.clone(),
+                &mcp,
+                async {
+                    tokio::select! {
+                        _ = shutdown => {},
+                        _ = admin_cancel.cancelled() => {},
+                    }
+                },
+            ) => (result, None),
+            result = task => {
+                admin_cancel.cancel();
+                let error = match result {
+                    Ok(Ok(())) => anyhow::anyhow!("local admin endpoint stopped unexpectedly"),
+                    Ok(Err(error)) => error.context("local admin endpoint failed"),
+                    Err(error) => anyhow::Error::new(error).context("local admin endpoint task failed"),
+                };
+                (Err(error), Some(Ok(())))
+            }
+        }
+    } else {
+        (
+            crate::mcp_server::serve(state.clone(), &mcp, shutdown).await,
+            None,
+        )
+    };
+    admin_cancel.cancel();
+    if admin_result.is_none() {
+        admin_result = if let Some(task) = admin_task.take() {
+            Some(match task.await {
+                Ok(result) => result,
+                Err(error) => {
+                    Err(anyhow::Error::new(error).context("joining local admin endpoint"))
+                }
+            })
+        } else {
+            Some(Ok(()))
+        };
+    }
     let maintenance_result = maintenance.shutdown().await;
     state.shutdown_connections().await;
 
@@ -56,6 +109,7 @@ pub async fn run_until(
     }
 
     serve_result?;
+    admin_result.expect("admin endpoint result was collected")?;
     maintenance_result
 }
 
@@ -117,6 +171,8 @@ pub async fn build_state(config: config::ValidatedBrokerConfig) -> anyhow::Resul
     }
 
     let state = BrokerState::new(BrokerStateInit {
+        broker_id: config.broker_id.clone(),
+        admin_password: config.admin.as_ref().map(|admin| admin.password.clone()),
         enable_transfer_compression: config.enable_transfer_compression,
         exec_transcripts: Some(exec_transcripts),
         local_endpoint: match &config.local {
@@ -481,6 +537,7 @@ mod tests {
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
+                admin: None,
                 port_forward_limits: Default::default(),
                 max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 reverse: None,
@@ -539,6 +596,7 @@ mod tests {
                 disable_structured_content: false,
                 prepend_tool_names: true,
                 tools: Default::default(),
+                admin: None,
                 port_forward_limits: Default::default(),
                 max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 reverse: None,

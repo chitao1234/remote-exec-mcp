@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::net::SocketAddr;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -61,6 +62,22 @@ pub struct BrokerConfig {
     pub liveness: LivenessConfig,
     #[serde(default)]
     pub reverse: Option<ReverseListenerConfig>,
+    #[serde(default)]
+    pub admin: Option<AdminConfig>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct AdminConfig {
+    pub password: String,
+}
+
+impl fmt::Debug for AdminConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AdminConfig")
+            .field("password", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Only the broker derives an omitted archive root from its state directory.
@@ -594,6 +611,12 @@ impl BrokerConfig {
             local.transfer_limits.validate()?;
         }
         self.tools.validate()?;
+        if let Some(admin) = &self.admin {
+            anyhow::ensure!(
+                !admin.password.is_empty(),
+                "admin.password must not be empty"
+            );
+        }
         self.liveness.validate()?;
         let mut seen_daemon_ids = std::collections::BTreeMap::new();
         for (name, target) in &self.targets {

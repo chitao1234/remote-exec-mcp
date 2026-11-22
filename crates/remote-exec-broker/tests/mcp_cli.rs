@@ -1,6 +1,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use remote_exec_proto::public::ExecCommandInput;
 use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -12,6 +13,7 @@ async fn run_cli(args: &[&str]) -> std::process::Output {
     tokio::task::spawn_blocking(move || {
         std::process::Command::new(env!("CARGO_BIN_EXE_remote-exec"))
             .args(&args)
+            .env_remove(remote_exec_broker::admin::PASSWORD_ENV)
             .output()
     })
     .await
@@ -122,6 +124,87 @@ async fn remote_exec_cli_lists_targets_from_broker_config() {
         response["structured_content"]["targets"][0]["name"],
         DEFAULT_TEST_TARGET
     );
+}
+
+#[tokio::test]
+async fn remote_exec_cli_admin_uses_running_stdio_broker_endpoint() {
+    let fixture = support::spawners::spawn_broker_config_with_stub_daemon().await;
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&fixture.config_path)
+        .unwrap();
+    use std::io::Write;
+    writeln!(config, "\n[admin]\npassword = \"admin-secret\"").unwrap();
+
+    let log_path = fixture._tempdir.path().join("broker.log");
+    let mut broker =
+        support::broker_process::BrokerProcess::spawn(&fixture.config_path, &log_path).await;
+
+    let started = broker
+        .call_tool(
+            "exec_command",
+            &ExecCommandInput {
+                target: DEFAULT_TEST_TARGET.to_string(),
+                cmd: "sleep 30".to_string(),
+                workdir: None,
+                shell: None,
+                tty: true,
+                yield_time_ms: Some(10),
+                max_output_tokens: Some(200),
+                login: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!started.is_error, "{}", started.text_output());
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .expect("exec session id")
+        .to_owned();
+
+    let status = run_cli(&[
+        "--broker-config",
+        fixture.config_path.to_str().unwrap(),
+        "--json",
+        "admin",
+        "status",
+    ])
+    .await;
+    assert_exit_code(&status, 0);
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["result"], "status");
+    assert_eq!(status["value"]["configured_targets"], 2);
+
+    let sessions = run_cli(&[
+        "--broker-config",
+        fixture.config_path.to_str().unwrap(),
+        "--json",
+        "admin",
+        "sessions",
+        "list",
+    ])
+    .await;
+    assert_exit_code(&sessions, 0);
+    let sessions: serde_json::Value = serde_json::from_slice(&sessions.stdout).unwrap();
+    assert_eq!(sessions["result"], "sessions");
+    assert_eq!(sessions["value"][0]["session_id"], session_id);
+
+    let stopped = run_cli(&[
+        "--broker-config",
+        fixture.config_path.to_str().unwrap(),
+        "--json",
+        "admin",
+        "sessions",
+        "stop",
+        &session_id,
+    ])
+    .await;
+    assert_exit_code(&stopped, 0);
+    let stopped: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
+    assert_eq!(stopped["result"], "stop");
+    assert_eq!(stopped["value"]["status"], "accepted");
+
+    broker.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -358,13 +441,12 @@ async fn remote_exec_cli_help_describes_connection_modes() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(
-        stdout.contains(
-            "Connect to a remote-exec broker over an in-process config or streamable HTTP"
-        )
-    );
-    assert!(stdout.contains("Load a broker config and call broker tools in-process"));
+    assert!(stdout.contains(
+        "Connect to a remote-exec broker over a config or streamable HTTP to call execution tools or manage broker sessions"
+    ));
+    assert!(stdout.contains("Call tools in-process or manage a running broker"));
     assert!(stdout.contains("Connect to a running broker over streamable HTTP"));
+    assert!(stdout.contains("REMOTE_EXEC_ADMIN_PASSWORD"));
 }
 
 #[tokio::test]

@@ -692,6 +692,22 @@ sse_retry_ms = 1000
     }
 }
 
+#[test]
+fn admin_password_must_be_nonempty_and_is_redacted_from_debug() {
+    let config: BrokerConfig =
+        serde_json::from_value(serde_json::json!({"admin": {"password": "admin-secret"}})).unwrap();
+    assert!(!format!("{config:?}").contains("admin-secret"));
+
+    let empty: BrokerConfig =
+        serde_json::from_value(serde_json::json!({"admin": {"password": ""}})).unwrap();
+    let error = empty.into_validated().unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("admin.password must not be empty")
+    );
+}
+
 #[tokio::test]
 async fn load_rejects_streamable_http_path_without_leading_slash() {
     let dir = tempfile::tempdir().unwrap();

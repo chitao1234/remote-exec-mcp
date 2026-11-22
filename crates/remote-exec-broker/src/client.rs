@@ -6,7 +6,8 @@ use anyhow::Context;
 use rmcp::{
     ClientHandler, RoleClient, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResult, ClientInfo, ContentBlock, PaginatedRequestParams,
+        CallToolRequestParams, CallToolResult, ClientInfo, ClientRequest, ContentBlock,
+        CustomRequest, CustomResult, PaginatedRequestParams, ServerResult,
     },
     service::RunningService,
     transport::StreamableHttpClientTransport,
@@ -61,11 +62,52 @@ impl RemoteExecClient {
                 ClientTransport::Direct(connect_direct(&config_path).await?)
             }
             Connection::StreamableHttp { url } => {
-                ClientTransport::Mcp(connect_streamable_http(&url).await?)
+                ClientTransport::Mcp(connect_streamable_http(&url, None).await?)
             }
         };
 
         Ok(Self { transport })
+    }
+
+    pub async fn admin(
+        connection: Connection,
+        password: Option<&str>,
+        command: crate::admin::AdminCommand,
+    ) -> anyhow::Result<crate::admin::AdminResponse> {
+        match connection {
+            Connection::Config { config_path } => {
+                let config = crate::config::BrokerConfig::load(config_path)
+                    .await?
+                    .into_inner();
+                let configured_password =
+                    config.admin.as_ref().map(|admin| admin.password.as_str());
+                let password = password.or(configured_password).context(
+                    "admin access requires [admin].password or REMOTE_EXEC_ADMIN_PASSWORD",
+                )?;
+                crate::admin_ipc::call_local(&config.broker_id, password, command).await
+            }
+            Connection::StreamableHttp { url } => {
+                let password = password
+                    .context("HTTP admin access requires REMOTE_EXEC_ADMIN_PASSWORD to be set")?;
+                let mut client = connect_streamable_http(&url, Some(password)).await?;
+                let params = crate::admin::AdminRequest {
+                    command,
+                    password: None,
+                };
+                let request = ClientRequest::CustomRequest(CustomRequest::new(
+                    crate::admin::CUSTOM_METHOD,
+                    Some(serde_json::to_value(params)?),
+                ));
+                let result = client.service.send_request(request).await?;
+                client.service.close().await?;
+                match result {
+                    ServerResult::CustomResult(CustomResult(value)) => {
+                        Ok(serde_json::from_value(value)?)
+                    }
+                    _ => anyhow::bail!("broker returned an unexpected admin response"),
+                }
+            }
+        }
     }
 
     pub fn ensure_tool_available(&self, name: &str) -> anyhow::Result<()> {
@@ -254,16 +296,20 @@ async fn connect_direct(config_path: &Path) -> anyhow::Result<DirectBrokerClient
     Ok(DirectBrokerClient { state })
 }
 
-async fn connect_streamable_http(url: &str) -> anyhow::Result<McpBrokerClient> {
+async fn connect_streamable_http(
+    url: &str,
+    admin_password: Option<&str>,
+) -> anyhow::Result<McpBrokerClient> {
     crate::broker_tls::ensure_broker_url_supported(url)?;
     crate::install_crypto_provider()?;
     let client = reqwest::Client::builder()
         .build()
         .context("building streamable HTTP reqwest client")?;
-    let transport = StreamableHttpClientTransport::with_client(
-        client,
-        StreamableHttpClientTransportConfig::with_uri(url.to_string()),
-    );
+    let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.to_string());
+    if let Some(password) = admin_password {
+        transport_config = transport_config.auth_header(password.to_string());
+    }
+    let transport = StreamableHttpClientTransport::with_client(client, transport_config);
     let service = RemoteExecClientHandler
         .serve(transport)
         .await

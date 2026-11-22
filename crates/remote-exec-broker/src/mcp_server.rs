@@ -3,7 +3,11 @@ use axum::Router;
 use rmcp::{
     ServerHandler, ServiceExt,
     handler::server::{router::tool::ToolRoute, router::tool::ToolRouter, tool::ToolCallContext},
-    model::{CallToolResult, ContentBlock, ServerCapabilities, ServerInfo},
+    model::{
+        CallToolResult, ContentBlock, CustomRequest, CustomResult, ErrorCode, ServerCapabilities,
+        ServerInfo,
+    },
+    service::RequestContext as McpRequestContext,
     tool_handler,
     transport::{StreamableHttpServerConfig, StreamableHttpService},
 };
@@ -159,10 +163,11 @@ fn format_correlated_error(
 pub struct BrokerServer {
     state: crate::BrokerState,
     tool_router: ToolRouter<Self>,
+    admin_only: bool,
 }
 
 impl BrokerServer {
-    pub fn new(state: crate::BrokerState) -> Self {
+    pub(crate) fn new(state: crate::BrokerState) -> Self {
         let mut tool_router = Self::tool_router(state.prepend_tool_names);
         for tool in BrokerTool::ALL {
             if !tool.enabled_by_config(&state.tools) {
@@ -170,7 +175,19 @@ impl BrokerServer {
             }
         }
 
-        Self { state, tool_router }
+        Self {
+            state,
+            tool_router,
+            admin_only: false,
+        }
+    }
+
+    pub(crate) fn new_admin(state: crate::BrokerState) -> Self {
+        Self {
+            state,
+            tool_router: ToolRouter::new(),
+            admin_only: true,
+        }
     }
 
     fn tool_router(prepend_tool_names: bool) -> ToolRouter<Self> {
@@ -269,8 +286,99 @@ pub(crate) async fn finish_scoped_tool_call_named(
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for BrokerServer {
     fn get_info(&self) -> ServerInfo {
-        ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
-            .with_instructions("Remote exec MCP broker")
+        let capabilities = if self.admin_only {
+            ServerCapabilities::builder().build()
+        } else {
+            ServerCapabilities::builder().enable_tools().build()
+        };
+        ServerInfo::new(capabilities).with_instructions("Remote exec MCP broker")
+    }
+
+    async fn on_custom_request(
+        &self,
+        request: CustomRequest,
+        context: McpRequestContext<rmcp::RoleServer>,
+    ) -> Result<CustomResult, rmcp::model::ErrorData> {
+        if request.method != crate::admin::CUSTOM_METHOD {
+            return Err(rmcp::model::ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                request.method,
+                None,
+            ));
+        }
+        let params = request
+            .params_as::<crate::admin::AdminRequest>()
+            .map_err(|_| {
+                rmcp::model::ErrorData::new(
+                    ErrorCode::INVALID_PARAMS,
+                    "invalid admin request",
+                    None,
+                )
+            })?
+            .ok_or_else(|| {
+                rmcp::model::ErrorData::new(
+                    ErrorCode::INVALID_PARAMS,
+                    "admin request parameters are required",
+                    None,
+                )
+            })?;
+        let password = match context.extensions.get::<axum::http::request::Parts>() {
+            Some(parts) => parts
+                .headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.strip_prefix("Bearer ")),
+            None => params.password.as_deref(),
+        };
+        if !password.is_some_and(|password| self.state.admin_password_matches(password)) {
+            return Err(rmcp::model::ErrorData::new(
+                ErrorCode(-32001),
+                "admin authentication failed",
+                None,
+            ));
+        }
+        let result = match params.command {
+            crate::admin::AdminCommand::Status => {
+                crate::admin::AdminResponse::Status(self.state.admin_status().await)
+            }
+            crate::admin::AdminCommand::SessionsList { target } => {
+                crate::admin::AdminResponse::Sessions(self.state.admin_sessions(target.as_deref()))
+            }
+            crate::admin::AdminCommand::SessionsShow { session_id } => {
+                crate::admin::AdminResponse::Session(
+                    self.state.admin_session(&session_id).ok_or_else(|| {
+                        rmcp::model::ErrorData::new(
+                            ErrorCode::INVALID_PARAMS,
+                            "unknown exec session",
+                            None,
+                        )
+                    })?,
+                )
+            }
+            crate::admin::AdminCommand::SessionsStop { session_id } => {
+                crate::admin::AdminResponse::Stop(
+                    self.state
+                        .admin_stop_session(&session_id)
+                        .await
+                        .map_err(|error| {
+                            rmcp::model::ErrorData::new(
+                                ErrorCode::INVALID_PARAMS,
+                                format!("stopping exec session failed: {error:#}"),
+                                None,
+                            )
+                        })?,
+                )
+            }
+        };
+        serde_json::to_value(result)
+            .map(CustomResult)
+            .map_err(|error| {
+                rmcp::model::ErrorData::new(
+                    ErrorCode::INTERNAL_ERROR,
+                    format!("encoding admin response failed: {error}"),
+                    None,
+                )
+            })
     }
 }
 
@@ -278,6 +386,7 @@ impl ServerHandler for BrokerServer {
 mod tool_router_contract_tests {
     use super::BrokerServer;
     use crate::tools::registry::BrokerTool;
+    use rmcp::ServerHandler;
 
     #[test]
     fn tool_router_matches_registry_names() {
@@ -322,6 +431,8 @@ mod tool_router_contract_tests {
         .await
         .unwrap();
         let state = crate::BrokerState::new(crate::state::BrokerStateInit {
+            broker_id: "test-broker".into(),
+            admin_password: None,
             enable_transfer_compression: true,
             exec_transcripts: None,
             local_endpoint: crate::state::LocalEndpoint::None,
@@ -338,7 +449,7 @@ mod tool_router_contract_tests {
             targets: Default::default(),
             reverse_transport: None,
         });
-        let router = BrokerServer::new(state).tool_router;
+        let router = BrokerServer::new(state.clone()).tool_router;
         let names: std::collections::BTreeSet<_> = router
             .list_all()
             .into_iter()
@@ -348,6 +459,10 @@ mod tool_router_contract_tests {
         assert!(!names.contains("remote_read"));
         assert!(!names.contains("remote_write"));
         assert!(!names.contains("remote_edit"));
+
+        let admin_server = BrokerServer::new_admin(state);
+        assert!(admin_server.tool_router.list_all().is_empty());
+        assert!(admin_server.get_info().capabilities.tools.is_none());
     }
 }
 
@@ -464,6 +579,14 @@ pub async fn serve(
             Ok(())
         }
     }
+}
+
+pub(crate) async fn serve_local_admin(
+    state: crate::BrokerState,
+    listener: crate::admin_ipc::LocalAdminListener,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
+    crate::admin_ipc::serve(listener, state, cancel).await
 }
 
 #[cfg(test)]

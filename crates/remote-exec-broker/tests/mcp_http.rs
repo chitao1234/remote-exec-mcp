@@ -1,7 +1,10 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use remote_exec_broker::{Connection, RemoteExecClient};
+use remote_exec_broker::{
+    Connection, RemoteExecClient,
+    admin::{AdminCommand, AdminResponse},
+};
 use remote_exec_proto::public::{ExecCommandInput, ListTargetsInput};
 use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 
@@ -73,5 +76,35 @@ async fn stateless_http_serves_tools_with_sse_intervals_disabled() {
             DEFAULT_TEST_TARGET
         );
     }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn broker_http_admin_requires_bearer_password() {
+    let fixture = support::spawners::spawn_streamable_http_broker_with_stub_daemon_and_mcp_config(
+        "stateful = false\n[admin]\npassword = \"admin-secret\"\n",
+    )
+    .await;
+    let connection = Connection::StreamableHttp {
+        url: fixture.url.clone(),
+    };
+
+    let denied = RemoteExecClient::admin(
+        connection.clone(),
+        Some("wrong-secret"),
+        AdminCommand::Status,
+    )
+    .await;
+    assert!(denied.is_err(), "incorrect admin password was accepted");
+
+    let response = RemoteExecClient::admin(connection, Some("admin-secret"), AdminCommand::Status)
+        .await
+        .unwrap();
+    let AdminResponse::Status(status) = response else {
+        panic!("expected admin status response");
+    };
+    assert_eq!(status.configured_targets, 2);
+    assert_eq!(status.connected_targets, 2);
+
     fixture.shutdown().await;
 }

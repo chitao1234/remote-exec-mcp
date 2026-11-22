@@ -19,14 +19,19 @@ use serde::Serialize;
 
 const CLI_AFTER_HELP: &str = "\
 Connection modes:
-  --broker-config PATH   Load a broker config and call broker tools in-process.
+  --broker-config PATH   Call tools in-process or manage a running broker.
   --broker-url URL       Connect to a running broker over streamable HTTP.
+
+Admin authentication:
+  --broker-config reads [admin].password from the config file.
+  --broker-url reads REMOTE_EXEC_ADMIN_PASSWORD from the environment.
 
 Exit codes:
   0 success, 2 usage/input, 3 config, 4 connection/transport, 5 tool error.
 
 Examples:
   remote-exec --broker-config configs/broker.example.toml list-targets
+  remote-exec --broker-config configs/broker.example.toml admin sessions list
   remote-exec --broker-url http://127.0.0.1:8787/mcp exec builder-a \"uname -a\"
 ";
 
@@ -96,7 +101,7 @@ impl CliError {
 #[command(name = "remote-exec", version = env!("REMOTE_EXEC_BUILD_VERSION"))]
 #[command(
     about = "CLI client for a remote-exec-mcp broker",
-    long_about = "Connect to a remote-exec broker over an in-process config or streamable HTTP and call its public remote execution tools.",
+    long_about = "Connect to a remote-exec broker over a config or streamable HTTP to call execution tools or manage broker sessions.",
     after_help = CLI_AFTER_HELP
 )]
 struct Cli {
@@ -106,7 +111,7 @@ struct Cli {
     #[arg(
         long,
         default_value_t = false,
-        help = "Print the normalized tool response object as JSON."
+        help = "Print the response object as JSON."
     )]
     json: bool,
 
@@ -123,7 +128,7 @@ struct Cli {
 struct ConnectionArgs {
     #[arg(
         long,
-        help = "Load this broker config and call broker tools in-process."
+        help = "Call tools in-process or manage a running broker using this config."
     )]
     broker_config: Option<PathBuf>,
 
@@ -181,6 +186,41 @@ enum Command {
         about = "Open, list, or close broker-mediated TCP/UDP port forwards."
     )]
     ForwardPorts(ForwardPortsArgs),
+    #[command(about = "Inspect broker status and manage exec sessions.")]
+    Admin {
+        #[command(subcommand)]
+        command: AdminCommandArgs,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AdminCommandArgs {
+    #[command(about = "Show broker identity, uptime, and resource counts.")]
+    Status,
+    #[command(about = "Inspect or stop exec sessions.")]
+    Sessions {
+        #[command(subcommand)]
+        command: AdminSessionsCommandArgs,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum AdminSessionsCommandArgs {
+    #[command(about = "List retained exec session records.")]
+    List {
+        #[arg(long, help = "Filter by logical target name.")]
+        target: Option<String>,
+    },
+    #[command(about = "Show one exec session record.")]
+    Show {
+        #[arg(help = "Broker-visible exec session ID.")]
+        session_id: String,
+    },
+    #[command(about = "Stop a running exec session.")]
+    Stop {
+        #[arg(help = "Broker-visible exec session ID.")]
+        session_id: String,
+    },
 }
 
 #[derive(Args, Debug)]
@@ -565,14 +605,18 @@ async fn main() -> ExitCode {
 async fn try_main() -> CliResult<u8> {
     let cli = Cli::parse();
     let connection = cli.connection.resolve().map_err(CliError::usage)?;
-    let client = RemoteExecClient::connect(connection.clone())
-        .await
-        .map_err(|err| match connection {
-            Connection::Config { .. } => CliError::config(err),
-            Connection::StreamableHttp { .. } => CliError::connection(err),
-        })?;
-    let exit_code = run_command(&client, cli.command, cli.json).await?;
-    Ok(exit_code)
+    match cli.command {
+        Command::Admin { command } => run_admin(connection, command, cli.json).await,
+        command => {
+            let client = RemoteExecClient::connect(connection.clone())
+                .await
+                .map_err(|err| match connection {
+                    Connection::Config { .. } => CliError::config(err),
+                    Connection::StreamableHttp { .. } => CliError::connection(err),
+                })?;
+            run_command(&client, command, cli.json).await
+        }
+    }
 }
 
 async fn run_command(client: &RemoteExecClient, command: Command, json: bool) -> CliResult<u8> {
@@ -587,6 +631,112 @@ async fn run_command(client: &RemoteExecClient, command: Command, json: bool) ->
         Command::Edit(args) => run_edit(client, args, json).await,
         Command::TransferFiles(args) => run_transfer_files(client, args, json).await,
         Command::ForwardPorts(args) => run_forward_ports(client, args, json).await,
+        Command::Admin { .. } => unreachable!("admin commands are dispatched before MCP connect"),
+    }
+}
+
+async fn run_admin(connection: Connection, args: AdminCommandArgs, json: bool) -> CliResult<u8> {
+    use remote_exec_broker::admin::{AdminCommand, PASSWORD_ENV};
+
+    let command = match args {
+        AdminCommandArgs::Status => AdminCommand::Status,
+        AdminCommandArgs::Sessions { command } => match command {
+            AdminSessionsCommandArgs::List { target } => AdminCommand::SessionsList { target },
+            AdminSessionsCommandArgs::Show { session_id } => {
+                AdminCommand::SessionsShow { session_id }
+            }
+            AdminSessionsCommandArgs::Stop { session_id } => {
+                AdminCommand::SessionsStop { session_id }
+            }
+        },
+    };
+    let password = std::env::var(PASSWORD_ENV).ok();
+    let response = RemoteExecClient::admin(connection.clone(), password.as_deref(), command)
+        .await
+        .map_err(|error| match connection {
+            Connection::Config { .. } => CliError::config(error),
+            Connection::StreamableHttp { .. } => CliError::connection(error),
+        })?;
+    emit_admin_response(&response, json).map_err(CliError::usage)?;
+    Ok(EXIT_SUCCESS)
+}
+
+fn emit_admin_response(
+    response: &remote_exec_broker::admin::AdminResponse,
+    json: bool,
+) -> anyhow::Result<()> {
+    use remote_exec_broker::admin::AdminResponse;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(response)?);
+        return Ok(());
+    }
+
+    match response {
+        AdminResponse::Status(status) => {
+            println!("Broker {}", status.broker_id);
+            println!("Version: {}", status.version);
+            println!("Uptime: {} seconds", status.uptime_seconds);
+            println!(
+                "Targets: {} configured, {} connected",
+                status.configured_targets, status.connected_targets
+            );
+            println!("Exec sessions: {}", status.sessions);
+            println!("Port forwards: {}", status.forwards);
+        }
+        AdminResponse::Sessions(sessions) => {
+            println!("SESSION\tTARGET\tSTATE\tEXIT\tCAPTURED\tDELIVERED");
+            for session in sessions {
+                print_admin_session(session);
+            }
+        }
+        AdminResponse::Session(session) => print_admin_session_details(session),
+        AdminResponse::Stop(result) => {
+            println!("Session {}: {:?}", result.session_id, result.status);
+        }
+    }
+    Ok(())
+}
+
+fn print_admin_session(session: &remote_exec_broker::admin::AdminSession) {
+    let exit = session
+        .exit_code
+        .map_or_else(|| "-".to_string(), |code| code.to_string());
+    println!(
+        "{}\t{}\t{}\t{}\t{}\t{}",
+        session.session_id,
+        session.target,
+        admin_session_state_name(session.state),
+        exit,
+        session.captured_through,
+        session.delivered_through,
+    );
+}
+
+fn print_admin_session_details(session: &remote_exec_broker::admin::AdminSession) {
+    println!("Session {}", session.session_id);
+    println!("Target: {}", session.target);
+    println!("Daemon: {}", session.daemon_id);
+    println!("State: {}", admin_session_state_name(session.state));
+    println!("Captured through: {}", session.captured_through);
+    println!("Delivered through: {}", session.delivered_through);
+    println!(
+        "Exit code: {}",
+        session
+            .exit_code
+            .map_or_else(|| "-".to_string(), |code| code.to_string())
+    );
+    println!("Close cause: {:?}", session.close_cause);
+}
+
+fn admin_session_state_name(state: remote_exec_broker::admin::AdminSessionState) -> &'static str {
+    match state {
+        remote_exec_broker::admin::AdminSessionState::ActiveOrUnconfirmed => {
+            "active_or_unconfirmed"
+        }
+        remote_exec_broker::admin::AdminSessionState::Stopping => "stopping",
+        remote_exec_broker::admin::AdminSessionState::Exited => "exited",
+        remote_exec_broker::admin::AdminSessionState::Lost => "lost",
     }
 }
 
