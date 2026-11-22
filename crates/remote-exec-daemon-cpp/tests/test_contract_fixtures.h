@@ -133,6 +133,11 @@ inline test_fs::path contract_fixture_root() {
 }
 
 inline Json load_contract_fixture(const std::string& relative_path) {
+    if (test_fs::bundle_profile_enabled()) {
+        return Json::parse(
+            test_fs::read_file_bytes(test_fs::bundle_fixture("tests/contracts/" + relative_path))
+        );
+    }
     const test_fs::path root = contract_fixture_root();
     const test_fs::path native = root / relative_path;
     const test_fs::path file =

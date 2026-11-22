@@ -84,8 +84,8 @@ $(foreach test,$(HOST_POSIX_TESTS),$(eval HOST_$(test) := $(BUILD_DIR)/$(HOST_$(
 
 HOST_TEST_BINS := $(foreach test,$(HOST_POSIX_TESTS),$(HOST_$(test)))
 HOST_TEST_PHONY_TARGETS := $(foreach test,$(HOST_POSIX_TESTS),$(HOST_$(test)_TEST_TARGET))
-POSIX_TEST_BUNDLE_DIR ?= $(if $(TEST_BUNDLE_DIR),$(TEST_BUNDLE_DIR),$(BUILD_DIR)/test-bundles/posix-$(POSIX_TLS)$(POSIX_TLS_BUILD_TAG)$(TEXT_ENCODING_BUILD_TAG))
-POSIX_TEST_BUNDLE_RUNNER := $(POSIX_TEST_BUNDLE_DIR)/run-tests
+POSIX_TEST_BUNDLE_DIR ?= $(if $(TEST_BUNDLE_DIR),$(TEST_BUNDLE_DIR),$(if $(BUNDLE83),$(BUILD_DIR)/test-bundles/83p,$(BUILD_DIR)/test-bundles/posix-$(POSIX_TLS)$(POSIX_TLS_BUILD_TAG)$(TEXT_ENCODING_BUILD_TAG)))
+POSIX_TEST_BUNDLE_RUNNER := $(POSIX_TEST_BUNDLE_DIR)/$(if $(BUNDLE83),$(BUNDLE83_RUNNER),run-tests)
 POSIX_TEST_BUNDLE_MANIFEST := $(POSIX_TEST_BUNDLE_DIR)/tests.txt
 
 POSIX_OBJS := $(sort $(call cpp_objs,$(HOST_PROD_OBJ_DIR),$(POSIX_SRCS)))
@@ -155,6 +155,18 @@ $(HOST_TEST_OBJ_DIR)/%.o: $(MAKEFILE_DIR)%.cpp $(POSIX_CONFIG_HEADER) | $(BUILD_
 # newlines from a foreach whose body contains multiple separate eval calls.
 $(foreach test,$(HOST_POSIX_TESTS),$(eval $(call register_host_test,$(test))))
 
+ifeq ($(BUNDLE83),1)
+test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_RUNNER) $(BUNDLE83_MAP)
+	mkdir -p $(POSIX_TEST_BUNDLE_DIR)
+	cp $(POSIX_TARGET) $(POSIX_TEST_BUNDLE_DIR)/$(BUNDLE83_DAEMON)
+	cp $(POSIX_APPLY_PATCH_TARGET) $(POSIX_TEST_BUNDLE_DIR)/$(BUNDLE83_APPLY_PATCH)
+	$(foreach test,$(HOST_POSIX_TESTS),cp $(HOST_$(test)) $(POSIX_TEST_BUNDLE_DIR)/$(call bundle83_program,$(HOST_$(test)_BIN));)
+	sh $(BUNDLE83_STAGE_SCRIPT) $(BUNDLE83_MAP) $(POSIX_TEST_BUNDLE_DIR) $(BUNDLE83_FIXTURE_DIR) $(BUNDLE83_NAMES_FILE)
+	{ \
+		$(foreach test,$(HOST_POSIX_TESTS),printf '%s %s\n' '$(HOST_$(test)_NAME)' './$(call bundle83_program,$(HOST_$(test)_BIN)) $(HOST_$(test)_BUNDLE_ARGS)';) \
+	} > $(POSIX_TEST_BUNDLE_MANIFEST)
+	@echo "C++ POSIX test bundle: $(POSIX_TEST_BUNDLE_DIR)"
+else
 test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_RUNNER)
 	mkdir -p $(POSIX_TEST_BUNDLE_DIR)/config $(POSIX_TEST_BUNDLE_DIR)/tests/wire-fixtures
 	cp $(POSIX_TARGET) $(POSIX_APPLY_PATCH_TARGET) $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_DIR)/
@@ -168,6 +180,7 @@ test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_RUNNER)
 		printf '%s %s\n' 'apply-patch-cli' 'sh tests/test_apply_patch_cli.sh ./apply_patch'; \
 	} > $(POSIX_TEST_BUNDLE_MANIFEST)
 	@echo "C++ POSIX test bundle: $(POSIX_TEST_BUNDLE_DIR)"
+endif
 
 check-posix: $(HOST_TEST_PHONY_TARGETS) test-host-build-version test-host-apply-patch-cli test-bundle-posix
 	REMOTE_EXEC_LOG=$(TEST_LOG_LEVEL) $(POSIX_TEST_BUNDLE_RUNNER) --list >/dev/null

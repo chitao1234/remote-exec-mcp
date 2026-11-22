@@ -117,6 +117,17 @@ bool configure_test_logging() {
 #endif
 }
 
+bool configure_bundle_profile() {
+    std::ifstream probe("NAMES.TXT");
+    if (!probe)
+        return true;
+#ifdef _WIN32
+    return SetEnvironmentVariableA("REMOTE_EXEC_TEST_BUNDLE83", "1") != 0;
+#else
+    return setenv("REMOTE_EXEC_TEST_BUNDLE83", "1", 1) == 0;
+#endif
+}
+
 std::string trim_left(const std::string& value) {
     const std::string::size_type first = value.find_first_not_of(" \t\r");
     return first == std::string::npos ? std::string() : value.substr(first);
@@ -203,6 +214,10 @@ int main(int argc, char** argv) {
 
     if (!configure_test_logging()) {
         std::cerr << "run-tests: unable to configure test logging\n";
+        return 2;
+    }
+    if (!configure_bundle_profile()) {
+        std::cerr << "run-tests: unable to configure 8.3 bundle profile\n";
         return 2;
     }
 

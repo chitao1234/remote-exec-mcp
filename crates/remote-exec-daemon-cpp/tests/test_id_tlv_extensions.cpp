@@ -1,4 +1,3 @@
-#include <fstream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -7,6 +6,7 @@
 #include "core/id_tlv_extensions_json.h"
 #include "test_allocation.h"
 #include "test_assert.h"
+#include "test_filesystem.h"
 
 namespace {
 using namespace remote_exec::id_tlv;
@@ -19,8 +19,7 @@ std::vector<std::uint8_t> hex(const std::string& text) {
     return bytes;
 }
 void vectors(const std::string& path) {
-    std::ifstream input(path.c_str());
-    TEST_ASSERT(input);
+    std::istringstream input(test_fs::read_file_bytes(test_fs::bundle_fixture(path)));
     std::string line;
     while (std::getline(input, line)) {
         if (line.empty() || line[0] == '#')

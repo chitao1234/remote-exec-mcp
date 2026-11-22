@@ -18,6 +18,7 @@
 #include "platform/platform.h"
 #include "platform/socket.h"
 #include "test_assert.h"
+#include "test_filesystem.h"
 #include "test_socket.h"
 #include "tls/tls_connection_transport.h"
 
@@ -25,12 +26,12 @@ namespace tls_shared_test {
 
 inline DaemonConfig configuration() {
     DaemonConfig config;
-    config.tls_cert_pem = "tests/fixtures/tls/server.pem";
-    config.tls_key_pem = "tests/fixtures/tls/server.key";
-    config.tls_ca_pem = "tests/fixtures/tls/ca.pem";
-    config.reverse_tls_cert_pem = "tests/fixtures/tls/client.pem";
-    config.reverse_tls_key_pem = "tests/fixtures/tls/client.key";
-    config.reverse_tls_ca_pem = "tests/fixtures/tls/ca.pem";
+    config.tls_cert_pem = test_fs::bundle_fixture("tests/fixtures/tls/server.pem").string();
+    config.tls_key_pem = test_fs::bundle_fixture("tests/fixtures/tls/server.key").string();
+    config.tls_ca_pem = test_fs::bundle_fixture("tests/fixtures/tls/ca.pem").string();
+    config.reverse_tls_cert_pem = test_fs::bundle_fixture("tests/fixtures/tls/client.pem").string();
+    config.reverse_tls_key_pem = test_fs::bundle_fixture("tests/fixtures/tls/client.key").string();
+    config.reverse_tls_ca_pem = test_fs::bundle_fixture("tests/fixtures/tls/ca.pem").string();
     return config;
 }
 

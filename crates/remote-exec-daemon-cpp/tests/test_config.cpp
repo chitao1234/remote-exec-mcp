@@ -152,11 +152,18 @@ static void assert_default_config_values(const DaemonConfig& config) {
 }
 
 static void assert_bundled_example_loads(const fs::path& root, const fs::path& default_workdir) {
-    const fs::path fixtures = test_contract::contract_fixture_root().parent_path().parent_path();
-    fs::path example_path = fixtures / "config" / "daemon-cpp.example.ini";
-    if (!fs::exists(example_path))
-        example_path =
-            fixtures / "crates" / "remote-exec-daemon-cpp" / "config" / "daemon-cpp.example.ini";
+    fs::path example_path;
+    if (fs::bundle_profile_enabled()) {
+        example_path = fs::bundle_fixture("config/daemon-cpp.example.ini");
+    } else {
+        const fs::path fixtures =
+            test_contract::contract_fixture_root().parent_path().parent_path();
+        example_path = fixtures / "config" / "daemon-cpp.example.ini";
+        if (!fs::exists(example_path)) {
+            example_path = fixtures / "crates" / "remote-exec-daemon-cpp" / "config"
+                           / "daemon-cpp.example.ini";
+        }
+    }
     std::string example = fs::read_file_bytes(example_path);
     const std::string::size_type workdir = example.find("\ndefault_workdir = ");
     TEST_ASSERT(workdir != std::string::npos);

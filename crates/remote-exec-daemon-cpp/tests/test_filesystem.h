@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -429,6 +430,64 @@ inline std::string name_string(const std::string& logical) {
 
 inline std::string state_dir(const path& root) {
     return (root / "state").string();
+}
+
+inline bool bundle_profile_enabled() {
+    static const bool enabled = []() {
+        const char* configured = std::getenv("REMOTE_EXEC_TEST_BUNDLE83");
+        if (configured != NULL && configured[0] != '\0')
+            return true;
+        std::ifstream probe("NAMES.TXT");
+        return static_cast<bool>(probe);
+    }();
+    return enabled;
+}
+
+inline std::string normalize_fixture_key(std::string value) {
+    for (char& byte : value) {
+        if (byte == '\\')
+            byte = '/';
+    }
+    while (value.compare(0U, 2U, "./") == 0U)
+        value.erase(0U, 2U);
+    return value;
+}
+
+inline const std::map<std::string, std::string>& bundle_fixture_map() {
+    static const std::map<std::string, std::string> map = []() {
+        std::map<std::string, std::string> loaded;
+        std::ifstream input("NAMES.TXT");
+        if (!input)
+            throw std::runtime_error("unable to open bundle NAMES.TXT");
+        std::string line;
+        while (std::getline(input, line)) {
+            if (!line.empty() && line.back() == '\r')
+                line.erase(line.size() - 1U);
+            if (line.empty() || line[0] == '#')
+                continue;
+            const std::string::size_type separator = line.find('|');
+            if (separator == std::string::npos)
+                throw std::runtime_error("invalid bundle NAMES.TXT entry");
+            const std::string logical = normalize_fixture_key(line.substr(0U, separator));
+            const std::string physical = normalize_fixture_key(line.substr(separator + 1U));
+            if (logical.empty() || physical.empty() || loaded.count(logical) != 0U)
+                throw std::runtime_error("invalid bundle NAMES.TXT entry");
+            loaded[logical] = physical;
+        }
+        return loaded;
+    }();
+    return map;
+}
+
+inline path bundle_fixture(const std::string& logical) {
+    if (!bundle_profile_enabled())
+        return path::physical(logical);
+    const std::string key = normalize_fixture_key(logical);
+    const std::map<std::string, std::string>& map = bundle_fixture_map();
+    const std::map<std::string, std::string>::const_iterator found = map.find(key);
+    if (found == map.end())
+        throw std::runtime_error("fixture is missing from bundle NAMES.TXT: " + key);
+    return path::physical(found->second);
 }
 
 inline bool transcript_store_supported() {

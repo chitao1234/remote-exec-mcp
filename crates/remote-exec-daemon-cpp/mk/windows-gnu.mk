@@ -318,8 +318,8 @@ $(foreach test,$(WINDOWS_VARIANT_TEST_CASES),$(eval $(call define_windows_test_c
 WINDOWS_VARIANT_TEST_BINS := $(foreach test,$(WINDOWS_VARIANT_TEST_CASES),$(call windows_test_case_bin,$(test)))
 WINDOWS_VARIANT_TEST_PHONIES := $(foreach test,$(WINDOWS_VARIANT_TEST_CASES),$(call windows_test_case_phony,$(test)))
 WINDOWS_TEST_BUNDLE_RUNNER_SRC := $(MAKEFILE_DIR)tests/test_bundle_runner.cpp
-WINDOWS_TEST_BUNDLE_DIR ?= $(if $(TEST_BUNDLE_DIR),$(TEST_BUNDLE_DIR),$(BUILD_DIR)/test-bundles/windows-$(WINDOWS_VARIANT_BINARY_TAG))
-WINDOWS_TEST_BUNDLE_RUNNER := $(WINDOWS_TEST_BUNDLE_DIR)/run-tests.exe
+WINDOWS_TEST_BUNDLE_DIR ?= $(if $(TEST_BUNDLE_DIR),$(TEST_BUNDLE_DIR),$(if $(BUNDLE83),$(BUILD_DIR)/test-bundles/83w,$(BUILD_DIR)/test-bundles/windows-$(WINDOWS_VARIANT_BINARY_TAG)))
+WINDOWS_TEST_BUNDLE_RUNNER := $(WINDOWS_TEST_BUNDLE_DIR)/$(if $(BUNDLE83),$(BUNDLE83_RUNNER).exe,run-tests.exe)
 WINDOWS_TEST_BUNDLE_MANIFEST := $(WINDOWS_TEST_BUNDLE_DIR)/tests.txt
 WINDOWS_EXEC_PROBE_DIR := $(BUILD_DIR)/probes/$(WINDOWS_VARIANT_AXIS_TAG)
 WINDOWS_API_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31api.exe
@@ -412,6 +412,20 @@ $(WINDOWS_VARIANT_TEST_OBJ_DIR)/%.o: $(MAKEFILE_DIR)%.cpp | $(BUILD_VERSION_HEAD
 	mkdir -p $(dir $@)
 	$(WINDOWS_CXX) $(WINDOWS_VARIANT_TEST_CPPFLAGS) $(WINDOWS_TEST_CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
 
+ifeq ($(BUNDLE83),1)
+test-bundle-windows: all-windows $(WINDOWS_VARIANT_TEST_BINS) $(WINDOWS_TEST_BUNDLE_RUNNER) $(BUNDLE83_MAP)
+	mkdir -p $(WINDOWS_TEST_BUNDLE_DIR)
+	cp $(WINDOWS_VARIANT_TARGET) $(WINDOWS_TEST_BUNDLE_DIR)/$(BUNDLE83_DAEMON).exe
+	cp $(WINDOWS_VARIANT_APPLY_PATCH_TARGET) $(WINDOWS_TEST_BUNDLE_DIR)/$(BUNDLE83_APPLY_PATCH).exe
+	$(if $(strip $(WINDOWS_VARIANT_RUNTIME_ARTIFACTS)),cp $(WINDOWS_VARIANT_RUNTIME_ARTIFACTS) $(WINDOWS_TEST_BUNDLE_DIR)/;)
+	$(foreach test,$(WINDOWS_VARIANT_TEST_CASES),cp $(call windows_test_case_bin,$(test)) $(WINDOWS_TEST_BUNDLE_DIR)/$(call bundle83_program,$(WINDOWS_TEST_CASE_$(test)_BASE)).exe;)
+	rm -f $(WINDOWS_TEST_BUNDLE_RUNNER).link-config
+	sh $(BUNDLE83_STAGE_SCRIPT) $(BUNDLE83_MAP) $(WINDOWS_TEST_BUNDLE_DIR) $(BUNDLE83_FIXTURE_DIR) $(BUNDLE83_NAMES_FILE)
+	{ \
+		$(foreach test,$(WINDOWS_VARIANT_TEST_CASES),printf '%s %s\n' '$(WINDOWS_TEST_CASE_$(test)_NAME)' '$(call bundle83_program,$(WINDOWS_TEST_CASE_$(test)_BASE)).exe $(HOST_$(test)_BUNDLE_ARGS)';) \
+	} > $(WINDOWS_TEST_BUNDLE_MANIFEST)
+	@echo "C++ Windows test bundle: $(WINDOWS_TEST_BUNDLE_DIR)"
+else
 test-bundle-windows: all-windows $(WINDOWS_VARIANT_TEST_BINS) $(WINDOWS_TEST_BUNDLE_RUNNER)
 	mkdir -p $(WINDOWS_TEST_BUNDLE_DIR)/config $(WINDOWS_TEST_BUNDLE_DIR)/tests/wire-fixtures
 	cp $(WINDOWS_VARIANT_TARGET) $(WINDOWS_TEST_BUNDLE_DIR)/remote-exec-daemon-cpp.exe
@@ -426,6 +440,7 @@ test-bundle-windows: all-windows $(WINDOWS_VARIANT_TEST_BINS) $(WINDOWS_TEST_BUN
 		$(foreach test,$(WINDOWS_VARIANT_TEST_CASES),printf '%s %s\n' '$(WINDOWS_TEST_CASE_$(test)_NAME)' '$(WINDOWS_TEST_CASE_$(test)_BASE).exe $(HOST_$(test)_BUNDLE_ARGS)';) \
 	} > $(WINDOWS_TEST_BUNDLE_MANIFEST)
 	@echo "C++ Windows test bundle: $(WINDOWS_TEST_BUNDLE_DIR)"
+endif
 
 test-windows: $(WINDOWS_VARIANT_TEST_BINS)
 	$(run_windows_variant_tests)

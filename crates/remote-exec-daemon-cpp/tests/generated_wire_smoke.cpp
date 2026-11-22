@@ -1,7 +1,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <limits>
 #include <sstream>
 #include <string>
@@ -14,6 +13,7 @@
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
 #include "test_allocation.h"
+#include "test_filesystem.h"
 #include "test_message_traits.h"
 #include "test_wire_fixture.h"
 
@@ -62,11 +62,7 @@ bool check_closed_union_moves_large_payloads() {
 }
 
 Json read_json(const std::string& path) {
-    std::ifstream input(path.c_str());
-    if (!input) {
-        std::fprintf(stderr, "cannot open %s\n", path.c_str());
-        return Json();
-    }
+    std::istringstream input(test_fs::read_file_bytes(test_fs::bundle_fixture(path)));
     Json parsed = Json::parse(input, nullptr, false);
     if (parsed.is_discarded()) {
         std::fprintf(stderr, "%s is not valid json\n", path.c_str());
@@ -105,9 +101,7 @@ bool hex_decode(const std::string& text, std::vector<std::uint8_t>* out) {
 }
 
 bool check_id_tlv_vectors(const std::string& path) {
-    std::ifstream input(path.c_str());
-    if (!input)
-        return false;
+    std::istringstream input(test_fs::read_file_bytes(test_fs::bundle_fixture(path)));
     std::string line;
     while (std::getline(input, line)) {
         std::istringstream fields(line);
@@ -157,7 +151,9 @@ bool check_id_tlv_vectors(const std::string& path) {
 }
 
 bool check_stdin_start_vectors(const std::string& dir) {
-    std::ifstream input((dir + "/stdin_start_vectors.txt").c_str());
+    std::istringstream input(
+        test_fs::read_file_bytes(test_fs::bundle_fixture(dir + "/stdin_start_vectors.txt"))
+    );
     if (!input)
         return false;
     std::string line;
@@ -189,7 +185,9 @@ bool check_stdin_start_vectors(const std::string& dir) {
 
 bool check_handshake_vectors(const std::string& dir) {
     namespace codec = remote_exec::mux::handshake_codec;
-    std::ifstream input((dir + "/handshake_vectors.txt").c_str());
+    std::istringstream input(
+        test_fs::read_file_bytes(test_fs::bundle_fixture(dir + "/handshake_vectors.txt"))
+    );
     if (!input)
         return false;
     std::string line;
@@ -319,7 +317,9 @@ bool check_fixture_dispatch(const std::string& dir) {
 }
 
 bool check_fixed_error_vectors(const std::string& dir) {
-    std::ifstream input((dir + "/fixed_error_context_vectors.txt").c_str());
+    std::istringstream input(
+        test_fs::read_file_bytes(test_fs::bundle_fixture(dir + "/fixed_error_context_vectors.txt"))
+    );
     if (!input)
         return false;
     std::string line;
@@ -515,7 +515,9 @@ bool check_typed(
 
 bool check_borrowed_vectors(const std::string& dir) {
     using namespace remote_exec;
-    std::ifstream input((dir + "/borrowed_tlv_vectors.txt").c_str());
+    std::istringstream input(
+        test_fs::read_file_bytes(test_fs::bundle_fixture(dir + "/borrowed_tlv_vectors.txt"))
+    );
     if (!input)
         return false;
     std::string line;
@@ -601,7 +603,9 @@ template <typename T> bool rejects_old_minor_encoding(const T& value) {
 
 bool check_minor_evolution_vectors(const std::string& dir) {
     using namespace remote_exec;
-    std::ifstream input((dir + "/minor_evolution_vectors.txt").c_str());
+    std::istringstream input(
+        test_fs::read_file_bytes(test_fs::bundle_fixture(dir + "/minor_evolution_vectors.txt"))
+    );
     if (!input)
         return false;
     std::string line;
@@ -697,7 +701,9 @@ bool check_minor_evolution_vectors(const std::string& dir) {
 }
 
 bool check_typed_vectors(const std::string& dir) {
-    std::ifstream input((dir + "/typed_tlv_vectors.txt").c_str());
+    std::istringstream input(
+        test_fs::read_file_bytes(test_fs::bundle_fixture(dir + "/typed_tlv_vectors.txt"))
+    );
     if (!input)
         return false;
     std::string line;
