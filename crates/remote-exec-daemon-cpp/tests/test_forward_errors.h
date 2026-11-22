@@ -2,6 +2,169 @@
 
 namespace forward_error_test {
 
+inline void endpoint_boundaries() {
+    const struct {
+        const char* input;
+        const char* normalized;
+        const char* host;
+        const char* port;
+    } accepted[] = {
+        {" 0080 ", "127.0.0.1:80", "127.0.0.1", "80"},
+        {"0", "127.0.0.1:0", "127.0.0.1", "0"},
+        {"65535", "127.0.0.1:65535", "127.0.0.1", "65535"},
+        {"localhost:80", "localhost:80", "localhost", "80"},
+        {"[::1]:80", "[::1]:80", "::1", "80"},
+        // Both the broker and the daemon split an unbracketed endpoint at its last colon.
+        {"::1:80", "::1:80", "::1", "80"},
+    };
+    for (const auto& item : accepted) {
+        const auto normalized = normalize_port_forward_endpoint(item.input);
+        TEST_ASSERT(normalized == item.normalized);
+        const auto parsed = parse_port_forward_endpoint(normalized);
+        TEST_ASSERT(parsed.host == item.host && parsed.port == item.port);
+    }
+
+    for (const auto input :
+         {"",
+          " \t",
+          "localhost",
+          ":80",
+          "[]:80",
+          "[::1:80",
+          "[::1]",
+          "[::1]x:80",
+          "localhost:",
+          "localhost:+1",
+          "localhost:-1",
+          "localhost:80x",
+          "localhost:65536",
+          "65536"}) {
+        bool rejected = false;
+        try {
+            (void)normalize_port_forward_endpoint(input);
+        } catch (const PortForwardError& error) {
+            TEST_ASSERT(error.code() == "invalid_endpoint");
+            rejected = true;
+        }
+        if (!rejected)
+            TEST_FAIL_MESSAGE("accepted invalid port forward endpoint: " + std::string(input));
+    }
+
+    bool rejected = false;
+    try {
+        (void)parse_port_forward_peer("[::1::]:80");
+    } catch (const PortForwardError& error) {
+#ifdef REMOTE_EXEC_CPP_WINSOCK1
+        TEST_ASSERT(error.code() == "invalid_endpoint");
+#else
+        TEST_ASSERT(error.code() == "unknown_endpoint");
+        TEST_ASSERT(error.system().has && error.system().value.kind == "name_resolution");
+#endif
+        rejected = true;
+    }
+    TEST_ASSERT(rejected);
+}
+
+inline void ipv6_loopback_round_trip() {
+#ifdef REMOTE_EXEC_CPP_WINSOCK1
+    std::fprintf(stderr, "[  SKIPPED ] IPv6 forward (Winsock 1)\n");
+#else
+    // Probe the native loopback independently of the forwarding resolver and binder.
+    {
+        UniqueSocket probe(create_socket_cloexec(AF_INET6, SOCK_STREAM, IPPROTO_TCP));
+        sockaddr_in6 address = {};
+        address.sin6_family = AF_INET6;
+        address.sin6_addr.s6_addr[15] = 1;
+        if (!probe.valid()
+            || bind_socket(
+                   probe.get(),
+                   reinterpret_cast<const sockaddr*>(&address),
+                   static_cast<socklen_t>(sizeof(address))
+               ) != 0) {
+            const int error = last_socket_error();
+#ifdef _WIN32
+            const bool unavailable = error == WSAEAFNOSUPPORT || error == WSAEPROTONOSUPPORT
+                                     || error == WSAEADDRNOTAVAIL;
+#else
+            const bool unavailable =
+                error == EAFNOSUPPORT || error == EPROTONOSUPPORT || error == EADDRNOTAVAIL;
+#endif
+            const auto message = socket_error_message("IPv6 loopback probe", error);
+            if (!unavailable)
+                TEST_FAIL_MESSAGE(message);
+            std::fprintf(stderr, "[  SKIPPED ] IPv6 forward (%s)\n", message.c_str());
+            return;
+        }
+    }
+
+    EventLoop loop;
+    BlockingPool pool(1U, 8U);
+    DaemonConfig config;
+    config.target = "ipv6-forward";
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "ipv6-forward-instance";
+    MuxService service(config, metadata, nullptr, &pool, {&loop}, [](std::size_t) {});
+    std::thread worker([&]() { loop.run(); });
+    Connection client(Mode::Client);
+    UniqueSocket mux(connect_mux_service(service, loop, 1U, "ipv6-broker", client));
+    std::string endpoint;
+    TEST_ASSERT(register_forward(
+        client,
+        mux.get(),
+        &pending_events,
+        1U,
+        "ipv6-loopback",
+        remote_exec::wire::ForwardRole::Listen,
+        remote_exec::wire::ForwardProtocol::Tcp,
+        "[::1]:0",
+        "127.0.0.1:9",
+        &endpoint
+    ));
+    TEST_ASSERT(!endpoint.empty() && endpoint.front() == '[');
+    UniqueSocket peer(connect_port_forward_socket(endpoint, "tcp", 3000UL));
+    Event opened;
+    TEST_ASSERT(next_event(
+        client,
+        mux.get(),
+        &pending_events,
+        EventType::StreamOpened,
+        true,
+        0U,
+        3000UL,
+        &opened
+    ));
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, mux.get(), opened.stream_id, &kind, &body));
+    TEST_ASSERT(kind == MessageKind::ForwardAccept);
+    const auto accept = decode_tlv<remote_exec::wire::ForwardAccept>(body);
+    TEST_ASSERT(accept.forward_id == "ipv6-loopback");
+    TEST_ASSERT(!accept.peer.empty() && accept.peer.front() == '[');
+    TEST_ASSERT(accept.peer == socket_local_endpoint(peer.get()));
+
+    const auto payload = string_bytes("v");
+    write_all(peer.get(), payload);
+    Event received;
+    TEST_ASSERT(
+        wait_event(client, mux.get(), EventType::StreamData, opened.stream_id, 3000UL, &received)
+    );
+    const auto bytes = received.data.flatten();
+    TEST_ASSERT(bytes == payload);
+    TEST_ASSERT(client.consume_stream(opened.stream_id, bytes.size()));
+    TEST_ASSERT(client.write_stream(opened.stream_id, bytes.data(), bytes.size()));
+    pump(client, mux.get());
+    TEST_ASSERT(wait_socket_readable(peer.get(), 3000UL) > 0);
+    char echoed = 0;
+    TEST_ASSERT(recv_bounded(peer.get(), &echoed, 1U, 0) == 1 && echoed == 'v');
+
+    on_loop(loop, [&]() {
+        service.close_all();
+        loop.stop();
+    });
+    worker.join();
+#endif
+}
+
 inline void refused_connect_preserves_the_native_result() {
     UniqueSocket listener(bind_port_forward_socket("127.0.0.1:0", "tcp"));
     const auto endpoint = socket_local_endpoint(listener.get());
@@ -303,6 +466,8 @@ inline void failed_activation_notification_keeps_the_committed_connection() {
 }
 
 inline void run() {
+    endpoint_boundaries();
+    ipv6_loopback_round_trip();
     refused_connect_preserves_the_native_result();
     failed_dial_does_not_strand_retirement(remote_exec::wire::ForwardProtocol::Tcp);
     failed_dial_does_not_strand_retirement(remote_exec::wire::ForwardProtocol::Udp);

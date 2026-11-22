@@ -46,6 +46,7 @@
 #include "mux/yamux.h"
 #include "platform/platform.h"
 #include "platform/socket.h"
+#include "port_forward/port_forward_endpoint.h"
 #include "port_forward/port_forward_error.h"
 #include "port_forward/port_forward_socket_ops.h"
 #include "rpc/error_context.h"
