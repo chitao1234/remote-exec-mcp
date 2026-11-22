@@ -938,18 +938,20 @@ void test_transfer_excludes_export_and_import() {
     const fs::path root = fs::unique_test_root("cpp-transfer-exclude-integration");
     const fs::path source = root / "source";
     const fs::path destination = root / "destination";
-    fs::create_directories(source / "nested");
+    // Match the exact physical spelling on DOS/FAT, which enumerates 8.3 names
+    // in uppercase even when they were created through a lowercase path.
+    fs::create_directories(source / "NESTED");
     fs::create_directories(source / ".git");
-    fs::create_directories(source / "src");
-    fs::create_directories(source / "cache");
-    fs::write_file_bytes(source / "keep.txt", "kept");
-    fs::write_file_bytes(source / "error.log", "excluded root log");
-    fs::write_file_bytes(source / "nested" / "error.log", "excluded nested log");
+    fs::create_directories(source / "SRC");
+    fs::create_directories(source / "CACHE");
+    fs::write_file_bytes(source / "KEEP.TXT", "kept");
+    fs::write_file_bytes(source / "ERROR.LOG", "excluded root log");
+    fs::write_file_bytes(source / "NESTED" / "ERROR.LOG", "excluded nested log");
     fs::write_file_bytes(source / ".git" / "config", "excluded metadata");
-    fs::write_file_bytes(source / "src" / "a.rs", "excluded a");
-    fs::write_file_bytes(source / "src" / "b.rs", "excluded b");
-    fs::write_file_bytes(source / "src" / "c.rs", "kept c");
-    fs::write_file_bytes(source / "cache" / "entry.txt", "excluded directory");
+    fs::write_file_bytes(source / "SRC" / "A.RS", "excluded a");
+    fs::write_file_bytes(source / "SRC" / "B.RS", "excluded b");
+    fs::write_file_bytes(source / "SRC" / "C.RS", "kept c");
+    fs::write_file_bytes(source / "CACHE" / "ENTRY.TXT", "excluded directory");
 
     DaemonConfig config;
     config.default_workdir = root.string();
@@ -957,7 +959,7 @@ void test_transfer_excludes_export_and_import() {
     const auto git_dir = fs::name_string(".git");
     remote_exec::wire::ExportOpen request;
     request.sources.push_back(source.string());
-    request.exclude = {"**/*.log", git_dir + "/**", "src/[ab].rs", "cache/"};
+    request.exclude = {"**/*.LOG", git_dir + "/**", "SRC/[AB].RS", "CACHE/"};
     const auto prepared =
         transfer_stream::prepare_export(config, paths, "source-instance", request);
     auto import_request = transfer_destination(destination);
@@ -998,26 +1000,26 @@ void test_transfer_excludes_export_and_import() {
     TEST_ASSERT(completion.files == 2U);
     TEST_ASSERT(completion.directories == 3U);
     TEST_ASSERT(completion.bytes == 10U);
-    TEST_ASSERT(exported_paths.count("keep.txt") == 1U);
-    TEST_ASSERT(exported_paths.count("nested") == 1U);
-    TEST_ASSERT(exported_paths.count("src/c.rs") == 1U);
-    TEST_ASSERT(exported_paths.count("error.log") == 0U);
-    TEST_ASSERT(exported_paths.count("nested/error.log") == 0U);
+    TEST_ASSERT(exported_paths.count("KEEP.TXT") == 1U);
+    TEST_ASSERT(exported_paths.count("NESTED") == 1U);
+    TEST_ASSERT(exported_paths.count("SRC/C.RS") == 1U);
+    TEST_ASSERT(exported_paths.count("ERROR.LOG") == 0U);
+    TEST_ASSERT(exported_paths.count("NESTED/ERROR.LOG") == 0U);
     TEST_ASSERT(exported_paths.count(git_dir) == 0U);
     TEST_ASSERT(exported_paths.count(git_dir + "/config") == 0U);
-    TEST_ASSERT(exported_paths.count("src/a.rs") == 0U);
-    TEST_ASSERT(exported_paths.count("src/b.rs") == 0U);
-    TEST_ASSERT(exported_paths.count("cache") == 0U);
-    TEST_ASSERT(exported_paths.count("cache/entry.txt") == 0U);
-    TEST_ASSERT(fs::read_file_bytes(destination / "keep.txt") == "kept");
-    TEST_ASSERT(fs::is_directory(destination / "nested"));
-    TEST_ASSERT(fs::read_file_bytes(destination / "src" / "c.rs") == "kept c");
-    TEST_ASSERT(!fs::exists(destination / "error.log"));
-    TEST_ASSERT(!fs::exists(destination / "nested" / "error.log"));
+    TEST_ASSERT(exported_paths.count("SRC/A.RS") == 0U);
+    TEST_ASSERT(exported_paths.count("SRC/B.RS") == 0U);
+    TEST_ASSERT(exported_paths.count("CACHE") == 0U);
+    TEST_ASSERT(exported_paths.count("CACHE/ENTRY.TXT") == 0U);
+    TEST_ASSERT(fs::read_file_bytes(destination / "KEEP.TXT") == "kept");
+    TEST_ASSERT(fs::is_directory(destination / "NESTED"));
+    TEST_ASSERT(fs::read_file_bytes(destination / "SRC" / "C.RS") == "kept c");
+    TEST_ASSERT(!fs::exists(destination / "ERROR.LOG"));
+    TEST_ASSERT(!fs::exists(destination / "NESTED" / "ERROR.LOG"));
     TEST_ASSERT(!fs::exists(destination / ".git"));
-    TEST_ASSERT(!fs::exists(destination / "src" / "a.rs"));
-    TEST_ASSERT(!fs::exists(destination / "src" / "b.rs"));
-    TEST_ASSERT(!fs::exists(destination / "cache"));
+    TEST_ASSERT(!fs::exists(destination / "SRC" / "A.RS"));
+    TEST_ASSERT(!fs::exists(destination / "SRC" / "B.RS"));
+    TEST_ASSERT(!fs::exists(destination / "CACHE"));
     fs::remove_all(root);
 }
 
