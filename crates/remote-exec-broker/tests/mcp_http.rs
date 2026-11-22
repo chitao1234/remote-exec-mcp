@@ -106,5 +106,60 @@ async fn broker_http_admin_requires_bearer_password() {
     assert_eq!(status.configured_targets, 2);
     assert_eq!(status.connected_targets, 2);
 
+    let connection = Connection::StreamableHttp {
+        url: fixture.url.clone(),
+    };
+    let mut client = RemoteExecClient::connect(connection.clone()).await.unwrap();
+    let started = client
+        .call_tool(
+            "exec_command",
+            &ExecCommandInput {
+                target: DEFAULT_TEST_TARGET.to_string(),
+                cmd: "sleep 30".to_string(),
+                workdir: None,
+                shell: None,
+                tty: true,
+                yield_time_ms: Some(10),
+                max_output_tokens: Some(200),
+                login: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!started.is_error, "{}", started.text_output());
+    let session_id = started.structured_content["session_id"]
+        .as_str()
+        .expect("exec session id")
+        .to_string();
+
+    let sessions = RemoteExecClient::admin(
+        connection.clone(),
+        Some("admin-secret"),
+        AdminCommand::SessionsList { target: None },
+    )
+    .await
+    .unwrap();
+    let AdminResponse::Sessions(sessions) = sessions else {
+        panic!("expected session list response");
+    };
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].session_id, session_id);
+
+    let stopped = RemoteExecClient::admin(
+        connection,
+        Some("admin-secret"),
+        AdminCommand::SessionsStop { session_id },
+    )
+    .await
+    .unwrap();
+    let AdminResponse::Stop(stopped) = stopped else {
+        panic!("expected stop response");
+    };
+    assert!(matches!(
+        stopped.status,
+        remote_exec_broker::admin::AdminStopStatus::Accepted
+    ));
+
+    client.close().await.unwrap();
     fixture.shutdown().await;
 }

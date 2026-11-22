@@ -75,17 +75,9 @@ impl RemoteExecClient {
         command: crate::admin::AdminCommand,
     ) -> anyhow::Result<crate::admin::AdminResponse> {
         match connection {
-            Connection::Config { config_path } => {
-                let config = crate::config::BrokerConfig::load(config_path)
-                    .await?
-                    .into_inner();
-                let configured_password =
-                    config.admin.as_ref().map(|admin| admin.password.as_str());
-                let password = password.or(configured_password).context(
-                    "admin access requires [admin].password or REMOTE_EXEC_ADMIN_PASSWORD",
-                )?;
-                crate::admin_ipc::call_local(&config.broker_id, password, command).await
-            }
+            Connection::Config { .. } => anyhow::bail!(
+                "--broker-config cannot attach to an active stdio MCP session; send the admin custom request through that session or use --broker-url"
+            ),
             Connection::StreamableHttp { url } => {
                 let password = password
                     .context("HTTP admin access requires REMOTE_EXEC_ADMIN_PASSWORD to be set")?;

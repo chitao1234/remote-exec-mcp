@@ -19,19 +19,19 @@ use serde::Serialize;
 
 const CLI_AFTER_HELP: &str = "\
 Connection modes:
-  --broker-config PATH   Call tools in-process or manage a running broker.
+  --broker-config PATH   Load a broker config and call tools in-process.
   --broker-url URL       Connect to a running broker over streamable HTTP.
 
 Admin authentication:
-  --broker-config reads [admin].password from the config file.
   --broker-url reads REMOTE_EXEC_ADMIN_PASSWORD from the environment.
+  A stdio MCP client can send the admin custom request over its existing session.
 
 Exit codes:
   0 success, 2 usage/input, 3 config, 4 connection/transport, 5 tool error.
 
 Examples:
   remote-exec --broker-config configs/broker.example.toml list-targets
-  remote-exec --broker-config configs/broker.example.toml admin sessions list
+  remote-exec --broker-url http://127.0.0.1:8787/mcp admin sessions list
   remote-exec --broker-url http://127.0.0.1:8787/mcp exec builder-a \"uname -a\"
 ";
 
@@ -101,7 +101,7 @@ impl CliError {
 #[command(name = "remote-exec", version = env!("REMOTE_EXEC_BUILD_VERSION"))]
 #[command(
     about = "CLI client for a remote-exec-mcp broker",
-    long_about = "Connect to a remote-exec broker over a config or streamable HTTP to call execution tools or manage broker sessions.",
+    long_about = "Connect to a remote-exec broker over a config or streamable HTTP to call its execution tools.",
     after_help = CLI_AFTER_HELP
 )]
 struct Cli {
@@ -126,10 +126,7 @@ struct Cli {
         .args(["broker_config", "broker_url"])
 ))]
 struct ConnectionArgs {
-    #[arg(
-        long,
-        help = "Call tools in-process or manage a running broker using this config."
-    )]
+    #[arg(long, help = "Load this broker config and call tools in-process.")]
     broker_config: Option<PathBuf>,
 
     #[arg(long, help = "Connect to a running broker over streamable HTTP.")]
@@ -637,6 +634,12 @@ async fn run_command(client: &RemoteExecClient, command: Command, json: bool) ->
 
 async fn run_admin(connection: Connection, args: AdminCommandArgs, json: bool) -> CliResult<u8> {
     use remote_exec_broker::admin::{AdminCommand, PASSWORD_ENV};
+
+    if matches!(&connection, Connection::Config { .. }) {
+        return Err(CliError::usage(anyhow::anyhow!(
+            "admin commands over the CLI require --broker-url; send the admin custom request through an active stdio MCP session"
+        )));
+    }
 
     let command = match args {
         AdminCommandArgs::Status => AdminCommand::Status,

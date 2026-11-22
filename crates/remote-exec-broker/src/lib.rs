@@ -1,5 +1,4 @@
 pub mod admin;
-mod admin_ipc;
 mod broker_tls;
 pub mod cli;
 mod client;

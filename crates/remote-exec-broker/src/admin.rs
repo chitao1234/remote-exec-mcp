@@ -77,14 +77,3 @@ pub struct AdminStopResult {
     pub session_id: String,
     pub status: AdminStopStatus,
 }
-
-#[cfg(unix)]
-pub(crate) fn local_endpoint(broker_id: &str) -> std::path::PathBuf {
-    let name = broker_id.replace('-', "");
-    std::env::temp_dir().join(format!("remote-exec-admin-{name}.sock"))
-}
-
-#[cfg(windows)]
-pub(crate) fn local_endpoint(broker_id: &str) -> String {
-    format!(r"\\.\pipe\remote-exec-admin-{}", broker_id.replace('-', ""))
-}

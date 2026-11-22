@@ -362,10 +362,6 @@ impl BrokerState {
             .is_some_and(|expected| expected.as_bytes() == password.as_bytes())
     }
 
-    pub(crate) fn admin_enabled(&self) -> bool {
-        self.admin_password.is_some()
-    }
-
     pub(crate) async fn admin_status(&self) -> crate::admin::AdminStatus {
         let targets = self.target_status_snapshots().await;
         crate::admin::AdminStatus {

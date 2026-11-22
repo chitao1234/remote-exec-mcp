@@ -1,7 +1,6 @@
 #[path = "support/mod.rs"]
 mod support;
 
-use remote_exec_proto::public::ExecCommandInput;
 use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -127,7 +126,7 @@ async fn remote_exec_cli_lists_targets_from_broker_config() {
 }
 
 #[tokio::test]
-async fn remote_exec_cli_admin_uses_running_stdio_broker_endpoint() {
+async fn broker_admin_custom_request_works_over_stdio_mcp() {
     let fixture = support::spawners::spawn_broker_config_with_stub_daemon().await;
     let mut config = std::fs::OpenOptions::new()
         .append(true)
@@ -140,71 +139,59 @@ async fn remote_exec_cli_admin_uses_running_stdio_broker_endpoint() {
     let mut broker =
         support::broker_process::BrokerProcess::spawn(&fixture.config_path, &log_path).await;
 
-    let started = broker
-        .call_tool(
-            "exec_command",
-            &ExecCommandInput {
-                target: DEFAULT_TEST_TARGET.to_string(),
-                cmd: "sleep 30".to_string(),
-                workdir: None,
-                shell: None,
-                tty: true,
-                yield_time_ms: Some(10),
-                max_output_tokens: Some(200),
-                login: None,
-            },
-        )
+    use remote_exec_broker::admin::{AdminCommand, AdminRequest, AdminResponse, CUSTOM_METHOD};
+    use rmcp::model::{ClientRequest, CustomRequest, CustomResult, ServerResult};
+
+    let request = |password: &str| {
+        ClientRequest::CustomRequest(CustomRequest::new(
+            CUSTOM_METHOD,
+            Some(
+                serde_json::to_value(AdminRequest {
+                    command: AdminCommand::Status,
+                    password: Some(password.to_string()),
+                })
+                .unwrap(),
+            ),
+        ))
+    };
+    assert!(
+        broker
+            .client
+            .send_request(request("wrong-secret"))
+            .await
+            .is_err(),
+        "incorrect admin password was accepted"
+    );
+
+    let response = broker
+        .client
+        .send_request(request("admin-secret"))
         .await
         .unwrap();
-    assert!(!started.is_error, "{}", started.text_output());
-    let session_id = started.structured_content["session_id"]
-        .as_str()
-        .expect("exec session id")
-        .to_owned();
+    let ServerResult::CustomResult(CustomResult(value)) = response else {
+        panic!("expected an admin custom response");
+    };
+    let AdminResponse::Status(status) = serde_json::from_value(value).unwrap() else {
+        panic!("expected admin status response");
+    };
+    assert_eq!(status.configured_targets, 2);
 
-    let status = run_cli(&[
+    broker.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn remote_exec_cli_admin_config_mode_does_not_attach_a_stdio_broker() {
+    let fixture = support::spawners::spawn_broker_config_with_stub_daemon().await;
+    let output = run_cli(&[
         "--broker-config",
         fixture.config_path.to_str().unwrap(),
-        "--json",
         "admin",
         "status",
     ])
     .await;
-    assert_exit_code(&status, 0);
-    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-    assert_eq!(status["result"], "status");
-    assert_eq!(status["value"]["configured_targets"], 2);
 
-    let sessions = run_cli(&[
-        "--broker-config",
-        fixture.config_path.to_str().unwrap(),
-        "--json",
-        "admin",
-        "sessions",
-        "list",
-    ])
-    .await;
-    assert_exit_code(&sessions, 0);
-    let sessions: serde_json::Value = serde_json::from_slice(&sessions.stdout).unwrap();
-    assert_eq!(sessions["result"], "sessions");
-    assert_eq!(sessions["value"][0]["session_id"], session_id);
-
-    let stopped = run_cli(&[
-        "--broker-config",
-        fixture.config_path.to_str().unwrap(),
-        "--json",
-        "admin",
-        "sessions",
-        "stop",
-        &session_id,
-    ])
-    .await;
-    assert_exit_code(&stopped, 0);
-    let stopped: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
-    assert_eq!(stopped["result"], "stop");
-    assert_eq!(stopped["value"]["status"], "accepted");
-
-    broker.close().await.unwrap();
+    assert_exit_code(&output, 2);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("require --broker-url"));
 }
 
 #[tokio::test]
@@ -442,11 +429,12 @@ async fn remote_exec_cli_help_describes_connection_modes() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains(
-        "Connect to a remote-exec broker over a config or streamable HTTP to call execution tools or manage broker sessions"
+        "Connect to a remote-exec broker over a config or streamable HTTP to call its execution tools"
     ));
-    assert!(stdout.contains("Call tools in-process or manage a running broker"));
+    assert!(stdout.contains("Load a broker config and call tools in-process"));
     assert!(stdout.contains("Connect to a running broker over streamable HTTP"));
     assert!(stdout.contains("REMOTE_EXEC_ADMIN_PASSWORD"));
+    assert!(stdout.contains("existing session"));
 }
 
 #[tokio::test]

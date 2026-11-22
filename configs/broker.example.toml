@@ -15,9 +15,10 @@
 #state_dir = "/var/lib/remote-exec/broker-state"
 
 # --- Optional broker management ---
-# Enables authenticated status and exec-session management. Keep the config
-# file readable only by the broker operator. The CLI uses this password with
-# --broker-config; HTTP admin requests use REMOTE_EXEC_ADMIN_PASSWORD.
+# Enables authenticated status and exec-session management through MCP custom
+# requests. Keep the config file readable only by the broker operator. HTTP
+# clients send REMOTE_EXEC_ADMIN_PASSWORD as a Bearer token. Stdio MCP clients
+# include the password in the custom request parameters.
 #[admin]
 #password = "replace-with-a-secret"
 
