@@ -30,7 +30,7 @@ inline std::string replace_all(
 }
 
 inline std::string apply_template(const std::string& raw, const test_fs::path& root) {
-    return replace_all(raw, "{root}", root.string());
+    return test_fs::path(replace_all(raw, "{root}", root.string())).string();
 }
 
 inline bool case_applies_to_host(const Json& case_json) {

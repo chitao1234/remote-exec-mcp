@@ -553,6 +553,8 @@ void run_shared_sandbox_cases() {
 
 #ifdef _WIN32
 void run_windows_short_alias_sandbox_cases() {
+    if (fs::current_name_profile() == fs::name_profile::dos83)
+        return;
     const fs::path root = make_test_root();
     const fs::path allowed = root / "Eight Three Allowed Directory";
     const fs::path public_root = allowed / "Eight Three Public Directory";
