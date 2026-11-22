@@ -144,6 +144,228 @@ async fn incomplete_file_keeps_actual_bytes_and_the_original_terminal_error() {
     assert_eq!(std::fs::read(destination).unwrap(), b"half");
 }
 
+#[tokio::test]
+async fn invalid_import_sequence_keeps_written_bytes_and_skips_replace_pruning() {
+    #[derive(Debug)]
+    enum Scenario {
+        DataWithoutFile,
+        Duplicate,
+        FinishWhileOpen,
+    }
+
+    for (scenario, code, message) in [
+        (
+            Scenario::DataWithoutFile,
+            "bad_request",
+            "without a file entry",
+        ),
+        (
+            Scenario::Duplicate,
+            "transfer_destination_exists",
+            "duplicate transfer entry",
+        ),
+        (
+            Scenario::FinishWhileOpen,
+            "bad_request",
+            "during an open entry",
+        ),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let stale = destination.join("stale");
+        std::fs::write(&stale, b"keep").unwrap();
+        let mut open = request(&destination, 1);
+        open.overwrite = TransferOverwrite::Replace;
+        open.roots[0].kind = RootKind::Directory;
+        let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        let mut entry = file(8);
+        entry.rel_path = "payload".into();
+        let (error, bytes, files) = match scenario {
+            Scenario::DataWithoutFile => (
+                writer.write_data(b"stray".to_vec()).await.unwrap_err(),
+                b"".as_slice(),
+                0,
+            ),
+            Scenario::Duplicate => {
+                writer.begin_entry(entry.clone()).await.unwrap();
+                writer.write_data(b"complete".to_vec()).await.unwrap();
+                writer.end_entry().await.unwrap();
+                (
+                    writer.begin_entry(entry).await.unwrap_err(),
+                    b"complete".as_slice(),
+                    1,
+                )
+            }
+            Scenario::FinishWhileOpen => {
+                writer.begin_entry(entry).await.unwrap();
+                writer.write_data(b"half".to_vec()).await.unwrap();
+                (writer.finish().await.unwrap_err(), b"half".as_slice(), 0)
+            }
+        };
+        let snapshot = partial(&error);
+        assert_eq!(error.code.as_str(), code, "{scenario:?}");
+        assert!(error.message.contains(message), "{scenario:?}: {error}");
+        assert_eq!(snapshot.bytes, bytes.len() as u64);
+        assert_eq!(snapshot.files, files);
+        assert!(snapshot.committed_roots.is_empty());
+        let payload = destination.join("payload");
+        if bytes.is_empty() {
+            assert_eq!(snapshot.destination_state, DestinationState::Unchanged);
+            assert!(!payload.exists());
+        } else {
+            assert_eq!(snapshot.destination_state, DestinationState::Partial);
+            assert_eq!(std::fs::read(payload).unwrap(), bytes);
+        }
+        assert_eq!(writer.completed().await.unwrap_err(), error);
+        assert_eq!(std::fs::read(stale).unwrap(), b"keep");
+    }
+}
+
+#[tokio::test]
+async fn missing_symlink_target_is_rejected_before_replacing_an_existing_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("existing");
+    std::fs::write(&destination, b"keep").unwrap();
+    let mut open = request(&destination, 1);
+    open.overwrite = TransferOverwrite::Replace;
+    open.roots[0].kind = RootKind::Symlink;
+    let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    let mut entry = file(0);
+    entry.kind = EntryKind::Symlink;
+    let error = writer.begin_entry(entry).await.unwrap_err();
+    assert_eq!(error.code.as_str(), "bad_request");
+    assert!(error.message.contains("symlink entry is missing a target"));
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert_eq!(partial(&error).bytes, 0);
+    assert!(partial(&error).committed_roots.is_empty());
+    assert_eq!(writer.completed().await.unwrap_err(), error);
+    assert_eq!(std::fs::read(destination).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn plain_archive_budget_counts_across_roots_and_preserves_earlier_commits() {
+    for budget in [3, 4] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        let first = destination.join("root-0");
+        let second = destination.join("root-1");
+        let mut context = context();
+        context.limits.max_archive_bytes = budget;
+        context.limits.max_entry_bytes = 2;
+        let (accept, writer) = prepare_import(&context, request(&destination, 2))
+            .await
+            .unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        writer.begin_entry(file(2)).await.unwrap();
+        writer.write_data(b"ab".to_vec()).await.unwrap();
+        writer.end_entry().await.unwrap();
+        writer
+            .begin_root(1, accept.root_plan[1].clone())
+            .await
+            .unwrap();
+        writer
+            .begin_entry(EntryStart {
+                root_index: 1,
+                ..file(2)
+            })
+            .await
+            .unwrap();
+        let result = writer.write_data(b"cd".to_vec()).await;
+        assert_eq!(std::fs::read(&first).unwrap(), b"ab");
+        if budget == 4 {
+            result.unwrap();
+            writer.end_entry().await.unwrap();
+            let summary = writer.finish().await.unwrap();
+            assert_eq!(summary.bytes, 4);
+            assert_eq!(
+                summary.committed_roots,
+                [first.display().to_string(), second.display().to_string()]
+            );
+            assert_eq!(std::fs::read(second).unwrap(), b"cd");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
+            assert!(error.message.contains("max_archive_bytes"));
+            assert_eq!(partial(&error).bytes, 2);
+            assert_eq!(partial(&error).files, 1);
+            assert_eq!(partial(&error).destination_state, DestinationState::Partial);
+            assert_eq!(
+                partial(&error).committed_roots,
+                [first.display().to_string()]
+            );
+            assert_eq!(writer.completed().await.unwrap_err(), error);
+            assert_eq!(std::fs::read(second).unwrap(), b"");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn destination_name_scan_obeys_the_metadata_budget_before_overwriting() {
+    for budget in [2, 3] {
+        let temp = tempfile::tempdir().unwrap();
+        let destination = temp.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let existing = destination.join("existing");
+        std::fs::write(&existing, b"old").unwrap();
+        for name in ["sibling-a", "sibling-b"] {
+            std::fs::write(destination.join(name), b"keep").unwrap();
+        }
+        let mut context = context();
+        context.limits.max_entries = budget;
+        let mut open = request(&destination, 1);
+        open.roots[0].kind = RootKind::Directory;
+        let (accept, writer) = prepare_import(&context, open).await.unwrap();
+        writer
+            .begin_root(0, accept.root_plan[0].clone())
+            .await
+            .unwrap();
+        let result = writer
+            .begin_entry(EntryStart {
+                rel_path: "existing".into(),
+                ..file(3)
+            })
+            .await;
+        if budget == 3 {
+            result.unwrap();
+            writer.write_data(b"new".to_vec()).await.unwrap();
+            writer.end_entry().await.unwrap();
+            assert_eq!(writer.finish().await.unwrap().files, 1);
+            assert_eq!(std::fs::read(existing).unwrap(), b"new");
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
+            assert!(error.message.contains("destination name metadata"));
+            assert_eq!(
+                partial(&error).destination_state,
+                DestinationState::Unchanged
+            );
+            assert_eq!(partial(&error).bytes, 0);
+            assert!(partial(&error).committed_roots.is_empty());
+            assert_eq!(writer.completed().await.unwrap_err(), error);
+            assert_eq!(std::fs::read(existing).unwrap(), b"old");
+        }
+        for name in ["sibling-a", "sibling-b"] {
+            assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"keep");
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn destination_write_failure_never_commits_a_file_or_publishes_success() {
@@ -613,6 +835,141 @@ async fn relative_path_limit_counts_utf8_bytes_and_rejects_before_mutation() {
         DestinationState::Unchanged
     );
     assert!(!temp.path().join("dest").exists());
+}
+
+#[tokio::test]
+async fn export_checks_root_count_and_each_byte_budget() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let names = ["first", "second"];
+    let sources: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let path = temp.path().join(name);
+            std::fs::write(&path, b"ab").unwrap();
+            path.display().to_string()
+        })
+        .collect();
+    for (roots, entry, archive, expected_bytes, exceeded) in [
+        (1, 2, 4, 0, Some("source root count")),
+        (2, 1, 4, 0, Some("max_entry_bytes")),
+        (2, 2, 3, 2, Some("max_archive_bytes")),
+        (2, 2, 4, 4, None),
+    ] {
+        let mut context = context();
+        context.limits.max_entries = roots;
+        context.limits.max_entry_bytes = entry;
+        context.limits.max_archive_bytes = archive;
+        let prepared = prepare_export(
+            &context,
+            sources.clone(),
+            TransferSymlinkMode::Preserve,
+            Vec::new(),
+        )
+        .await;
+        if roots == 1 {
+            let Err(error) = prepared else {
+                panic!("too many roots were prepared");
+            };
+            assert_eq!(error.code(), RpcErrorCode::TransferLimitExceeded);
+            assert!(error.to_string().contains(exceeded.unwrap()));
+            continue;
+        }
+        let prepared = prepared.unwrap();
+        assert_eq!(prepared.roots.len(), 2);
+        let mut stream = stream_export(
+            prepared,
+            names.into_iter().map(str::to_string).collect(),
+            TransferCompression::None,
+        );
+        let mut streamed = 0;
+        loop {
+            match stream.recv().await.expect("export terminal result") {
+                Ok(ExportEvent::Data(data)) => streamed += data.len(),
+                Ok(ExportEvent::Complete {
+                    entries,
+                    bytes,
+                    warnings,
+                }) => {
+                    assert_eq!(exceeded, None);
+                    assert_eq!(entries, 2);
+                    assert_eq!(bytes, 4);
+                    assert!(warnings.is_empty());
+                    break;
+                }
+                Err(error) => {
+                    assert_eq!(error.code(), RpcErrorCode::TransferLimitExceeded);
+                    assert!(error.to_string().contains(exceeded.unwrap()), "{error}");
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+        assert_eq!(streamed, expected_bytes);
+        assert!(stream.recv().await.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn export_follow_rejects_a_fifo_link_root_and_warns_for_a_fifo_link_child() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+
+    let temp = tempfile::tempdir().unwrap();
+    let fifo = temp.path().join("fifo");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRUSR).unwrap();
+    let tree = temp.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    let link = tree.join("link");
+    std::os::unix::fs::symlink(&fifo, &link).unwrap();
+
+    let Err(error) = prepare_export(
+        &context(),
+        vec![link.display().to_string()],
+        TransferSymlinkMode::Follow,
+        Vec::new(),
+    )
+    .await
+    else {
+        panic!("a FIFO referent cannot be a source root");
+    };
+    assert_eq!(error.code(), RpcErrorCode::TransferSourceUnsupported);
+
+    let prepared = prepare_export(
+        &context(),
+        vec![tree.display().to_string()],
+        TransferSymlinkMode::Follow,
+        Vec::new(),
+    )
+    .await
+    .unwrap();
+    let mut stream = stream_export(prepared, vec!["tree".into()], TransferCompression::None);
+    while let Some(event) = stream.recv().await {
+        match event.unwrap() {
+            ExportEvent::EntryStart(entry) => assert_eq!(entry.kind, EntryKind::Directory),
+            ExportEvent::Complete {
+                entries,
+                bytes,
+                warnings,
+            } => {
+                assert_eq!(entries, 1);
+                assert_eq!(bytes, 0);
+                assert_eq!(warnings.len(), 1);
+                assert_eq!(warnings[0].code, "transfer_skipped_unsupported_entry");
+                assert!(warnings[0].message.contains("link"));
+                assert!(stream.recv().await.is_none());
+                return;
+            }
+            ExportEvent::Data(_) => panic!("a FIFO referent cannot produce transfer data"),
+            _ => {}
+        }
+    }
+    panic!("export ended without a completion result");
 }
 
 #[tokio::test]

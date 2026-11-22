@@ -106,3 +106,40 @@ pub(super) fn same_entry(left: &Path, right: &Path) -> bool {
     }
     left == right
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_name_wins_but_an_alias_with_two_live_hardlinks_is_ambiguous() {
+        let temp = tempfile::tempdir().unwrap();
+        let original = temp.path().join("original");
+        let hardlink = temp.path().join("hardlink");
+        let alias = temp.path().join("ORIGINAL");
+        fs::write(&original, b"contents").unwrap();
+        fs::hard_link(&original, &hardlink).unwrap();
+        let metadata = fs::symlink_metadata(&original).unwrap();
+        let mut names = EntryNames::default();
+        for (path, expected) in [(&original, "original"), (&hardlink, "hardlink")] {
+            assert_eq!(names.existing_name(path, &metadata, 2).unwrap(), expected);
+        }
+
+        // On a case-folding mount the lookup of "ORIGINAL" can yield this
+        // metadata while the directory listing contains two names for the inode.
+        let error = names.existing_name(&alias, &metadata, 2).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(
+            error
+                .to_string()
+                .contains("ambiguous destination entry aliases")
+        );
+
+        fs::remove_file(hardlink).unwrap();
+        assert_eq!(
+            names.existing_name(&alias, &metadata, 2).unwrap(),
+            "original"
+        );
+        assert_eq!(fs::read(original).unwrap(), b"contents");
+    }
+}

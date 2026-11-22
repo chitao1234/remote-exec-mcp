@@ -27,15 +27,11 @@ fn destination_snapshot(error: &remote_exec_proto::wire_contract::Error) -> &Tra
     }
 }
 
-async fn run_transfer(
+async fn open_export(
     mux: &support::mux_client::TestMux,
     sources: Vec<String>,
-    destination: &Path,
-    mode: TransferMode,
-    overwrite: TransferOverwrite,
-    create_parent: bool,
     compression: TransferCompression,
-) -> TransferComplete {
+) -> (remote_exec_mux::MuxStream, Roots) {
     let mut export = mux.client.open_stream().await.unwrap();
     write_json(
         &mut export,
@@ -52,8 +48,22 @@ async fn run_transfer(
     .unwrap();
     let (kind, body) = read_frame(&mut export).await.unwrap();
     assert_eq!(kind, MessageKind::Roots);
-    let roots: Roots = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    (
+        export,
+        remote_exec_test_support::wire_fixture::decode(&body).unwrap(),
+    )
+}
 
+async fn run_transfer(
+    mux: &support::mux_client::TestMux,
+    sources: Vec<String>,
+    destination: &Path,
+    mode: TransferMode,
+    overwrite: TransferOverwrite,
+    create_parent: bool,
+    compression: TransferCompression,
+) -> TransferComplete {
+    let (mut export, roots) = open_export(mux, sources, compression).await;
     let mut import = mux.client.open_stream().await.unwrap();
     write_json(
         &mut import,
@@ -452,21 +462,12 @@ async fn export_rejects_a_second_accept_but_keeps_legal_request_half_close() {
     let source = fixture.workdir.join("source");
     std::fs::write(&source, vec![b'x'; 128 * 1024]).unwrap();
     for duplicate in [true, false] {
-        let mut export = mux.client.open_stream().await.unwrap();
-        write_json(
-            &mut export,
-            MessageKind::ExportOpen,
-            &ExportOpen {
-                transfer_id: "accept-sequence".into(),
-                sources: vec![source.display().to_string()],
-                symlink_mode: TransferSymlinkMode::Preserve,
-                exclude: Vec::new(),
-                compression: TransferCompression::None,
-            },
+        let (mut export, _) = open_export(
+            &mux,
+            vec![source.display().to_string()],
+            TransferCompression::None,
         )
-        .await
-        .unwrap();
-        assert_eq!(read_frame(&mut export).await.unwrap().0, MessageKind::Roots);
+        .await;
         let accept = TransferAccept {
             destination_mode: TransferMode::Exact,
             resolved_destination: "unused".into(),
@@ -505,6 +506,85 @@ async fn export_rejects_a_second_accept_but_keeps_legal_request_half_close() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
+    use std::time::Duration;
+
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-invalid-accept").await;
+    let source = fixture.workdir.join("source");
+    std::fs::write(&source, b"payload").unwrap();
+    let sources = vec![source.display().to_string()];
+    let compression = TransferCompression::None;
+    let invalid_plan = TransferAccept {
+        destination_mode: TransferMode::Exact,
+        resolved_destination: "unused".into(),
+        root_plan: vec!["first".into(), "second".into()],
+        compression,
+    };
+    let invalid_plan = remote_exec_proto::id_tlv::value::encode(&invalid_plan, 0).unwrap();
+    for (kind, body, code, message) in [
+        (
+            MessageKind::RawData,
+            b"x".as_slice(),
+            "bad_request",
+            "expected transfer accept",
+        ),
+        (
+            MessageKind::TransferAccept,
+            b"".as_slice(),
+            "bad_request",
+            "invalid transfer accept",
+        ),
+        (
+            MessageKind::TransferAccept,
+            invalid_plan.as_slice(),
+            "internal_error",
+            "root plan does not match",
+        ),
+    ] {
+        let (mut export, _) = open_export(&mux, sources.clone(), compression).await;
+        write_frame(&mut export, kind, body).await.unwrap();
+        let (kind, body) = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut export))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kind, MessageKind::Error);
+        let error: remote_exec_proto::wire_contract::Error =
+            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+        assert_eq!(error.code, code);
+        assert!(error.message.contains(message), "{error:?}");
+    }
+
+    let (mut abandoned, _) = open_export(&mux, sources.clone(), compression).await;
+    abandoned.abort_handle().abort();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), read_frame(&mut abandoned))
+            .await
+            .unwrap()
+            .is_err()
+    );
+
+    let destination = fixture.workdir.join("destination");
+    let summary = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_transfer(
+            &mux,
+            sources,
+            &destination,
+            TransferMode::Exact,
+            TransferOverwrite::Merge,
+            false,
+            compression,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.files, 1);
+    assert_eq!(summary.bytes, 7);
+    assert_eq!(std::fs::read(destination).unwrap(), b"payload");
 }
 
 #[tokio::test]

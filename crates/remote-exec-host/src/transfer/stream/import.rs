@@ -802,6 +802,11 @@ impl Writer {
             .strip_prefix(&root)
             .map_err(|_| TransferError::internal("destination escaped its root"))?;
         self.authorize_destination_path(&path)?;
+        if entry.kind == EntryKind::Symlink && entry.symlink_target.is_none() {
+            return Err(TransferError::invalid_sequence(
+                "symlink entry is missing a target",
+            ));
+        }
         if !self.written[index].insert(path_key(actual_rel)) {
             return Err(TransferError::destination_exists(format!(
                 "duplicate transfer entry `{}`",
@@ -865,9 +870,7 @@ impl Writer {
                 }));
             }
             EntryKind::Symlink => {
-                let target = entry.symlink_target.ok_or_else(|| {
-                    TransferError::invalid_sequence("symlink entry is missing a target")
-                })?;
+                let target = entry.symlink_target.expect("validated symlink target");
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
                 create_symlink(&target, &path)?;
