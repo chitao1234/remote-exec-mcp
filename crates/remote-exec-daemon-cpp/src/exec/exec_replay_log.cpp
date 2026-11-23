@@ -13,6 +13,7 @@
 #include "core/event_loop.h"
 #include "core/exception_message.h"
 #include "core/logging.h"
+#include "core/stdio_retry.h"
 #include "core/utf8_text.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
@@ -149,18 +150,30 @@ bool ExecReplayLog::append_file_locked(const std::string& text) {
         const auto physical = position % capacity_;
         const auto count =
             static_cast<std::size_t>(std::min<std::uint64_t>(remaining, capacity_ - physical));
-        const bool positioned = seek_to(physical);
-        if (positioned)
-            errno = 0;
-        const auto written = positioned ? std::fwrite(bytes, 1U, count, file_.get()) : 0U;
-        if (!positioned || written != count) {
+        if (!seek_to(physical)) {
             const int error = errno;
-            const auto failure =
-                replay_io_failure(positioned ? "fwrite" : "fseek", output_path_, error)
-                + " at offset " + std::to_string(position) + " (wrote " + std::to_string(written)
-                + "/" + std::to_string(count) + " bytes)";
-            close_file(); // A failed circular write can invalidate retained bytes.
+            const auto failure = replay_io_failure("fseek", output_path_, error) + " at offset "
+                                 + std::to_string(position);
+            close_file();
             throw std::runtime_error(failure);
+        }
+        // Seek once per contiguous ring segment: fseek can flush buffered output.
+        // Smaller physical writes keep the same single append commit below.
+        std::size_t offset = 0U;
+        while (offset < count) {
+            const auto wanted = stdio_retry::write_batch_size(count - offset);
+            errno = 0;
+            const auto written = std::fwrite(bytes + offset, 1U, wanted, file_.get());
+            if (written != wanted) {
+                const int error = errno;
+                const auto failure = replay_io_failure("fwrite", output_path_, error)
+                                     + " at offset " + std::to_string(position + offset)
+                                     + " (wrote " + std::to_string(written) + "/"
+                                     + std::to_string(wanted) + " bytes)";
+                close_file(); // A failed circular write can invalidate retained bytes.
+                throw std::runtime_error(failure);
+            }
+            offset += written;
         }
         position += count;
         bytes += count;

@@ -3,6 +3,7 @@
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
 #include "core/exception_message.h"
+#include "core/stdio_retry.h"
 #include "core/utf8_text.h"
 #include <atomic>
 #include <cerrno>
@@ -241,6 +242,92 @@ void test_replay_chunk_boundaries_preserve_unicode() {
         TEST_ASSERT(second.bytes == "\xc3\xa9\xf0\x9f\x99\x82");
     }
 }
+
+void test_bulk_stdio_write_preserves_binary_bytes_and_reports_failure() {
+    const auto root = make_root("cpp-stdio-bulk-write");
+    const auto path = root / "bytes.bin";
+    std::string bytes(2U * 64U * 1024U + 17U, '\0');
+    for (std::size_t i = 0U; i < bytes.size(); ++i)
+        bytes[i] = static_cast<char>(i % 251U);
+    {
+        ScopedFile output(test_fs::open_file(path, "wb"));
+        TEST_ASSERT(output.valid());
+        TEST_ASSERT(stdio_retry::fwrite_all(output.get(), nullptr, 0U));
+        TEST_ASSERT(stdio_retry::fwrite_all(output.get(), bytes.data(), bytes.size()));
+        TEST_ASSERT(output.close() == 0);
+    }
+    TEST_ASSERT(test_fs::read_file_bytes(path) == bytes);
+    {
+        ScopedFile input(test_fs::open_file(path, "rb"));
+        TEST_ASSERT(input.valid());
+        TEST_ASSERT(!stdio_retry::fwrite_all(input.get(), bytes.data(), bytes.size()));
+        TEST_ASSERT(std::ferror(input.get()));
+    }
+    TEST_ASSERT(test_fs::read_file_bytes(path) == bytes);
+    test_fs::remove_all(root);
+}
+
+void test_large_replay_write_crosses_ring_and_utf8_boundaries() {
+    const auto root = make_root("cpp-replay-bulk-wrap");
+    const auto path = root / "bytes.bin";
+    {
+        const std::size_t window = 3U * 64U * 1024U + 13U;
+        ExecReplayLog log(path.string(), window);
+        std::string text(2U * 64U * 1024U - 1U, 'a');
+        TEST_ASSERT(log.append(text));
+        std::string next(64U * 1024U - 1U, 'b');
+        next += "\xe4\xb8\xad\xf0\x9f\x99\x82";
+        next.append(64U * 1024U + 7U, 'c');
+        TEST_ASSERT(log.append(next));
+        text += next;
+        const auto snapshot = log.snapshot();
+        TEST_ASSERT(snapshot.total_bytes == text.size());
+        TEST_ASSERT(snapshot.earliest_offset > 0U);
+        const auto read = log.read(0U, text.size());
+        TEST_ASSERT(read.from_offset == snapshot.earliest_offset);
+        TEST_ASSERT(read.bytes == text.substr(snapshot.earliest_offset));
+        TEST_ASSERT(test_fs::read_file_bytes(path).size() <= window + 3U);
+    }
+    test_fs::remove_all(root);
+}
+
+#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+void test_bulk_transcript_append_preserves_overlap_and_offsets() {
+    const auto root = make_root("cpp-transcript-bulk-append");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    std::string bytes(64U * 1024U - 1U, 'a');
+    bytes += "\xe4\xb8\xad\xf0\x9f\x99\x82";
+    bytes.append(64U * 1024U + 9U, 'b');
+    const auto tail = bytes.substr(64U * 1024U - 1U) + "tail";
+    const auto expected = bytes + "tail";
+    std::string error;
+    TranscriptOpenResult opened;
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(store.create_session("owner", "bulk", &opened, &error));
+        TEST_ASSERT(store.append("owner", "bulk", 0U, bytes, &error));
+        TEST_ASSERT(store.append("owner", "bulk", 64U * 1024U - 1U, tail, &error));
+        std::uint64_t earliest = 0U, total = 0U;
+        TEST_ASSERT(store.offsets("owner", "bulk", &earliest, &total, &error));
+        TEST_ASSERT(earliest == 0U && total == expected.size());
+        TEST_ASSERT(store.seal("owner", "bulk", test_exec::seal(total), &error));
+    }
+    {
+        TranscriptStore store(config);
+        TEST_ASSERT(store.open_session("owner", "bulk", &opened, &error));
+        TEST_ASSERT(opened.total_bytes == expected.size());
+        std::string read;
+        std::uint64_t from = 0U, total = 0U, earliest = 0U;
+        TEST_ASSERT(
+            store
+                .read("owner", "bulk", 0U, expected.size(), &read, &from, &total, &earliest, &error)
+        );
+        TEST_ASSERT(from == 0U && total == expected.size() && read == expected);
+    }
+    test_fs::remove_all(root);
+}
+#endif
 
 void test_finish_publishes_terminal_without_a_disk_shadow() {
     const test_fs::path root = make_root("cpp-replay-exit");
@@ -1143,6 +1230,7 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
 int main() {
 #if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported()) {
+        test_bulk_transcript_append_preserves_overlap_and_offsets();
         test_capture_acceptance_wakes_without_polling_and_completes_once();
         test_seal_preserves_typed_failure_and_rejects_conflicts();
         test_transcript_cleanup_tries_all_paths_and_retains_failed_entry();
@@ -1177,6 +1265,8 @@ int main() {
     test_tiny_replay_windows_keep_complete_unicode_characters();
     test_utf8_trim_never_splits_a_character();
     test_replay_chunk_boundaries_preserve_unicode();
+    test_bulk_stdio_write_preserves_binary_bytes_and_reports_failure();
+    test_large_replay_write_crosses_ring_and_utf8_boundaries();
     test_finish_publishes_terminal_without_a_disk_shadow();
     test_finish_records_a_signal();
     test_retention_floor_blocks_ack_trim();

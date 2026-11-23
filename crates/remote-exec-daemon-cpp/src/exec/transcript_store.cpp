@@ -799,17 +799,21 @@ bool TranscriptStore::append_locked(
     const auto write_part = [&](ByteView part) {
         if (!entry.io_error.empty())
             return;
-        const auto consumed = std::min(skipped, part.size);
-        skipped -= consumed;
-        if (consumed == part.size)
-            return;
-        const auto written =
-            std::fwrite(part.data + consumed, 1U, part.size - consumed, entry.output.get());
-        const int code = errno;
-        entry.total_bytes += written;
-        entry.file_bytes += written;
-        if (written != part.size - consumed)
-            entry.io_error = file_failure("fwrite transcript", entry.path, code);
+        auto offset = std::min(skipped, part.size);
+        skipped -= offset;
+        while (offset < part.size) {
+            const auto count = stdio_retry::write_batch_size(part.size - offset);
+            errno = 0;
+            const auto written = std::fwrite(part.data + offset, 1U, count, entry.output.get());
+            const int code = errno;
+            entry.total_bytes += written;
+            entry.file_bytes += written;
+            if (written != count) {
+                entry.io_error = file_failure("fwrite transcript", entry.path, code);
+                return;
+            }
+            offset += written;
+        }
     };
     if (fragments)
         fragments->for_each(write_part);

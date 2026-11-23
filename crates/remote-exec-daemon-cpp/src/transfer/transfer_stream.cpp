@@ -1144,8 +1144,12 @@ void ImportWriter::data(ByteView bytes) {
     while (offset < bytes.size) {
         check_active();
         errno = 0;
-        const std::size_t accepted =
-            std::fwrite(bytes.data + offset, 1U, bytes.size - offset, current_file_);
+        const std::size_t accepted = std::fwrite(
+            bytes.data + offset,
+            1U,
+            stdio_retry::write_batch_size(bytes.size - offset),
+            current_file_
+        );
         current_written_ += static_cast<std::uint64_t>(accepted);
         bytes_ += static_cast<std::uint64_t>(accepted);
         offset += accepted;
