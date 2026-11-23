@@ -303,25 +303,34 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
 }
 
 static void assert_lazy_patch_lines(const fs::path& root) {
+    const std::size_t line_count = 64U * 1024U;
     const auto path = root / "many-lines.txt";
-    // Millions of lines must stay one source allocation rather than millions
-    // of owning strings or even a file-sized line index.
-    write_repeated_text(path, "", '\n', PATCH_MAX_FILE_BYTES, "");
-    apply_patch(
-        root.string(),
-        "*** Begin Patch\n*** Update File: " + fs::name_string("many-lines.txt")
-            + "\n@@\n-\n-\n+\n*** End Patch\n"
-    );
-    assert_repeated_text(path, "", '\n', PATCH_MAX_FILE_BYTES - 1U, "");
+    // Allocation checks catch per-line ownership and indexes without requiring
+    // millions of lines on memory-constrained hosts. Fixed I/O batches and the
+    // source allocation fit comfortably within these budgets.
+    write_repeated_text(path, "", '\n', line_count, "");
+    const auto patch = "*** Begin Patch\n*** Update File: " + fs::name_string("many-lines.txt")
+                       + "\n@@\n-\n-\n+\n*** End Patch\n";
+    {
+        allocation_probe::Capture capture(1U);
+        apply_patch(root.string(), patch);
+        TEST_ASSERT(allocation_probe::largest <= 128U * 1024U);
+        TEST_ASSERT(allocation_probe::matching <= 1024U);
+    }
+    assert_repeated_text(path, "", '\n', line_count - 1U, "");
 
     const auto context_path = root / "many-context-lines.txt";
-    write_repeated_text(context_path, "", '\n', 1024U * 1024U, "");
-    const auto context = std::string(512U * 1024U, '\n');
-    apply_patch(
-        root.string(),
+    write_repeated_text(context_path, "", '\n', line_count, "");
+    const auto context = std::string(line_count / 2U, '\n');
+    const auto context_patch =
         "*** Begin Patch\n*** Update File: " + fs::name_string("many-context-lines.txt") + "\n@@\n"
-            + context + "+middle\n*** End Patch\n"
-    );
+        + context + "+middle\n*** End Patch\n";
+    {
+        allocation_probe::Capture capture(1U);
+        apply_patch(root.string(), context_patch);
+        TEST_ASSERT(allocation_probe::largest <= 128U * 1024U);
+        TEST_ASSERT(allocation_probe::matching <= 1024U);
+    }
     {
         ScopedFile file(fs::open_file(context_path, "rb"));
         TEST_ASSERT(file.valid());
@@ -1212,5 +1221,6 @@ int main() {
     );
 #endif
 
+    fs::remove_all(root);
     return 0;
 }
