@@ -161,6 +161,15 @@ inline void test_exec_native_lifecycle_over_mux() {
                 const auto ready_deadline = platform::monotonic_ms() + 2000U;
                 while (!test_fs::exists(pid_file) && platform::monotonic_ms() < ready_deadline)
                     platform::sleep_ms(1U);
+                if (!test_fs::exists(pid_file)) {
+                    const auto failed =
+                        collect_exec(client, peer.get(), background.daemon_session_id);
+                    TEST_FAIL_MESSAGE(
+                        "background variant " + std::to_string(variant)
+                        + " did not publish its PID file; exit=" + std::to_string(failed.exit_code)
+                        + "; output=" + failed.output
+                    );
+                }
                 DWORD root_pid = 0U, child_pid = 0U;
                 std::istringstream pids(test_fs::read_file_bytes(pid_file));
                 TEST_ASSERT(pids >> root_pid >> child_pid);

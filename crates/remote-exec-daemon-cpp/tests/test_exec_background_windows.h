@@ -3,6 +3,7 @@
 #ifdef _WIN32
 
 #include <cstdint>
+#include <cstdio>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -62,8 +63,7 @@ inline int root(const char* pid_file, int code) {
     const auto application =
         remote_exec_win32::native_from_utf8(executable.string(), "background fixture");
     if (!remote_exec_win32::create_process_native(
-            remote_exec_win32::needs_explicit_exec_application(GetVersion()) ? application.c_str()
-                                                                             : nullptr,
+            application.c_str(),
             mutable_command.data(),
             nullptr,
             nullptr,
@@ -73,8 +73,17 @@ inline int root(const char* pid_file, int code) {
             nullptr,
             &startup,
             &spawned
-        ))
+        )) {
+        const DWORD error = GetLastError();
+        std::fprintf(
+            stderr,
+            "background fixture child `%s`: %s\n",
+            executable.string().c_str(),
+            error_message_from_code("CreateProcess", error).c_str()
+        );
+        std::fflush(stderr);
         return 95;
+    }
     UniqueHandle process(spawned.hProcess), thread(spawned.hThread);
     std::ostringstream pids;
     pids << GetCurrentProcessId() << ' ' << spawned.dwProcessId << '\n';

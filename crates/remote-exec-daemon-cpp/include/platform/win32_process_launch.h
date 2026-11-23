@@ -14,16 +14,17 @@
 namespace remote_exec_win32 {
 
 inline bool needs_explicit_exec_application(DWORD version) {
-#ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
-    return (version & 0x80000000UL) == 0U && (version & 0xffffU) == 0x0a03U;
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT3X
+    const auto release = version & 0xffffU;
+    return (version & 0x80000000UL) == 0U && (release == 0x0a03U || release == 0x3203U);
 #else
     (void)version;
     return false;
 #endif
 }
 
-// Resolve only the shell selected for the NT 3.1 workaround. This deliberately
-// does not replace CreateProcess discovery on other Windows versions.
+// NT 3.1 and 3.5 cannot discover a quoted executable reliably when
+// lpApplicationName is null. Resolve only the selected shell on those releases.
 inline NativeString explicit_exec_application(const std::string& shell) {
     if (shell.empty())
         throw std::invalid_argument("exec shell is empty");

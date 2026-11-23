@@ -88,16 +88,18 @@ private:
 
 inline void test_windows_exec_application_selection() {
     using remote_exec_win32::needs_explicit_exec_application;
-#ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT3X
     TEST_ASSERT(needs_explicit_exec_application(0x01ff0a03U));
+    TEST_ASSERT(needs_explicit_exec_application(0x03273203U)); // NT 3.50, build 807
 #else
     TEST_ASSERT(!needs_explicit_exec_application(0x01ff0a03U));
+    TEST_ASSERT(!needs_explicit_exec_application(0x03273203U));
 #endif
-    TEST_ASSERT(!needs_explicit_exec_application(0x00003203U)); // NT 3.50
     TEST_ASSERT(!needs_explicit_exec_application(0x00003303U)); // NT 3.51
     TEST_ASSERT(!needs_explicit_exec_application(0x00000004U)); // NT 4
     TEST_ASSERT(!needs_explicit_exec_application(0x00000105U)); // XP
     TEST_ASSERT(!needs_explicit_exec_application(0x80000a03U)); // Not NT
+    TEST_ASSERT(!needs_explicit_exec_application(0x80003203U));
 
     const auto full = remote_exec_win32::explicit_exec_application("cmd.exe");
     TEST_ASSERT(full == remote_exec_win32::explicit_exec_application("cmd"));
