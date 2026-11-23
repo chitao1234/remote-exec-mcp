@@ -48,11 +48,15 @@ public:
     }
     void wait_for_exit(int* code, int* signal) override { (void)has_exited(code, signal); }
     unsigned long post_exit_drain_ms() const override { return 10U; }
-    OutputFinish finish_output() override {
+    void finish_output() override {
         if (output_->scenario == Scenario::FlushFailure)
             throw std::runtime_error("injected final console scrape failure");
-        if (output_->scenario == Scenario::InheritedPipe)
-            return OutputFinish::CancelReader;
+        if (output_->scenario == Scenario::InheritedPipe) {
+            BasicLockGuard lock(output_->mutex);
+            output_->phase = Output::Phase::Cancelled;
+            output_->changed.broadcast();
+            return;
+        }
         if (output_->scenario == Scenario::AgentWaitFailure) {
             // Use the same native wait/release policy as WinPTY. This is an
             // actual WAIT_FAILED, after a successful final scrape, not a fake
@@ -65,7 +69,6 @@ public:
             output_->phase = Output::Phase::Draining;
             output_->changed.broadcast();
         }
-        return OutputFinish::DrainToEof;
     }
     std::string read_output(bool, bool* eof, std::string*) override {
         *eof = false;
@@ -75,8 +78,10 @@ public:
             output_->changed.timed_wait_ms(output_->mutex, deadline.remaining_ms());
         if (output_->phase == Output::Phase::WaitingForFlush)
             throw std::runtime_error("test final flush did not wake its output reader");
-        if (output_->phase == Output::Phase::Cancelled)
+        if (output_->phase == Output::Phase::Cancelled) {
+            *eof = true;
             return {};
+        }
         const auto count = std::min<std::size_t>(16384U, output_->tail.size() - output_->offset);
         if (!count) {
             *eof = true;
@@ -174,7 +179,7 @@ inline void run() {
                     if (scenario == Scenario::AgentWaitFailure)
                         TEST_ASSERT(output->cleanup_wait_returned.load());
                 } else {
-                    TEST_ASSERT(output->cancelled.load() != 0U);
+                    TEST_ASSERT(output->cancelled.load() == 0U);
                 }
             }
             // Explicit retirement uses the normal wire owner and physical

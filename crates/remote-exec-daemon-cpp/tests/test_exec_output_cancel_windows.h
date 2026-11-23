@@ -103,10 +103,144 @@ inline void test_windows_native_pipe_cancel() {
     }
 }
 
+// The reader alone owns OVERLAPPED settlement and the final byte cutoff. Keep
+// the writer alive, and add later data after selection, so EOF cannot disguise
+// either a missed tail or a cutoff that grows with continued output.
+inline void test_windows_native_pipe_finish() {
+    using remote_exec_win32::CancellablePipeReader;
+    auto cancellation = remote_exec_win32::PipeCancellation::available();
+    if (!cancellation.cancel_native)
+        return;
+    cancellation.cancel_io = nullptr;
+    for (unsigned variant = 0U; variant < 5U; ++variant) {
+        const auto name = "\\\\.\\pipe\\remote-exec-finish-" + std::to_string(GetCurrentProcessId())
+                          + "-" + std::to_string(variant);
+        UniqueHandle pipe(CreateNamedPipeA(
+            name.c_str(),
+            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+            PIPE_TYPE_BYTE | PIPE_WAIT,
+            1U,
+            65536U,
+            65536U,
+            0U,
+            nullptr
+        ));
+        TEST_ASSERT(pipe.valid());
+        UniqueHandle writer(CreateFileA(
+            name.c_str(),
+            GENERIC_WRITE,
+            0U,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr
+        ));
+        TEST_ASSERT(writer.valid());
+        TEST_ASSERT(
+            ConnectNamedPipe(pipe.get(), nullptr) || GetLastError() == ERROR_PIPE_CONNECTED
+        );
+        CancellablePipeReader reader(cancellation);
+        std::string expected;
+        for (unsigned block = 0U; block < 3U; ++block)
+            expected += std::string(16384U, static_cast<char>('a' + block));
+        bool eof = false;
+        if (variant == 1U) {
+            TEST_ASSERT(reader.read(pipe.get(), 0U, &eof).empty());
+            TEST_ASSERT(!eof); // A native read is pending before finish.
+        }
+        if (variant != 3U) {
+            DWORD written = 0U;
+            TEST_ASSERT(
+                WriteFile(writer.get(), expected.data(), expected.size(), &written, nullptr)
+            );
+            TEST_ASSERT(written == expected.size());
+        } else {
+            expected.clear(); // An inherited, quiet writer must not delay finish.
+        }
+        std::string captured;
+        if (variant == 2U)
+            captured = reader.read(pipe.get(), INFINITE, &eof);
+        reader.request_finish();
+        captured += reader.read(pipe.get(), INFINITE, &eof);
+        if (variant == 4U) {
+            TEST_ASSERT(!captured.empty() && !eof);
+            reader.cancel();
+            reader.request_finish(); // Abandonment cannot be downgraded.
+            TEST_ASSERT(reader.read(pipe.get(), INFINITE, &eof).empty());
+            DWORD remaining = 0U;
+            TEST_ASSERT(PeekNamedPipe(pipe.get(), nullptr, 0U, nullptr, &remaining, nullptr));
+            TEST_ASSERT(remaining == expected.size() - captured.size());
+            reader.finish(pipe.get());
+            continue;
+        }
+        if (variant != 3U) {
+            const std::string late = "new-data-after-the-cutoff";
+            DWORD written = 0U;
+            TEST_ASSERT(WriteFile(writer.get(), late.data(), late.size(), &written, nullptr));
+            TEST_ASSERT(written == late.size());
+        }
+        for (unsigned batch = 0U; !eof && batch < 8U; ++batch)
+            captured += reader.read(pipe.get(), INFINITE, &eof);
+        TEST_ASSERT(eof);
+        TEST_ASSERT(captured == expected);
+        if (variant != 3U) {
+            DWORD remaining = 0U;
+            TEST_ASSERT(PeekNamedPipe(pipe.get(), nullptr, 0U, nullptr, &remaining, nullptr));
+            TEST_ASSERT(remaining == std::string("new-data-after-the-cutoff").size());
+        }
+        reader.finish(pipe.get());
+    }
+    {
+        CancellablePipeReader reader(cancellation);
+        reader.request_finish();
+        bool eof = false;
+        bool failed = false;
+        try {
+            (void)reader.read(INVALID_HANDLE_VALUE, INFINITE, &eof);
+        } catch (const std::exception& error) {
+            failed = std::string(error.what()).find("PeekNamedPipe") != std::string::npos;
+        }
+        TEST_ASSERT(failed);
+    }
+}
+
+inline void test_windows_sync_pipe_finish() {
+    // This path runs on Win9x too: no named-pipe server, overlapped operation
+    // or NT cancellation API is required for finite anonymous-pipe finish.
+    for (const bool pre_read : {false, true}) {
+        HANDLE read = nullptr, write = nullptr;
+        TEST_ASSERT(CreatePipe(&read, &write, nullptr, 4096U));
+        UniqueHandle pipe(read), writer(write);
+        remote_exec_win32::CancellablePipeReader reader;
+        DWORD written = 0U;
+        TEST_ASSERT(WriteFile(writer.get(), "BEFORE", 6U, &written, nullptr));
+        TEST_ASSERT(written == 6U);
+        bool eof = false;
+        std::string captured;
+        if (pre_read) {
+            captured = reader.read_available(pipe.get(), &eof);
+            TEST_ASSERT(!eof);
+        }
+        reader.request_finish();
+        captured += reader.read_available(pipe.get(), &eof);
+        TEST_ASSERT(eof && captured == "BEFORE");
+        TEST_ASSERT(WriteFile(writer.get(), "LATE", 4U, &written, nullptr));
+        TEST_ASSERT(written == 4U);
+        TEST_ASSERT(reader.read_available(pipe.get(), &eof).empty());
+        TEST_ASSERT(eof);
+        DWORD available = 0U;
+        TEST_ASSERT(PeekNamedPipe(pipe.get(), nullptr, 0U, nullptr, &available, nullptr));
+        TEST_ASSERT(available == 4U);
+        reader.finish(pipe.get());
+    }
+}
+
 // Exercise the physical reader, independently of process termination or EOF.
 // The command is bounded even when an assertion aborts the test process.
 inline void test_windows_output_reader_cancel() {
+    test_windows_sync_pipe_finish();
     test_windows_native_pipe_cancel();
+    test_windows_native_pipe_finish();
     const auto root = test_fs::unique_test_root("cpp-output-cancel");
     test_fs::create_directories(root);
     for (unsigned variant = 0U; variant < 3U; ++variant) {

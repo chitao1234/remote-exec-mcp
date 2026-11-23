@@ -5084,6 +5084,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 #ifndef _WIN32
 #include "test_exec_abandon.h"
 #endif
+#include "test_exec_finite_tail.h"
 #include "test_exec_input_stream.h"
 #include "test_exec_start_ownership.h"
 #ifdef _WIN32
@@ -5160,6 +5161,10 @@ int main(int argc, char** argv) {
 #endif
         run_file_write_stream_tests();
         test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--exec-finite-tail") {
+        test_exec_finite_tail::run();
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--exec-input") {
@@ -5263,6 +5268,7 @@ int main(int argc, char** argv) {
 #endif
     test_exec_native_lifecycle_over_mux();
     test_finite_exec_input_over_mux();
+    test_exec_finite_tail::run();
     request_workdir_tests::run();
 #ifndef _WIN32
     test_exec_rpc_over_mux();

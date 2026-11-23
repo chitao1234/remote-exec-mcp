@@ -5,8 +5,8 @@
 //! offset, so a slow or absent consumer never blocks the child.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
@@ -25,6 +25,7 @@ use crate::exec::canonical::TextSanitizer;
 use crate::exec::replay_log::{ReplayLog, ReplayRead};
 
 use super::pty_filter::TerminalOutputState;
+use super::reader::ReadInterest;
 
 mod writer;
 pub(crate) use writer::SessionWriter;
@@ -114,12 +115,30 @@ struct Inner {
     discard_requested: AtomicBool,
     cancel: CancellationToken,
     control_cancel: CancellationToken,
-    reader_cancel: StdMutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    reader_control: Option<Box<dyn Fn(ReadInterest) + Send + Sync>>,
     process: Option<Arc<super::process::SessionProcess>>,
     writer: SessionWriter,
     stop_job: Mutex<Option<StopJob>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
     workers: Mutex<Vec<CaptureWorker>>,
+}
+
+// Installed before any pump task can join workers or publish a source result.
+pub(super) struct CaptureSource {
+    worker: CaptureWorker,
+    control: Box<dyn Fn(ReadInterest) + Send + Sync>,
+}
+
+impl CaptureSource {
+    pub(super) fn new(
+        worker: CaptureWorker,
+        control: impl Fn(ReadInterest) + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            worker,
+            control: Box::new(control),
+        }
+    }
 }
 
 /// Keeps a session's replay log alive while a consumer tails it.
@@ -207,6 +226,7 @@ impl SessionOutput {
         replay: ReplayLog,
         process: Option<Arc<super::process::SessionProcess>>,
         writer: SessionWriter,
+        source: Option<CaptureSource>,
     ) -> Self {
         let initial = OutputState {
             total_bytes: replay.total_bytes(),
@@ -216,10 +236,13 @@ impl SessionOutput {
         let replay_path = replay.path().map(Path::to_path_buf);
         let (state, _) = watch::channel(initial);
         let (exit, _) = watch::channel(None);
-        let workers = process
-            .as_ref()
-            .map(|process| vec![process.observe(exit.clone())])
-            .unwrap_or_default();
+        let (mut workers, reader_control) = match source {
+            Some(source) => (vec![source.worker], Some(source.control)),
+            None => (Vec::new(), None),
+        };
+        if let Some(process) = &process {
+            workers.push(process.observe(exit.clone()));
+        }
         Self {
             inner: Arc::new(Inner {
                 state,
@@ -232,7 +255,7 @@ impl SessionOutput {
                 discard_requested: AtomicBool::new(false),
                 cancel: CancellationToken::new(),
                 control_cancel: CancellationToken::new(),
-                reader_cancel: StdMutex::new(None),
+                reader_control,
                 process,
                 writer,
                 stop_job: Mutex::new(None),
@@ -326,15 +349,9 @@ impl SessionOutput {
         }
     }
 
-    fn finish_reader(&self) {
-        if let Some(wake) = self
-            .inner
-            .reader_cancel
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            wake();
+    fn request_reader(&self, interest: ReadInterest) {
+        if let Some(control) = &self.inner.reader_control {
+            control(interest);
         }
     }
 
@@ -344,8 +361,9 @@ impl SessionOutput {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn add_worker(&self, worker: CaptureWorker) {
-        // Installed immediately after spawn, before the session is published.
+        // Tests may inject a failed worker while keeping the source open.
         self.inner
             .workers
             .try_lock()
@@ -353,35 +371,11 @@ impl SessionOutput {
             .push(worker);
     }
 
-    pub(crate) fn set_reader_cancel(&self, cancel: impl Fn() + Send + Sync + 'static) {
-        let mut wake = self
-            .inner
-            .reader_cancel
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        assert!(
-            wake.is_none(),
-            "one physical output reader per source session"
-        );
-        if self.inner.cancel.is_cancelled() {
-            cancel();
-        }
-        *wake = Some(Box::new(cancel));
-    }
-
     pub fn cancel_capture(&self) {
         self.request_stop();
         self.inner.discard_requested.store(true, Ordering::SeqCst);
         self.inner.cancel.cancel();
-        if let Some(wake) = self
-            .inner
-            .reader_cancel
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
-            wake();
-        }
+        self.request_reader(ReadInterest::Abandon);
         self.inner.state.send_modify(|_| {});
     }
 
@@ -408,7 +402,7 @@ impl SessionOutput {
         // process exit or output readiness.
         if let Some(error) = failure {
             self.capture_join_failure(error).await;
-            self.finish_reader();
+            self.request_reader(ReadInterest::Abandon);
         }
         let worker_failure = self.join_workers().await.err();
         if let Some(error) = worker_failure {
@@ -494,7 +488,7 @@ impl SessionOutput {
         if let Err(stop_error) = self.stop_process().await {
             tracing::error!(error = %format!("{stop_error:#}"), "failed to stop process after capture failure");
         }
-        self.finish_reader();
+        self.request_reader(ReadInterest::Abandon);
         let process_exit = self.exit_status().and_then(process_exit);
         let terminal = SourceTerminal {
             final_offset: self.state().total_bytes,
@@ -701,9 +695,10 @@ pub(super) fn start_output_pump(
     sanitizer: Option<TextSanitizer>,
     replay: ReplayLog,
     process: Option<Arc<super::process::SessionProcess>>,
+    source: Option<CaptureSource>,
 ) -> SessionOutput {
     let has_process = process.is_some();
-    let output = SessionOutput::open(replay, process, writer.clone());
+    let output = SessionOutput::open(replay, process, writer.clone(), source);
     let owner = output.clone();
     let task = tokio::spawn(async move {
         if let Err(panic) = AssertUnwindSafe(run_pump(
@@ -785,13 +780,13 @@ async fn run_pump(
                 };
                 match finish {
                     Ok(true) => {}, // winpty's final scrape ends in its real EOF.
-                    Ok(false) => output.finish_reader(),
+                    Ok(false) => output.request_reader(ReadInterest::Finish),
                     Err(error) => {
                         finish_failure = Some(DomainError::internal(
                             RpcErrorCode::Internal,
                             format!("failed to finish native output: {error:#}"),
                         ));
-                        output.finish_reader();
+                        output.request_reader(ReadInterest::Abandon);
                     }
                 }
             }
@@ -854,7 +849,7 @@ async fn run_pump(
         return;
     }
     output.request_stop();
-    output.finish_reader();
+    output.request_reader(ReadInterest::Abandon);
     if let Err(error) = output.join_workers().await {
         output
             .fail_capture(
@@ -956,6 +951,141 @@ mod tests {
     use super::{SessionWriter, start_output_pump};
 
     #[tokio::test]
+    async fn an_immediate_eof_cannot_publish_terminal_before_its_installed_reader_joins() {
+        let root = tempfile::tempdir().unwrap();
+        let (sender, receiver) = channel(1);
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let worker = super::spawn_capture_task(async move {
+            let _ = gate.await;
+        });
+        let (called, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let source = super::CaptureSource::new(worker, move |interest| {
+            let _ = called.send(interest);
+        });
+        drop(sender);
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            None,
+            replay(root.path(), 1024),
+            None,
+            Some(source),
+        );
+        output.report_exit(super::SessionExit::Exited(17));
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), requests.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            super::ReadInterest::Abandon,
+        );
+        assert!(!output.state().finished());
+        release.send(()).unwrap();
+        output.join_capture().await;
+        assert!(output.state().finished());
+        assert_eq!(output.exit_status(), Some(super::SessionExit::Exited(17)));
+        output.cleanup().await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_exit_finish_preserves_a_gated_reader_tail_through_replay_backpressure() {
+        use std::io::{Read, Write};
+        use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::super::child::SessionChild;
+        use super::super::reader::{OutputReader, ReadInterest};
+
+        let root = tempfile::tempdir().unwrap();
+        let (pipe, mut writer) = os_pipe::pipe().unwrap();
+        let fd = unsafe { OwnedFd::from_raw_fd(pipe.into_raw_fd()) };
+        let (mut reader, wake) = OutputReader::from_fd(fd).unwrap();
+        let tail = "already-written-tail:".repeat(150);
+        writer.write_all(tail.as_bytes()).unwrap();
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "exit 17"])
+            .spawn()
+            .unwrap();
+        let process =
+            super::super::process::SessionProcess::new(SessionChild::Pipe(Box::new(child)))
+                .unwrap();
+        let (sender, receiver) = channel(1);
+        let (finished, mut finish_requests) = tokio::sync::mpsc::unbounded_channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let sent = Arc::new(AtomicUsize::new(0));
+        let progress = sent.clone();
+        let worker = super::spawn_capture_worker("gated-output-reader", move || {
+            if gate.recv().is_err() {
+                return;
+            }
+            let mut buffer = [0; 127];
+            loop {
+                let count = reader.read(&mut buffer).unwrap();
+                if count == 0 {
+                    return;
+                }
+                let text = std::str::from_utf8(&buffer[..count]).unwrap().to_owned();
+                if sender.blocking_send(Ok(text)).is_err() {
+                    return;
+                }
+                progress.fetch_add(1, Ordering::Release);
+            }
+        })
+        .unwrap();
+        let source = super::CaptureSource::new(worker, move |interest| match interest {
+            ReadInterest::Capture => {}
+            ReadInterest::Finish => {
+                wake.finish();
+                let _ = finished.send(());
+            }
+            ReadInterest::Abandon => wake.cancel(),
+        });
+        let output = start_output_pump(
+            receiver,
+            SessionWriter::Closed,
+            None,
+            None,
+            replay(root.path(), 8192),
+            Some(process),
+            Some(source),
+        );
+        // This is the actual production grace. No native read is allowed to
+        // run before it expires, and the inherited writer remains open.
+        tokio::time::timeout(Duration::from_secs(5), finish_requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(output.exit_status(), Some(super::SessionExit::Exited(17)));
+        assert!(!output.state().finished());
+        let storage = output.inner.replay.lock().await;
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sent.load(Ordering::Acquire) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !output.state().finished(),
+            "backpressured tail cannot publish terminal"
+        );
+        drop(storage);
+        assert!(output.wait_finished(Duration::from_secs(3)).await);
+        output.join_capture().await;
+        let state = output.state();
+        assert_eq!(state.total_bytes, tail.len() as u64);
+        assert_eq!(state.terminal.unwrap().final_offset, tail.len() as u64);
+        assert!(output.capture_error().is_none());
+        assert_eq!(output.read(0, 8192).await.unwrap().text, tail);
+        drop(writer);
+        output.cleanup().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_reader_waiting_for_replay_uses_the_actual_trimmed_offset() {
         use std::future::Future;
         use std::task::Poll;
@@ -968,6 +1098,7 @@ mod tests {
             None,
             None,
             replay(root.path(), 1024),
+            None,
             None,
         );
         sender.send(Ok("abcdefgh".into())).await.unwrap();
@@ -1001,6 +1132,7 @@ mod tests {
             None,
             None,
             replay(root.path(), 1024),
+            None,
             None,
         );
         output.report_exit(super::SessionExit::Exited(17));
@@ -1036,6 +1168,7 @@ mod tests {
                 None,
                 None,
                 replay(root.path(), 1024),
+                None,
                 None,
             );
             if after_terminal {
@@ -1099,6 +1232,7 @@ mod tests {
             None,
             replay(root.path(), 1024),
             None,
+            None,
         );
         // Closing the actual log deterministically rejects the consumed chunk.
         output
@@ -1140,6 +1274,7 @@ mod tests {
             None,
             None,
             replay(root.path(), 1024),
+            None,
             None,
         );
         output
@@ -1185,6 +1320,7 @@ mod tests {
             Some(TextSanitizer::new()),
             log,
             None,
+            None,
         );
         sender
             .send(Ok("\u{1b}[31mred\u{1b}[0m\n".to_string()))
@@ -1216,6 +1352,7 @@ mod tests {
             Some(TextSanitizer::new()),
             log,
             None,
+            None,
         );
         sender.send(Ok("abcdefgh".to_string())).await.unwrap();
         sender.send(Ok("ijklmnop".to_string())).await.unwrap();
@@ -1242,6 +1379,7 @@ mod tests {
             None,
             Some(TextSanitizer::new()),
             log,
+            None,
             None,
         );
         sender.send(Ok("hello".to_string())).await.unwrap();
@@ -1284,6 +1422,7 @@ mod tests {
             Some(TextSanitizer::new()),
             log,
             None,
+            None,
         );
         sender.send(Ok("hello world".to_string())).await.unwrap();
         drop(sender);
@@ -1305,6 +1444,7 @@ mod tests {
             None,
             None,
             replay(root.path(), 1024),
+            None,
             None,
         );
         let storage = output.inner.replay.lock().await;

@@ -194,6 +194,7 @@ mod tests {
             None,
             super::super::spawn::test_replay_log(),
             Some(process),
+            None,
         );
         drop(sender);
         tokio::time::timeout(Duration::from_secs(2), output.join_capture())

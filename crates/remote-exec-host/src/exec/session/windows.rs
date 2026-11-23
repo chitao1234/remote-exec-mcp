@@ -95,18 +95,20 @@ fn spawn_compiled_winpty_session(
         .context("failed to open exec replay log")?;
     let spawned =
         super::super::winpty::spawn_winpty(cmd, cwd, winpty_environment_block(environment))?;
-    let session = new_winpty_live_session(
+    let (sender, receiver) = tokio::sync::mpsc::channel(super::output_pump::CAPTURE_QUEUE_CHUNKS);
+    new_winpty_live_session(
         true,
         SessionChild::Winpty(spawned.session),
         SessionWriter::windows_pty(spawned.writer),
-        spawned.receiver,
+        receiver,
         replay,
-    )?;
-    session.output_handle().add_worker(spawned.worker);
-    session
-        .output_handle()
-        .set_reader_cancel(move || spawned.wake.cancel());
-    Ok(session)
+        || {
+            Ok(Some(super::spawn::capture_source(
+                super::spawn_utf8_output_reader(spawned.reader, sender)?,
+                spawned.wake,
+            )))
+        },
+    )
 }
 
 #[cfg(not(feature = "winpty"))]

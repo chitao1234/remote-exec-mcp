@@ -2,6 +2,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -11,6 +12,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -375,6 +377,21 @@ public:
         }
     }
 
+    void finish_output() override {
+        if (output_remaining_ >= 0)
+            return;
+        int available = 0;
+        int result;
+        do {
+            result = ioctl(output_fd(), FIONREAD, &available);
+        } while (result < 0 && errno == EINTR);
+        if (result < 0)
+            throw std::runtime_error(
+                errno_error::operation_failed("ioctl(FIONREAD, stdout)", errno)
+            );
+        output_remaining_ = std::max(available, 0);
+    }
+
     std::string read_output(bool block, bool* eof, std::string* carry) override {
         if (tty_) {
             flush_terminal_response();
@@ -384,7 +401,11 @@ public:
         char buffer[PROCESS_OUTPUT_READ_BUFFER_SIZE];
         const int read_fd = output_read_.valid() ? output_read_.get() : input_write_.get();
         bool drain_pty_after_exit = false;
-        if (block) {
+        if (output_remaining_ == 0) {
+            *eof = true;
+            return {};
+        }
+        if (block && output_remaining_ < 0) {
             drain_pty_after_exit = wait_for_output_readable(read_fd);
         }
         // When a tty session's output may resume after a stall, either poll
@@ -403,28 +424,48 @@ public:
             return false;
         };
         while (raw.size() < 256U * 1024U
-               && (block || drain_pty_after_exit || readable_now(read_fd))) {
-            const ssize_t read_count = posix_fd::read_retry(read_fd, buffer, sizeof(buffer));
+               && (output_remaining_ > 0 || block || drain_pty_after_exit
+                   || readable_now(read_fd))) {
+            const auto limit = output_remaining_ >= 0
+                                   ? std::min<std::size_t>(sizeof(buffer), output_remaining_)
+                                   : sizeof(buffer);
+            const ssize_t read_count = posix_fd::read_retry(read_fd, buffer, limit);
             if (read_count > 0) {
                 raw.append(buffer, static_cast<std::size_t>(read_count));
                 block = false;
+                if (output_remaining_ >= 0) {
+                    output_remaining_ -= read_count;
+                    if (!output_remaining_) {
+                        *eof = true;
+                        break;
+                    }
+                }
                 continue;
             }
             if (read_count == 0) {
-                if (continue_after_pty_output_stall()) {
+                if (output_remaining_ < 0 && continue_after_pty_output_stall()) {
                     continue;
                 }
+                if (output_remaining_ >= 0)
+                    *eof = true;
                 break;
             }
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                // Availability is a finite upper bound. A terminal driver may
+                // release fewer bytes than its earlier count; never wait for
+                // future output to fill that difference.
+                if (output_remaining_ >= 0)
+                    *eof = true;
                 // A root exit does not prove the PTY's other writers ended.
                 // The capture owner applies its finite post-exit drain window.
                 break;
             }
             if (errno == EIO) {
-                if (continue_after_pty_output_stall()) {
+                if (output_remaining_ < 0 && continue_after_pty_output_stall()) {
                     continue;
                 }
+                if (output_remaining_ >= 0)
+                    *eof = true;
                 break;
             }
             throw std::runtime_error(errno_error::operation_failed("read(stdout)", errno));
@@ -523,6 +564,9 @@ private:
 
     PosixChild child_;
     bool tty_;
+    // Negative means live capture; otherwise this owner drains exactly this
+    // many raw bytes, regardless of later writes from inherited descendants.
+    std::int64_t output_remaining_ = -1;
     UniqueFd input_write_;
     UniqueFd output_read_;
     CanonicalTextFilter canonical_filter_;

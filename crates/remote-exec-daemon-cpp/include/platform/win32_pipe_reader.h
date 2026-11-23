@@ -2,6 +2,9 @@
 
 #ifdef _WIN32
 
+#include <algorithm>
+#include <atomic>
+#include <exception>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -76,7 +79,15 @@ public:
             throw std::runtime_error(last_error_message("CreateEvent(exec output cancel)"));
         operation_.hEvent = ready_.get();
     }
-    void cancel() { SetEvent(cancelled_.get()); }
+    void cancel() {
+        interest_.store(Interest::Abandon);
+        SetEvent(cancelled_.get());
+    }
+    void request_finish() {
+        auto expected = Interest::Capture;
+        if (interest_.compare_exchange_strong(expected, Interest::Finish))
+            SetEvent(cancelled_.get());
+    }
     void finish(HANDLE pipe) {
         cancel();
         try {
@@ -91,7 +102,8 @@ public:
             );
         }
     }
-    bool cancelled() const { return WaitForSingleObject(cancelled_.get(), 0U) == WAIT_OBJECT_0; }
+    bool cancelled() const { return interest_.load() == Interest::Abandon; }
+    bool finishing() const { return interest_.load() == Interest::Finish; }
     HANDLE cancellation_event() const { return cancelled_.get(); }
 #ifdef REMOTE_EXEC_CPP_TESTING
     HANDLE completion_event_for_test() const { return ready_.get(); }
@@ -103,63 +115,153 @@ public:
             throw std::runtime_error(
                 "exec output requires CancelIo or NtCancelIoFile for overlapped cancellation"
             );
-        if (cancelled())
-            return finish_cancel(pipe);
-        if (!pending_) {
-            if (!ResetEvent(ready_.get()))
-                throw std::runtime_error(last_error_message("ResetEvent(exec output ready)"));
-            DWORD received = 0U;
-            if (ReadFile(pipe, buffer_, sizeof(buffer_), &received, &operation_)) {
-                *eof = received == 0U;
-                return std::string(buffer_, received);
+        for (;;) {
+            if (cancelled())
+                return finish_cancel(pipe);
+            if (failure_)
+                std::rethrow_exception(failure_);
+            if (interest_.load() == Interest::Finish && !tail_selected_) {
+                // This thread owns the original I/O and buffer. Settle it before
+                // taking the one finite snapshot; completion bytes aren't in it.
+                if (!ResetEvent(cancelled_.get()))
+                    throw std::runtime_error(last_error_message("ResetEvent(exec output finish)"));
+                if (cancelled())
+                    return finish_cancel(pipe);
+                auto completed = finish_cancel(pipe);
+                try {
+                    select_tail(pipe);
+                } catch (...) {
+                    if (completed.empty())
+                        throw;
+                    // The completed read already removed these bytes from the
+                    // pipe. Deliver them before reporting the snapshot failure.
+                    failure_ = std::current_exception();
+                    return completed;
+                }
+                if (!completed.empty()) {
+                    *eof = tail_remaining_ == 0U;
+                    return completed;
+                }
             }
-            const DWORD error = GetLastError();
-            if (closed_pipe(error)) {
+            if (tail_selected_ && tail_remaining_ == 0U) {
                 *eof = true;
                 return {};
             }
-            if (error != ERROR_IO_PENDING)
-                throw std::runtime_error(error_message_from_code("ReadFile(exec output)", error));
-            pending_ = true;
-        }
-        HANDLE events[] = {cancelled_.get(), ready_.get()};
-        const DWORD ready = WaitForMultipleObjects(2U, events, FALSE, timeout);
-        if (ready == WAIT_TIMEOUT)
-            return {};
-        if (ready == WAIT_OBJECT_0)
-            return finish_cancel(pipe);
-        if (ready != WAIT_OBJECT_0 + 1U) {
-            const DWORD error = GetLastError();
-            try {
-                (void)finish_cancel(pipe);
-            } catch (const std::exception& cleanup) {
+            if (!pending_) {
+                if (!ResetEvent(ready_.get()))
+                    throw std::runtime_error(last_error_message("ResetEvent(exec output ready)"));
+                DWORD received = 0U;
+                const DWORD limit = tail_selected_
+                                        ? std::min<DWORD>(sizeof(buffer_), tail_remaining_)
+                                        : sizeof(buffer_);
+                if (ReadFile(pipe, buffer_, limit, &received, &operation_))
+                    return collected(received, eof);
+                const DWORD error = GetLastError();
+                if (closed_pipe(error)) {
+                    *eof = true;
+                    return {};
+                }
+                if (error != ERROR_IO_PENDING)
+                    throw std::runtime_error(
+                        error_message_from_code("ReadFile(exec output)", error)
+                    );
+                pending_ = true;
+            }
+            HANDLE events[] = {cancelled_.get(), ready_.get()};
+            const DWORD ready = WaitForMultipleObjects(2U, events, FALSE, timeout);
+            if (ready == WAIT_TIMEOUT)
+                return {};
+            if (ready == WAIT_OBJECT_0)
+                continue;
+            if (ready != WAIT_OBJECT_0 + 1U) {
+                const DWORD error = GetLastError();
+                try {
+                    (void)finish_cancel(pipe);
+                } catch (const std::exception& cleanup) {
+                    throw std::runtime_error(
+                        error_message_from_code("WaitForMultipleObjects(exec output)", error)
+                        + "; collecting pending read: " + cleanup.what()
+                    );
+                }
                 throw std::runtime_error(
                     error_message_from_code("WaitForMultipleObjects(exec output)", error)
-                    + "; collecting pending read: " + cleanup.what()
                 );
             }
-            throw std::runtime_error(
-                error_message_from_code("WaitForMultipleObjects(exec output)", error)
-            );
+            DWORD received = 0U;
+            const BOOL completed = GetOverlappedResult(pipe, &operation_, &received, TRUE);
+            const DWORD error = completed ? ERROR_SUCCESS : GetLastError();
+            pending_ = false;
+            if (!completed) {
+                if (closed_pipe(error)) {
+                    *eof = true;
+                    return {};
+                }
+                throw std::runtime_error(
+                    error_message_from_code("GetOverlappedResult(exec output)", error)
+                );
+            }
+            return collected(received, eof);
+        }
+    }
+
+    // Win9x has synchronous anonymous pipes. Peek bounds each read without
+    // allocating the whole available tail or waiting for future descendant data.
+    std::string read_available(HANDLE pipe, bool* eof) {
+        *eof = false;
+        if (cancelled())
+            return {};
+        if (interest_.load() == Interest::Finish && !tail_selected_)
+            select_tail(pipe);
+        DWORD available = tail_selected_ ? tail_remaining_ : available_bytes(pipe, eof);
+        if (!available) {
+            *eof = *eof || tail_selected_;
+            return {};
         }
         DWORD received = 0U;
-        const BOOL completed = GetOverlappedResult(pipe, &operation_, &received, TRUE);
-        const DWORD error = completed ? ERROR_SUCCESS : GetLastError();
-        pending_ = false;
-        if (!completed) {
+        if (!ReadFile(
+                pipe,
+                buffer_,
+                std::min<DWORD>(sizeof(buffer_), available),
+                &received,
+                nullptr
+            )) {
+            const DWORD error = GetLastError();
             if (closed_pipe(error)) {
                 *eof = true;
                 return {};
             }
-            throw std::runtime_error(
-                error_message_from_code("GetOverlappedResult(exec output)", error)
-            );
+            throw std::runtime_error(error_message_from_code("ReadFile(exec output)", error));
         }
-        *eof = received == 0U;
-        return std::string(buffer_, received);
+        return collected(received, eof);
     }
 
 private:
+    enum class Interest { Capture, Finish, Abandon };
+
+    static DWORD available_bytes(HANDLE pipe, bool* eof = nullptr) {
+        DWORD available = 0U;
+        if (!PeekNamedPipe(pipe, nullptr, 0U, nullptr, &available, nullptr)) {
+            const DWORD error = GetLastError();
+            if (closed_pipe(error)) {
+                if (eof)
+                    *eof = true;
+                return 0U;
+            }
+            throw std::runtime_error(error_message_from_code("PeekNamedPipe(exec output)", error));
+        }
+        return available;
+    }
+    void select_tail(HANDLE pipe) {
+        tail_remaining_ = available_bytes(pipe);
+        tail_selected_ = true;
+    }
+    std::string collected(DWORD received, bool* eof) {
+        if (tail_selected_)
+            tail_remaining_ -= received;
+        *eof = received == 0U || (tail_selected_ && tail_remaining_ == 0U);
+        return std::string(buffer_, received);
+    }
+
     static bool closed_pipe(DWORD error) {
         return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA
                || error == ERROR_PIPE_NOT_CONNECTED;
@@ -204,6 +306,12 @@ private:
     OVERLAPPED operation_{};
     char buffer_[16384];
     bool pending_ = false;
+    std::atomic<Interest> interest_{Interest::Capture};
+    // Reader-owned raw-byte cutoff. Neither later writes nor finish requests
+    // increase it; abandonment remains independently observable during drain.
+    bool tail_selected_ = false;
+    DWORD tail_remaining_ = 0U;
+    std::exception_ptr failure_;
 };
 
 } // namespace remote_exec_win32

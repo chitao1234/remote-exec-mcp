@@ -111,6 +111,7 @@ mod tests {
             super::output_pump::SessionWriter::Closed,
             receiver,
             super::test_replay_log(),
+            || Ok(None),
         )
         .unwrap();
         session.exit_code = Some(0);

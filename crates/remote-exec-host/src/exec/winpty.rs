@@ -2,8 +2,6 @@ use std::ffi::OsString;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use super::session::output_pump::{CAPTURE_QUEUE_CHUNKS, CaptureWorker};
-use tokio::sync::mpsc::{Receiver, channel};
 use winptyrs::{AgentBuilder, AgentFlags, Child, EnvBlock, MouseMode, Pty, PtySize, SpawnConfig};
 
 use crate::exec::session::SpawnCommand;
@@ -90,8 +88,7 @@ pub(crate) fn supports_winpty() -> anyhow::Result<()> {
 
 pub(crate) struct SpawnedWinpty {
     pub session: Arc<WinptySession>,
-    pub receiver: Receiver<super::session::output_pump::CaptureResult>,
-    pub worker: CaptureWorker,
+    pub reader: super::session::reader::OutputReader,
     pub writer: super::session::reader::InputWriter,
     pub wake: super::session::reader::ReaderWake,
 }
@@ -119,15 +116,9 @@ pub(crate) fn spawn_winpty(
 
     let pty = Mutex::new(Some(pty));
     let child: Arc<Mutex<Child>> = Arc::new(Mutex::new(child));
-    let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
-    // The source's post-exit deadline requests the agent's final scrape.
-    // Its queued CONOUT bytes are then captured through real EOF.
-    let worker = super::session::spawn_utf8_output_reader(reader, sender)?;
-
     Ok(SpawnedWinpty {
         session: Arc::new(WinptySession { child, pty, agent }),
-        receiver,
-        worker,
+        reader,
         writer: super::session::reader::InputWriter::from_pipe(writer),
         wake,
     })

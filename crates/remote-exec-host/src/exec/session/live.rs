@@ -7,7 +7,7 @@ use tokio::sync::mpsc::Receiver;
 use super::super::canonical::TextSanitizer;
 use super::child::SessionChild;
 use super::output_pump::{
-    READ_CHUNK_BYTES, SessionExit, SessionOutput, SessionWriter, start_output_pump,
+    CaptureSource, READ_CHUNK_BYTES, SessionExit, SessionOutput, SessionWriter, start_output_pump,
 };
 use crate::exec::replay_log::ReplayLog;
 
@@ -34,6 +34,7 @@ pub(super) fn new_live_session(
     writer: SessionWriter,
     receiver: Receiver<super::output_pump::CaptureResult>,
     replay: ReplayLog,
+    start_reader: impl FnOnce() -> std::io::Result<Option<CaptureSource>>,
 ) -> anyhow::Result<LiveSession> {
     new_live_session_with_terminal_output_state(
         tty,
@@ -42,6 +43,7 @@ pub(super) fn new_live_session(
         receiver,
         replay,
         tty.then(super::pty_filter::TerminalOutputState::default),
+        start_reader,
     )
 }
 
@@ -52,6 +54,7 @@ pub(super) fn new_winpty_live_session(
     writer: SessionWriter,
     receiver: Receiver<super::output_pump::CaptureResult>,
     replay: ReplayLog,
+    start_reader: impl FnOnce() -> std::io::Result<Option<CaptureSource>>,
 ) -> anyhow::Result<LiveSession> {
     new_live_session_with_terminal_output_state(
         tty,
@@ -60,6 +63,7 @@ pub(super) fn new_winpty_live_session(
         receiver,
         replay,
         Some(super::pty_filter::TerminalOutputState::winpty()),
+        start_reader,
     )
 }
 
@@ -70,9 +74,13 @@ fn new_live_session_with_terminal_output_state(
     receiver: Receiver<super::output_pump::CaptureResult>,
     replay: ReplayLog,
     terminal_output_state: Option<super::pty_filter::TerminalOutputState>,
+    start_reader: impl FnOnce() -> std::io::Result<Option<CaptureSource>>,
 ) -> anyhow::Result<LiveSession> {
     let mut launch = super::process::LaunchGuard::new(&child)?;
     let process = super::process::SessionProcess::new(child)?;
+    // Complete fallible native setup before starting the reader. Its worker
+    // and wake are then installed together before the pump can observe EOF.
+    let source = start_reader()?;
     launch.installed();
     let output = start_output_pump(
         receiver,
@@ -81,6 +89,7 @@ fn new_live_session_with_terminal_output_state(
         (!tty).then(TextSanitizer::new),
         replay,
         Some(process.clone()),
+        source,
     );
     Ok(LiveSession {
         tty,

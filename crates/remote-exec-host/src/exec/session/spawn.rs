@@ -13,7 +13,7 @@ use crate::exec::replay_root::ReplayRoot;
 use super::child::{PtySession, SessionChild};
 use super::live::{LiveSession, new_live_session};
 use super::output_pump::{
-    CAPTURE_QUEUE_CHUNKS, CaptureResult, CaptureWorker, SessionOutput, SessionWriter,
+    CAPTURE_QUEUE_CHUNKS, CaptureResult, CaptureSource, CaptureWorker, SessionWriter,
 };
 use remote_exec_util::panic_message;
 
@@ -216,14 +216,13 @@ pub(super) fn spawn_pty(
     };
     let (writer, reader, wake) = io.attach(pty.master.as_ref())?;
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
-    let reader = spawn_output_reader(reader, sender)?;
-
     launch.installed(); // new_live_session takes over launch-failure responsibility.
-    let session = new_live_session(true, child, writer, receiver, replay)?;
-    let output = session.output_handle();
-    output.add_worker(reader);
-    install_reader_cancel(&output, wake);
-    Ok(session)
+    new_live_session(true, child, writer, receiver, replay, || {
+        Ok(Some(capture_source(
+            spawn_output_reader(reader, sender)?,
+            wake,
+        )))
+    })
 }
 
 fn spawn_pipe(
@@ -244,26 +243,34 @@ fn spawn_pipe(
     native::configure_pipe_command(&mut command, cmd, environment);
     let child = command.spawn()?;
     let (sender, receiver) = channel(CAPTURE_QUEUE_CHUNKS);
-    let session = new_live_session(
+    new_live_session(
         false,
         SessionChild::Pipe(Box::new(child)),
         SessionWriter::Closed,
         receiver,
         replay,
-    )?;
-
-    let output = session.output_handle();
-    output.add_worker(spawn_output_reader(reader, sender)?);
-    install_reader_cancel(&output, wake);
-
-    Ok(session)
+        || {
+            Ok(Some(capture_source(
+                spawn_output_reader(reader, sender)?,
+                wake,
+            )))
+        },
+    )
 }
 
-fn install_reader_cancel(output: &SessionOutput, wake: native::ReaderWake) {
+pub(super) fn capture_source(worker: CaptureWorker, wake: native::ReaderWake) -> CaptureSource {
     #[cfg(any(unix, windows))]
-    output.set_reader_cancel(move || wake.cancel());
+    let source = CaptureSource::new(worker, move |interest| match interest {
+        super::reader::ReadInterest::Capture => {}
+        super::reader::ReadInterest::Finish => wake.finish(),
+        super::reader::ReadInterest::Abandon => wake.cancel(),
+    });
     #[cfg(not(any(unix, windows)))]
-    let _ = (output, wake);
+    let source = {
+        let _ = wake;
+        CaptureSource::new(worker, |_| {})
+    };
+    source
 }
 
 fn spawn_output_reader(

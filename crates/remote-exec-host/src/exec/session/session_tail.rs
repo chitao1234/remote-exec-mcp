@@ -189,7 +189,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let log = ReplayLog::create_blocking(&root.path().join("00000000.bin"), 1024).unwrap();
         let (sender, receiver) = channel(64);
-        let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
+        let output =
+            start_output_pump(receiver, SessionWriter::Closed, None, None, log, None, None);
         let mut changes = output.subscribe();
         sender.send(Ok("persisted".into())).await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -260,6 +261,7 @@ mod tests {
             Some(TextSanitizer::new()),
             log,
             None,
+            None,
         );
         sender.send(Ok("hello".to_string())).await.unwrap();
         output.report_exit(crate::exec::session::SessionExit::Exited(0));
@@ -302,7 +304,8 @@ mod tests {
         let log =
             ReplayLog::create_blocking(&root.path().join("00000000.bin"), 8 * 1024 * 1024).unwrap();
         let (sender, receiver) = channel(super::super::output_pump::CAPTURE_QUEUE_CHUNKS);
-        let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
+        let output =
+            start_output_pump(receiver, SessionWriter::Closed, None, None, log, None, None);
         let mut tail = output.tail(output.attach().unwrap(), 0);
         assert!(matches!(
             tail.recv().await,
@@ -379,6 +382,7 @@ mod tests {
             Some(TextSanitizer::new()),
             log,
             None,
+            None,
         );
         sender.send(Ok("abcdefgh".to_string())).await.unwrap();
         let attachment = output.attach().expect("attach");
@@ -401,7 +405,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let log = ReplayLog::create_blocking(&root.path().join("00000000.bin"), 4).unwrap();
         let (sender, receiver) = channel(64);
-        let output = start_output_pump(receiver, SessionWriter::Closed, None, None, log, None);
+        let output =
+            start_output_pump(receiver, SessionWriter::Closed, None, None, log, None, None);
         sender.send(Ok("abcdefgh".into())).await.unwrap();
         output.report_exit(crate::exec::session::SessionExit::Exited(0));
         drop(sender);

@@ -13,7 +13,7 @@ use tokio::sync::mpsc::Sender;
 use super::super::capability::{default_pty_size, supports_pty};
 use super::super::output_pump::{CaptureResult, CaptureWorker, spawn_capture_worker};
 #[cfg(unix)]
-pub(super) use super::super::reader::PollWake as ReaderWake;
+pub(super) use super::super::reader::ReaderWake;
 use super::{
     CaptureDecoder, CaptureReader, LiveSession, PIPE_OUTPUT_READ_BUFFER_SIZE, ProcessEnvironment,
     ReplayRoot, SessionWriter, SpawnCommand, WindowsPtyBackendOverride, capture_read_error,

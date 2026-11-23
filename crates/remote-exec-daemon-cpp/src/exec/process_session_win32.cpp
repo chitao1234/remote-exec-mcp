@@ -632,22 +632,29 @@ public:
         throw ProcessPtyResizeUnsupportedError("PTY resize requires a tty session");
     }
 
+    void finish_output() override { output_reader_.request_finish(); }
+
     std::string read_output(bool block, bool* eof, std::string* carry) override {
         *eof = false;
         if (!needs_pipe_eof_fallback_) {
-            return canonical_filter_.push(decode_console_output_chunk(
-                output_reader_.read(stdout_read_.get(), block ? INFINITE : 0U, eof),
-                carry
-            ));
+            auto bytes = output_reader_.read(stdout_read_.get(), block ? INFINITE : 0U, eof);
+            if (output_reader_.cancelled())
+                *eof = true;
+            return canonical_filter_.push(decode_console_output_chunk(bytes, carry));
         }
-        if (output_reader_.cancelled())
+        if (output_reader_.cancelled()) {
+            *eof = true;
             return "";
+        }
         // Win9x lacks a named-pipe server and can keep detached COMMAND.COM
         // writers open. Preserve that backend's existing 25ms fallback, with
         // cancellation as an event wake rather than a new polling mechanism.
-        std::string output = read_console_output(stdout_read_.get(), false, eof, carry);
+        std::string output = decode_console_output_chunk(
+            output_reader_.read_available(stdout_read_.get(), eof),
+            carry
+        );
 #ifdef REMOTE_EXEC_CPP_TESTING
-        if (simulate_missing_pipe_eof_)
+        if (simulate_missing_pipe_eof_ && !output_reader_.finishing())
             *eof = false;
 #endif
         if (block && output.empty() && !*eof)
@@ -990,11 +997,13 @@ public:
           output_filter_(WINPTY_OUTPUT_DEBOUNCE_MS, WINPTY_OUTPUT_MAX_HOLD_MS) {}
 
     ~WinptyProcessSession() override { close_io(); }
-    OutputFinish finish_output() override {
+    void finish_output() override {
         {
             BasicLockGuard lock(stop_mutex_);
-            if (!winpty_.valid())
-                return OutputFinish::CancelReader;
+            if (!winpty_.valid()) {
+                output_reader_.cancel();
+                return;
+            }
             WinptyErrorHandle error;
             if (!winpty_finish_output(winpty_.get(), error.out_ptr()))
                 throw std::runtime_error(winpty_error_message("winpty_finish_output", &error));
@@ -1004,7 +1013,6 @@ public:
         // Never hold the control lock while waiting: abandonment can interrupt
         // a backpressured agent by closing its control connection.
         wait_for_windows_output_agent(agent_handle_.get());
-        return OutputFinish::DrainToEof;
     }
     void close_io() override {
         output_reader_.finish(stdout_read_.get());
@@ -1063,8 +1071,10 @@ public:
                 );
             }
             output = filter_raw(output_reader_.read(stdout_read_.get(), wait, eof), carry);
-            if (output_reader_.cancelled())
+            if (output_reader_.cancelled()) {
+                *eof = true;
                 return output;
+            }
             if (*eof)
                 return output + flush_carry(carry);
             if (!output.empty() || !block)

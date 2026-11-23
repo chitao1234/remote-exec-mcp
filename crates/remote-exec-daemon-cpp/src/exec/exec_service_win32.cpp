@@ -10,14 +10,8 @@ using exec_service_detail::outcome_from_exception;
 using exec_service_detail::request_availability;
 
 struct ExecReaderWork {
-    enum class Interest { Capture, Finish, Abandon };
-    std::atomic<Interest> interest{Interest::Capture};
-    bool abandoned() const { return interest.load() == Interest::Abandon; }
-    bool finishing() const { return interest.load() == Interest::Finish; }
-    void request_finish() {
-        auto expected = Interest::Capture;
-        (void)interest.compare_exchange_strong(expected, Interest::Finish);
-    }
+    std::atomic<bool> abandoned_{false};
+    bool abandoned() const { return abandoned_.load(); }
     std::thread worker;
     BasicMutex mutex;
     std::shared_ptr<ExecCaptureAcceptance> waiting;
@@ -39,7 +33,7 @@ struct ExecReaderWork {
         std::shared_ptr<ExecCaptureAcceptance> acceptance;
         {
             BasicLockGuard lock(mutex);
-            interest.store(Interest::Abandon);
+            abandoned_.store(true);
             acceptance.swap(waiting);
         }
         if (acceptance)
@@ -58,7 +52,6 @@ void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
             try {
                 batch->bytes =
                     session->process->read_output(true, &batch->eof, &session->decode_carry);
-                batch->eof = batch->eof || reader->finishing();
                 if (batch->eof)
                     batch->bytes += session->process->flush_carry(&session->decode_carry);
             } catch (...) {
@@ -101,17 +94,13 @@ void ExecService::finish_native_output(
 ) {
     // The backend's agent/control RPC can block. The existing reader continues
     // accepting its final output while this owned finish work runs.
-    const auto reader = session->reader;
-    work->worker = std::thread([this, session, work, reader]() {
-        OutputFinish finish = OutputFinish::CancelReader;
+    work->worker = std::thread([this, session, work]() {
         try {
-            finish = session->process->finish_output();
+            session->process->finish_output();
         } catch (...) {
             work->failure = std::current_exception();
-        }
-        if (finish == OutputFinish::CancelReader) {
-            if (reader)
-                reader->request_finish();
+            // Preserve completed I/O, but don't wait forever for a producer
+            // whose final flush failed. The owner publishes CaptureFailed.
             session->process->cancel_output();
         }
         session_loop_->post([this, session, work]() {
