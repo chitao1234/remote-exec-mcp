@@ -1,6 +1,7 @@
 #include "test_assert.h"
 #ifdef _WIN32
 #include "test_console_shutdown_windows.h"
+#include "test_error_mode_windows.h"
 #include "test_exec_output_cancel_windows.h"
 #include "test_exec_output_windows.h"
 #else
@@ -729,6 +730,17 @@ void test_event_loop() {
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
+    const std::string mode = argc == 2                                   ? argv[1]
+                             : argc == 3 && std::string(argv[1]) == "/C" ? argv[2]
+                                                                         : "";
+    if (mode == "--error-mode-child" || mode == "--error-mode-crash")
+        return error_mode_testing::child(mode == "--error-mode-crash");
+    if (mode == "--error-mode-worker")
+        return error_mode_testing::worker();
+    if (mode == "--error-mode") {
+        error_mode_testing::test_startup();
+        return 0;
+    }
     if ((argc == 2 && std::string(argv[1]) == "--exec-cancel-worker")
         || (argc == 3 && std::string(argv[1]) == "/C"
             && std::string(argv[2]) == "--exec-cancel-worker"))
@@ -786,6 +798,7 @@ int main(int argc, char** argv) {
 #endif
 #ifdef _WIN32
     if (!network_only) {
+        error_mode_testing::test_startup();
         test_windows_external_process_output();
         test_console_shutdown_waits_for_cleanup();
         test_windows_output_reader_cancel();

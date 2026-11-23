@@ -588,8 +588,16 @@ impl From<CliTransferSymlinkMode> for TransferSymlinkMode {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    remote_exec_util::init_process_error_mode();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("build remote-exec runtime");
+    runtime.block_on(run())
+}
+
+async fn run() -> ExitCode {
     let exit_code = match try_main().await {
         Ok(exit_code) => exit_code,
         Err(err) => {

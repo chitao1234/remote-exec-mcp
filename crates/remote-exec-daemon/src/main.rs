@@ -1,6 +1,7 @@
 use remote_exec_util::shutdown::ShutdownSignal;
 
 fn main() -> anyhow::Result<()> {
+    remote_exec_util::init_process_error_mode();
     remote_exec_daemon::logging::init_logging();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

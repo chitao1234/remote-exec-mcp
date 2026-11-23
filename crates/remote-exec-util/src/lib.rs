@@ -2,9 +2,12 @@ use std::io::IsTerminal;
 
 use tracing_subscriber::EnvFilter;
 
+mod process_error_mode;
 pub mod reconnect_log;
 pub mod shutdown;
 pub mod toml_config;
+
+pub use process_error_mode::init_process_error_mode;
 
 /// Preserve the payload at an existing task's unwind boundary.
 pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {

@@ -19,6 +19,16 @@
 
 namespace platform {
 
+void initialize_process_error_mode() {
+#ifdef _WIN32
+    // Children inherit this unattended policy. SetErrorMode is process-wide;
+    // preserve inherited flags once at startup, never toggle it around spawn.
+    const UINT required = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
+    const UINT inherited = SetErrorMode(required);
+    SetErrorMode(inherited | required);
+#endif
+}
+
 std::uint64_t monotonic_ms() {
 #ifdef _WIN32
     static detail::TickClock32 clock;

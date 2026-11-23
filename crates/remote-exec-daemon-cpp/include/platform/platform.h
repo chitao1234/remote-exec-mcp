@@ -59,6 +59,9 @@ inline std::string operation_failed(const std::string& operation, int errnum) {
 
 namespace platform {
 
+// Executable startup only: call before creating threads or child processes.
+void initialize_process_error_mode();
+
 std::uint64_t monotonic_ms();
 void sleep_ms(unsigned long ms);
 

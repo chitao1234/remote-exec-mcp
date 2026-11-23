@@ -4,9 +4,11 @@
 
 #include "core/config.h"
 #include "core/logging.h"
+#include "platform/platform.h"
 #include "runtime/server.h"
 
 int main(int argc, char** argv) {
+    platform::initialize_process_error_mode();
     init_logging();
 
     if (argc != 2) {

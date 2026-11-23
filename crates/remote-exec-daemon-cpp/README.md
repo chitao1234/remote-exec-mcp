@@ -317,6 +317,9 @@ bundles need `sh` for the patch CLI test.
 
 ## Platform and usage notes
 
+- Windows startup and crash errors return without system error dialogs. On
+  Windows 9x/Me, `COMMAND.COM` does not preserve this setting for programs it
+  starts, so those programs can still display error dialogs.
 - POSIX PTYs require platform support; Windows PTYs require a usable WinPTY.
   Without one, the daemon reports PTY support as unavailable. Request `tty=true`
   when an interactive command requires a PTY.
