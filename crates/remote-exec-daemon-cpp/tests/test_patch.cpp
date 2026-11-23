@@ -1,4 +1,6 @@
 #include "test_assert.h"
+#include <algorithm>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -21,6 +23,72 @@ static std::string read_text(const fs::path& path) {
 
 static void write_text(const fs::path& path, const std::string& value) {
     fs::write_file_bytes(path, value);
+}
+
+// Keep large fixtures and their expected bytes out of the live heap while the
+// patch implementation owns its source. These helpers still check every byte.
+static void write_repeated_text(
+    const fs::path& path,
+    const std::string& prefix,
+    char fill,
+    std::size_t count,
+    const std::string& suffix
+) {
+    ScopedFile file(fs::open_file(path, "wb"));
+    TEST_ASSERT(file.valid());
+    TEST_ASSERT(std::fwrite(prefix.data(), 1U, prefix.size(), file.get()) == prefix.size());
+    char buffer[8192];
+    std::fill(buffer, buffer + sizeof(buffer), fill);
+    while (count) {
+        const auto size = std::min<std::size_t>(count, sizeof(buffer));
+        TEST_ASSERT(std::fwrite(buffer, 1U, size, file.get()) == size);
+        count -= size;
+    }
+    TEST_ASSERT(std::fwrite(suffix.data(), 1U, suffix.size(), file.get()) == suffix.size());
+    TEST_ASSERT(std::fflush(file.get()) == 0);
+}
+
+static void assert_file_part(FILE* file, const std::string& expected) {
+    char buffer[8192];
+    for (std::size_t offset = 0U; offset < expected.size();) {
+        const auto size = std::min<std::size_t>(expected.size() - offset, sizeof(buffer));
+        TEST_ASSERT(std::fread(buffer, 1U, size, file) == size);
+        TEST_ASSERT(std::memcmp(buffer, expected.data() + offset, size) == 0);
+        offset += size;
+    }
+}
+
+static void assert_file_repeated(FILE* file, char fill, std::size_t count) {
+    char buffer[8192];
+    while (count) {
+        const auto size = std::min<std::size_t>(count, sizeof(buffer));
+        TEST_ASSERT(std::fread(buffer, 1U, size, file) == size);
+        TEST_ASSERT(
+            std::find_if(buffer, buffer + size, [fill](char byte) { return byte != fill; })
+            == buffer + size
+        );
+        count -= size;
+    }
+}
+
+static void assert_file_end(FILE* file) {
+    TEST_ASSERT(std::fgetc(file) == EOF);
+    TEST_ASSERT(!std::ferror(file));
+}
+
+static void assert_repeated_text(
+    const fs::path& path,
+    const std::string& prefix,
+    char fill,
+    std::size_t count,
+    const std::string& suffix
+) {
+    ScopedFile file(fs::open_file(path, "rb"));
+    TEST_ASSERT(file.valid());
+    assert_file_part(file.get(), prefix);
+    assert_file_repeated(file.get(), fill, count);
+    assert_file_part(file.get(), suffix);
+    assert_file_end(file.get());
 }
 
 static void expect_patch_failure(const fs::path& root, const std::string& patch) {
@@ -238,25 +306,30 @@ static void assert_lazy_patch_lines(const fs::path& root) {
     const auto path = root / "many-lines.txt";
     // Millions of lines must stay one source allocation rather than millions
     // of owning strings or even a file-sized line index.
-    write_text(path, std::string(PATCH_MAX_FILE_BYTES, '\n'));
+    write_repeated_text(path, "", '\n', PATCH_MAX_FILE_BYTES, "");
     apply_patch(
         root.string(),
         "*** Begin Patch\n*** Update File: " + fs::name_string("many-lines.txt")
             + "\n@@\n-\n-\n+\n*** End Patch\n"
     );
-    const auto result = read_text(path);
-    TEST_ASSERT(result.size() == PATCH_MAX_FILE_BYTES - 1U);
-    TEST_ASSERT(result.find_first_not_of('\n') == std::string::npos);
+    assert_repeated_text(path, "", '\n', PATCH_MAX_FILE_BYTES - 1U, "");
 
     const auto context_path = root / "many-context-lines.txt";
-    write_text(context_path, std::string(1024U * 1024U, '\n'));
+    write_repeated_text(context_path, "", '\n', 1024U * 1024U, "");
     const auto context = std::string(512U * 1024U, '\n');
     apply_patch(
         root.string(),
         "*** Begin Patch\n*** Update File: " + fs::name_string("many-context-lines.txt") + "\n@@\n"
             + context + "+middle\n*** End Patch\n"
     );
-    TEST_ASSERT(read_text(context_path) == context + "middle\n" + context);
+    {
+        ScopedFile file(fs::open_file(context_path, "rb"));
+        TEST_ASSERT(file.valid());
+        assert_file_repeated(file.get(), '\n', context.size());
+        assert_file_part(file.get(), "middle\n");
+        assert_file_repeated(file.get(), '\n', context.size());
+        assert_file_end(file.get());
+    }
 
     write_text(root / "hunk-after-change.txt", "before\nold\ntail\n");
     apply_patch(
@@ -272,21 +345,21 @@ static void assert_lazy_patch_lines(const fs::path& root) {
 
 static void assert_borrowed_patch_control_lines(const fs::path& root) {
     const std::string long_line(1024U * 1024U, 'x');
-    const auto add_patch =
-        "*** Begin Patch\n*** Add File: " + fs::name_string("long-added-line.txt") + "\n+"
-        + long_line + "\n*** End Patch\n";
     {
+        const auto add_patch =
+            "*** Begin Patch\n*** Add File: " + fs::name_string("long-added-line.txt") + "\n+"
+            + long_line + "\n*** End Patch\n";
         allocation_probe::Capture capture;
         apply_patch(root.string(), add_patch);
         // The request was built before capture. Parsing, preflight and streamed
         // Add output need no line-sized copy; leave room for fixed I/O batches.
         TEST_ASSERT(allocation_probe::largest <= 128U * 1024U);
     }
-    TEST_ASSERT(read_text(root / "long-added-line.txt") == long_line + "\n");
+    assert_repeated_text(root / "long-added-line.txt", "", 'x', long_line.size(), "\n");
 
     // The first hunk may start with a body line instead of @@. Its full length
     // must not become a temporary owning structural/header string.
-    write_text(root / "long-implicit-line.txt", long_line + "\n");
+    write_repeated_text(root / "long-implicit-line.txt", "", 'x', long_line.size(), "\n");
     apply_patch(
         root.string(),
         "*** Begin Patch\n*** Update File: " + fs::name_string("long-implicit-line.txt") + "\n-"
@@ -432,36 +505,41 @@ static void assert_multibyte_utf8_detection() {
 #endif
 
 static void assert_patch_size_limits(const fs::path& root) {
-    const std::string prefix =
-        "*** Begin Patch\n*** Add File: " + fs::name_string("exact-input.txt") + "\n+";
-    const std::string suffix = "\n*** End Patch\n";
-    const std::string exact_input =
-        prefix + std::string(PATCH_MAX_INPUT_BYTES - prefix.size() - suffix.size(), 'a') + suffix;
-    TEST_ASSERT(exact_input.size() == PATCH_MAX_INPUT_BYTES);
-    TEST_ASSERT(apply_patch(root.string(), exact_input).updated_paths.size() == 1U);
+    {
+        const std::string prefix =
+            "*** Begin Patch\n*** Add File: " + fs::name_string("exact-input.txt") + "\n+";
+        const std::string suffix = "\n*** End Patch\n";
+        std::string exact_input;
+        exact_input.reserve(PATCH_MAX_INPUT_BYTES + 1U);
+        exact_input += prefix;
+        exact_input.append(PATCH_MAX_INPUT_BYTES - prefix.size() - suffix.size(), 'a');
+        exact_input += suffix;
+        TEST_ASSERT(exact_input.size() == PATCH_MAX_INPUT_BYTES);
+        TEST_ASSERT(apply_patch(root.string(), exact_input).updated_paths.size() == 1U);
 
-    bool limited = false;
-    try {
-        apply_patch(root.string(), exact_input + "\n");
-    } catch (const PatchLimitError&) {
-        limited = true;
+        bool limited = false;
+        try {
+            exact_input.push_back('\n');
+            apply_patch(root.string(), exact_input);
+        } catch (const PatchLimitError&) {
+            limited = true;
+        }
+        TEST_ASSERT(limited);
     }
-    TEST_ASSERT(limited);
 
     const auto boundary = root / "file-at-limit.txt";
-    std::string contents = "old\n" + std::string(PATCH_MAX_FILE_BYTES - 5U, 'x') + "\n";
-    write_text(boundary, contents);
+    const auto fill_bytes = PATCH_MAX_FILE_BYTES - 5U;
+    write_repeated_text(boundary, "old\n", 'x', fill_bytes, "\n");
     const auto exact_update = apply_patch(
         root.string(),
         "*** Begin Patch\n*** Update File: " + fs::name_string("file-at-limit.txt")
             + "\n@@\n-old\n+new\n*** End Patch\n"
     );
     TEST_ASSERT(exact_update.updated_paths.size() == 1U);
-    contents.replace(0U, 3U, "new");
-    TEST_ASSERT(read_text(boundary) == contents);
+    assert_repeated_text(boundary, "new\n", 'x', fill_bytes, "\n");
     // The original file fits, but the result does not. It must be rejected
     // before opening/truncating that file, including a move's destination.
-    limited = false;
+    bool limited = false;
     try {
         apply_patch(
             root.string(),
@@ -473,7 +551,7 @@ static void assert_patch_size_limits(const fs::path& root) {
         limited = true;
     }
     TEST_ASSERT(limited);
-    TEST_ASSERT(read_text(boundary) == contents);
+    assert_repeated_text(boundary, "new\n", 'x', fill_bytes, "\n");
     const auto destination = root / "move-limit-destination.txt";
     write_text(destination, "keep destination\n");
     limited = false;
@@ -490,12 +568,11 @@ static void assert_patch_size_limits(const fs::path& root) {
         limited = true;
     }
     TEST_ASSERT(limited);
-    TEST_ASSERT(read_text(boundary) == contents);
+    assert_repeated_text(boundary, "new\n", 'x', fill_bytes, "\n");
     TEST_ASSERT(read_text(destination) == "keep destination\n");
 
     const auto oversized = root / "file-over-limit.txt";
-    contents.push_back('!');
-    write_text(oversized, contents);
+    write_repeated_text(oversized, "new\n", 'x', fill_bytes, "\n!");
     limited = false;
     try {
         apply_patch(
@@ -514,7 +591,7 @@ static void assert_patch_size_limits(const fs::path& root) {
     }
     TEST_ASSERT(limited);
     TEST_ASSERT(read_text(root / "before-limit.txt") == "kept\n");
-    TEST_ASSERT(read_text(oversized) == contents);
+    assert_repeated_text(oversized, "new\n", 'x', fill_bytes, "\n!");
     TEST_ASSERT(
         apply_patch(
             root.string(),
