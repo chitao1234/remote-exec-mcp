@@ -69,12 +69,20 @@ public:
         int interest,
         const std::function<void(const SocketReadyEvents&)>& on_events
     );
+    // add rejects an existing descriptor. Change interest in place, or remove
+    // before installing another owner. Removal invalidates queued readiness;
+    // it does not cancel native I/O or interrupt a callback already executing.
+    // An old registration owner must not later call remove(fd) after that fd
+    // has been installed for a different owner.
     bool set_interest(SOCKET fd, int interest);
     void remove(SOCKET fd);
+    // Deferred FIFO dispatch, never inline. Stop ends dispatch; late handoffs
+    // remain owned until teardown. Teardown closes admission before releasing
+    // captures. Producers must be joined before destroying the loop itself.
     void post(const std::function<void()>& fn);
     Timer add_timer(std::uint64_t deadline_ms, std::function<void(TimerKey)> fn);
     bool cancel_timer(Timer& timer) { return timer.cancel(); }
-    void run();
+    void run(); // One-shot; stop is a request, not a cleanup/join barrier.
     void stop();
 
     EventLoop(const EventLoop&) = delete;

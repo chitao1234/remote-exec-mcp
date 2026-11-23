@@ -42,7 +42,7 @@ EventLoop::Timer EventLoopTimerQueue::add(std::uint64_t deadline, Callback callb
     const Key key(deadline, next_id_++);
     const bool earlier = pending_.empty() || key < pending_.begin()->first;
     pending_.emplace(key, std::move(callback));
-    if (earlier && wake_ && runner_ != std::this_thread::get_id())
+    if (earlier && wake_)
         wake_();
     return EventLoop::Timer(shared_from_this(), EventLoop::TimerKey(key.first, key.second));
 }
@@ -57,7 +57,7 @@ bool EventLoopTimerQueue::cancel(EventLoop::TimerKey key) {
         const bool earliest = found == pending_.begin();
         detached.swap(found->second);
         pending_.erase(found);
-        if (earliest && wake_ && runner_ != std::this_thread::get_id())
+        if (earliest && wake_)
             wake_();
     }
     // Captures can cancel another timer or deregister loop-owned resources.
@@ -97,11 +97,6 @@ bool EventLoopTimerQueue::next_deadline(std::uint64_t* deadline) {
 void EventLoopTimerQueue::set_wake(std::function<void()> wake) {
     BasicLockGuard lock(mutex_);
     wake_ = std::move(wake);
-}
-
-void EventLoopTimerQueue::set_runner() {
-    BasicLockGuard lock(mutex_);
-    runner_ = std::this_thread::get_id();
 }
 
 void EventLoopTimerQueue::close() {

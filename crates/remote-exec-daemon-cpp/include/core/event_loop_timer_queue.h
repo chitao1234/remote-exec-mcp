@@ -3,7 +3,6 @@
 #include <functional>
 #include <map>
 #include <memory>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,7 +21,6 @@ struct EventLoopTimerQueue : std::enable_shared_from_this<EventLoopTimerQueue> {
     Callback claim(EventLoop::TimerKey key);
     bool next_deadline(std::uint64_t* deadline);
     void set_wake(std::function<void()> wake);
-    void set_runner();
     void close();
 
 private:
@@ -30,8 +28,7 @@ private:
     std::map<Key, Callback> pending_;
     std::uint64_t next_id_ = 1U;
     bool closed_ = false;
-    std::thread::id runner_;
-    // Only the nonblocking wake write runs under the queue lock. close() clears
-    // it before the backend closes its wake descriptor.
+    // Wake may acquire the loop work mutex; the runner never holds that mutex
+    // while accessing this queue. close() disconnects wake before native teardown.
     std::function<void()> wake_;
 };

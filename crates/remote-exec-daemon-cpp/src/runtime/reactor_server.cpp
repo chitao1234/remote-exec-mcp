@@ -896,7 +896,10 @@ void ReactorServer::run() {
 
 void ReactorServer::request_stop() {
     shutting_down_.store(true);
-    if (loops_.empty()) {
+    // Finalization closes this cross-thread entry point before releasing any
+    // loop. Keep the lock through submission, never through owner cleanup.
+    BasicLockGuard lock(connections_mutex_);
+    if (finalized_ || loops_.empty()) {
         return;
     }
     loops_[0]->post([this]() {
@@ -1174,10 +1177,13 @@ void ReactorServer::on_mux_conn_closed(std::size_t shard) {
 }
 
 void ReactorServer::finalize() {
-    if (finalized_) {
-        return;
+    {
+        BasicLockGuard lock(connections_mutex_);
+        if (finalized_) {
+            return;
+        }
+        finalized_ = true;
     }
-    finalized_ = true;
     shutting_down_.store(true);
     if (exec_) {
         exec_->cancel_all();

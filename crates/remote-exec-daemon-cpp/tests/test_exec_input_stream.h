@@ -58,7 +58,14 @@ inline void test_finite_exec_input_over_mux() {
             MessageKind kind;
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), stream, &kind, &body));
-            TEST_ASSERT(kind == expected);
+            if (kind != expected) {
+                TEST_FAIL_MESSAGE(
+                    "finite exec input stream " + std::to_string(stream) + " expected "
+                    + remote_exec::contract::message_kind_name(expected) + ", received "
+                    + remote_exec::contract::message_kind_name(kind)
+                    + "; body=" + test_wire_fixture::json(kind, body).dump()
+                );
+            }
         };
         remote_exec::wire::ExecStartRequest start;
         start = test_commands::delay_request(30000UL);
@@ -102,15 +109,15 @@ inline void test_finite_exec_input_over_mux() {
         pump(client, peer.get());
         native_ping(client, peer.get(), 301U);
         TEST_ASSERT(!exec.find_output(running.daemon_session_id)->terminal());
-#ifndef _WIN32
         const auto wait_text = [&](const std::shared_ptr<ExecReplayLog>& output,
                                    const std::string& text) {
-            const auto deadline = platform::monotonic_ms() + 3000U;
+            const auto deadline = platform::monotonic_ms() + 5000U;
             while (output->read(0U, 4096U).bytes.find(text) == std::string::npos
                    && platform::monotonic_ms() < deadline)
                 platform::sleep_ms(1U);
             TEST_ASSERT(output->read(0U, 4096U).bytes.find(text) != std::string::npos);
         };
+#ifndef _WIN32
         const auto stop = [&](const std::string& id) {
             std::uint32_t stream;
             TEST_ASSERT(client.open_stream(&stream));
@@ -268,14 +275,26 @@ inline void test_finite_exec_input_over_mux() {
             TEST_ASSERT(partial_log->terminal());
         }
 #else
+        start.cmd = "--test-delay-ready 30000";
+        const auto interrupt_started = platform::monotonic_ms();
         const auto windows_child = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+        const auto windows_output = exec.find_output(windows_child.daemon_session_id);
+        TEST_ASSERT(windows_output);
+        wait_text(windows_output, "READY");
         const auto windows_interrupt = begin(windows_child.daemon_session_id, 1U);
         write_data(windows_interrupt, "\x03");
         finish(windows_interrupt);
         response(windows_interrupt, MessageKind::ExecWriteResponse);
         const auto windows_result =
             collect_exec(client, peer.get(), windows_child.daemon_session_id);
-        TEST_ASSERT(windows_result.exit_code != 0);
+        if (windows_result.exit_code == 0)
+            TEST_FAIL_MESSAGE(
+                "Windows interrupt candidate unexpectedly exited successfully after "
+                + std::to_string(platform::monotonic_ms() - interrupt_started) + " ms; command=`"
+                + start.cmd + "`; shell=`"
+                + (start.shell.has ? start.shell.value : std::string("<default>")) + "`; session=`"
+                + windows_child.daemon_session_id + "`; output=" + windows_result.output
+            );
 #endif
         // An empty poll does not retain physical source capacity. If release
         // wins before its FIN, its eventual error must also release callbacks.

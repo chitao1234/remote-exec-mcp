@@ -777,7 +777,7 @@ void ExecService::write_input_async(
 void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& work) {
     session_loop_->post([this, work]() {
         const auto session = work->session.lock();
-        if (!session) {
+        if (!session || session->retirement) {
             if (work->phase == ExecControlWork::Phase::Finished)
                 return;
             work->phase = ExecControlWork::Phase::Finished;
@@ -796,9 +796,7 @@ void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& wor
                 && (work->interest->cancelled.load() || platform::monotonic_ms() >= work->deadline))
                 result = catalog_error("request_timeout", "exec input was cancelled or timed out");
             if (!result.has_error && work->kind == ExecControlWork::Kind::InterruptCandidate) {
-                if (session->retirement)
-                    result = catalog_error("unknown_session", "Unknown daemon session");
-                else if (work->failure)
+                if (work->failure)
                     result = *work->failure;
                 else if (work->received != work->expected)
                     result = catalog_error("bad_request", "exec input is truncated");

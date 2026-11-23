@@ -36,6 +36,10 @@
 #include "platform/socket.h"
 #include "port_forward/port_forward_socket_ops.h"
 #include "runtime/reactor_server.h"
+#include "test_event_loop_dispatch.h"
+#include "test_event_loop_lifecycle.h"
+#include "test_event_loop_wake.h"
+#include "test_reactor_shutdown.h"
 #include "test_reconnect_diagnostics.h"
 #include "test_socket.h"
 #include "test_tls_handshake_timeout.h"
@@ -757,6 +761,21 @@ int main(int argc, char** argv) {
     }
 #endif
     NetworkSession network;
+    if (argc == 2 && std::string(argv[1]) == "--event-loop-wake") {
+        event_loop_wake_test::run();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--event-loop-dispatch") {
+        event_loop_dispatch_test::run();
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--event-loop") {
+        event_loop_wake_test::run();
+        event_loop_dispatch_test::run();
+        event_loop_lifecycle_test::run();
+        reactor_shutdown_test::run();
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--connect-refused") {
         std::printf(
             "closed loopback connect native error: %d\n",
@@ -784,6 +803,9 @@ int main(int argc, char** argv) {
     test_byte_buffer();
     test_timer_cancellation_and_arm_identity();
     test_timer_added_to_an_idle_loop_wakes_it();
+    event_loop_wake_test::run();
+    event_loop_dispatch_test::run();
+    event_loop_lifecycle_test::run();
     test_cached_watchers_follow_interest_and_callback_changes();
     test_event_loop();
     test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
@@ -792,6 +814,7 @@ int main(int argc, char** argv) {
 #endif
     test_shutdown_waits_for_each_shards_owner_cleanup();
     test_failed_shard_preserves_cause_and_closes_on_its_owner();
+    reactor_shutdown_test::run();
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
     test_tls_handshake_deadlines();
     tls_timeout_test::client_rejects_a_mismatched_dns_name();

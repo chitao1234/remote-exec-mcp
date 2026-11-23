@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -31,8 +32,8 @@ inline bool run_delay_fixture(int argc, char** argv) {
     if (argc != 3)
         return false;
     std::string command;
-    if (std::string(argv[1]) == "--test-delay")
-        command = std::string("--test-delay ") + argv[2];
+    if (std::string(argv[1]) == "--test-delay" || std::string(argv[1]) == "--test-delay-ready")
+        command = std::string(argv[1]) + " " + argv[2];
     else if (std::string(argv[1]) == "/C")
         command = argv[2];
     else
@@ -40,8 +41,13 @@ inline bool run_delay_fixture(int argc, char** argv) {
     std::istringstream input(command);
     std::string operation;
     unsigned long milliseconds = 0U;
-    if (!(input >> operation >> milliseconds) || operation != "--test-delay" || !input.eof())
+    if (!(input >> operation >> milliseconds)
+        || (operation != "--test-delay" && operation != "--test-delay-ready") || !input.eof())
         return false;
+    if (operation == "--test-delay-ready") {
+        std::fputs("READY\n", stdout);
+        std::fflush(stdout);
+    }
     Sleep(milliseconds);
     return true;
 }

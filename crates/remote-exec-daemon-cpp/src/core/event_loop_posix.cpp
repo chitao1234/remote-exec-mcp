@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <deque>
 #include <map>
+#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -33,14 +34,11 @@ short poll_events(int interest) {
     return events;
 }
 
-struct ReadyCallback {
-    ReadyCallback(
-        const std::function<void(const SocketReadyEvents&)>& callback_value,
-        const SocketReadyEvents& events_value
-    )
-        : callback(callback_value), events(events_value) {}
-
-    std::function<void(const SocketReadyEvents&)> callback;
+struct ReadyEvent {
+    ReadyEvent(SOCKET value, std::uint64_t identity, const SocketReadyEvents& ready)
+        : fd(value), registration(identity), events(ready) {}
+    SOCKET fd;
+    std::uint64_t registration;
     SocketReadyEvents events;
 };
 
@@ -48,13 +46,14 @@ struct ReadyCallback {
 
 struct EventLoop::Impl {
     struct Entry {
-        Entry() : interest(0), watch_index(0U) {}
+        Entry() : interest(0), watch_index(0U), registration(0U) {}
         int interest;
         std::size_t watch_index;
+        std::uint64_t registration;
         std::function<void(const SocketReadyEvents&)> on_events;
     };
 
-    Impl() : wake_read(-1), wake_write(-1), stop_requested(false), capacity(MAX_WATCHED_SOCKETS) {}
+    Impl() : wake_read(-1), wake_write(-1), capacity(MAX_WATCHED_SOCKETS) {}
 
     std::map<SOCKET, Entry> fds;
     std::atomic<std::size_t> watched{0U};
@@ -63,28 +62,123 @@ struct EventLoop::Impl {
     BasicMutex mutex;
     int wake_read;
     int wake_write;
-    bool stop_requested;
+    enum class State { Open, StopRequested, Closed };
+    State state = State::Open;
+    // Protected with posted/stop by mutex. Only a prepared native wait needs
+    // notification; every native wake write runs under that same mutex.
+    bool wake_armed = false;
+    const char* wake_failure = nullptr;
+    int wake_failure_error = 0;
+    int deferred_wake_error = 0;
     std::size_t capacity;
     bool watchers_dirty = true;
     std::vector<struct pollfd> poll_fds;
     std::vector<SOCKET> poll_sockets;
-    std::vector<ReadyCallback> ready_callbacks;
+    std::vector<ReadyEvent> ready_events;
+    std::uint64_t next_registration = 1U;
+
+    void notify_locked() {
+        if (!wake_armed || wake_failure)
+            return;
+        const char byte = 1;
+        const auto sent = posix_fd::write_retry(wake_write, &byte, 1);
+        if (sent == 1) {
+            wake_armed = false;
+            deferred_wake_error = 0;
+            return;
+        }
+        const int error = sent < 0 ? errno : 0;
+        if (error == EAGAIN || error == EWOULDBLOCK || error == ENOBUFS || error == ENOMEM) {
+            deferred_wake_error = error;
+            return;
+        }
+        wake_failure = "event loop wake write failed or made no progress";
+        wake_failure_error = error;
+    }
+
+    void finish_wait(bool wake_ready) {
+        BasicLockGuard lock(mutex);
+        wake_armed = false;
+        if (!wake_ready)
+            return;
+        char buffer[256];
+        for (;;) {
+            const auto count = posix_fd::read_retry(wake_read, buffer, sizeof(buffer));
+            if (count > 0)
+                continue;
+            const int error = count < 0 ? errno : 0;
+            if (error == EAGAIN || error == EWOULDBLOCK)
+                return;
+            if (!wake_failure) {
+                wake_failure = count == 0 ? "event loop wake read reached unexpected EOF"
+                                          : "event loop wake read failed";
+                wake_failure_error = error;
+            }
+            return;
+        }
+    }
+
+    bool stopping(int* reported_deferred) {
+        const char* operation;
+        int error, deferred;
+        bool stop;
+        {
+            BasicLockGuard lock(mutex);
+            operation = wake_failure;
+            error = wake_failure_error;
+            deferred = deferred_wake_error;
+            stop = state != State::Open;
+        }
+        // Producers may include Timer destructors. Report failures here on the
+        // owner thread, without throwing after a post has already been accepted.
+        if (operation)
+            throw std::runtime_error(
+                error ? std::string(operation) + ": " + errno_error::message_from_errno(error)
+                      : std::string(operation)
+            );
+        if (deferred != *reported_deferred) {
+            if (deferred)
+                log_message(
+                    LOG_WARN,
+                    "event_loop",
+                    std::string("event loop wake write deferred: ")
+                        + errno_error::message_from_errno(deferred)
+                );
+            else if (*reported_deferred)
+                log_message(LOG_DEBUG, "event_loop", "event loop wake writes recovered");
+            *reported_deferred = deferred;
+        }
+        return stop;
+    }
+
+    void finish_run() {
+        BasicLockGuard lock(mutex);
+        if (state == State::Open)
+            state = State::StopRequested;
+        wake_armed = false;
+    }
 
     void detach_callbacks() {
         // Destroy callbacks while the loop state is still usable. Captured
         // objects may call remove() or cancel_timer() from their destructors.
-        std::map<SOCKET, Entry> detached_fds;
-        detached_fds.swap(fds);
-        ready_callbacks.clear();
-        watched.store(0U);
-        std::deque<std::function<void()>> detached_posted;
-        detached_posted.swap(posted);
+        // Close timer admission before closing post admission; timer capture
+        // destruction may post and those handoffs are detached below.
         timers->close();
+        std::map<SOCKET, Entry> detached_fds;
+        std::deque<std::function<void()>> detached_posted;
+        {
+            BasicLockGuard lock(mutex);
+            state = State::Closed;
+            wake_armed = false;
+            detached_posted.swap(posted);
+        }
+        detached_fds.swap(fds);
+        ready_events.clear();
+        watched.store(0U);
+        // Capture destruction may reenter remove/post, but the queue is closed
+        // and the work mutex is not held.
         detached_fds.clear();
         detached_posted.clear();
-        // Drop anything posted while those callbacks were being destroyed.
-        std::deque<std::function<void()>> posted_during_detach;
-        posted_during_detach.swap(posted);
     }
 };
 
@@ -105,8 +199,8 @@ EventLoop::EventLoop(std::size_t capacity) : impl_(new Impl()) {
     impl_->wake_read = fds[0];
     impl_->wake_write = fds[1];
     impl_->timers->set_wake([this]() {
-        const char byte = 1;
-        (void)posix_fd::write_retry(impl_->wake_write, &byte, 1);
+        BasicLockGuard lock(impl_->mutex);
+        impl_->notify_locked();
     });
 }
 
@@ -140,14 +234,19 @@ bool EventLoop::add(
     if (!valid() || fd < 0) {
         return false;
     }
-    if (impl_->fds.find(fd) == impl_->fds.end() && impl_->fds.size() >= impl_->capacity) {
-        return false;
+    {
+        BasicLockGuard lock(impl_->mutex);
+        if (impl_->state == Impl::State::Closed)
+            return false;
     }
-    if (impl_->fds.find(fd) == impl_->fds.end())
-        impl_->watched.fetch_add(1U);
-    Impl::Entry& entry = impl_->fds[fd];
+    if (impl_->fds.find(fd) != impl_->fds.end() || impl_->fds.size() >= impl_->capacity)
+        return false;
+    Impl::Entry entry;
     entry.interest = interest;
+    entry.registration = impl_->next_registration++;
     entry.on_events = on_events;
+    impl_->fds.emplace(fd, std::move(entry));
+    impl_->watched.fetch_add(1U);
     impl_->watchers_dirty = true;
     return true;
 }
@@ -168,21 +267,23 @@ bool EventLoop::set_interest(SOCKET fd, int interest) {
 }
 
 void EventLoop::remove(SOCKET fd) {
-    if (impl_->fds.erase(fd) != 0U) {
-        impl_->watched.fetch_sub(1U);
-        impl_->watchers_dirty = true;
-    }
+    const auto found = impl_->fds.find(fd);
+    if (found == impl_->fds.end())
+        return;
+    // A last owning capture may remove this same registration from its
+    // destructor. Detach it before mutating the catalog, then release it last.
+    auto callback = std::move(found->second.on_events);
+    impl_->fds.erase(found);
+    impl_->watched.fetch_sub(1U);
+    impl_->watchers_dirty = true;
 }
 
 void EventLoop::post(const std::function<void()>& fn) {
-    {
-        BasicLockGuard lock(impl_->mutex);
-        impl_->posted.push_back(fn);
-    }
-    if (impl_->wake_write >= 0) {
-        const char byte = 1;
-        (void)posix_fd::write_retry(impl_->wake_write, &byte, 1);
-    }
+    BasicLockGuard lock(impl_->mutex);
+    if (impl_->state == Impl::State::Closed)
+        return;
+    impl_->posted.push_back(fn);
+    impl_->notify_locked();
 }
 
 EventLoop::Timer EventLoop::add_timer(std::uint64_t deadline_ms, std::function<void(TimerKey)> fn) {
@@ -190,27 +291,26 @@ EventLoop::Timer EventLoop::add_timer(std::uint64_t deadline_ms, std::function<v
 }
 
 void EventLoop::stop() {
-    {
-        BasicLockGuard lock(impl_->mutex);
-        impl_->stop_requested = true;
-    }
-    if (impl_->wake_write >= 0) {
-        const char byte = 1;
-        (void)posix_fd::write_retry(impl_->wake_write, &byte, 1);
+    BasicLockGuard lock(impl_->mutex);
+    if (impl_->state != Impl::State::Closed) {
+        impl_->state = Impl::State::StopRequested;
+        impl_->notify_locked();
     }
 }
 
 void EventLoop::run() {
-    impl_->timers->set_runner();
+    struct FinishRun {
+        Impl* impl;
+        ~FinishRun() { impl->finish_run(); }
+    } finish{impl_.get()};
     std::vector<TimerKey> due_timers;
+    int reported_deferred = 0;
+    std::vector<std::function<void()>> posted;
+    posted.reserve(64U);
 
     for (;;) {
-        {
-            BasicLockGuard lock(impl_->mutex);
-            if (impl_->stop_requested) {
-                return;
-            }
-        }
+        if (impl_->stopping(&reported_deferred))
+            return;
 
         impl_->timers->collect_due(platform::monotonic_ms(), &due_timers);
         for (const auto key : due_timers) {
@@ -219,18 +319,28 @@ void EventLoop::run() {
                 callback(key);
         }
 
-        std::deque<std::function<void()>> posted;
         {
             BasicLockGuard lock(impl_->mutex);
-            posted.swap(impl_->posted);
+            while (!impl_->posted.empty() && posted.size() < 64U) {
+                posted.push_back(std::move(impl_->posted.front()));
+                impl_->posted.pop_front();
+            }
         }
-        for (std::deque<std::function<void()>>::iterator it = posted.begin(); it != posted.end();
-             ++it) {
-            (*it)();
-        }
+        for (auto& callback : posted)
+            callback();
         posted.clear();
 
-        int timeout_ms = -1;
+        bool have_work;
+        {
+            BasicLockGuard lock(impl_->mutex);
+            if (impl_->state != Impl::State::Open)
+                return;
+            have_work = !impl_->posted.empty();
+            impl_->wake_armed = !have_work;
+        }
+        // Poll remains bounded even without timers, so a failed notification
+        // cannot strand work or shutdown forever. Normal wakes are immediate.
+        int timeout_ms = have_work ? 0 : MAX_POLL_TIMEOUT_MS;
         {
             std::uint64_t deadline;
             if (impl_->timers->next_deadline(&deadline)) {
@@ -239,9 +349,10 @@ void EventLoop::run() {
                     timeout_ms = 0;
                 } else {
                     const std::uint64_t remaining = deadline - now;
-                    timeout_ms = remaining > static_cast<std::uint64_t>(MAX_POLL_TIMEOUT_MS)
-                                     ? MAX_POLL_TIMEOUT_MS
-                                     : static_cast<int>(remaining);
+                    timeout_ms = std::min(
+                        timeout_ms,
+                        static_cast<int>(std::min<std::uint64_t>(remaining, MAX_POLL_TIMEOUT_MS))
+                    );
                 }
             }
         }
@@ -278,28 +389,20 @@ void EventLoop::run() {
 
         const int ready = poll(poll_fds.data(), poll_fds.size(), timeout_ms);
         if (ready < 0) {
-            if (errno == EINTR) {
+            const int error = errno;
+            impl_->finish_wait(false);
+            if (error == EINTR)
                 continue;
-            }
-            log_message(
-                LOG_ERROR,
-                "event_loop",
-                std::string("poll failed: ") + errno_error::message_from_errno(errno)
-            );
+            throw std::runtime_error("event loop poll: " + errno_error::message_from_errno(error));
+        }
+        const struct pollfd& wakeup_result = poll_fds.back();
+        impl_->finish_wait(wakeup_result.revents != 0);
+        if (impl_->stopping(&reported_deferred))
             return;
-        }
-        if (ready == 0) {
+        if (ready == 0)
             continue;
-        }
 
-        struct pollfd& wakeup_result = poll_fds.back();
-        if (wakeup_result.revents != 0) {
-            char buffer[256];
-            while (posix_fd::read_retry(impl_->wake_read, buffer, sizeof(buffer)) > 0) {
-            }
-        }
-
-        auto& callbacks = impl_->ready_callbacks;
+        auto& callbacks = impl_->ready_events;
         callbacks.reserve(poll_sockets.size());
         for (std::size_t i = 0; i < poll_sockets.size(); ++i) {
             const short revents = poll_fds[i].revents;
@@ -321,11 +424,23 @@ void EventLoop::run() {
                 events.exceptional = true;
             }
             if (events.readable || events.writable || events.exceptional) {
-                callbacks.push_back(ReadyCallback(it->second.on_events, events));
+                callbacks.emplace_back(poll_sockets[i], it->second.registration, events);
             }
         }
-        for (std::size_t i = 0; i < callbacks.size(); ++i) {
-            callbacks[i].callback(callbacks[i].events);
+        for (const auto& ready : callbacks) {
+            const auto found = impl_->fds.find(ready.fd);
+            if (found == impl_->fds.end() || found->second.registration != ready.registration)
+                continue;
+            const int interest = found->second.interest;
+            SocketReadyEvents events = ready.events;
+            events.readable = events.readable && (interest & IO_READ);
+            events.writable = events.writable && (interest & IO_WRITE);
+            events.exceptional = events.exceptional && interest != 0;
+            if (!events.readable && !events.writable && !events.exceptional)
+                continue;
+            // Keep only the current callback alive through its own remove().
+            const auto callback = found->second.on_events;
+            callback(events);
         }
         callbacks.clear();
     }
