@@ -141,7 +141,6 @@ std::string socket_error_message(const std::string& operation, int error);
 void close_socket(SOCKET socket);
 void shutdown_socket(SOCKET socket);
 int shutdown_socket_send(SOCKET socket);
-bool socket_send_shutdown_pending_error(SOCKET socket, int error);
 bool set_socket_cloexec(SOCKET socket);
 SOCKET create_socket_cloexec(int family, int type, int protocol);
 int connect_socket(SOCKET socket, const sockaddr* address, socklen_t address_len);

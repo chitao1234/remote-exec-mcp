@@ -136,8 +136,6 @@ struct ForwardTcpRelay : ForwardStreamOwner {
     bool mux_eof;
     bool send_shutdown;
     bool closed;
-    std::uint64_t send_shutdown_deadline = 0U;
-    EventLoop::Timer send_shutdown_retry;
 };
 
 struct ForwardUdpPeer {
@@ -1716,35 +1714,8 @@ void MuxForwardManager::Impl::tcp_pump_to_socket(const std::shared_ptr<TcpRelay>
     if (relay->closed)
         return;
     if (relay->mux_eof && !relay->send_shutdown) {
-        if (relay->send_shutdown_retry) {
-            tcp_update_interest(relay);
-            return;
-        }
         if (shutdown_port_forward_send(relay->socket->native_fd()) != 0) {
             const int error = last_socket_error();
-            if (options_.loop != nullptr
-                && socket_send_shutdown_pending_error(relay->socket->native_fd(), error)) {
-                const auto now = platform::monotonic_ms();
-                if (!relay->send_shutdown_deadline)
-                    relay->send_shutdown_deadline = now + 1000U;
-                if (now < relay->send_shutdown_deadline) {
-                    const std::weak_ptr<Impl> weak = shared_from_this();
-                    const std::weak_ptr<TcpRelay> pending = relay;
-                    relay->send_shutdown_retry = options_.loop->add_timer(
-                        std::min(now + 10U, relay->send_shutdown_deadline),
-                        [weak, pending](EventLoop::TimerKey fired) {
-                            const auto self = weak.lock();
-                            const auto current = pending.lock();
-                            if (self && current && current->send_shutdown_retry.consume(fired))
-                                self->tcp_pump_to_socket(current);
-                        }
-                    );
-                    if (relay->send_shutdown_retry) {
-                        tcp_update_interest(relay);
-                        return;
-                    }
-                }
-            }
             report_forward_failure(
                 relay->entry,
                 relay->entry->connect_diagnostics,
@@ -1756,7 +1727,6 @@ void MuxForwardManager::Impl::tcp_pump_to_socket(const std::shared_ptr<TcpRelay>
             return;
         }
         relay->send_shutdown = true;
-        relay->send_shutdown_deadline = 0U;
     }
     tcp_update_interest(relay);
     tcp_finish(relay);
@@ -1803,8 +1773,6 @@ void MuxForwardManager::Impl::close_tcp_relay(
         return;
     }
     relay->closed = true;
-    relay->send_shutdown_retry.cancel();
-    relay->send_shutdown_deadline = 0U;
     relay->pending_send.clear();
     const std::uint32_t stream_id = relay->stream_id;
     if (relay->socket) {

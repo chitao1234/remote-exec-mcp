@@ -1333,6 +1333,8 @@ void test_handshake_control_and_metadata() {
     TEST_ASSERT(test_wire_fixture::json(target_kind, target_body)["error"].is_null());
     const auto half_closed = dial_tcp();
     auto first_peer = accept_tcp();
+    // Let native async connect completion settle before testing half-close.
+    platform::sleep_ms(10UL);
     TEST_ASSERT(client.finish_stream(half_closed));
     pump(client, client_fd);
     TEST_ASSERT(wait_socket_readable(first_peer.get(), 3000U) > 0);

@@ -12,19 +12,12 @@ inline void send_shutdown_preserves_the_native_result() {
 #else
     TEST_ASSERT(error == ENOTCONN);
 #endif
-    TEST_ASSERT(!socket_send_shutdown_pending_error(unconnected.get(), error));
     TEST_ASSERT(!socket_error_message("shutdown send", error).empty());
 
     SOCKET pair[2];
     test_net::connected_pair(pair);
     UniqueSocket sender(pair[0]);
     UniqueSocket receiver(pair[1]);
-#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_WINDOWS_NT3X)
-    TEST_ASSERT(socket_send_shutdown_pending_error(sender.get(), error));
-    TEST_ASSERT(!socket_send_shutdown_pending_error(sender.get(), WSAECONNRESET));
-#else
-    TEST_ASSERT(!socket_send_shutdown_pending_error(sender.get(), error));
-#endif
     TEST_ASSERT(shutdown_port_forward_send(sender.get()) == 0);
     TEST_ASSERT(wait_socket_readable(receiver.get(), 3000UL) > 0);
     char byte;

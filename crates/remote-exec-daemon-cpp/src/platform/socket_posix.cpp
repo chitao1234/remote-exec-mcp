@@ -90,10 +90,6 @@ int shutdown_socket_send(SOCKET socket) {
     return posix_eintr::retry<int>([&]() { return shutdown(socket, SHUT_WR); });
 }
 
-bool socket_send_shutdown_pending_error(SOCKET, int) {
-    return false;
-}
-
 bool set_socket_cloexec(SOCKET socket) {
     return set_socket_cloexec_flag(socket);
 }
