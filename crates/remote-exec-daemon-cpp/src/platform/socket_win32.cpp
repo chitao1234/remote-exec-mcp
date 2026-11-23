@@ -613,6 +613,13 @@ int recv_bounded(SOCKET client, char* data, std::size_t remaining, int flags) {
 }
 
 int send_bounded(SOCKET client, const char* data, std::size_t remaining, int flags) {
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT3X
+    // NT 3.x defaults to an 8 KiB send buffer. Filling it with a nonblocking
+    // write can stall progress until the stack's delayed acknowledgment even
+    // on loopback. Smaller submissions keep progress prompt without reserving
+    // larger kernel buffers per socket. Callers already own partial writes.
+    remaining = remaining > 4096U ? 4096U : remaining;
+#endif
     return send(client, data, static_cast<int>(bounded_socket_io_size(remaining)), flags);
 }
 
