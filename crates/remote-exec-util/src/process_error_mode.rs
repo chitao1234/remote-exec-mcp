@@ -6,11 +6,11 @@ pub fn init_process_error_mode() {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Diagnostics::Debug::{
-            SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
+            GetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode,
         };
 
         let required = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
-        let inherited = SetErrorMode(required);
+        let inherited = GetErrorMode();
         SetErrorMode(inherited | required);
     }
 }
