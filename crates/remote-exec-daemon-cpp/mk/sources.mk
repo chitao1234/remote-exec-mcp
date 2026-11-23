@@ -164,6 +164,7 @@ ROUTE_SRCS = \
 	$(SOURCE_PREFIX)src/rpc/transfer_request_utils.cpp
 
 PORT_FORWARD_SRCS = \
+	$(SOURCE_PREFIX)src/platform/socket_connect.cpp \
 	$(SOURCE_PREFIX)src/port_forward/port_forward_endpoint.cpp \
 	$(SOURCE_PREFIX)src/port_forward/port_forward_error.cpp \
 	$(SOURCE_PREFIX)src/port_forward/port_forward_socket_ops.cpp
@@ -350,9 +351,8 @@ WINDOWS_CONSOLE_OUTPUT_TEST_SRCS = \
 
 WINDOWS_WINSOCK1_SOCKET_BACKEND_TEST_SRCS = \
 	$(SOURCE_PREFIX)tests/test_winsock1_socket_backend.cpp \
-	$(SOURCE_PREFIX)src/port_forward/port_forward_endpoint.cpp \
-	$(SOURCE_PREFIX)src/port_forward/port_forward_error.cpp \
-	$(SOURCE_PREFIX)src/port_forward/port_forward_socket_ops.cpp \
+	$(PORT_FORWARD_SRCS) \
+	$(PLATFORM_SRCS) \
 	$(SOCKET_WINDOWS_SRCS) \
 	$(TEXT_UTILS_SRCS) \
 	$(TEXT_ENCODING_ACTIVE_SRCS) \
