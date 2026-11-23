@@ -350,6 +350,65 @@ void test_decode_complete_dbcs_character_does_not_carry_trail_byte() {
     assert_decode_without_false_carry(949U, "\xC7\xD1", "\xED\x95\x9C");
 }
 
+void test_dbcs_boundary_does_not_depend_on_strict_native_conversion() {
+    CPINFO info = {};
+    info.MaxCharSize = 2U;
+    // The trail byte may itself be in the lead range. A forward scan from
+    // the known character boundary must consume complete pairs before checking
+    // whether the final byte is orphaned.
+    info.LeadByte[0] = 0x81U;
+    info.LeadByte[1] = 0x9FU;
+    info.LeadByte[2] = 0xE0U;
+    info.LeadByte[3] = 0xFCU;
+
+    for (const unsigned int code_page : {932U, 936U, 949U, 950U, 1361U}) {
+        TEST_ASSERT(uses_dbcs_byte_boundaries_for_test(code_page));
+    }
+    // These pages remain on their prior native boundary/conversion path; the
+    // DBCS workaround does not generalize MaxCharSize into a byte-pair parser.
+    for (const unsigned int code_page : {437U, 1252U, 54936U, 65001U, 50220U}) {
+        TEST_ASSERT(!uses_dbcs_byte_boundaries_for_test(code_page));
+    }
+
+    TEST_ASSERT(complete_dbcs_prefix_for_test(info, "ascii\x81") == 5U);
+    TEST_ASSERT(complete_dbcs_prefix_for_test(info, "\x81\x82") == 2U);
+    TEST_ASSERT(complete_dbcs_prefix_for_test(info, "a\x81\x40\x82") == 3U);
+    TEST_ASSERT(complete_dbcs_prefix_for_test(info, "\x81\x40\x82\x83") == 4U);
+
+    std::string raw = "prefix\x81";
+    std::string carry;
+    carry_incomplete_dbcs_suffix_for_test(932U, info, &raw, &carry);
+    TEST_ASSERT(raw == "prefix");
+    TEST_ASSERT(carry == "\x81");
+    raw = carry + "\x82";
+    carry.clear();
+    carry_incomplete_dbcs_suffix_for_test(932U, info, &raw, &carry);
+    TEST_ASSERT(raw == "\x81\x82");
+    TEST_ASSERT(carry.empty());
+
+    raw = "prefix\x81";
+    carry.clear();
+    carry_incomplete_dbcs_suffix_for_test(50220U, info, &raw, &carry);
+    TEST_ASSERT(raw == "prefix\x81");
+    TEST_ASSERT(carry.empty());
+}
+
+void test_known_utf8_console_output_uses_internal_stream_decoder() {
+    std::string carry;
+    TEST_ASSERT(decode_console_output_for_test(65001U, 1252U, &carry, "\xE4\xBD", false).empty());
+    TEST_ASSERT(carry == "\xE4\xBD");
+    TEST_ASSERT(
+        decode_console_output_for_test(65001U, 1252U, &carry, "\xA0", false) == "\xE4\xBD\xA0"
+    );
+    TEST_ASSERT(carry.empty());
+
+    TEST_ASSERT(
+        decode_console_output_for_test(65001U, 1252U, &carry, "\xC0\xAF", true)
+        == "\xEF\xBF\xBD\xEF\xBF\xBD"
+    );
+    TEST_ASSERT(carry.empty());
+}
+
 void test_invalid_decode_fallback() {
     std::string carry;
     if (code_page_available(1252U)) {
@@ -426,6 +485,8 @@ int main() {
     test_utf8_stream_preserves_valid_multibyte_sequences();
     test_decode_carries_split_four_byte_code_page_sequence();
     test_decode_complete_dbcs_character_does_not_carry_trail_byte();
+    test_dbcs_boundary_does_not_depend_on_strict_native_conversion();
+    test_known_utf8_console_output_uses_internal_stream_decoder();
     test_invalid_decode_fallback();
     test_utf8_stream_decode_carry();
     test_utf8_stream_decode_flush_replaces_incomplete_suffix();

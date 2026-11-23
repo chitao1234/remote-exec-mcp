@@ -81,6 +81,70 @@ int code_page_wide_length(UINT code_page, const char* raw, int size, DWORD* flag
     return length;
 }
 
+bool uses_dbcs_byte_boundaries(UINT code_page) {
+    // These Windows code pages have stateless single-/double-byte characters.
+    // Do not infer this from CPINFO::MaxCharSize: UTF-8, GB18030 and ISO-2022
+    // encodings need different boundary/state handling.
+    switch (code_page) {
+    case 932U:  // Shift-JIS
+    case 936U:  // GBK
+    case 949U:  // Korean
+    case 950U:  // Big5
+    case 1361U: // Johab
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_code_page_lead_byte(const CPINFO& info, unsigned char byte) {
+    for (std::size_t index = 0U; index + 1U < sizeof(info.LeadByte); index += 2U) {
+        const unsigned char first = info.LeadByte[index];
+        const unsigned char last = info.LeadByte[index + 1U];
+        if (first == 0U && last == 0U) {
+            break;
+        }
+        if (byte >= first && byte <= last) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::size_t complete_dbcs_prefix(const CPINFO& info, const char* raw, std::size_t size) {
+    std::size_t offset = 0U;
+    while (offset < size) {
+        if (!is_code_page_lead_byte(info, static_cast<unsigned char>(raw[offset]))) {
+            ++offset;
+            continue;
+        }
+        // A complete pair may have a trail byte that is also in the lead
+        // ranges. Consume it as this pair's trail rather than treating it as
+        // the start of another character.
+        if (size - offset < 2U) {
+            return offset;
+        }
+        offset += 2U;
+    }
+    return size;
+}
+
+void carry_incomplete_dbcs_suffix(
+    UINT code_page,
+    const CPINFO& info,
+    std::string* raw,
+    std::string* carry
+) {
+    if (!uses_dbcs_byte_boundaries(code_page) || raw->empty()) {
+        return;
+    }
+    const std::size_t prefix = complete_dbcs_prefix(info, raw->data(), raw->size());
+    if (prefix < raw->size()) {
+        carry->assign(*raw, prefix, raw->size() - prefix);
+        raw->resize(prefix);
+    }
+}
+
 std::string utf8_from_code_page(UINT code_page, const std::string& raw) {
     if (raw.empty()) {
         return "";
@@ -122,7 +186,7 @@ bool code_page_decodes(UINT code_page, const char* raw, std::size_t raw_size) {
 }
 
 unsigned int max_code_page_char_size(UINT code_page) {
-    CPINFO info;
+    CPINFO info = {};
     if (GetCPInfo(code_page, &info) == 0 || info.MaxCharSize <= 1U) {
         return 1U;
     }
@@ -130,15 +194,31 @@ unsigned int max_code_page_char_size(UINT code_page) {
 }
 
 void carry_incomplete_code_page_suffix(UINT code_page, std::string* raw, std::string* carry) {
+    if (raw->empty()) {
+        return;
+    }
+
+    if (uses_dbcs_byte_boundaries(code_page)) {
+        // ASCII-only batches cannot end in a DBCS lead; avoid metadata lookup
+        // and a full-buffer scan on the common command-output path.
+        if (static_cast<unsigned char>(raw->back()) < 0x80U) {
+            return;
+        }
+        CPINFO info = {};
+        if (GetCPInfo(code_page, &info) == 0) {
+            return;
+        }
+        carry_incomplete_dbcs_suffix(code_page, info, raw, carry);
+        return;
+    }
+
+    // Preserve the prior native boundary handling for other legacy pages,
+    // including GB18030 and stateful pages. The targeted workaround above
+    // applies only to the common stateless DBCS code pages.
     const unsigned int max_char_size = max_code_page_char_size(code_page);
-    if (max_char_size <= 1U || raw->empty()) {
+    if (max_char_size <= 1U || code_page_decodes(code_page, raw->data(), raw->size())) {
         return;
     }
-
-    if (code_page_decodes(code_page, raw->data(), raw->size())) {
-        return;
-    }
-
     const std::size_t max_suffix =
         std::min<std::size_t>(raw->size(), static_cast<std::size_t>(max_char_size - 1U));
     for (std::size_t suffix_size = 1U; suffix_size <= max_suffix; ++suffix_size) {
@@ -161,6 +241,10 @@ std::string decode_console_output_with_code_pages(
     const std::string& raw_chunk,
     bool flush
 ) {
+    if (primary_code_page == CP_UTF8) {
+        return utf8_stream_decode::decode_utf8_stream_chunk(carry, raw_chunk, flush);
+    }
+
     std::string raw = *carry;
     raw += raw_chunk;
     carry->clear();
@@ -297,6 +381,23 @@ std::string decode_utf8_stream_for_test(
     bool flush
 ) {
     return utf8_stream_decode::decode_utf8_stream_chunk(carry, raw_chunk, flush);
+}
+
+bool uses_dbcs_byte_boundaries_for_test(unsigned int code_page) {
+    return uses_dbcs_byte_boundaries(static_cast<UINT>(code_page));
+}
+
+std::size_t complete_dbcs_prefix_for_test(const CPINFO& info, const std::string& raw) {
+    return complete_dbcs_prefix(info, raw.data(), raw.size());
+}
+
+void carry_incomplete_dbcs_suffix_for_test(
+    unsigned int code_page,
+    const CPINFO& info,
+    std::string* raw,
+    std::string* carry
+) {
+    carry_incomplete_dbcs_suffix(static_cast<UINT>(code_page), info, raw, carry);
 }
 
 #endif

@@ -28,4 +28,12 @@ std::string decode_utf8_stream_for_test(
     const std::string& raw_chunk,
     bool flush
 );
+bool uses_dbcs_byte_boundaries_for_test(unsigned int code_page);
+std::size_t complete_dbcs_prefix_for_test(const CPINFO& info, const std::string& raw);
+void carry_incomplete_dbcs_suffix_for_test(
+    unsigned int code_page,
+    const CPINFO& info,
+    std::string* raw,
+    std::string* carry
+);
 #endif
