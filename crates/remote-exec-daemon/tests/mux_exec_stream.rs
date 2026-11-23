@@ -241,6 +241,77 @@ async fn empty_stdin_poll_accepts_stopped_source_but_not_a_released_source() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn pipe_interrupt_waits_for_fin_and_escalates_if_sigint_is_ignored() {
+    use tokio::io::AsyncWriteExt;
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    for ignores_interrupt in [false, true] {
+        let cmd = if ignores_interrupt {
+            "trap '' INT TERM; printf ready; while :; do sleep 1; done"
+        } else {
+            "trap 'printf interrupted; exit 23' INT; printf ready; while :; do sleep 1; done"
+        };
+        let response = start_detached(&mux, cmd, false).await;
+        let mut output = attach(&mux, &response.daemon_session_id, 0).await;
+        replay_info(&mut output).await;
+        assert_eq!(
+            read_frame(&mut output).await.unwrap().0,
+            MessageKind::ExecOutputChunk
+        );
+        let start = ExecWriteStart {
+            daemon_session_id: response.daemon_session_id.clone(),
+            content_bytes: 6,
+            pty_size: None,
+        };
+        let mut abandoned = mux.write_request(MessageKind::ExecWriteStart, &start).await;
+        remote_exec_mux::write_frame(&mut abandoned, MessageKind::RawData, b"Ctrl+C")
+            .await
+            .unwrap();
+        abandoned.flush().await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), read_frame(&mut output))
+                .await
+                .is_err()
+        );
+        abandoned.abort_handle().abort();
+        mux.client.ping(Duration::from_secs(2)).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(350), read_frame(&mut output))
+                .await
+                .is_err()
+        );
+        let mut committed = mux.write_request(MessageKind::ExecWriteStart, &start).await;
+        for bytes in [b"cTr".as_slice(), b"L-", b"c"] {
+            remote_exec_mux::write_frame(&mut committed, MessageKind::RawData, bytes)
+                .await
+                .unwrap();
+        }
+        committed.shutdown().await.unwrap();
+        let _: ExecControlResponse =
+            read_response_json(&mut committed, MessageKind::ExecWriteStart)
+                .await
+                .unwrap();
+        let (text, exit) =
+            tokio::time::timeout(Duration::from_secs(3), collect_to_exit(&mut output))
+                .await
+                .unwrap();
+        if ignores_interrupt {
+            assert_eq!(exit.signal, Some(9));
+        } else {
+            assert_eq!(text, "interrupted");
+            assert_eq!(exit.code, 23);
+        }
+        release(
+            &mux,
+            &response.daemon_session_id,
+            ExecReleaseMode::Committed(exit.final_offset),
+        )
+        .await;
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn stdin_fragmented_utf8_and_crlf_finish_with_one_control_response() {
     use tokio::io::AsyncWriteExt;
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;

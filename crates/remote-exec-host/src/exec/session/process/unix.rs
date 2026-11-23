@@ -79,6 +79,19 @@ impl SessionProcess {
         }
     }
 
+    // The caller holds the same gate as waitpid, retaining signal rights.
+    pub(super) fn interrupt_native(&self) -> bool {
+        use nix::sys::signal::{Signal, killpg};
+        match killpg(self.native.pid, Signal::SIGINT) {
+            Ok(()) => true,
+            Err(nix::errno::Errno::ESRCH) => false,
+            Err(error) => {
+                tracing::warn!(%error, pid = self.native.pid.as_raw(), "sending SIGINT failed");
+                false
+            }
+        }
+    }
+
     pub(super) async fn stop_native(&self) -> anyhow::Result<()> {
         use nix::sys::signal::{Signal, killpg};
         match killpg(self.native.pid, Signal::SIGTERM) {

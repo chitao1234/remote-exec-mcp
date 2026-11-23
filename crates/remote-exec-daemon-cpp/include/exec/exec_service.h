@@ -158,6 +158,7 @@ private:
     void complete_input_chunk(const std::shared_ptr<ExecSession>& session);
 
     void update_output_interest(const std::shared_ptr<ExecSession>& session);
+    void interrupt_session(const std::shared_ptr<ExecSession>& session);
     void stop_session(
         const std::shared_ptr<ExecSession>& session,
         bool discard,

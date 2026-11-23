@@ -30,6 +30,8 @@ pub struct ListTargetsInput {}
 #[serde(deny_unknown_fields)]
 pub struct WriteStdinInput {
     pub session_id: String,
+    /// PTY input text. Without a PTY, an exact Ctrl+C, Ctrl-C, ^C, or U+0003
+    /// interrupts the command. Text spellings are ASCII case-insensitive.
     #[serde(default)]
     pub chars: Option<String>,
     #[serde(default)]

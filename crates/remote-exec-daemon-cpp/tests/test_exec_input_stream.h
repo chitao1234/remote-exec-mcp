@@ -119,6 +119,42 @@ inline void test_finite_exec_input_over_mux() {
             send_tlv(client, peer.get(), stream, MessageKind::ExecStop, request);
             response(stream, MessageKind::ExecStopped);
         };
+        for (const bool ignores_interrupt : {false, true}) {
+            start.cmd = ignores_interrupt
+                            ? "trap '' INT TERM; printf READY; while :; do sleep 1; done"
+                            : "trap 'printf interrupted; exit 23' INT; printf READY; "
+                              "while :; do sleep 1; done";
+            const auto child = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+            const auto child_log = exec.find_output(child.daemon_session_id);
+            wait_text(child_log, "READY");
+            const auto reset = begin(child.daemon_session_id, 6U);
+            write_data(reset, "Ctrl+C");
+            TEST_ASSERT(client.reset_stream(reset));
+            pump(client, peer.get());
+            native_ping(client, peer.get(), 307U);
+            const auto before_interrupt = platform::monotonic_ms() + 350U;
+            while (!child_log->terminal() && platform::monotonic_ms() < before_interrupt)
+                platform::sleep_ms(5U);
+            TEST_ASSERT(!child_log->terminal());
+            const auto invalid = begin(child.daemon_session_id, 6U);
+            write_data(invalid, "Ctrl+D");
+            finish(invalid);
+            response(invalid, MessageKind::Error);
+            TEST_ASSERT(!child_log->terminal());
+            const auto interrupt = begin(child.daemon_session_id, 6U);
+            write_data(interrupt, "cTr");
+            write_data(interrupt, "L+");
+            write_data(interrupt, "c");
+            finish(interrupt);
+            response(interrupt, MessageKind::ExecWriteResponse);
+            const auto result = collect_exec(client, peer.get(), child.daemon_session_id);
+            if (ignores_interrupt) {
+                TEST_ASSERT(result.exit_code == 137);
+            } else {
+                TEST_ASSERT(result.exit_code == 23);
+                TEST_ASSERT(result.output.find("interrupted") != std::string::npos);
+            }
+        }
         start.tty = true;
         start.cmd = "stty -echo; printf 'READY\\n'; IFS= read -r a; IFS= read -r b; printf 'A:%s "
                     "B:%s\\n' \"$a\" \"$b\"";
@@ -150,6 +186,19 @@ inline void test_finite_exec_input_over_mux() {
         const auto result = collect_exec(client, peer.get(), tty.daemon_session_id);
         TEST_ASSERT(result.exit_code == 0);
         TEST_ASSERT(result.output.find("A:one B:two") != std::string::npos);
+
+        start.cmd = "stty raw -echo; printf READY; od -An -tx1 -N 9";
+        const auto raw = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+        wait_text(exec.find_output(raw.daemon_session_id), "READY");
+        for (const std::string bytes : {"^C", "Ctrl+C", "\x03"}) {
+            const auto input = begin(raw.daemon_session_id, bytes.size());
+            write_data(input, bytes);
+            finish(input);
+            response(input, MessageKind::ExecWriteResponse);
+        }
+        const auto raw_result = collect_exec(client, peer.get(), raw.daemon_session_id);
+        TEST_ASSERT(raw_result.exit_code == 0);
+        TEST_ASSERT(raw_result.output.find("5e 43 43 74 72 6c 2b 43 03") != std::string::npos);
 
         for (const bool explicit_stop : {false, true}) {
             start.cmd =
@@ -218,6 +267,15 @@ inline void test_finite_exec_input_over_mux() {
                 platform::sleep_ms(1U);
             TEST_ASSERT(partial_log->terminal());
         }
+#else
+        const auto windows_child = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+        const auto windows_interrupt = begin(windows_child.daemon_session_id, 1U);
+        write_data(windows_interrupt, "\x03");
+        finish(windows_interrupt);
+        response(windows_interrupt, MessageKind::ExecWriteResponse);
+        const auto windows_result =
+            collect_exec(client, peer.get(), windows_child.daemon_session_id);
+        TEST_ASSERT(windows_result.exit_code != 0);
 #endif
         // An empty poll does not retain physical source capacity. If release
         // wins before its FIN, its eventual error must also release callbacks.

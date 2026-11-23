@@ -57,6 +57,122 @@ async fn exec_command_and_write_stdin_work_for_enabled_local_target() {
 }
 
 #[tokio::test]
+async fn write_stdin_interrupts_a_local_pipe_session() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    #[cfg(unix)]
+    let cmd = "trap 'printf interrupted; exit 23' INT; printf ready; while :; do sleep 1; done";
+    #[cfg(windows)]
+    let cmd = "echo ready & ping -n 30 127.0.0.1 >nul";
+    let mut result = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target":"local", "cmd":cmd, "shell":LOCAL_TEST_SHELL,
+            "login":false, "tty":false, "yield_time_ms":250}),
+        )
+        .await;
+    let id = result.structured_content["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    if !result.structured_content["output"]
+        .as_str()
+        .unwrap()
+        .contains("ready")
+    {
+        result = fixture
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({"session_id":id,"yield_time_ms":2000}),
+            )
+            .await;
+    }
+    assert!(
+        result.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("ready")
+    );
+
+    let error = fixture
+        .call_tool_error(
+            "write_stdin",
+            serde_json::json!({"session_id":id, "chars":"Ctrl+D"}),
+        )
+        .await;
+    assert!(error.contains("stdin is closed"), "{error}");
+    let result = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id":id, "chars":"^C", "yield_time_ms":3000}),
+        )
+        .await;
+    assert_eq!(result.structured_content["status"], "exited");
+    #[cfg(unix)]
+    {
+        assert_eq!(result.structured_content["exit_code"], 23);
+        assert_eq!(result.structured_content["output"], "interrupted");
+    }
+    #[cfg(windows)]
+    assert_ne!(result.structured_content["exit_code"], 0);
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn write_stdin_sends_literal_interrupt_spellings_and_etx_to_the_pty() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let mut result = fixture
+        .call_tool(
+            "exec_command",
+            serde_json::json!({"target":"local",
+                "cmd":"stty raw -echo; printf 'READY\n'; od -An -tx1 -N 15",
+                "shell":LOCAL_TEST_SHELL,"login":false,"tty":true,"yield_time_ms":250}),
+        )
+        .await;
+    let id = result.structured_content["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    if !result.structured_content["output"]
+        .as_str()
+        .unwrap()
+        .contains("READY")
+    {
+        result = fixture
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({"session_id":id,"yield_time_ms":2000}),
+            )
+            .await;
+    }
+    assert!(
+        result.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("READY")
+    );
+    for chars in ["^C", "Ctrl+C", "Ctrl-C", "\u{3}"] {
+        result = fixture
+            .call_tool(
+                "write_stdin",
+                serde_json::json!({"session_id":id,"chars":chars,
+                    "yield_time_ms":if chars == "\u{3}" { 3000 } else { 25 }}),
+            )
+            .await;
+    }
+    assert_eq!(result.structured_content["exit_code"], 0);
+    let output = result.structured_content["output"].as_str().unwrap();
+    assert_eq!(
+        output.split_whitespace().collect::<Vec<_>>(),
+        [
+            "5e", "43", "43", "74", "72", "6c", "2b", "43", "43", "74", "72", "6c", "2d", "43",
+            "03"
+        ]
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn removing_command_metadata_preserves_a_command_header_printed_by_the_process() {
     let fixture = support::spawners::spawn_broker_with_local_target().await;
     #[cfg(unix)]

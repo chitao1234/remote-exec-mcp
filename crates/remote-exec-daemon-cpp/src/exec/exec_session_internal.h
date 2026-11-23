@@ -13,6 +13,7 @@ struct ExecReaderWork;
 struct ExecRetirementWork;
 
 struct ExecControlWork {
+    enum class Kind { Write, Poll, InterruptCandidate };
     enum class Phase { Queued, Active, WaitingPool, Running, Finished };
     std::shared_ptr<ExecWriteRequestSpec> prepared;
     ExecCallback done;
@@ -25,7 +26,8 @@ struct ExecControlWork {
     std::string carry;
     bool last_was_cr = false;
     bool input_finished = false;
-    bool poll_only = false;
+    Kind kind = Kind::Write;
+    std::uint64_t deadline = 0U;
     std::atomic<bool> input_started{false};
     std::shared_ptr<ExecRequestInterest> interest;
     std::shared_ptr<MuxConnectionLease> lease;
