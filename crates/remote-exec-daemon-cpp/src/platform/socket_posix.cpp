@@ -86,8 +86,12 @@ void shutdown_socket(SOCKET socket) {
     (void)posix_eintr::retry<int>([&]() { return shutdown(socket, SHUT_RDWR); });
 }
 
-void shutdown_socket_send(SOCKET socket) {
-    (void)posix_eintr::retry<int>([&]() { return shutdown(socket, SHUT_WR); });
+int shutdown_socket_send(SOCKET socket) {
+    return posix_eintr::retry<int>([&]() { return shutdown(socket, SHUT_WR); });
+}
+
+bool socket_send_shutdown_pending_error(SOCKET, int) {
+    return false;
 }
 
 bool set_socket_cloexec(SOCKET socket) {

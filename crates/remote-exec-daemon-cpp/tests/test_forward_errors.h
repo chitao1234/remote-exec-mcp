@@ -2,6 +2,35 @@
 
 namespace forward_error_test {
 
+inline void send_shutdown_preserves_the_native_result() {
+    UniqueSocket unconnected(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    TEST_ASSERT(unconnected.valid());
+    TEST_ASSERT(shutdown_port_forward_send(unconnected.get()) != 0);
+    const int error = last_socket_error();
+#ifdef _WIN32
+    TEST_ASSERT(error == WSAENOTCONN);
+#else
+    TEST_ASSERT(error == ENOTCONN);
+#endif
+    TEST_ASSERT(!socket_send_shutdown_pending_error(unconnected.get(), error));
+    TEST_ASSERT(!socket_error_message("shutdown send", error).empty());
+
+    SOCKET pair[2];
+    test_net::connected_pair(pair);
+    UniqueSocket sender(pair[0]);
+    UniqueSocket receiver(pair[1]);
+#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_WINDOWS_NT3X)
+    TEST_ASSERT(socket_send_shutdown_pending_error(sender.get(), error));
+    TEST_ASSERT(!socket_send_shutdown_pending_error(sender.get(), WSAECONNRESET));
+#else
+    TEST_ASSERT(!socket_send_shutdown_pending_error(sender.get(), error));
+#endif
+    TEST_ASSERT(shutdown_port_forward_send(sender.get()) == 0);
+    TEST_ASSERT(wait_socket_readable(receiver.get(), 3000UL) > 0);
+    char byte;
+    TEST_ASSERT(recv_bounded(receiver.get(), &byte, 1U, 0) == 0);
+}
+
 inline void endpoint_boundaries() {
     const struct {
         const char* input;
@@ -464,6 +493,7 @@ inline void failed_activation_notification_keeps_the_committed_connection() {
 }
 
 inline void run() {
+    send_shutdown_preserves_the_native_result();
     endpoint_boundaries();
     ipv6_loopback_round_trip();
     refused_connect_preserves_the_native_result();

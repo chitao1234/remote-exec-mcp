@@ -28,7 +28,7 @@ int send_port_forward_datagram(
     const sockaddr* peer_address,
     socklen_t peer_len
 );
-void shutdown_port_forward_send(SOCKET socket);
+int shutdown_port_forward_send(SOCKET socket);
 std::string printable_port_forward_endpoint(const sockaddr* address, socklen_t address_len);
 std::string socket_local_endpoint(SOCKET socket);
 SocketAddress parse_port_forward_peer(const std::string& peer);

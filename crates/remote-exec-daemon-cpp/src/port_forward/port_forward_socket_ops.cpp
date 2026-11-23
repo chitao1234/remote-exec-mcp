@@ -194,8 +194,8 @@ int send_port_forward_datagram(
     return sendto_bounded(socket, data, size, peer_address, peer_len);
 }
 
-void shutdown_port_forward_send(SOCKET socket) {
-    shutdown_socket_send(socket);
+int shutdown_port_forward_send(SOCKET socket) {
+    return shutdown_socket_send(socket);
 }
 
 std::string printable_port_forward_endpoint(const sockaddr* address, socklen_t address_len) {

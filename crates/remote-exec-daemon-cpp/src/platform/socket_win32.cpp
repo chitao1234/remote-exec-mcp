@@ -268,8 +268,27 @@ void shutdown_socket(SOCKET socket) {
     shutdown(socket, SD_BOTH);
 }
 
-void shutdown_socket_send(SOCKET socket) {
-    shutdown(socket, SD_SEND);
+int shutdown_socket_send(SOCKET socket) {
+    return shutdown(socket, SD_SEND);
+}
+
+bool socket_send_shutdown_pending_error(SOCKET socket, int error) {
+#ifdef REMOTE_EXEC_CPP_WINDOWS_NT3X
+    if (error != WSAENOTCONN)
+        return false;
+    // NT 3.x may publish async connect readiness before its shutdown context
+    // is ready. ENOTCONN alone is insufficient: verify the connected peer.
+    sockaddr_storage peer;
+    int length = sizeof(peer);
+    const int saved = WSAGetLastError();
+    const bool connected = getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &length) == 0;
+    WSASetLastError(saved);
+    return connected;
+#else
+    (void)socket;
+    (void)error;
+    return false;
+#endif
 }
 
 bool set_socket_cloexec(SOCKET socket) {
