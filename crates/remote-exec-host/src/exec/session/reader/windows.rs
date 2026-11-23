@@ -214,16 +214,16 @@ impl<'a> PipeIo<'a> {
         self.collect(interrupted)
     }
 
-    // Finish wakes an ordinary read once so its issuer can settle it before
-    // selecting the finite tail. During that tail only Abandon cancels I/O.
+    // Finish settles an ordinary read before selecting its finite tail. A
+    // finite read must never wait for future bytes: an overstated native byte
+    // count can still yield pending I/O, which we immediately cancel/collect.
     async fn finish_output(&mut self, wake: &ReaderWake, draining: bool) -> io::Result<usize> {
         let interrupted = loop {
             let changed = wake.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
             let interest = wake.control.interest();
-            if interest == ReadInterest::Abandon || (!draining && interest == ReadInterest::Finish)
-            {
+            if draining || interest != ReadInterest::Capture {
                 break Some(io::ErrorKind::Interrupted);
             }
             tokio::select! {
@@ -280,8 +280,9 @@ impl Drop for PipeIo<'_> {
 pub(crate) struct OutputReader {
     pipe: File,
     wake: ReaderWake,
-    // Raw bytes selected after the original native read has settled. Never
-    // replenish this count when descendants append more output.
+    // One-time upper cap selected after the original native read settles. Old
+    // Windows can overstate this count, so each finite read also checks current
+    // availability. Those checks never replenish the cap for later writers.
     remaining: Option<usize>,
 }
 
@@ -351,8 +352,13 @@ impl OutputReader {
                 }
                 _ => {}
             }
-            let limit = self.remaining.unwrap_or(buffer.len()).min(buffer.len());
+            let limit = match self.remaining {
+                Some(0) => return Ok(0),
+                Some(remaining) => remaining.min(buffer.len()).min(self.available_bytes()?),
+                None => buffer.len(),
+            };
             if limit == 0 {
+                self.remaining = Some(0);
                 return Ok(0);
             }
             let mut operation = PipeIo::new(&self.pipe, IoBuffer::Read(&mut buffer[..limit]))?;
@@ -378,8 +384,13 @@ impl OutputReader {
                 Err(error) if closed_pipe(&error) => return Ok(0),
                 Err(error)
                     if error.kind() == io::ErrorKind::Interrupted
-                        && self.wake.control.interest() == ReadInterest::Finish
-                        && self.remaining.is_none() => {}
+                        && self.wake.control.interest() == ReadInterest::Finish =>
+                {
+                    if self.remaining.is_some() {
+                        self.remaining = Some(0);
+                        return Ok(0);
+                    }
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -544,6 +555,71 @@ mod tests {
             reader.available_bytes().unwrap(),
             b"this belongs to a later descendant write".len()
         );
+    }
+
+    #[tokio::test]
+    async fn an_overstated_tail_cap_stops_when_the_held_open_pipe_becomes_empty() {
+        let (mut reader, mut writer, wake) = output_pipe().unwrap();
+        let expected = vec![b'x'; 12 * 1024];
+        writer.write_all(&expected).unwrap();
+        wake.finish();
+        let mut buffer = [0; 127];
+        let count = reader.read(&mut buffer).await.unwrap();
+        let mut output = buffer[..count].to_vec();
+        // NT31 may keep counting the consumed prefix of a pending writer's
+        // original WriteFile record. Model that after the actual first query.
+        *reader.remaining.as_mut().unwrap() += 16 * 1024;
+        loop {
+            let count = tokio::time::timeout(Duration::from_secs(2), reader.read(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            if count == 0 {
+                break;
+            }
+            output.extend_from_slice(&buffer[..count]);
+        }
+        assert_eq!(output, expected);
+        assert_eq!(reader.remaining, Some(0));
+        writer
+            .write_all(b"later data cannot restart the finished tail")
+            .unwrap();
+        assert_eq!(reader.read(&mut buffer).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_pending_finite_read_is_cancelled_without_waiting_for_future_output() {
+        let (reader, _writer, wake) = output_pipe().unwrap();
+        wake.finish();
+        let mut buffer = [0; 16];
+        let mut operation = PipeIo::new(&reader.pipe, IoBuffer::Read(&mut buffer)).unwrap();
+        assert_eq!(operation.start().unwrap(), None);
+        // Simulate a read returning pending despite an earlier nonzero native
+        // availability query. Keeping the writer open cannot delay this drain.
+        let error =
+            tokio::time::timeout(Duration::from_secs(2), operation.finish_output(&wake, true))
+                .await
+                .unwrap()
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert!(!operation.pending);
+    }
+
+    #[tokio::test]
+    async fn a_completed_finite_read_keeps_its_bytes_when_cancelled_immediately() {
+        let (reader, mut writer, wake) = output_pipe().unwrap();
+        wake.finish();
+        let mut buffer = [0; 16];
+        let mut operation = PipeIo::new(&reader.pipe, IoBuffer::Read(&mut buffer)).unwrap();
+        assert_eq!(operation.start().unwrap(), None);
+        writer.write_all(b"completed tail").unwrap();
+        let count =
+            tokio::time::timeout(Duration::from_secs(2), operation.finish_output(&wake, true))
+                .await
+                .unwrap()
+                .unwrap();
+        drop(operation);
+        assert_eq!(&buffer[..count], b"completed tail");
     }
 
     #[tokio::test]

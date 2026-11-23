@@ -112,7 +112,7 @@ inline void test_windows_native_pipe_finish() {
     if (!cancellation.cancel_native)
         return;
     cancellation.cancel_io = nullptr;
-    for (unsigned variant = 0U; variant < 5U; ++variant) {
+    for (unsigned variant = 0U; variant < 6U; ++variant) {
         const auto name = "\\\\.\\pipe\\remote-exec-finish-" + std::to_string(GetCurrentProcessId())
                           + "-" + std::to_string(variant);
         UniqueHandle pipe(CreateNamedPipeA(
@@ -144,16 +144,22 @@ inline void test_windows_native_pipe_finish() {
         for (unsigned block = 0U; block < 3U; ++block)
             expected += std::string(16384U, static_cast<char>('a' + block));
         bool eof = false;
-        if (variant == 1U) {
+        if (variant == 1U || variant == 5U) {
             TEST_ASSERT(reader.read(pipe.get(), 0U, &eof).empty());
             TEST_ASSERT(!eof); // A native read is pending before finish.
         }
         if (variant != 3U) {
-            DWORD written = 0U;
-            TEST_ASSERT(
-                WriteFile(writer.get(), expected.data(), expected.size(), &written, nullptr)
-            );
-            TEST_ASSERT(written == expected.size());
+            // Whole read-sized records make the later-write cutoff exact on
+            // both old and current NPFS. Variant 5 deliberately uses one large
+            // record: NT31 reports its full size even after partial consumption.
+            const auto block = variant == 5U ? expected.size() : 16384U;
+            for (std::size_t offset = 0U; offset < expected.size(); offset += block) {
+                DWORD written = 0U;
+                TEST_ASSERT(
+                    WriteFile(writer.get(), expected.data() + offset, block, &written, nullptr)
+                );
+                TEST_ASSERT(written == block);
+            }
         } else {
             expected.clear(); // An inherited, quiet writer must not delay finish.
         }
@@ -173,17 +179,17 @@ inline void test_windows_native_pipe_finish() {
             reader.finish(pipe.get());
             continue;
         }
-        if (variant != 3U) {
+        if (variant != 3U && variant != 5U) {
             const std::string late = "new-data-after-the-cutoff";
             DWORD written = 0U;
             TEST_ASSERT(WriteFile(writer.get(), late.data(), late.size(), &written, nullptr));
             TEST_ASSERT(written == late.size());
         }
         for (unsigned batch = 0U; !eof && batch < 8U; ++batch)
-            captured += reader.read(pipe.get(), INFINITE, &eof);
+            captured += reader.read(pipe.get(), 100U, &eof);
         TEST_ASSERT(eof);
         TEST_ASSERT(captured == expected);
-        if (variant != 3U) {
+        if (variant != 3U && variant != 5U) {
             DWORD remaining = 0U;
             TEST_ASSERT(PeekNamedPipe(pipe.get(), nullptr, 0U, nullptr, &remaining, nullptr));
             TEST_ASSERT(remaining == std::string("new-data-after-the-cutoff").size());

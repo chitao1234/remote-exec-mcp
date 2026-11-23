@@ -148,12 +148,21 @@ public:
                 return {};
             }
             if (!pending_) {
+                DWORD limit = sizeof(buffer_);
+                if (tail_selected_) {
+                    // Older NPFS can report the original queued write size
+                    // after a partial read. The selected count caps work; it
+                    // does not authorize waiting for bytes which are gone.
+                    tail_remaining_ = std::min(tail_remaining_, available_bytes(pipe));
+                    if (!tail_remaining_) {
+                        *eof = true;
+                        return {};
+                    }
+                    limit = std::min<DWORD>(limit, tail_remaining_);
+                }
                 if (!ResetEvent(ready_.get()))
                     throw std::runtime_error(last_error_message("ResetEvent(exec output ready)"));
                 DWORD received = 0U;
-                const DWORD limit = tail_selected_
-                                        ? std::min<DWORD>(sizeof(buffer_), tail_remaining_)
-                                        : sizeof(buffer_);
                 if (ReadFile(pipe, buffer_, limit, &received, &operation_))
                     return collected(received, eof);
                 const DWORD error = GetLastError();
@@ -166,6 +175,20 @@ public:
                         error_message_from_code("ReadFile(exec output)", error)
                     );
                 pending_ = true;
+                if (tail_selected_) {
+                    // A final read may race native availability. Settle it
+                    // without waiting for a future writer, preserving a read
+                    // which has already completed.
+                    const auto completed = finish_cancel(pipe);
+                    if (completed.empty()) {
+                        tail_remaining_ = 0U;
+                        *eof = true;
+                        return {};
+                    }
+                    tail_remaining_ -= static_cast<DWORD>(completed.size());
+                    *eof = tail_remaining_ == 0U;
+                    return completed;
+                }
             }
             HANDLE events[] = {cancelled_.get(), ready_.get()};
             const DWORD ready = WaitForMultipleObjects(2U, events, FALSE, timeout);
@@ -212,7 +235,11 @@ public:
             return {};
         if (interest_.load() == Interest::Finish && !tail_selected_)
             select_tail(pipe);
-        DWORD available = tail_selected_ ? tail_remaining_ : available_bytes(pipe, eof);
+        DWORD available = available_bytes(pipe, eof);
+        if (tail_selected_) {
+            tail_remaining_ = std::min(tail_remaining_, available);
+            available = tail_remaining_;
+        }
         if (!available) {
             *eof = *eof || tail_selected_;
             return {};
