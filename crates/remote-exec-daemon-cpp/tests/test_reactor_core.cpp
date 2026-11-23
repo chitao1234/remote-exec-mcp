@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <future>
 #include <memory>
 #include <string>
@@ -93,7 +94,9 @@ void test_socket_capacity_and_thread_configuration() {
     // watcher budget is independent of the number of broker transports.
     for (std::size_t i = 0U; i < 80U; ++i) {
         UniqueSocket socket(bind_port_forward_socket("127.0.0.1:0", "udp"));
-        TEST_ASSERT(loop.add(socket.get(), IO_READ, [&readable](int) { readable.store(true); }));
+        TEST_ASSERT(loop.add(socket.get(), IO_READ, [&readable](const SocketReadyEvents&) {
+            readable.store(true);
+        }));
         sockets.push_back(std::move(socket));
     }
     const auto destination = parse_port_forward_peer(socket_local_endpoint(sockets.back().get()));
@@ -116,10 +119,10 @@ void test_socket_capacity_and_thread_configuration() {
         loop.remove(socket.get());
 
     EventLoop bounded(1U);
-    TEST_ASSERT(bounded.add(sockets[0].get(), IO_READ, [](int) {}));
-    TEST_ASSERT(!bounded.add(sockets[1].get(), IO_READ, [](int) {}));
+    TEST_ASSERT(bounded.add(sockets[0].get(), IO_READ, [](const SocketReadyEvents&) {}));
+    TEST_ASSERT(!bounded.add(sockets[1].get(), IO_READ, [](const SocketReadyEvents&) {}));
     bounded.remove(sockets[0].get());
-    TEST_ASSERT(bounded.add(sockets[1].get(), IO_READ, [](int) {}));
+    TEST_ASSERT(bounded.add(sockets[1].get(), IO_READ, [](const SocketReadyEvents&) {}));
 
     DaemonConfig config;
     config.target = "capacity-test";
@@ -132,18 +135,19 @@ void test_socket_capacity_and_thread_configuration() {
 
 void test_native_connect_and_accept_classification() {
 #ifdef _WIN32
-    TEST_ASSERT(reactor_connect_in_progress_error(WSAEINPROGRESS));
-    TEST_ASSERT(reactor_connect_in_progress_error(WSAEWOULDBLOCK));
-    TEST_ASSERT(!reactor_connect_in_progress_error(WSAECONNREFUSED));
+    TEST_ASSERT(socket_connect_pending_error(WSAEINPROGRESS));
+    TEST_ASSERT(socket_connect_pending_error(WSAEWOULDBLOCK));
+    TEST_ASSERT(socket_connect_pending_error(WSAEALREADY));
+    TEST_ASSERT(!socket_connect_pending_error(WSAECONNREFUSED));
     TEST_ASSERT(accept_connection_aborted_error(WSAECONNABORTED));
     TEST_ASSERT(!accept_connection_aborted_error(WSAECONNRESET));
 #else
-    TEST_ASSERT(reactor_connect_in_progress_error(EINPROGRESS));
-    TEST_ASSERT(reactor_connect_in_progress_error(EAGAIN));
-    TEST_ASSERT(reactor_connect_in_progress_error(EWOULDBLOCK));
-    TEST_ASSERT(!reactor_connect_in_progress_error(EINTR));
-    TEST_ASSERT(connect_in_progress_socket_error(EINTR));
-    TEST_ASSERT(!connect_in_progress_socket_error(EAGAIN));
+    TEST_ASSERT(socket_connect_pending_error(EINPROGRESS));
+    TEST_ASSERT(socket_connect_pending_error(EAGAIN));
+    TEST_ASSERT(socket_connect_pending_error(EWOULDBLOCK));
+    TEST_ASSERT(socket_connect_pending_error(EINTR));
+    TEST_ASSERT(socket_connect_pending_error(EALREADY));
+    TEST_ASSERT(!socket_connect_pending_error(ECONNREFUSED));
     TEST_ASSERT(accept_connection_aborted_error(ECONNABORTED));
     TEST_ASSERT(!accept_connection_aborted_error(ECONNRESET));
 #endif
@@ -163,7 +167,7 @@ void test_explicit_connect_error_preserves_the_socket_result() {
     TEST_ASSERT(first.find("reverse broker TCP connect") != std::string::npos);
 }
 
-void test_event_loop_observes_failed_nonblocking_connect() {
+int test_event_loop_observes_failed_nonblocking_connect() {
     UniqueSocket listener(bind_port_forward_socket("127.0.0.1:0", "tcp"));
     const auto endpoint = socket_local_endpoint(listener.get());
     const auto destination = parse_port_forward_peer(endpoint);
@@ -171,24 +175,24 @@ void test_event_loop_observes_failed_nonblocking_connect() {
     UniqueSocket socket(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     TEST_ASSERT(socket.valid());
     TEST_ASSERT(socket_set_nonblocking(socket.get(), true));
-#ifdef _WIN32
-    const int refused = WSAECONNREFUSED;
-#else
-    const int refused = ECONNREFUSED;
-#endif
-    const int connected =
-        connect_socket(socket.get(), destination.sockaddr_ptr(), destination.address_len);
-    TEST_ASSERT(connected != 0);
-    const int initial = last_socket_error();
-    if (initial == refused)
-        return; // This platform completed the failed connection synchronously.
-    TEST_ASSERT(connect_in_progress_socket_error(initial));
+    const SocketConnectResult started =
+        start_socket_connect(socket.get(), destination.sockaddr_ptr(), destination.address_len);
+    if (started.status == SocketConnectStatus::Failed) {
+        TEST_ASSERT(test_net::is_refused_connect_error(started.native_error));
+        return started.native_error;
+    }
+    TEST_ASSERT(started.status == SocketConnectStatus::Pending);
     EventLoop loop;
     bool completed = false;
     int native_error = 0;
-    TEST_ASSERT(loop.add(socket.get(), IO_WRITE, [&](int bits) {
-        TEST_ASSERT((bits & IO_WRITE) != 0);
-        TEST_ASSERT(socket_connect_error(socket.get(), &native_error) == 0);
+    SocketReadyEvents completion_events;
+    TEST_ASSERT(loop.add(socket.get(), IO_WRITE, [&](const SocketReadyEvents& events) {
+        completion_events = events;
+        const SocketConnectResult result = finish_socket_connect(socket.get(), events);
+        if (result.status == SocketConnectStatus::Pending)
+            return;
+        TEST_ASSERT(result.status == SocketConnectStatus::Failed);
+        native_error = result.native_error;
         completed = true;
         loop.stop();
     }));
@@ -199,27 +203,62 @@ void test_event_loop_observes_failed_nonblocking_connect() {
     loop.run();
     loop.remove(socket.get());
     TEST_ASSERT(completed);
-    TEST_ASSERT(test_net::is_refused_connect_error(native_error));
+    TEST_ASSERT(completion_events.exceptional);
+    if (!test_net::is_refused_connect_error(native_error)) {
+        TEST_FAIL_MESSAGE(
+            "closed loopback connect returned unexpected native error "
+            + std::to_string(native_error)
+        );
+    }
+    return native_error;
 }
 
 void test_connect_success_requires_a_connected_peer() {
     UniqueSocket unconnected(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     TEST_ASSERT(unconnected.valid());
-    int native_error = 0;
-    TEST_ASSERT(socket_connect_error(unconnected.get(), &native_error) == 0);
-#ifdef _WIN32
-    TEST_ASSERT(native_error == WSAENOTCONN);
-#else
-    TEST_ASSERT(native_error == ENOTCONN);
-#endif
+    SocketReadyEvents no_completion;
+    TEST_ASSERT(
+        finish_socket_connect(unconnected.get(), no_completion).status
+        == SocketConnectStatus::Pending
+    );
     SOCKET pair[2];
     test_net::connected_pair(pair);
     UniqueSocket server(pair[0]), client(pair[1]);
-    for (const auto fd : pair) {
-        native_error = -1;
-        TEST_ASSERT(socket_connect_error(fd, &native_error) == 0);
-        TEST_ASSERT(native_error == 0);
-    }
+    SocketReadyEvents connected;
+    connected.writable = true;
+    TEST_ASSERT(
+        finish_socket_connect(server.get(), connected).status == SocketConnectStatus::Connected
+    );
+    TEST_ASSERT(
+        finish_socket_connect(client.get(), connected).status == SocketConnectStatus::Connected
+    );
+}
+
+void test_exceptional_connect_completion_with_empty_socket_error_fails() {
+    UniqueSocket socket(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    TEST_ASSERT(socket.valid());
+    SocketReadyEvents exceptional;
+    exceptional.exceptional = true;
+    const SocketConnectResult result = finish_socket_connect(socket.get(), exceptional);
+    TEST_ASSERT(result.status == SocketConnectStatus::Failed);
+#ifdef _WIN32
+    TEST_ASSERT(result.native_error == WSAENOTCONN);
+#else
+    TEST_ASSERT(result.native_error == ENOTCONN);
+#endif
+}
+
+void test_connect_result_query_failure_is_not_a_connection_failure() {
+    UniqueSocket socket(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    TEST_ASSERT(socket.valid());
+    const SOCKET closed = socket.release();
+    close_socket(closed);
+
+    SocketReadyEvents completed;
+    completed.writable = true;
+    const SocketConnectResult result = finish_socket_connect(closed, completed);
+    TEST_ASSERT(result.status == SocketConnectStatus::Error);
+    TEST_ASSERT(result.native_error != 0);
 }
 
 void test_socket_stream_preserves_its_first_native_failure() {
@@ -579,8 +618,8 @@ void test_cached_watchers_follow_interest_and_callback_changes() {
     test_net::connected_pair(fds);
     unsigned writes = 0U;
     std::atomic<bool> received(false);
-    TEST_ASSERT(loop.add(fds[0], IO_WRITE, [&](int bits) {
-        if ((bits & IO_WRITE) != 0) {
+    TEST_ASSERT(loop.add(fds[0], IO_WRITE, [&](const SocketReadyEvents& events) {
+        if (events.writable) {
             TEST_ASSERT(++writes == 1U);
             TEST_ASSERT(loop.set_interest(fds[0], IO_READ));
             loop.post([&]() {
@@ -588,15 +627,15 @@ void test_cached_watchers_follow_interest_and_callback_changes() {
                 TEST_ASSERT(send_bounded(fds[1], &byte, 1U, 0) == 1);
             });
         } else {
-            TEST_ASSERT((bits & IO_READ) != 0);
+            TEST_ASSERT(events.readable);
             char byte;
             TEST_ASSERT(recv_bounded(fds[0], &byte, 1U, 0) == 1);
             TEST_ASSERT(byte == 'i');
             // Reuse the same descriptor with a different callback. Cached
             // membership must not retain its former readiness or callback.
             loop.remove(fds[0]);
-            TEST_ASSERT(loop.add(fds[0], IO_READ, [&](int ready) {
-                TEST_ASSERT((ready & IO_READ) != 0);
+            TEST_ASSERT(loop.add(fds[0], IO_READ, [&](const SocketReadyEvents& ready) {
+                TEST_ASSERT(ready.readable);
                 char byte;
                 TEST_ASSERT(recv_bounded(fds[0], &byte, 1U, 0) == 1);
                 TEST_ASSERT(byte == 'r');
@@ -630,9 +669,9 @@ void test_event_loop() {
     std::atomic<bool> post_fired(false);
     std::atomic<bool> read_fired(false);
 
-    TEST_ASSERT(loop.add(fds[0], IO_READ, [&](int) {
+    TEST_ASSERT(loop.add(fds[0], IO_READ, [&](const SocketReadyEvents& events) {
         char byte = 0;
-        if (recv_bounded(fds[0], &byte, 1U, 0) == 1) {
+        if (events.readable && recv_bounded(fds[0], &byte, 1U, 0) == 1) {
             read_fired.store(true);
         }
     }));
@@ -678,7 +717,7 @@ void test_event_loop() {
         EventLoop doomed;
         TEST_ASSERT(doomed.valid());
         std::shared_ptr<LoopCallbackProbe> probe(new LoopCallbackProbe(&doomed, probe_fds[0]));
-        TEST_ASSERT(doomed.add(probe_fds[0], IO_READ, [probe](int) {}));
+        TEST_ASSERT(doomed.add(probe_fds[0], IO_READ, [probe](const SocketReadyEvents&) {}));
         doomed_timer =
             doomed.add_timer(platform::monotonic_ms() + 1000U, [probe](EventLoop::TimerKey) {});
         doomed.post([probe]() {});
@@ -706,6 +745,13 @@ int main(int argc, char** argv) {
     }
 #endif
     NetworkSession network;
+    if (argc == 2 && std::string(argv[1]) == "--connect-refused") {
+        std::printf(
+            "closed loopback connect native error: %d\n",
+            test_event_loop_observes_failed_nonblocking_connect()
+        );
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--reverse-bootstrap") {
         test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
         return 0;
@@ -718,6 +764,8 @@ int main(int argc, char** argv) {
     test_native_connect_and_accept_classification();
     test_explicit_connect_error_preserves_the_socket_result();
     test_connect_success_requires_a_connected_peer();
+    test_exceptional_connect_completion_with_empty_socket_error_fails();
+    test_connect_result_query_failure_is_not_a_connection_failure();
     test_event_loop_observes_failed_nonblocking_connect();
     test_socket_stream_preserves_its_first_native_failure();
     test_connection_cleanup_failure_does_not_interrupt_teardown();

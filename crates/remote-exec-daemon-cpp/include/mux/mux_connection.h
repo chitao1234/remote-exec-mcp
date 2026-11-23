@@ -96,7 +96,7 @@ private:
         std::size_t attempt = 0U;
         int wait = 0;
     };
-    void on_events(int bits);
+    void on_events(const SocketReadyEvents& events);
     void fail(const char* stage, const std::string& reason);
     void fail_transport(const char* stage);
     void close_core();

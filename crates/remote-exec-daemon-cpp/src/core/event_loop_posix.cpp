@@ -34,11 +34,14 @@ short poll_events(int interest) {
 }
 
 struct ReadyCallback {
-    ReadyCallback(const std::function<void(int)>& callback_value, int bits_value)
-        : callback(callback_value), bits(bits_value) {}
+    ReadyCallback(
+        const std::function<void(const SocketReadyEvents&)>& callback_value,
+        const SocketReadyEvents& events_value
+    )
+        : callback(callback_value), events(events_value) {}
 
-    std::function<void(int)> callback;
-    int bits;
+    std::function<void(const SocketReadyEvents&)> callback;
+    SocketReadyEvents events;
 };
 
 } // namespace
@@ -48,7 +51,7 @@ struct EventLoop::Impl {
         Entry() : interest(0), watch_index(0U) {}
         int interest;
         std::size_t watch_index;
-        std::function<void(int)> on_events;
+        std::function<void(const SocketReadyEvents&)> on_events;
     };
 
     Impl() : wake_read(-1), wake_write(-1), stop_requested(false), capacity(MAX_WATCHED_SOCKETS) {}
@@ -129,7 +132,11 @@ std::size_t EventLoop::watched_socket_count() const {
     return impl_->watched.load();
 }
 
-bool EventLoop::add(SOCKET fd, int interest, const std::function<void(int)>& on_events) {
+bool EventLoop::add(
+    SOCKET fd,
+    int interest,
+    const std::function<void(const SocketReadyEvents&)>& on_events
+) {
     if (!valid() || fd < 0) {
         return false;
     }
@@ -303,22 +310,22 @@ void EventLoop::run() {
             if (it == impl_->fds.end()) {
                 continue;
             }
-            int bits = 0;
+            SocketReadyEvents events;
             if ((revents & (POLLIN | POLLHUP)) != 0) {
-                bits |= IO_READ;
+                events.readable = true;
             }
             if ((revents & POLLOUT) != 0) {
-                bits |= IO_WRITE;
+                events.writable = true;
             }
             if ((revents & (POLLERR | POLLNVAL)) != 0) {
-                bits |= IO_READ | IO_WRITE;
+                events.exceptional = true;
             }
-            if (bits != 0) {
-                callbacks.push_back(ReadyCallback(it->second.on_events, bits));
+            if (events.readable || events.writable || events.exceptional) {
+                callbacks.push_back(ReadyCallback(it->second.on_events, events));
             }
         }
         for (std::size_t i = 0; i < callbacks.size(); ++i) {
-            callbacks[i].callback(callbacks[i].bits);
+            callbacks[i].callback(callbacks[i].events);
         }
         callbacks.clear();
     }

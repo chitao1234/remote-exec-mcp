@@ -21,15 +21,18 @@ void ExecService::update_output_interest(const std::shared_ptr<ExecSession>& ses
         session_loop_->set_interest(session->output_fd, events);
     else {
         const std::weak_ptr<ExecSession> weak = session;
-        session->output_registered =
-            session_loop_->add(session->output_fd, events, [this, weak](int bits) {
+        session->output_registered = session_loop_->add(
+            session->output_fd,
+            events,
+            [this, weak](const SocketReadyEvents& ready) {
                 if (const auto held = weak.lock()) {
-                    if (bits & IO_READ)
+                    if (ready.readable || ready.exceptional)
                         drain_session(held);
-                    if (bits & IO_WRITE)
+                    if (ready.writable || ready.exceptional)
                         pump_controls(held);
                 }
-            });
+            }
+        );
         if (!session->output_registered)
             stop_session(session, true);
     }

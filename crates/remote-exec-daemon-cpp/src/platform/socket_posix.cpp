@@ -203,12 +203,8 @@ bool udp_peer_unreachable_receive_error(int error) {
     return error == ECONNREFUSED;
 }
 
-bool connect_in_progress_socket_error(int error) {
-    return error == EINPROGRESS || error == EINTR;
-}
-
-bool reactor_connect_in_progress_error(int error) {
-    return error == EINPROGRESS || would_block_error(error);
+bool socket_connect_pending_error(int error) {
+    return error == EINPROGRESS || error == EINTR || error == EALREADY || would_block_error(error);
 }
 
 bool accept_connection_aborted_error(int error) {
@@ -304,53 +300,98 @@ std::string numeric_socket_address(const sockaddr* address, socklen_t address_le
     return std::string(host) + ":" + std::string(service);
 }
 
-int wait_socket_readable(SOCKET socket, unsigned long timeout_ms) {
+SocketWaitResult wait_socket_events(SOCKET socket, int interest, unsigned long timeout_ms) {
     struct pollfd descriptor;
     descriptor.fd = socket;
-    descriptor.events = POLLIN;
+    descriptor.events = 0;
+    if ((interest & IO_READ) != 0)
+        descriptor.events |= POLLIN;
+    if ((interest & IO_WRITE) != 0)
+        descriptor.events |= POLLOUT;
     descriptor.revents = 0;
 
     const int ready = posix_eintr::poll_for_ms(&descriptor, 1, timeout_ms);
-    if (ready > 0 && (descriptor.revents & (POLLNVAL | POLLERR)) != 0) {
+    SocketWaitResult result;
+    if (ready < 0) {
+        result.status = SocketWaitStatus::Failed;
+        result.native_error = errno;
+        return result;
+    }
+    if (ready == 0)
+        return result;
+    if ((descriptor.revents & POLLNVAL) != 0) {
+        result.status = SocketWaitStatus::Failed;
+        result.native_error = EBADF;
+        return result;
+    }
+    result.status = SocketWaitStatus::Ready;
+    result.events.readable = (descriptor.revents & (POLLIN | POLLHUP)) != 0;
+    result.events.writable = (descriptor.revents & POLLOUT) != 0;
+    result.events.exceptional = (descriptor.revents & POLLERR) != 0;
+    return result;
+}
+
+int wait_socket_readable(SOCKET socket, unsigned long timeout_ms) {
+    const SocketWaitResult result = wait_socket_events(socket, IO_READ, timeout_ms);
+    if (result.status == SocketWaitStatus::Failed) {
+        set_last_socket_error(result.native_error);
         return -1;
     }
-    return ready;
+    if (result.status == SocketWaitStatus::Ready && result.events.exceptional)
+        return -1;
+    return result.status == SocketWaitStatus::Ready ? 1 : 0;
 }
 
 int wait_socket_writable(SOCKET socket, unsigned long timeout_ms) {
-    struct pollfd descriptor;
-    descriptor.fd = socket;
-    descriptor.events = POLLOUT;
-    descriptor.revents = 0;
-
-    const int ready = posix_eintr::poll_for_ms(&descriptor, 1, timeout_ms);
-    if (ready <= 0) {
-        return ready;
-    }
-    if ((descriptor.revents & POLLNVAL) != 0) {
+    const SocketWaitResult result = wait_socket_events(socket, IO_WRITE, timeout_ms);
+    if (result.status == SocketWaitStatus::Failed) {
+        set_last_socket_error(result.native_error);
         return -1;
     }
-    return (descriptor.revents & (POLLOUT | POLLERR | POLLHUP)) != 0 ? 1 : 0;
+    return result.status == SocketWaitStatus::Ready ? 1 : 0;
 }
 
-int socket_connect_error(SOCKET socket, int* socket_error) {
-    socklen_t socket_error_len = static_cast<socklen_t>(sizeof(*socket_error));
-    const int result = posix_eintr::retry<int>([&]() {
-        return getsockopt(socket, SOL_SOCKET, SO_ERROR, socket_error, &socket_error_len);
-    });
-    if (result != 0 || *socket_error != 0)
+SocketConnectResult start_socket_connect(
+    SOCKET socket,
+    const sockaddr* address,
+    socklen_t address_len
+) {
+    SocketConnectResult result;
+    if (connect_socket(socket, address, address_len) == 0) {
+        result.status = SocketConnectStatus::Connected;
         return result;
-    sockaddr_storage peer = {};
-    socklen_t peer_len = sizeof(peer);
+    }
+    result.native_error = last_socket_error();
+    if (!socket_connect_pending_error(result.native_error)) {
+        result.status = SocketConnectStatus::Failed;
+    }
+    return result;
+}
+
+SocketConnectResult finish_socket_connect(SOCKET socket, const SocketReadyEvents& events) {
+    SocketConnectResult result;
+    if (!events.writable && !events.exceptional)
+        return result;
+    int socket_error = 0;
+    socklen_t socket_error_len = static_cast<socklen_t>(sizeof(socket_error));
     if (posix_eintr::retry<int>([&]() {
-            return getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+            return getsockopt(socket, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_len);
         })
-        == 0)
-        return 0;
-    if (errno != ENOTCONN)
-        return -1;
-    *socket_error = errno;
-    return 0;
+        != 0) {
+        result.status = SocketConnectStatus::Error;
+        result.native_error = errno;
+        return result;
+    }
+    if (socket_error != 0) {
+        result.status = SocketConnectStatus::Failed;
+        result.native_error = socket_error;
+    } else if (events.exceptional) {
+        result.status = SocketConnectStatus::Failed;
+        result.native_error = ENOTCONN;
+    } else {
+        result.status = SocketConnectStatus::Connected;
+    }
+    return result;
 }
 
 int set_socket_nodelay(SOCKET socket) {

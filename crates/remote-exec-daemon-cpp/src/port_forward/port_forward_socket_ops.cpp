@@ -142,14 +142,6 @@ void set_socket_nonblocking(SOCKET socket, bool enabled) {
 }
 
 namespace {
-bool wait_for_connect(SOCKET socket, unsigned long timeout_ms, const std::string& endpoint) {
-    const int selected = wait_socket_writable(socket, timeout_ms);
-    if (selected < 0) {
-        throw connect_error(endpoint, "waiting for TCP connect", last_socket_error());
-    }
-    return selected > 0;
-}
-
 bool tcp_connect_with_timeout(
     SOCKET socket,
     const sockaddr* address,
@@ -158,32 +150,22 @@ bool tcp_connect_with_timeout(
     const std::string& endpoint
 ) {
     set_socket_nonblocking(socket, true);
-    if (connect_socket(socket, address, address_len) == 0) {
-        set_socket_nonblocking(socket, false);
-        return true;
+    const SocketConnectResult result =
+        connect_socket_with_timeout(socket, address, address_len, timeout_ms);
+    if (result.status == SocketConnectStatus::TimedOut) {
+        set_last_socket_error(result.native_error);
+        throw connect_error(endpoint, "TCP connect", result.native_error);
     }
-
-    const int native_connect_error = last_socket_error();
-    if (!connect_in_progress_socket_error(native_connect_error)) {
-        // The failed candidate will be closed. Restoring its mode can both
-        // mask this native error and fail independently for a useless socket.
-        return false;
+    if (result.status == SocketConnectStatus::Error) {
+        set_last_socket_error(result.native_error);
+        throw connect_error(endpoint, "waiting for TCP connect result", result.native_error);
     }
-
-    if (!wait_for_connect(socket, timeout_ms, endpoint)) {
-        throw connect_error(endpoint, "TCP connect", socket_timeout_error());
-    }
-
-    int socket_error = 0;
-    if (socket_connect_error(socket, &socket_error) != 0) {
-        throw connect_error(endpoint, "checking TCP connect result", last_socket_error());
-    }
-    if (socket_error != 0) {
-        set_last_socket_error(socket_error);
+    if (result.status == SocketConnectStatus::Failed) {
+        set_last_socket_error(result.native_error);
         return false;
     }
     set_socket_nonblocking(socket, false);
-    return true;
+    return result.status == SocketConnectStatus::Connected;
 }
 
 } // namespace

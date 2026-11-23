@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "platform/platform.h"
 #include "platform/win32_dynamic.h"
 #include "platform/win32_error.h"
 #include "platform/win32_socket_compat.h"
@@ -368,12 +369,8 @@ bool udp_peer_unreachable_receive_error(int error) {
     return error == WSAECONNRESET;
 }
 
-bool connect_in_progress_socket_error(int error) {
-    return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS;
-}
-
-bool reactor_connect_in_progress_error(int error) {
-    return connect_in_progress_socket_error(error);
+bool socket_connect_pending_error(int error) {
+    return error == WSAEWOULDBLOCK || error == WSAEINPROGRESS || error == WSAEALREADY;
 }
 
 bool accept_connection_aborted_error(int error) {
@@ -454,69 +451,113 @@ std::string numeric_socket_address(const sockaddr* address, socklen_t address_le
 #endif
 }
 
-int wait_socket_readable(SOCKET socket, unsigned long timeout_ms) {
+SocketWaitResult wait_socket_events(SOCKET socket, int interest, unsigned long timeout_ms) {
     fd_set readfds;
+    fd_set writefds;
+    fd_set exceptfds;
     FD_ZERO(&readfds);
-    FD_SET(socket, &readfds);
+    FD_ZERO(&writefds);
+    FD_ZERO(&exceptfds);
+    if ((interest & IO_READ) != 0)
+        FD_SET(socket, &readfds);
+    if ((interest & IO_WRITE) != 0) {
+        FD_SET(socket, &writefds);
+        FD_SET(socket, &exceptfds);
+    }
 
     timeval timeout;
     timeout.tv_sec = static_cast<long>(timeout_ms / 1000UL);
     timeout.tv_usec = static_cast<long>((timeout_ms % 1000UL) * 1000UL);
-    return select(0, &readfds, nullptr, nullptr, &timeout);
+    const int selected = select(0, &readfds, &writefds, &exceptfds, &timeout);
+    SocketWaitResult result;
+    if (selected == SOCKET_ERROR) {
+        result.status = SocketWaitStatus::Failed;
+        result.native_error = WSAGetLastError();
+        return result;
+    }
+    if (selected == 0)
+        return result;
+    result.status = SocketWaitStatus::Ready;
+    result.events.readable = FD_ISSET(socket, &readfds) != 0;
+    result.events.writable = FD_ISSET(socket, &writefds) != 0;
+    result.events.exceptional = FD_ISSET(socket, &exceptfds) != 0;
+    return result;
+}
+
+int wait_socket_readable(SOCKET socket, unsigned long timeout_ms) {
+    const SocketWaitResult result = wait_socket_events(socket, IO_READ, timeout_ms);
+    if (result.status == SocketWaitStatus::Failed) {
+        set_last_socket_error(result.native_error);
+        return -1;
+    }
+    return result.status == SocketWaitStatus::Ready ? 1 : 0;
 }
 
 int wait_socket_writable(SOCKET socket, unsigned long timeout_ms) {
-    fd_set writefds;
-    FD_ZERO(&writefds);
-    FD_SET(socket, &writefds);
-    fd_set exceptfds = writefds;
-
-    timeval timeout;
-    timeout.tv_sec = static_cast<long>(timeout_ms / 1000UL);
-    timeout.tv_usec = static_cast<long>((timeout_ms % 1000UL) * 1000UL);
-    // Winsock reports a failed nonblocking connect in exceptfds rather than
-    // writefds. The caller reads SO_ERROR for its actual completion result.
-    const int selected = select(0, nullptr, &writefds, &exceptfds, &timeout);
-    if (selected <= 0) {
-        return selected;
+    const SocketWaitResult result = wait_socket_events(socket, IO_WRITE, timeout_ms);
+    if (result.status == SocketWaitStatus::Failed) {
+        set_last_socket_error(result.native_error);
+        return -1;
     }
-    return FD_ISSET(socket, &writefds) || FD_ISSET(socket, &exceptfds) ? 1 : 0;
+    return result.status == SocketWaitStatus::Ready ? 1 : 0;
 }
 
-int socket_connect_error(SOCKET socket, int* socket_error) {
-    socklen_t socket_error_len = static_cast<socklen_t>(sizeof(*socket_error));
+SocketConnectResult start_socket_connect(
+    SOCKET socket,
+    const sockaddr* address,
+    socklen_t address_len
+) {
+    SocketConnectResult result;
+    if (connect_socket(socket, address, address_len) == 0) {
+        result.status = SocketConnectStatus::Connected;
+        return result;
+    }
+    result.native_error = last_socket_error();
+    if (!socket_connect_pending_error(result.native_error)) {
+        result.status = SocketConnectStatus::Failed;
+    }
+    return result;
+}
+
+SocketConnectResult finish_socket_connect(SOCKET socket, const SocketReadyEvents& events) {
+    SocketConnectResult result;
+    if (!events.writable && !events.exceptional)
+        return result;
+    int socket_error = 0;
+    socklen_t socket_error_len = static_cast<socklen_t>(sizeof(socket_error));
 #ifdef REMOTE_EXEC_CPP_WINSOCK1
     int socket_error_len_int = static_cast<int>(socket_error_len);
-    const int result = getsockopt(
+    const int queried = getsockopt(
         socket,
         SOL_SOCKET,
         SO_ERROR,
-        reinterpret_cast<char*>(socket_error),
+        reinterpret_cast<char*>(&socket_error),
         &socket_error_len_int
     );
 #else
-    const int result = getsockopt(
+    const int queried = getsockopt(
         socket,
         SOL_SOCKET,
         SO_ERROR,
-        reinterpret_cast<char*>(socket_error),
+        reinterpret_cast<char*>(&socket_error),
         &socket_error_len
     );
 #endif
-    if (result != 0 || *socket_error != 0)
+    if (queried != 0) {
+        result.status = SocketConnectStatus::Error;
+        result.native_error = last_socket_error();
         return result;
-    // NT 3.1 reports failed connects through exceptfds but can leave SO_ERROR
-    // empty. Preserve the peer query's native failure instead of publishing a
-    // connection that was never established.
-    sockaddr_storage peer = {};
-    int peer_len = sizeof(peer);
-    if (getpeername(socket, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0)
-        return 0;
-    const int error = WSAGetLastError();
-    if (error != WSAENOTCONN)
-        return SOCKET_ERROR;
-    *socket_error = error;
-    return 0;
+    }
+    if (socket_error != 0) {
+        result.status = SocketConnectStatus::Failed;
+        result.native_error = socket_error;
+    } else if (events.exceptional) {
+        result.status = SocketConnectStatus::Failed;
+        result.native_error = WSAENOTCONN;
+    } else {
+        result.status = SocketConnectStatus::Connected;
+    }
+    return result;
 }
 
 int set_socket_nodelay(SOCKET socket) {

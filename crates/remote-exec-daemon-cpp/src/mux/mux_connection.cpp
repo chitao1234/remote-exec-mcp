@@ -82,7 +82,9 @@ void MuxConnection::start(const std::string& initial_input) {
     }
 
     const auto self = shared_from_this();
-    if (!loop_->add(fd_, IO_READ, [self](int bits) { self->on_events(bits); })) {
+    if (!loop_->add(fd_, IO_READ, [self](const SocketReadyEvents& events) {
+            self->on_events(events);
+        })) {
         fail("setup", "failed to register socket with event loop");
         return;
     }
@@ -318,10 +320,13 @@ std::size_t MuxConnection::shard_index() const {
     return shard_index_;
 }
 
-void MuxConnection::on_events(int bits) {
+void MuxConnection::on_events(const SocketReadyEvents& events) {
     if (closed_)
         return;
-    ready_events_ |= bits;
+    if (events.readable || events.exceptional)
+        ready_events_ |= IO_READ;
+    if (events.writable || events.exceptional)
+        ready_events_ |= IO_WRITE;
     request_pump();
 }
 void MuxConnection::request_pump(bool rescan) {

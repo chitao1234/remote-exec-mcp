@@ -84,8 +84,13 @@ inline bool stream_operation(
 ) {
     EventLoop loop;
     bool complete = false;
-    std::function<void(int)> step;
-    step = [&](int events) {
+    std::function<void(const SocketReadyEvents&)> step;
+    step = [&](const SocketReadyEvents& ready) {
+        int events = 0;
+        if (ready.readable || ready.exceptional)
+            events |= IO_READ;
+        if (ready.writable || ready.exceptional)
+            events |= IO_WRITE;
         const auto transport = stream->progress_transport(events);
         if (transport.status == IoStatus::Error || transport.status == IoStatus::Eof) {
             loop.stop();
@@ -108,13 +113,24 @@ inline bool stream_operation(
         }
         const auto needed = stream->wanted_events() | stream->transport_events();
         TEST_ASSERT(loop.set_interest(stream->native_fd(), needed ? needed : IO_READ));
-        if (stream->buffered_read())
-            loop.post([&]() { step(IO_READ | IO_WRITE); });
+        if (stream->buffered_read()) {
+            loop.post([&]() {
+                SocketReadyEvents buffered;
+                buffered.readable = true;
+                buffered.writable = true;
+                step(buffered);
+            });
+        }
     };
     TEST_ASSERT(loop.add(stream->native_fd(), IO_READ | IO_WRITE, step));
     auto timer =
         loop.add_timer(platform::monotonic_ms() + 3000U, [&](EventLoop::TimerKey) { loop.stop(); });
-    loop.post([&]() { step(IO_READ | IO_WRITE); });
+    loop.post([&]() {
+        SocketReadyEvents ready;
+        ready.readable = true;
+        ready.writable = true;
+        step(ready);
+    });
     loop.run();
     loop.remove(stream->native_fd());
     return complete;

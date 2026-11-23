@@ -8,11 +8,6 @@
 
 #include "platform/socket.h"
 
-enum EventInterest {
-    IO_READ = 1,
-    IO_WRITE = 2,
-};
-
 struct EventLoopTimerQueue;
 
 // Single-owner readiness loop. Descriptor state (add/remove/interest) is only
@@ -69,7 +64,11 @@ public:
     // Cross-thread snapshot; descriptor state remains owned by the loop.
     std::size_t watched_socket_count() const;
 
-    bool add(SOCKET fd, int interest, const std::function<void(int)>& on_events);
+    bool add(
+        SOCKET fd,
+        int interest,
+        const std::function<void(const SocketReadyEvents&)>& on_events
+    );
     bool set_interest(SOCKET fd, int interest);
     void remove(SOCKET fd);
     void post(const std::function<void()>& fn);

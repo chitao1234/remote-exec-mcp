@@ -572,7 +572,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
     void reset_stream(std::uint32_t stream_id);
 
     void accept_ready(const std::shared_ptr<ForwardEntry>& entry);
-    void tcp_events(std::uint32_t stream_id, int bits);
+    void tcp_events(std::uint32_t stream_id, const SocketReadyEvents& events);
     void tcp_socket_readable(const std::shared_ptr<TcpRelay>& relay);
     void tcp_mux_data(const std::shared_ptr<TcpRelay>& relay, OwnedBytes data);
     void tcp_pump_to_socket(const std::shared_ptr<TcpRelay>& relay);
@@ -611,7 +611,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
     );
     void udp_listen_ready(std::uint32_t stream_id);
-    void udp_events(std::uint32_t stream_id, int bits);
+    void udp_events(std::uint32_t stream_id, const SocketReadyEvents& events);
     void udp_stream_data(const std::shared_ptr<UdpRelay>& relay, OwnedBytes data);
     void udp_handle_datagram(
         const std::shared_ptr<UdpRelay>& relay,
@@ -1209,12 +1209,13 @@ bool MuxForwardManager::Impl::register_tcp_listener(
     entry->listener.reset(raw);
 
     std::weak_ptr<Impl> weak = shared_from_this();
-    if (options_.loop == nullptr || !options_.loop->add(raw, IO_READ, [weak, entry](int) {
-            std::shared_ptr<Impl> self = weak.lock();
-            if (self) {
-                self->accept_ready(entry);
-            }
-        })) {
+    if (options_.loop == nullptr
+        || !options_.loop->add(raw, IO_READ, [weak, entry](const SocketReadyEvents&) {
+               std::shared_ptr<Impl> self = weak.lock();
+               if (self) {
+                   self->accept_ready(entry);
+               }
+           })) {
         entry->listener.reset();
         if (error != nullptr) {
             *error = forward_error_message(
@@ -1410,10 +1411,10 @@ bool MuxForwardManager::Impl::register_udp_listener(
             source_can_advance(relay->pending_send.empty(), false, queued_bytes(stream_id))
                 ? IO_READ
                 : 0,
-            [weak, stream_id](int bits) {
+            [weak, stream_id](const SocketReadyEvents& events) {
                 std::shared_ptr<Impl> self = weak.lock();
                 if (self) {
-                    self->udp_events(stream_id, bits);
+                    self->udp_events(stream_id, events);
                 }
             }
         )) {
@@ -1508,10 +1509,10 @@ void MuxForwardManager::Impl::accept_ready(const std::shared_ptr<ForwardEntry>& 
         std::weak_ptr<Impl> weak = shared_from_this();
         const SOCKET fd = relay->socket->native_fd();
         if (options_.loop == nullptr
-            || !options_.loop->add(fd, IO_READ, [weak, stream_id](int bits) {
+            || !options_.loop->add(fd, IO_READ, [weak, stream_id](const SocketReadyEvents& events) {
                    std::shared_ptr<Impl> self = weak.lock();
                    if (self) {
-                       self->tcp_events(stream_id, bits);
+                       self->tcp_events(stream_id, events);
                    }
                })) {
             relay->closed = true;
@@ -1564,15 +1565,15 @@ bool MuxForwardManager::Impl::owns_stream(std::uint32_t id) const {
     return found != streams_.end() && !found->second.expired();
 }
 
-void MuxForwardManager::Impl::tcp_events(std::uint32_t stream_id, int bits) {
+void MuxForwardManager::Impl::tcp_events(std::uint32_t stream_id, const SocketReadyEvents& events) {
     const std::shared_ptr<TcpRelay> relay = find_tcp_relay(stream_id);
     if (!relay || relay->closed || !relay->socket) {
         return;
     }
     try {
-        if ((bits & IO_READ) != 0)
+        if (events.readable || events.exceptional)
             tcp_socket_readable(relay);
-        if (!relay->closed && (bits & IO_WRITE) != 0)
+        if (!relay->closed && (events.writable || events.exceptional))
             tcp_pump_to_socket(relay);
     } catch (...) {
         report_forward_failure(
@@ -1881,12 +1882,13 @@ void MuxForwardManager::Impl::finish_tcp_connect(
     std::weak_ptr<Impl> weak = shared_from_this();
     const std::uint32_t stream_id = relay->stream_id;
     const SOCKET fd = relay->socket->native_fd();
-    if (options_.loop == nullptr || !options_.loop->add(fd, IO_READ, [weak, stream_id](int bits) {
-            std::shared_ptr<Impl> self = weak.lock();
-            if (self) {
-                self->tcp_events(stream_id, bits);
-            }
-        })) {
+    if (options_.loop == nullptr
+        || !options_.loop->add(fd, IO_READ, [weak, stream_id](const SocketReadyEvents& events) {
+               std::shared_ptr<Impl> self = weak.lock();
+               if (self) {
+                   self->tcp_events(stream_id, events);
+               }
+           })) {
         report_forward_failure(
             relay->entry,
             relay->entry->connect_diagnostics,
@@ -2008,8 +2010,8 @@ void MuxForwardManager::Impl::close() {
 
 // UDP forwarding -----------------------------------------------------------
 
-void MuxForwardManager::Impl::udp_events(std::uint32_t stream_id, int bits) {
-    if ((bits & IO_READ) != 0) {
+void MuxForwardManager::Impl::udp_events(std::uint32_t stream_id, const SocketReadyEvents& events) {
+    if (events.readable || events.exceptional) {
         udp_listen_ready(stream_id);
     }
 }
@@ -2401,7 +2403,7 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
             source_can_advance(relay->pending_send.empty(), false, queued_bytes(stream_id))
                 ? IO_READ
                 : 0,
-            [weak, stream_id, peer](int) {
+            [weak, stream_id, peer](const SocketReadyEvents&) {
                 std::shared_ptr<Impl> self = weak.lock();
                 if (self) {
                     self->udp_peer_ready(stream_id, peer);

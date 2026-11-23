@@ -299,21 +299,24 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 socket.reset();
                 continue;
             }
-            const int result =
-                connect_socket(socket.get(), address.sockaddr_ptr(), address.address_len);
-            if (result == 0) {
+            const SocketConnectResult result =
+                start_socket_connect(socket.get(), address.sockaddr_ptr(), address.address_len);
+            if (result.status == SocketConnectStatus::Connected) {
                 on_connected();
                 return;
             }
-            if (!reactor_connect_in_progress_error(last_socket_error())) {
-                address_failure = socket_error_message("reverse broker TCP connect");
+            if (result.status == SocketConnectStatus::Failed) {
+                address_failure =
+                    socket_error_message("reverse broker TCP connect", result.native_error);
                 socket.reset();
                 continue;
             }
             std::shared_ptr<ReverseConn> self = shared_from_this();
-            if (!server->loops_[0]->add(socket.get(), IO_WRITE, [self](int) {
-                    self->on_events();
-                })) {
+            if (!server->loops_[0]->add(
+                    socket.get(),
+                    IO_WRITE,
+                    [self](const SocketReadyEvents& events) { self->on_events(events); }
+                )) {
                 address_failure = "failed to register reverse connect with event loop";
                 socket.reset();
                 continue;
@@ -327,11 +330,31 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         );
     }
 
-    void on_events() {
+    void on_events(const SocketReadyEvents& events) {
         if (finished) {
             return;
         }
         if (state == Connecting) {
+            const SocketConnectResult result = finish_socket_connect(socket.get(), events);
+            if (result.status == SocketConnectStatus::Pending)
+                return;
+            if (result.status == SocketConnectStatus::Failed) {
+                fail(
+                    socket_error_message("reverse broker TCP connect", result.native_error),
+                    false
+                );
+                return;
+            }
+            if (result.status == SocketConnectStatus::Error) {
+                fail(
+                    socket_error_message(
+                        "reading reverse broker TCP connect result",
+                        result.native_error
+                    ),
+                    false
+                );
+                return;
+            }
             on_connected();
             return;
         }
@@ -349,15 +372,6 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
     }
 
     void on_connected() {
-        int socket_error = 0;
-        if (socket_connect_error(socket.get(), &socket_error) != 0) {
-            fail(socket_error_message("reading reverse broker TCP connect result"), false);
-            return;
-        }
-        if (socket_error != 0) {
-            fail(socket_error_message("reverse broker TCP connect", socket_error), false);
-            return;
-        }
         server->loops_[0]->remove(socket.get());
         try {
             if (server->config_.reverse_transport == Transport::Tls) {
@@ -375,9 +389,11 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         }
         state = Handshaking;
         std::shared_ptr<ReverseConn> self = shared_from_this();
-        if (!server->loops_[0]->add(stream->native_fd(), IO_WRITE, [self](int) {
-                self->on_events();
-            })) {
+        if (!server->loops_[0]->add(
+                stream->native_fd(),
+                IO_WRITE,
+                [self](const SocketReadyEvents& events) { self->on_events(events); }
+            )) {
             fail("failed to register reverse stream with event loop", false);
             return;
         }
@@ -790,7 +806,9 @@ bool ReactorServer::start(std::string* error) {
         return false;
     }
 
-    if (!loops_[0]->add(listener_.get(), IO_READ, [this](int) { accept_ready(); })) {
+    if (!loops_[0]->add(listener_.get(), IO_READ, [this](const SocketReadyEvents&) {
+            accept_ready();
+        })) {
         if (error != nullptr) {
             *error = "failed to register listener with the event loop";
         }

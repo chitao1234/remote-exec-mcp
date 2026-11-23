@@ -21,11 +21,14 @@ namespace {
 const int MAX_SELECT_TIMEOUT_MS = 60000;
 
 struct ReadyCallback {
-    ReadyCallback(const std::function<void(int)>& callback_value, int bits_value)
-        : callback(callback_value), bits(bits_value) {}
+    ReadyCallback(
+        const std::function<void(const SocketReadyEvents&)>& callback_value,
+        const SocketReadyEvents& events_value
+    )
+        : callback(callback_value), events(events_value) {}
 
-    std::function<void(int)> callback;
-    int bits;
+    std::function<void(const SocketReadyEvents&)> callback;
+    SocketReadyEvents events;
 };
 
 bool set_socket_nonblocking_option(SOCKET socket, bool enabled) {
@@ -75,7 +78,7 @@ struct EventLoop::Impl {
         Entry() : interest(0), watch_group(0U) {}
         int interest;
         std::size_t watch_group;
-        std::function<void(int)> on_events;
+        std::function<void(const SocketReadyEvents&)> on_events;
     };
 
     Impl()
@@ -203,7 +206,11 @@ std::size_t EventLoop::watched_socket_count() const {
     return impl_->watched.load();
 }
 
-bool EventLoop::add(SOCKET fd, int interest, const std::function<void(int)>& on_events) {
+bool EventLoop::add(
+    SOCKET fd,
+    int interest,
+    const std::function<void(const SocketReadyEvents&)>& on_events
+) {
     if (!valid() || fd == INVALID_SOCKET) {
         return false;
     }
@@ -430,26 +437,28 @@ void EventLoop::run() {
         for (std::size_t group = 0; group < groups.size(); ++group) {
             for (std::size_t i = 0; i < groups[group].watched.size(); ++i) {
                 const SOCKET fd = groups[group].watched[i];
-                int bits = 0;
+                SocketReadyEvents events;
                 if (FD_ISSET(fd, &groups[group].read_fds)) {
-                    bits |= IO_READ;
+                    events.readable = true;
                 }
-                if (FD_ISSET(fd, &groups[group].write_fds)
-                    || FD_ISSET(fd, &groups[group].except_fds)) {
-                    bits |= IO_WRITE;
+                if (FD_ISSET(fd, &groups[group].write_fds)) {
+                    events.writable = true;
                 }
-                if (bits == 0) {
+                if (FD_ISSET(fd, &groups[group].except_fds)) {
+                    events.exceptional = true;
+                }
+                if (!events.readable && !events.writable && !events.exceptional) {
                     continue;
                 }
                 std::map<SOCKET, Impl::Entry>::const_iterator it = impl_->fds.find(fd);
                 if (it == impl_->fds.end()) {
                     continue;
                 }
-                callbacks.push_back(ReadyCallback(it->second.on_events, bits));
+                callbacks.push_back(ReadyCallback(it->second.on_events, events));
             }
         }
         for (std::size_t i = 0; i < callbacks.size(); ++i) {
-            callbacks[i].callback(callbacks[i].bits);
+            callbacks[i].callback(callbacks[i].events);
         }
         callbacks.clear();
     }

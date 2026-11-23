@@ -20,6 +20,35 @@ typedef int SOCKET;
 const int INVALID_SOCKET = -1;
 #endif
 
+enum EventInterest {
+    IO_READ = 1,
+    IO_WRITE = 2,
+};
+
+struct SocketReadyEvents {
+    SocketReadyEvents() : readable(false), writable(false), exceptional(false) {}
+    bool readable;
+    bool writable;
+    bool exceptional;
+};
+
+enum class SocketWaitStatus { Ready, TimedOut, Failed };
+
+struct SocketWaitResult {
+    SocketWaitResult() : status(SocketWaitStatus::TimedOut), events(), native_error(0) {}
+    SocketWaitStatus status;
+    SocketReadyEvents events;
+    int native_error;
+};
+
+enum class SocketConnectStatus { Pending, Connected, Failed, TimedOut, Error };
+
+struct SocketConnectResult {
+    SocketConnectResult() : status(SocketConnectStatus::Pending), native_error(0) {}
+    SocketConnectStatus status;
+    int native_error;
+};
+
 class UniqueSocket {
 public:
     UniqueSocket();
@@ -79,10 +108,8 @@ const char* socket_error_kind(int error);
 bool would_block_error(int error);
 bool peer_disconnected_send_error(int error);
 bool udp_peer_unreachable_receive_error(int error);
-// Forwarding waits synchronously for a pending connect. The reactor instead
-// registers writability interest for the errors its nonblocking connect reports.
-bool connect_in_progress_socket_error(int error);
-bool reactor_connect_in_progress_error(int error);
+// Errors from a nonblocking connect that mean completion is still pending.
+bool socket_connect_pending_error(int error);
 bool accept_connection_aborted_error(int error);
 std::size_t bounded_socket_io_size(std::size_t remaining);
 int recv_bounded(SOCKET client, char* data, std::size_t remaining, int flags);
@@ -124,9 +151,25 @@ bool socket_set_nonblocking(SOCKET socket, bool enabled);
 const char* socket_nonblocking_operation();
 int wait_socket_readable(SOCKET socket, unsigned long timeout_ms);
 int wait_socket_writable(SOCKET socket, unsigned long timeout_ms);
-// Read a nonblocking connect's result after readiness. Empty SO_ERROR alone
-// does not establish success: the socket must also have a connected peer.
-int socket_connect_error(SOCKET socket, int* socket_error);
+SocketWaitResult wait_socket_events(SOCKET socket, int interest, unsigned long timeout_ms);
+// start_socket_connect requires a nonblocking socket. Pending means connect()
+// failed with a platform-specific in-progress error; native_error preserves
+// the immediate connect error otherwise.
+SocketConnectResult start_socket_connect(
+    SOCKET socket,
+    const sockaddr* address,
+    socklen_t address_len
+);
+// Complete a pending connect using readiness plus the socket's SO_ERROR.
+// Exceptional readiness with an empty SO_ERROR is a failed connection and is
+// normalized to the platform's not-connected error.
+SocketConnectResult finish_socket_connect(SOCKET socket, const SocketReadyEvents& events);
+SocketConnectResult connect_socket_with_timeout(
+    SOCKET socket,
+    const sockaddr* address,
+    socklen_t address_len,
+    unsigned long timeout_ms
+);
 int set_socket_nodelay(SOCKET socket);
 int set_socket_reuseaddr(SOCKET socket);
 int set_socket_ipv6_only(SOCKET socket);
