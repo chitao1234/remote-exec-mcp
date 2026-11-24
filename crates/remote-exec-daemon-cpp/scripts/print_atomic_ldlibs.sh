@@ -6,6 +6,7 @@ set -eu
 : "${PROBE_CXXFLAGS:=-std=c++11 -O2}"
 : "${PROBE_LDFLAGS:=}"
 : "${PROBE_LDLIBS:=}"
+: "${PROBE_ATOMIC_LDLIBS:=-latomic}"
 
 tmp_dir=${TMPDIR:-/tmp}/remote-exec-cpp-atomic-libs.$$
 source=$tmp_dir/probe.cpp
@@ -43,8 +44,8 @@ link_probe() {
 
 if link_probe ""; then
     printf '\n'
-elif link_probe "-latomic"; then
-    printf '%s\n' '-latomic'
+elif link_probe "$PROBE_ATOMIC_LDLIBS"; then
+    printf '%s\n' "$PROBE_ATOMIC_LDLIBS"
 else
     # Let the final daemon/test link produce the useful diagnostic.
     printf '\n'
