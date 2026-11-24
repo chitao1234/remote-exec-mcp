@@ -53,7 +53,7 @@ struct ConnectionHarness {
         MessageKind kind;
         std::vector<std::uint8_t> welcome;
         TEST_ASSERT(read_one(client, peer.get(), control, &kind, &welcome));
-        TEST_ASSERT(kind == MessageKind::Welcome);
+        TEST_ASSERT_EQ((kind), (MessageKind::Welcome));
         activate_candidate(client, peer.get(), control, welcome);
     }
     ~ConnectionHarness() {
@@ -96,7 +96,7 @@ struct ConnectionHarness {
     void hold_initial_window(std::uint32_t stream, std::vector<std::uint8_t>* bytes) {
         while (bytes->size() < remote_exec::mux::YAMUX_INITIAL_WINDOW)
             receive(stream, bytes, false);
-        TEST_ASSERT(bytes->size() == remote_exec::mux::YAMUX_INITIAL_WINDOW);
+        TEST_ASSERT_EQ((bytes->size()), (remote_exec::mux::YAMUX_INITIAL_WINDOW));
         native_ping(client, peer.get(), 713U);
         drain_work();
         on_loop(loop, [&]() {
@@ -120,13 +120,13 @@ inline void test_image_path_errors_over_mux() {
         MessageKind kind;
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(harness.client, harness.peer.get(), stream, &kind, &body));
-        TEST_ASSERT(kind == MessageKind::Error);
+        TEST_ASSERT_EQ((kind), (MessageKind::Error));
         const auto error = test_wire_fixture::json(kind, body);
         if (error.at("code") != code)
             TEST_FAIL_MESSAGE("image " + path.filename().string() + ": " + error.dump());
-        TEST_ASSERT(
-            error.at("message").get<std::string>().find(path.filename().string())
-            != std::string::npos
+        TEST_ASSERT_NE(
+            (error.at("message").get<std::string>().find(path.filename().string())),
+            (std::string::npos)
         );
     };
     expect_error(missing, "image_missing");
@@ -168,7 +168,7 @@ inline remote_exec::wire::ImageReadResponse decode_completed_image(
         if (kind == MessageKind::RawData) {
             result.bytes.insert(result.bytes.end(), body.begin(), body.end());
         } else {
-            TEST_ASSERT(kind == MessageKind::ImageReadComplete);
+            TEST_ASSERT_EQ((kind), (MessageKind::ImageReadComplete));
             const auto metadata = decode_tlv<remote_exec::wire::ImageReadComplete>(body);
             result.mime_type = metadata.mime_type;
             result.detail = metadata.detail;
@@ -197,16 +197,16 @@ void test_twenty_mib_image_streams_through_a_smaller_connection_budget() {
     for (;;) {
         remote_exec::mux::Envelope frame;
         const auto status = reader.next(0U, &frame);
-        TEST_ASSERT(status != remote_exec::mux::EnvelopeStatus::Invalid);
+        TEST_ASSERT_NE((status), (remote_exec::mux::EnvelopeStatus::Invalid));
         if (status == remote_exec::mux::EnvelopeStatus::Ok) {
             if (frame.kind == MessageKind::ImageReadComplete) {
                 const auto metadata =
                     decode_tlv<remote_exec::wire::ImageReadComplete>(frame.body.flatten());
-                TEST_ASSERT(metadata.mime_type == "image/png");
+                TEST_ASSERT_EQ((metadata.mime_type), ("image/png"));
                 TEST_ASSERT(metadata.detail.has && metadata.detail.value == "original");
                 break;
             }
-            TEST_ASSERT(frame.kind == MessageKind::RawData);
+            TEST_ASSERT_EQ((frame.kind), (MessageKind::RawData));
             // Check every payload byte while its received backing is owned by
             // this frame. Keep only parser fragments, not another 20 MiB copy.
             frame.body.for_each([&](ByteView part) {
@@ -217,7 +217,7 @@ void test_twenty_mib_image_streams_through_a_smaller_connection_budget() {
             TEST_ASSERT(reader.append(fixture.receive_chunk(stream, true)));
         }
     }
-    TEST_ASSERT(offset == image.size());
+    TEST_ASSERT_EQ((offset), (image.size()));
     TEST_ASSERT(reader.empty());
     Event finished;
     TEST_ASSERT(wait_event(
@@ -230,8 +230,8 @@ void test_twenty_mib_image_streams_through_a_smaller_connection_budget() {
     ));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(fixture.connection->retained_for_testing(stream) == 0U);
-        TEST_ASSERT(fixture.connection->queued_stream_bytes(stream) == 0U);
+        TEST_ASSERT_EQ((fixture.connection->retained_for_testing(stream)), (0U));
+        TEST_ASSERT_EQ((fixture.connection->queued_stream_bytes(stream)), (0U));
         TEST_ASSERT(!fixture.connection->closed());
     });
     test_fs::remove_all(fixture.root / "image.png");
@@ -254,9 +254,9 @@ void test_backpressured_image_cancel_and_disconnect_release_the_file() {
         }
         fixture.drain_work();
         on_loop(fixture.loop, [&]() {
-            TEST_ASSERT(fixture.connection->retained_for_testing(stream) == 0U);
-            TEST_ASSERT(fixture.connection->queued_stream_bytes(stream) == 0U);
-            TEST_ASSERT(fixture.connection->closed() == disconnect);
+            TEST_ASSERT_EQ((fixture.connection->retained_for_testing(stream)), (0U));
+            TEST_ASSERT_EQ((fixture.connection->queued_stream_bytes(stream)), (0U));
+            TEST_ASSERT_EQ((fixture.connection->closed()), (disconnect));
         });
         // Native Windows also rejects this removal while the producer still
         // owns its open file, so the same test covers actual handle cleanup.
@@ -298,7 +298,7 @@ void test_image_response_uses_small_independent_fragments_and_waits_for_drain() 
         Json{{"path", "image.png"}, {"detail", "original"}}
     );
     for (;;) {
-        TEST_ASSERT(test_assert::wait_until_true(sent, 3000U));
+        TEST_ASSERT_ATOMIC_TRUE((sent), (3000U));
         fixture.drain_work();
         bool done = false;
         on_loop(fixture.loop, [&]() {
@@ -306,7 +306,7 @@ void test_image_response_uses_small_independent_fragments_and_waits_for_drain() 
             // Extra writable notifications while the previous block remains
             // queued must not read another block or enqueue duplicate bytes.
             fixture.session->on_stream_writable(3U);
-            TEST_ASSERT(fragments == before);
+            TEST_ASSERT_EQ((fragments), (before));
             done = finished;
             if (!done) {
                 queued = 0U;
@@ -319,11 +319,11 @@ void test_image_response_uses_small_independent_fragments_and_waits_for_drain() 
     }
     on_loop(fixture.loop, [&]() {
         const auto decoded = streamed_response_tests::decode_completed_image(received);
-        TEST_ASSERT(decoded.bytes == image);
-        TEST_ASSERT(decoded.mime_type == "image/png");
+        TEST_ASSERT_EQ((decoded.bytes), (image));
+        TEST_ASSERT_EQ((decoded.mime_type), ("image/png"));
         TEST_ASSERT(decoded.detail.has && decoded.detail.value == "original");
         TEST_ASSERT(fragments >= 4U); // Last data and terminal share one producer result.
-        TEST_ASSERT(fixture.resets.load() == 0U);
+        TEST_ASSERT_EQ((fixture.resets.load()), (0U));
     });
 }
 
@@ -345,9 +345,9 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
                 std::vector<std::uint8_t> body;
                 std::size_t consumed;
                 TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
-                TEST_ASSERT(kind == MessageKind::Error);
+                TEST_ASSERT_EQ((kind), (MessageKind::Error));
                 const auto error = decode_tlv<remote_exec::wire::Error>(body);
-                TEST_ASSERT(error.code == "internal_error");
+                TEST_ASSERT_EQ((error.code), ("internal_error"));
                 failure = error.message;
             }
             ++fragments;
@@ -359,7 +359,7 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
         fixture.session->on_stream_opened(3U);
     });
     fixture.feed(3U, MessageKind::ImageReadRequest, Json{{"path", "image.png"}});
-    TEST_ASSERT(test_assert::wait_until_true(sent, 3000U));
+    TEST_ASSERT_ATOMIC_TRUE((sent), (3000U));
     fixture.drain_work();
     test_fs::write_file_bytes(path, "short");
     on_loop(fixture.loop, [&]() {
@@ -368,10 +368,10 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
     });
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(fragments == 2U);
-        TEST_ASSERT(failure.find("offset") != std::string::npos);
-        TEST_ASSERT(failure.find("image.png") != std::string::npos);
-        TEST_ASSERT(fixture.resets.load() == 0U);
+        TEST_ASSERT_EQ((fragments), (2U));
+        TEST_ASSERT_NE((failure.find("offset")), (std::string::npos));
+        TEST_ASSERT_NE((failure.find("image.png")), (std::string::npos));
+        TEST_ASSERT_EQ((fixture.resets.load()), (0U));
     });
 }
 
@@ -396,7 +396,7 @@ void test_streamed_image_timeout_is_an_error_and_known_success_survives_backpres
                     TEST_ASSERT(finish);
                     const auto decoded =
                         streamed_response_tests::decode_completed_image(bytes.flatten());
-                    TEST_ASSERT(decoded.bytes == image);
+                    TEST_ASSERT_EQ((decoded.bytes), (image));
                     if (!release) {
                         if (!checkpoint)
                             checkpoint = fixture.loop.add_timer(
@@ -413,9 +413,10 @@ void test_streamed_image_timeout_is_an_error_and_known_success_survives_backpres
                     std::vector<std::uint8_t> body;
                     std::size_t consumed;
                     TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
-                    TEST_ASSERT(kind == MessageKind::Error);
-                    TEST_ASSERT(
-                        decode_tlv<remote_exec::wire::Error>(body).code == "request_timeout"
+                    TEST_ASSERT_EQ((kind), (MessageKind::Error));
+                    TEST_ASSERT_EQ(
+                        (decode_tlv<remote_exec::wire::Error>(body).code),
+                        ("request_timeout")
                     );
                     observed.store(true);
                 }
@@ -431,17 +432,17 @@ void test_streamed_image_timeout_is_an_error_and_known_success_survives_backpres
         });
         fixture.feed(3U, MessageKind::ImageReadRequest, Json{{"path", "image.png"}});
         if (completed) {
-            TEST_ASSERT(test_assert::wait_until_true(elapsed, 3000U));
+            TEST_ASSERT_ATOMIC_TRUE((elapsed), (3000U));
             on_loop(fixture.loop, [&]() {
                 TEST_ASSERT(!observed.load());
                 release = true;
                 fixture.session->on_stream_writable(3U);
             });
         }
-        TEST_ASSERT(test_assert::wait_until_true(observed, 3000U));
+        TEST_ASSERT_ATOMIC_TRUE((observed), (3000U));
         fixture.drain_work();
         on_loop(fixture.loop, [&]() {
-            TEST_ASSERT(fixture.resets.load() == 0U);
+            TEST_ASSERT_EQ((fixture.resets.load()), (0U));
             checkpoint.cancel();
         });
     }
@@ -470,13 +471,16 @@ void test_response_source_cleanup_remains_worker_owned_when_pool_is_full() {
         result.defer_cleanup(&fixture.pool);
         auto source = result.take_producer();
         on_loop(fixture.loop, [&]() { source.reset(); });
-        TEST_ASSERT(done.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+        TEST_ASSERT_EQ(
+            (done.wait_for(std::chrono::milliseconds(0))),
+            (std::future_status::timeout)
+        );
     }
-    TEST_ASSERT(
-        done.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
-        == std::future_status::ready
+    TEST_ASSERT_EQ(
+        (done.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
+        (std::future_status::ready)
     );
-    TEST_ASSERT(done.get() != fixture.owner.get_id());
+    TEST_ASSERT_NE((done.get()), (fixture.owner.get_id()));
 }
 
 void run_streamed_response_tests() {

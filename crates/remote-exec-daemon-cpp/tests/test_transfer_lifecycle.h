@@ -132,7 +132,10 @@ public:
             const auto done = std::make_shared<std::promise<void>>();
             auto retired = done->get_future();
             exec->evict_owner_async(broker, [done]() { done->set_value(); });
-            TEST_ASSERT(retired.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+            TEST_ASSERT_EQ(
+                (retired.wait_for(std::chrono::seconds(10))),
+                (std::future_status::ready)
+            );
             // Retirement and its posted handoffs must run before stopping the
             // loop. Windows does not permit deleting an open replay file.
             on_loop(loop, []() {});
@@ -177,7 +180,7 @@ public:
             );
         });
         const auto accepted = reply(id);
-        TEST_ASSERT(accepted.kind == MessageKind::TransferAccept);
+        TEST_ASSERT_EQ((accepted.kind), (MessageKind::TransferAccept));
         remote_exec::wire::TransferAccept value;
         std::string error;
         TEST_ASSERT(
@@ -227,8 +230,8 @@ void test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases() {
             );
         });
         gate.release();
-        TEST_ASSERT(fixture.reply(3U).kind == MessageKind::Roots);
-        TEST_ASSERT(fixture.resets.load() == 0U);
+        TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
+        TEST_ASSERT_EQ((fixture.resets.load()), (0U));
         on_loop(fixture.loop, [&]() { fixture.session->on_stream_reset(3U); });
     }
     {
@@ -259,7 +262,7 @@ void test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases() {
             stopped->set_value();
         });
         gate.release();
-        TEST_ASSERT(done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((done.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         shutdown.join();
     }
 }
@@ -285,11 +288,14 @@ void test_transfer_idle_cancel_owns_cleanup_under_full_pool() {
             fixture.session.reset();
         });
         TEST_ASSERT(weak.expired());
-        TEST_ASSERT(released.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+        TEST_ASSERT_EQ(
+            (released.wait_for(std::chrono::milliseconds(0))),
+            (std::future_status::timeout)
+        );
         gate.release();
     }
-    TEST_ASSERT(released.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    TEST_ASSERT(released.get() != fixture.owner.get_id());
+    TEST_ASSERT_EQ((released.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+    TEST_ASSERT_NE((released.get()), (fixture.owner.get_id()));
     fixture.pool.stop();
     transfer_stream::set_lifecycle_observer_for_testing({});
 }
@@ -308,8 +314,8 @@ void test_transfer_queued_work_checks_connection_lease() {
         on_loop(fixture.loop, [&]() { fixture.lease->valid.store(false); });
         gate.release();
     }
-    TEST_ASSERT(released.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    TEST_ASSERT(released.get() != fixture.owner.get_id());
+    TEST_ASSERT_EQ((released.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+    TEST_ASSERT_NE((released.get()), (fixture.owner.get_id()));
     TEST_ASSERT(!test_fs::exists(fixture.root / "destination"));
     fixture.pool.stop();
     transfer_stream::set_lifecycle_observer_for_testing({});
@@ -333,18 +339,18 @@ void test_transfer_export_backpressure_waits_for_writable_without_timer() {
         );
         fixture.block_data = true;
     });
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::Roots);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
     remote_exec::wire::TransferAccept accept;
     accept.compression = remote_exec::wire::TransferCompression::None;
     accept.root_plan.push_back("source");
     fixture.feed(3U, MessageKind::TransferAccept, remote_exec::wire::encode(accept));
-    TEST_ASSERT(test_assert::wait_until_true(fixture.backpressured, 3000U));
+    TEST_ASSERT_ATOMIC_TRUE((fixture.backpressured), (3000U));
     fixture.drain_work();
     const auto attempts = fixture.blocked_attempts.load();
     on_loop(fixture.loop, []() {});
     fixture.drain_work();
-    TEST_ASSERT(fixture.blocked_attempts.load() == attempts);
-    TEST_ASSERT(fixture.resets.load() == 0U);
+    TEST_ASSERT_EQ((fixture.blocked_attempts.load()), (attempts));
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
     on_loop(fixture.loop, [&]() {
         fixture.block_data = false;
         fixture.session->on_stream_writable(3U);
@@ -358,10 +364,10 @@ void test_transfer_export_backpressure_waits_for_writable_without_timer() {
             TEST_ASSERT(value.finish);
             break;
         }
-        TEST_ASSERT(value.kind != MessageKind::Error);
+        TEST_ASSERT_NE((value.kind), (MessageKind::Error));
     }
-    TEST_ASSERT(captured == contents);
-    TEST_ASSERT(fixture.resets.load() == 0U);
+    TEST_ASSERT_EQ((captured), (contents));
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
 }
 
 void test_transfer_fin_and_late_events_follow_the_installed_handler() {
@@ -371,7 +377,7 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
     on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
     const auto failed = fixture.reply(3U);
     TEST_ASSERT(failed.kind == MessageKind::Error && failed.finish);
-    TEST_ASSERT(test_wire_fixture::json(failed.kind, failed.body)["code"] == "bad_request");
+    TEST_ASSERT_EQ((test_wire_fixture::json(failed.kind, failed.body)["code"]), ("bad_request"));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         // The transfer handler has retired. A decoded suffix or queued wake
@@ -390,9 +396,9 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
         MessageKind::TransferComplete,
         remote_exec::wire::encode(remote_exec::wire::TransferComplete())
     );
-    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TransferComplete);
-    TEST_ASSERT(test_fs::read_file_bytes(fixture.root / "destination") == "data");
-    TEST_ASSERT(fixture.resets.load() == 0U);
+    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TransferComplete));
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "destination")), ("data"));
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
 }
 
 void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
@@ -412,7 +418,7 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
     std::atomic<std::size_t> credited(0U);
     on_loop(fixture.loop, [&]() {
         fixture.consumed = [&](std::uint32_t id, std::size_t count) {
-            TEST_ASSERT(id == 3U);
+            TEST_ASSERT_EQ((id), (3U));
             credited.fetch_add(count);
         };
     });
@@ -448,10 +454,10 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
         PoolGate slow(fixture.pool, 1U);
         TEST_ASSERT(send_available());
         on_loop(fixture.loop, []() {});
-        TEST_ASSERT(sent == remote_exec::mux::YAMUX_INITIAL_WINDOW);
-        TEST_ASSERT(credited.load() == 0U);
+        TEST_ASSERT_EQ((sent), (remote_exec::mux::YAMUX_INITIAL_WINDOW));
+        TEST_ASSERT_EQ((credited.load()), (0U));
         TEST_ASSERT(!send_available());
-        TEST_ASSERT(fixture.resets.load() == 0U);
+        TEST_ASSERT_EQ((fixture.resets.load()), (0U));
     }
     while (at < length || frame_at < frame.size()) {
         if (!send_available())
@@ -465,7 +471,7 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
         MessageKind::TransferComplete,
         remote_exec::wire::encode(remote_exec::wire::TransferComplete())
     );
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TransferComplete);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TransferComplete));
     fixture.drain_work();
     {
         ScopedFile output(test_fs::open_file(fixture.root / "destination", "rb"));
@@ -473,15 +479,15 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
         char block[16U * 1024U];
         for (std::size_t offset = 0U; offset < length;) {
             const auto count = std::min<std::size_t>(sizeof(block), length - offset);
-            TEST_ASSERT(std::fread(block, 1U, count, output.get()) == count);
+            TEST_ASSERT_EQ((std::fread(block, 1U, count, output.get())), (count));
             TEST_ASSERT(std::all_of(block, block + count, [](char byte) { return byte == 'i'; }));
             offset += count;
         }
-        TEST_ASSERT(std::fgetc(output.get()) == EOF);
+        TEST_ASSERT_EQ((std::fgetc(output.get())), (EOF));
         TEST_ASSERT(!std::ferror(output.get()));
     }
     TEST_ASSERT(credited.load() >= sent);
-    TEST_ASSERT(fixture.resets.load() == 0U);
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
 }
 
 void run_transfer_lifecycle_tests() {
@@ -492,9 +498,9 @@ void run_transfer_lifecycle_tests() {
         warning.message.assign(8192U, '\\');
         for (unsigned i = 0U; i < 10000U; ++i)
             append_transfer_warning(warnings, warning);
-        TEST_ASSERT(warnings.size() == 8U);
-        TEST_ASSERT(warnings.back().code == "transfer_warnings_omitted");
-        TEST_ASSERT(warnings.back().message == "Omitted 9993 additional transfer warnings.");
+        TEST_ASSERT_EQ((warnings.size()), (8U));
+        TEST_ASSERT_EQ((warnings.back().code), ("transfer_warnings_omitted"));
+        TEST_ASSERT_EQ((warnings.back().message), ("Omitted 9993 additional transfer warnings."));
     }
     test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases();
     test_transfer_idle_cancel_owns_cleanup_under_full_pool();

@@ -55,26 +55,33 @@ inline void connected_pair(SOCKET sockets[2]) {
     std::memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    TEST_ASSERT(
-        bind_socket(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0
+    TEST_ASSERT_EQ(
+        (bind_socket(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address))),
+        (0)
     );
-    TEST_ASSERT(listen_socket(listener.get(), 1) == 0);
+    TEST_ASSERT_EQ((listen_socket(listener.get(), 1)), (0));
     socklen_t length = sizeof(address);
-    TEST_ASSERT(socket_name(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0);
+    TEST_ASSERT_EQ(
+        (socket_name(listener.get(), reinterpret_cast<sockaddr*>(&address), &length)),
+        (0)
+    );
     UniqueSocket client(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     TEST_ASSERT(client.valid());
-    TEST_ASSERT(connect_socket(client.get(), reinterpret_cast<sockaddr*>(&address), length) == 0);
-    TEST_ASSERT(wait_socket_readable(listener.get(), 3000UL) > 0);
+    TEST_ASSERT_EQ(
+        (connect_socket(client.get(), reinterpret_cast<sockaddr*>(&address), length)),
+        (0)
+    );
+    TEST_ASSERT_SOCKET_READABLE((listener.get()), (3000UL));
     UniqueSocket server(accept_socket_cloexec(listener.get(), nullptr, nullptr));
     TEST_ASSERT(server.valid());
     // Protocol tests deliberately write one-byte fragments. Disable TCP's
     // small-write delay so the transport choice adds no per-fragment sleep.
-    TEST_ASSERT(set_socket_nodelay(client.get()) == 0);
-    TEST_ASSERT(set_socket_nodelay(server.get()) == 0);
+    TEST_ASSERT_EQ((set_socket_nodelay(client.get())), (0));
+    TEST_ASSERT_EQ((set_socket_nodelay(server.get())), (0));
     sockets[0] = server.release();
     sockets[1] = client.release();
 #else
-    TEST_ASSERT(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0);
+    TEST_ASSERT_EQ((socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)), (0));
 #endif
 }
 

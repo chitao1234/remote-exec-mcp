@@ -28,11 +28,11 @@ void test_pending_send_commits_only_accepted_frames_and_keeps_backing() {
         return MuxSendResult::Accepted;
     };
     const auto commit = [&](const Frame& frame) { committed = frame.cursor; };
-    TEST_ASSERT(drain_pending(queue, send, commit) == PendingDrain::Backpressured);
-    TEST_ASSERT(drain_pending(queue, send, commit) == PendingDrain::Backpressured);
+    TEST_ASSERT_EQ((drain_pending(queue, send, commit)), (PendingDrain::Backpressured));
+    TEST_ASSERT_EQ((drain_pending(queue, send, commit)), (PendingDrain::Backpressured));
     TEST_ASSERT(committed == 0U && queue.size() == 2U && calls == 2U);
     allow = true;
-    TEST_ASSERT(drain_pending(queue, send, commit) == PendingDrain::TerminalAccepted);
+    TEST_ASSERT_EQ((drain_pending(queue, send, commit)), (PendingDrain::TerminalAccepted));
     TEST_ASSERT(committed == 4096U && queue.empty() && calls == 4U);
 }
 
@@ -69,7 +69,7 @@ void test_export_reads_one_block_while_an_unrelated_rpc_advances() {
                 remote_exec::mux::EnvelopeReader reader;
                 reader.append(bytes.slice(0U, bytes.size()));
                 remote_exec::mux::Envelope frame;
-                TEST_ASSERT(reader.next(0U, &frame) == remote_exec::mux::EnvelopeStatus::Ok);
+                TEST_ASSERT_EQ((reader.next(0U, &frame)), (remote_exec::mux::EnvelopeStatus::Ok));
                 if (frame.kind == MessageKind::RawData) {
                     ++blocks;
                     queued = bytes.size();
@@ -84,7 +84,7 @@ void test_export_reads_one_block_while_an_unrelated_rpc_advances() {
     open.sources.push_back((fixture.root / "source").string());
     open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
     fixture.feed(3U, MessageKind::ExportOpen, remote_exec::wire::encode(open));
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::Roots);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
     remote_exec::wire::TransferAccept accept;
     accept.compression = remote_exec::wire::TransferCompression::None;
     accept.root_plan.push_back("source");
@@ -103,16 +103,16 @@ void test_export_reads_one_block_while_an_unrelated_rpc_advances() {
         MessageKind::FileReadRequest,
         Json{{"path", "missing"}, {"limit", 1U}, {"max_bytes", 1024U}}
     );
-    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::Error);
+    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(blocks == 1U);
+        TEST_ASSERT_EQ((blocks), (1U));
         queued = 0U;
         fixture.session->on_stream_writable(3U);
     });
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::RawData);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::RawData));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(blocks == 2U);
+        TEST_ASSERT_EQ((blocks), (2U));
         fixture.session->on_stream_reset(3U);
     });
 }
@@ -132,11 +132,11 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
             remote_exec::mux::EnvelopeReader reader;
             reader.append(bytes.slice(0U, bytes.size()));
             remote_exec::mux::Envelope frame;
-            TEST_ASSERT(reader.next(0U, &frame) == remote_exec::mux::EnvelopeStatus::Ok);
+            TEST_ASSERT_EQ((reader.next(0U, &frame)), (remote_exec::mux::EnvelopeStatus::Ok));
             if (frame.kind == MessageKind::ExecOpened) {
                 if (!opened_backing)
                     opened_backing = bytes.front().data;
-                TEST_ASSERT(opened_backing == bytes.front().data);
+                TEST_ASSERT_EQ((opened_backing), (bytes.front().data));
                 if (!allow_opened) {
                     blocked_opened.store(true);
                     return MuxSendResult::Backpressured;
@@ -157,23 +157,23 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
         MessageKind::ExecOpen,
         remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(start))
     );
-    TEST_ASSERT(test_assert::wait_until_true(blocked_opened, 3000U));
+    TEST_ASSERT_ATOMIC_TRUE((blocked_opened), (3000U));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(blocks == 0U);
+        TEST_ASSERT_EQ((blocks), (0U));
         allow_opened = true;
         fixture.session->on_stream_writable(3U);
     });
     const auto opened = fixture.reply(3U);
-    TEST_ASSERT(opened.kind == MessageKind::ExecOpened);
+    TEST_ASSERT_EQ((opened.kind), (MessageKind::ExecOpened));
     remote_exec::wire::ExecControlResponse control;
     std::string error;
     TEST_ASSERT(remote_exec::id_tlv::decode(opened.body, &control, 0U, &error));
     const auto output = fixture.exec->find_output(control.daemon_session_id);
     TEST_ASSERT(output && output->append(std::string(2U * 1024U * 1024U, 'e')));
     fixture.feed(3U, MessageKind::ExecTakeover, Json::object());
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::ReplayInfo);
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::ExecOutputChunk);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::ReplayInfo));
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::ExecOutputChunk));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT(blocks == 1U && queued <= 256U * 1024U + 128U);
@@ -184,16 +184,16 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
         MessageKind::FileReadRequest,
         Json{{"path", "missing"}, {"limit", 1U}, {"max_bytes", 1024U}}
     );
-    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::Error);
+    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(blocks == 1U);
+        TEST_ASSERT_EQ((blocks), (1U));
         queued = 0U;
         fixture.session->on_stream_writable(3U);
     });
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::ExecOutputChunk);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::ExecOutputChunk));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(blocks == 2U);
+        TEST_ASSERT_EQ((blocks), (2U));
         fixture.session->on_stream_reset(3U);
     });
 }
@@ -215,18 +215,18 @@ void test_control_replies_keep_fifo_order_while_backpressured() {
     unsigned attempts = 0U;
     const std::uint8_t* original = nullptr;
     options.send = [&](std::uint32_t id, OwnedBytes& bytes, bool finish) {
-        TEST_ASSERT(id == 1U);
+        TEST_ASSERT_EQ((id), (1U));
         MessageKind kind;
         std::vector<std::uint8_t> body;
         std::size_t consumed;
         TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
-        TEST_ASSERT(finish == (kind == MessageKind::Activated));
+        TEST_ASSERT_EQ((finish), ((kind == MessageKind::Activated)));
         ++attempts;
         if (kind == MessageKind::Welcome) {
             candidate = decode_welcome(body).connection_id;
             if (!original)
                 original = bytes.front().data;
-            TEST_ASSERT(bytes.front().data == original);
+            TEST_ASSERT_EQ((bytes.front().data), (original));
         }
         if (!allow)
             return MuxSendResult::Backpressured;
@@ -250,7 +250,7 @@ void test_control_replies_keep_fifo_order_while_backpressured() {
     TEST_ASSERT(attempts == 3U && accepted.size() == 2U);
     TEST_ASSERT(accepted[0] == MessageKind::Welcome && accepted[1] == MessageKind::Activated);
     session->on_stream_writable(1U);
-    TEST_ASSERT(attempts == 3U);
+    TEST_ASSERT_EQ((attempts), (3U));
     session->on_connection_closed();
 }
 
@@ -272,7 +272,7 @@ void test_rpc_reply_waits_for_writable_and_survives_request_fin() {
             if (!allocation)
                 allocation = bytes.front().data;
             else
-                TEST_ASSERT(bytes.front().data == allocation);
+                TEST_ASSERT_EQ((bytes.front().data), (allocation));
             if (!allow) {
                 blocked.store(true);
                 return MuxSendResult::Backpressured;
@@ -286,31 +286,31 @@ void test_rpc_reply_waits_for_writable_and_survives_request_fin() {
         MessageKind::PatchApplyRequest,
         Json{{"patch", "*** Begin Patch\n*** Add File: source\n+" + source + "\n*** End Patch\n"}}
     );
-    TEST_ASSERT(test_assert::wait_until_true(blocked, 3000U));
+    TEST_ASSERT_ATOMIC_TRUE((blocked), (3000U));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(attempts == 1U);
+        TEST_ASSERT_EQ((attempts), (1U));
         fixture.session->on_stream_closed(3U);
     });
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(attempts == 1U);
-        TEST_ASSERT(fixture.resets.load() == 0U);
+        TEST_ASSERT_EQ((attempts), (1U));
+        TEST_ASSERT_EQ((fixture.resets.load()), (0U));
         allow = true;
         fixture.session->on_stream_writable(3U);
     });
     const auto reply = fixture.reply(3U);
     TEST_ASSERT(reply.kind == MessageKind::PatchApplyResponse && reply.finish);
-    TEST_ASSERT(
-        test_wire_fixture::json(reply.kind, reply.body)["output"].get<std::string>().find(
+    TEST_ASSERT_NE(
+        (test_wire_fixture::json(reply.kind, reply.body)["output"].get<std::string>().find(
             "A source"
-        )
-        != std::string::npos
+        )),
+        (std::string::npos)
     );
     on_loop(fixture.loop, [&]() {
         fixture.session->on_stream_writable(3U);
-        TEST_ASSERT(attempts == 2U);
-        TEST_ASSERT(fixture.resets.load() == 0U);
+        TEST_ASSERT_EQ((attempts), (2U));
+        TEST_ASSERT_EQ((fixture.resets.load()), (0U));
     });
 }
 
@@ -339,7 +339,7 @@ void test_rpc_reply_reset_and_connection_close_release_pending_ownership() {
             MessageKind::FileReadRequest,
             Json{{"path", "missing"}, {"limit", 1U}, {"max_bytes", 1024U}}
         );
-        TEST_ASSERT(test_assert::wait_until_true(blocked, 3000U));
+        TEST_ASSERT_ATOMIC_TRUE((blocked), (3000U));
         fixture.drain_work();
         on_loop(fixture.loop, [&]() {
             TEST_ASSERT(!retained.expired());
@@ -349,7 +349,7 @@ void test_rpc_reply_reset_and_connection_close_release_pending_ownership() {
                 fixture.session->on_stream_reset(3U);
             TEST_ASSERT(retained.expired());
             fixture.session->on_stream_writable(3U);
-            TEST_ASSERT(attempts == 1U);
+            TEST_ASSERT_EQ((attempts), (1U));
         });
     }
 }
@@ -385,13 +385,19 @@ void test_transport_rejects_an_impossible_allocation_without_a_retry_loop() {
         OwnedBytes bytes(std::move(backing));
         const auto pointer = bytes.front().data;
         on_loop(loop, [&]() {
-            TEST_ASSERT(connection->send_stream(stream_id, bytes, true) == MuxSendResult::Closed);
+            TEST_ASSERT_EQ(
+                (connection->send_stream(stream_id, bytes, true)),
+                (MuxSendResult::Closed)
+            );
             TEST_ASSERT(bytes.front().data == pointer && bytes.size() == 1U);
-            TEST_ASSERT(connection->retained_for_testing(stream_id) == 0U);
+            TEST_ASSERT_EQ((connection->retained_for_testing(stream_id)), (0U));
             TEST_ASSERT(!connection->closed());
         });
         on_loop(loop, [&]() {
-            TEST_ASSERT(connection->send_stream(stream_id, bytes, true) == MuxSendResult::Closed);
+            TEST_ASSERT_EQ(
+                (connection->send_stream(stream_id, bytes, true)),
+                (MuxSendResult::Closed)
+            );
             TEST_ASSERT(!connection->closed());
         });
     }
@@ -411,11 +417,12 @@ void test_transport_rejects_an_impossible_allocation_without_a_retry_loop() {
         }
         const auto retained = metadata.retained_size();
         TEST_ASSERT(metadata.size() > 7U * 1024U * 1024U);
-        TEST_ASSERT(
-            connection->send_stream(metadata_stream, metadata, true) == MuxSendResult::Accepted
+        TEST_ASSERT_EQ(
+            (connection->send_stream(metadata_stream, metadata, true)),
+            (MuxSendResult::Accepted)
         );
         TEST_ASSERT(metadata.empty());
-        TEST_ASSERT(connection->retained_for_testing(metadata_stream) == retained);
+        TEST_ASSERT_EQ((connection->retained_for_testing(metadata_stream)), (retained));
         TEST_ASSERT(connection->buffered_for_testing() < MuxConnection::budget_for_testing());
         connection->close();
         loop.stop();

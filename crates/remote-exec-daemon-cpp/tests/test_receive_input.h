@@ -28,20 +28,20 @@ void test_full_message_assembly_borrows_only_one_frame_and_never_double_credits(
         pump(client, server);
         auto events = server.take_events();
         for (auto& event : events) {
-            TEST_ASSERT(event.type == EventType::StreamData);
+            TEST_ASSERT_EQ((event.type), (EventType::StreamData));
             arrived += event.data.size();
             TEST_ASSERT(input.append(std::move(event.data)));
             const auto status = input.next(0U, &message);
-            TEST_ASSERT(status != EnvelopeStatus::Invalid);
+            TEST_ASSERT_NE((status), (EnvelopeStatus::Invalid));
             complete = status == EnvelopeStatus::Ok;
         }
         pump(server, client);
         TEST_ASSERT(!client.failed() && !server.failed());
-        TEST_ASSERT(complete == (at == encoded.size()));
+        TEST_ASSERT_EQ((complete), ((at == encoded.size())));
     }
-    TEST_ASSERT(message.body.flatten() == payload);
-    TEST_ASSERT(message.wire_bytes == encoded.size());
-    TEST_ASSERT(credited == encoded.size());
+    TEST_ASSERT_EQ((message.body.flatten()), (payload));
+    TEST_ASSERT_EQ((message.wire_bytes), (encoded.size()));
+    TEST_ASSERT_EQ((credited), (encoded.size()));
     // The consumer holds its complete frame. A fresh window can already be in
     // flight, but none of this suffix receives credit while the work is busy.
     const auto allowance = client.send_window(id);
@@ -53,20 +53,20 @@ void test_full_message_assembly_borrows_only_one_frame_and_never_double_credits(
         arrived += event.data.size();
         TEST_ASSERT(input.append(std::move(event.data)));
     }
-    TEST_ASSERT(client.send_window(id) == 0U);
-    TEST_ASSERT(input.resident_bytes() == encoded.size() + suffix.size());
+    TEST_ASSERT_EQ((client.send_window(id)), (0U));
+    TEST_ASSERT_EQ((input.resident_bytes()), (encoded.size() + suffix.size()));
     const auto before = credited;
     message.body.clear();
     input.complete(message.wire_bytes);
-    TEST_ASSERT(credited == before); // Assembly has already credited this frame.
+    TEST_ASSERT_EQ((credited), (before)); // Assembly has already credited this frame.
     auto pending = input.take_raw(suffix.size());
-    TEST_ASSERT(pending.size() == suffix.size());
+    TEST_ASSERT_EQ((pending.size()), (suffix.size()));
     pending.clear();
     input.complete(suffix.size());
     TEST_ASSERT(credited == arrived && input.resident_bytes() == 0U);
-    TEST_ASSERT(input.uncredited_bytes() == 0U);
+    TEST_ASSERT_EQ((input.uncredited_bytes()), (0U));
     pump(server, client);
-    TEST_ASSERT(client.send_window(id) == YAMUX_INITIAL_WINDOW);
+    TEST_ASSERT_EQ((client.send_window(id)), (YAMUX_INITIAL_WINDOW));
 }
 
 void test_raw_data_larger_than_native_window_stops_until_actual_consumer_completes() {
@@ -103,18 +103,18 @@ void test_raw_data_larger_than_native_window_stops_until_actual_consumer_complet
             send();
             continue;
         }
-        TEST_ASSERT(status == EnvelopeStatus::Ok);
+        TEST_ASSERT_EQ((status), (EnvelopeStatus::Ok));
         TEST_ASSERT(piece.kind == MessageKind::RawData && piece.body_length == payload.size());
-        TEST_ASSERT(piece.first == (read == 0U));
-        TEST_ASSERT(piece.last == (read + piece.body.size() == payload.size()));
+        TEST_ASSERT_EQ((piece.first), ((read == 0U)));
+        TEST_ASSERT_EQ((piece.last), ((read + piece.body.size() == payload.size())));
         read += piece.body.size();
         const auto before = credited;
         TEST_ASSERT(input->resident_bytes() >= piece.wire_bytes);
         // Merely taking an owned piece does not release capacity or credit.
-        TEST_ASSERT(credited == before);
+        TEST_ASSERT_EQ((credited), (before));
         piece.body.clear();
         input->complete(piece.wire_bytes);
-        TEST_ASSERT(credited == before + piece.wire_bytes);
+        TEST_ASSERT_EQ((credited), (before + piece.wire_bytes));
     }
     TEST_ASSERT(read == payload.size() && credited == encoded.size());
     TEST_ASSERT(input->empty() && input->resident_bytes() == 0U);
@@ -143,7 +143,7 @@ void test_finite_body_checks_every_header_cut_and_fin_without_private_credit_sta
                 const auto step = body.next(0U, 37U, &piece);
                 if (step == FiniteBodyInput::Step::Waiting)
                     break;
-                TEST_ASSERT(step == FiniteBodyInput::Step::Data);
+                TEST_ASSERT_EQ((step), (FiniteBodyInput::Step::Data));
                 received += piece.body.size();
                 piece.body.clear();
                 input->complete(piece.wire_bytes);
@@ -151,7 +151,7 @@ void test_finite_body_checks_every_header_cut_and_fin_without_private_credit_sta
         }
         input->finish_input();
         EnvelopePiece piece;
-        TEST_ASSERT(body.next(0U, 37U, &piece) == FiniteBodyInput::Step::End);
+        TEST_ASSERT_EQ((body.next(0U, 37U, &piece)), (FiniteBodyInput::Step::End));
         TEST_ASSERT(received == payload.size() && credited == encoded.size());
     }
 }
@@ -170,7 +170,7 @@ void test_full_message_keeps_shared_retention_and_coalesces_tiny_ingress() {
     ReceiveInput input(3U, {});
     TEST_ASSERT(input.append(std::move(bytes)));
     Envelope message;
-    TEST_ASSERT(input.next(0U, &message) == EnvelopeStatus::Ok);
+    TEST_ASSERT_EQ((input.next(0U, &message)), (EnvelopeStatus::Ok));
     TEST_ASSERT(message.body.contiguous() && message.body.front().data == backing);
     TEST_ASSERT(!retained.expired());
     message.body.clear();
@@ -185,8 +185,9 @@ void test_full_message_keeps_shared_retention_and_coalesces_tiny_ingress() {
     for (std::size_t at = 0U; at < tiny.size(); ++at) {
         TEST_ASSERT(resumed.append(OwnedBytes(std::vector<std::uint8_t>(1U, tiny[at]))));
         const auto status = resumed.next(0U, &message);
-        TEST_ASSERT(
-            status == (at + 1U == tiny.size() ? EnvelopeStatus::Ok : EnvelopeStatus::Truncated)
+        TEST_ASSERT_EQ(
+            (status),
+            ((at + 1U == tiny.size() ? EnvelopeStatus::Ok : EnvelopeStatus::Truncated))
         );
     }
     std::size_t fragments = 0U;

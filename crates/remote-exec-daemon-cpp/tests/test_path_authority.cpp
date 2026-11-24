@@ -35,6 +35,7 @@ std::string read_all(const ScopedFile& file) {
 } // namespace
 
 int main() {
+    TEST_SUITE("path-authority");
     const fs::path root = make_test_root();
     const std::string default_workdir = root.string();
     const std::string empty_root;
@@ -45,14 +46,14 @@ int main() {
     {
         ScopedFile output = authority.open_write(source, true);
         TEST_ASSERT(output.valid());
-        TEST_ASSERT(std::fwrite("hello", 1, 5, output.get()) == 5U);
-        TEST_ASSERT(output.close() == 0);
+        TEST_ASSERT_EQ((std::fwrite("hello", 1, 5, output.get())), (5U));
+        TEST_ASSERT_EQ((output.close()), (0));
     }
 
     path_utils::PathMetadata metadata;
     TEST_ASSERT(authority.stat(source, &metadata));
     TEST_ASSERT(metadata.is_regular_file);
-    TEST_ASSERT(metadata.size == 5U);
+    TEST_ASSERT_EQ((metadata.size), (5U));
 #ifdef _WIN32
     TEST_ASSERT(!metadata.has_mode_bits);
     TEST_ASSERT(authority.stat(root.string(), &metadata));
@@ -69,14 +70,14 @@ int main() {
     {
         ScopedFile input = authority.open_read(source);
         TEST_ASSERT(input.valid());
-        TEST_ASSERT(read_all(input) == "hello");
+        TEST_ASSERT_EQ((read_all(input)), ("hello"));
     }
 
     const std::string destination = authority.resolve("nested/two.txt", SANDBOX_WRITE);
     TEST_ASSERT(authority.rename(source, destination));
     TEST_ASSERT(!authority.open_read(source).valid());
     TEST_ASSERT(authority.stat(destination, &metadata));
-    TEST_ASSERT(metadata.size == 5U);
+    TEST_ASSERT_EQ((metadata.size), (5U));
     TEST_ASSERT(authority.remove(destination));
     TEST_ASSERT(!authority.stat(destination, &metadata));
 

@@ -17,9 +17,12 @@ void assert_ipv6_endpoint_rejected() {
         (void)socket;
     } catch (const PortForwardError& ex) {
         rejected = true;
-        TEST_ASSERT(ex.code() == "invalid_endpoint");
-        TEST_ASSERT(std::string(ex.what()).find("IPv6 endpoint") != std::string::npos);
-        TEST_ASSERT(std::string(ex.what()).find("unsupported by this build") != std::string::npos);
+        TEST_ASSERT_EQ((ex.code()), ("invalid_endpoint"));
+        TEST_ASSERT_NE((std::string(ex.what()).find("IPv6 endpoint")), (std::string::npos));
+        TEST_ASSERT_NE(
+            (std::string(ex.what()).find("unsupported by this build")),
+            (std::string::npos)
+        );
     }
     TEST_ASSERT(rejected);
 }
@@ -27,6 +30,7 @@ void assert_ipv6_endpoint_rejected() {
 } // namespace
 
 int main() {
+    TEST_SUITE("winsock1-socket-backend");
     assert_ipv6_endpoint_rejected();
     return 0;
 }

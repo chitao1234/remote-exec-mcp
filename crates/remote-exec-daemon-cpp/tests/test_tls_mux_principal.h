@@ -28,17 +28,18 @@ inline void write_client_certificate(const std::string& key_path, const test_fs:
     std::unique_ptr<X509, decltype(&X509_free)> certificate(X509_new(), &X509_free);
     TEST_ASSERT(certificate);
     X509* cert = certificate.get();
-    TEST_ASSERT(X509_set_version(cert, 2) == 1);
-    TEST_ASSERT(ASN1_INTEGER_set(X509_get_serialNumber(cert), 1) == 1);
+    TEST_ASSERT_EQ((X509_set_version(cert, 2)), (1));
+    TEST_ASSERT_EQ((ASN1_INTEGER_set(X509_get_serialNumber(cert), 1)), (1));
     TEST_ASSERT(X509_gmtime_adj(X509_get_notBefore(cert), -86400L));
     TEST_ASSERT(X509_gmtime_adj(X509_get_notAfter(cert), 86400L));
-    TEST_ASSERT(X509_set_pubkey(cert, key.get()) == 1);
+    TEST_ASSERT_EQ((X509_set_pubkey(cert, key.get())), (1));
     auto* subject = X509_get_subject_name(cert);
     const unsigned char common_name[] = "mux-test-broker";
-    TEST_ASSERT(
-        X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC, common_name, -1, -1, 0) == 1
+    TEST_ASSERT_EQ(
+        (X509_NAME_add_entry_by_txt(subject, "CN", MBSTRING_ASC, common_name, -1, -1, 0)),
+        (1)
     );
-    TEST_ASSERT(X509_set_issuer_name(cert, subject) == 1);
+    TEST_ASSERT_EQ((X509_set_issuer_name(cert, subject)), (1));
     char san[] = "URI:remote-exec://remote-exec.invalid/broker/broker-a";
     std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> names(
         X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, san),
@@ -48,8 +49,8 @@ inline void write_client_certificate(const std::string& key_path, const test_fs:
     TEST_ASSERT(X509_sign(cert, key.get(), EVP_sha256()) > 0);
     ScopedFile pem(path_utils::open_file(path.string(), "wb"));
     TEST_ASSERT(pem.valid());
-    TEST_ASSERT(PEM_write_X509(pem.get(), cert) == 1);
-    TEST_ASSERT(pem.close() == 0);
+    TEST_ASSERT_EQ((PEM_write_X509(pem.get(), cert)), (1));
+    TEST_ASSERT_EQ((pem.close()), (0));
 }
 
 inline void check_hello(
@@ -79,7 +80,7 @@ inline void check_hello(
     std::thread owner([&]() { loop.run(); });
 
     TEST_ASSERT(tls_timeout_test::native_ping(peer));
-    on_loop(loop, [&]() { TEST_ASSERT(server->authenticated_broker_id() == "broker-a"); });
+    on_loop(loop, [&]() { TEST_ASSERT_EQ((server->authenticated_broker_id()), ("broker-a")); });
 
     Connection client(Mode::Client);
     std::uint32_t control;
@@ -110,19 +111,19 @@ inline void check_hello(
                 TEST_ASSERT(incoming.append(std::move(event.data)));
         }
         const auto status = incoming.next(0U, &welcome);
-        TEST_ASSERT(status != remote_exec::mux::EnvelopeStatus::Invalid);
+        TEST_ASSERT_NE((status), (remote_exec::mux::EnvelopeStatus::Invalid));
         return status == remote_exec::mux::EnvelopeStatus::Ok ? IoStatus::Ok : IoStatus::WouldBlock;
     });
 
-    TEST_ASSERT(sent == outgoing.size());
-    TEST_ASSERT(received == expect_welcome);
+    TEST_ASSERT_EQ((sent), (outgoing.size()));
+    TEST_ASSERT_EQ((received), (expect_welcome));
     if (received) {
-        TEST_ASSERT(welcome.kind == MessageKind::Welcome);
+        TEST_ASSERT_EQ((welcome.kind), (MessageKind::Welcome));
         const auto result = decode_welcome(welcome.body.flatten());
-        TEST_ASSERT(result.daemon_id == config.daemon_id);
+        TEST_ASSERT_EQ((result.daemon_id), (config.daemon_id));
     }
     on_loop(loop, [&]() {
-        TEST_ASSERT(connection->closed() == !expect_welcome);
+        TEST_ASSERT_EQ((connection->closed()), (!expect_welcome));
         connection->close();
         loop.stop();
     });

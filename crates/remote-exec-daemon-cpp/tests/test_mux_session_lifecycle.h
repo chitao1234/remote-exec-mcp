@@ -17,7 +17,7 @@ void test_activation_notification_requires_the_committed_activated_reply() {
             remote_exec::mux::EnvelopeReader reader;
             reader.append(owned.slice(0U, owned.size()));
             remote_exec::mux::Envelope frame;
-            TEST_ASSERT(reader.next(0U, &frame) == remote_exec::mux::EnvelopeStatus::Ok);
+            TEST_ASSERT_EQ((reader.next(0U, &frame)), (remote_exec::mux::EnvelopeStatus::Ok));
             if (frame.kind == MessageKind::Welcome)
                 candidate = decode_welcome(frame.body.flatten()).connection_id;
             if (frame.kind == MessageKind::Activated && !accept)
@@ -28,7 +28,7 @@ void test_activation_notification_requires_the_committed_activated_reply() {
         const auto session = std::make_shared<MuxSession>(options);
         session->on_stream_opened(1U);
         session->on_stream_data(1U, request_frame(MessageKind::Hello, hello_body("owner")));
-        TEST_ASSERT(notifications == 0U);
+        TEST_ASSERT_EQ((notifications), (0U));
         session->on_stream_data(
             1U,
             request_frame(
@@ -36,12 +36,12 @@ void test_activation_notification_requires_the_committed_activated_reply() {
                 Json{{"connection_id", invalid ? "wrong-candidate" : candidate}}.dump()
             )
         );
-        TEST_ASSERT(notifications == 0U);
+        TEST_ASSERT_EQ((notifications), (0U));
         accept = true;
         session->on_stream_writable(1U);
-        TEST_ASSERT(notifications == (invalid ? 0U : 1U));
+        TEST_ASSERT_EQ((notifications), ((invalid ? 0U : 1U)));
         session->on_stream_writable(1U);
-        TEST_ASSERT(notifications == (invalid ? 0U : 1U));
+        TEST_ASSERT_EQ((notifications), ((invalid ? 0U : 1U)));
         session->on_connection_closed();
     }
 }
@@ -110,8 +110,11 @@ void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
             session->on_connection_closed();
             session.reset();
         });
-        TEST_ASSERT(destruction.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-        TEST_ASSERT(destruction.get() == owner.get_id());
+        TEST_ASSERT_EQ(
+            (destruction.wait_for(std::chrono::seconds(3))),
+            (std::future_status::ready)
+        );
+        TEST_ASSERT_EQ((destruction.get()), (owner.get_id()));
         // The session must already be gone before the queued job gets a turn.
     }
     pool.stop();
@@ -143,11 +146,11 @@ void test_pool_preserves_admitted_cleanup_when_full_and_stopping() {
         stopped->set_value();
     });
     // Notification is delivered by stop itself, while the worker remains gated.
-    TEST_ASSERT(queued_cleanup.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((queued_cleanup.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     gate.release();
-    TEST_ASSERT(release.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    TEST_ASSERT(stop.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((release.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+    TEST_ASSERT_EQ((stop.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     shutdown.join();
-    TEST_ASSERT(notifications.load() == 1U);
+    TEST_ASSERT_EQ((notifications.load()), (1U));
     TEST_ASSERT(!pool.post_cleanup([]() {}));
 }

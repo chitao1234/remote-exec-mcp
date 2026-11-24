@@ -42,7 +42,7 @@ public:
         close_socket(rescue_[0]);
         close_socket(rescue_[1]);
     }
-    void rescue() { TEST_ASSERT(send_bounded(rescue_[1], "x", 1U, 0) == 1); }
+    void rescue() { TEST_ASSERT_EQ((send_bounded(rescue_[1], "x", 1U, 0)), (1)); }
     void stop() {
         loop.stop();
         const bool normal = test_assert::wait_until_true(exited_, 2000U);

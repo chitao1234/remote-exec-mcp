@@ -18,7 +18,7 @@ inline std::vector<std::uint8_t> start(const std::string& path, std::uint64_t le
 inline void install(TransferHarness& fixture, std::atomic<std::size_t>& consumed) {
     on_loop(fixture.loop, [&]() {
         fixture.consumed = [&](std::uint32_t id, std::size_t count) {
-            TEST_ASSERT(id == 3U);
+            TEST_ASSERT_EQ((id), (3U));
             consumed.fetch_add(count);
         };
         fixture.session->on_stream_opened(3U);
@@ -65,9 +65,9 @@ inline void test_every_header_cut_keeps_credits_exact_and_fin_waits_for_writes()
         const auto reply = fixture.reply(3U);
         TEST_ASSERT(reply.kind == MessageKind::FileWriteResponse && reply.finish);
         fixture.drain_work();
-        TEST_ASSERT(test_fs::read_file_bytes(fixture.root / "written") == content);
-        TEST_ASSERT(consumed.load() == wire.size());
-        TEST_ASSERT(fixture.resets.load() == 0U);
+        TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "written")), (content));
+        TEST_ASSERT_EQ((consumed.load()), (wire.size()));
+        TEST_ASSERT_EQ((fixture.resets.load()), (0U));
     }
 }
 
@@ -90,10 +90,10 @@ inline void test_large_raw_frame_is_consumed_before_its_final_piece() {
             TEST_ASSERT(consumed.load() > metadata.size());
     }
     on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::FileWriteResponse);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::FileWriteResponse));
     fixture.drain_work();
-    TEST_ASSERT(test_fs::read_file_bytes(fixture.root / "large") == content);
-    TEST_ASSERT(consumed.load() == metadata.size() + wire.size());
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "large")), (content));
+    TEST_ASSERT_EQ((consumed.load()), (metadata.size() + wire.size()));
 }
 
 inline void test_fin_must_match_declared_content_and_complete_frame() {
@@ -110,9 +110,9 @@ inline void test_fin_must_match_declared_content_and_complete_frame() {
         on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
         const auto reply = fixture.reply(3U);
         TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
-        TEST_ASSERT(test_wire_fixture::json(reply.kind, reply.body)["code"] == "bad_request");
+        TEST_ASSERT_EQ((test_wire_fixture::json(reply.kind, reply.body)["code"]), ("bad_request"));
         fixture.drain_work();
-        TEST_ASSERT(consumed.load() == metadata.size() + data.size());
+        TEST_ASSERT_EQ((consumed.load()), (metadata.size() + data.size()));
     }
 }
 

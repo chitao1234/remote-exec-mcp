@@ -67,8 +67,8 @@ void test_locale_environment_plan() {
     };
     for (const auto& item : cases) {
         const auto plan = locale_env_plan_for_locales(item.available);
-        TEST_ASSERT(plan.strategy.kind == item.kind);
-        TEST_ASSERT(plan.strategy.locale == item.locale);
+        TEST_ASSERT_EQ((plan.strategy.kind), (item.kind));
+        TEST_ASSERT_EQ((plan.strategy.locale), (item.locale));
         std::vector<std::pair<std::string, std::string>> expected;
         switch (item.kind) {
         case Kind::Direct:
@@ -81,7 +81,7 @@ void test_locale_environment_plan() {
             expected = {{"LANG", "C"}};
             break;
         }
-        TEST_ASSERT(plan.as_pairs() == expected);
+        TEST_ASSERT_EQ((plan.as_pairs()), (expected));
     }
 }
 #endif
@@ -106,18 +106,18 @@ void test_socket_capacity_and_thread_configuration() {
     }
     const auto destination = parse_port_forward_peer(socket_local_endpoint(sockets.back().get()));
     const char byte = 'x';
-    TEST_ASSERT(
-        send_port_forward_datagram(
+    TEST_ASSERT_EQ(
+        (send_port_forward_datagram(
             sockets[0].get(),
             &byte,
             1U,
             destination.sockaddr_ptr(),
             destination.address_len
-        )
-        == 1
+        )),
+        (1)
     );
     std::thread worker([&loop]() { loop.run(); });
-    TEST_ASSERT(test_assert::wait_until_true(readable, 3000U));
+    TEST_ASSERT_ATOMIC_TRUE((readable), (3000U));
     loop.stop();
     worker.join();
     for (const auto& socket : sockets)
@@ -135,7 +135,7 @@ void test_socket_capacity_and_thread_configuration() {
     config.max_connections = 10000U;
     config.io_threads = 2U;
     ReactorServer server(config);
-    TEST_ASSERT(server.shard_count() == 2U);
+    TEST_ASSERT_EQ((server.shard_count()), (2U));
 }
 
 void test_native_connect_and_accept_classification() {
@@ -168,8 +168,8 @@ void test_explicit_connect_error_preserves_the_socket_result() {
     // returned result itself, so different connect failures stay observable.
     const auto first = socket_error_message("reverse broker TCP connect", refused);
     const auto second = socket_error_message("reverse broker TCP connect", timed_out);
-    TEST_ASSERT(first != second);
-    TEST_ASSERT(first.find("reverse broker TCP connect") != std::string::npos);
+    TEST_ASSERT_NE((first), (second));
+    TEST_ASSERT_NE((first.find("reverse broker TCP connect")), (std::string::npos));
 }
 
 int test_event_loop_observes_failed_nonblocking_connect() {
@@ -186,7 +186,7 @@ int test_event_loop_observes_failed_nonblocking_connect() {
         TEST_ASSERT(test_net::is_refused_connect_error(started.native_error));
         return started.native_error;
     }
-    TEST_ASSERT(started.status == SocketConnectStatus::Pending);
+    TEST_ASSERT_EQ((started.status), (SocketConnectStatus::Pending));
     EventLoop loop;
     bool completed = false;
     int native_error = 0;
@@ -222,20 +222,22 @@ void test_connect_success_requires_a_connected_peer() {
     UniqueSocket unconnected(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     TEST_ASSERT(unconnected.valid());
     SocketReadyEvents no_completion;
-    TEST_ASSERT(
-        finish_socket_connect(unconnected.get(), no_completion).status
-        == SocketConnectStatus::Pending
+    TEST_ASSERT_EQ(
+        (finish_socket_connect(unconnected.get(), no_completion).status),
+        (SocketConnectStatus::Pending)
     );
     SOCKET pair[2];
     test_net::connected_pair(pair);
     UniqueSocket server(pair[0]), client(pair[1]);
     SocketReadyEvents connected;
     connected.writable = true;
-    TEST_ASSERT(
-        finish_socket_connect(server.get(), connected).status == SocketConnectStatus::Connected
+    TEST_ASSERT_EQ(
+        (finish_socket_connect(server.get(), connected).status),
+        (SocketConnectStatus::Connected)
     );
-    TEST_ASSERT(
-        finish_socket_connect(client.get(), connected).status == SocketConnectStatus::Connected
+    TEST_ASSERT_EQ(
+        (finish_socket_connect(client.get(), connected).status),
+        (SocketConnectStatus::Connected)
     );
 }
 
@@ -245,11 +247,11 @@ void test_exceptional_connect_completion_with_empty_socket_error_fails() {
     SocketReadyEvents exceptional;
     exceptional.exceptional = true;
     const SocketConnectResult result = finish_socket_connect(socket.get(), exceptional);
-    TEST_ASSERT(result.status == SocketConnectStatus::Failed);
+    TEST_ASSERT_EQ((result.status), (SocketConnectStatus::Failed));
 #ifdef _WIN32
-    TEST_ASSERT(result.native_error == WSAENOTCONN);
+    TEST_ASSERT_EQ((result.native_error), (WSAENOTCONN));
 #else
-    TEST_ASSERT(result.native_error == ENOTCONN);
+    TEST_ASSERT_EQ((result.native_error), (ENOTCONN));
 #endif
 }
 
@@ -262,8 +264,8 @@ void test_connect_result_query_failure_is_not_a_connection_failure() {
     SocketReadyEvents completed;
     completed.writable = true;
     const SocketConnectResult result = finish_socket_connect(closed, completed);
-    TEST_ASSERT(result.status == SocketConnectStatus::Error);
-    TEST_ASSERT(result.native_error != 0);
+    TEST_ASSERT_EQ((result.status), (SocketConnectStatus::Error));
+    TEST_ASSERT_NE((result.native_error), (0));
 }
 
 void test_socket_stream_preserves_its_first_native_failure() {
@@ -271,27 +273,27 @@ void test_socket_stream_preserves_its_first_native_failure() {
     TEST_ASSERT(socket.valid());
     const auto stream = make_socket_stream(std::move(socket));
     char byte = 0;
-    TEST_ASSERT(stream->read(&byte, 0U).status == IoStatus::Ok);
-    TEST_ASSERT(stream->write(&byte, 0U).status == IoStatus::Ok);
+    TEST_ASSERT_EQ((stream->read(&byte, 0U).status), (IoStatus::Ok));
+    TEST_ASSERT_EQ((stream->write(&byte, 0U).status), (IoStatus::Ok));
     TEST_ASSERT(stream->failure().empty());
     // Reading an unconnected TCP socket produces a real native error, rather
     // than the synthetic "already closed" branch in the stream wrapper.
-    TEST_ASSERT(stream->read(&byte, 1U).status == IoStatus::Error);
+    TEST_ASSERT_EQ((stream->read(&byte, 1U).status), (IoStatus::Error));
     const auto first = stream->failure();
-    TEST_ASSERT(first.find("recv") != std::string::npos);
-    TEST_ASSERT(first != "recv on a closed socket");
+    TEST_ASSERT_NE((first.find("recv")), (std::string::npos));
+    TEST_ASSERT_NE((first), ("recv on a closed socket"));
     stream->close();
-    TEST_ASSERT(stream->read(&byte, 1U).status == IoStatus::Error);
-    TEST_ASSERT(stream->failure() == first);
+    TEST_ASSERT_EQ((stream->read(&byte, 1U).status), (IoStatus::Error));
+    TEST_ASSERT_EQ((stream->failure()), (first));
 
     SOCKET pair[2];
     test_net::connected_pair(pair);
     const auto healthy = make_socket_stream(UniqueSocket(pair[0]));
     TEST_ASSERT(socket_set_nonblocking(healthy->native_fd(), true));
-    TEST_ASSERT(healthy->read(&byte, 1U).status == IoStatus::WouldBlock);
+    TEST_ASSERT_EQ((healthy->read(&byte, 1U).status), (IoStatus::WouldBlock));
     TEST_ASSERT(healthy->failure().empty());
     close_socket(pair[1]);
-    TEST_ASSERT(healthy->read(&byte, 1U).status == IoStatus::Eof);
+    TEST_ASSERT_EQ((healthy->read(&byte, 1U).status), (IoStatus::Eof));
     TEST_ASSERT(healthy->failure().empty());
 }
 
@@ -323,12 +325,12 @@ void test_connection_cleanup_failure_does_not_interrupt_teardown() {
     const auto connection =
         std::make_shared<MuxConnection>(1U, 0U, source, &loop, nullptr, MuxSession::Options());
     connection->start("");
-    TEST_ASSERT(loop.watched_socket_count() == 1U);
+    TEST_ASSERT_EQ((loop.watched_socket_count()), (1U));
     connection->close();
     TEST_ASSERT(connection->closed());
-    TEST_ASSERT(loop.watched_socket_count() == 0U);
+    TEST_ASSERT_EQ((loop.watched_socket_count()), (0U));
     connection->close();
-    TEST_ASSERT(source->closes == 1U);
+    TEST_ASSERT_EQ((source->closes), (1U));
     close_socket(pair[1]);
 }
 
@@ -359,25 +361,25 @@ void test_failed_shard_preserves_cause_and_closes_on_its_owner() {
         }
         return std::string();
     });
-    TEST_ASSERT(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((result.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     const auto message = result.get();
-    TEST_ASSERT(message.find("callback handoff failed") != std::string::npos);
-    TEST_ASSERT(message.find("native callback cause") != std::string::npos);
-    TEST_ASSERT(closed[1] == failing_owner);
-    TEST_ASSERT(closed[0] != std::thread::id());
-    TEST_ASSERT(closed[0] != closed[1]);
+    TEST_ASSERT_NE((message.find("callback handoff failed")), (std::string::npos));
+    TEST_ASSERT_NE((message.find("native callback cause")), (std::string::npos));
+    TEST_ASSERT_EQ((closed[1]), (failing_owner));
+    TEST_ASSERT_NE((closed[0]), (std::thread::id()));
+    TEST_ASSERT_NE((closed[0]), (closed[1]));
 }
 
 void test_byte_buffer() {
     ByteBuffer buffer(4U);
     TEST_ASSERT(buffer.append("abc", 3U));
     TEST_ASSERT(!buffer.append("de", 2U));
-    TEST_ASSERT(buffer.size() == 3U);
+    TEST_ASSERT_EQ((buffer.size()), (3U));
     buffer.consume(1U);
-    TEST_ASSERT(std::string(buffer.data(), buffer.size()) == "bc");
+    TEST_ASSERT_EQ((std::string(buffer.data(), buffer.size())), ("bc"));
     TEST_ASSERT(buffer.append("de", 2U));
-    TEST_ASSERT(buffer.size() == 4U);
-    TEST_ASSERT(buffer.take() == "bcde");
+    TEST_ASSERT_EQ((buffer.size()), (4U));
+    TEST_ASSERT_EQ((buffer.take()), ("bcde"));
     TEST_ASSERT(buffer.empty());
 }
 
@@ -429,12 +431,12 @@ void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
     // Every rejected candidate must close and retry; the last candidate then
     // proves a complete ACK leaves the following yamux bytes untouched.
     for (std::size_t attempt = 0U; attempt <= failures.size(); ++attempt) {
-        TEST_ASSERT(wait_socket_readable(listener.get(), 3000UL) > 0);
+        TEST_ASSERT_SOCKET_READABLE((listener.get()), (3000UL));
         UniqueSocket peer(accept_port_forward_peer(listener.get(), nullptr, nullptr));
         auto read_exact = [&](std::size_t size) {
             std::vector<std::uint8_t> bytes(size);
             for (std::size_t offset = 0U; offset < size;) {
-                TEST_ASSERT(wait_socket_readable(peer.get(), 3000UL) > 0);
+                TEST_ASSERT_SOCKET_READABLE((peer.get()), (3000UL));
                 const auto count = recv_bounded(
                     peer.get(),
                     reinterpret_cast<char*>(&bytes[offset]),
@@ -460,7 +462,7 @@ void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
         TEST_ASSERT(size <= 16384U);
         remote_exec::wire::ReverseRegistration registration;
         TEST_ASSERT(remote_exec::id_tlv::decode(read_exact(size), &registration, 0U, &error));
-        TEST_ASSERT(registration.target == config.target);
+        TEST_ASSERT_EQ((registration.target), (config.target));
         TEST_ASSERT(!registration.daemon_instance_id.empty());
         if (attempt < failures.size()) {
             const auto& bytes = failures[attempt];
@@ -475,7 +477,7 @@ void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
                 sent += static_cast<std::size_t>(count);
             }
             shutdown_socket_send(peer.get());
-            TEST_ASSERT(wait_socket_readable(peer.get(), 3000UL) != 0);
+            TEST_ASSERT_NE((wait_socket_readable(peer.get(), 3000UL)), (0));
             char byte;
             TEST_ASSERT(recv(peer.get(), &byte, 1U, 0) <= 0);
         } else {
@@ -485,8 +487,9 @@ void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
             const auto ping = client.take_output();
             bytes.insert(bytes.end(), ping.begin(), ping.end());
             for (const auto byte : bytes)
-                TEST_ASSERT(
-                    send_bounded(peer.get(), reinterpret_cast<const char*>(&byte), 1U, 0) == 1
+                TEST_ASSERT_EQ(
+                    (send_bounded(peer.get(), reinterpret_cast<const char*>(&byte), 1U, 0)),
+                    (1)
                 );
             bool pong = false;
             while (!pong) {
@@ -534,14 +537,14 @@ void test_shutdown_waits_for_each_shards_owner_cleanup() {
         server.run();
         returned.store(true);
     });
-    TEST_ASSERT(blocked.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((blocked.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     const auto child_owner = blocked.get();
     server.request_stop();
-    TEST_ASSERT(main_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((main_done.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     TEST_ASSERT(!returned.load());
     release.set_value();
-    TEST_ASSERT(child_done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    TEST_ASSERT(child_done.get() == child_owner);
+    TEST_ASSERT_EQ((child_done.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+    TEST_ASSERT_EQ((child_done.get()), (child_owner));
     running.join();
     TEST_ASSERT(returned.load());
 }
@@ -554,7 +557,7 @@ void test_timer_cancellation_and_arm_identity() {
     second = queue->add(0U, [&](EventLoop::TimerKey) { cancelled_fired = true; });
     std::vector<EventLoop::TimerKey> due;
     queue->collect_due(0U, &due);
-    TEST_ASSERT(due.size() == 2U);
+    TEST_ASSERT_EQ((due.size()), (2U));
     for (const auto key : due) {
         auto callback = queue->claim(key);
         if (callback)
@@ -572,7 +575,7 @@ void test_timer_cancellation_and_arm_identity() {
     };
     slot = queue->add(0U, action);
     queue->collect_due(0U, &due);
-    TEST_ASSERT(due.size() == 1U);
+    TEST_ASSERT_EQ((due.size()), (1U));
     const auto old_key = due.front();
     auto old_callback = queue->claim(old_key);
     slot = queue->add(1U, action);
@@ -689,11 +692,11 @@ void test_event_loop() {
     loop.post([&]() { post_fired.store(true); });
 
     const char byte = 'x';
-    TEST_ASSERT(send_bounded(fds[1], &byte, 1U, 0) == 1);
+    TEST_ASSERT_EQ((send_bounded(fds[1], &byte, 1U, 0)), (1));
 
-    TEST_ASSERT(test_assert::wait_until_true(timer_fired, 2000U));
-    TEST_ASSERT(test_assert::wait_until_true(post_fired, 2000U));
-    TEST_ASSERT(test_assert::wait_until_true(read_fired, 2000U));
+    TEST_ASSERT_ATOMIC_TRUE((timer_fired), (2000U));
+    TEST_ASSERT_ATOMIC_TRUE((post_fired), (2000U));
+    TEST_ASSERT_ATOMIC_TRUE((read_fired), (2000U));
 
     loop.stop();
     loop_thread.join();
@@ -733,6 +736,7 @@ void test_event_loop() {
 } // namespace
 
 int main(int argc, char** argv) {
+    TEST_SUITE("reactor-core");
 #ifdef _WIN32
     const std::string mode = argc == 2                                   ? argv[1]
                              : argc == 3 && std::string(argv[1]) == "/C" ? argv[2]

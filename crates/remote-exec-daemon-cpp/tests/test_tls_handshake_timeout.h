@@ -60,20 +60,75 @@ inline DaemonConfig configuration() {
 }
 
 inline bool wait_closed(SOCKET socket, unsigned long timeout_ms) {
-    const auto deadline = platform::monotonic_ms() + timeout_ms;
+    const auto started = platform::monotonic_ms();
+    const unsigned long effective_timeout_ms = test_assert::timeout_ms(timeout_ms);
+    const auto deadline = started + effective_timeout_ms;
+    std::size_t bytes_received = 0U;
     while (platform::monotonic_ms() < deadline) {
         const auto now = platform::monotonic_ms();
-        if (now >= deadline
-            || wait_socket_readable(socket, static_cast<unsigned long>(deadline - now)) <= 0)
+        if (now >= deadline)
+            break;
+        const int ready = wait_socket_readable(socket, static_cast<unsigned long>(deadline - now));
+        if (ready < 0) {
+            const int error = last_socket_error();
+            test_assert::DiagnosticContext context;
+            context.field("operation", "wait for TLS peer close")
+                .field("socket", socket)
+                .field("result", "socket readiness failed")
+                .field("socket_error", error)
+                .field("socket_error_message", socket_error_message("wait_socket_readable", error))
+                .field("bytes_received", bytes_received)
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            TEST_RECORD_CONTEXT(context);
             return false;
+        }
+        if (ready == 0)
+            break;
         char buffer[4096];
         const int received = recv_bounded(socket, buffer, sizeof(buffer), 0);
         if (!received)
             return true;
-        if (received < 0)
-            return peer_disconnected_send_error(last_socket_error());
+        if (received < 0) {
+            const int error = last_socket_error();
+            if (peer_disconnected_send_error(error))
+                return true;
+            test_assert::DiagnosticContext context;
+            context.field("operation", "receive while waiting for TLS peer close")
+                .field("socket", socket)
+                .field("recv_result", received)
+                .field("socket_error", error)
+                .field("socket_error_message", socket_error_message("recv", error))
+                .field("bytes_received", bytes_received)
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            TEST_RECORD_CONTEXT(context);
+            return false;
+        }
+        bytes_received += static_cast<std::size_t>(received);
     }
+    test_assert::DiagnosticContext context;
+    context.field("operation", "wait for TLS peer close")
+        .field("socket", socket)
+        .field("result", "timed out")
+        .field("requested_timeout_ms", timeout_ms)
+        .field("effective_timeout_ms", effective_timeout_ms)
+        .field("bytes_received", bytes_received)
+        .field("elapsed_ms", platform::monotonic_ms() - started);
+    TEST_RECORD_CONTEXT(context);
     return false;
+}
+
+inline const char* io_status_name(IoStatus status) {
+    switch (status) {
+    case IoStatus::Ok:
+        return "ok";
+    case IoStatus::Eof:
+        return "eof";
+    case IoStatus::WouldBlock:
+        return "would_block";
+    case IoStatus::Error:
+        return "error";
+    }
+    return "unknown";
 }
 
 // Each TLS provider selects its own next readiness. In particular a successful
@@ -84,25 +139,41 @@ inline bool stream_operation(
 ) {
     EventLoop loop;
     bool complete = false;
+    bool timed_out = false;
+    std::size_t steps = 0U;
+    int last_ready_events = 0;
+    std::string failure_detail;
     std::function<void(const SocketReadyEvents&)> step;
     step = [&](const SocketReadyEvents& ready) {
+        ++steps;
         int events = 0;
         if (ready.readable || ready.exceptional)
             events |= IO_READ;
         if (ready.writable || ready.exceptional)
             events |= IO_WRITE;
+        last_ready_events = events;
         const auto transport = stream->progress_transport(events);
         if (transport.status == IoStatus::Error || transport.status == IoStatus::Eof) {
+            failure_detail = std::string("transport progress returned ")
+                             + io_status_name(transport.status)
+                             + ", bytes=" + std::to_string(transport.bytes)
+                             + ", stream_failure=" + stream->failure();
             loop.stop();
             return;
         }
         const auto status = operation();
         if (status != IoStatus::Ok && status != IoStatus::WouldBlock) {
+            failure_detail = std::string("operation returned ") + io_status_name(status)
+                             + ", stream_failure=" + stream->failure();
             loop.stop();
             return;
         }
         const auto flushed = stream->progress_transport(IO_WRITE);
         if (flushed.status == IoStatus::Error || flushed.status == IoStatus::Eof) {
+            failure_detail = std::string("transport flush returned ")
+                             + io_status_name(flushed.status)
+                             + ", bytes=" + std::to_string(flushed.bytes)
+                             + ", stream_failure=" + stream->failure();
             loop.stop();
             return;
         }
@@ -123,8 +194,12 @@ inline bool stream_operation(
         }
     };
     TEST_ASSERT(loop.add(stream->native_fd(), IO_READ | IO_WRITE, step));
-    auto timer =
-        loop.add_timer(platform::monotonic_ms() + 3000U, [&](EventLoop::TimerKey) { loop.stop(); });
+    const unsigned long timeout_ms = test_assert::timeout_ms(3000UL);
+    const auto started = platform::monotonic_ms();
+    auto timer = loop.add_timer(started + timeout_ms, [&](EventLoop::TimerKey) {
+        timed_out = true;
+        loop.stop();
+    });
     loop.post([&]() {
         SocketReadyEvents ready;
         ready.readable = true;
@@ -133,6 +208,23 @@ inline bool stream_operation(
     });
     loop.run();
     loop.remove(stream->native_fd());
+    if (!complete) {
+        test_assert::DiagnosticContext context;
+        context.field("operation", "TLS stream operation")
+            .field("socket", stream->native_fd())
+            .field("result", timed_out ? "timed out" : "transport or operation failed")
+            .field("failure_detail", failure_detail)
+            .field("requested_timeout_ms", 3000UL)
+            .field("effective_timeout_ms", timeout_ms)
+            .field("steps", steps)
+            .field("last_ready_events", last_ready_events)
+            .field("wanted_events", stream->wanted_events())
+            .field("transport_events", stream->transport_events())
+            .field("buffered_read", stream->buffered_read())
+            .field("stream_failure", stream->failure())
+            .field("elapsed_ms", platform::monotonic_ms() - started);
+        TEST_RECORD_CONTEXT(context);
+    }
     return complete;
 }
 
@@ -174,7 +266,7 @@ inline void wait_past_handshake_deadline(RunningServer& running) {
         platform::monotonic_ms() + running.server.config().tls_handshake_timeout_ms * 2U,
         [elapsed](EventLoop::TimerKey) { elapsed->set_value(); }
     );
-    TEST_ASSERT(delayed.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((delayed.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
 }
 
 inline void listener_timeout_releases_capacity() {
@@ -216,12 +308,12 @@ inline void client_rejects_a_mismatched_dns_name() {
         status = peer->handshake();
         return status;
     }));
-    TEST_ASSERT(status == IoStatus::Error);
+    TEST_ASSERT_EQ((status), (IoStatus::Error));
     const auto failure = peer->failure();
     TEST_ASSERT(!failure.empty());
-    TEST_ASSERT(failure.find("TLS") != std::string::npos);
+    TEST_ASSERT_NE((failure.find("TLS")), (std::string::npos));
     peer->close();
-    TEST_ASSERT(peer->failure() == failure);
+    TEST_ASSERT_EQ((peer->failure()), (failure));
 }
 
 inline void reverse_handshake_timeout_retries() {
@@ -236,7 +328,7 @@ inline void reverse_handshake_timeout_retries() {
     config.reverse_reconnect_ms = 25UL;
     RunningServer running(config);
 
-    TEST_ASSERT(wait_socket_readable(listener.get(), 3000UL) > 0);
+    TEST_ASSERT_SOCKET_READABLE((listener.get()), (3000UL));
     UniqueSocket first(accept_port_forward_peer(listener.get(), nullptr, nullptr));
     TEST_ASSERT(first.valid());
     const auto accepted = platform::monotonic_ms();
@@ -244,7 +336,7 @@ inline void reverse_handshake_timeout_retries() {
     // The configured short deadline must close it and start another attempt.
     TEST_ASSERT(wait_closed(first.get(), 3000UL));
     TEST_ASSERT(platform::monotonic_ms() - accepted >= config.tls_handshake_timeout_ms / 2U);
-    TEST_ASSERT(wait_socket_readable(listener.get(), 3000UL) > 0);
+    TEST_ASSERT_SOCKET_READABLE((listener.get()), (3000UL));
     UniqueSocket second(accept_port_forward_peer(listener.get(), nullptr, nullptr));
     TEST_ASSERT(second.valid());
     TEST_ASSERT(socket_set_nonblocking(second.get(), true));

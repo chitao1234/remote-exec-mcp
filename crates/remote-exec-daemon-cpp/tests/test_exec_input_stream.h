@@ -115,7 +115,7 @@ inline void test_finite_exec_input_over_mux() {
             while (output->read(0U, 4096U).bytes.find(text) == std::string::npos
                    && platform::monotonic_ms() < deadline)
                 platform::sleep_ms(1U);
-            TEST_ASSERT(output->read(0U, 4096U).bytes.find(text) != std::string::npos);
+            TEST_ASSERT_NE((output->read(0U, 4096U).bytes.find(text)), (std::string::npos));
         };
 #ifndef _WIN32
         const auto stop = [&](const std::string& id) {
@@ -156,10 +156,10 @@ inline void test_finite_exec_input_over_mux() {
             response(interrupt, MessageKind::ExecWriteResponse);
             const auto result = collect_exec(client, peer.get(), child.daemon_session_id);
             if (ignores_interrupt) {
-                TEST_ASSERT(result.exit_code == 137);
+                TEST_ASSERT_EQ((result.exit_code), (137));
             } else {
-                TEST_ASSERT(result.exit_code == 23);
-                TEST_ASSERT(result.output.find("interrupted") != std::string::npos);
+                TEST_ASSERT_EQ((result.exit_code), (23));
+                TEST_ASSERT_NE((result.output.find("interrupted")), (std::string::npos));
             }
         }
         start.tty = true;
@@ -191,8 +191,8 @@ inline void test_finite_exec_input_over_mux() {
         second.chars = "two\n";
         exec_control(client, peer.get(), MessageKind::ExecWriteStart, second);
         const auto result = collect_exec(client, peer.get(), tty.daemon_session_id);
-        TEST_ASSERT(result.exit_code == 0);
-        TEST_ASSERT(result.output.find("A:one B:two") != std::string::npos);
+        TEST_ASSERT_EQ((result.exit_code), (0));
+        TEST_ASSERT_NE((result.output.find("A:one B:two")), (std::string::npos));
 
         start.cmd = "stty raw -echo; printf READY; od -An -tx1 -N 9";
         const auto raw = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
@@ -204,8 +204,8 @@ inline void test_finite_exec_input_over_mux() {
             response(input, MessageKind::ExecWriteResponse);
         }
         const auto raw_result = collect_exec(client, peer.get(), raw.daemon_session_id);
-        TEST_ASSERT(raw_result.exit_code == 0);
-        TEST_ASSERT(raw_result.output.find("5e 43 43 74 72 6c 2b 43 03") != std::string::npos);
+        TEST_ASSERT_EQ((raw_result.exit_code), (0));
+        TEST_ASSERT_NE((raw_result.output.find("5e 43 43 74 72 6c 2b 43 03")), (std::string::npos));
 
         for (const bool explicit_stop : {false, true}) {
             start.cmd =
@@ -237,9 +237,9 @@ inline void test_finite_exec_input_over_mux() {
             const auto late_input = begin(completed.daemon_session_id, 1U);
             response(late_input, MessageKind::Error);
             const auto captured = collect_exec(client, peer.get(), completed.daemon_session_id);
-            TEST_ASSERT(captured.output.find("DONE:done") != std::string::npos);
+            TEST_ASSERT_NE((captured.output.find("DONE:done")), (std::string::npos));
             if (!explicit_stop)
-                TEST_ASSERT(captured.exit_code == 0);
+                TEST_ASSERT_EQ((captured.exit_code), (0));
         }
 
         start.cmd = "stty raw -echo; printf 'READY\\n'; head -c 1 >/dev/null; "

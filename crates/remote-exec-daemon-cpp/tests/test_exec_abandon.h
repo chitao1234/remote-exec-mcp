@@ -11,7 +11,7 @@ bool run_exec_escape_fixture(int argc, char** argv) {
     if (argc != 3 || std::string(argv[1]) != "--exec-escape-writer")
         return false;
     int ready[2];
-    TEST_ASSERT(::pipe(ready) == 0);
+    TEST_ASSERT_EQ((::pipe(ready)), (0));
     const auto child = ::fork();
     TEST_ASSERT(child >= 0);
     if (!child) {
@@ -35,7 +35,7 @@ bool run_exec_escape_fixture(int argc, char** argv) {
     }
     ::close(ready[1]);
     char byte;
-    TEST_ASSERT(::read(ready[0], &byte, 1U) == 1);
+    TEST_ASSERT_EQ((::read(ready[0], &byte, 1U)), (1));
     ::close(ready[0]);
     std::fputs("leader-end\n", stdout);
     std::fflush(stdout);
@@ -68,7 +68,7 @@ private:
 
 void test_exec_abandon_lifecycle(const char* test_binary) {
     char* const absolute = ::realpath(test_binary, nullptr);
-    TEST_ASSERT(absolute != nullptr);
+    TEST_ASSERT_NE((absolute), (nullptr));
     const std::string binary(absolute);
     std::free(absolute);
     const auto root = test_fs::unique_test_root("cpp-exec-escape-abandon");
@@ -114,7 +114,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
             broker,
             [done](const ExecRpcOutcome& outcome) { done->set_value(outcome); }
         );
-        TEST_ASSERT(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((result.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         const auto outcome = result.get();
         TEST_ASSERT(!outcome.has_error);
         TEST_ASSERT(exec.adopt_session(outcome.response.daemon_session_id, broker));
@@ -130,7 +130,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
         const auto deadline = platform::monotonic_ms() + 3000U;
         while (output->total_bytes() != 11U && platform::monotonic_ms() < deadline)
             platform::sleep_ms(1U);
-        TEST_ASSERT(output->total_bytes() == 11U);
+        TEST_ASSERT_EQ((output->total_bytes()), (11U));
         TEST_ASSERT(test_fs::exists(escaped.path()));
         const auto child = escaped.read_pid();
         TEST_ASSERT(child > 1 && ::kill(child, 0) == 0);
@@ -145,7 +145,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
                 stopped->set_value();
             }
         );
-        TEST_ASSERT(stop.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((stop.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         // Stop acceptance is separate from capture completion. An owned-loop
         // rendezvous after cleanup's normal drain window still cannot fake EOF.
         std::promise<void> drained;
@@ -154,7 +154,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
             loop.add_timer(platform::monotonic_ms() + 350U, [&](EventLoop::TimerKey) {
                 drained.set_value();
             });
-        TEST_ASSERT(drain.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((drain.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         TEST_ASSERT(!output->terminal());
         const auto replay_path = test_fs::path(output->path());
         TEST_ASSERT(test_fs::exists(replay_path));
@@ -184,15 +184,18 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
                 exec.cancel_all();
                 released->set_value();
             });
-            TEST_ASSERT(release.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            TEST_ASSERT_EQ(
+                (release.wait_for(std::chrono::seconds(3))),
+                (std::future_status::ready)
+            );
             shutdown.join();
         }
-        TEST_ASSERT(release.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((release.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         TEST_ASSERT(!exec.find_output(id));
         TEST_ASSERT(output->discarded() && !output->terminal());
         if (scenario < 2U)
             TEST_ASSERT(!test_fs::exists(replay_path));
-        TEST_ASSERT(::kill(child, 0) == 0); // Actual recovery did not wait for the escape.
+        TEST_ASSERT_EQ((::kill(child, 0)), (0)); // Actual recovery did not wait for the escape.
         if (scenario == 1U)
             broker = std::make_shared<MuxBrokerOwner>("owner");
         if (scenario < 2U) {
@@ -213,7 +216,10 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
                     cleanup->set_value();
                 }
             );
-            TEST_ASSERT(cleaned.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            TEST_ASSERT_EQ(
+                (cleaned.wait_for(std::chrono::seconds(3))),
+                (std::future_status::ready)
+            );
         }
     }
     pool.stop();

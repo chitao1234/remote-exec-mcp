@@ -1,3 +1,4 @@
+#include "test_assert.h"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -950,6 +951,8 @@ bool check_integer_boundaries() {
 } // namespace
 
 int main(int argc, char** argv) {
+    TEST_SUITE("generated-wire-smoke");
+    TEST_PHASE("wire fixture checks");
     if (argc != 2) {
         std::fprintf(stderr, "usage: %s <fixture-dir>\n", argv[0]);
         return 2;
@@ -958,8 +961,11 @@ int main(int argc, char** argv) {
     const std::string wire = dir + "/wire";
     bool ok = true;
     const auto checked = [&](const char* name, bool passed) {
-        if (!passed)
-            std::fprintf(stderr, "wire codec check failed: %s\n", name);
+        if (!passed) {
+            test_assert::DiagnosticContext context;
+            context.field("failed_check", name);
+            TEST_RECORD_CONTEXT(context);
+        }
         ok = passed && ok;
     };
     checked("check_handshake_vectors(dir)", check_handshake_vectors(dir));
@@ -1092,5 +1098,6 @@ int main(int argc, char** argv) {
         "check_frame_vectors(dir + \"/frame/vectors.json\")",
         check_frame_vectors(dir + "/frame/vectors.json")
     );
+    TEST_ASSERT(ok);
     return ok ? 0 : 1;
 }

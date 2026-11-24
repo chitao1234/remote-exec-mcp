@@ -42,7 +42,7 @@ inline void assert_all_splits_strip(const std::string& input, const std::string&
         Result result;
         consume(scanner, input.substr(0U, split), result);
         consume(scanner, input.substr(split), result);
-        TEST_ASSERT(result.text == expected);
+        TEST_ASSERT_EQ((result.text), (expected));
         TEST_ASSERT(result.actions.empty());
     }
 }
@@ -71,9 +71,9 @@ inline void run_terminal_scanner_tests() {
         Result result;
         consume(scanner, query.substr(0U, split), result);
         consume(scanner, query.substr(split), result);
-        TEST_ASSERT(result.text == "beforeafter");
-        TEST_ASSERT(result.actions == "n");
-        TEST_ASSERT(result.parameters == std::vector<std::string>(1U, "6"));
+        TEST_ASSERT_EQ((result.text), ("beforeafter"));
+        TEST_ASSERT_EQ((result.actions), ("n"));
+        TEST_ASSERT_EQ((result.parameters), (std::vector<std::string>(1U, "6")));
     }
 
     TerminalScanner scanner;
@@ -83,9 +83,9 @@ inline void run_terminal_scanner_tests() {
     for (unsigned i = 0U; i < 1024U; ++i)
         consume(scanner, std::string(97U, '5'), result);
     consume(scanner, "nnormal\x1b[6n", result);
-    TEST_ASSERT(result.text == "normal");
-    TEST_ASSERT(result.actions == "n");
-    TEST_ASSERT(result.parameters == std::vector<std::string>(1U, "6"));
+    TEST_ASSERT_EQ((result.text), ("normal"));
+    TEST_ASSERT_EQ((result.actions), ("n"));
+    TEST_ASSERT_EQ((result.parameters), (std::vector<std::string>(1U, "6")));
 
     for (std::size_t extra = 0U; extra <= 1U; ++extra) {
         TerminalScanner bounded;
@@ -93,11 +93,11 @@ inline void run_terminal_scanner_tests() {
         const std::string parameters =
             std::string(TerminalScanner::MAX_CSI_BYTES - 1U + extra, '0') + "6";
         consume(bounded, "\x1b[" + parameters + "ntext", boundary);
-        TEST_ASSERT(boundary.text == "text");
-        TEST_ASSERT(boundary.actions == (extra == 0U ? "n" : ""));
-        TEST_ASSERT(
-            boundary.parameters
-            == (extra == 0U ? std::vector<std::string>(1U, parameters) : std::vector<std::string>())
+        TEST_ASSERT_EQ((boundary.text), ("text"));
+        TEST_ASSERT_EQ((boundary.actions), ((extra == 0U ? "n" : "")));
+        TEST_ASSERT_EQ(
+            (boundary.parameters),
+            ((extra == 0U ? std::vector<std::string>(1U, parameters) : std::vector<std::string>()))
         );
     }
 
@@ -108,8 +108,8 @@ inline void run_terminal_scanner_tests() {
         consume(pending, "\x1b[" + std::string(1024U, '9'), recovered);
         consume(pending, std::string(1U, static_cast<char>(recovery[i])), recovered);
         consume(pending, recovery[i] == 0x1bU ? "[6ntext" : "text\x1b[6n", recovered);
-        TEST_ASSERT(recovered.text == "text");
-        TEST_ASSERT(recovered.actions == "n");
-        TEST_ASSERT(recovered.parameters == std::vector<std::string>(1U, "6"));
+        TEST_ASSERT_EQ((recovered.text), ("text"));
+        TEST_ASSERT_EQ((recovered.actions), ("n"));
+        TEST_ASSERT_EQ((recovered.parameters), (std::vector<std::string>(1U, "6")));
     }
 }

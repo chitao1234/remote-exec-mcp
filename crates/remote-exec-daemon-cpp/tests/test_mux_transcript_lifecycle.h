@@ -119,7 +119,7 @@ public:
             );
         });
         if (wait)
-            TEST_ASSERT(reply(stream).kind == MessageKind::TranscriptOpenResult);
+            TEST_ASSERT_EQ((reply(stream).kind), (MessageKind::TranscriptOpenResult));
     }
     Reply reply(std::uint32_t stream) {
         BasicLockGuard lock(mutex);
@@ -188,7 +188,7 @@ void test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect() 
                 }
             );
         });
-        TEST_ASSERT(started.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((started.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         fixture.open(3U, "store-wait", false);
         on_loop(fixture.loop, [&]() { fixture.session->on_stream_reset(3U); });
         release.set_value();
@@ -205,10 +205,10 @@ void test_transcript_replay_uses_store_cursor_and_cancelled_append_is_fenced() {
     fixture.open(3U, "shared");
     fixture.open(5U, "shared", true, "resume");
     fixture.append(3U, 0U, "data");
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
     fixture.append(5U, 0U, "data");
-    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TranscriptAck);
-    TEST_ASSERT(fixture.store->retained_bytes_for_broker(fixture.broker->principal) == 4U);
+    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
+    TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (4U));
     {
         PoolGate gate(fixture.pool, 1U);
         fixture.append(3U, 4U, "obsolete");
@@ -216,13 +216,14 @@ void test_transcript_replay_uses_store_cursor_and_cancelled_append_is_fenced() {
         gate.release();
     }
     fixture.drain();
-    TEST_ASSERT(
-        read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "shared.log") == "data"
+    TEST_ASSERT_EQ(
+        (read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "shared.log")),
+        ("data")
     );
-    TEST_ASSERT(fixture.store->retained_bytes_for_broker(fixture.broker->principal) == 4U);
+    TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (4U));
     fixture.ownership->expire_owner(fixture.broker);
     // Expiring the connection owner does not erase retained file accounting.
-    TEST_ASSERT(fixture.store->retained_bytes_for_broker(fixture.broker->principal) == 4U);
+    TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (4U));
 }
 
 void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() {
@@ -231,7 +232,7 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     const auto blocker = fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.tlv.tmp";
     test_fs::create_directories(blocker); // deterministic even for a privileged test runner
     fixture.append(3U, 0U, "saved");
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
     fixture.feed(
         3U,
         request_frame(
@@ -241,20 +242,20 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     );
     const auto failure = fixture.reply(3U);
     TEST_ASSERT(failure.kind == MessageKind::Error && failure.finish);
-    TEST_ASSERT(
-        read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.log")
-        == "saved"
+    TEST_ASSERT_EQ(
+        (read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.log")),
+        ("saved")
     );
-    TEST_ASSERT(fixture.store->retained_bytes_for_broker(fixture.broker->principal) == 5U);
+    TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (5U));
     test_fs::remove_all(blocker);
     fixture.open(5U, "persist", true, "resume");
     fixture.append(5U, 0U, "saved");
-    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TranscriptAck);
-    TEST_ASSERT(
-        read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.log")
-        == "saved"
+    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
+    TEST_ASSERT_EQ(
+        (read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.log")),
+        ("saved")
     );
-    TEST_ASSERT(fixture.store->retained_bytes_for_broker(fixture.broker->principal) == 5U);
+    TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (5U));
     fixture.feed(
         5U,
         request_frame(
@@ -262,17 +263,17 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
             Json{{"from_offset", 8U}, {"to_offset", 10U}, {"reason", "sink_outage"}}.dump()
         )
     );
-    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TranscriptAck);
+    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
     const auto metadata =
         read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.tlv");
-    TEST_ASSERT(metadata.find("sink_outage") != std::string::npos);
+    TEST_ASSERT_NE((metadata.find("sink_outage")), (std::string::npos));
 }
 
 void test_transcript_backpressure_retains_one_bounded_read_and_resumes() {
     TranscriptHarness fixture;
     fixture.open(3U, "read");
     fixture.append(3U, 0U, std::string(128U * 1024U, 'r'));
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
     on_loop(fixture.loop, [&]() { fixture.blocked = true; });
     std::vector<std::uint8_t> batch;
     for (unsigned n = 0U; n < 3U; ++n) {
@@ -283,23 +284,23 @@ void test_transcript_backpressure_retains_one_bounded_read_and_resumes() {
         batch.insert(batch.end(), frame.begin(), frame.end());
     }
     fixture.feed(3U, batch);
-    TEST_ASSERT(test_assert::wait_until_true(fixture.backpressured, 3000U));
-    TEST_ASSERT(fixture.resets.load() == 0U);
+    TEST_ASSERT_ATOMIC_TRUE((fixture.backpressured), (3000U));
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
     on_loop(fixture.loop, [&]() {
         fixture.blocked = false;
         fixture.session->on_stream_writable(3U);
     });
     for (unsigned n = 0U; n < 3U; ++n) {
         const auto metadata = fixture.reply(3U);
-        TEST_ASSERT(metadata.kind == MessageKind::TranscriptReadResult);
-        TEST_ASSERT(
-            test_wire_fixture::json(metadata.kind, metadata.body)["length"].get<std::uint64_t>()
-            == 64U * 1024U
+        TEST_ASSERT_EQ((metadata.kind), (MessageKind::TranscriptReadResult));
+        TEST_ASSERT_EQ(
+            (test_wire_fixture::json(metadata.kind, metadata.body)["length"].get<std::uint64_t>()),
+            (64U * 1024U)
         );
         const auto data = fixture.reply(3U);
         TEST_ASSERT(data.kind == MessageKind::RawData && data.body.size() == 64U * 1024U);
     }
-    TEST_ASSERT(fixture.resets.load() == 0U);
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
 }
 
 void test_transcript_history_cleanup_updates_store_owned_byte_accounting() {
@@ -328,7 +329,7 @@ void test_transcript_history_cleanup_updates_store_owned_byte_accounting() {
             // broker that may have disappeared permanently.
             TEST_ASSERT(!store.open_session("test-broker", "old", &opened, &error));
             TEST_ASSERT(!test_fs::exists(test_fs::path(path)));
-            TEST_ASSERT(store.retained_bytes_for_broker("test-broker") == 0U);
+            TEST_ASSERT_EQ((store.retained_bytes_for_broker("test-broker")), (0U));
             if (scenario) {
                 TEST_ASSERT(
                     store.perform("test-broker", "old", {}, [&](TranscriptStore::Locked& view) {
@@ -373,7 +374,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
                 }
             ));
         });
-        TEST_ASSERT(entered.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((entered.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         old_owner->expired.store(true);
         std::atomic<bool> replacement_ran(false);
         std::thread replacement([&]() {
@@ -388,7 +389,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
         old.join();
         replacement.join();
         TEST_ASSERT(replacement_ran.load());
-        TEST_ASSERT(store.retained_bytes_for_broker("owner") == 4U);
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("owner")), (4U));
         TEST_ASSERT(!store.perform(
             "owner",
             "shared",
@@ -424,7 +425,7 @@ void test_transcript_independent_archive_operations_do_not_share_an_io_lock() {
                 }
             );
         });
-        TEST_ASSERT(started.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((started.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         auto second = std::async(std::launch::async, [&]() {
             std::string failure;
             return store.append("test-broker", "b", 0U, "independent", &failure);
@@ -451,8 +452,14 @@ void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file(
         const auto metadata = read_text_file(root / "@746573742d62726f6b6572" / "append.tlv");
         TEST_ASSERT(store.append("test-broker", "append", 0U, "abc", &error));
         TEST_ASSERT(store.append("test-broker", "append", 3U, "def", &error));
-        TEST_ASSERT(read_text_file(root / "@746573742d62726f6b6572" / "append.tlv") == metadata);
-        TEST_ASSERT(read_text_file(root / "@746573742d62726f6b6572" / "append.log") == "abcdef");
+        TEST_ASSERT_EQ(
+            (read_text_file(root / "@746573742d62726f6b6572" / "append.tlv")),
+            (metadata)
+        );
+        TEST_ASSERT_EQ(
+            (read_text_file(root / "@746573742d62726f6b6572" / "append.log")),
+            ("abcdef")
+        );
         TEST_ASSERT(store.record_gap("test-broker", "append", 6U, 10U, "sink_outage", &error));
         TEST_ASSERT(store.append("test-broker", "append", 10U, "ghij", &error));
         // A killed writer can leave only a partial UTF-8 character beyond the
@@ -470,20 +477,25 @@ void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file(
         std::uint64_t earliest, total;
         TEST_ASSERT(store.offsets("test-broker", "trim", &earliest, &total, &error));
         TEST_ASSERT(earliest == 5U && total == 17U);
-        TEST_ASSERT(
-            read_text_file(root / "@746573742d62726f6b6572" / "trim.log") == "56789abcdefg"
+        TEST_ASSERT_EQ(
+            (read_text_file(root / "@746573742d62726f6b6572" / "trim.log")),
+            ("56789abcdefg")
         );
         const auto checkpoint = read_text_file(root / "@746573742d62726f6b6572" / "trim.tlv");
         TEST_ASSERT(store.append("test-broker", "trim", 17U, "hij", &error));
-        TEST_ASSERT(read_text_file(root / "@746573742d62726f6b6572" / "trim.tlv") == checkpoint);
-        TEST_ASSERT(
-            read_text_file(root / "@746573742d62726f6b6572" / "trim.log") == "56789abcdefghij"
+        TEST_ASSERT_EQ(
+            (read_text_file(root / "@746573742d62726f6b6572" / "trim.tlv")),
+            (checkpoint)
+        );
+        TEST_ASSERT_EQ(
+            (read_text_file(root / "@746573742d62726f6b6572" / "trim.log")),
+            ("56789abcdefghij")
         );
     }
     {
         TranscriptStore store(config);
         TEST_ASSERT(store.open_session("test-broker", "append", &opened, &error));
-        TEST_ASSERT(opened.total_bytes == 14U);
+        TEST_ASSERT_EQ((opened.total_bytes), (14U));
         std::string bytes;
         std::uint64_t from = 0U, total = 0U, earliest = 0U;
         TEST_ASSERT(
@@ -526,12 +538,12 @@ void test_transcript_cleanup_failure_does_not_block_other_archive_operations() {
         TEST_ASSERT(
             store.read("test-broker", "active", 0U, 32U, &text, nullptr, nullptr, nullptr, &error)
         );
-        TEST_ASSERT(text == "live");
+        TEST_ASSERT_EQ((text), ("live"));
         TEST_ASSERT(store.seal("test-broker", "good", test_exec::seal(7U), &error));
         TEST_ASSERT(!test_fs::exists(root / "@746573742d62726f6b6572" / "good.log"));
         TEST_ASSERT(test_fs::exists(root / "@746573742d62726f6b6572" / "bad.tlv" / "blocker"));
         TEST_ASSERT(store.seal("test-broker", "active", test_exec::seal(4U), &error));
-        TEST_ASSERT(read_text_file(root / "@746573742d62726f6b6572" / "active.log") == "live");
+        TEST_ASSERT_EQ((read_text_file(root / "@746573742d62726f6b6572" / "active.log")), ("live"));
     }
     test_fs::remove_all(root);
 }
@@ -572,9 +584,9 @@ void test_transcript_broker_namespaces_and_soft_quota_survive_restart() {
         TranscriptOpenResult a, b, live;
         TEST_ASSERT(store.create_session("broker-a", "same", &a, &error));
         TEST_ASSERT(store.create_session("broker-b", "same", &b, &error));
-        TEST_ASSERT(a.path != b.path);
-        TEST_ASSERT(a.path.find("@62726f6b65722d61") != std::string::npos);
-        TEST_ASSERT(b.path.find("@62726f6b65722d62") != std::string::npos);
+        TEST_ASSERT_NE((a.path), (b.path));
+        TEST_ASSERT_NE((a.path.find("@62726f6b65722d61")), (std::string::npos));
+        TEST_ASSERT_NE((b.path.find("@62726f6b65722d62")), (std::string::npos));
         a_path = a.path;
         b_path = b.path;
         TEST_ASSERT(store.append("broker-a", "same", 0U, std::string(60U, 'a'), &error));
@@ -583,13 +595,13 @@ void test_transcript_broker_namespaces_and_soft_quota_survive_restart() {
         TEST_ASSERT(store.create_session("broker-a", "live", &live, &error));
         TEST_ASSERT(store.append("broker-a", "live", 0U, std::string(50U, 'x'), &error));
         TEST_ASSERT(!test_fs::exists(test_fs::path(a_path)));
-        TEST_ASSERT(store.retained_bytes_for_broker("broker-a") == 50U);
-        TEST_ASSERT(store.retained_bytes_for_broker("broker-b") == 70U);
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("broker-a")), (50U));
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("broker-b")), (70U));
         TEST_ASSERT(store.append("broker-a", "live", 50U, std::string(40U, 'y'), &error));
-        TEST_ASSERT(store.retained_bytes_for_broker("broker-a") == 90U);
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("broker-a")), (90U));
         TEST_ASSERT(store.append("broker-a", "live", 90U, std::string(20U, 'z'), &error));
-        TEST_ASSERT(store.retained_bytes_for_broker("broker-a") == 75U);
-        TEST_ASSERT(read_text_file(test_fs::path(b_path)) == std::string(70U, 'b'));
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("broker-a")), (75U));
+        TEST_ASSERT_EQ((read_text_file(test_fs::path(b_path))), (std::string(70U, 'b')));
         TEST_ASSERT(
             store.offsets("broker-a", "live", &live.earliest_offset, &live.total_bytes, &error)
         );
@@ -597,22 +609,22 @@ void test_transcript_broker_namespaces_and_soft_quota_survive_restart() {
         // Continuous appends intentionally do not checkpoint the cursor. On
         // restart, actual payload length must restore both offsets and quota.
         TEST_ASSERT(store.append("broker-a", "live", 110U, std::string(10U, 'm'), &error));
-        TEST_ASSERT(store.retained_bytes_for_broker("broker-a") == 85U);
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("broker-a")), (85U));
     }
     {
         TranscriptStore store(config);
-        TEST_ASSERT(store.retained_bytes_for_broker("broker-a") == 85U);
-        TEST_ASSERT(store.retained_bytes_for_broker("broker-b") == 70U);
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("broker-a")), (85U));
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("broker-b")), (70U));
         TEST_ASSERT(store.append("broker-a", "live", 120U, std::string(20U, 'r'), &error));
-        TEST_ASSERT(store.retained_bytes_for_broker("broker-a") == 75U);
-        TEST_ASSERT(store.retained_bytes_for_broker("broker-b") == 70U);
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("broker-a")), (75U));
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("broker-b")), (70U));
         TranscriptOpenResult reopened;
         TEST_ASSERT(store.open_session("broker-a", "live", &reopened, &error));
         TEST_ASSERT(reopened.total_bytes == 140U && reopened.earliest_offset == 65U);
-        TEST_ASSERT(read_text_file(test_fs::path(reopened.path)).size() == 75U);
+        TEST_ASSERT_EQ((read_text_file(test_fs::path(reopened.path)).size()), (75U));
         TEST_ASSERT(store.create_session("../broker-a", "same", &reopened, &error));
-        TEST_ASSERT(reopened.path.find("@2e2e2f62726f6b65722d61") != std::string::npos);
-        TEST_ASSERT(reopened.total_bytes == 0U);
+        TEST_ASSERT_NE((reopened.path.find("@2e2e2f62726f6b65722d61")), (std::string::npos));
+        TEST_ASSERT_EQ((reopened.total_bytes), (0U));
     }
     test_fs::remove_all(root);
 }
@@ -633,14 +645,14 @@ void test_transcript_broker_quota_counts_physical_bytes_and_keeps_global_cap() {
         TEST_ASSERT(store.append("gap-owner", "gap", 0U, "abc", &error));
         TEST_ASSERT(store.record_gap("gap-owner", "gap", 3U, 1000U, "sink_outage", &error));
         TEST_ASSERT(store.append("gap-owner", "gap", 1000U, "defg", &error));
-        TEST_ASSERT(store.retained_bytes_for_broker("gap-owner") == 7U);
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("gap-owner")), (7U));
         TEST_ASSERT(store.append("gap-owner", "gap", 1004U, "hijk", &error));
-        TEST_ASSERT(store.retained_bytes_for_broker("gap-owner") == 6U);
-        TEST_ASSERT(read_text_file(test_fs::path(opened.path)) == "fghijk");
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("gap-owner")), (6U));
+        TEST_ASSERT_EQ((read_text_file(test_fs::path(opened.path))), ("fghijk"));
     }
     {
         TranscriptStore store(config);
-        TEST_ASSERT(store.retained_bytes_for_broker("gap-owner") == 6U);
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("gap-owner")), (6U));
     }
     test_fs::remove_all(root);
     test_fs::create_directories(root);
@@ -673,7 +685,7 @@ void test_transcript_store_root_has_one_lifetime_owner() {
         } catch (const std::runtime_error& error) {
             rejected = std::string(error.what()).find("already in use") != std::string::npos;
         }
-        TEST_ASSERT(rejected == file_locks_enabled());
+        TEST_ASSERT_EQ((rejected), (file_locks_enabled()));
     }
     {
         TranscriptStore reopened(config);
@@ -697,7 +709,7 @@ void test_transcript_flat_layout_is_rejected_without_deleting_old_output() {
         rejected = std::string(error.what()).find("flat transcript layout") != std::string::npos;
     }
     TEST_ASSERT(rejected);
-    TEST_ASSERT(read_text_file(root / "session-old.log") == "retained old output");
+    TEST_ASSERT_EQ((read_text_file(root / "session-old.log")), ("retained old output"));
     test_fs::remove_all(root);
 }
 
@@ -715,13 +727,13 @@ void test_transcript_create_new_rejects_occupied_names_without_touching_output()
         const std::string id = "sess_0123456789abcdef";
         TEST_ASSERT(store.create_session(broker, id, &opened, &error, &exists));
         TEST_ASSERT(!exists);
-        TEST_ASSERT(opened.path == (root / broker / (id + ".log")).string());
+        TEST_ASSERT_EQ((opened.path), ((root / broker / (id + ".log")).string()));
         TEST_ASSERT(!store.create_session(broker, id, &opened, &error, &exists));
         TEST_ASSERT(exists); // Empty, already claimed archives still collide.
         TEST_ASSERT(store.append(broker, id, 0U, "kept", &error));
         TEST_ASSERT(store.open_session(broker, id, &opened, &error));
-        TEST_ASSERT(opened.total_bytes == 4U);
-        TEST_ASSERT(read_text_file(test_fs::path(opened.path)) == "kept");
+        TEST_ASSERT_EQ((opened.total_bytes), (4U));
+        TEST_ASSERT_EQ((read_text_file(test_fs::path(opened.path))), ("kept"));
 
         const auto orphan = root / broker / "orphan.log";
         test_fs::write_file_bytes(orphan, "unmapped");
@@ -732,7 +744,7 @@ void test_transcript_create_new_rejects_occupied_names_without_touching_output()
         test_fs::write_file_bytes(orphan_metadata, "unmapped metadata");
         TEST_ASSERT(!store.create_session(broker, "orphan", &opened, &error, &exists));
         TEST_ASSERT(exists && !test_fs::exists(orphan));
-        TEST_ASSERT(read_text_file(orphan_metadata) == "unmapped metadata");
+        TEST_ASSERT_EQ((read_text_file(orphan_metadata)), ("unmapped metadata"));
         test_fs::remove_all(orphan_metadata);
 
         std::atomic<unsigned> created{0U}, collisions{0U};
@@ -765,10 +777,10 @@ void test_transcript_create_new_rejects_occupied_names_without_touching_output()
         TEST_ASSERT(!store.create_session(broker, "racing", &opened, &error, &exists));
         TEST_ASSERT(exists);
         TEST_ASSERT(store.open_session(broker, "sess_0123456789abcdef", &opened, &error));
-        TEST_ASSERT(opened.total_bytes == 4U);
+        TEST_ASSERT_EQ((opened.total_bytes), (4U));
         for (const std::string id : {"x", "session-x"}) {
             TEST_ASSERT(store.open_session(broker, id, &opened, &error));
-            TEST_ASSERT(read_text_file(test_fs::path(opened.path)) == id);
+            TEST_ASSERT_EQ((read_text_file(test_fs::path(opened.path))), (id));
         }
     }
     test_fs::remove_all(root);
@@ -808,11 +820,11 @@ void test_transcript_old_paths_migrate_and_resume_a_partial_rename() {
     {
         TranscriptStore store(config);
         TEST_ASSERT(!test_fs::exists(legacy));
-        TEST_ASSERT(store.retained_bytes_for_broker("test-broker") == 8U);
+        TEST_ASSERT_EQ((store.retained_bytes_for_broker("test-broker")), (8U));
         for (const std::string id : {"kept", "partial"}) {
             TranscriptOpenResult opened;
             TEST_ASSERT(store.open_session("test-broker", id, &opened, &error));
-            TEST_ASSERT(opened.path == (current / (id + ".log")).string());
+            TEST_ASSERT_EQ((opened.path), ((current / (id + ".log")).string()));
             TEST_ASSERT(
                 opened.total_bytes == 4U && read_text_file(test_fs::path(opened.path)) == "data"
             );
@@ -828,11 +840,11 @@ void test_transcript_create_conflict_is_a_stream_error_and_resume_remains_usable
     fixture.open(3U, "collision");
     fixture.open(5U, "collision", false);
     const auto rejected = fixture.reply(5U);
-    TEST_ASSERT(rejected.kind == MessageKind::Error);
+    TEST_ASSERT_EQ((rejected.kind), (MessageKind::Error));
     const auto error = test_wire_fixture::json(rejected.kind, rejected.body);
     TEST_ASSERT(error["code"] == "transcript_exists" && error["kind"] == "conflict");
     fixture.append(3U, 0U, "kept");
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
     fixture.open(7U, "collision", true, "resume");
 }
 
@@ -840,7 +852,7 @@ void test_transcript_open_sink_continues_after_retention_and_reports_retained_ba
     TranscriptHarness fixture(8U, 1U);
     fixture.open(3U, "retained");
     fixture.append(3U, 0U, "old!");
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
     platform::sleep_ms(1050U);
     fixture.open(5U, "replacement");
     const auto owner = fixture.root / "@7472616e7363726970742d6f776e6572";
@@ -848,10 +860,10 @@ void test_transcript_open_sink_continues_after_retention_and_reports_retained_ba
 
     fixture.append(3U, 4U, "next");
     const auto ack = fixture.reply(3U);
-    TEST_ASSERT(ack.kind == MessageKind::TranscriptAck);
+    TEST_ASSERT_EQ((ack.kind), (MessageKind::TranscriptAck));
     const auto value = test_wire_fixture::json(ack.kind, ack.body);
     TEST_ASSERT(value["through_offset"] == 8U && value["earliest_offset"] == 4U);
-    TEST_ASSERT(read_text_file(owner / "retained.log") == "next");
+    TEST_ASSERT_EQ((read_text_file(owner / "retained.log")), ("next"));
     fixture.feed(
         3U,
         request_frame(
@@ -860,10 +872,10 @@ void test_transcript_open_sink_continues_after_retention_and_reports_retained_ba
         )
     );
     const auto read = fixture.reply(3U);
-    TEST_ASSERT(read.kind == MessageKind::TranscriptReadResult);
+    TEST_ASSERT_EQ((read.kind), (MessageKind::TranscriptReadResult));
     const auto range = test_wire_fixture::json(read.kind, read.body);
     TEST_ASSERT(range["earliest_offset"] == 4U && range["from_offset"] == 4U);
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::RawData);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::RawData));
     fixture.feed(
         3U,
         request_frame(
@@ -872,14 +884,15 @@ void test_transcript_open_sink_continues_after_retention_and_reports_retained_ba
         )
     );
     const auto sealed = fixture.reply(3U);
-    TEST_ASSERT(sealed.kind == MessageKind::TranscriptSealed);
-    TEST_ASSERT(test_wire_fixture::json(sealed.kind, sealed.body)["earliest_offset"] == 4U);
+    TEST_ASSERT_EQ((sealed.kind), (MessageKind::TranscriptSealed));
+    TEST_ASSERT_EQ((test_wire_fixture::json(sealed.kind, sealed.body)["earliest_offset"]), (4U));
 
     fixture.open(7U, "unavailable", false, "resume");
     const auto missing = fixture.reply(7U);
-    TEST_ASSERT(missing.kind == MessageKind::Error);
-    TEST_ASSERT(
-        test_wire_fixture::json(missing.kind, missing.body)["code"] == "transcript_not_found"
+    TEST_ASSERT_EQ((missing.kind), (MessageKind::Error));
+    TEST_ASSERT_EQ(
+        (test_wire_fixture::json(missing.kind, missing.body)["code"]),
+        ("transcript_not_found")
     );
     TEST_ASSERT(!test_fs::exists(owner / "unavailable.log"));
 }
@@ -890,9 +903,9 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
     fixture.open(3U, "expired-read");
     fixture.open(5U, "expired-seal");
     fixture.append(3U, 0U, "old!");
-    TEST_ASSERT(fixture.reply(3U).kind == MessageKind::TranscriptAck);
+    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
     fixture.append(5U, 0U, "old!");
-    TEST_ASSERT(fixture.reply(5U).kind == MessageKind::TranscriptAck);
+    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
     platform::sleep_ms(1050U);
     std::string failure;
     TEST_ASSERT(fixture.store->maintain(&failure));
@@ -905,7 +918,7 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
         )
     );
     const auto missing = fixture.reply(3U);
-    TEST_ASSERT(missing.kind == MessageKind::Error);
+    TEST_ASSERT_EQ((missing.kind), (MessageKind::Error));
     const auto missing_error = test_wire_fixture::json(missing.kind, missing.body);
     TEST_ASSERT(
         missing_error["code"] == "transcript_not_found" && missing_error["kind"] == "not_found"
@@ -922,8 +935,8 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
         )
     );
     const auto sealed = fixture.reply(5U);
-    TEST_ASSERT(sealed.kind == MessageKind::TranscriptSealed);
-    TEST_ASSERT(test_wire_fixture::json(sealed.kind, sealed.body)["earliest_offset"] == 4U);
+    TEST_ASSERT_EQ((sealed.kind), (MessageKind::TranscriptSealed));
+    TEST_ASSERT_EQ((test_wire_fixture::json(sealed.kind, sealed.body)["earliest_offset"]), (4U));
     TEST_ASSERT(read_text_file(owner / "expired-seal.log").empty());
 
     // Both physical half-pairs remain corruption, including an unknown name
@@ -936,13 +949,14 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
          }) {
         fixture.open(request.first, request.second, false, "resume");
         const auto damaged = fixture.reply(request.first);
-        TEST_ASSERT(damaged.kind == MessageKind::Error);
-        TEST_ASSERT(
-            test_wire_fixture::json(damaged.kind, damaged.body)["code"] == "internal_error"
+        TEST_ASSERT_EQ((damaged.kind), (MessageKind::Error));
+        TEST_ASSERT_EQ(
+            (test_wire_fixture::json(damaged.kind, damaged.body)["code"]),
+            ("internal_error")
         );
     }
-    TEST_ASSERT(read_text_file(owner / "payload-only.log") == "keep");
-    TEST_ASSERT(read_text_file(owner / "metadata-only.tlv") == "keep metadata");
+    TEST_ASSERT_EQ((read_text_file(owner / "payload-only.log")), ("keep"));
+    TEST_ASSERT_EQ((read_text_file(owner / "metadata-only.tlv")), ("keep metadata"));
 }
 
 void test_transcript_ttl_and_no_ttl_retention_survive_restart() {
@@ -960,7 +974,7 @@ void test_transcript_ttl_and_no_ttl_retention_survive_restart() {
         TEST_ASSERT(store.append("broker", "session", 0U, "old!", &error));
         const auto checkpoint = read_text_file(owner / "session.tlv");
         TEST_ASSERT(store.open_session("broker", "session", &opened, &error));
-        TEST_ASSERT(read_text_file(owner / "session.tlv") == checkpoint);
+        TEST_ASSERT_EQ((read_text_file(owner / "session.tlv")), (checkpoint));
     }
     config.ttl_seconds = 0U;
     {
@@ -984,10 +998,10 @@ void test_transcript_ttl_and_no_ttl_retention_survive_restart() {
         TEST_ASSERT(store.continue_session("broker", "session", 4U, &opened, &error));
         TEST_ASSERT(opened.earliest_offset == 4U && opened.total_bytes == 4U);
         TEST_ASSERT(store.append("broker", "session", 4U, "next", &error));
-        TEST_ASSERT(read_text_file(path) == "next");
+        TEST_ASSERT_EQ((read_text_file(path)), ("next"));
         test_fs::write_file_bytes(owner / "partial.log", "unmapped");
         TEST_ASSERT(!store.continue_session("broker", "partial", 8U, &opened, &error));
-        TEST_ASSERT(read_text_file(owner / "partial.log") == "unmapped");
+        TEST_ASSERT_EQ((read_text_file(owner / "partial.log")), ("unmapped"));
     }
     test_fs::remove_all(root);
 }

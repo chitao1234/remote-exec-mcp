@@ -141,10 +141,10 @@ inline void test_startup() {
         TerminateProcess(process.get(), 97U);
         WaitForSingleObject(process.get(), 3000U);
     }
-    TEST_ASSERT(waited == WAIT_OBJECT_0);
+    TEST_ASSERT_EQ((waited), (WAIT_OBJECT_0));
     DWORD code = 0U;
     TEST_ASSERT(GetExitCodeProcess(process.get(), &code));
-    TEST_ASSERT(code == 0U);
+    TEST_ASSERT_EQ((code), (0U));
     // COMMAND.COM's own exit status is not a reliable suite result.
     std::puts("error-mode startup, output and crash checks passed");
 }

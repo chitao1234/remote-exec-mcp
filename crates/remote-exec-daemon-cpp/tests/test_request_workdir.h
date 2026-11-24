@@ -55,7 +55,10 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     read.max_bytes = 1024U;
     auto stream = send_request(client, fd, MessageKind::FileReadRequest, read);
     const auto text = read_reply(client, fd, stream, MessageKind::RawData);
-    TEST_ASSERT(std::string(text.begin(), text.end()).find("allowed-marker") != std::string::npos);
+    TEST_ASSERT_NE(
+        (std::string(text.begin(), text.end()).find("allowed-marker")),
+        (std::string::npos)
+    );
     const auto complete = decode_tlv<remote_exec::wire::FileReadComplete>(
         read_reply(client, fd, stream, MessageKind::FileReadComplete)
     );
@@ -71,7 +74,7 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
         read_reply(client, fd, stream, MessageKind::FileWriteResponse)
     );
     TEST_ASSERT(write.created);
-    TEST_ASSERT(test_fs::read_file_bytes(root / "allowed" / "new.txt") == "before\n");
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(root / "allowed" / "new.txt")), ("before\n"));
 
     TEST_ASSERT(client.open_stream(&stream));
     send_file_write(client, fd, stream, test_fs::name_string("blocked/new.txt"), "denied\n", 1024U);
@@ -87,8 +90,8 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     const auto edited = decode_tlv<remote_exec::wire::FileEditResponse>(
         read_reply(client, fd, stream, MessageKind::FileEditResponse)
     );
-    TEST_ASSERT(edited.replacements == 1U);
-    TEST_ASSERT(test_fs::read_file_bytes(root / "allowed" / "new.txt") == "after\n");
+    TEST_ASSERT_EQ((edited.replacements), (1U));
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(root / "allowed" / "new.txt")), ("after\n"));
 
     const auto edit_target = root / "allowed" / "new.txt";
     const std::string original = "first\r\nsecond\r\nsecond\r\n";
@@ -97,18 +100,21 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     edit.old_string = "missing";
     stream = send_request(client, fd, MessageKind::FileEditRequest, edit);
     expect_error(client, fd, stream, "file_old_string_not_found");
-    TEST_ASSERT(test_fs::read_file_bytes(edit_target) == original);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(edit_target)), (original));
 
     edit.old_string = "second";
     stream = send_request(client, fd, MessageKind::FileEditRequest, edit);
     expect_error(client, fd, stream, "file_old_string_ambiguous");
-    TEST_ASSERT(test_fs::read_file_bytes(edit_target) == original);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(edit_target)), (original));
 
     edit.path = test_fs::name_string("blocked/marker.txt");
     edit.old_string = "blocked-marker";
     stream = send_request(client, fd, MessageKind::FileEditRequest, edit);
     expect_error(client, fd, stream, "sandbox_denied");
-    TEST_ASSERT(test_fs::read_file_bytes(root / "blocked" / "marker.txt") == "blocked-marker\n");
+    TEST_ASSERT_EQ(
+        (test_fs::read_file_bytes(root / "blocked" / "marker.txt")),
+        ("blocked-marker\n")
+    );
 }
 
 inline void exercise_patch_and_image(Connection& client, SOCKET fd, const test_fs::path& root) {
@@ -121,8 +127,8 @@ inline void exercise_patch_and_image(Connection& client, SOCKET fd, const test_f
     const auto applied = decode_tlv<remote_exec::wire::PatchApplyResponse>(
         read_reply(client, fd, stream, MessageKind::PatchApplyResponse)
     );
-    TEST_ASSERT(applied.updated_paths.size() == 1U);
-    TEST_ASSERT(test_fs::read_file_bytes(root / "allowed" / "patch.txt") == "patched\n");
+    TEST_ASSERT_EQ((applied.updated_paths.size()), (1U));
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(root / "allowed" / "patch.txt")), ("patched\n"));
     TEST_ASSERT(!test_fs::exists(root / "patch.txt"));
 
     patch.workdir.value = test_fs::name_string("blocked");
@@ -138,11 +144,11 @@ inline void exercise_patch_and_image(Connection& client, SOCKET fd, const test_f
     image.workdir.has = true;
     image.workdir.value = test_fs::name_string("allowed");
     stream = send_request(client, fd, MessageKind::ImageReadRequest, image);
-    TEST_ASSERT(read_reply(client, fd, stream, MessageKind::RawData) == png);
+    TEST_ASSERT_EQ((read_reply(client, fd, stream, MessageKind::RawData)), (png));
     const auto result = decode_tlv<remote_exec::wire::ImageReadComplete>(
         read_reply(client, fd, stream, MessageKind::ImageReadComplete)
     );
-    TEST_ASSERT(result.mime_type == "image/png");
+    TEST_ASSERT_EQ((result.mime_type), ("image/png"));
 
     image.path = test_fs::name_string("../blocked/image.png");
     stream = send_request(client, fd, MessageKind::ImageReadRequest, image);
@@ -178,11 +184,11 @@ inline void exercise_exec_options(Connection& client, SOCKET fd) {
         expect_error(client, fd, stream, "invalid_pty_size");
     }
     const auto output = collect_exec(client, fd, opened.daemon_session_id);
-    TEST_ASSERT(output.exit_code == 0);
+    TEST_ASSERT_EQ((output.exit_code), (0));
 #ifdef _WIN32
-    TEST_ASSERT(output.output.find("allowed-marker") != std::string::npos);
+    TEST_ASSERT_NE((output.output.find("allowed-marker")), (std::string::npos));
 #else
-    TEST_ASSERT(output.output == "/bin/./sh:allowed-marker\n");
+    TEST_ASSERT_EQ((output.output), ("/bin/./sh:allowed-marker\n"));
 #endif
 
     const auto expect_start_error = [&](const char* code) {

@@ -73,7 +73,7 @@ public:
                 existed_ = true;
             }
         }
-        TEST_ASSERT(SetEnvironmentVariableA(name, value) != FALSE);
+        TEST_ASSERT_NE((SetEnvironmentVariableA(name, value)), (FALSE));
     }
 
     ~ScopedProcessEnvironment() {
@@ -102,16 +102,16 @@ inline void test_windows_exec_application_selection() {
     TEST_ASSERT(!needs_explicit_exec_application(0x80003203U));
 
     const auto full = remote_exec_win32::explicit_exec_application("cmd.exe");
-    TEST_ASSERT(full == remote_exec_win32::explicit_exec_application("cmd"));
-    TEST_ASSERT(
-        full
-        == remote_exec_win32::explicit_exec_application(
+    TEST_ASSERT_EQ((full), (remote_exec_win32::explicit_exec_application("cmd")));
+    TEST_ASSERT_EQ(
+        (full),
+        (remote_exec_win32::explicit_exec_application(
             remote_exec_win32::utf8_from_native(full, "test shell")
-        )
+        ))
     );
     const auto relative = remote_exec_win32::explicit_exec_application(".\\shell space\\cmd");
     const auto relative_text = remote_exec_win32::utf8_from_native(relative, "test shell");
-    TEST_ASSERT(relative_text.find("shell space\\cmd.exe") != std::string::npos);
+    TEST_ASSERT_NE((relative_text.find("shell space\\cmd.exe")), (std::string::npos));
     TEST_ASSERT(relative_text.size() > std::string(".\\shell space\\cmd.exe").size());
     bool failed = false;
     try {
@@ -161,8 +161,8 @@ inline void test_windows_external_process_output_for_shell(
     output += process->flush_carry(&carry);
     int code = 0, signal = 0;
     process->wait_for_exit(&code, &signal);
-    TEST_ASSERT(code == 17);
-    TEST_ASSERT(signal == 0);
+    TEST_ASSERT_EQ((code), (17));
+    TEST_ASSERT_EQ((signal), (0));
     if (redirected) {
         TEST_ASSERT(output.empty());
         output = test_fs::read_file_bytes(root / "stdout.txt");
@@ -178,8 +178,8 @@ inline void test_windows_external_process_output_for_shell(
     };
     for (const auto marker : markers) {
         const auto first = output.find(marker);
-        TEST_ASSERT(first != std::string::npos);
-        TEST_ASSERT(output.find(marker, first + 1U) == std::string::npos);
+        TEST_ASSERT_NE((first), (std::string::npos));
+        TEST_ASSERT_EQ((output.find(marker, first + 1U)), (std::string::npos));
     }
 }
 

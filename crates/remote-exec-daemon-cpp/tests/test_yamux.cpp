@@ -74,17 +74,20 @@ void establish_stream(Connection& client, Connection& server, std::uint32_t* str
     TEST_ASSERT(client.open_stream(stream_id));
     pump(client, server);
     const std::vector<Event> opened = server.take_events();
-    TEST_ASSERT(opened.size() == 1U);
-    TEST_ASSERT(opened[0].type == EventType::StreamOpened);
-    TEST_ASSERT(opened[0].stream_id == *stream_id);
+    TEST_ASSERT_EQ((opened.size()), (1U));
+    TEST_ASSERT_EQ((opened[0].type), (EventType::StreamOpened));
+    TEST_ASSERT_EQ((opened[0].stream_id), (*stream_id));
 
     const std::vector<std::uint8_t> ack = server.take_output();
-    TEST_ASSERT(ack.size() == YAMUX_HEADER_LEN);
+    TEST_ASSERT_EQ((ack.size()), (YAMUX_HEADER_LEN));
     FrameHeader ack_header;
-    TEST_ASSERT(decode_frame_header(ack.data(), ack.size(), &ack_header) == HeaderDecodeResult::Ok);
-    TEST_ASSERT(ack_header.type == FrameType::WindowUpdate);
+    TEST_ASSERT_EQ(
+        (decode_frame_header(ack.data(), ack.size(), &ack_header)),
+        (HeaderDecodeResult::Ok)
+    );
+    TEST_ASSERT_EQ((ack_header.type), (FrameType::WindowUpdate));
     TEST_ASSERT(has_frame_flag(ack_header.flags, FrameFlag::Ack));
-    TEST_ASSERT(ack_header.stream_id == *stream_id);
+    TEST_ASSERT_EQ((ack_header.stream_id), (*stream_id));
     client.on_input(ack.data(), ack.size());
     TEST_ASSERT(client.take_events().empty());
 }
@@ -98,22 +101,23 @@ void test_header_round_trip() {
     data.length = 0x00001234U;
 
     const std::vector<std::uint8_t> encoded = encode_frame_header(data);
-    TEST_ASSERT(encoded.size() == YAMUX_HEADER_LEN);
+    TEST_ASSERT_EQ((encoded.size()), (YAMUX_HEADER_LEN));
     const std::uint8_t expected[] =
         {0x00U, 0x00U, 0x00U, 0x0fU, 0x01U, 0x02U, 0x03U, 0x04U, 0x00U, 0x00U, 0x12U, 0x34U};
     for (std::size_t i = 0; i < YAMUX_HEADER_LEN; ++i) {
-        TEST_ASSERT(encoded[i] == expected[i]);
+        TEST_ASSERT_EQ((encoded[i]), (expected[i]));
     }
 
     FrameHeader decoded;
-    TEST_ASSERT(
-        decode_frame_header(encoded.data(), encoded.size(), &decoded) == HeaderDecodeResult::Ok
+    TEST_ASSERT_EQ(
+        (decode_frame_header(encoded.data(), encoded.size(), &decoded)),
+        (HeaderDecodeResult::Ok)
     );
-    TEST_ASSERT(decoded.version == YAMUX_VERSION);
-    TEST_ASSERT(decoded.type == FrameType::Data);
-    TEST_ASSERT(decoded.flags == data.flags);
-    TEST_ASSERT(decoded.stream_id == data.stream_id);
-    TEST_ASSERT(decoded.length == data.length);
+    TEST_ASSERT_EQ((decoded.version), (YAMUX_VERSION));
+    TEST_ASSERT_EQ((decoded.type), (FrameType::Data));
+    TEST_ASSERT_EQ((decoded.flags), (data.flags));
+    TEST_ASSERT_EQ((decoded.stream_id), (data.stream_id));
+    TEST_ASSERT_EQ((decoded.length), (data.length));
 
     FrameHeader update;
     update.type = FrameType::WindowUpdate;
@@ -124,61 +128,63 @@ void test_header_round_trip() {
     const std::uint8_t expected_update[] =
         {0x00U, 0x01U, 0x00U, 0x02U, 0x89U, 0xabU, 0xcdU, 0xefU, 0x05U, 0x06U, 0x07U, 0x08U};
     for (std::size_t i = 0; i < YAMUX_HEADER_LEN; ++i) {
-        TEST_ASSERT(update_bytes[i] == expected_update[i]);
+        TEST_ASSERT_EQ((update_bytes[i]), (expected_update[i]));
     }
-    TEST_ASSERT(
-        decode_frame_header(update_bytes.data(), update_bytes.size(), &decoded)
-        == HeaderDecodeResult::Ok
+    TEST_ASSERT_EQ(
+        (decode_frame_header(update_bytes.data(), update_bytes.size(), &decoded)),
+        (HeaderDecodeResult::Ok)
     );
-    TEST_ASSERT(decoded.type == FrameType::WindowUpdate);
-    TEST_ASSERT(decoded.stream_id == update.stream_id);
-    TEST_ASSERT(decoded.length == update.length);
+    TEST_ASSERT_EQ((decoded.type), (FrameType::WindowUpdate));
+    TEST_ASSERT_EQ((decoded.stream_id), (update.stream_id));
+    TEST_ASSERT_EQ((decoded.length), (update.length));
 }
 
 void test_header_rejects() {
     FrameHeader decoded;
     const std::vector<std::uint8_t> header = make_header(0U, 0U, 0U, 1U, 0U);
 
-    TEST_ASSERT(
-        decode_frame_header(header.data(), header.size() - 1U, &decoded)
-        == HeaderDecodeResult::Truncated
+    TEST_ASSERT_EQ(
+        (decode_frame_header(header.data(), header.size() - 1U, &decoded)),
+        (HeaderDecodeResult::Truncated)
     );
-    TEST_ASSERT(decode_frame_header(nullptr, 0U, &decoded) == HeaderDecodeResult::Truncated);
-    TEST_ASSERT(
-        decode_frame_header(header.data(), header.size(), nullptr) == HeaderDecodeResult::Truncated
+    TEST_ASSERT_EQ((decode_frame_header(nullptr, 0U, &decoded)), (HeaderDecodeResult::Truncated));
+    TEST_ASSERT_EQ(
+        (decode_frame_header(header.data(), header.size(), nullptr)),
+        (HeaderDecodeResult::Truncated)
     );
 
     const std::vector<std::uint8_t> bad_version = make_header(1U, 0U, 0U, 1U, 0U);
-    TEST_ASSERT(
-        decode_frame_header(bad_version.data(), bad_version.size(), &decoded)
-        == HeaderDecodeResult::BadVersion
+    TEST_ASSERT_EQ(
+        (decode_frame_header(bad_version.data(), bad_version.size(), &decoded)),
+        (HeaderDecodeResult::BadVersion)
     );
 
     const std::vector<std::uint8_t> bad_type = make_header(0U, 4U, 0U, 1U, 0U);
-    TEST_ASSERT(
-        decode_frame_header(bad_type.data(), bad_type.size(), &decoded)
-        == HeaderDecodeResult::BadType
+    TEST_ASSERT_EQ(
+        (decode_frame_header(bad_type.data(), bad_type.size(), &decoded)),
+        (HeaderDecodeResult::BadType)
     );
 
     const std::vector<std::uint8_t> oversized =
         make_header(0U, 0U, 0U, 1U, YAMUX_MAX_FRAME_DATA + 1U);
-    TEST_ASSERT(
-        decode_frame_header(oversized.data(), oversized.size(), &decoded)
-        == HeaderDecodeResult::DataTooLarge
+    TEST_ASSERT_EQ(
+        (decode_frame_header(oversized.data(), oversized.size(), &decoded)),
+        (HeaderDecodeResult::DataTooLarge)
     );
 
     const std::vector<std::uint8_t> max_data = make_header(0U, 0U, 0U, 1U, YAMUX_MAX_FRAME_DATA);
-    TEST_ASSERT(
-        decode_frame_header(max_data.data(), max_data.size(), &decoded) == HeaderDecodeResult::Ok
+    TEST_ASSERT_EQ(
+        (decode_frame_header(max_data.data(), max_data.size(), &decoded)),
+        (HeaderDecodeResult::Ok)
     );
 
     const std::vector<std::uint8_t> large_update =
         make_header(0U, 1U, 0U, 1U, YAMUX_MAX_FRAME_DATA + 1U);
-    TEST_ASSERT(
-        decode_frame_header(large_update.data(), large_update.size(), &decoded)
-        == HeaderDecodeResult::Ok
+    TEST_ASSERT_EQ(
+        (decode_frame_header(large_update.data(), large_update.size(), &decoded)),
+        (HeaderDecodeResult::Ok)
     );
-    TEST_ASSERT(decoded.length == YAMUX_MAX_FRAME_DATA + 1U);
+    TEST_ASSERT_EQ((decoded.length), (YAMUX_MAX_FRAME_DATA + 1U));
 }
 
 void test_handshake_and_bidirectional_data() {
@@ -187,7 +193,7 @@ void test_handshake_and_bidirectional_data() {
 
     std::uint32_t stream_id = 0U;
     establish_stream(client, server, &stream_id);
-    TEST_ASSERT((stream_id & 1U) != 0U);
+    TEST_ASSERT_NE(((stream_id & 1U)), (0U));
 
     const std::string request = "hello yamux";
     TEST_ASSERT(client.write_stream(
@@ -197,11 +203,11 @@ void test_handshake_and_bidirectional_data() {
     ));
     pump(client, server);
     std::vector<Event> events = server.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::StreamData);
-    TEST_ASSERT(events[0].stream_id == stream_id);
-    TEST_ASSERT(events[0].data.flatten() == string_bytes(request));
-    TEST_ASSERT(server.recv_window(stream_id) == YAMUX_INITIAL_WINDOW - request.size());
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamData));
+    TEST_ASSERT_EQ((events[0].stream_id), (stream_id));
+    TEST_ASSERT_EQ((events[0].data.flatten()), (string_bytes(request)));
+    TEST_ASSERT_EQ((server.recv_window(stream_id)), (YAMUX_INITIAL_WINDOW - request.size()));
     TEST_ASSERT(server.consume_stream(stream_id, request.size()));
 
     const std::string response = "world";
@@ -212,9 +218,9 @@ void test_handshake_and_bidirectional_data() {
     ));
     pump(server, client);
     events = client.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::StreamData);
-    TEST_ASSERT(events[0].data.flatten() == string_bytes(response));
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamData));
+    TEST_ASSERT_EQ((events[0].data.flatten()), (string_bytes(response)));
     TEST_ASSERT(client.consume_stream(stream_id, response.size()));
 
     const std::vector<std::uint8_t> bulk(YAMUX_INITIAL_WINDOW / 2U, 'x');
@@ -223,48 +229,49 @@ void test_handshake_and_bidirectional_data() {
     events = server.take_events();
     std::size_t received = 0U;
     for (std::size_t i = 0; i < events.size(); ++i) {
-        TEST_ASSERT(events[i].type == EventType::StreamData);
-        TEST_ASSERT(events[i].stream_id == stream_id);
+        TEST_ASSERT_EQ((events[i].type), (EventType::StreamData));
+        TEST_ASSERT_EQ((events[i].stream_id), (stream_id));
         received += events[i].data.size();
     }
-    TEST_ASSERT(received == bulk.size());
-    TEST_ASSERT(
-        server.recv_window(stream_id) == YAMUX_INITIAL_WINDOW - request.size() - bulk.size()
+    TEST_ASSERT_EQ((received), (bulk.size()));
+    TEST_ASSERT_EQ(
+        (server.recv_window(stream_id)),
+        (YAMUX_INITIAL_WINDOW - request.size() - bulk.size())
     );
     TEST_ASSERT(server.consume_stream(stream_id, received));
 
     const std::vector<std::uint8_t> window_update = server.take_output();
-    TEST_ASSERT(window_update.size() == YAMUX_HEADER_LEN);
+    TEST_ASSERT_EQ((window_update.size()), (YAMUX_HEADER_LEN));
     FrameHeader update_header;
-    TEST_ASSERT(
-        decode_frame_header(window_update.data(), window_update.size(), &update_header)
-        == HeaderDecodeResult::Ok
+    TEST_ASSERT_EQ(
+        (decode_frame_header(window_update.data(), window_update.size(), &update_header)),
+        (HeaderDecodeResult::Ok)
     );
-    TEST_ASSERT(update_header.type == FrameType::WindowUpdate);
-    TEST_ASSERT(update_header.stream_id == stream_id);
-    TEST_ASSERT(update_header.length == request.size() + bulk.size());
+    TEST_ASSERT_EQ((update_header.type), (FrameType::WindowUpdate));
+    TEST_ASSERT_EQ((update_header.stream_id), (stream_id));
+    TEST_ASSERT_EQ((update_header.length), (request.size() + bulk.size()));
     client.on_input(window_update.data(), window_update.size());
 
     events = client.take_events();
-    TEST_ASSERT(find_event(events, EventType::StreamWritable, stream_id) == nullptr);
-    TEST_ASSERT(client.send_window(stream_id) == YAMUX_INITIAL_WINDOW);
+    TEST_ASSERT_EQ((find_event(events, EventType::StreamWritable, stream_id)), (nullptr));
+    TEST_ASSERT_EQ((client.send_window(stream_id)), (YAMUX_INITIAL_WINDOW));
 
     TEST_ASSERT(client.finish_stream(stream_id));
     pump(client, server);
     events = server.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::StreamClosed);
-    TEST_ASSERT(events[0].stream_id == stream_id);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamClosed));
+    TEST_ASSERT_EQ((events[0].stream_id), (stream_id));
 
     TEST_ASSERT(server.finish_stream(stream_id));
     pump(server, client);
     events = client.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::StreamClosed);
-    TEST_ASSERT(events[0].stream_id == stream_id);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamClosed));
+    TEST_ASSERT_EQ((events[0].stream_id), (stream_id));
 
-    TEST_ASSERT(client.stream_count() == 0U);
-    TEST_ASSERT(server.stream_count() == 0U);
+    TEST_ASSERT_EQ((client.stream_count()), (0U));
+    TEST_ASSERT_EQ((server.stream_count()), (0U));
 }
 
 void test_send_window_exhaustion() {
@@ -273,33 +280,33 @@ void test_send_window_exhaustion() {
 
     std::uint32_t stream_id = 0U;
     establish_stream(client, server, &stream_id);
-    TEST_ASSERT(client.send_window(stream_id) == YAMUX_INITIAL_WINDOW);
+    TEST_ASSERT_EQ((client.send_window(stream_id)), (YAMUX_INITIAL_WINDOW));
 
     const std::vector<std::uint8_t> chunk(YAMUX_MAX_FRAME_DATA, 'a');
     const std::uint32_t frames = YAMUX_INITIAL_WINDOW / YAMUX_MAX_FRAME_DATA;
     for (std::uint32_t i = 0U; i < frames; ++i) {
         TEST_ASSERT(client.write_stream(stream_id, chunk.data(), chunk.size()));
     }
-    TEST_ASSERT(client.send_window(stream_id) == 0U);
+    TEST_ASSERT_EQ((client.send_window(stream_id)), (0U));
     TEST_ASSERT(!client.write_stream(stream_id, chunk.data(), chunk.size()));
-    TEST_ASSERT(client.send_window(stream_id) == 0U);
+    TEST_ASSERT_EQ((client.send_window(stream_id)), (0U));
 
     pump(client, server);
     std::vector<Event> events = server.take_events();
     std::size_t received = 0U;
     for (std::size_t i = 0; i < events.size(); ++i) {
-        TEST_ASSERT(events[i].type == EventType::StreamData);
+        TEST_ASSERT_EQ((events[i].type), (EventType::StreamData));
         received += events[i].data.size();
     }
-    TEST_ASSERT(received == YAMUX_INITIAL_WINDOW);
-    TEST_ASSERT(server.recv_window(stream_id) == 0U);
+    TEST_ASSERT_EQ((received), (YAMUX_INITIAL_WINDOW));
+    TEST_ASSERT_EQ((server.recv_window(stream_id)), (0U));
     TEST_ASSERT(server.consume_stream(stream_id, received));
-    TEST_ASSERT(server.recv_window(stream_id) == YAMUX_INITIAL_WINDOW);
+    TEST_ASSERT_EQ((server.recv_window(stream_id)), (YAMUX_INITIAL_WINDOW));
 
     pump(server, client);
     events = client.take_events();
-    TEST_ASSERT(find_event(events, EventType::StreamWritable, stream_id) != nullptr);
-    TEST_ASSERT(client.send_window(stream_id) == YAMUX_INITIAL_WINDOW);
+    TEST_ASSERT_NE((find_event(events, EventType::StreamWritable, stream_id)), (nullptr));
+    TEST_ASSERT_EQ((client.send_window(stream_id)), (YAMUX_INITIAL_WINDOW));
     TEST_ASSERT(client.write_stream(stream_id, chunk.data(), chunk.size()));
 }
 
@@ -311,12 +318,12 @@ void test_reset() {
     establish_stream(client, server, &stream_id);
 
     TEST_ASSERT(client.reset_stream(stream_id));
-    TEST_ASSERT(client.stream_count() == 0U);
+    TEST_ASSERT_EQ((client.stream_count()), (0U));
     pump(client, server);
     std::vector<Event> events = server.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::StreamReset);
-    TEST_ASSERT(events[0].stream_id == stream_id);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamReset));
+    TEST_ASSERT_EQ((events[0].stream_id), (stream_id));
     TEST_ASSERT(!client.write_stream(stream_id, nullptr, 0U));
     TEST_ASSERT(!client.reset_stream(stream_id));
 
@@ -324,17 +331,17 @@ void test_reset() {
     TEST_ASSERT(server.open_stream(&server_stream_id));
     pump(server, client);
     events = client.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::StreamOpened);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamOpened));
     pump(client, server);
     TEST_ASSERT(server.take_events().empty());
 
     TEST_ASSERT(server.reset_stream(server_stream_id));
     pump(server, client);
     events = client.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::StreamReset);
-    TEST_ASSERT(events[0].stream_id == server_stream_id);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamReset));
+    TEST_ASSERT_EQ((events[0].stream_id), (server_stream_id));
 }
 
 void test_ping_pong() {
@@ -344,29 +351,29 @@ void test_ping_pong() {
     TEST_ASSERT(client.ping(0x01020304U));
     pump(client, server);
     std::vector<Event> events = server.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Ping);
-    TEST_ASSERT(events[0].ping_value == 0x01020304U);
-    TEST_ASSERT(events[0].stream_id == 0U);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::Ping));
+    TEST_ASSERT_EQ((events[0].ping_value), (0x01020304U));
+    TEST_ASSERT_EQ((events[0].stream_id), (0U));
 
     pump(server, client);
     events = client.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::PingAck);
-    TEST_ASSERT(events[0].ping_value == 0x01020304U);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::PingAck));
+    TEST_ASSERT_EQ((events[0].ping_value), (0x01020304U));
 
     TEST_ASSERT(server.ping(0xffffffffU));
     pump(server, client);
     events = client.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Ping);
-    TEST_ASSERT(events[0].ping_value == 0xffffffffU);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::Ping));
+    TEST_ASSERT_EQ((events[0].ping_value), (0xffffffffU));
 
     pump(client, server);
     events = server.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::PingAck);
-    TEST_ASSERT(events[0].ping_value == 0xffffffffU);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::PingAck));
+    TEST_ASSERT_EQ((events[0].ping_value), (0xffffffffU));
 }
 
 void test_stream_id_parity() {
@@ -377,39 +384,39 @@ void test_stream_id_parity() {
     std::uint32_t second_client = 0U;
     TEST_ASSERT(client.open_stream(&first_client));
     TEST_ASSERT(client.open_stream(&second_client));
-    TEST_ASSERT(first_client == 1U);
-    TEST_ASSERT(second_client == 3U);
+    TEST_ASSERT_EQ((first_client), (1U));
+    TEST_ASSERT_EQ((second_client), (3U));
 
     std::uint32_t first_server = 0U;
     std::uint32_t second_server = 0U;
     TEST_ASSERT(server.open_stream(&first_server));
     TEST_ASSERT(server.open_stream(&second_server));
-    TEST_ASSERT(first_server == 2U);
-    TEST_ASSERT(second_server == 4U);
+    TEST_ASSERT_EQ((first_server), (2U));
+    TEST_ASSERT_EQ((second_server), (4U));
 
     pump(server, client);
     std::vector<Event> events = client.take_events();
-    TEST_ASSERT(find_event(events, EventType::StreamOpened, first_server) != nullptr);
-    TEST_ASSERT(find_event(events, EventType::StreamOpened, second_server) != nullptr);
+    TEST_ASSERT_NE((find_event(events, EventType::StreamOpened, first_server)), (nullptr));
+    TEST_ASSERT_NE((find_event(events, EventType::StreamOpened, second_server)), (nullptr));
 
     pump(client, server);
     events = server.take_events();
-    TEST_ASSERT(find_event(events, EventType::StreamOpened, first_client) != nullptr);
-    TEST_ASSERT(find_event(events, EventType::StreamOpened, second_client) != nullptr);
+    TEST_ASSERT_NE((find_event(events, EventType::StreamOpened, first_client)), (nullptr));
+    TEST_ASSERT_NE((find_event(events, EventType::StreamOpened, second_client)), (nullptr));
 
     Connection server_only(Mode::Server);
     feed(server_only, make_header(0U, 0U, FLAG_SYN, 2U, 0U));
     events = server_only.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::Error));
     TEST_ASSERT(server_only.closed());
     TEST_ASSERT(!server_only.last_error().empty());
 
     Connection client_only(Mode::Client);
     feed(client_only, make_header(0U, 0U, FLAG_SYN, 1U, 0U));
     events = client_only.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::Error));
 }
 
 void test_max_streams() {
@@ -421,20 +428,20 @@ void test_max_streams() {
     TEST_ASSERT(client.open_stream(&stream_id));
     TEST_ASSERT(client.open_stream(&stream_id));
     TEST_ASSERT(!client.open_stream(&stream_id));
-    TEST_ASSERT(client.stream_count() == 2U);
+    TEST_ASSERT_EQ((client.stream_count()), (2U));
 
     Connection server(Mode::Server, config);
     feed(server, make_header(0U, 0U, FLAG_SYN, 1U, 0U));
-    TEST_ASSERT(server.stream_count() == 1U);
+    TEST_ASSERT_EQ((server.stream_count()), (1U));
     std::vector<Event> events = server.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::StreamOpened);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamOpened));
 
     feed(server, make_header(0U, 0U, FLAG_SYN, 3U, 0U));
-    TEST_ASSERT(server.stream_count() == 2U);
+    TEST_ASSERT_EQ((server.stream_count()), (2U));
     events = server.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::StreamOpened);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamOpened));
 
     server.take_output();
     auto excess = make_header(0U, 0U, FLAG_SYN, 5U, 3U);
@@ -447,21 +454,21 @@ void test_max_streams() {
     TEST_ASSERT(events.empty());
     TEST_ASSERT(!server.failed());
     TEST_ASSERT(!server.closed());
-    TEST_ASSERT(server.stream_count() == 2U);
+    TEST_ASSERT_EQ((server.stream_count()), (2U));
     const auto rejected = server.take_output();
-    TEST_ASSERT(rejected.size() == 2U * YAMUX_HEADER_LEN);
+    TEST_ASSERT_EQ((rejected.size()), (2U * YAMUX_HEADER_LEN));
     for (std::size_t index = 0U; index < 2U; ++index) {
         FrameHeader header;
-        TEST_ASSERT(
-            decode_frame_header(
+        TEST_ASSERT_EQ(
+            (decode_frame_header(
                 rejected.data() + index * YAMUX_HEADER_LEN,
                 YAMUX_HEADER_LEN,
                 &header
-            )
-            == HeaderDecodeResult::Ok
+            )),
+            (HeaderDecodeResult::Ok)
         );
         TEST_ASSERT(has_frame_flag(header.flags, FrameFlag::Rst));
-        TEST_ASSERT(header.stream_id == (index == 0U ? 5U : 7U));
+        TEST_ASSERT_EQ((header.stream_id), ((index == 0U ? 5U : 7U)));
     }
 
     auto established_data = make_header(0U, 0U, 0U, 1U, 3U);
@@ -470,23 +477,24 @@ void test_max_streams() {
     established_data.insert(established_data.end(), ping.begin(), ping.end());
     feed(server, established_data);
     events = server.take_events();
-    TEST_ASSERT(find_event(events, EventType::StreamData, 1U) != nullptr);
-    TEST_ASSERT(find_event(events, EventType::Ping, 0U) != nullptr);
-    TEST_ASSERT(find_event(events, EventType::StreamData, 1U)->data.flatten() == payload);
+    TEST_ASSERT_NE((find_event(events, EventType::StreamData, 1U)), (nullptr));
+    TEST_ASSERT_NE((find_event(events, EventType::Ping, 0U)), (nullptr));
+    TEST_ASSERT_EQ((find_event(events, EventType::StreamData, 1U)->data.flatten()), (payload));
     const auto pong = server.take_output();
     FrameHeader pong_header;
-    TEST_ASSERT(
-        decode_frame_header(pong.data(), pong.size(), &pong_header) == HeaderDecodeResult::Ok
+    TEST_ASSERT_EQ(
+        (decode_frame_header(pong.data(), pong.size(), &pong_header)),
+        (HeaderDecodeResult::Ok)
     );
-    TEST_ASSERT(pong_header.type == FrameType::Ping);
+    TEST_ASSERT_EQ((pong_header.type), (FrameType::Ping));
     TEST_ASSERT(has_frame_flag(pong_header.flags, FrameFlag::Ack));
-    TEST_ASSERT(pong_header.length == 42U);
+    TEST_ASSERT_EQ((pong_header.length), (42U));
 
     feed(server, make_header(0U, 0U, FLAG_RST, 1U, 0U));
     server.take_events();
     feed(server, make_header(0U, 0U, FLAG_SYN, 9U, 0U));
     events = server.take_events();
-    TEST_ASSERT(find_event(events, EventType::StreamOpened, 9U) != nullptr);
+    TEST_ASSERT_NE((find_event(events, EventType::StreamOpened, 9U)), (nullptr));
     TEST_ASSERT(!server.failed());
 }
 
@@ -500,25 +508,25 @@ void test_protocol_errors() {
     Connection bad_version(Mode::Server);
     feed(bad_version, make_header(1U, 0U, 0U, 1U, 0U));
     std::vector<Event> events = bad_version.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Error);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::Error));
     TEST_ASSERT(bad_version.failed());
     TEST_ASSERT(bad_version.closed());
-    TEST_ASSERT(bad_version.last_error() == "invalid protocol version");
+    TEST_ASSERT_EQ((bad_version.last_error()), ("invalid protocol version"));
 
     Connection bad_type(Mode::Server);
     feed(bad_type, make_header(0U, 4U, 0U, 1U, 0U));
     events = bad_type.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Error);
-    TEST_ASSERT(bad_type.last_error() == "invalid frame type");
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::Error));
+    TEST_ASSERT_EQ((bad_type.last_error()), ("invalid frame type"));
 
     Connection oversized(Mode::Server);
     feed(oversized, make_header(0U, 0U, FLAG_SYN, 1U, YAMUX_MAX_FRAME_DATA + 1U));
     events = oversized.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Error);
-    TEST_ASSERT(oversized.last_error() == "data frame exceeds maximum length");
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::Error));
+    TEST_ASSERT_EQ((oversized.last_error()), ("data frame exceeds maximum length"));
 
     Config small;
     small.initial_window = 1024U;
@@ -527,28 +535,28 @@ void test_protocol_errors() {
     syn.resize(YAMUX_HEADER_LEN + 1024U, 0U);
     feed(window, syn);
     events = window.take_events();
-    TEST_ASSERT(events.size() == 2U);
-    TEST_ASSERT(events[0].type == EventType::StreamOpened);
-    TEST_ASSERT(events[1].type == EventType::StreamData);
-    TEST_ASSERT(window.recv_window(1U) == 0U);
+    TEST_ASSERT_EQ((events.size()), (2U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::StreamOpened));
+    TEST_ASSERT_EQ((events[1].type), (EventType::StreamData));
+    TEST_ASSERT_EQ((window.recv_window(1U)), (0U));
 
     std::vector<std::uint8_t> extra = make_header(0U, 0U, 0U, 1U, 1U);
     extra.push_back(0x2aU);
     feed(window, extra);
     events = window.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Error);
-    TEST_ASSERT(window.last_error() == "receive window exceeded");
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::Error));
+    TEST_ASSERT_EQ((window.last_error()), ("receive window exceeded"));
 
     Connection duplicate(Mode::Server);
     const std::vector<std::uint8_t> syn_frame = make_header(0U, 0U, FLAG_SYN, 1U, 0U);
     feed(duplicate, syn_frame);
-    TEST_ASSERT(duplicate.take_events().size() == 1U);
+    TEST_ASSERT_EQ((duplicate.take_events().size()), (1U));
     feed(duplicate, syn_frame);
     events = duplicate.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::Error);
-    TEST_ASSERT(duplicate.last_error() == "duplicate stream");
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::Error));
+    TEST_ASSERT_EQ((duplicate.last_error()), ("duplicate stream"));
 }
 
 void test_data_after_fin_is_rejected_and_other_half_remains_writable() {
@@ -565,15 +573,15 @@ void test_data_after_fin_is_rejected_and_other_half_remains_writable() {
     illegal.push_back('x');
     feed(server, illegal);
     TEST_ASSERT(server.failed());
-    TEST_ASSERT(server.last_error() == "data received after stream FIN");
+    TEST_ASSERT_EQ((server.last_error()), ("data received after stream FIN"));
 }
 
 void test_go_away() {
     Connection server(Mode::Server);
     feed(server, make_header(0U, 3U, 0U, 0U, 0U));
     const std::vector<Event> events = server.take_events();
-    TEST_ASSERT(events.size() == 1U);
-    TEST_ASSERT(events[0].type == EventType::ConnectionClosed);
+    TEST_ASSERT_EQ((events.size()), (1U));
+    TEST_ASSERT_EQ((events[0].type), (EventType::ConnectionClosed));
     TEST_ASSERT(server.closed());
     TEST_ASSERT(!server.failed());
     TEST_ASSERT(server.last_error().empty());
@@ -588,29 +596,29 @@ void test_envelope_round_trip() {
 
     const std::vector<std::uint8_t> hello_body = string_bytes("{}");
     const std::vector<std::uint8_t> hello = encode_envelope(MessageKind::Hello, hello_body);
-    TEST_ASSERT(hello.size() == 4U);
-    TEST_ASSERT(hello[0] == 0x03U);
-    TEST_ASSERT(hello[1] == 0x01U);
-    TEST_ASSERT(hello[2] == '{');
-    TEST_ASSERT(hello[3] == '}');
+    TEST_ASSERT_EQ((hello.size()), (4U));
+    TEST_ASSERT_EQ((hello[0]), (0x03U));
+    TEST_ASSERT_EQ((hello[1]), (0x01U));
+    TEST_ASSERT_EQ((hello[2]), ('{'));
+    TEST_ASSERT_EQ((hello[3]), ('}'));
 
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     std::size_t consumed = 0U;
     TEST_ASSERT(decode_envelope(hello, &kind, &body, &consumed));
-    TEST_ASSERT(kind == MessageKind::Hello);
-    TEST_ASSERT(body == hello_body);
-    TEST_ASSERT(consumed == hello.size());
+    TEST_ASSERT_EQ((kind), (MessageKind::Hello));
+    TEST_ASSERT_EQ((body), (hello_body));
+    TEST_ASSERT_EQ((consumed), (hello.size()));
 
     const std::vector<std::uint8_t> raw(200U, 0x5aU);
     const std::vector<std::uint8_t> frame = encode_envelope(MessageKind::RawData, raw);
-    TEST_ASSERT(frame.size() == 203U);
-    TEST_ASSERT(frame[0] == 0xc9U);
-    TEST_ASSERT(frame[1] == 0x01U);
+    TEST_ASSERT_EQ((frame.size()), (203U));
+    TEST_ASSERT_EQ((frame[0]), (0xc9U));
+    TEST_ASSERT_EQ((frame[1]), (0x01U));
     TEST_ASSERT(decode_envelope(frame, &kind, &body, &consumed));
-    TEST_ASSERT(kind == MessageKind::RawData);
-    TEST_ASSERT(body == raw);
-    TEST_ASSERT(consumed == frame.size());
+    TEST_ASSERT_EQ((kind), (MessageKind::RawData));
+    TEST_ASSERT_EQ((body), (raw));
+    TEST_ASSERT_EQ((consumed), (frame.size()));
 }
 
 void test_envelope_rejects() {
@@ -664,21 +672,23 @@ void test_envelope_every_byte_boundary() {
                 std::vector<std::uint8_t> body(1U, 0xccU);
                 std::size_t consumed = 12345U;
                 std::vector<std::uint8_t> input(encoded.begin(), encoded.begin() + cut);
-                TEST_ASSERT(
-                    decode_envelope_status(input, &kind, &body, &consumed)
-                    == EnvelopeStatus::Truncated
+                TEST_ASSERT_EQ(
+                    (decode_envelope_status(input, &kind, &body, &consumed)),
+                    (EnvelopeStatus::Truncated)
                 );
-                TEST_ASSERT(body == std::vector<std::uint8_t>(1U, 0xccU));
-                TEST_ASSERT(consumed == 12345U);
+                TEST_ASSERT_EQ((body), (std::vector<std::uint8_t>(1U, 0xccU)));
+                TEST_ASSERT_EQ((consumed), (12345U));
                 input.insert(input.end(), encoded.begin() + cut, encoded.end());
                 input.insert(input.end(), encoded.begin(), encoded.end());
-                TEST_ASSERT(
-                    decode_envelope_status(input, &kind, &body, &consumed) == EnvelopeStatus::Ok
+                TEST_ASSERT_EQ(
+                    (decode_envelope_status(input, &kind, &body, &consumed)),
+                    (EnvelopeStatus::Ok)
                 );
                 TEST_ASSERT(kind == expected && body == payload && consumed == encoded.size());
                 input.erase(input.begin(), input.begin() + consumed);
-                TEST_ASSERT(
-                    decode_envelope_status(input, &kind, &body, &consumed) == EnvelopeStatus::Ok
+                TEST_ASSERT_EQ(
+                    (decode_envelope_status(input, &kind, &body, &consumed)),
+                    (EnvelopeStatus::Ok)
                 );
                 TEST_ASSERT(kind == expected && body == payload && consumed == encoded.size());
             }
@@ -701,7 +711,7 @@ void test_yamux_receive_moves_owned_payload_and_survives_next_input() {
             output = &event;
     TEST_ASSERT(output && output->data.front().data == address + YAMUX_HEADER_LEN);
     server.on_input(OwnedBytes(make_header(YAMUX_VERSION, 2U, FLAG_SYN, 0U, 42U)));
-    TEST_ASSERT(output->data.flatten() == payload);
+    TEST_ASSERT_EQ((output->data.flatten()), (payload));
     for (std::size_t cut = 0U; cut < header.size() + payload.size(); ++cut) {
         auto encoded = header;
         encoded.insert(encoded.end(), payload.begin(), payload.end());
@@ -722,16 +732,16 @@ void test_short_reads_reuse_scratch_and_full_reads_move_their_backing() {
     auto first = OwnedBytes::from_read(scratch, 13U);
     TEST_ASSERT(scratch.data() == address && scratch.size() == 16384U);
     TEST_ASSERT(first.size() == 13U && first.retained_size() <= 64U);
-    TEST_ASSERT(first.front().data != address);
+    TEST_ASSERT_NE((first.front().data), (address));
     std::fill(scratch.begin(), scratch.end(), 'b');
     auto second = OwnedBytes::from_read(scratch, 1024U);
     TEST_ASSERT(scratch.data() == address && scratch.size() == 16384U);
     std::fill(scratch.begin(), scratch.end(), 'c');
     auto full = OwnedBytes::from_read(scratch, 16000U);
     TEST_ASSERT(full.front().data == address && full.size() == 16000U);
-    TEST_ASSERT(first.flatten() == std::vector<std::uint8_t>(13U, 'a'));
-    TEST_ASSERT(second.flatten() == std::vector<std::uint8_t>(1024U, 'b'));
-    TEST_ASSERT(full.flatten() == std::vector<std::uint8_t>(16000U, 'c'));
+    TEST_ASSERT_EQ((first.flatten()), (std::vector<std::uint8_t>(13U, 'a')));
+    TEST_ASSERT_EQ((second.flatten()), (std::vector<std::uint8_t>(1024U, 'b')));
+    TEST_ASSERT_EQ((full.flatten()), (std::vector<std::uint8_t>(16000U, 'c')));
 }
 
 void test_delayed_small_frames_do_not_pin_independent_read_slabs() {
@@ -755,7 +765,7 @@ void test_delayed_small_frames_do_not_pin_independent_read_slabs() {
         }
         server.take_output_frames();
     }
-    TEST_ASSERT(delayed.size() == 512U);
+    TEST_ASSERT_EQ((delayed.size()), (512U));
     TEST_ASSERT(retained <= 64U * 1024U);
     for (const auto& bytes : delayed)
         TEST_ASSERT(bytes.size() == 1U && bytes.front().data[0] == 'x');
@@ -777,12 +787,12 @@ void test_mixed_read_preserves_large_payload_and_detaches_small_tail() {
     auto large = find_event(events, EventType::StreamData, 1U);
     auto small = find_event(events, EventType::StreamData, 3U);
     TEST_ASSERT(large && small);
-    TEST_ASSERT(large->data.front().data == address + large_header.size());
-    TEST_ASSERT(large->data.size() == 15000U);
+    TEST_ASSERT_EQ((large->data.front().data), (address + large_header.size()));
+    TEST_ASSERT_EQ((large->data.size()), (15000U));
     TEST_ASSERT(small->data.front().data[0] == 's' && small->data.retained_size() <= 64U);
     auto delayed = small->data.slice(0U, 1U);
     events.clear();
-    TEST_ASSERT(delayed.flatten() == std::vector<std::uint8_t>(1U, 's'));
+    TEST_ASSERT_EQ((delayed.flatten()), (std::vector<std::uint8_t>(1U, 's')));
 
     // An incomplete next header has the same lifetime requirement even before
     // it can be delivered as a payload event.
@@ -791,10 +801,10 @@ void test_mixed_read_preserves_large_payload_and_detaches_small_tail() {
     queue.append(OwnedBytes(std::move(packed)));
     auto complete = queue.take(16383U);
     auto header_tail = queue.take_all();
-    TEST_ASSERT(complete.size() == 16383U);
+    TEST_ASSERT_EQ((complete.size()), (16383U));
     TEST_ASSERT(header_tail.size() == 1U && header_tail.retained_size() <= 64U);
     complete.clear();
-    TEST_ASSERT(header_tail.front().data[0] == 'h');
+    TEST_ASSERT_EQ((header_tail.front().data[0]), ('h'));
 }
 
 void test_owned_frames_keep_payload_storage_until_the_last_slice() {
@@ -805,7 +815,7 @@ void test_owned_frames_keep_payload_storage_until_the_last_slice() {
     std::vector<std::uint8_t> source(65536U, 's');
     const auto address = source.data();
     OwnedBytes bytes(std::move(source));
-    TEST_ASSERT(bytes.front().data == address);
+    TEST_ASSERT_EQ((bytes.front().data), (address));
     bool released = false;
     struct Release {
         explicit Release(bool* value) : released(value) {}
@@ -814,11 +824,11 @@ void test_owned_frames_keep_payload_storage_until_the_last_slice() {
     };
     bytes.retain(std::make_shared<Release>(&released));
     TEST_ASSERT(connection.write_stream(id, bytes, 16384U));
-    TEST_ASSERT(bytes.front().data == address + 16384U);
+    TEST_ASSERT_EQ((bytes.front().data), (address + 16384U));
     auto frames = connection.take_output_frames();
-    TEST_ASSERT(frames.size() == 1U);
-    TEST_ASSERT(frames.front().body.front().data == address);
-    TEST_ASSERT(frames.front().body.size() == 16384U);
+    TEST_ASSERT_EQ((frames.size()), (1U));
+    TEST_ASSERT_EQ((frames.front().body.front().data), (address));
+    TEST_ASSERT_EQ((frames.front().body.size()), (16384U));
     bytes.clear();
     TEST_ASSERT(!released);
     auto last = frames.front().body.slice(16383U, 1U);
@@ -841,23 +851,23 @@ void test_tiny_reads_use_one_frame_assembly() {
     for (std::size_t offset = 0U; offset < encoded.size(); ++offset) {
         TEST_ASSERT(reader.append(OwnedBytes(std::vector<std::uint8_t>(1U, encoded[offset]))));
         const auto status = reader.next(0U, &message);
-        TEST_ASSERT(
-            status
-            == (offset + 1U == encoded.size() ? EnvelopeStatus::Ok : EnvelopeStatus::Truncated)
+        TEST_ASSERT_EQ(
+            (status),
+            ((offset + 1U == encoded.size() ? EnvelopeStatus::Ok : EnvelopeStatus::Truncated))
         );
     }
     TEST_ASSERT(message.body.contiguous());
-    TEST_ASSERT(message.body.flatten() == payload);
+    TEST_ASSERT_EQ((message.body.flatten()), (payload));
     // The same stream-private ingress rule applies when business work delays
     // parsing: tiny reads form blocks, not one shared-owner node per byte.
     EnvelopeReader queued;
     for (const auto byte : encoded)
         TEST_ASSERT(queued.append(OwnedBytes(std::vector<std::uint8_t>(1U, byte))));
-    TEST_ASSERT(queued.next(0U, &message) == EnvelopeStatus::Ok);
+    TEST_ASSERT_EQ((queued.next(0U, &message)), (EnvelopeStatus::Ok));
     std::size_t fragments = 0U;
     message.body.for_each([&](ByteView) { ++fragments; });
     TEST_ASSERT(fragments <= 6U);
-    TEST_ASSERT(message.body.flatten() == payload);
+    TEST_ASSERT_EQ((message.body.flatten()), (payload));
 }
 
 void test_stream_reader_preserves_partial_frames_and_owned_body() {
@@ -870,21 +880,21 @@ void test_stream_reader_preserves_partial_frames_and_owned_body() {
         TEST_ASSERT(reader.append(
             OwnedBytes(std::vector<std::uint8_t>(encoded.begin(), encoded.begin() + cut))
         ));
-        TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Truncated);
-        TEST_ASSERT(reader.size() == cut);
+        TEST_ASSERT_EQ((reader.next(0U, &message)), (EnvelopeStatus::Truncated));
+        TEST_ASSERT_EQ((reader.size()), (cut));
         auto rest = std::vector<std::uint8_t>(encoded.begin() + cut, encoded.end());
         rest.insert(rest.end(), encoded.begin(), encoded.begin() + 3U);
         TEST_ASSERT(reader.append(OwnedBytes(std::move(rest))));
-        TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Ok);
+        TEST_ASSERT_EQ((reader.next(0U, &message)), (EnvelopeStatus::Ok));
         TEST_ASSERT(message.kind == MessageKind::RawData && message.body.flatten() == payload);
-        TEST_ASSERT(reader.size() == 3U);
+        TEST_ASSERT_EQ((reader.size()), (3U));
         const auto saved = message.body.front().data;
-        TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Truncated);
+        TEST_ASSERT_EQ((reader.next(0U, &message)), (EnvelopeStatus::Truncated));
         TEST_ASSERT(reader.append(
             OwnedBytes(std::vector<std::uint8_t>(encoded.begin() + 3U, encoded.end()))
         ));
         TEST_ASSERT(message.body.front().data == saved && message.body.flatten() == payload);
-        TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Ok);
+        TEST_ASSERT_EQ((reader.next(0U, &message)), (EnvelopeStatus::Ok));
         TEST_ASSERT(message.body.flatten() == payload && reader.empty());
     }
     EnvelopeReader reader;
@@ -892,10 +902,10 @@ void test_stream_reader_preserves_partial_frames_and_owned_body() {
     const auto address = input.data();
     TEST_ASSERT(reader.append(OwnedBytes(std::move(input))));
     Envelope message;
-    TEST_ASSERT(reader.next(0U, &message) == EnvelopeStatus::Ok);
-    TEST_ASSERT(message.body.front().data == address + encoded.size() - payload.size());
+    TEST_ASSERT_EQ((reader.next(0U, &message)), (EnvelopeStatus::Ok));
+    TEST_ASSERT_EQ((message.body.front().data), (address + encoded.size() - payload.size()));
     reader.clear();
-    TEST_ASSERT(message.body.flatten() == payload);
+    TEST_ASSERT_EQ((message.body.flatten()), (payload));
 }
 
 void test_noncanonical_and_overflowed_lengths() {
@@ -908,8 +918,9 @@ void test_noncanonical_and_overflowed_lengths() {
         auto kind = remote_exec::contract::MessageKind::Error;
         std::vector<std::uint8_t> body;
         std::size_t consumed = 0U;
-        TEST_ASSERT(
-            decode_envelope_status(bytes, &kind, &body, &consumed) == EnvelopeStatus::Invalid
+        TEST_ASSERT_EQ(
+            (decode_envelope_status(bytes, &kind, &body, &consumed)),
+            (EnvelopeStatus::Invalid)
         );
     }
 }
@@ -919,6 +930,7 @@ void test_noncanonical_and_overflowed_lengths() {
 #include "test_receive_input.h"
 
 int main() {
+    TEST_SUITE("yamux");
     run_receive_input_tests();
     test_short_reads_reuse_scratch_and_full_reads_move_their_backing();
     test_delayed_small_frames_do_not_pin_independent_read_slabs();

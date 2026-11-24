@@ -46,13 +46,13 @@ static void assert_shared_short_config_lock(const fs::path& root, const fs::path
     write_text(two, minimal_config_text(workdir));
     const auto first = load_config(one.string());
     const auto second = load_config(two.string());
-    TEST_ASSERT(first.daemon_id != second.daemon_id);
-    TEST_ASSERT(load_config(one.string()).daemon_id == first.daemon_id);
-    TEST_ASSERT(load_config(two.string()).daemon_id == second.daemon_id);
-    TEST_ASSERT(fs::exists(directory / "identity.lck") == file_locks_enabled());
-    TEST_ASSERT(
-        path_utils::read_directory_entries(directory.string()).size()
-        == (file_locks_enabled() ? 3U : 2U)
+    TEST_ASSERT_NE((first.daemon_id), (second.daemon_id));
+    TEST_ASSERT_EQ((load_config(one.string()).daemon_id), (first.daemon_id));
+    TEST_ASSERT_EQ((load_config(two.string()).daemon_id), (second.daemon_id));
+    TEST_ASSERT_EQ((fs::exists(directory / "identity.lck")), (file_locks_enabled()));
+    TEST_ASSERT_EQ(
+        (path_utils::read_directory_entries(directory.string()).size()),
+        ((file_locks_enabled() ? 3U : 2U))
     );
 
     for (const auto& name : {"identity.lck", "IDENTITY.LCK"}) {
@@ -66,7 +66,7 @@ static void assert_shared_short_config_lock(const fs::path& root, const fs::path
             rejected = std::string(error.what()).find("reserved") != std::string::npos;
         }
         TEST_ASSERT(rejected);
-        TEST_ASSERT(fs::read_file_bytes(reserved) == text);
+        TEST_ASSERT_EQ((fs::read_file_bytes(reserved)), (text));
     }
 }
 
@@ -107,11 +107,11 @@ static void assert_identity_writeback_preserves_original_bytes(
         TEST_ASSERT(!config.daemon_id.empty() && config.daemon_id != "earlier-id");
         auto expected = sample.second;
         const auto at = expected.find(marker);
-        TEST_ASSERT(at != std::string::npos);
+        TEST_ASSERT_NE((at), (std::string::npos));
         expected.replace(at, marker.size(), config.daemon_id);
-        TEST_ASSERT(fs::read_file_bytes(path) == expected);
-        TEST_ASSERT(load_config(path.string()).daemon_id == config.daemon_id);
-        TEST_ASSERT(fs::read_file_bytes(path) == expected);
+        TEST_ASSERT_EQ((fs::read_file_bytes(path)), (expected));
+        TEST_ASSERT_EQ((load_config(path.string()).daemon_id), (config.daemon_id));
+        TEST_ASSERT_EQ((fs::read_file_bytes(path)), (expected));
     }
     const auto duplicate = root / "identity-last-explicit.ini";
     // An explicit final key wins without changing either earlier empty values
@@ -121,8 +121,8 @@ static void assert_identity_writeback_preserves_original_bytes(
                                  "daemon_id_backup = ignored\n"
                                  "daemon_id = explicit-final";
     write_text(duplicate, explicit_text);
-    TEST_ASSERT(load_config(duplicate.string()).daemon_id == "explicit-final");
-    TEST_ASSERT(fs::read_file_bytes(duplicate) == explicit_text);
+    TEST_ASSERT_EQ((load_config(duplicate.string()).daemon_id), ("explicit-final"));
+    TEST_ASSERT_EQ((fs::read_file_bytes(duplicate)), (explicit_text));
 }
 
 static bool config_rejected(const fs::path& path) {
@@ -403,24 +403,28 @@ static void assert_config_rejection_matrix(const fs::path& root, const fs::path&
 }
 
 static void assert_default_config_values(const DaemonConfig& config) {
-    TEST_ASSERT(config.max_open_sessions == DEFAULT_MAX_OPEN_SESSIONS);
+    TEST_ASSERT_EQ((config.max_open_sessions), (DEFAULT_MAX_OPEN_SESSIONS));
     TEST_ASSERT(config.allow_exec);
     TEST_ASSERT(config.allow_apply_patch);
     TEST_ASSERT(config.windows_posix_root.empty());
-    TEST_ASSERT(config.stdin_write_timeout_ms == DEFAULT_STDIN_WRITE_TIMEOUT_MS);
-    TEST_ASSERT(config.request_timeout_ms == DEFAULT_REQUEST_TIMEOUT_MS);
-    TEST_ASSERT(config.blocking_workers == DEFAULT_BLOCKING_WORKERS);
-    TEST_ASSERT(config.port_forward_limits.max_udp_binds == DEFAULT_PORT_FORWARD_MAX_UDP_BINDS);
-    TEST_ASSERT(
-        config.port_forward_limits.max_active_tcp_streams
-        == DEFAULT_PORT_FORWARD_MAX_ACTIVE_TCP_STREAMS
+    TEST_ASSERT_EQ((config.stdin_write_timeout_ms), (DEFAULT_STDIN_WRITE_TIMEOUT_MS));
+    TEST_ASSERT_EQ((config.request_timeout_ms), (DEFAULT_REQUEST_TIMEOUT_MS));
+    TEST_ASSERT_EQ((config.blocking_workers), (DEFAULT_BLOCKING_WORKERS));
+    TEST_ASSERT_EQ(
+        (config.port_forward_limits.max_udp_binds),
+        (DEFAULT_PORT_FORWARD_MAX_UDP_BINDS)
     );
-    TEST_ASSERT(
-        config.port_forward_limits.max_tunnel_queued_bytes
-        == DEFAULT_PORT_FORWARD_MAX_TUNNEL_QUEUED_BYTES
+    TEST_ASSERT_EQ(
+        (config.port_forward_limits.max_active_tcp_streams),
+        (DEFAULT_PORT_FORWARD_MAX_ACTIVE_TCP_STREAMS)
     );
-    TEST_ASSERT(
-        config.port_forward_limits.connect_timeout_ms == DEFAULT_PORT_FORWARD_CONNECT_TIMEOUT_MS
+    TEST_ASSERT_EQ(
+        (config.port_forward_limits.max_tunnel_queued_bytes),
+        (DEFAULT_PORT_FORWARD_MAX_TUNNEL_QUEUED_BYTES)
+    );
+    TEST_ASSERT_EQ(
+        (config.port_forward_limits.connect_timeout_ms),
+        (DEFAULT_PORT_FORWARD_CONNECT_TIMEOUT_MS)
     );
 }
 
@@ -439,7 +443,7 @@ static void assert_bundled_example_loads(const fs::path& root, const fs::path& d
     }
     std::string example = fs::read_file_bytes(example_path);
     const std::string::size_type workdir = example.find("\ndefault_workdir = ");
-    TEST_ASSERT(workdir != std::string::npos);
+    TEST_ASSERT_NE((workdir), (std::string::npos));
     const std::string::size_type end = example.find('\n', workdir + 1U);
     example.replace(
         workdir + 1U,
@@ -449,9 +453,9 @@ static void assert_bundled_example_loads(const fs::path& root, const fs::path& d
     const fs::path copy = root / "bundled-example.ini";
     write_text(copy, example);
     const DaemonConfig config = load_config(copy.string());
-    TEST_ASSERT(config.connection_mode == ConnectionMode::Listen);
-    TEST_ASSERT(config.transport == Transport::Http);
-    TEST_ASSERT(config.default_workdir == default_workdir.string());
+    TEST_ASSERT_EQ((config.connection_mode), (ConnectionMode::Listen));
+    TEST_ASSERT_EQ((config.transport), (Transport::Http));
+    TEST_ASSERT_EQ((config.default_workdir), (default_workdir.string()));
 }
 
 static void assert_output_config_validation(const fs::path& root, const fs::path& default_workdir) {
@@ -470,12 +474,12 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
               "experimental_apply_patch_target_encoding_autodetect = true\n"
     );
     const DaemonConfig config = load_config(path.string());
-    TEST_ASSERT(config.exec_replay.dir == replay.string());
-    TEST_ASSERT(config.exec_output_dir == output.string());
-    TEST_ASSERT(config.exec_output_per_session_bytes == 128UL);
-    TEST_ASSERT(config.exec_output_max_entries == 3UL);
-    TEST_ASSERT(config.exec_output_total_bytes == 384UL);
-    TEST_ASSERT(config.exec_output_ttl_seconds == 19UL);
+    TEST_ASSERT_EQ((config.exec_replay.dir), (replay.string()));
+    TEST_ASSERT_EQ((config.exec_output_dir), (output.string()));
+    TEST_ASSERT_EQ((config.exec_output_per_session_bytes), (128UL));
+    TEST_ASSERT_EQ((config.exec_output_max_entries), (3UL));
+    TEST_ASSERT_EQ((config.exec_output_total_bytes), (384UL));
+    TEST_ASSERT_EQ((config.exec_output_ttl_seconds), (19UL));
     TEST_ASSERT(config.experimental_apply_patch_target_encoding_autodetect);
 
     write_text(
@@ -486,8 +490,8 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
               "exec_replay_total_bytes = 65536\n"
     );
     const DaemonConfig memory_replay = load_config(path.string());
-    TEST_ASSERT(memory_replay.exec_replay.storage == ExecReplayStorage::Memory);
-    TEST_ASSERT(memory_replay.exec_replay.window_bytes == 1024UL);
+    TEST_ASSERT_EQ((memory_replay.exec_replay.storage), (ExecReplayStorage::Memory));
+    TEST_ASSERT_EQ((memory_replay.exec_replay.window_bytes), (1024UL));
     TEST_ASSERT(memory_replay.exec_output_dir.empty());
 
     write_text(
@@ -517,7 +521,7 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
         minimal_config_text(default_workdir) + "exec_output_dir = "
             + quote_config_value(output.string()) + "\nexec_output_ttl_seconds = 0\n"
     );
-    TEST_ASSERT(load_config(path.string()).exec_output_ttl_seconds == 0UL);
+    TEST_ASSERT_EQ((load_config(path.string()).exec_output_ttl_seconds), (0UL));
     write_text(
         path,
         minimal_config_text(default_workdir)
@@ -527,9 +531,9 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
               "exec_output_total_bytes = 384\n"
     );
     const DaemonConfig independent_limits = load_config(path.string());
-    TEST_ASSERT(independent_limits.exec_output_per_session_bytes == 129UL);
-    TEST_ASSERT(independent_limits.exec_output_max_entries == 3UL);
-    TEST_ASSERT(independent_limits.exec_output_total_bytes == 384UL);
+    TEST_ASSERT_EQ((independent_limits.exec_output_per_session_bytes), (129UL));
+    TEST_ASSERT_EQ((independent_limits.exec_output_max_entries), (3UL));
+    TEST_ASSERT_EQ((independent_limits.exec_output_total_bytes), (384UL));
     write_text(path, minimal_config_text(default_workdir) + "exec_replay_dir =\n");
     TEST_ASSERT(config_rejected(path));
 }
@@ -571,51 +575,54 @@ static void assert_yield_operation_bounds(const fs::path& root, const fs::path& 
                     operation = &config.yield_time.write_stdin_poll;
                 else if (std::string(prefix) == "yield_time_write_stdin_input")
                     operation = &config.yield_time.write_stdin_input;
-                TEST_ASSERT(operation->default_ms == item.default_ms);
-                TEST_ASSERT(operation->min_ms == item.min_ms);
-                TEST_ASSERT(operation->max_ms == item.max_ms);
+                TEST_ASSERT_EQ((operation->default_ms), (item.default_ms));
+                TEST_ASSERT_EQ((operation->min_ms), (item.min_ms));
+                TEST_ASSERT_EQ((operation->max_ms), (item.max_ms));
             }
         }
     }
 }
 
 int main() {
+    TEST_SUITE("config");
     const DaemonConfig default_config = DaemonConfig();
     TEST_ASSERT(default_config.daemon_id.empty());
     assert_default_config_values(default_config);
-    TEST_ASSERT(
-        default_config.yield_time.exec_command.default_ms
-        == DEFAULT_YIELD_TIME_EXEC_COMMAND_DEFAULT_MS
+    TEST_ASSERT_EQ(
+        (default_config.yield_time.exec_command.default_ms),
+        (DEFAULT_YIELD_TIME_EXEC_COMMAND_DEFAULT_MS)
     );
-    TEST_ASSERT(
-        default_config.yield_time.exec_command.max_ms == DEFAULT_YIELD_TIME_EXEC_COMMAND_MAX_MS
+    TEST_ASSERT_EQ(
+        (default_config.yield_time.exec_command.max_ms),
+        (DEFAULT_YIELD_TIME_EXEC_COMMAND_MAX_MS)
     );
-    TEST_ASSERT(
-        default_config.yield_time.exec_command.min_ms == DEFAULT_YIELD_TIME_EXEC_COMMAND_MIN_MS
+    TEST_ASSERT_EQ(
+        (default_config.yield_time.exec_command.min_ms),
+        (DEFAULT_YIELD_TIME_EXEC_COMMAND_MIN_MS)
     );
-    TEST_ASSERT(
-        default_config.yield_time.write_stdin_poll.default_ms
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_DEFAULT_MS
+    TEST_ASSERT_EQ(
+        (default_config.yield_time.write_stdin_poll.default_ms),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_DEFAULT_MS)
     );
-    TEST_ASSERT(
-        default_config.yield_time.write_stdin_poll.max_ms
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MAX_MS
+    TEST_ASSERT_EQ(
+        (default_config.yield_time.write_stdin_poll.max_ms),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MAX_MS)
     );
-    TEST_ASSERT(
-        default_config.yield_time.write_stdin_poll.min_ms
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MIN_MS
+    TEST_ASSERT_EQ(
+        (default_config.yield_time.write_stdin_poll.min_ms),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MIN_MS)
     );
-    TEST_ASSERT(
-        default_config.yield_time.write_stdin_input.default_ms
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_DEFAULT_MS
+    TEST_ASSERT_EQ(
+        (default_config.yield_time.write_stdin_input.default_ms),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_DEFAULT_MS)
     );
-    TEST_ASSERT(
-        default_config.yield_time.write_stdin_input.max_ms
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MAX_MS
+    TEST_ASSERT_EQ(
+        (default_config.yield_time.write_stdin_input.max_ms),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MAX_MS)
     );
-    TEST_ASSERT(
-        default_config.yield_time.write_stdin_input.min_ms
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MIN_MS
+    TEST_ASSERT_EQ(
+        (default_config.yield_time.write_stdin_input.min_ms),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MIN_MS)
     );
 
     const fs::path root = fs::unique_test_root("remote-exec-cpp-config-test");
@@ -668,10 +675,10 @@ int main() {
     );
 
     const DaemonConfig config = load_config(config_path.string());
-    TEST_ASSERT(config.target == "builder-cpp");
-    TEST_ASSERT(config.daemon_id == "builder-cpp-daemon");
-    TEST_ASSERT(config.listen_host == "0.0.0.0");
-    TEST_ASSERT(config.listen_port == 8181);
+    TEST_ASSERT_EQ((config.target), ("builder-cpp"));
+    TEST_ASSERT_EQ((config.daemon_id), ("builder-cpp-daemon"));
+    TEST_ASSERT_EQ((config.listen_host), ("0.0.0.0"));
+    TEST_ASSERT_EQ((config.listen_port), (8181));
 
     const fs::path reverse_config_path = root / "daemon-cpp-reverse.ini";
     write_text(
@@ -686,14 +693,18 @@ int main() {
             + quote_config_value(default_workdir.string()) + "\n"
     );
     const DaemonConfig reverse_config = load_config(reverse_config_path.string());
-    TEST_ASSERT(reverse_config.connection_mode == ConnectionMode::Reverse);
-    TEST_ASSERT(reverse_config.reverse_broker_host == "broker.example.com");
-    TEST_ASSERT(reverse_config.reverse_broker_port == 9555);
-    TEST_ASSERT(reverse_config.reverse_broker_alternative_addresses.size() == 2U);
-    TEST_ASSERT(
-        reverse_config.reverse_broker_alternative_addresses[0] == "broker-vpn.example.com:9555"
+    TEST_ASSERT_EQ((reverse_config.connection_mode), (ConnectionMode::Reverse));
+    TEST_ASSERT_EQ((reverse_config.reverse_broker_host), ("broker.example.com"));
+    TEST_ASSERT_EQ((reverse_config.reverse_broker_port), (9555));
+    TEST_ASSERT_EQ((reverse_config.reverse_broker_alternative_addresses.size()), (2U));
+    TEST_ASSERT_EQ(
+        (reverse_config.reverse_broker_alternative_addresses[0]),
+        ("broker-vpn.example.com:9555")
     );
-    TEST_ASSERT(reverse_config.reverse_broker_alternative_addresses[1] == "[2001:db8::20]:9555");
+    TEST_ASSERT_EQ(
+        (reverse_config.reverse_broker_alternative_addresses[1]),
+        ("[2001:db8::20]:9555")
+    );
 
     const fs::path tls_config_path = root / "daemon-cpp-tls.ini";
     write_text(
@@ -711,10 +722,10 @@ int main() {
             + quote_config_value(default_workdir.string()) + "\n"
     );
     const DaemonConfig tls_config = load_config(tls_config_path.string());
-    TEST_ASSERT(tls_config.transport == Transport::Tls);
-    TEST_ASSERT(tls_config.tls_cert_pem == "daemon.pem");
-    TEST_ASSERT(tls_config.tls_pinned_client_cert_pem == "broker.pem");
-    TEST_ASSERT(tls_config.tls_handshake_timeout_ms == 4321UL);
+    TEST_ASSERT_EQ((tls_config.transport), (Transport::Tls));
+    TEST_ASSERT_EQ((tls_config.tls_cert_pem), ("daemon.pem"));
+    TEST_ASSERT_EQ((tls_config.tls_pinned_client_cert_pem), ("broker.pem"));
+    TEST_ASSERT_EQ((tls_config.tls_handshake_timeout_ms), (4321UL));
 
     const fs::path reverse_tls_config_path = root / "daemon-cpp-reverse-tls.ini";
     write_text(
@@ -733,35 +744,35 @@ int main() {
             + quote_config_value(default_workdir.string()) + "\n"
     );
     const DaemonConfig reverse_tls_config = load_config(reverse_tls_config_path.string());
-    TEST_ASSERT(reverse_tls_config.reverse_transport == Transport::Tls);
-    TEST_ASSERT(reverse_tls_config.reverse_tls_server_name == "broker.example.com");
-    TEST_ASSERT(reverse_tls_config.tls_handshake_timeout_ms == 5678UL);
-    TEST_ASSERT(config.default_workdir == spaced_workdir.string());
-    TEST_ASSERT(config.default_shell == "/bin/sh");
-    TEST_ASSERT(config.windows_posix_root == root.string());
+    TEST_ASSERT_EQ((reverse_tls_config.reverse_transport), (Transport::Tls));
+    TEST_ASSERT_EQ((reverse_tls_config.reverse_tls_server_name), ("broker.example.com"));
+    TEST_ASSERT_EQ((reverse_tls_config.tls_handshake_timeout_ms), (5678UL));
+    TEST_ASSERT_EQ((config.default_workdir), (spaced_workdir.string()));
+    TEST_ASSERT_EQ((config.default_shell), ("/bin/sh"));
+    TEST_ASSERT_EQ((config.windows_posix_root), (root.string()));
     TEST_ASSERT(!config.allow_login_shell);
     TEST_ASSERT(!config.allow_exec);
     TEST_ASSERT(!config.allow_apply_patch);
-    TEST_ASSERT(config.stdin_write_timeout_ms == 4321UL);
-    TEST_ASSERT(config.request_timeout_ms == 5432UL);
-    TEST_ASSERT(config.transfer_limits.max_archive_bytes == 4096ULL);
-    TEST_ASSERT(config.transfer_limits.max_entry_bytes == 1024ULL);
-    TEST_ASSERT(config.transfer_limits.max_entries == 123ULL);
-    TEST_ASSERT(config.transfer_limits.max_path_bytes == 234ULL);
-    TEST_ASSERT(config.max_open_sessions == 12UL);
-    TEST_ASSERT(config.port_forward_limits.max_udp_binds == 15UL);
-    TEST_ASSERT(config.port_forward_limits.max_active_tcp_streams == 19UL);
-    TEST_ASSERT(config.port_forward_limits.max_tunnel_queued_bytes == 2097152UL);
-    TEST_ASSERT(config.port_forward_limits.connect_timeout_ms == 8000UL);
-    TEST_ASSERT(config.yield_time.exec_command.default_ms == 15000UL);
-    TEST_ASSERT(config.yield_time.exec_command.max_ms == 60000UL);
-    TEST_ASSERT(config.yield_time.exec_command.min_ms == 500UL);
-    TEST_ASSERT(config.yield_time.write_stdin_poll.default_ms == 12000UL);
-    TEST_ASSERT(config.yield_time.write_stdin_poll.max_ms == 300000UL);
-    TEST_ASSERT(config.yield_time.write_stdin_poll.min_ms == 5000UL);
-    TEST_ASSERT(config.yield_time.write_stdin_input.default_ms == 250UL);
-    TEST_ASSERT(config.yield_time.write_stdin_input.max_ms == 45000UL);
-    TEST_ASSERT(config.yield_time.write_stdin_input.min_ms == 250UL);
+    TEST_ASSERT_EQ((config.stdin_write_timeout_ms), (4321UL));
+    TEST_ASSERT_EQ((config.request_timeout_ms), (5432UL));
+    TEST_ASSERT_EQ((config.transfer_limits.max_archive_bytes), (4096ULL));
+    TEST_ASSERT_EQ((config.transfer_limits.max_entry_bytes), (1024ULL));
+    TEST_ASSERT_EQ((config.transfer_limits.max_entries), (123ULL));
+    TEST_ASSERT_EQ((config.transfer_limits.max_path_bytes), (234ULL));
+    TEST_ASSERT_EQ((config.max_open_sessions), (12UL));
+    TEST_ASSERT_EQ((config.port_forward_limits.max_udp_binds), (15UL));
+    TEST_ASSERT_EQ((config.port_forward_limits.max_active_tcp_streams), (19UL));
+    TEST_ASSERT_EQ((config.port_forward_limits.max_tunnel_queued_bytes), (2097152UL));
+    TEST_ASSERT_EQ((config.port_forward_limits.connect_timeout_ms), (8000UL));
+    TEST_ASSERT_EQ((config.yield_time.exec_command.default_ms), (15000UL));
+    TEST_ASSERT_EQ((config.yield_time.exec_command.max_ms), (60000UL));
+    TEST_ASSERT_EQ((config.yield_time.exec_command.min_ms), (500UL));
+    TEST_ASSERT_EQ((config.yield_time.write_stdin_poll.default_ms), (12000UL));
+    TEST_ASSERT_EQ((config.yield_time.write_stdin_poll.max_ms), (300000UL));
+    TEST_ASSERT_EQ((config.yield_time.write_stdin_poll.min_ms), (5000UL));
+    TEST_ASSERT_EQ((config.yield_time.write_stdin_input.default_ms), (250UL));
+    TEST_ASSERT_EQ((config.yield_time.write_stdin_input.max_ms), (45000UL));
+    TEST_ASSERT_EQ((config.yield_time.write_stdin_input.min_ms), (250UL));
     TEST_ASSERT(!config.sandbox_configured);
 
 #ifdef _WIN32
@@ -775,8 +786,8 @@ int main() {
             + "windows_posix_root = " + quote_config_value(synthetic_root.string()) + "\n"
     );
     const DaemonConfig synthetic_config = load_config(synthetic_config_path.string());
-    TEST_ASSERT(synthetic_config.windows_posix_root == synthetic_root.string());
-    TEST_ASSERT(synthetic_config.default_workdir == synthetic_workdir.string());
+    TEST_ASSERT_EQ((synthetic_config.windows_posix_root), (synthetic_root.string()));
+    TEST_ASSERT_EQ((synthetic_config.default_workdir), (synthetic_workdir.string()));
     std::string root_alias = synthetic_root.string();
     TEST_ASSERT(root_alias.size() > 2U && root_alias[1] == ':');
     root_alias.erase(1U, 1U);
@@ -788,8 +799,8 @@ int main() {
                 + "windows_posix_root = " + quote_config_value(prefix + root_alias) + "\n"
         );
         const auto config = load_config(synthetic_config_path.string());
-        TEST_ASSERT(config.windows_posix_root == synthetic_root.string());
-        TEST_ASSERT(config.default_workdir == synthetic_workdir.string());
+        TEST_ASSERT_EQ((config.windows_posix_root), (synthetic_root.string()));
+        TEST_ASSERT_EQ((config.default_workdir), (synthetic_workdir.string()));
     }
 
     const fs::path invalid_posix_root_config_path = root / "invalid-posix-root.ini";
@@ -836,24 +847,37 @@ int main() {
     );
     const DaemonConfig sandbox_config = load_config(sandbox_config_path.string());
     assert_default_config_values(sandbox_config);
-    TEST_ASSERT(
-        sandbox_config.transfer_limits.max_archive_bytes == DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES
+    TEST_ASSERT_EQ(
+        (sandbox_config.transfer_limits.max_archive_bytes),
+        (DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES)
     );
-    TEST_ASSERT(sandbox_config.transfer_limits.max_entry_bytes == DEFAULT_TRANSFER_MAX_ENTRY_BYTES);
-    TEST_ASSERT(sandbox_config.transfer_limits.max_entries == DEFAULT_TRANSFER_MAX_ENTRIES);
-    TEST_ASSERT(sandbox_config.transfer_limits.max_path_bytes == DEFAULT_TRANSFER_MAX_PATH_BYTES);
+    TEST_ASSERT_EQ(
+        (sandbox_config.transfer_limits.max_entry_bytes),
+        (DEFAULT_TRANSFER_MAX_ENTRY_BYTES)
+    );
+    TEST_ASSERT_EQ((sandbox_config.transfer_limits.max_entries), (DEFAULT_TRANSFER_MAX_ENTRIES));
+    TEST_ASSERT_EQ(
+        (sandbox_config.transfer_limits.max_path_bytes),
+        (DEFAULT_TRANSFER_MAX_PATH_BYTES)
+    );
     TEST_ASSERT(sandbox_config.sandbox_configured);
     TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow_present);
-    TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow.size() == 2);
-    TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow[0] == sandbox_workdir.string());
-    TEST_ASSERT(sandbox_config.sandbox.exec_cwd.allow[1] == sandbox_tmp_workdir.string());
-    TEST_ASSERT(sandbox_config.sandbox.exec_cwd.deny[0] == (sandbox_workdir / "private").string());
+    TEST_ASSERT_EQ((sandbox_config.sandbox.exec_cwd.allow.size()), (2));
+    TEST_ASSERT_EQ((sandbox_config.sandbox.exec_cwd.allow[0]), (sandbox_workdir.string()));
+    TEST_ASSERT_EQ((sandbox_config.sandbox.exec_cwd.allow[1]), (sandbox_tmp_workdir.string()));
+    TEST_ASSERT_EQ(
+        (sandbox_config.sandbox.exec_cwd.deny[0]),
+        ((sandbox_workdir / "private").string())
+    );
     TEST_ASSERT(sandbox_config.sandbox.read.allow_present);
-    TEST_ASSERT(sandbox_config.sandbox.read.allow[1] == sandbox_assets.string());
-    TEST_ASSERT(sandbox_config.sandbox.read.deny[1] == (sandbox_assets / "secrets").string());
+    TEST_ASSERT_EQ((sandbox_config.sandbox.read.allow[1]), (sandbox_assets.string()));
+    TEST_ASSERT_EQ((sandbox_config.sandbox.read.deny[1]), ((sandbox_assets / "secrets").string()));
     TEST_ASSERT(sandbox_config.sandbox.write.allow_present);
-    TEST_ASSERT(sandbox_config.sandbox.write.allow[0] == sandbox_workdir.string());
-    TEST_ASSERT(sandbox_config.sandbox.write.deny[1] == (sandbox_workdir / "readonly").string());
+    TEST_ASSERT_EQ((sandbox_config.sandbox.write.allow[0]), (sandbox_workdir.string()));
+    TEST_ASSERT_EQ(
+        (sandbox_config.sandbox.write.deny[1]),
+        ((sandbox_workdir / "readonly").string())
+    );
 
     const fs::path empty_allow_config_path = root / "sandbox-empty-allow.ini";
     write_text(
@@ -866,30 +890,30 @@ int main() {
     TEST_ASSERT(!empty_allow_config.sandbox.write.allow_present);
 
     const YieldTimeConfig defaults = YieldTimeConfig();
-    TEST_ASSERT(
-        resolve_yield_time_ms(defaults.exec_command, false, 0UL)
-        == DEFAULT_YIELD_TIME_EXEC_COMMAND_DEFAULT_MS
+    TEST_ASSERT_EQ(
+        (resolve_yield_time_ms(defaults.exec_command, false, 0UL)),
+        (DEFAULT_YIELD_TIME_EXEC_COMMAND_DEFAULT_MS)
     );
-    TEST_ASSERT(resolve_yield_time_ms(defaults.exec_command, true, 1UL) == 250UL);
-    TEST_ASSERT(
-        resolve_yield_time_ms(defaults.write_stdin_poll, false, 0UL)
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_DEFAULT_MS
+    TEST_ASSERT_EQ((resolve_yield_time_ms(defaults.exec_command, true, 1UL)), (250UL));
+    TEST_ASSERT_EQ(
+        (resolve_yield_time_ms(defaults.write_stdin_poll, false, 0UL)),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_DEFAULT_MS)
     );
-    TEST_ASSERT(
-        resolve_yield_time_ms(defaults.write_stdin_poll, true, 1UL)
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MIN_MS
+    TEST_ASSERT_EQ(
+        (resolve_yield_time_ms(defaults.write_stdin_poll, true, 1UL)),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MIN_MS)
     );
-    TEST_ASSERT(
-        resolve_yield_time_ms(defaults.write_stdin_poll, true, 400000UL)
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MAX_MS
+    TEST_ASSERT_EQ(
+        (resolve_yield_time_ms(defaults.write_stdin_poll, true, 400000UL)),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MAX_MS)
     );
-    TEST_ASSERT(
-        resolve_yield_time_ms(defaults.write_stdin_input, false, 0UL)
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_DEFAULT_MS
+    TEST_ASSERT_EQ(
+        (resolve_yield_time_ms(defaults.write_stdin_input, false, 0UL)),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_DEFAULT_MS)
     );
-    TEST_ASSERT(
-        resolve_yield_time_ms(defaults.write_stdin_input, true, 50000UL)
-        == DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MAX_MS
+    TEST_ASSERT_EQ(
+        (resolve_yield_time_ms(defaults.write_stdin_input, true, 50000UL)),
+        (DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MAX_MS)
     );
 
     assert_config_rejection_matrix(root, default_workdir);
@@ -948,8 +972,8 @@ int main() {
             + std::to_string(replay_total) + "\n"
     );
     const DaemonConfig replay_boundary = load_config(replay_boundary_path.string());
-    TEST_ASSERT(replay_boundary.max_open_sessions == replay_sessions);
-    TEST_ASSERT(replay_boundary.exec_replay.total_bytes == replay_total);
+    TEST_ASSERT_EQ((replay_boundary.max_open_sessions), (replay_sessions));
+    TEST_ASSERT_EQ((replay_boundary.exec_replay.total_bytes), (replay_total));
 
     const fs::path replay_overflow_path = root / "replay-budget-overflow.ini";
     write_text(
@@ -974,12 +998,12 @@ int main() {
             + (large_offsets ? "exec_replay_window_bytes = 3221225472\n" : "")
     );
     const DaemonConfig large_limits = load_config(large_limits_path.string());
-    TEST_ASSERT(large_limits.exec_replay.total_bytes == 5368709120ULL);
-    TEST_ASSERT(large_limits.max_transcript_bytes_per_broker == 5368709120ULL);
-    TEST_ASSERT(large_limits.exec_output_total_bytes == 5368709120ULL);
-    TEST_ASSERT(large_limits.exec_output_per_session_bytes == 5368709120ULL);
+    TEST_ASSERT_EQ((large_limits.exec_replay.total_bytes), (5368709120ULL));
+    TEST_ASSERT_EQ((large_limits.max_transcript_bytes_per_broker), (5368709120ULL));
+    TEST_ASSERT_EQ((large_limits.exec_output_total_bytes), (5368709120ULL));
+    TEST_ASSERT_EQ((large_limits.exec_output_per_session_bytes), (5368709120ULL));
     if (large_offsets)
-        TEST_ASSERT(large_limits.exec_replay.window_bytes == 3221225472ULL);
+        TEST_ASSERT_EQ((large_limits.exec_replay.window_bytes), (3221225472ULL));
 
     {
         const fs::path generated_path = root / "generated-id.ini";
@@ -987,16 +1011,16 @@ int main() {
         const DaemonConfig first = load_config(generated_path.string());
         TEST_ASSERT(!first.daemon_id.empty());
         const DaemonConfig second = load_config(generated_path.string());
-        TEST_ASSERT(second.daemon_id == first.daemon_id);
+        TEST_ASSERT_EQ((second.daemon_id), (first.daemon_id));
         std::ifstream generated_input(generated_path.string().c_str(), std::ios::binary);
         const std::string generated_text(
             (std::istreambuf_iterator<char>(generated_input)),
             std::istreambuf_iterator<char>()
         );
-        TEST_ASSERT(generated_text.find("# leading comment") != std::string::npos);
-        TEST_ASSERT(generated_text.find("daemon_id = ") != std::string::npos);
+        TEST_ASSERT_NE((generated_text.find("# leading comment")), (std::string::npos));
+        TEST_ASSERT_NE((generated_text.find("daemon_id = ")), (std::string::npos));
         if (test_fs::current_name_profile() != test_fs::name_profile::dos83) {
-            TEST_ASSERT(daemon_state_dir(first).find(first.daemon_id) != std::string::npos);
+            TEST_ASSERT_NE((daemon_state_dir(first).find(first.daemon_id)), (std::string::npos));
         }
 
         const fs::path explicit_path = root / "explicit-id.ini";
@@ -1008,8 +1032,8 @@ int main() {
                 + (root / "custom-state").string() + "\n"
         );
         const DaemonConfig explicit_config = load_config(explicit_path.string());
-        TEST_ASSERT(explicit_config.daemon_id == "00000000-0000-4000-8000-000000000001");
-        TEST_ASSERT(daemon_state_dir(explicit_config) == (root / "custom-state").string());
+        TEST_ASSERT_EQ((explicit_config.daemon_id), ("00000000-0000-4000-8000-000000000001"));
+        TEST_ASSERT_EQ((daemon_state_dir(explicit_config)), ((root / "custom-state").string()));
 
         StateLock first_lock(daemon_state_dir(explicit_config));
         bool locked = false;
@@ -1018,7 +1042,7 @@ int main() {
         } catch (...) {
             locked = true;
         }
-        TEST_ASSERT(locked == file_locks_enabled());
+        TEST_ASSERT_EQ((locked), (file_locks_enabled()));
 
         const fs::path empty_allowlist_path = root / "empty-allowlist.ini";
         write_text(
@@ -1042,7 +1066,7 @@ int main() {
                   "00000000-0000-4000-8000-000000000002\n"
         );
         const DaemonConfig multiple_allowlist = load_config(multiple_allowlist_path.string());
-        TEST_ASSERT(multiple_allowlist.allowed_brokers.size() == 2U);
+        TEST_ASSERT_EQ((multiple_allowlist.allowed_brokers.size()), (2U));
 
         const fs::path empty_expected_broker_path = root / "empty-expected-broker.ini";
         write_text(
@@ -1055,7 +1079,10 @@ int main() {
         {
             StateLock nested_state_lock(nested_state_dir.string());
             TEST_ASSERT(test_fs::exists(nested_state_dir));
-            TEST_ASSERT(test_fs::exists(nested_state_dir / "state.lck") == file_locks_enabled());
+            TEST_ASSERT_EQ(
+                (test_fs::exists(nested_state_dir / "state.lck")),
+                (file_locks_enabled())
+            );
         }
         {
             StateLock reacquired(nested_state_dir.string());
@@ -1075,9 +1102,9 @@ int main() {
         if (geteuid() != 0) {
             const fs::path read_only_path = root / "read-only.ini";
             write_text(read_only_path, minimal_config_text(default_workdir));
-            TEST_ASSERT(::chmod(read_only_path.string().c_str(), 0444) == 0);
+            TEST_ASSERT_EQ((::chmod(read_only_path.string().c_str(), 0444)), (0));
             TEST_ASSERT(config_rejected(read_only_path));
-            TEST_ASSERT(::chmod(read_only_path.string().c_str(), 0600) == 0);
+            TEST_ASSERT_EQ((::chmod(read_only_path.string().c_str(), 0600)), (0));
         }
 
         const fs::path mode_path = root / "mode-preserved.ini";
@@ -1086,7 +1113,7 @@ int main() {
         (void)load_config(mode_path.string());
         const unsigned mode =
             static_cast<unsigned>(test_fs::status(mode_path).permissions()) & 0700U;
-        TEST_ASSERT(mode == 0700U);
+        TEST_ASSERT_EQ((mode), (0700U));
 #endif
     }
 

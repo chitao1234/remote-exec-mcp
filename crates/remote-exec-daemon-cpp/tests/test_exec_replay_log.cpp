@@ -69,17 +69,17 @@ void test_window_trims_and_reads_absolute_offsets() {
     TEST_ASSERT(log.append("ijkl"));
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
-    TEST_ASSERT(snapshot.earliest_offset == 4U);
-    TEST_ASSERT(snapshot.total_bytes == 12U);
+    TEST_ASSERT_EQ((snapshot.earliest_offset), (4U));
+    TEST_ASSERT_EQ((snapshot.total_bytes), (12U));
     TEST_ASSERT(!snapshot.terminal);
 
     const ExecReplayLog::ReadResult all = log.read(0U, 64U);
-    TEST_ASSERT(all.from_offset == 4U);
-    TEST_ASSERT(all.bytes == "efghijkl");
+    TEST_ASSERT_EQ((all.from_offset), (4U));
+    TEST_ASSERT_EQ((all.bytes), ("efghijkl"));
 
     const ExecReplayLog::ReadResult tail = log.read(8U, 64U);
-    TEST_ASSERT(tail.from_offset == 8U);
-    TEST_ASSERT(tail.bytes == "ijkl");
+    TEST_ASSERT_EQ((tail.from_offset), (8U));
+    TEST_ASSERT_EQ((tail.bytes), ("ijkl"));
 
     // The private replay file is circular, not the agent-facing transcript.
     TEST_ASSERT(test_fs::read_file_bytes(root / "00000000.bin").size() <= 11U);
@@ -94,8 +94,9 @@ void test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting() {
         produced += text;
         TEST_ASSERT(log.append(text));
         const auto snapshot = log.snapshot();
-        TEST_ASSERT(
-            log.read(0U, produced.size()).bytes == produced.substr(snapshot.earliest_offset)
+        TEST_ASSERT_EQ(
+            (log.read(0U, produced.size()).bytes),
+            (produced.substr(snapshot.earliest_offset))
         );
         TEST_ASSERT(snapshot.total_bytes - snapshot.earliest_offset <= 20U);
     }
@@ -104,10 +105,10 @@ void test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting() {
     TEST_ASSERT(before.size() <= 20U);
     TEST_ASSERT(log.trim_to(log.total_bytes()));
     TEST_ASSERT(log.read(0U, 100U).bytes.empty());
-    TEST_ASSERT(test_fs::read_file_bytes(path) == before);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(path)), (before));
     TEST_ASSERT(!test_fs::exists(root / "00000000.tmp"));
     TEST_ASSERT(log.append("after-ack"));
-    TEST_ASSERT(log.read(produced.size(), 100U).bytes == "after-ack");
+    TEST_ASSERT_EQ((log.read(produced.size(), 100U).bytes), ("after-ack"));
 }
 
 void test_tiny_replay_windows_keep_complete_unicode_characters() {
@@ -119,8 +120,11 @@ void test_tiny_replay_windows_keep_complete_unicode_characters() {
         ExecReplayLog log((root / (std::to_string(window) + ".bin")).string(), window);
         TEST_ASSERT(log.append(text));
         const auto snapshot = log.snapshot();
-        TEST_ASSERT((static_cast<unsigned char>(text[snapshot.earliest_offset]) & 0xC0U) != 0x80U);
-        TEST_ASSERT(log.read(0U, 100U).bytes == text.substr(snapshot.earliest_offset));
+        TEST_ASSERT_NE(
+            ((static_cast<unsigned char>(text[snapshot.earliest_offset]) & 0xC0U)),
+            (0x80U)
+        );
+        TEST_ASSERT_EQ((log.read(0U, 100U).bytes), (text.substr(snapshot.earliest_offset)));
         TEST_ASSERT(snapshot.total_bytes - snapshot.earliest_offset <= window + 3U);
     }
 }
@@ -130,7 +134,7 @@ void test_large_appends_keep_a_small_private_file() {
     ExecReplayLog log((root / "00000000.bin").string(), 8U);
     for (unsigned i = 0U; i < 100U; ++i) {
         TEST_ASSERT(log.append(std::string(65536U, 'x')));
-        TEST_ASSERT(log.read(0U, 100U).bytes == "xxxxxxxx");
+        TEST_ASSERT_EQ((log.read(0U, 100U).bytes), ("xxxxxxxx"));
         TEST_ASSERT(log.trim_to(log.total_bytes()));
     }
     TEST_ASSERT(test_fs::read_file_bytes(root / "00000000.bin").size() <= 11U);
@@ -145,17 +149,17 @@ void test_memory_replay_is_bounded_and_notified_without_creating_a_file() {
     TEST_ASSERT(log.append("tail"));
 
     const auto snapshot = log.snapshot();
-    TEST_ASSERT(snapshot.total_bytes == 12U);
+    TEST_ASSERT_EQ((snapshot.total_bytes), (12U));
     TEST_ASSERT(snapshot.earliest_offset > 0U);
-    TEST_ASSERT(log.read(0U, 32U).bytes == "\xf0\x9f\x99\x82ztail");
-    TEST_ASSERT((static_cast<unsigned char>(log.read(0U, 32U).bytes[0]) & 0xC0U) != 0x80U);
+    TEST_ASSERT_EQ((log.read(0U, 32U).bytes), ("\xf0\x9f\x99\x82ztail"));
+    TEST_ASSERT_NE(((static_cast<unsigned char>(log.read(0U, 32U).bytes[0]) & 0xC0U)), (0x80U));
     TEST_ASSERT(notifications.load() >= 2U);
     TEST_ASSERT(log.finish_capture());
     TEST_ASSERT(!log.terminal());
     log.unsubscribe(subscription);
     log.mark_discard();
     TEST_ASSERT(log.discard_files());
-    TEST_ASSERT(log.total_bytes() == 12U);
+    TEST_ASSERT_EQ((log.total_bytes()), (12U));
     TEST_ASSERT(log.read(0U, 32U).bytes.empty());
 }
 
@@ -172,7 +176,7 @@ void test_memory_replay_root_does_not_create_its_configured_directory() {
     TEST_ASSERT(output->path().empty());
     TEST_ASSERT(!test_fs::exists(unused));
     TEST_ASSERT(output->append("kept in memory"));
-    TEST_ASSERT(output->read(0U, 100U).bytes == "kept in memory");
+    TEST_ASSERT_EQ((output->read(0U, 100U).bytes), ("kept in memory"));
 }
 
 void test_ack_trim_moves_the_earliest_offset() {
@@ -182,12 +186,12 @@ void test_ack_trim_moves_the_earliest_offset() {
     TEST_ASSERT(log.trim_to(6U));
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
-    TEST_ASSERT(snapshot.earliest_offset == 6U);
-    TEST_ASSERT(snapshot.total_bytes == 11U);
+    TEST_ASSERT_EQ((snapshot.earliest_offset), (6U));
+    TEST_ASSERT_EQ((snapshot.total_bytes), (11U));
 
     const ExecReplayLog::ReadResult rest = log.read(0U, 64U);
-    TEST_ASSERT(rest.from_offset == 6U);
-    TEST_ASSERT(rest.bytes == "world");
+    TEST_ASSERT_EQ((rest.from_offset), (6U));
+    TEST_ASSERT_EQ((rest.bytes), ("world"));
 }
 
 void test_utf8_trim_never_splits_a_character() {
@@ -196,15 +200,15 @@ void test_utf8_trim_never_splits_a_character() {
     TEST_ASSERT(log.append("a\xc3\xa9"));
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
-    TEST_ASSERT(snapshot.earliest_offset == 1U);
-    TEST_ASSERT(snapshot.total_bytes == 3U);
+    TEST_ASSERT_EQ((snapshot.earliest_offset), (1U));
+    TEST_ASSERT_EQ((snapshot.total_bytes), (3U));
 
     const ExecReplayLog::ReadResult rest = log.read(0U, 64U);
-    TEST_ASSERT(rest.bytes == "\xc3\xa9");
+    TEST_ASSERT_EQ((rest.bytes), ("\xc3\xa9"));
 
     const ExecReplayLog::ReadResult partial = log.read(1U, 1U);
-    TEST_ASSERT(partial.from_offset == 1U);
-    TEST_ASSERT(partial.bytes == "\xc3\xa9");
+    TEST_ASSERT_EQ((partial.from_offset), (1U));
+    TEST_ASSERT_EQ((partial.bytes), ("\xc3\xa9"));
 }
 
 void test_replay_chunk_boundaries_preserve_unicode() {
@@ -217,7 +221,7 @@ void test_replay_chunk_boundaries_preserve_unicode() {
         std::uint64_t offset = 0U;
         while (offset < text.size()) {
             const auto read = log.read(offset, limit);
-            TEST_ASSERT(read.from_offset == offset);
+            TEST_ASSERT_EQ((read.from_offset), (offset));
             TEST_ASSERT(!read.bytes.empty());
             TEST_ASSERT(
                 utf8_text::valid(
@@ -228,18 +232,18 @@ void test_replay_chunk_boundaries_preserve_unicode() {
             received += read.bytes;
             offset += read.bytes.size();
         }
-        TEST_ASSERT(received == text);
+        TEST_ASSERT_EQ((received), (text));
     }
     for (const auto limit : {64U * 1024U, 256U * 1024U}) {
         const auto prefix = log.total_bytes();
         const std::string complete(limit - 1U, 'x');
         TEST_ASSERT(log.append(complete + "\xc3\xa9\xf0\x9f\x99\x82"));
         const auto first = log.read(prefix, limit);
-        TEST_ASSERT(first.from_offset == prefix);
-        TEST_ASSERT(first.bytes == complete);
+        TEST_ASSERT_EQ((first.from_offset), (prefix));
+        TEST_ASSERT_EQ((first.bytes), (complete));
         const auto second = log.read(prefix + first.bytes.size(), limit);
-        TEST_ASSERT(second.from_offset == prefix + complete.size());
-        TEST_ASSERT(second.bytes == "\xc3\xa9\xf0\x9f\x99\x82");
+        TEST_ASSERT_EQ((second.from_offset), (prefix + complete.size()));
+        TEST_ASSERT_EQ((second.bytes), ("\xc3\xa9\xf0\x9f\x99\x82"));
     }
 }
 
@@ -254,16 +258,16 @@ void test_bulk_stdio_write_preserves_binary_bytes_and_reports_failure() {
         TEST_ASSERT(output.valid());
         TEST_ASSERT(stdio_retry::fwrite_all(output.get(), nullptr, 0U));
         TEST_ASSERT(stdio_retry::fwrite_all(output.get(), bytes.data(), bytes.size()));
-        TEST_ASSERT(output.close() == 0);
+        TEST_ASSERT_EQ((output.close()), (0));
     }
-    TEST_ASSERT(test_fs::read_file_bytes(path) == bytes);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(path)), (bytes));
     {
         ScopedFile input(test_fs::open_file(path, "rb"));
         TEST_ASSERT(input.valid());
         TEST_ASSERT(!stdio_retry::fwrite_all(input.get(), bytes.data(), bytes.size()));
         TEST_ASSERT(std::ferror(input.get()));
     }
-    TEST_ASSERT(test_fs::read_file_bytes(path) == bytes);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(path)), (bytes));
     test_fs::remove_all(root);
 }
 
@@ -281,11 +285,11 @@ void test_large_replay_write_crosses_ring_and_utf8_boundaries() {
         TEST_ASSERT(log.append(next));
         text += next;
         const auto snapshot = log.snapshot();
-        TEST_ASSERT(snapshot.total_bytes == text.size());
+        TEST_ASSERT_EQ((snapshot.total_bytes), (text.size()));
         TEST_ASSERT(snapshot.earliest_offset > 0U);
         const auto read = log.read(0U, text.size());
-        TEST_ASSERT(read.from_offset == snapshot.earliest_offset);
-        TEST_ASSERT(read.bytes == text.substr(snapshot.earliest_offset));
+        TEST_ASSERT_EQ((read.from_offset), (snapshot.earliest_offset));
+        TEST_ASSERT_EQ((read.bytes), (text.substr(snapshot.earliest_offset)));
         TEST_ASSERT(test_fs::read_file_bytes(path).size() <= window + 3U);
     }
     test_fs::remove_all(root);
@@ -316,7 +320,7 @@ void test_bulk_transcript_append_preserves_overlap_and_offsets() {
     {
         TranscriptStore store(config);
         TEST_ASSERT(store.open_session("owner", "bulk", &opened, &error));
-        TEST_ASSERT(opened.total_bytes == expected.size());
+        TEST_ASSERT_EQ((opened.total_bytes), (expected.size()));
         std::string read;
         std::uint64_t from = 0U, total = 0U, earliest = 0U;
         TEST_ASSERT(
@@ -340,12 +344,12 @@ void test_finish_publishes_terminal_without_a_disk_shadow() {
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
     TEST_ASSERT(snapshot.terminal);
-    TEST_ASSERT(*snapshot.terminal->outcome.as_exited()->as_code() == 7);
+    TEST_ASSERT_EQ((*snapshot.terminal->outcome.as_exited()->as_code()), (7));
     TEST_ASSERT(!snapshot.terminal->outcome.as_exited()->as_signal());
-    TEST_ASSERT(snapshot.terminal->wall_time_ms == 1250U);
+    TEST_ASSERT_EQ((snapshot.terminal->wall_time_ms), (1250U));
 
     TEST_ASSERT(!test_fs::exists(root / "exit.json"));
-    TEST_ASSERT(test_fs::read_file_bytes(root / "00000000.bin") == "done");
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(root / "00000000.bin")), ("done"));
 }
 
 void test_finish_records_a_signal() {
@@ -359,7 +363,7 @@ void test_finish_records_a_signal() {
 
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
     TEST_ASSERT(snapshot.terminal);
-    TEST_ASSERT(*snapshot.terminal->outcome.as_exited()->as_signal() == 9);
+    TEST_ASSERT_EQ((*snapshot.terminal->outcome.as_exited()->as_signal()), (9));
 
     TEST_ASSERT(!test_fs::exists(root / "exit.json"));
 }
@@ -370,13 +374,13 @@ void test_retention_floor_blocks_ack_trim() {
     TEST_ASSERT(log.append("abcdefgh"));
     log.set_retention_floor(0U);
     TEST_ASSERT(log.trim_to(4U));
-    TEST_ASSERT(log.earliest_offset() == 0U);
-    TEST_ASSERT(log.read(0U, 64U).bytes == "abcdefgh");
+    TEST_ASSERT_EQ((log.earliest_offset()), (0U));
+    TEST_ASSERT_EQ((log.read(0U, 64U).bytes), ("abcdefgh"));
 
     log.clear_retention_floor();
     TEST_ASSERT(log.trim_to(4U));
-    TEST_ASSERT(log.earliest_offset() == 4U);
-    TEST_ASSERT(log.read(0U, 64U).bytes == "efgh");
+    TEST_ASSERT_EQ((log.earliest_offset()), (4U));
+    TEST_ASSERT_EQ((log.read(0U, 64U).bytes), ("efgh"));
 }
 
 void test_retention_floor_does_not_block_overflow() {
@@ -386,8 +390,8 @@ void test_retention_floor_does_not_block_overflow() {
     log.set_retention_floor(0U);
     TEST_ASSERT(log.append("efgh"));
     const ExecReplayLog::Snapshot snapshot = log.snapshot();
-    TEST_ASSERT(snapshot.earliest_offset == 4U);
-    TEST_ASSERT(snapshot.total_bytes == 8U);
+    TEST_ASSERT_EQ((snapshot.earliest_offset), (4U));
+    TEST_ASSERT_EQ((snapshot.total_bytes), (8U));
 }
 
 void test_discard_removes_only_its_capture_file() {
@@ -438,8 +442,8 @@ void test_replay_root_cleans_other_instances() {
     TEST_ASSERT(fits_short_paths(root.string(), separate->path()));
     ExecReplayRoot distinct(config, ".._escape");
     const auto distinct_log = distinct.open();
-    TEST_ASSERT(distinct.daemon_dir() != unrelated.daemon_dir());
-    TEST_ASSERT(separate->read(0U, 100U).bytes == "other daemon");
+    TEST_ASSERT_NE((distinct.daemon_dir()), (unrelated.daemon_dir()));
+    TEST_ASSERT_EQ((separate->read(0U, 100U).bytes), ("other daemon"));
     const auto legacy = root / "9d2fd858-1907-477d-a284-91847613dd84";
     const auto foreign = root / "00000000-0000-4000-8000-000000000001";
     test_fs::create_directories(legacy / "inst_old" / "sess_old");
@@ -452,7 +456,7 @@ void test_replay_root_cleans_other_instances() {
         TEST_ASSERT(!test_fs::exists(legacy));
         TEST_ASSERT(test_fs::exists(foreign));
         const auto two = replay.open();
-        TEST_ASSERT(one->path() != two->path());
+        TEST_ASSERT_NE((one->path()), (two->path()));
         TEST_ASSERT(fits_short_paths(root.string(), one->path()));
         TEST_ASSERT(fits_short_paths(root.string(), two->path()));
         TEST_ASSERT(one->append("released"));
@@ -460,7 +464,7 @@ void test_replay_root_cleans_other_instances() {
         one->mark_discard();
         TEST_ASSERT(one->discard_files());
         TEST_ASSERT(!test_fs::exists(test_fs::path(one->path())));
-        TEST_ASSERT(two->read(0U, 100U).bytes == "kept");
+        TEST_ASSERT_EQ((two->read(0U, 100U).bytes), ("kept"));
         stale = two->path();
     }
     test_fs::write_file_bytes(test_fs::path(stale), "left by interrupted process");
@@ -468,8 +472,8 @@ void test_replay_root_cleans_other_instances() {
     const auto current = restarted.open();
     TEST_ASSERT(!test_fs::exists(test_fs::path(stale)));
     TEST_ASSERT(current->append("fresh"));
-    TEST_ASSERT(current->read(0U, 100U).bytes == "fresh");
-    TEST_ASSERT(separate->read(0U, 100U).bytes == "other daemon");
+    TEST_ASSERT_EQ((current->read(0U, 100U).bytes), ("fresh"));
+    TEST_ASSERT_EQ((separate->read(0U, 100U).bytes), ("other daemon"));
 }
 
 void test_new_replay_never_truncates_an_existing_capture() {
@@ -484,7 +488,7 @@ void test_new_replay_never_truncates_an_existing_capture() {
         rejected = true;
     }
     TEST_ASSERT(rejected);
-    TEST_ASSERT(retained.read(0U, 100U).bytes == "kept");
+    TEST_ASSERT_EQ((retained.read(0U, 100U).bytes), ("kept"));
 }
 
 void test_replay_final_owner_removes_unregistered_capture() {
@@ -529,14 +533,14 @@ void test_transcript_root_lock_has_a_short_name_and_one_owner() {
     config.dir = root.string();
     {
         TranscriptStore store(config);
-        TEST_ASSERT(test_fs::exists(root / "transcr.lck") == file_locks_enabled());
+        TEST_ASSERT_EQ((test_fs::exists(root / "transcr.lck")), (file_locks_enabled()));
         bool rejected = false;
         try {
             TranscriptStore second(config);
         } catch (const std::runtime_error&) {
             rejected = true;
         }
-        TEST_ASSERT(rejected == file_locks_enabled());
+        TEST_ASSERT_EQ((rejected), (file_locks_enabled()));
     }
     {
         TranscriptStore reopened(config);
@@ -597,10 +601,10 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
         TEST_ASSERT(
             opened.seal && opened.seal->captured_through == 103U && opened.received_offset == 103U
         );
-        TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "preEND");
+        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(opened.path))), ("preEND"));
         TEST_ASSERT(store.open_session("test-broker", "tail", &opened, &error));
-        TEST_ASSERT(opened.received_offset == 103U);
-        TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "END");
+        TEST_ASSERT_EQ((opened.received_offset), (103U));
+        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(opened.path))), ("END"));
     }
 }
 
@@ -657,11 +661,11 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
             && remote_exec::id_tlv::encode(*opened.seal, 0U)
                    == remote_exec::id_tlv::encode(seal, 0U)
         );
-        TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(opened.path)) == "preEND");
+        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(opened.path))), ("preEND"));
     }
     std::uint16_t minor;
     fields = read_disk_record(path, &minor);
-    TEST_ASSERT(minor == 9U);
+    TEST_ASSERT_EQ((minor), (9U));
     std::vector<std::uint8_t> saved;
     TEST_ASSERT(fields.get(901U, &saved, &error) && saved == future);
     TEST_ASSERT(fields.get(disk_layout::Root::SEAL, &saved, &error) && saved == seal_bytes);
@@ -738,7 +742,7 @@ void test_transcript_control_characters_survive_metadata_reopen() {
             &error
         )
     );
-    TEST_ASSERT(metadata.id == id);
+    TEST_ASSERT_EQ((metadata.id), (id));
     TEST_ASSERT(metadata.gaps.size() == 1U && metadata.gaps[0].reason == reason);
     {
         TranscriptStore store(config);
@@ -750,7 +754,7 @@ void test_transcript_control_characters_survive_metadata_reopen() {
             && remote_exec::id_tlv::encode(*opened.seal, 0U)
                    == remote_exec::id_tlv::encode(seal, 0U)
         );
-        TEST_ASSERT(test_fs::read_file_bytes(test_fs::path(path)) == "preEND");
+        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(path))), ("preEND"));
         std::string bytes;
         std::uint64_t from, total, earliest;
         TEST_ASSERT(
@@ -778,9 +782,9 @@ void test_transcript_invalid_utf8_does_not_publish_a_seal() {
         lost.error.value.message = "invalid UTF-8: \xff";
         invalid.completion = remote_exec::wire::BrokerCompletion::source_lost(lost);
         TEST_ASSERT(!store.seal("test-broker", "source", invalid, &error));
-        TEST_ASSERT(error.find("encode transcript metadata") != std::string::npos);
-        TEST_ASSERT(error.find("UTF-8") != std::string::npos);
-        TEST_ASSERT(error.find("source.tlv") != std::string::npos);
+        TEST_ASSERT_NE((error.find("encode transcript metadata")), (std::string::npos));
+        TEST_ASSERT_NE((error.find("UTF-8")), (std::string::npos));
+        TEST_ASSERT_NE((error.find("source.tlv")), (std::string::npos));
         TEST_ASSERT(store.open_session("test-broker", "source", &opened, &error));
         TEST_ASSERT(!opened.seal);
         TEST_ASSERT(store.seal("test-broker", "source", valid, &error));
@@ -811,13 +815,13 @@ void test_replay_changes_notify_only_on_real_progress() {
     const auto subscription = log.subscribe([&changed]() { ++changed; });
     TEST_ASSERT(log.version() == 0U && changed == 0U);
     TEST_ASSERT(log.append("data"));
-    TEST_ASSERT(changed == 1U);
+    TEST_ASSERT_EQ((changed), (1U));
     TEST_ASSERT(log.finish_capture());
     log.publish_terminal(test_exec::terminal(4U));
-    TEST_ASSERT(changed == 2U);
+    TEST_ASSERT_EQ((changed), (2U));
     log.unsubscribe(subscription);
     log.mark_discard();
-    TEST_ASSERT(changed == 2U);
+    TEST_ASSERT_EQ((changed), (2U));
 }
 
 void test_discard_requires_actual_file_removal_and_can_retry() {
@@ -829,7 +833,7 @@ void test_discard_requires_actual_file_removal_and_can_retry() {
     test_fs::create_directories(destination);
     test_fs::write_file_bytes(destination / "blocker", "keep");
     TEST_ASSERT(!path_utils::remove_path(destination.string()));
-    TEST_ASSERT(errno != ENOENT);
+    TEST_ASSERT_NE((errno), (ENOENT));
     ExecReplayLog log(
         destination.string(),
         1024U,
@@ -875,15 +879,15 @@ void test_transcript_cleanup_tries_all_paths_and_retains_failed_entry() {
     TEST_ASSERT(!test_fs::exists(metadata));
     TEST_ASSERT(!test_fs::exists(owner / "one.log.tmp"));
     TEST_ASSERT(!test_fs::exists(owner / "one.tlv.tmp"));
-    TEST_ASSERT(store.retained_bytes_for_broker("test-broker") == 3U);
+    TEST_ASSERT_EQ((store.retained_bytes_for_broker("test-broker")), (3U));
     TEST_ASSERT(!store.maintain(&error));
-    TEST_ASSERT(error.find("remove retained transcript") != std::string::npos);
-    TEST_ASSERT(error.find("one.log") != std::string::npos);
-    TEST_ASSERT(error.find("errno") != std::string::npos);
+    TEST_ASSERT_NE((error.find("remove retained transcript")), (std::string::npos));
+    TEST_ASSERT_NE((error.find("one.log")), (std::string::npos));
+    TEST_ASSERT_NE((error.find("errno")), (std::string::npos));
     TEST_ASSERT(store.open_session("test-broker", "two", &opened, &error));
     test_fs::remove_all(payload);
     TEST_ASSERT(store.maintain(&error));
-    TEST_ASSERT(store.retained_bytes_for_broker("test-broker") == 0U);
+    TEST_ASSERT_EQ((store.retained_bytes_for_broker("test-broker")), (0U));
     TEST_ASSERT(store.open_session("test-broker", "two", &opened, &error));
 }
 
@@ -911,19 +915,19 @@ void test_owner_maintenance_failure_preserves_completed_archive_results() {
     error.clear();
     TEST_ASSERT(store.append("test-broker", "live", 0U, "x", &error));
     TEST_ASSERT(error.empty());
-    TEST_ASSERT(store.retained_bytes_for_broker("test-broker") == 4U);
+    TEST_ASSERT_EQ((store.retained_bytes_for_broker("test-broker")), (4U));
     TEST_ASSERT(test_fs::exists(old / "blocker"));
     // Maintenance may trim the live prefix. The source cursor and the read
     // result remain valid and its own error must not become a cleanup error.
     TEST_ASSERT(store.open_session("test-broker", "live", &opened, &error));
-    TEST_ASSERT(opened.total_bytes == 1U);
+    TEST_ASSERT_EQ((opened.total_bytes), (1U));
     std::string bytes;
     TEST_ASSERT(
         store.read("test-broker", "live", 0U, 32U, &bytes, nullptr, nullptr, nullptr, &error)
     );
     error.clear();
     TEST_ASSERT(!store.append("test-broker", "live", 8U, "bad", &error));
-    TEST_ASSERT(error == "transcript append starts past the current end");
+    TEST_ASSERT_EQ((error), ("transcript append starts past the current end"));
     TEST_ASSERT(store.seal("test-broker", "live", test_exec::seal(1U), &error));
     // The blocked archive remains accounted and can be reclaimed later.
     test_fs::remove_all(old);
@@ -949,16 +953,16 @@ void test_rotation_temporary_failure_keeps_original_archive_retryable() {
     test_fs::write_file_bytes(temporary / "blocker", "cannot open temporary output");
     std::uint64_t freed = 0U;
     TEST_ASSERT(!store.rotate_for_quota("test-broker", "live", 2U, &freed, &error));
-    TEST_ASSERT(error.find("rotation destination") != std::string::npos);
-    TEST_ASSERT(freed == 0U);
-    TEST_ASSERT(test_fs::read_file_bytes(path) == "abcdef");
+    TEST_ASSERT_NE((error.find("rotation destination")), (std::string::npos));
+    TEST_ASSERT_EQ((freed), (0U));
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(path)), ("abcdef"));
     TEST_ASSERT(store.open_session("test-broker", "live", &opened, &error));
     TEST_ASSERT(opened.earliest_offset == 0U && opened.total_bytes == 6U);
     test_fs::remove_all(temporary);
     TEST_ASSERT(store.append("test-broker", "live", 6U, "gh", &error));
     TEST_ASSERT(store.rotate_for_quota("test-broker", "live", 2U, &freed, &error));
-    TEST_ASSERT(freed == 2U);
-    TEST_ASSERT(test_fs::read_file_bytes(path) == "cdefgh");
+    TEST_ASSERT_EQ((freed), (2U));
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(path)), ("cdefgh"));
     TEST_ASSERT(store.seal("test-broker", "live", test_exec::seal(8U), &error));
 }
 
@@ -973,13 +977,13 @@ void test_capture_acceptance_wakes_without_polling_and_completes_once() {
         acceptance->wait();
         done->set_value();
     });
-    TEST_ASSERT(entered_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    TEST_ASSERT(ready.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+    TEST_ASSERT_EQ((entered_ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+    TEST_ASSERT_EQ((ready.wait_for(std::chrono::milliseconds(0))), (std::future_status::timeout));
     // Capture completion and cancellation can race for the same producer.
     std::thread capture([acceptance]() { acceptance->accept(); });
     acceptance->accept();
     capture.join();
-    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     reader.join();
     acceptance->accept(); // A later retirement/shutdown wake is harmless.
     acceptance->wait();
@@ -1028,9 +1032,9 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
     test_fs::create_directories(temporary);
     test_fs::write_file_bytes(temporary / "blocker", "keep");
     TEST_ASSERT(!reopened.seal("test-broker", "blocked", test_exec::seal(0U), &error));
-    TEST_ASSERT(error.find("open transcript metadata") != std::string::npos);
-    TEST_ASSERT(error.find("blocked.tlv.tmp") != std::string::npos);
-    TEST_ASSERT(error.find("errno") != std::string::npos);
+    TEST_ASSERT_NE((error.find("open transcript metadata")), (std::string::npos));
+    TEST_ASSERT_NE((error.find("blocked.tlv.tmp")), (std::string::npos));
+    TEST_ASSERT_NE((error.find("errno")), (std::string::npos));
     // Reopening retries an incomplete checkpoint, so the real I/O failure
     // must stay visible until its cause is removed.
     TEST_ASSERT(!reopened.open_session("test-broker", "blocked", &opened, &error));
@@ -1044,9 +1048,9 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
         const auto temporary = root / "@746573742d62726f6b6572" / "close-failure.tlv.tmp";
         test_fs::create_symlink(test_fs::path("/dev/full"), temporary);
         TEST_ASSERT(!reopened.seal("test-broker", "close-failure", test_exec::seal(0U), &error));
-        TEST_ASSERT(error.find("fclose transcript metadata") != std::string::npos);
-        TEST_ASSERT(error.find("close-failure.tlv.tmp") != std::string::npos);
-        TEST_ASSERT(error.find("errno") != std::string::npos);
+        TEST_ASSERT_NE((error.find("fclose transcript metadata")), (std::string::npos));
+        TEST_ASSERT_NE((error.find("close-failure.tlv.tmp")), (std::string::npos));
+        TEST_ASSERT_NE((error.find("errno")), (std::string::npos));
         test_fs::remove_all(temporary);
         TEST_ASSERT(reopened.open_session("test-broker", "close-failure", &opened, &error));
         TEST_ASSERT(!opened.seal);
@@ -1071,11 +1075,11 @@ void test_failed_replay_write_does_not_publish_or_read_invalid_output() {
     } catch (...) {
         failure = exception_message(std::current_exception());
     }
-    TEST_ASSERT(failure.find("00000000.bin") != std::string::npos);
+    TEST_ASSERT_NE((failure.find("00000000.bin")), (std::string::npos));
     TEST_ASSERT(
         failure.find("fwrite") != std::string::npos || failure.find("fflush") != std::string::npos
     );
-    TEST_ASSERT(log.total_bytes() == 0U);
+    TEST_ASSERT_EQ((log.total_bytes()), (0U));
     TEST_ASSERT(log.read(0U, 100U).bytes.empty());
     bool closed_failure = false;
     try {
@@ -1102,10 +1106,10 @@ void test_replay_read_failure_is_not_empty_output() {
     } catch (...) {
         failure = exception_message(std::current_exception());
     }
-    TEST_ASSERT(failure.find("EOF") != std::string::npos);
-    TEST_ASSERT(failure.find("00000000.bin") != std::string::npos);
-    TEST_ASSERT(failure.find("offset 0") != std::string::npos);
-    TEST_ASSERT(log.total_bytes() == 14U);
+    TEST_ASSERT_NE((failure.find("EOF")), (std::string::npos));
+    TEST_ASSERT_NE((failure.find("00000000.bin")), (std::string::npos));
+    TEST_ASSERT_NE((failure.find("offset 0")), (std::string::npos));
+    TEST_ASSERT_EQ((log.total_bytes()), (14U));
     TEST_ASSERT(log.terminal() && log.terminal()->final_offset == 14U);
     TEST_ASSERT(log.read(14U, 100U).bytes.empty()); // Genuine end remains empty.
 }
@@ -1128,19 +1132,19 @@ void test_source_io_delivers_failures_and_continues_serial_work() {
             }
         },
         [owner_id, &completions](std::exception_ptr failure) {
-            TEST_ASSERT(std::this_thread::get_id() == owner_id);
+            TEST_ASSERT_EQ((std::this_thread::get_id()), (owner_id));
             const auto message = exception_message(failure);
-            TEST_ASSERT(message.find("capture append") != std::string::npos);
-            TEST_ASSERT(message.find("native boundary") != std::string::npos);
-            TEST_ASSERT(++completions == 1U);
+            TEST_ASSERT_NE((message.find("capture append")), (std::string::npos));
+            TEST_ASSERT_NE((message.find("native boundary")), (std::string::npos));
+            TEST_ASSERT_EQ((++completions), (1U));
         }
     );
     output->enqueue_io(
         []() { throw 17; },
         [owner_id, &completions](std::exception_ptr failure) {
-            TEST_ASSERT(std::this_thread::get_id() == owner_id);
-            TEST_ASSERT(exception_message(failure).find("non-standard") != std::string::npos);
-            TEST_ASSERT(++completions == 2U);
+            TEST_ASSERT_EQ((std::this_thread::get_id()), (owner_id));
+            TEST_ASSERT_NE((exception_message(failure).find("non-standard")), (std::string::npos));
+            TEST_ASSERT_EQ((++completions), (2U));
         }
     );
     std::promise<void> done;
@@ -1149,15 +1153,15 @@ void test_source_io_delivers_failures_and_continues_serial_work() {
         [output]() { TEST_ASSERT(output->append("after failure")); },
         [&completions, &done](std::exception_ptr failure) {
             TEST_ASSERT(!failure);
-            TEST_ASSERT(++completions == 3U);
+            TEST_ASSERT_EQ((++completions), (3U));
             done.set_value();
         }
     );
-    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    TEST_ASSERT(output->read(0U, 100U).bytes == "after failure");
+    TEST_ASSERT_EQ((ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+    TEST_ASSERT_EQ((output->read(0U, 100U).bytes), ("after failure"));
     loop.stop();
     owner.join();
-    TEST_ASSERT(completions.load() == 3U);
+    TEST_ASSERT_EQ((completions.load()), (3U));
 }
 
 void test_source_io_waits_for_pool_capacity_and_serializes_work() {
@@ -1173,7 +1177,7 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
         entered->set_value();
         released.wait();
     }));
-    TEST_ASSERT(entered_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((entered_ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     TEST_ASSERT(pool.post([]() {})); // Fill the worker queue as well.
     const auto output = std::make_shared<ExecReplayLog>((root / "00000000.bin").string(), 1024U);
     output->configure_io(&loop, &pool);
@@ -1182,15 +1186,15 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
     output->enqueue_io(
         [output, &completed]() {
             TEST_ASSERT(output->append("first"));
-            TEST_ASSERT(++completed == 1U);
+            TEST_ASSERT_EQ((++completed), (1U));
         },
         [](std::exception_ptr failure) { TEST_ASSERT(!failure); }
     );
     output->enqueue_io(
         [output, &completed]() {
-            TEST_ASSERT(output->read(0U, 100U).bytes == "first");
+            TEST_ASSERT_EQ((output->read(0U, 100U).bytes), ("first"));
             TEST_ASSERT(output->append("second"));
-            TEST_ASSERT(++completed == 2U);
+            TEST_ASSERT_EQ((++completed), (2U));
         },
         [](std::exception_ptr failure) { TEST_ASSERT(!failure); }
     );
@@ -1200,7 +1204,7 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
         [output, &completed]() {
             TEST_ASSERT(output->finish_capture());
             TEST_ASSERT(!output->terminal());
-            TEST_ASSERT(++completed == 3U);
+            TEST_ASSERT_EQ((++completed), (3U));
         },
         [output, done](std::exception_ptr failure) {
             TEST_ASSERT(!failure);
@@ -1208,18 +1212,18 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
             done->set_value();
         }
     );
-    TEST_ASSERT(completed.load() == 0U);
+    TEST_ASSERT_EQ((completed.load()), (0U));
     TEST_ASSERT(!output->terminal());
     release->set_value();
-    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     TEST_ASSERT(output->terminal() && output->terminal()->final_offset == 11U);
-    TEST_ASSERT(output->read(0U, 100U).bytes == "firstsecond");
+    TEST_ASSERT_EQ((output->read(0U, 100U).bytes), ("firstsecond"));
     // Merely leaving a terminal source idle does not enqueue more disk work.
     const auto drained = std::make_shared<std::promise<void>>();
     auto drained_ready = drained->get_future();
     loop.post([&loop, drained]() { loop.post([drained]() { drained->set_value(); }); });
-    TEST_ASSERT(drained_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    TEST_ASSERT(completed.load() == 3U);
+    TEST_ASSERT_EQ((drained_ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+    TEST_ASSERT_EQ((completed.load()), (3U));
     loop.stop();
     owner.join();
 }
@@ -1228,6 +1232,7 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
 } // namespace
 
 int main() {
+    TEST_SUITE("exec-replay-log");
 #if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported()) {
         test_bulk_transcript_append_preserves_overlap_and_offsets();

@@ -25,7 +25,7 @@ inline void run_file_limit_tests() {
     read.limit = 10U;
     read.max_bytes = 128U;
     const auto initial = read_file_text(paths, settings, read);
-    TEST_ASSERT(initial.lines_returned == 1U);
+    TEST_ASSERT_EQ((initial.lines_returned), (1U));
     TEST_ASSERT(initial.has_total_lines && initial.total_lines == 1U && initial.eof);
 
     auto missing = read;
@@ -35,8 +35,8 @@ inline void run_file_limit_tests() {
         (void)read_file_text(paths, settings, missing);
     } catch (const FileFailure& error) {
         missing_failed = error.code == FileRpcCode::Missing;
-        TEST_ASSERT(std::string(error.what()).find("missing.txt") != std::string::npos);
-        TEST_ASSERT(std::string(error.what()).find("errno") != std::string::npos);
+        TEST_ASSERT_NE((std::string(error.what()).find("missing.txt")), (std::string::npos));
+        TEST_ASSERT_NE((std::string(error.what()).find("errno")), (std::string::npos));
     }
     TEST_ASSERT(missing_failed);
 
@@ -46,15 +46,15 @@ inline void run_file_limit_tests() {
     edit.new_string = "def";
     edit.replace_all = false;
     edit.max_bytes = 4U;
-    TEST_ASSERT(edit_file_text(paths, settings, edit).replacements == 1U);
-    TEST_ASSERT(test_fs::read_file_bytes(file) == "def\n");
+    TEST_ASSERT_EQ((edit_file_text(paths, settings, edit).replacements), (1U));
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), ("def\n"));
 
     FileWriteRequestSpec write;
     write.path = read.path;
     write.content = "new\n";
     write.max_bytes = 4U;
     TEST_ASSERT(!write_file_text(paths, settings, write).created);
-    TEST_ASSERT(test_fs::read_file_bytes(file) == write.content);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (write.content));
 
     const std::string oversized(5U, static_cast<char>(0xff));
     test_fs::write_file_bytes(file, oversized);
@@ -69,7 +69,7 @@ inline void run_file_limit_tests() {
             limited = error.code == FileRpcCode::TooLarge;
         }
         TEST_ASSERT(limited);
-        TEST_ASSERT(test_fs::read_file_bytes(file) == oversized);
+        TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (oversized));
     }
 
     // Skipping a source line does not retain it or apply the formatted-output
@@ -78,27 +78,30 @@ inline void run_file_limit_tests() {
         ScopedFile source(test_fs::open_file(file, "wb"));
         TEST_ASSERT(source.valid());
         const std::string block(16U * 1024U, 'x');
-        TEST_ASSERT(std::fwrite(block.data(), 1U, block.size(), source.get()) == block.size());
-        TEST_ASSERT(
-            std::fwrite(block.data(), 1U, block.size() - 1U, source.get()) == block.size() - 1U
+        TEST_ASSERT_EQ((std::fwrite(block.data(), 1U, block.size(), source.get())), (block.size()));
+        TEST_ASSERT_EQ(
+            (std::fwrite(block.data(), 1U, block.size() - 1U, source.get())),
+            (block.size() - 1U)
         );
         const char selected[] = "\xf0\x9f\x99\x82\nselected\r\n";
-        TEST_ASSERT(
-            std::fwrite(selected, 1U, sizeof(selected) - 1U, source.get()) == sizeof(selected) - 1U
+        TEST_ASSERT_EQ(
+            (std::fwrite(selected, 1U, sizeof(selected) - 1U, source.get())),
+            (sizeof(selected) - 1U)
         );
         const std::string suffix(16U * 1024U, 'z');
         for (unsigned i = 0U; i < 128U; ++i)
-            TEST_ASSERT(
-                std::fwrite(suffix.data(), 1U, suffix.size(), source.get()) == suffix.size()
+            TEST_ASSERT_EQ(
+                (std::fwrite(suffix.data(), 1U, suffix.size(), source.get())),
+                (suffix.size())
             );
-        TEST_ASSERT(std::fputc(0xff, source.get()) != EOF);
-        TEST_ASSERT(source.close() == 0);
+        TEST_ASSERT_NE((std::fputc(0xff, source.get())), (EOF));
+        TEST_ASSERT_EQ((source.close()), (0));
     }
     read.has_offset = true;
     read.offset = 2U;
     read.limit = 1U;
     const auto selected = read_file_text(paths, settings, read);
-    TEST_ASSERT(selected.output == "2: selected\n\n(showing lines 2-2; total lines unknown)");
+    TEST_ASSERT_EQ((selected.output), ("2: selected\n\n(showing lines 2-2; total lines unknown)"));
     TEST_ASSERT(!selected.has_total_lines && !selected.eof);
 
     read.offset = 1U;
@@ -113,7 +116,7 @@ inline void run_file_limit_tests() {
     test_fs::write_file_bytes(file, "a\r\nb");
     read.offset = 2U;
     const auto last = read_file_text(paths, settings, read);
-    TEST_ASSERT(last.output == "2: b\n\n(EOF reached, file has 2 lines)");
+    TEST_ASSERT_EQ((last.output), ("2: b\n\n(EOF reached, file has 2 lines)"));
     TEST_ASSERT(last.has_total_lines && last.total_lines == 2U && last.eof);
 
     // The UTF-16 decoder retains byte order and surrogate state across the
@@ -133,7 +136,7 @@ inline void run_file_limit_tests() {
     TextDecodeSettings autodetect;
     autodetect.allow_encoding_autodetect = true;
     const auto wide = read_file_text(paths, autodetect, read);
-    TEST_ASSERT(wide.output == "2: selected\n\n(EOF reached, file has 2 lines)");
+    TEST_ASSERT_EQ((wide.output), ("2: selected\n\n(EOF reached, file has 2 lines)"));
     TEST_ASSERT(wide.has_total_lines && wide.total_lines == 2U);
 
     // Invalid Unicode in a replacement target must be rejected before the
@@ -150,7 +153,7 @@ inline void run_file_limit_tests() {
             rejected = error.code == FileRpcCode::DecodeFailed;
         }
         TEST_ASSERT(rejected);
-        TEST_ASSERT(test_fs::read_file_bytes(file) == binary);
+        TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (binary));
     }
 
 #ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
@@ -168,25 +171,28 @@ inline void run_file_limit_tests() {
     {
         ScopedFile source(test_fs::open_file(file, "wb"));
         TEST_ASSERT(source.valid());
-        TEST_ASSERT(std::fputc('a', source.get()) != EOF);
+        TEST_ASSERT_NE((std::fputc('a', source.get())), (EOF));
         std::string block;
         const std::size_t repetitions_per_block = 512U;
         block.reserve(repetitions_per_block * japanese.size());
         for (std::size_t i = 0U; i < repetitions_per_block; ++i)
             block += japanese;
         for (std::size_t i = 0U; i < legacy_repetitions / repetitions_per_block; ++i)
-            TEST_ASSERT(std::fwrite(block.data(), 1U, block.size(), source.get()) == block.size());
-        TEST_ASSERT(
-            std::fwrite(legacy_tail, 1U, sizeof(legacy_tail) - 1U, source.get())
-            == sizeof(legacy_tail) - 1U
+            TEST_ASSERT_EQ(
+                (std::fwrite(block.data(), 1U, block.size(), source.get())),
+                (block.size())
+            );
+        TEST_ASSERT_EQ(
+            (std::fwrite(legacy_tail, 1U, sizeof(legacy_tail) - 1U, source.get())),
+            (sizeof(legacy_tail) - 1U)
         );
-        TEST_ASSERT(source.close() == 0);
+        TEST_ASSERT_EQ((source.close()), (0));
     }
     read.offset = 2U;
     read.limit = 1U;
     read.max_bytes = 128U;
     const auto legacy_page = read_file_text(paths, autodetect, read);
-    TEST_ASSERT(legacy_page.output == "2: selected\n\n(EOF reached, file has 2 lines)");
+    TEST_ASSERT_EQ((legacy_page.output), ("2: selected\n\n(EOF reached, file has 2 lines)"));
     TEST_ASSERT(legacy_page.has_total_lines && legacy_page.total_lines == 2U && legacy_page.eof);
 
     bool legacy_rejected = false;
@@ -204,10 +210,11 @@ inline void run_file_limit_tests() {
     const auto legacy_done = legacy_write->finish();
     TEST_ASSERT(!legacy_done.created && legacy_done.line_count == 1U);
     const auto rewritten = test_fs::read_file_bytes(file);
-    TEST_ASSERT(
-        rewritten == "\x89\xbf\x8a\x69\x82\xf0\x8d\x58\x90\x56\x82\xb5\x82\xdc\x82\xb7\x81\x42\n"
+    TEST_ASSERT_EQ(
+        (rewritten),
+        ("\x89\xbf\x8a\x69\x82\xf0\x8d\x58\x90\x56\x82\xb5\x82\xdc\x82\xb7\x81\x42\n")
     );
-    TEST_ASSERT(TextFile::from_bytes(rewritten, true).text() == updated);
+    TEST_ASSERT_EQ((TextFile::from_bytes(rewritten, true).text()), (updated));
 
     // Reusing that encoding cannot silently substitute an unrepresentable
     // replacement. The write is allowed to leave its actual partial prefix.
@@ -218,8 +225,11 @@ inline void run_file_limit_tests() {
         unrepresentable->finish();
     } catch (const FileFailure& error) {
         encode_rejected = error.code == FileRpcCode::WriteFailed;
-        TEST_ASSERT(std::string(error.what()).find("cannot be represented") != std::string::npos);
-        TEST_ASSERT(std::string(error.what()).find("bounded.txt") != std::string::npos);
+        TEST_ASSERT_NE(
+            (std::string(error.what()).find("cannot be represented")),
+            (std::string::npos)
+        );
+        TEST_ASSERT_NE((std::string(error.what()).find("bounded.txt")), (std::string::npos));
     }
     TEST_ASSERT(encode_rejected);
     unrepresentable.reset();
@@ -238,7 +248,7 @@ inline void run_file_limit_tests() {
         edit_rejected = error.code == FileRpcCode::WriteFailed;
     }
     TEST_ASSERT(edit_rejected);
-    TEST_ASSERT(test_fs::read_file_bytes(file) == rewritten);
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (rewritten));
 #endif
 
     // Split UTF-8 input is validated and encoded incrementally.
@@ -248,14 +258,14 @@ inline void run_file_limit_tests() {
     destination->write("\x99\x82\nb\n", 5U);
     const auto written = destination->finish();
     TEST_ASSERT(written.created && written.line_count == 2U);
-    TEST_ASSERT(test_fs::read_file_bytes(file) == "a\xf0\x9f\x99\x82\nb\n");
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), ("a\xf0\x9f\x99\x82\nb\n"));
 
     test_fs::write_file_bytes(file, "aaaa\n");
     edit.old_string = "a";
     edit.new_string = "aa";
     edit.replace_all = true;
     edit.max_bytes = 128U;
-    TEST_ASSERT(edit_file_text(paths, settings, edit).replacements == 4U);
-    TEST_ASSERT(test_fs::read_file_bytes(file) == "aaaaaaaa\n");
+    TEST_ASSERT_EQ((edit_file_text(paths, settings, edit).replacements), (4U));
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), ("aaaaaaaa\n"));
     test_fs::remove_all(root);
 }

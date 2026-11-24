@@ -111,7 +111,7 @@ struct ForwardBudgetHarness {
                 [reply](const remote_exec::wire::ForwardRegisterAck& ack) { reply->set_value(ack); }
             );
         });
-        TEST_ASSERT(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((result.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         auto ack = result.get();
         TEST_ASSERT(!ack.error.has);
         return ack;
@@ -125,7 +125,10 @@ struct ForwardBudgetHarness {
                 OwnedBytes prime(
                     std::vector<std::uint8_t>(remote_exec::mux::YAMUX_INITIAL_WINDOW, 'p')
                 );
-                TEST_ASSERT(connection->send_stream(id, prime, false) == MuxSendResult::Accepted);
+                TEST_ASSERT_EQ(
+                    (connection->send_stream(id, prime, false)),
+                    (MuxSendResult::Accepted)
+                );
             }
         });
         // Exhaust filler windows and drain their headers first, so subsequent
@@ -153,7 +156,10 @@ struct ForwardBudgetHarness {
                     --count;
                 TEST_ASSERT(count);
                 OwnedBytes block(std::vector<std::uint8_t>(count, 'f'));
-                TEST_ASSERT(connection->send_stream(id, block, false) == MuxSendResult::Accepted);
+                TEST_ASSERT_EQ(
+                    (connection->send_stream(id, block, false)),
+                    (MuxSendResult::Accepted)
+                );
             }
             TEST_ASSERT(budget - connection->buffered_for_testing() < 12U);
         });
@@ -169,7 +175,9 @@ struct ForwardBudgetHarness {
         });
     }
     void wait_counts(std::size_t messages, std::size_t blocked) {
-        const auto deadline = platform::monotonic_ms() + 5000U;
+        const auto started = platform::monotonic_ms();
+        const unsigned long timeout_ms = test_assert::timeout_ms(5000UL);
+        const auto deadline = started + timeout_ms;
         bool ready = false;
         while (!ready && platform::monotonic_ms() < deadline) {
             // The standalone manager does not sit inside connection->session_.
@@ -191,18 +199,20 @@ struct ForwardBudgetHarness {
                 changed.timed_wait_ms(changed_mutex, 10U);
         }
         BasicLockGuard lock(changed_mutex);
-        if (sent.size() < messages || refused < blocked)
-            std::fprintf(
-                stderr,
-                "forward budget expected sent=%zu refused=%zu, got sent=%zu refused=%zu "
-                "resets=%zu\n",
-                messages,
-                blocked,
-                sent.size(),
-                refused,
-                resets
-            );
-        TEST_ASSERT(sent.size() >= messages && refused >= blocked);
+        test_assert::DiagnosticContext context;
+        context.field("operation", "forward budget admission")
+            .field("expected_sent_messages", messages)
+            .field("actual_sent_messages", sent.size())
+            .field("expected_backpressured_messages", blocked)
+            .field("actual_backpressured_messages", refused)
+            .field("resets", resets)
+            .field("awaiting_drain", awaiting_drain.size())
+            .field("timeout_ms", timeout_ms)
+            .field("elapsed_ms", platform::monotonic_ms() - started);
+        TEST_ASSERT_WITH(
+            context,
+            sent.size() >= messages && refused >= blocked && awaiting_drain.empty()
+        );
     }
 };
 
@@ -212,8 +222,9 @@ void test_forward_connection_budget_preserves_tcp_bytes_and_fin() {
     fixture.fill();
     const auto destination = parse_port_forward_peer(ack.listen_endpoint.value);
     UniqueSocket client(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
-    TEST_ASSERT(
-        connect_socket(client.get(), destination.sockaddr_ptr(), destination.address_len) == 0
+    TEST_ASSERT_EQ(
+        (connect_socket(client.get(), destination.sockaddr_ptr(), destination.address_len)),
+        (0)
     );
     fixture.wait_counts(0U, 1U); // Even ForwardAccept must survive rejected admission.
     std::uint32_t relay = 0U;
@@ -226,8 +237,8 @@ void test_forward_connection_budget_preserves_tcp_bytes_and_fin() {
     fixture.release(relay);
     fixture.wait_counts(2U, 1U);
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(fixture.sent[0].stream == relay);
-        TEST_ASSERT(fixture.sent[1].bytes == string_bytes("kept across connection pressure"));
+        TEST_ASSERT_EQ((fixture.sent[0].stream), (relay));
+        TEST_ASSERT_EQ((fixture.sent[1].bytes), (string_bytes("kept across connection pressure")));
         TEST_ASSERT(!fixture.sent[1].finish && fixture.resets == 0U);
     });
     fixture.fill();
@@ -236,7 +247,7 @@ void test_forward_connection_budget_preserves_tcp_bytes_and_fin() {
     fixture.release(relay);
     fixture.wait_counts(3U, 2U);
     on_loop(fixture.loop, [&]() {
-        TEST_ASSERT(fixture.sent[2].bytes == string_bytes("data waits too"));
+        TEST_ASSERT_EQ((fixture.sent[2].bytes), (string_bytes("data waits too")));
         TEST_ASSERT(!fixture.sent[2].finish && fixture.resets == 0U);
     });
     fixture.fill();
@@ -261,30 +272,30 @@ void test_forward_connection_budget_preserves_udp_datagram() {
     UniqueSocket client(bind_port_forward_socket("127.0.0.1:0", "udp"));
     const auto destination = parse_port_forward_peer(ack.listen_endpoint.value);
     const auto payload = string_bytes("one complete datagram");
-    TEST_ASSERT(
-        send_port_forward_datagram(
+    TEST_ASSERT_EQ(
+        (send_port_forward_datagram(
             client.get(),
             reinterpret_cast<const char*>(payload.data()),
             payload.size(),
             destination.sockaddr_ptr(),
             destination.address_len
-        )
-        == static_cast<int>(payload.size())
+        )),
+        (static_cast<int>(payload.size()))
     );
     fixture.wait_counts(1U, 1U);
     // A second readable datagram must stay in the socket while the first owned
     // header+payload message waits for writable, rather than being read and lost.
-    TEST_ASSERT(
-        send_port_forward_datagram(
+    TEST_ASSERT_EQ(
+        (send_port_forward_datagram(
             client.get(),
             reinterpret_cast<const char*>(payload.data()),
             payload.size(),
             destination.sockaddr_ptr(),
             destination.address_len
-        )
-        == static_cast<int>(payload.size())
+        )),
+        (static_cast<int>(payload.size()))
     );
-    on_loop(fixture.loop, [&]() { TEST_ASSERT(fixture.refused == 1U); });
+    on_loop(fixture.loop, [&]() { TEST_ASSERT_EQ((fixture.refused), (1U)); });
     fixture.release(relay);
     fixture.wait_counts(3U, 1U);
     on_loop(fixture.loop, [&]() {
@@ -296,12 +307,12 @@ void test_forward_connection_budget_preserves_udp_datagram() {
                 )
             ));
             remote_exec::mux::Envelope message;
-            TEST_ASSERT(reader.next(0U, &message) == remote_exec::mux::EnvelopeStatus::Ok);
-            TEST_ASSERT(message.kind == MessageKind::DatagramHeader);
-            TEST_ASSERT(reader.next(0U, &message) == remote_exec::mux::EnvelopeStatus::Ok);
+            TEST_ASSERT_EQ((reader.next(0U, &message)), (remote_exec::mux::EnvelopeStatus::Ok));
+            TEST_ASSERT_EQ((message.kind), (MessageKind::DatagramHeader));
+            TEST_ASSERT_EQ((reader.next(0U, &message)), (remote_exec::mux::EnvelopeStatus::Ok));
             TEST_ASSERT(message.kind == MessageKind::RawData && message.body.flatten() == payload);
             TEST_ASSERT(reader.empty());
         }
-        TEST_ASSERT(fixture.resets == 0U);
+        TEST_ASSERT_EQ((fixture.resets), (0U));
     });
 }

@@ -110,7 +110,7 @@ public:
         if (!alive())
             return;
         TEST_ASSERT(TerminateProcess(process_.get(), 0U));
-        TEST_ASSERT(WaitForSingleObject(process_.get(), 3000U) == WAIT_OBJECT_0);
+        TEST_ASSERT_EQ((WaitForSingleObject(process_.get(), 3000U)), (WAIT_OBJECT_0));
     }
 
 private:

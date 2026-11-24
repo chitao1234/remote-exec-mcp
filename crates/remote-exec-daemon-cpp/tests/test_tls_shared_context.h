@@ -133,15 +133,15 @@ inline void test_tls_context_shared_across_connection_threads() {
         for (unsigned side = 0U; side < 2U; ++side) {
             TEST_ASSERT(socket_set_nonblocking(sockets[side], true));
             const int small = 4096;
-            TEST_ASSERT(
-                setsockopt(
+            TEST_ASSERT_EQ(
+                (setsockopt(
                     sockets[side],
                     SOL_SOCKET,
                     SO_SNDBUF,
                     reinterpret_cast<const char*>(&small),
                     sizeof(small)
-                )
-                == 0
+                )),
+                (0)
             );
         }
         servers.push_back(make_tls_server_stream(UniqueSocket(sockets[0]), server_context));

@@ -80,7 +80,10 @@ inline void test_exec_shutdown_discards_unadopted_start() {
             broker,
             [&](const ExecRpcOutcome&) { delivered = true; }
         );
-        TEST_ASSERT(spawn_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ(
+            (spawn_ready.wait_for(std::chrono::seconds(3))),
+            (std::future_status::ready)
+        );
         TEST_ASSERT(output && test_fs::exists(test_fs::path(output->path())));
 #ifndef _WIN32
         const auto pid = read_spawned_pid(root / "child.pid");
@@ -134,7 +137,7 @@ inline void test_exec_start_payload_ownership() {
         std::thread owner([&]() { loop.run(); });
         const auto broker = std::make_shared<MuxBrokerOwner>("owner");
         const auto outcome = [](std::future<ExecRpcOutcome>& ready) {
-            TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            TEST_ASSERT_EQ((ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
             return ready.get();
         };
         const auto start = [&](remote_exec::wire::ExecStartRequest request) {
@@ -192,7 +195,10 @@ inline void test_exec_start_payload_ownership() {
                 broker,
                 [done](const ExecRpcOutcome& value) { done->set_value(value); }
             );
-            TEST_ASSERT(spawn_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            TEST_ASSERT_EQ(
+                (spawn_ready.wait_for(std::chrono::seconds(3))),
+                (std::future_status::ready)
+            );
             const auto output = spawn_ready.get();
             const auto replay = test_fs::path(output->path());
             TEST_ASSERT(test_fs::exists(replay));
@@ -202,8 +208,9 @@ inline void test_exec_start_payload_ownership() {
             // The spawn worker is held after creating the process and before
             // posting its handoff. The event loop can still cancel the request.
             on_loop(loop, [&]() { interest->cancel(); });
-            TEST_ASSERT(
-                ready.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout
+            TEST_ASSERT_EQ(
+                (ready.wait_for(std::chrono::milliseconds(0))),
+                (std::future_status::timeout)
             );
             release.set_value();
             const auto cancelled = outcome(ready);
@@ -250,7 +257,7 @@ inline void test_exec_start_payload_ownership() {
                     std::size_t wire_bytes = 0U;
                     prepared = exec.waiting_start_for_testing(interest, &wire_bytes);
                     if (!prepared.expired())
-                        TEST_ASSERT(wire_bytes == 0U);
+                        TEST_ASSERT_EQ((wire_bytes), (0U));
                 });
                 if (prepared.expired())
                     platform::sleep_ms(1U);
@@ -269,9 +276,10 @@ inline void test_exec_start_payload_ownership() {
                 [done](const ExecRpcOutcome& value) { done->set_value(value); }
             );
             const auto prepared = wait_prepared(interest);
-            TEST_ASSERT(prepared.lock()->cmd.size() == 1024U * 1024U);
-            TEST_ASSERT(
-                ready.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout
+            TEST_ASSERT_EQ((prepared.lock()->cmd.size()), (1024U * 1024U));
+            TEST_ASSERT_EQ(
+                (ready.wait_for(std::chrono::milliseconds(0))),
+                (std::future_status::timeout)
             );
             interest->cancel();
             const auto result = outcome(ready);
@@ -296,7 +304,10 @@ inline void test_exec_start_payload_ownership() {
         const auto released = std::make_shared<std::promise<void>>();
         auto release_ready = released->get_future();
         exec.abandon_async(id, [released]() { released->set_value(); });
-        TEST_ASSERT(release_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ(
+            (release_ready.wait_for(std::chrono::seconds(3))),
+            (std::future_status::ready)
+        );
         const auto spawned = outcome(ready);
         TEST_ASSERT(!spawned.has_error);
         TEST_ASSERT(prepared.expired());
@@ -307,7 +318,10 @@ inline void test_exec_start_payload_ownership() {
         while (!output->terminal() && platform::monotonic_ms() < deadline)
             platform::sleep_ms(1U);
         TEST_ASSERT(output->terminal());
-        TEST_ASSERT(output->read(0U, 1024U).bytes.find("spawn-owned-once") != std::string::npos);
+        TEST_ASSERT_NE(
+            (output->read(0U, 1024U).bytes.find("spawn-owned-once")),
+            (std::string::npos)
+        );
         const auto finished = std::make_shared<std::promise<ExecRpcOutcome>>();
         auto finished_ready = finished->get_future();
         exec.release_async(

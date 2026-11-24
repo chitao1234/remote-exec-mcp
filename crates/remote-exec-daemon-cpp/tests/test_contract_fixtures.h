@@ -90,7 +90,7 @@ inline void apply_setup(const test_fs::path& root, const Json& setup) {
         for (Json::const_iterator it = fifos.begin(); it != fifos.end(); ++it) {
             const test_fs::path path = apply_template(it->get<std::string>(), root);
             test_fs::create_directories(path.parent_path());
-            TEST_ASSERT(mkfifo(path.c_str(), 0600) == 0);
+            TEST_ASSERT_EQ((mkfifo(path.c_str(), 0600)), (0));
         }
     }
 #endif

@@ -138,8 +138,8 @@ inline std::vector<std::uint8_t> webp_lossy(std::uint32_t width, std::uint32_t h
 inline void write(const test_fs::path& path, const std::vector<std::uint8_t>& bytes) {
     ScopedFile file(test_fs::open_file(path, "wb"));
     TEST_ASSERT(file.valid());
-    TEST_ASSERT(std::fwrite(bytes.data(), 1U, bytes.size(), file.get()) == bytes.size());
-    TEST_ASSERT(file.close() == 0);
+    TEST_ASSERT_EQ((std::fwrite(bytes.data(), 1U, bytes.size(), file.get())), (bytes.size()));
+    TEST_ASSERT_EQ((file.close()), (0));
 }
 
 // Large pass-through images need a real file, but neither its construction nor
@@ -156,15 +156,18 @@ public:
     void write(const test_fs::path& path) const {
         ScopedFile file(test_fs::open_file(path, "wb"));
         TEST_ASSERT(file.valid());
-        TEST_ASSERT(std::fwrite(prefix_.data(), 1U, prefix_.size(), file.get()) == prefix_.size());
+        TEST_ASSERT_EQ(
+            (std::fwrite(prefix_.data(), 1U, prefix_.size(), file.get())),
+            (prefix_.size())
+        );
         std::uint8_t block[16U * 1024U];
         std::fill(block, block + sizeof(block), fill_);
         for (std::size_t offset = prefix_.size(); offset < size_;) {
             const auto count = std::min<std::size_t>(sizeof(block), size_ - offset);
-            TEST_ASSERT(std::fwrite(block, 1U, count, file.get()) == count);
+            TEST_ASSERT_EQ((std::fwrite(block, 1U, count, file.get())), (count));
             offset += count;
         }
-        TEST_ASSERT(file.close() == 0);
+        TEST_ASSERT_EQ((file.close()), (0));
     }
 
     void check(std::size_t offset, ByteView bytes) const {
@@ -183,15 +186,15 @@ public:
     }
 
     void check_source(const std::shared_ptr<RpcFileSource>& source) const {
-        TEST_ASSERT(source->length == size_);
+        TEST_ASSERT_EQ((source->length), (size_));
         std::uint8_t block[16U * 1024U];
         for (std::size_t offset = 0U; offset < size_;) {
             const auto count = std::min<std::size_t>(sizeof(block), size_ - offset);
-            TEST_ASSERT(std::fread(block, 1U, count, source->file.get()) == count);
+            TEST_ASSERT_EQ((std::fread(block, 1U, count, source->file.get())), (count));
             check(offset, ByteView(block, count));
             offset += count;
         }
-        TEST_ASSERT(std::fgetc(source->file.get()) == EOF);
+        TEST_ASSERT_EQ((std::fgetc(source->file.get())), (EOF));
         TEST_ASSERT(!std::ferror(source->file.get()));
     }
 
@@ -203,7 +206,10 @@ private:
 
 inline std::vector<std::uint8_t> read_source(const std::shared_ptr<RpcFileSource>& source) {
     std::vector<std::uint8_t> bytes(static_cast<std::size_t>(source->length));
-    TEST_ASSERT(std::fread(bytes.data(), 1U, bytes.size(), source->file.get()) == bytes.size());
+    TEST_ASSERT_EQ(
+        (std::fread(bytes.data(), 1U, bytes.size(), source->file.get())),
+        (bytes.size())
+    );
     return bytes;
 }
 
@@ -217,7 +223,7 @@ inline void expect_failure(
         read_image_original(authority, path.string());
     } catch (const ImageFailure& error) {
         failed = true;
-        TEST_ASSERT(error.code == expected);
+        TEST_ASSERT_EQ((error.code), (expected));
     }
     TEST_ASSERT(failed);
 }
@@ -249,7 +255,10 @@ inline void test_format_headers_and_limits() {
           webp_lossless(123U, 456U),
           webp_lossy(123U, 456U)}) {
         write(file, bytes);
-        TEST_ASSERT(read_source(read_image_original(authority, file.string()).source) == bytes);
+        TEST_ASSERT_EQ(
+            (read_source(read_image_original(authority, file.string()).source)),
+            (bytes)
+        );
     }
     for (const auto& bytes :
          {png(8001U, 1U),
@@ -287,14 +296,14 @@ inline void test_format_headers_and_limits() {
     exact.write(file);
     {
         const auto image = read_image_original(authority, file.string());
-        TEST_ASSERT(image.mime_type == "image/png");
+        TEST_ASSERT_EQ((image.mime_type), ("image/png"));
         exact.check_source(image.source);
     }
     {
         ScopedFile append(test_fs::open_file(file, "ab"));
         TEST_ASSERT(append.valid());
-        TEST_ASSERT(std::fputc(0, append.get()) != EOF);
-        TEST_ASSERT(append.close() == 0);
+        TEST_ASSERT_NE((std::fputc(0, append.get())), (EOF));
+        TEST_ASSERT_EQ((append.close()), (0));
     }
     expect_failure(authority, file, ImageRpcCode::LimitExceeded);
     test_fs::remove_all(root);
@@ -312,12 +321,12 @@ inline void test_image_envelope_keeps_ordinary_limits_and_partial_headers() {
     Envelope envelope;
     for (const auto byte : header) {
         TEST_ASSERT(reader.append(OwnedBytes(std::vector<std::uint8_t>{byte})));
-        TEST_ASSERT(reader.next(0U, &envelope) == EnvelopeStatus::Truncated);
+        TEST_ASSERT_EQ((reader.next(0U, &envelope)), (EnvelopeStatus::Truncated));
     }
     TEST_ASSERT(reader.append(OwnedBytes(std::vector<std::uint8_t>(body))));
-    TEST_ASSERT(reader.next(0U, &envelope) == EnvelopeStatus::Ok);
-    TEST_ASSERT(envelope.kind == MessageKind::RawData);
-    TEST_ASSERT(envelope.body.flatten() == body);
+    TEST_ASSERT_EQ((reader.next(0U, &envelope)), (EnvelopeStatus::Ok));
+    TEST_ASSERT_EQ((envelope.kind), (MessageKind::RawData));
+    TEST_ASSERT_EQ((envelope.body.flatten()), (body));
     TEST_ASSERT(reader.empty());
     for (const auto kind : {MessageKind::RawData, MessageKind::ImageReadComplete})
         TEST_ASSERT(remote_exec::mux::encode_envelope_prefix(kind, 20U * 1024U * 1024U).empty());
@@ -325,9 +334,9 @@ inline void test_image_envelope_keeps_ordinary_limits_and_partial_headers() {
     MessageKind kind;
     std::vector<std::uint8_t> decoded;
     std::size_t consumed;
-    TEST_ASSERT(
-        remote_exec::mux::decode_envelope_status(retired, &kind, &decoded, &consumed)
-        == EnvelopeStatus::Invalid
+    TEST_ASSERT_EQ(
+        (remote_exec::mux::decode_envelope_status(retired, &kind, &decoded, &consumed)),
+        (EnvelopeStatus::Invalid)
     );
 }
 

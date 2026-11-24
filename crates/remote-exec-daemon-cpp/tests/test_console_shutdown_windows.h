@@ -28,15 +28,15 @@ inline void test_console_shutdown_waits_for_cleanup() {
         bool unwound = false;
         try {
             ShutdownWait shutdown;
-            TEST_ASSERT(console_shutdown_testing::dispatch(0xffffffffUL) == FALSE);
-            TEST_ASSERT(console_shutdown_testing::wait_for_request(0U) == WAIT_TIMEOUT);
+            TEST_ASSERT_EQ((console_shutdown_testing::dispatch(0xffffffffUL)), (FALSE));
+            TEST_ASSERT_EQ((console_shutdown_testing::wait_for_request(0U)), (WAIT_TIMEOUT));
             struct Resource {
                 std::future<BOOL>& completed;
                 bool& cleaned_up;
                 ~Resource() {
-                    TEST_ASSERT(
-                        completed.wait_for(std::chrono::milliseconds(0))
-                        == std::future_status::timeout
+                    TEST_ASSERT_EQ(
+                        (completed.wait_for(std::chrono::milliseconds(0))),
+                        (std::future_status::timeout)
                     );
                     cleaned_up = true;
                 }
@@ -46,9 +46,10 @@ inline void test_console_shutdown_waits_for_cleanup() {
             callback = std::thread([&result, event]() {
                 result.set_value(console_shutdown_testing::dispatch(event));
             });
-            TEST_ASSERT(console_shutdown_testing::wait_for_request(3000U) == WAIT_OBJECT_0);
-            TEST_ASSERT(
-                completed.wait_for(std::chrono::milliseconds(25)) == std::future_status::timeout
+            TEST_ASSERT_EQ((console_shutdown_testing::wait_for_request(3000U)), (WAIT_OBJECT_0));
+            TEST_ASSERT_EQ(
+                (completed.wait_for(std::chrono::milliseconds(25))),
+                (std::future_status::timeout)
             );
             // The same completion boundary must hold during startup/run errors.
             if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT)
@@ -57,17 +58,17 @@ inline void test_console_shutdown_waits_for_cleanup() {
             unwound = true;
         }
         TEST_ASSERT(cleaned_up);
-        TEST_ASSERT(unwound == (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT));
-        TEST_ASSERT(completed.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-        TEST_ASSERT(completed.get() == TRUE);
+        TEST_ASSERT_EQ((unwound), ((event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT)));
+        TEST_ASSERT_EQ((completed.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+        TEST_ASSERT_EQ((completed.get()), (TRUE));
         callback.join();
         // A callback already dispatched when unregister runs may still enter
         // afterward. Its event handles remain valid and completion stays set.
-        TEST_ASSERT(console_shutdown_testing::dispatch(event) == TRUE);
+        TEST_ASSERT_EQ((console_shutdown_testing::dispatch(event)), (TRUE));
     }
 
     ShutdownWait shutdown;
     shutdown.wake();
-    TEST_ASSERT(console_shutdown_testing::wait_for_request(0U) == WAIT_OBJECT_0);
+    TEST_ASSERT_EQ((console_shutdown_testing::wait_for_request(0U)), (WAIT_OBJECT_0));
     shutdown.wait();
 }

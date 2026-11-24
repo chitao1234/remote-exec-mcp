@@ -71,9 +71,9 @@ inline void test_windows_native_pipe_cancel() {
                     done.set_exception(std::current_exception());
                 }
             });
-            TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            TEST_ASSERT_EQ((ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
             reader.cancel();
-            TEST_ASSERT(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            TEST_ASSERT_EQ((result.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
             TEST_ASSERT(result.get().empty());
             worker.join();
             // The writer remained open throughout cancellation; no process
@@ -86,12 +86,13 @@ inline void test_windows_native_pipe_cancel() {
             const char data[] = "completed-before-cancel";
             DWORD written = 0U;
             TEST_ASSERT(WriteFile(writer.get(), data, sizeof(data) - 1U, &written, nullptr));
-            TEST_ASSERT(written == sizeof(data) - 1U);
-            TEST_ASSERT(
-                WaitForSingleObject(reader.completion_event_for_test(), 3000U) == WAIT_OBJECT_0
+            TEST_ASSERT_EQ((written), (sizeof(data) - 1U));
+            TEST_ASSERT_EQ(
+                (WaitForSingleObject(reader.completion_event_for_test(), 3000U)),
+                (WAIT_OBJECT_0)
             );
             reader.cancel();
-            TEST_ASSERT(reader.read(pipe.get(), INFINITE, &eof) == data);
+            TEST_ASSERT_EQ((reader.read(pipe.get(), INFINITE, &eof)), (data));
             TEST_ASSERT(!eof);
         } else {
             reader.cancel();
@@ -158,7 +159,7 @@ inline void test_windows_native_pipe_finish() {
                 TEST_ASSERT(
                     WriteFile(writer.get(), expected.data() + offset, block, &written, nullptr)
                 );
-                TEST_ASSERT(written == block);
+                TEST_ASSERT_EQ((written), (block));
             }
         } else {
             expected.clear(); // An inherited, quiet writer must not delay finish.
@@ -175,7 +176,7 @@ inline void test_windows_native_pipe_finish() {
             TEST_ASSERT(reader.read(pipe.get(), INFINITE, &eof).empty());
             DWORD remaining = 0U;
             TEST_ASSERT(PeekNamedPipe(pipe.get(), nullptr, 0U, nullptr, &remaining, nullptr));
-            TEST_ASSERT(remaining == expected.size() - captured.size());
+            TEST_ASSERT_EQ((remaining), (expected.size() - captured.size()));
             reader.finish(pipe.get());
             continue;
         }
@@ -183,16 +184,16 @@ inline void test_windows_native_pipe_finish() {
             const std::string late = "new-data-after-the-cutoff";
             DWORD written = 0U;
             TEST_ASSERT(WriteFile(writer.get(), late.data(), late.size(), &written, nullptr));
-            TEST_ASSERT(written == late.size());
+            TEST_ASSERT_EQ((written), (late.size()));
         }
         for (unsigned batch = 0U; !eof && batch < 8U; ++batch)
             captured += reader.read(pipe.get(), 100U, &eof);
         TEST_ASSERT(eof);
-        TEST_ASSERT(captured == expected);
+        TEST_ASSERT_EQ((captured), (expected));
         if (variant != 3U && variant != 5U) {
             DWORD remaining = 0U;
             TEST_ASSERT(PeekNamedPipe(pipe.get(), nullptr, 0U, nullptr, &remaining, nullptr));
-            TEST_ASSERT(remaining == std::string("new-data-after-the-cutoff").size());
+            TEST_ASSERT_EQ((remaining), (std::string("new-data-after-the-cutoff").size()));
         }
         reader.finish(pipe.get());
     }
@@ -220,7 +221,7 @@ inline void test_windows_sync_pipe_finish() {
         remote_exec_win32::CancellablePipeReader reader;
         DWORD written = 0U;
         TEST_ASSERT(WriteFile(writer.get(), "BEFORE", 6U, &written, nullptr));
-        TEST_ASSERT(written == 6U);
+        TEST_ASSERT_EQ((written), (6U));
         bool eof = false;
         std::string captured;
         if (pre_read) {
@@ -231,12 +232,12 @@ inline void test_windows_sync_pipe_finish() {
         captured += reader.read_available(pipe.get(), &eof);
         TEST_ASSERT(eof && captured == "BEFORE");
         TEST_ASSERT(WriteFile(writer.get(), "LATE", 4U, &written, nullptr));
-        TEST_ASSERT(written == 4U);
+        TEST_ASSERT_EQ((written), (4U));
         TEST_ASSERT(reader.read_available(pipe.get(), &eof).empty());
         TEST_ASSERT(eof);
         DWORD available = 0U;
         TEST_ASSERT(PeekNamedPipe(pipe.get(), nullptr, 0U, nullptr, &available, nullptr));
-        TEST_ASSERT(available == 4U);
+        TEST_ASSERT_EQ((available), (4U));
         reader.finish(pipe.get());
     }
 }
@@ -303,23 +304,24 @@ inline void test_windows_output_reader_cancel() {
             }
             done->set_value();
         });
-        TEST_ASSERT(entering.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((entering.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         UniqueHandle child(OpenProcess(SYNCHRONIZE, FALSE, child_pid.load()));
         TEST_ASSERT(child.valid());
-        TEST_ASSERT(WaitForSingleObject(child.get(), 0U) == WAIT_TIMEOUT);
-        TEST_ASSERT(
-            completed.wait_for(std::chrono::milliseconds(100)) == std::future_status::timeout
+        TEST_ASSERT_EQ((WaitForSingleObject(child.get(), 0U)), (WAIT_TIMEOUT));
+        TEST_ASSERT_EQ(
+            (completed.wait_for(std::chrono::milliseconds(100))),
+            (std::future_status::timeout)
         );
         int code = 0, signal = 0;
         TEST_ASSERT(!process->has_exited(&code, &signal));
         cancelled.store(true);
         process->cancel_output();
-        TEST_ASSERT(completed.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((completed.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         reader.join();
         TEST_ASSERT(!process->has_exited(&code, &signal));
         process->terminate();
         TEST_ASSERT(process->has_exited(&code, &signal));
-        TEST_ASSERT(WaitForSingleObject(child.get(), 0U) == WAIT_OBJECT_0);
+        TEST_ASSERT_EQ((WaitForSingleObject(child.get(), 0U)), (WAIT_OBJECT_0));
         // Repeated retirement must remain harmless after the same handles
         // already prove process exit. Removal checks the actual cwd lifetime.
         process->terminate();

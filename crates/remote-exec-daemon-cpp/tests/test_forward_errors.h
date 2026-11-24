@@ -5,12 +5,12 @@ namespace forward_error_test {
 inline void send_shutdown_preserves_the_native_result() {
     UniqueSocket unconnected(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     TEST_ASSERT(unconnected.valid());
-    TEST_ASSERT(shutdown_port_forward_send(unconnected.get()) != 0);
+    TEST_ASSERT_NE((shutdown_port_forward_send(unconnected.get())), (0));
     const int error = last_socket_error();
 #ifdef _WIN32
-    TEST_ASSERT(error == WSAENOTCONN);
+    TEST_ASSERT_EQ((error), (WSAENOTCONN));
 #else
-    TEST_ASSERT(error == ENOTCONN);
+    TEST_ASSERT_EQ((error), (ENOTCONN));
 #endif
     TEST_ASSERT(!socket_error_message("shutdown send", error).empty());
 
@@ -18,10 +18,10 @@ inline void send_shutdown_preserves_the_native_result() {
     test_net::connected_pair(pair);
     UniqueSocket sender(pair[0]);
     UniqueSocket receiver(pair[1]);
-    TEST_ASSERT(shutdown_port_forward_send(sender.get()) == 0);
-    TEST_ASSERT(wait_socket_readable(receiver.get(), 3000UL) > 0);
+    TEST_ASSERT_EQ((shutdown_port_forward_send(sender.get())), (0));
+    TEST_ASSERT_SOCKET_READABLE((receiver.get()), (3000UL));
     char byte;
-    TEST_ASSERT(recv_bounded(receiver.get(), &byte, 1U, 0) == 0);
+    TEST_ASSERT_EQ((recv_bounded(receiver.get(), &byte, 1U, 0)), (0));
 }
 
 inline void endpoint_boundaries() {
@@ -41,7 +41,7 @@ inline void endpoint_boundaries() {
     };
     for (const auto& item : accepted) {
         const auto normalized = normalize_port_forward_endpoint(item.input);
-        TEST_ASSERT(normalized == item.normalized);
+        TEST_ASSERT_EQ((normalized), (item.normalized));
         const auto parsed = parse_port_forward_endpoint(normalized);
         TEST_ASSERT(parsed.host == item.host && parsed.port == item.port);
     }
@@ -65,7 +65,7 @@ inline void endpoint_boundaries() {
         try {
             (void)normalize_port_forward_endpoint(input);
         } catch (const PortForwardError& error) {
-            TEST_ASSERT(error.code() == "invalid_endpoint");
+            TEST_ASSERT_EQ((error.code()), ("invalid_endpoint"));
             rejected = true;
         }
         if (!rejected)
@@ -77,9 +77,9 @@ inline void endpoint_boundaries() {
         (void)parse_port_forward_peer("[::1::]:80");
     } catch (const PortForwardError& error) {
 #if !REMOTE_EXEC_CPP_HAVE_IPV6
-        TEST_ASSERT(error.code() == "invalid_endpoint");
+        TEST_ASSERT_EQ((error.code()), ("invalid_endpoint"));
 #else
-        TEST_ASSERT(error.code() == "unknown_endpoint");
+        TEST_ASSERT_EQ((error.code()), ("unknown_endpoint"));
         TEST_ASSERT(error.system().has && error.system().value.kind == "name_resolution");
 #endif
         rejected = true;
@@ -158,11 +158,11 @@ inline void ipv6_loopback_round_trip() {
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, mux.get(), opened.stream_id, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::ForwardAccept);
+    TEST_ASSERT_EQ((kind), (MessageKind::ForwardAccept));
     const auto accept = decode_tlv<remote_exec::wire::ForwardAccept>(body);
-    TEST_ASSERT(accept.forward_id == "ipv6-loopback");
+    TEST_ASSERT_EQ((accept.forward_id), ("ipv6-loopback"));
     TEST_ASSERT(!accept.peer.empty() && accept.peer.front() == '[');
-    TEST_ASSERT(accept.peer == socket_local_endpoint(peer.get()));
+    TEST_ASSERT_EQ((accept.peer), (socket_local_endpoint(peer.get())));
 
     const auto payload = string_bytes("v");
     write_all(peer.get(), payload);
@@ -171,11 +171,11 @@ inline void ipv6_loopback_round_trip() {
         wait_event(client, mux.get(), EventType::StreamData, opened.stream_id, 3000UL, &received)
     );
     const auto bytes = received.data.flatten();
-    TEST_ASSERT(bytes == payload);
+    TEST_ASSERT_EQ((bytes), (payload));
     TEST_ASSERT(client.consume_stream(opened.stream_id, bytes.size()));
     TEST_ASSERT(client.write_stream(opened.stream_id, bytes.data(), bytes.size()));
     pump(client, mux.get());
-    TEST_ASSERT(wait_socket_readable(peer.get(), 3000UL) > 0);
+    TEST_ASSERT_SOCKET_READABLE((peer.get()), (3000UL));
     char echoed = 0;
     TEST_ASSERT(recv_bounded(peer.get(), &echoed, 1U, 0) == 1 && echoed == 'v');
 
@@ -198,7 +198,7 @@ inline void refused_connect_preserves_the_native_result() {
         );
     } catch (const PortForwardError& error) {
         failed = true;
-        TEST_ASSERT(error.code() == "port_connect_failed");
+        TEST_ASSERT_EQ((error.code()), ("port_connect_failed"));
         TEST_ASSERT(error.system().has);
         TEST_ASSERT(error.system().value.os_code.has);
         const int native_error = error.system().value.os_code.value;
@@ -207,10 +207,10 @@ inline void refused_connect_preserves_the_native_result() {
                 "expected a native refusal result, got " + error.system().value.kind + ": "
                 + error.what()
             );
-        TEST_ASSERT(error.system().value.kind == socket_error_kind(native_error));
+        TEST_ASSERT_EQ((error.system().value.kind), (socket_error_kind(native_error)));
         TEST_ASSERT(error.system().value.endpoint.has);
-        TEST_ASSERT(error.system().value.endpoint.value == endpoint);
-        TEST_ASSERT(std::string(error.what()).find("connect") != std::string::npos);
+        TEST_ASSERT_EQ((error.system().value.endpoint.value), (endpoint));
+        TEST_ASSERT_NE((std::string(error.what()).find("connect")), (std::string::npos));
     }
     TEST_ASSERT(failed);
 }
@@ -252,22 +252,22 @@ inline void failed_dial_does_not_strand_retirement(remote_exec::wire::ForwardPro
             }
         );
     });
-    TEST_ASSERT(registration.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((registration.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     TEST_ASSERT(!registration.get().error.has);
     on_loop(loop, [&]() {
         remote_exec::wire::ForwardDial dial;
         dial.forward_id = request.forward_id;
         manager->on_dial(71U, dial);
     });
-    TEST_ASSERT(reset_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-    TEST_ASSERT(reset_ready.get() == 71U);
+    TEST_ASSERT_EQ((reset_ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+    TEST_ASSERT_EQ((reset_ready.get()), (71U));
     const auto removed = std::make_shared<std::promise<void>>();
     auto removal = removed->get_future();
     on_loop(loop, [&]() {
         TEST_ASSERT(!manager->owns_stream(71U));
         manager->remove_forward_async(request.forward_id, [removed]() { removed->set_value(); });
     });
-    TEST_ASSERT(removal.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((removal.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     std::string error;
     TEST_ASSERT(ownership->reserve_forward("failed-dial-owner", &error));
     ownership->release_forward("failed-dial-owner");
@@ -285,7 +285,7 @@ inline void failed_dial_does_not_strand_retirement(remote_exec::wire::ForwardPro
             }
         );
     });
-    TEST_ASSERT(replaced.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((replaced.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     TEST_ASSERT(!replaced.get().error.has);
     on_loop(loop, [&]() {
         manager->close();
@@ -334,7 +334,7 @@ inline void bind_failure_keeps_the_management_error() {
             }
         );
     });
-    TEST_ASSERT(registration.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((registration.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     const auto ack = registration.get();
     TEST_ASSERT(ack.error.has);
 #ifdef _WIN32
@@ -343,15 +343,15 @@ inline void bind_failure_keeps_the_management_error() {
         ack.error.value.code == "port_in_use" || ack.error.value.code == "port_bind_failed"
     );
 #else
-    TEST_ASSERT(ack.error.value.code == "port_in_use");
+    TEST_ASSERT_EQ((ack.error.value.code), ("port_in_use"));
 #endif
     TEST_ASSERT(ack.error.value.system.has);
-    TEST_ASSERT(ack.error.value.system.value.kind == "address_in_use");
+    TEST_ASSERT_EQ((ack.error.value.system.value.kind), ("address_in_use"));
     TEST_ASSERT(ack.error.value.system.value.os_code.has);
     TEST_ASSERT(ack.error.value.system.value.endpoint.has);
-    TEST_ASSERT(ack.error.value.system.value.endpoint.value == endpoint);
+    TEST_ASSERT_EQ((ack.error.value.system.value.endpoint.value), (endpoint));
     on_loop(loop, [&]() {
-        TEST_ASSERT(resets == 0U);
+        TEST_ASSERT_EQ((resets), (0U));
         manager->close();
         registry->shutdown();
     });
@@ -405,7 +405,7 @@ inline void failed_registration_waiter_keeps_the_committed_result() {
         });
         gate.release();
     }
-    TEST_ASSERT(registration.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((registration.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     const auto ack = registration.get();
     TEST_ASSERT(!ack.error.has && ack.listen_endpoint.has);
     // The listener committed before either callback, and remains usable.
@@ -471,7 +471,7 @@ inline void failed_activation_notification_keeps_the_committed_connection() {
     MessageKind kind;
     std::vector<std::uint8_t> welcome;
     TEST_ASSERT(read_one(client, pair[1], control, &kind, &welcome));
-    TEST_ASSERT(kind == MessageKind::Welcome);
+    TEST_ASSERT_EQ((kind), (MessageKind::Welcome));
     activate_candidate(client, pair[1], control, welcome);
     native_ping(client, pair[1], 6731U);
     on_loop(loop, [&]() {

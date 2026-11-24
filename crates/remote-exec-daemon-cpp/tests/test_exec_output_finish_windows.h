@@ -164,22 +164,23 @@ inline void run() {
             if (scenario == Scenario::FlushFailure) {
                 const auto failure = terminal->outcome.as_capture_failed();
                 TEST_ASSERT(failure);
-                TEST_ASSERT(
-                    failure->error.message.find("final console scrape failure") != std::string::npos
+                TEST_ASSERT_NE(
+                    (failure->error.message.find("final console scrape failure")),
+                    (std::string::npos)
                 );
                 TEST_ASSERT(failure->process_exit.has);
-                TEST_ASSERT(*failure->process_exit.value.as_code() == 17);
+                TEST_ASSERT_EQ((*failure->process_exit.value.as_code()), (17));
             } else {
                 TEST_ASSERT(terminal->outcome.as_exited());
-                TEST_ASSERT(*terminal->outcome.as_exited()->as_code() == 17);
+                TEST_ASSERT_EQ((*terminal->outcome.as_exited()->as_code()), (17));
                 if (scenario != Scenario::InheritedPipe) {
-                    TEST_ASSERT(replay->read(0U, output->tail.size()).bytes == output->tail);
-                    TEST_ASSERT(terminal->final_offset == output->tail.size());
-                    TEST_ASSERT(output->cancelled.load() == 0U);
+                    TEST_ASSERT_EQ((replay->read(0U, output->tail.size()).bytes), (output->tail));
+                    TEST_ASSERT_EQ((terminal->final_offset), (output->tail.size()));
+                    TEST_ASSERT_EQ((output->cancelled.load()), (0U));
                     if (scenario == Scenario::AgentWaitFailure)
                         TEST_ASSERT(output->cleanup_wait_returned.load());
                 } else {
-                    TEST_ASSERT(output->cancelled.load() == 0U);
+                    TEST_ASSERT_EQ((output->cancelled.load()), (0U));
                 }
             }
             // Explicit retirement uses the normal wire owner and physical
@@ -193,7 +194,7 @@ inline void run() {
             MessageKind kind;
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), stream, &kind, &body));
-            TEST_ASSERT(kind == MessageKind::ExecReleased);
+            TEST_ASSERT_EQ((kind), (MessageKind::ExecReleased));
             TEST_ASSERT(client.finish_stream(stream));
             pump(client, peer.get());
             started_exec_streams.erase(opened.daemon_session_id);

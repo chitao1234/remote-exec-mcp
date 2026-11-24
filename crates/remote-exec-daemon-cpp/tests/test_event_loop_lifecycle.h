@@ -55,7 +55,7 @@ inline void stop_preserves_late_handoffs_for_final_teardown() {
         resource.reset();
         TEST_ASSERT(!retained.expired());
         loop.run(); // A stopped one-shot loop never resumes late business work.
-        TEST_ASSERT(calls == 0U);
+        TEST_ASSERT_EQ((calls), (0U));
     }
     TEST_ASSERT(retained.expired() && calls == 0U);
     TEST_ASSERT(!timer.cancel());

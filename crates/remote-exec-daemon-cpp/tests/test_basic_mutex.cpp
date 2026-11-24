@@ -12,14 +12,14 @@ static void test_tick_wrap_preserves_deadlines_and_elapsed_time() {
     platform::detail::TickCounter32 ticks;
     const auto start = ticks.extend(0xfffffff0U);
     const auto deadline = start + 100U;
-    TEST_ASSERT(ticks.extend(0xfffffff0U) == start);
-    TEST_ASSERT(ticks.extend(0x00000020U) - start == 48U);
+    TEST_ASSERT_EQ((ticks.extend(0xfffffff0U)), (start));
+    TEST_ASSERT_EQ((ticks.extend(0x00000020U) - start), (48U));
     const auto after = ticks.extend(0x00000054U);
-    TEST_ASSERT(after == deadline);
+    TEST_ASSERT_EQ((after), (deadline));
     TEST_ASSERT(after > 0xffffffffULL);
     // Observe a later complete wrap as well, with at least one sample between.
-    TEST_ASSERT(ticks.extend(0xfffffff0U) == 0x1fffffff0ULL);
-    TEST_ASSERT(ticks.extend(0x00000054U) == 0x200000054ULL);
+    TEST_ASSERT_EQ((ticks.extend(0xfffffff0U)), (0x1fffffff0ULL));
+    TEST_ASSERT_EQ((ticks.extend(0x00000054U)), (0x200000054ULL));
 }
 
 static void test_tick_sampling_is_monotonic_across_threads() {
@@ -42,7 +42,7 @@ static void test_tick_sampling_is_monotonic_across_threads() {
     }
     for (auto& worker : workers)
         worker.join();
-    TEST_ASSERT(clock.sample(source) - start == thread_count * samples + 1U);
+    TEST_ASSERT_EQ((clock.sample(source) - start), (thread_count * samples + 1U));
 }
 
 static void wait_until_count(const std::atomic<int>& count, int expected) {
@@ -50,10 +50,11 @@ static void wait_until_count(const std::atomic<int>& count, int expected) {
     while (count.load() < expected && platform::monotonic_ms() < deadline) {
         platform::sleep_ms(10UL);
     }
-    TEST_ASSERT(count.load() == expected);
+    TEST_ASSERT_EQ((count.load()), (expected));
 }
 
 int main() {
+    TEST_SUITE("basic-mutex");
     test_tick_wrap_preserves_deadlines_and_elapsed_time();
     test_tick_sampling_is_monotonic_across_threads();
     BasicMutex mutex;
@@ -117,5 +118,5 @@ int main() {
             waiters[i].join();
         }
     }
-    TEST_ASSERT(released == 2);
+    TEST_ASSERT_EQ((released), (2));
 }

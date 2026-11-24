@@ -100,50 +100,51 @@ void assert_code_page_decode(
     if (!code_page_available(code_page)) {
         return;
     }
-    TEST_ASSERT(utf8_from_windows_code_page_for_test(code_page, raw) == expected_utf8);
+    TEST_ASSERT_EQ((utf8_from_windows_code_page_for_test(code_page, raw)), (expected_utf8));
 }
 
 void test_wide_to_utf8() {
-    TEST_ASSERT(utf8_from_windows_wide_for_test(L"ascii") == "ascii");
+    TEST_ASSERT_EQ((utf8_from_windows_wide_for_test(L"ascii")), ("ascii"));
 
     const unsigned int cjk_units[] = {0x4F60U, 0x597DU};
-    TEST_ASSERT(
-        utf8_from_windows_wide_for_test(wide_from_units(cjk_units, 2U))
-        == "\xE4\xBD\xA0\xE5\xA5\xBD"
+    TEST_ASSERT_EQ(
+        (utf8_from_windows_wide_for_test(wide_from_units(cjk_units, 2U))),
+        ("\xE4\xBD\xA0\xE5\xA5\xBD")
     );
 
     const unsigned int surrogate_pair[] = {0xD83DU, 0xDE00U};
-    TEST_ASSERT(
-        utf8_from_windows_wide_for_test(wide_from_units(surrogate_pair, 2U)) == "\xF0\x9F\x98\x80"
+    TEST_ASSERT_EQ(
+        (utf8_from_windows_wide_for_test(wide_from_units(surrogate_pair, 2U))),
+        ("\xF0\x9F\x98\x80")
     );
 
     const unsigned int unpaired_high[] = {'x', 0xD83DU, 'y'};
-    TEST_ASSERT(
-        utf8_from_windows_wide_for_test(wide_from_units(unpaired_high, 3U))
-        == "x\xEF\xBF\xBD"
-           "y"
+    TEST_ASSERT_EQ(
+        (utf8_from_windows_wide_for_test(wide_from_units(unpaired_high, 3U))),
+        ("x\xEF\xBF\xBD"
+         "y")
     );
 
     const unsigned int unpaired_low[] = {'x', 0xDE00U, 'y'};
-    TEST_ASSERT(
-        utf8_from_windows_wide_for_test(wide_from_units(unpaired_low, 3U))
-        == "x\xEF\xBF\xBD"
-           "y"
+    TEST_ASSERT_EQ(
+        (utf8_from_windows_wide_for_test(wide_from_units(unpaired_low, 3U))),
+        ("x\xEF\xBF\xBD"
+         "y")
     );
 }
 
 void test_utf8_to_wide() {
-    TEST_ASSERT(win32_utf8::wide_from_utf8("ascii") == L"ascii");
+    TEST_ASSERT_EQ((win32_utf8::wide_from_utf8("ascii")), (L"ascii"));
 
     const std::wstring cjk = win32_utf8::wide_from_utf8("\xE4\xBD\xA0\xE5\xA5\xBD");
-    TEST_ASSERT(cjk.size() == 2U);
-    TEST_ASSERT(static_cast<unsigned int>(cjk[0]) == 0x4F60U);
-    TEST_ASSERT(static_cast<unsigned int>(cjk[1]) == 0x597DU);
+    TEST_ASSERT_EQ((cjk.size()), (2U));
+    TEST_ASSERT_EQ((static_cast<unsigned int>(cjk[0])), (0x4F60U));
+    TEST_ASSERT_EQ((static_cast<unsigned int>(cjk[1])), (0x597DU));
 
     const std::wstring supplementary = win32_utf8::wide_from_utf8("\xF0\x9F\x98\x80");
-    TEST_ASSERT(supplementary.size() == 2U);
-    TEST_ASSERT(static_cast<unsigned int>(supplementary[0]) == 0xD83DU);
-    TEST_ASSERT(static_cast<unsigned int>(supplementary[1]) == 0xDE00U);
+    TEST_ASSERT_EQ((supplementary.size()), (2U));
+    TEST_ASSERT_EQ((static_cast<unsigned int>(supplementary[0])), (0xD83DU));
+    TEST_ASSERT_EQ((static_cast<unsigned int>(supplementary[1])), (0xDE00U));
 }
 
 void assert_invalid_utf8(const std::string& value) {
@@ -195,10 +196,11 @@ void test_installed_code_pages_decode_high_bytes() {
         );
         TEST_ASSERT(length > 0);
         const auto expected = win32_utf8::utf8_from_wide(std::wstring(decoded, length));
-        TEST_ASSERT(utf8_from_windows_code_page_for_test(code_page, raw) == expected);
+        TEST_ASSERT_EQ((utf8_from_windows_code_page_for_test(code_page, raw)), (expected));
         std::string carry;
-        TEST_ASSERT(
-            decode_console_output_for_test(code_page, 99999U, &carry, raw, true) == expected
+        TEST_ASSERT_EQ(
+            (decode_console_output_for_test(code_page, 99999U, &carry, raw, true)),
+            (expected)
         );
         TEST_ASSERT(carry.empty());
     }
@@ -221,10 +223,10 @@ void assert_decode_split_carry(
     TEST_ASSERT(
         decode_console_output_for_test(code_page, 1252U, &carry, first_byte, false).empty()
     );
-    TEST_ASSERT(carry == first_byte);
-    TEST_ASSERT(
-        decode_console_output_for_test(code_page, 1252U, &carry, second_byte, false)
-        == expected_utf8
+    TEST_ASSERT_EQ((carry), (first_byte));
+    TEST_ASSERT_EQ(
+        (decode_console_output_for_test(code_page, 1252U, &carry, second_byte, false)),
+        (expected_utf8)
     );
     TEST_ASSERT(carry.empty());
 }
@@ -250,9 +252,9 @@ void assert_decode_split_chunks(
         TEST_ASSERT(!carry.empty());
     }
 
-    TEST_ASSERT(
-        decode_console_output_for_test(code_page, 1252U, &carry, chunks.back(), false)
-        == expected_utf8
+    TEST_ASSERT_EQ(
+        (decode_console_output_for_test(code_page, 1252U, &carry, chunks.back(), false)),
+        (expected_utf8)
     );
     TEST_ASSERT(carry.empty());
 }
@@ -270,36 +272,39 @@ void test_utf8_stream_split_chunks() {
 
     std::string carry;
     TEST_ASSERT(decode_utf8_stream_for_test(&carry, three_byte[0], false).empty());
-    TEST_ASSERT(carry == three_byte[0]);
-    TEST_ASSERT(decode_utf8_stream_for_test(&carry, three_byte[1], false) == "\xE4\xBD\xA0");
+    TEST_ASSERT_EQ((carry), (three_byte[0]));
+    TEST_ASSERT_EQ((decode_utf8_stream_for_test(&carry, three_byte[1], false)), ("\xE4\xBD\xA0"));
     TEST_ASSERT(carry.empty());
 
     TEST_ASSERT(decode_utf8_stream_for_test(&carry, four_byte[0], false).empty());
-    TEST_ASSERT(carry == four_byte[0]);
+    TEST_ASSERT_EQ((carry), (four_byte[0]));
     TEST_ASSERT(decode_utf8_stream_for_test(&carry, four_byte[1], false).empty());
-    TEST_ASSERT(carry == "\xF0\x9F\x98");
-    TEST_ASSERT(decode_utf8_stream_for_test(&carry, four_byte[2], false) == "\xF0\x9F\x98\x80");
+    TEST_ASSERT_EQ((carry), ("\xF0\x9F\x98"));
+    TEST_ASSERT_EQ(
+        (decode_utf8_stream_for_test(&carry, four_byte[2], false)),
+        ("\xF0\x9F\x98\x80")
+    );
     TEST_ASSERT(carry.empty());
 }
 
 void test_utf8_stream_preserves_valid_multibyte_sequences() {
     std::string carry;
-    TEST_ASSERT(
-        decode_utf8_stream_for_test(
+    TEST_ASSERT_EQ(
+        (decode_utf8_stream_for_test(
             &carry,
             "\xE6\xAD\xA3\xE5\x9C\xA8\xE4\xB8\x8B\xE8\xBD\xBD",
             false
-        )
-        == "\xE6\xAD\xA3\xE5\x9C\xA8\xE4\xB8\x8B\xE8\xBD\xBD"
+        )),
+        ("\xE6\xAD\xA3\xE5\x9C\xA8\xE4\xB8\x8B\xE8\xBD\xBD")
     );
     TEST_ASSERT(carry.empty());
-    TEST_ASSERT(
-        decode_utf8_stream_for_test(
+    TEST_ASSERT_EQ(
+        (decode_utf8_stream_for_test(
             &carry,
             "\xE2\x96\x92\xE2\x96\x92\xE2\x96\x92\xE2\x96\x92",
             false
-        )
-        == "\xE2\x96\x92\xE2\x96\x92\xE2\x96\x92\xE2\x96\x92"
+        )),
+        ("\xE2\x96\x92\xE2\x96\x92\xE2\x96\x92\xE2\x96\x92")
     );
     TEST_ASSERT(carry.empty());
 }
@@ -337,8 +342,9 @@ void assert_decode_without_false_carry(
     }
 
     std::string carry;
-    TEST_ASSERT(
-        decode_console_output_for_test(code_page, 1252U, &carry, raw, false) == expected_utf8
+    TEST_ASSERT_EQ(
+        (decode_console_output_for_test(code_page, 1252U, &carry, raw, false)),
+        (expected_utf8)
     );
     TEST_ASSERT(carry.empty());
 }
@@ -370,41 +376,42 @@ void test_dbcs_boundary_does_not_depend_on_strict_native_conversion() {
         TEST_ASSERT(!uses_dbcs_byte_boundaries_for_test(code_page));
     }
 
-    TEST_ASSERT(complete_dbcs_prefix_for_test(info, "ascii\x81") == 5U);
-    TEST_ASSERT(complete_dbcs_prefix_for_test(info, "\x81\x82") == 2U);
-    TEST_ASSERT(complete_dbcs_prefix_for_test(info, "a\x81\x40\x82") == 3U);
-    TEST_ASSERT(complete_dbcs_prefix_for_test(info, "\x81\x40\x82\x83") == 4U);
+    TEST_ASSERT_EQ((complete_dbcs_prefix_for_test(info, "ascii\x81")), (5U));
+    TEST_ASSERT_EQ((complete_dbcs_prefix_for_test(info, "\x81\x82")), (2U));
+    TEST_ASSERT_EQ((complete_dbcs_prefix_for_test(info, "a\x81\x40\x82")), (3U));
+    TEST_ASSERT_EQ((complete_dbcs_prefix_for_test(info, "\x81\x40\x82\x83")), (4U));
 
     std::string raw = "prefix\x81";
     std::string carry;
     carry_incomplete_dbcs_suffix_for_test(932U, info, &raw, &carry);
-    TEST_ASSERT(raw == "prefix");
-    TEST_ASSERT(carry == "\x81");
+    TEST_ASSERT_EQ((raw), ("prefix"));
+    TEST_ASSERT_EQ((carry), ("\x81"));
     raw = carry + "\x82";
     carry.clear();
     carry_incomplete_dbcs_suffix_for_test(932U, info, &raw, &carry);
-    TEST_ASSERT(raw == "\x81\x82");
+    TEST_ASSERT_EQ((raw), ("\x81\x82"));
     TEST_ASSERT(carry.empty());
 
     raw = "prefix\x81";
     carry.clear();
     carry_incomplete_dbcs_suffix_for_test(50220U, info, &raw, &carry);
-    TEST_ASSERT(raw == "prefix\x81");
+    TEST_ASSERT_EQ((raw), ("prefix\x81"));
     TEST_ASSERT(carry.empty());
 }
 
 void test_known_utf8_console_output_uses_internal_stream_decoder() {
     std::string carry;
     TEST_ASSERT(decode_console_output_for_test(65001U, 1252U, &carry, "\xE4\xBD", false).empty());
-    TEST_ASSERT(carry == "\xE4\xBD");
-    TEST_ASSERT(
-        decode_console_output_for_test(65001U, 1252U, &carry, "\xA0", false) == "\xE4\xBD\xA0"
+    TEST_ASSERT_EQ((carry), ("\xE4\xBD"));
+    TEST_ASSERT_EQ(
+        (decode_console_output_for_test(65001U, 1252U, &carry, "\xA0", false)),
+        ("\xE4\xBD\xA0")
     );
     TEST_ASSERT(carry.empty());
 
-    TEST_ASSERT(
-        decode_console_output_for_test(65001U, 1252U, &carry, "\xC0\xAF", true)
-        == "\xEF\xBF\xBD\xEF\xBF\xBD"
+    TEST_ASSERT_EQ(
+        (decode_console_output_for_test(65001U, 1252U, &carry, "\xC0\xAF", true)),
+        ("\xEF\xBF\xBD\xEF\xBF\xBD")
     );
     TEST_ASSERT(carry.empty());
 }
@@ -412,18 +419,19 @@ void test_known_utf8_console_output_uses_internal_stream_decoder() {
 void test_invalid_decode_fallback() {
     std::string carry;
     if (code_page_available(1252U)) {
-        TEST_ASSERT(
-            decode_console_output_for_test(99999U, 1252U, &carry, "caf\xE9", true) == "caf\xC3\xA9"
+        TEST_ASSERT_EQ(
+            (decode_console_output_for_test(99999U, 1252U, &carry, "caf\xE9", true)),
+            ("caf\xC3\xA9")
         );
         TEST_ASSERT(carry.empty());
     }
 
     TEST_ASSERT(decode_console_output_for_test(99999U, 99999U, &carry, "\xE4\xBD", false).empty());
-    TEST_ASSERT(carry == "\xE4\xBD");
-    TEST_ASSERT(
-        decode_console_output_for_test(99999U, 99999U, &carry, "\xA0 ok\xFF", true)
-        == "\xE4\xBD\xA0"
-           " ok\xEF\xBF\xBD"
+    TEST_ASSERT_EQ((carry), ("\xE4\xBD"));
+    TEST_ASSERT_EQ(
+        (decode_console_output_for_test(99999U, 99999U, &carry, "\xA0 ok\xFF", true)),
+        ("\xE4\xBD\xA0"
+         " ok\xEF\xBF\xBD")
     );
     TEST_ASSERT(carry.empty());
 }
@@ -431,41 +439,41 @@ void test_invalid_decode_fallback() {
 void test_utf8_stream_decode_carry() {
     std::string carry;
     TEST_ASSERT(decode_utf8_stream_for_test(&carry, "\xED\x95", false).empty());
-    TEST_ASSERT(carry == "\xED\x95");
-    TEST_ASSERT(decode_utf8_stream_for_test(&carry, "\x9C", false) == "\xED\x95\x9C");
+    TEST_ASSERT_EQ((carry), ("\xED\x95"));
+    TEST_ASSERT_EQ((decode_utf8_stream_for_test(&carry, "\x9C", false)), ("\xED\x95\x9C"));
     TEST_ASSERT(carry.empty());
 }
 
 void test_utf8_stream_decode_flush_replaces_incomplete_suffix() {
     std::string carry;
     TEST_ASSERT(decode_utf8_stream_for_test(&carry, "\xED\x95", false).empty());
-    TEST_ASSERT(carry == "\xED\x95");
-    TEST_ASSERT(decode_utf8_stream_for_test(&carry, "", true) == "\xEF\xBF\xBD");
+    TEST_ASSERT_EQ((carry), ("\xED\x95"));
+    TEST_ASSERT_EQ((decode_utf8_stream_for_test(&carry, "", true)), ("\xEF\xBF\xBD"));
     TEST_ASSERT(carry.empty());
 }
 
 void test_utf8_stream_decode_replaces_invalid_scalar_sequences() {
     std::string carry;
-    TEST_ASSERT(
-        decode_utf8_stream_for_test(&carry, "\xE0\x80\x80", false)
-        == "\xEF\xBF\xBD"
-           "\xEF\xBF\xBD"
-           "\xEF\xBF\xBD"
+    TEST_ASSERT_EQ(
+        (decode_utf8_stream_for_test(&carry, "\xE0\x80\x80", false)),
+        ("\xEF\xBF\xBD"
+         "\xEF\xBF\xBD"
+         "\xEF\xBF\xBD")
     );
     TEST_ASSERT(carry.empty());
-    TEST_ASSERT(
-        decode_utf8_stream_for_test(&carry, "\xED\xA0\x80", false)
-        == "\xEF\xBF\xBD"
-           "\xEF\xBF\xBD"
-           "\xEF\xBF\xBD"
+    TEST_ASSERT_EQ(
+        (decode_utf8_stream_for_test(&carry, "\xED\xA0\x80", false)),
+        ("\xEF\xBF\xBD"
+         "\xEF\xBF\xBD"
+         "\xEF\xBF\xBD")
     );
     TEST_ASSERT(carry.empty());
-    TEST_ASSERT(
-        decode_utf8_stream_for_test(&carry, "\xF4\x90\x80\x80", false)
-        == "\xEF\xBF\xBD"
-           "\xEF\xBF\xBD"
-           "\xEF\xBF\xBD"
-           "\xEF\xBF\xBD"
+    TEST_ASSERT_EQ(
+        (decode_utf8_stream_for_test(&carry, "\xF4\x90\x80\x80", false)),
+        ("\xEF\xBF\xBD"
+         "\xEF\xBF\xBD"
+         "\xEF\xBF\xBD"
+         "\xEF\xBF\xBD")
     );
     TEST_ASSERT(carry.empty());
 }
@@ -473,6 +481,7 @@ void test_utf8_stream_decode_replaces_invalid_scalar_sequences() {
 } // namespace
 
 int main() {
+    TEST_SUITE("console-output");
     winpty_filter_test::run();
     run_terminal_scanner_tests();
     test_wide_to_utf8();

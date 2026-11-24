@@ -72,10 +72,10 @@ inline void test_exec_native_lifecycle_over_mux() {
             MessageKind kind;
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), queued.back(), &kind, &body));
-            TEST_ASSERT(kind == MessageKind::Error);
+            TEST_ASSERT_EQ((kind), (MessageKind::Error));
             const auto error = test_wire_fixture::json(kind, body);
-            TEST_ASSERT(error.at("code") == "busy");
-            TEST_ASSERT(error.at("retryable") == true);
+            TEST_ASSERT_EQ((error.at("code")), ("busy"));
+            TEST_ASSERT_EQ((error.at("retryable")), (true));
             queued.pop_back();
             for (const auto stream : queued)
                 TEST_ASSERT(client.reset_stream(stream));
@@ -105,7 +105,7 @@ inline void test_exec_native_lifecycle_over_mux() {
             MessageKind kind;
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), stream, &kind, &body));
-            TEST_ASSERT(kind == MessageKind::ExecOpened);
+            TEST_ASSERT_EQ((kind), (MessageKind::ExecOpened));
             const auto opened = decode_tlv<remote_exec::wire::ExecControlResponse>(body);
             TEST_ASSERT(exec.find_output(opened.daemon_session_id));
             if (cut)
@@ -132,8 +132,8 @@ inline void test_exec_native_lifecycle_over_mux() {
         start.tty = false;
         const auto opened = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
         const auto output = collect_exec(client, peer.get(), opened.daemon_session_id);
-        TEST_ASSERT(output.output.find("native-mux-output") != std::string::npos);
-        TEST_ASSERT(output.exit_code == 0);
+        TEST_ASSERT_NE((output.output.find("native-mux-output")), (std::string::npos));
+        TEST_ASSERT_EQ((output.exit_code), (0));
         TEST_ASSERT(!exec.find_output(opened.daemon_session_id));
 
 #ifdef _WIN32
@@ -193,8 +193,8 @@ inline void test_exec_native_lifecycle_over_mux() {
                 const char* markers[] = {"background-early", "background-late"};
                 for (const auto marker : markers) {
                     const auto first = captured.output.find(marker);
-                    TEST_ASSERT(first != std::string::npos);
-                    TEST_ASSERT(captured.output.find(marker, first + 1U) == std::string::npos);
+                    TEST_ASSERT_NE((first), (std::string::npos));
+                    TEST_ASSERT_EQ((captured.output.find(marker, first + 1U)), (std::string::npos));
                 }
                 TEST_ASSERT(!exec.find_output(background.daemon_session_id));
                 TEST_ASSERT(remaining.alive());
@@ -220,14 +220,14 @@ inline void test_exec_native_lifecycle_over_mux() {
         MessageKind kind;
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, peer.get(), release_stream, &kind, &body));
-        TEST_ASSERT(kind == MessageKind::ExecReleased);
+        TEST_ASSERT_EQ((kind), (MessageKind::ExecReleased));
         TEST_ASSERT(!exec.find_output(running.daemon_session_id));
         start = remote_exec::wire::ExecStartRequest();
         start.cmd = "echo after-abandon";
         const auto recovered = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
         const auto recovered_output = collect_exec(client, peer.get(), recovered.daemon_session_id);
-        TEST_ASSERT(recovered_output.output.find("after-abandon") != std::string::npos);
-        TEST_ASSERT(recovered_output.exit_code == 0);
+        TEST_ASSERT_NE((recovered_output.output.find("after-abandon")), (std::string::npos));
+        TEST_ASSERT_EQ((recovered_output.exit_code), (0));
 
         on_loop(loop, [&]() {
             service.close_all();

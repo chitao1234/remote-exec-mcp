@@ -44,7 +44,7 @@ public:
     explicit Process(std::shared_ptr<Output> output) : output_(std::move(output)) {
 #ifndef _WIN32
         int descriptors[2];
-        TEST_ASSERT(pipe(descriptors) == 0);
+        TEST_ASSERT_EQ((pipe(descriptors)), (0));
         read_.reset(descriptors[0]);
         write_.reset(descriptors[1]);
         if (output_->pre_read)
@@ -132,7 +132,7 @@ private:
 #ifndef _WIN32
     void readable() {
         const char marker = 'r';
-        TEST_ASSERT(write(write_.get(), &marker, 1U) == 1);
+        TEST_ASSERT_EQ((write(write_.get(), &marker, 1U)), (1));
     }
     posix_fd::UniqueFd read_;
     posix_fd::UniqueFd write_;
@@ -160,12 +160,12 @@ inline void run_native_posix(const test_fs::path& root) {
         auto deadline = platform::monotonic_ms() + 3000U;
         int available = 0;
         while (platform::monotonic_ms() < deadline) {
-            TEST_ASSERT(ioctl(process->output_fd(), FIONREAD, &available) == 0);
+            TEST_ASSERT_EQ((ioctl(process->output_fd(), FIONREAD, &available)), (0));
             if (available == 6)
                 break;
             platform::sleep_ms(1U);
         }
-        TEST_ASSERT(available == 6);
+        TEST_ASSERT_EQ((available), (6));
         // No native read has run. For pipes the root has exited while its
         // descendant holds the writer; for PTYs the root is the gated writer.
         // Select BEFORE, then let that writer append LATE and exit.
@@ -173,20 +173,20 @@ inline void run_native_posix(const test_fs::path& root) {
         test_fs::write_file_bytes(gate, "go");
         deadline = platform::monotonic_ms() + 3000U;
         while (platform::monotonic_ms() < deadline) {
-            TEST_ASSERT(ioctl(process->output_fd(), FIONREAD, &available) == 0);
+            TEST_ASSERT_EQ((ioctl(process->output_fd(), FIONREAD, &available)), (0));
             if (available == 10)
                 break;
             platform::sleep_ms(1U);
         }
-        TEST_ASSERT(available == 10);
+        TEST_ASSERT_EQ((available), (10));
         bool eof = false;
         std::string carry;
         auto captured = process->read_output(false, &eof, &carry);
         TEST_ASSERT(eof);
         captured += process->flush_carry(&carry);
-        TEST_ASSERT(captured == "BEFORE");
-        TEST_ASSERT(ioctl(process->output_fd(), FIONREAD, &available) == 0);
-        TEST_ASSERT(available == 4);
+        TEST_ASSERT_EQ((captured), ("BEFORE"));
+        TEST_ASSERT_EQ((ioctl(process->output_fd(), FIONREAD, &available)), (0));
+        TEST_ASSERT_EQ((available), (4));
         if (tty) {
             process->wait_for_exit(&code, &signal);
             TEST_ASSERT(code == 0 && signal == 0);
@@ -251,11 +251,14 @@ inline void run() {
             broker,
             [started](const ExecRpcOutcome& result) { started->set_value(result); }
         );
-        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         const auto opened = ready.get();
         TEST_ASSERT(!opened.has_error);
-        TEST_ASSERT(blocked.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-        TEST_ASSERT(output->finish.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT_EQ((blocked.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+        TEST_ASSERT_EQ(
+            (output->finish.wait_for(std::chrono::seconds(3))),
+            (std::future_status::ready)
+        );
         const auto log = exec.find_output(opened.response.daemon_session_id);
         TEST_ASSERT(log && !log->terminal());
         // The source must retain ownership while its accepted output is stalled.
@@ -270,10 +273,10 @@ inline void run() {
             platform::sleep_ms(1U);
         const auto terminal = log->terminal();
         TEST_ASSERT(terminal && terminal->outcome.as_exited());
-        TEST_ASSERT(*terminal->outcome.as_exited()->as_code() == 17);
-        TEST_ASSERT(terminal->final_offset == output->expected.size());
-        TEST_ASSERT(log->read(0U, output->expected.size()).bytes == output->expected);
-        TEST_ASSERT(output->terminations.load() == 0U);
+        TEST_ASSERT_EQ((*terminal->outcome.as_exited()->as_code()), (17));
+        TEST_ASSERT_EQ((terminal->final_offset), (output->expected.size()));
+        TEST_ASSERT_EQ((log->read(0U, output->expected.size()).bytes), (output->expected));
+        TEST_ASSERT_EQ((output->terminations.load()), (0U));
         on_loop(loop, [&]() { loop.stop(); });
         owner.join();
         exec.cancel_all();

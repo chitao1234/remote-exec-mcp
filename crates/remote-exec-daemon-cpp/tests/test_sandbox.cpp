@@ -92,17 +92,17 @@ void test_concurrent_first_path_comparison() {
 
 void test_native_path_roots() {
 #ifdef _WIN32
-    TEST_ASSERT(path_utils::parent_directory("C:\\file") == "C:\\");
-    TEST_ASSERT(path_utils::parent_directory("C:/dir/file/") == "C:/dir");
+    TEST_ASSERT_EQ((path_utils::parent_directory("C:\\file")), ("C:\\"));
+    TEST_ASSERT_EQ((path_utils::parent_directory("C:/dir/file/")), ("C:/dir"));
     TEST_ASSERT(path_utils::parent_directory("C:\\").empty());
     TEST_ASSERT(path_utils::leaf_name("C:\\").empty());
-    TEST_ASSERT(path_utils::leaf_name("C:\\file") == "file");
+    TEST_ASSERT_EQ((path_utils::leaf_name("C:\\file")), ("file"));
     TEST_ASSERT(!path_utils::is_absolute_path("C:file"));
     TEST_ASSERT(!path_utils::is_absolute_path("\\file"));
     TEST_ASSERT(!path_utils::is_absolute_path("/c/file"));
     path_utils::AbsolutePathPrefix prefix;
     TEST_ASSERT(path_utils::parse_absolute_path_prefix("//server/share/dir/file", &prefix));
-    TEST_ASSERT(prefix.value == "\\\\server\\share\\");
+    TEST_ASSERT_EQ((prefix.value), ("\\\\server\\share\\"));
     TEST_ASSERT(prefix.start == std::string("//server/share/").size());
     TEST_ASSERT(path_utils::parent_directory("//server/share/file") == prefix.value);
     TEST_ASSERT(path_utils::parent_directory("//server/share").empty());
@@ -116,14 +116,14 @@ void test_native_path_roots() {
     TEST_ASSERT(
         path_utils::lexical_normalize("//server/share/a/../../file") == "\\\\server\\share\\file"
     );
-    TEST_ASSERT(path_utils::lexical_normalize("C:/a/../../file") == "C:\\file");
+    TEST_ASSERT_EQ((path_utils::lexical_normalize("C:/a/../../file")), ("C:\\file"));
     TEST_ASSERT(path_utils::parse_absolute_path_prefix("\\\\?\\UNC\\server\\share\\dir", &prefix));
-    TEST_ASSERT(prefix.value == "\\\\?\\UNC\\server\\share\\");
+    TEST_ASSERT_EQ((prefix.value), ("\\\\?\\UNC\\server\\share\\"));
 #else
-    TEST_ASSERT(path_utils::parent_directory("/file") == "/");
+    TEST_ASSERT_EQ((path_utils::parent_directory("/file")), ("/"));
     TEST_ASSERT(path_utils::parent_directory("/").empty());
-    TEST_ASSERT(path_utils::leaf_name("/dir/a\\b") == "a\\b");
-    TEST_ASSERT(path_utils::parent_directory("/dir/a\\b") == "/dir");
+    TEST_ASSERT_EQ((path_utils::leaf_name("/dir/a\\b")), ("a\\b"));
+    TEST_ASSERT_EQ((path_utils::parent_directory("/dir/a\\b")), ("/dir"));
 #endif
 }
 
@@ -192,15 +192,16 @@ void test_cached_authorization_preserves_drive_root(const fs::path& root) {
     TEST_ASSERT(rejected(SANDBOX_WRITE));
     ScopedFile file(path_utils::open_file(root_file, "wb"));
     if (file.valid()) {
-        TEST_ASSERT(std::fwrite("outside", 1U, 7U, file.get()) == 7U);
-        TEST_ASSERT(file.close() == 0);
+        TEST_ASSERT_EQ((std::fwrite("outside", 1U, 7U, file.get())), (7U));
+        TEST_ASSERT_EQ((file.close()), (0));
         TEST_ASSERT(rejected(SANDBOX_READ));
         TEST_ASSERT(path_utils::remove_path(root_file));
     }
     // Ordinary children retain the cached-parent fast path.
     const std::string inside = path_utils::join_path(full_allowed, "new.txt");
-    TEST_ASSERT(
-        authority.resolve_cached_from(full_allowed, inside, SANDBOX_WRITE, &cache) == inside
+    TEST_ASSERT_EQ(
+        (authority.resolve_cached_from(full_allowed, inside, SANDBOX_WRITE, &cache)),
+        (inside)
     );
     TEST_ASSERT(!cache.empty());
 }
@@ -386,9 +387,9 @@ void run_shared_path_policy_cases() {
         if (it->at("style") != host)
             continue;
         std::string resolved;
-        TEST_ASSERT(
-            host_path::resolve_absolute_input(it->at("raw").get<std::string>(), "", &resolved)
-            == it->at("expected").get<bool>()
+        TEST_ASSERT_EQ(
+            (host_path::resolve_absolute_input(it->at("raw").get<std::string>(), "", &resolved)),
+            (it->at("expected").get<bool>())
         );
     }
 
@@ -396,9 +397,9 @@ void run_shared_path_policy_cases() {
     for (Json::const_iterator it = normalize_cases.begin(); it != normalize_cases.end(); ++it) {
         if (it->at("style") != host)
             continue;
-        TEST_ASSERT(
-            host_path::normalize_input(it->at("raw").get<std::string>())
-            == it->at("expected").get<std::string>()
+        TEST_ASSERT_EQ(
+            (host_path::normalize_input(it->at("raw").get<std::string>())),
+            (it->at("expected").get<std::string>())
         );
     }
 
@@ -406,10 +407,10 @@ void run_shared_path_policy_cases() {
     for (Json::const_iterator it = syntax_cases.begin(); it != syntax_cases.end(); ++it) {
         if (it->at("style") != host)
             continue;
-        TEST_ASSERT(
-            (host_path::normalize_input(it->at("left").get<std::string>())
-             == host_path::normalize_input(it->at("right").get<std::string>()))
-            == it->at("expected").get<bool>()
+        TEST_ASSERT_EQ(
+            ((host_path::normalize_input(it->at("left").get<std::string>())
+              == host_path::normalize_input(it->at("right").get<std::string>()))),
+            (it->at("expected").get<bool>())
         );
     }
 
@@ -417,13 +418,13 @@ void run_shared_path_policy_cases() {
     for (Json::const_iterator it = join_cases.begin(); it != join_cases.end(); ++it) {
         if (it->at("style") != host)
             continue;
-        TEST_ASSERT(
-            host_path::resolve_input(
+        TEST_ASSERT_EQ(
+            (host_path::resolve_input(
                 it->at("base").get<std::string>(),
                 it->at("child").get<std::string>(),
                 ""
-            )
-            == it->at("expected").get<std::string>()
+            )),
+            (it->at("expected").get<std::string>())
         );
     }
 
@@ -436,7 +437,7 @@ void run_shared_path_policy_cases() {
         if (it->at("expected").is_null()) {
             TEST_ASSERT(basename.empty());
         } else {
-            TEST_ASSERT(basename == it->at("expected").get<std::string>());
+            TEST_ASSERT_EQ((basename), (it->at("expected").get<std::string>()));
         }
     }
 }
@@ -455,7 +456,7 @@ void run_shared_path_compare_cases() {
         if (!path_text_supported(left) || !path_text_supported(right)) {
             continue;
         }
-        TEST_ASSERT(host_path_equal(left, right) == it->at("expected").get<bool>());
+        TEST_ASSERT_EQ((host_path_equal(left, right)), (it->at("expected").get<bool>()));
     }
 
     const Json& prefix_cases = cases.at("path_has_prefix");
@@ -468,7 +469,7 @@ void run_shared_path_compare_cases() {
         if (!path_text_supported(path) || !path_text_supported(prefix)) {
             continue;
         }
-        TEST_ASSERT(host_path_has_prefix(path, prefix) == it->at("expected").get<bool>());
+        TEST_ASSERT_EQ((host_path_has_prefix(path, prefix)), (it->at("expected").get<bool>()));
     }
 
     const Json& within_cases = cases.at("path_is_within");
@@ -481,7 +482,7 @@ void run_shared_path_compare_cases() {
         if (!path_text_supported(path) || !path_text_supported(root)) {
             continue;
         }
-        TEST_ASSERT(host_path_is_within(path, root) == it->at("expected").get<bool>());
+        TEST_ASSERT_EQ((host_path_is_within(path, root)), (it->at("expected").get<bool>()));
     }
 }
 
@@ -506,11 +507,11 @@ void run_shared_sandbox_cases() {
         } catch (const SandboxError& ex) {
             failed = true;
             if (it->contains("expected_message_fragment")) {
-                TEST_ASSERT(
-                    std::string(ex.what()).find(
+                TEST_ASSERT_NE(
+                    (std::string(ex.what()).find(
                         it->at("expected_message_fragment").get<std::string>()
-                    )
-                    != std::string::npos
+                    )),
+                    (std::string::npos)
                 );
             }
         }
@@ -543,11 +544,11 @@ void run_shared_sandbox_cases() {
         } catch (const SandboxError& ex) {
             failed = true;
             if (it->contains("expected_message_fragment")) {
-                TEST_ASSERT(
-                    std::string(ex.what()).find(
+                TEST_ASSERT_NE(
+                    (std::string(ex.what()).find(
                         it->at("expected_message_fragment").get<std::string>()
-                    )
-                    != std::string::npos
+                    )),
+                    (std::string::npos)
                 );
             }
         }
@@ -676,7 +677,7 @@ void run_transfer_destination_boundary_cases() {
         overlap = error.code == TransferRpcCode::DestinationExists;
     }
     TEST_ASSERT(overlap);
-    TEST_ASSERT(fs::read_file_bytes(source) == "source must survive");
+    TEST_ASSERT_EQ((fs::read_file_bytes(source)), ("source must survive"));
     request.roots[0].source_path.has = false;
     bool missing_path = false;
     try {
@@ -717,7 +718,7 @@ void run_transfer_destination_boundary_cases() {
     }
     TEST_ASSERT(overlap && !fs::exists(tree / "copy"));
     const auto source_alias = root / "source-hardlink";
-    TEST_ASSERT(::link(source.c_str(), source_alias.c_str()) == 0);
+    TEST_ASSERT_EQ((::link(source.c_str(), source_alias.c_str())), (0));
     request = transfer_destination(source_alias, remote_exec::wire::RootKind::File);
     request.roots = exported.roots;
     request.source_endpoint_id = endpoint;
@@ -729,8 +730,8 @@ void run_transfer_destination_boundary_cases() {
                   && std::string(error.what()).find("identify the same file") != std::string::npos;
     }
     TEST_ASSERT(overlap);
-    TEST_ASSERT(fs::read_file_bytes(source) == "source must survive");
-    TEST_ASSERT(fs::read_file_bytes(source_alias) == "source must survive");
+    TEST_ASSERT_EQ((fs::read_file_bytes(source)), ("source must survive"));
+    TEST_ASSERT_EQ((fs::read_file_bytes(source_alias)), ("source must survive"));
 #endif
 
     // Existing destination spelling, duplicate detection and stale pruning use
@@ -746,8 +747,8 @@ void run_transfer_destination_boundary_cases() {
     transfer_entry(writer, remote_exec::wire::EntryKind::Directory, "");
     transfer_entry(writer, remote_exec::wire::EntryKind::File, "file.txt", "new");
     const auto complete = writer.finish();
-    TEST_ASSERT(complete.files == 1U);
-    TEST_ASSERT(fs::read_file_bytes(destination / "file.txt") == "new");
+    TEST_ASSERT_EQ((complete.files), (1U));
+    TEST_ASSERT_EQ((fs::read_file_bytes(destination / "file.txt")), ("new"));
     if (!insensitive)
         TEST_ASSERT(!fs::exists(destination / "FILE.txt"));
 
@@ -762,15 +763,16 @@ void run_transfer_destination_boundary_cases() {
     } catch (const TransferFailure& error) {
         duplicate_rejected = error.code == TransferRpcCode::DestinationExists;
     }
-    TEST_ASSERT(duplicate_rejected == insensitive);
+    TEST_ASSERT_EQ((duplicate_rejected), (insensitive));
     if (insensitive) {
-        TEST_ASSERT(
-            duplicate.abort().destination_state == remote_exec::wire::DestinationState::Partial
+        TEST_ASSERT_EQ(
+            (duplicate.abort().destination_state),
+            (remote_exec::wire::DestinationState::Partial)
         );
-        TEST_ASSERT(fs::read_file_bytes(destination / "file.txt") == "first");
+        TEST_ASSERT_EQ((fs::read_file_bytes(destination / "file.txt")), ("first"));
     } else {
         (void)duplicate.finish();
-        TEST_ASSERT(fs::read_file_bytes(destination / "FILE.txt") == "second");
+        TEST_ASSERT_EQ((fs::read_file_bytes(destination / "FILE.txt")), ("second"));
     }
 
     request = transfer_destination(root / "case-roots");
@@ -789,7 +791,7 @@ void run_transfer_destination_boundary_cases() {
     } catch (const TransferFailure& error) {
         root_alias = error.code == TransferRpcCode::DestinationExists;
     }
-    TEST_ASSERT(root_alias == insensitive);
+    TEST_ASSERT_EQ((root_alias), (insensitive));
     (void)roots.abort();
 
 #ifndef _WIN32
@@ -813,8 +815,8 @@ void run_transfer_destination_boundary_cases() {
     path_utils::PathMetadata metadata;
     TEST_ASSERT(path_utils::path_metadata_no_follow((allowed / "link").string(), &metadata));
     TEST_ASSERT(!metadata.is_symlink);
-    TEST_ASSERT(fs::read_file_bytes(outside) == "outside");
-    TEST_ASSERT(fs::read_file_bytes(allowed / "link") == "replacement");
+    TEST_ASSERT_EQ((fs::read_file_bytes(outside)), ("outside"));
+    TEST_ASSERT_EQ((fs::read_file_bytes(allowed / "link")), ("replacement"));
 
     fs::create_symlink("missing-referent", allowed / "dangling");
     request = transfer_destination(allowed / "dangling", remote_exec::wire::RootKind::File);
@@ -829,15 +831,16 @@ void run_transfer_destination_boundary_cases() {
         collided = error.code == TransferRpcCode::DestinationExists;
     }
     TEST_ASSERT(collided);
-    TEST_ASSERT(
-        dangling.abort().destination_state == remote_exec::wire::DestinationState::Unchanged
+    TEST_ASSERT_EQ(
+        (dangling.abort().destination_state),
+        (remote_exec::wire::DestinationState::Unchanged)
     );
     TEST_ASSERT(!fs::exists(allowed / "missing-referent"));
     export_open.sources[0] = (allowed / "dangling").string();
     const auto dangling_export =
         transfer_stream::prepare_export(config, paths, endpoint, export_open);
     TEST_ASSERT(dangling_export.roots[0].source_path.has);
-    TEST_ASSERT(dangling_export.roots[0].kind == remote_exec::wire::RootKind::Symlink);
+    TEST_ASSERT_EQ((dangling_export.roots[0].kind), (remote_exec::wire::RootKind::Symlink));
 
     const fs::path outside_directory = root / "outside-directory";
     fs::create_directories(outside_directory);
@@ -853,8 +856,9 @@ void run_transfer_destination_boundary_cases() {
         traversal_rejected = error.code == TransferRpcCode::BadRequest;
     }
     TEST_ASSERT(traversal_rejected);
-    TEST_ASSERT(
-        traversal.abort().destination_state == remote_exec::wire::DestinationState::Unchanged
+    TEST_ASSERT_EQ(
+        (traversal.abort().destination_state),
+        (remote_exec::wire::DestinationState::Unchanged)
     );
     TEST_ASSERT(!fs::exists(outside_directory / "escape"));
 
@@ -876,7 +880,7 @@ void run_transfer_destination_boundary_cases() {
     }
     TEST_ASSERT(denied_child);
     (void)denied_writer.abort();
-    TEST_ASSERT(fs::read_file_bytes(replaced / "protected" / "secret") == "keep");
+    TEST_ASSERT_EQ((fs::read_file_bytes(replaced / "protected" / "secret")), ("keep"));
 #endif
     fs::remove_all(root);
 }
@@ -915,7 +919,7 @@ void test_transfer_glob_matcher() {
         const bool excluded = cases[index].directory
                                   ? matcher.is_excluded_directory(cases[index].path)
                                   : matcher.is_excluded_path(cases[index].path);
-        TEST_ASSERT(excluded == cases[index].excluded);
+        TEST_ASSERT_EQ((excluded), (cases[index].excluded));
     }
 
     const transfer_glob::Matcher empty;
@@ -997,23 +1001,23 @@ void test_transfer_excludes_export_and_import() {
         }
     }
 
-    TEST_ASSERT(completion.files == 2U);
-    TEST_ASSERT(completion.directories == 3U);
-    TEST_ASSERT(completion.bytes == 10U);
-    TEST_ASSERT(exported_paths.count("KEEP.TXT") == 1U);
-    TEST_ASSERT(exported_paths.count("NESTED") == 1U);
-    TEST_ASSERT(exported_paths.count("SRC/C.RS") == 1U);
-    TEST_ASSERT(exported_paths.count("ERROR.LOG") == 0U);
-    TEST_ASSERT(exported_paths.count("NESTED/ERROR.LOG") == 0U);
-    TEST_ASSERT(exported_paths.count(git_dir) == 0U);
-    TEST_ASSERT(exported_paths.count(git_dir + "/config") == 0U);
-    TEST_ASSERT(exported_paths.count("SRC/A.RS") == 0U);
-    TEST_ASSERT(exported_paths.count("SRC/B.RS") == 0U);
-    TEST_ASSERT(exported_paths.count("CACHE") == 0U);
-    TEST_ASSERT(exported_paths.count("CACHE/ENTRY.TXT") == 0U);
-    TEST_ASSERT(fs::read_file_bytes(destination / "KEEP.TXT") == "kept");
+    TEST_ASSERT_EQ((completion.files), (2U));
+    TEST_ASSERT_EQ((completion.directories), (3U));
+    TEST_ASSERT_EQ((completion.bytes), (10U));
+    TEST_ASSERT_EQ((exported_paths.count("KEEP.TXT")), (1U));
+    TEST_ASSERT_EQ((exported_paths.count("NESTED")), (1U));
+    TEST_ASSERT_EQ((exported_paths.count("SRC/C.RS")), (1U));
+    TEST_ASSERT_EQ((exported_paths.count("ERROR.LOG")), (0U));
+    TEST_ASSERT_EQ((exported_paths.count("NESTED/ERROR.LOG")), (0U));
+    TEST_ASSERT_EQ((exported_paths.count(git_dir)), (0U));
+    TEST_ASSERT_EQ((exported_paths.count(git_dir + "/config")), (0U));
+    TEST_ASSERT_EQ((exported_paths.count("SRC/A.RS")), (0U));
+    TEST_ASSERT_EQ((exported_paths.count("SRC/B.RS")), (0U));
+    TEST_ASSERT_EQ((exported_paths.count("CACHE")), (0U));
+    TEST_ASSERT_EQ((exported_paths.count("CACHE/ENTRY.TXT")), (0U));
+    TEST_ASSERT_EQ((fs::read_file_bytes(destination / "KEEP.TXT")), ("kept"));
     TEST_ASSERT(fs::is_directory(destination / "NESTED"));
-    TEST_ASSERT(fs::read_file_bytes(destination / "SRC" / "C.RS") == "kept c");
+    TEST_ASSERT_EQ((fs::read_file_bytes(destination / "SRC" / "C.RS")), ("kept c"));
     TEST_ASSERT(!fs::exists(destination / "ERROR.LOG"));
     TEST_ASSERT(!fs::exists(destination / "NESTED" / "ERROR.LOG"));
     TEST_ASSERT(!fs::exists(destination / ".git"));
@@ -1081,7 +1085,7 @@ void test_transfer_skip_warnings_and_unsupported_roots() {
     fs::write_file_bytes(source / "keep.txt", "keep");
     fs::create_symlink(fs::name("keep.txt"), source / "skipped-link");
     const auto fifo = source / "skipped-fifo";
-    TEST_ASSERT(::mkfifo(fifo.c_str(), 0600) == 0);
+    TEST_ASSERT_EQ((::mkfifo(fifo.c_str(), 0600)), (0));
 
     DaemonConfig config;
     config.default_workdir = root.string();
@@ -1096,18 +1100,18 @@ void test_transfer_skip_warnings_and_unsupported_roots() {
         &exported
     );
     TEST_ASSERT(exported.entries == 2U && exported.bytes == 4U);
-    TEST_ASSERT(exported.warnings.size() == 2U);
+    TEST_ASSERT_EQ((exported.warnings.size()), (2U));
     std::set<std::string> warning_codes;
     for (const auto& warning : exported.warnings) {
         warning_codes.insert(warning.code);
         const auto name =
             warning.code == "transfer_skipped_symlink" ? fs::name("skipped-link") : fifo.filename();
-        TEST_ASSERT(warning.message.find(name.string()) != std::string::npos);
+        TEST_ASSERT_NE((warning.message.find(name.string())), (std::string::npos));
     }
-    TEST_ASSERT(warning_codes.count("transfer_skipped_symlink") == 1U);
-    TEST_ASSERT(warning_codes.count("transfer_skipped_unsupported_entry") == 1U);
+    TEST_ASSERT_EQ((warning_codes.count("transfer_skipped_symlink")), (1U));
+    TEST_ASSERT_EQ((warning_codes.count("transfer_skipped_unsupported_entry")), (1U));
     TEST_ASSERT(imported.files == 1U && imported.directories == 1U && imported.bytes == 4U);
-    TEST_ASSERT(fs::read_file_bytes(destination / "keep.txt") == "keep");
+    TEST_ASSERT_EQ((fs::read_file_bytes(destination / "keep.txt")), ("keep"));
     TEST_ASSERT(!fs::exists(destination / "skipped-link"));
     TEST_ASSERT(!fs::exists(destination / "skipped-fifo"));
 
@@ -1132,7 +1136,7 @@ void test_transfer_ambiguous_destination_hardlinks() {
     const auto second = root / "second.txt";
     const auto alias = root / "late-hardlink.txt";
     fs::write_file_bytes(original, "untouched");
-    TEST_ASSERT(::link(original.c_str(), second.c_str()) == 0);
+    TEST_ASSERT_EQ((::link(original.c_str(), second.c_str())), (0));
     fs::write_file_bytes(root / "seen.txt", "old");
     DaemonConfig config;
     config.default_workdir = root.string();
@@ -1144,7 +1148,7 @@ void test_transfer_ambiguous_destination_hardlinks() {
     transfer_entry(writer, remote_exec::wire::EntryKind::File, "seen.txt", "applied");
 
     // Another writer publishes an alias after this import has read the directory.
-    TEST_ASSERT(::link(original.c_str(), alias.c_str()) == 0);
+    TEST_ASSERT_EQ((::link(original.c_str(), alias.c_str())), (0));
     bool rejected = false;
     try {
         transfer_entry(
@@ -1160,11 +1164,11 @@ void test_transfer_ambiguous_destination_hardlinks() {
     }
     TEST_ASSERT(rejected);
     const auto partial = writer.abort();
-    TEST_ASSERT(partial.destination_state == remote_exec::wire::DestinationState::Partial);
+    TEST_ASSERT_EQ((partial.destination_state), (remote_exec::wire::DestinationState::Partial));
     TEST_ASSERT(partial.files == 1U && partial.committed_roots.empty());
     for (const auto& name : {original, second, alias})
-        TEST_ASSERT(fs::read_file_bytes(name) == "untouched");
-    TEST_ASSERT(fs::read_file_bytes(root / "seen.txt") == "applied");
+        TEST_ASSERT_EQ((fs::read_file_bytes(name)), ("untouched"));
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "seen.txt")), ("applied"));
     fs::remove_all(root);
 }
 
@@ -1194,7 +1198,10 @@ void test_transfer_nul_destination_components() {
         }
         TEST_ASSERT(rejected);
     }
-    TEST_ASSERT(writer.abort().destination_state == remote_exec::wire::DestinationState::Unchanged);
+    TEST_ASSERT_EQ(
+        (writer.abort().destination_state),
+        (remote_exec::wire::DestinationState::Unchanged)
+    );
 
     request.mode = remote_exec::wire::TransferMode::IntoDirectory;
     request.roots[0].name = invalid_name;
@@ -1206,7 +1213,7 @@ void test_transfer_nul_destination_components() {
                         && std::string(failure.what()).find("contains NUL") != std::string::npos;
     }
     TEST_ASSERT(root_rejected);
-    TEST_ASSERT(fs::read_file_bytes(victim) == "untouched");
+    TEST_ASSERT_EQ((fs::read_file_bytes(victim)), ("untouched"));
     fs::remove_all(root);
 }
 
@@ -1232,7 +1239,10 @@ void run_transfer_content_and_completion_cases() {
         }
         TEST_ASSERT(rejected);
     }
-    TEST_ASSERT(writer.abort().destination_state == remote_exec::wire::DestinationState::Unchanged);
+    TEST_ASSERT_EQ(
+        (writer.abort().destination_state),
+        (remote_exec::wire::DestinationState::Unchanged)
+    );
     TEST_ASSERT(!fs::exists(destination));
     request.mode = remote_exec::wire::TransferMode::IntoDirectory;
     request.roots[0].name = "a\\b";
@@ -1255,8 +1265,8 @@ void run_transfer_content_and_completion_cases() {
         root / "follow-copy",
         remote_exec::wire::TransferSymlinkMode::Follow
     );
-    TEST_ASSERT(follow.bytes == contents.size());
-    TEST_ASSERT(fs::read_file_bytes(root / "follow-copy") == contents);
+    TEST_ASSERT_EQ((follow.bytes), (contents.size()));
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "follow-copy")), (contents));
 
     const auto source = root / "source";
     fs::create_directories(source / "real");
@@ -1270,10 +1280,10 @@ void run_transfer_content_and_completion_cases() {
         root / "aliases",
         remote_exec::wire::TransferSymlinkMode::Follow
     );
-    TEST_ASSERT(aliases.files == 3U);
-    TEST_ASSERT(fs::read_file_bytes(root / "aliases" / "real" / "child") == "child");
-    TEST_ASSERT(fs::read_file_bytes(root / "aliases" / "alias-one" / "child") == "child");
-    TEST_ASSERT(fs::read_file_bytes(root / "aliases" / "alias-two" / "child") == "child");
+    TEST_ASSERT_EQ((aliases.files), (3U));
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "aliases" / "real" / "child")), ("child"));
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "aliases" / "alias-one" / "child")), ("child"));
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "aliases" / "alias-two" / "child")), ("child"));
     fs::create_symlink("..", source / "real" / "cycle");
     bool cycle_rejected = false;
     try {
@@ -1299,15 +1309,18 @@ void run_transfer_content_and_completion_cases() {
     fs::write_file_bytes(readonly_destination / "stale", "remove after reception");
     const auto copied = copy_streamed_tree(config, paths, readonly_source, readonly_destination);
     TEST_ASSERT(copied.directories == 2U && copied.files == 1U);
-    TEST_ASSERT(fs::read_file_bytes(readonly_destination / "child-dir" / "file") == "readable");
+    TEST_ASSERT_EQ(
+        (fs::read_file_bytes(readonly_destination / "child-dir" / "file")),
+        ("readable")
+    );
     TEST_ASSERT(!fs::exists(readonly_destination / "stale"));
     path_utils::PathMetadata metadata;
     TEST_ASSERT(path_utils::path_metadata(readonly_destination.string(), &metadata));
-    TEST_ASSERT((metadata.mode_bits & 0777U) == 0555U);
+    TEST_ASSERT_EQ(((metadata.mode_bits & 0777U)), (0555U));
     TEST_ASSERT(
         path_utils::path_metadata((readonly_destination / "child-dir").string(), &metadata)
     );
-    TEST_ASSERT((metadata.mode_bits & 0777U) == 0555U);
+    TEST_ASSERT_EQ(((metadata.mode_bits & 0777U)), (0555U));
 
     const auto names = root / "native-names";
     fs::create_directories(names / "a");
@@ -1316,9 +1329,12 @@ void run_transfer_content_and_completion_cases() {
     fs::write_file_bytes(names / "a" / "b", "slash");
     fs::write_file_bytes(names / "directory\\" / "child", "child");
     (void)copy_streamed_tree(config, paths, names, root / "native-copy");
-    TEST_ASSERT(fs::read_file_bytes(root / "native-copy" / "a\\b") == "backslash");
-    TEST_ASSERT(fs::read_file_bytes(root / "native-copy" / "a" / "b") == "slash");
-    TEST_ASSERT(fs::read_file_bytes(root / "native-copy" / "directory\\" / "child") == "child");
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "native-copy" / "a\\b")), ("backslash"));
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "native-copy" / "a" / "b")), ("slash"));
+    TEST_ASSERT_EQ(
+        (fs::read_file_bytes(root / "native-copy" / "directory\\" / "child")),
+        ("child")
+    );
     auto incoming = transfer_destination(root / "native-multiple");
     incoming.mode = remote_exec::wire::TransferMode::IntoDirectory;
     incoming.roots[0].name = fs::name_string("a\\b");
@@ -1328,7 +1344,7 @@ void run_transfer_content_and_completion_cases() {
     named_root.begin_root(0U, placement.accept.root_plan[0]);
     transfer_entry(named_root, remote_exec::wire::EntryKind::File, "", "root-backslash");
     (void)named_root.finish();
-    TEST_ASSERT(fs::read_file_bytes(root / "native-multiple" / "a\\b") == "root-backslash");
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "native-multiple" / "a\\b")), ("root-backslash"));
 
     // Root completion includes mode application. A mode failure cannot mark
     // that root committed or count its directory as completed.
@@ -1370,9 +1386,9 @@ void run_transfer_content_and_completion_cases() {
     cancelled.end_entry();
     stop->cancel();
     const auto cancelled_result = cancelled.abort();
-    TEST_ASSERT(cancelled_result.directories == 0U);
+    TEST_ASSERT_EQ((cancelled_result.directories), (0U));
     TEST_ASSERT(path_utils::path_metadata((root / "cancelled-modes").string(), &metadata));
-    TEST_ASSERT((metadata.mode_bits & 0200U) != 0U);
+    TEST_ASSERT_NE(((metadata.mode_bits & 0200U)), (0U));
     TEST_ASSERT(path_utils::set_path_mode(readonly_source.string(), 0755U));
     TEST_ASSERT(path_utils::set_path_mode((readonly_source / "child-dir").string(), 0755U));
     TEST_ASSERT(path_utils::set_path_mode(readonly_destination.string(), 0755U));
@@ -1443,8 +1459,9 @@ void run_transfer_local_limit_cases() {
         path_limited = failure.code == TransferRpcCode::LimitExceeded;
     }
     TEST_ASSERT(path_limited && !fs::exists(root / "long-path"));
-    TEST_ASSERT(
-        long_writer.abort().destination_state == remote_exec::wire::DestinationState::Unchanged
+    TEST_ASSERT_EQ(
+        (long_writer.abort().destination_state),
+        (remote_exec::wire::DestinationState::Unchanged)
     );
     request.roots[0].name = "123456789";
     bool root_limited = false;
@@ -1478,7 +1495,7 @@ void run_transfer_local_limit_cases() {
         byte_limited = failure.code == TransferRpcCode::LimitExceeded;
     }
     TEST_ASSERT(byte_limited);
-    TEST_ASSERT(multi.abort().bytes == 3U);
+    TEST_ASSERT_EQ((multi.abort().bytes), (3U));
 
     // Source directory metadata is admitted before vector append/sort and
     // before its first EntryStart. Empty files still consume entry budget.
@@ -1494,7 +1511,7 @@ void run_transfer_local_limit_cases() {
     transfer_stream::ExportStep step;
     std::string error;
     TEST_ASSERT(exported.next(&step, &error));
-    TEST_ASSERT(step.kind == transfer_stream::ExportStep::RootStart);
+    TEST_ASSERT_EQ((step.kind), (transfer_stream::ExportStep::RootStart));
     bool enumeration_limited = false;
     try {
         (void)exported.next(&step, &error);
@@ -1522,7 +1539,7 @@ void run_transfer_local_limit_cases() {
         names_limited = failure.code == TransferRpcCode::LimitExceeded;
     }
     TEST_ASSERT(names_limited);
-    TEST_ASSERT(fs::read_file_bytes(names / "file0") == "old");
+    TEST_ASSERT_EQ((fs::read_file_bytes(names / "file0")), ("old"));
 #endif
     bool cleanup_limited = false;
     try {
@@ -1541,6 +1558,7 @@ void run_transfer_local_limit_cases() {
 } // namespace
 
 int main() {
+    TEST_SUITE("sandbox");
     test_native_path_roots();
 #ifdef _WIN32
     test_concurrent_first_path_comparison();
@@ -1598,9 +1616,9 @@ int main() {
             &resolved_windows_posix_path
         )
     );
-    TEST_ASSERT(resolved_windows_posix_path == "C:\\msys64\\usr\\bin\\bash");
+    TEST_ASSERT_EQ((resolved_windows_posix_path), ("C:\\msys64\\usr\\bin\\bash"));
     TEST_ASSERT(host_path::resolve_absolute_input("/", "C:\\msys64", &resolved_windows_posix_path));
-    TEST_ASSERT(resolved_windows_posix_path == "C:\\msys64");
+    TEST_ASSERT_EQ((resolved_windows_posix_path), ("C:\\msys64"));
     TEST_ASSERT(
         host_path::resolve_absolute_input(
             "/c/Work/file.txt",
@@ -1608,7 +1626,7 @@ int main() {
             &resolved_windows_posix_path
         )
     );
-    TEST_ASSERT(resolved_windows_posix_path == "C:\\Work\\file.txt");
+    TEST_ASSERT_EQ((resolved_windows_posix_path), ("C:\\Work\\file.txt"));
     TEST_ASSERT(
         host_path::resolve_absolute_input(
             "//server/share/file.txt",
@@ -1616,7 +1634,7 @@ int main() {
             &resolved_windows_posix_path
         )
     );
-    TEST_ASSERT(resolved_windows_posix_path == "\\\\server\\share\\file.txt");
+    TEST_ASSERT_EQ((resolved_windows_posix_path), ("\\\\server\\share\\file.txt"));
 
     TEST_ASSERT(host_path_equal("C:/WORK/File.txt", "c:\\work\\file.txt"));
     assert_unicode_path_case_folding();

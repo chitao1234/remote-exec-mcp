@@ -29,7 +29,7 @@ inline void failure_preserves_owner_cleanup_during_external_stop() {
     server.shard_closed_for_testing([&](std::size_t shard) {
         const auto owner = std::this_thread::get_id();
         if (closes[shard]++)
-            TEST_ASSERT(closed_by[shard] == owner);
+            TEST_ASSERT_EQ((closed_by[shard]), (owner));
         closed_by[shard] = owner;
         if (shard == 1U && !failed_shard_closed.exchange(true))
             failed_shard_closed_promise.set_value();
@@ -58,7 +58,7 @@ inline void failure_preserves_owner_cleanup_during_external_stop() {
         returned.store(true);
         finished.set_value();
     });
-    TEST_ASSERT(entered_result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((entered_result.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     const auto failing_owner = entered_result.get();
 
     std::promise<void> stop_submitted;
@@ -75,16 +75,19 @@ inline void failure_preserves_owner_cleanup_during_external_stop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     });
-    TEST_ASSERT(stop_result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT_EQ((stop_result.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     release.set_value();
-    TEST_ASSERT(finished_result.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    TEST_ASSERT_EQ(
+        (finished_result.wait_for(std::chrono::seconds(5))),
+        (std::future_status::ready)
+    );
     running.join();
     stopping.join();
 
-    TEST_ASSERT(failure.find("concurrent shutdown callback failure") != std::string::npos);
+    TEST_ASSERT_NE((failure.find("concurrent shutdown callback failure")), (std::string::npos));
     TEST_ASSERT(closes[0] > 0U && closes[1] > 0U);
-    TEST_ASSERT(closed_by[1] == failing_owner);
-    TEST_ASSERT(closed_by[0] != closed_by[1]);
+    TEST_ASSERT_EQ((closed_by[1]), (failing_owner));
+    TEST_ASSERT_NE((closed_by[0]), (closed_by[1]));
     // The same entry point remains harmless after run() has finalized loops.
     server.request_stop();
 }

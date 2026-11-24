@@ -38,24 +38,24 @@ static void write_repeated_text(
 ) {
     ScopedFile file(fs::open_file(path, "wb"));
     TEST_ASSERT(file.valid());
-    TEST_ASSERT(std::fwrite(prefix.data(), 1U, prefix.size(), file.get()) == prefix.size());
+    TEST_ASSERT_EQ((std::fwrite(prefix.data(), 1U, prefix.size(), file.get())), (prefix.size()));
     char buffer[8192];
     std::fill(buffer, buffer + sizeof(buffer), fill);
     while (count) {
         const auto size = std::min<std::size_t>(count, sizeof(buffer));
-        TEST_ASSERT(std::fwrite(buffer, 1U, size, file.get()) == size);
+        TEST_ASSERT_EQ((std::fwrite(buffer, 1U, size, file.get())), (size));
         count -= size;
     }
-    TEST_ASSERT(std::fwrite(suffix.data(), 1U, suffix.size(), file.get()) == suffix.size());
-    TEST_ASSERT(std::fflush(file.get()) == 0);
+    TEST_ASSERT_EQ((std::fwrite(suffix.data(), 1U, suffix.size(), file.get())), (suffix.size()));
+    TEST_ASSERT_EQ((std::fflush(file.get())), (0));
 }
 
 static void assert_file_part(FILE* file, const std::string& expected) {
     char buffer[8192];
     for (std::size_t offset = 0U; offset < expected.size();) {
         const auto size = std::min<std::size_t>(expected.size() - offset, sizeof(buffer));
-        TEST_ASSERT(std::fread(buffer, 1U, size, file) == size);
-        TEST_ASSERT(std::memcmp(buffer, expected.data() + offset, size) == 0);
+        TEST_ASSERT_EQ((std::fread(buffer, 1U, size, file)), (size));
+        TEST_ASSERT_EQ((std::memcmp(buffer, expected.data() + offset, size)), (0));
         offset += size;
     }
 }
@@ -64,17 +64,17 @@ static void assert_file_repeated(FILE* file, char fill, std::size_t count) {
     char buffer[8192];
     while (count) {
         const auto size = std::min<std::size_t>(count, sizeof(buffer));
-        TEST_ASSERT(std::fread(buffer, 1U, size, file) == size);
-        TEST_ASSERT(
-            std::find_if(buffer, buffer + size, [fill](char byte) { return byte != fill; })
-            == buffer + size
+        TEST_ASSERT_EQ((std::fread(buffer, 1U, size, file)), (size));
+        TEST_ASSERT_EQ(
+            (std::find_if(buffer, buffer + size, [fill](char byte) { return byte != fill; })),
+            (buffer + size)
         );
         count -= size;
     }
 }
 
 static void assert_file_end(FILE* file) {
-    TEST_ASSERT(std::fgetc(file) == EOF);
+    TEST_ASSERT_EQ((std::fgetc(file)), (EOF));
     TEST_ASSERT(!std::ferror(file));
 }
 
@@ -106,7 +106,7 @@ static void expect_patch_failure(const fs::path& root, const std::string& patch)
 #ifndef _WIN32
 static void test_encoding_probe_preserves_native_read_failures() {
     int handles[2];
-    TEST_ASSERT(::pipe(handles) == 0);
+    TEST_ASSERT_EQ((::pipe(handles)), (0));
     ::close(handles[1]);
     FILE* input = ::fdopen(handles[0], "rb");
     TEST_ASSERT(input);
@@ -114,12 +114,12 @@ static void test_encoding_probe_preserves_native_read_failures() {
     try {
         (void)detect_file_encoding(input, true, 1024U);
     } catch (const TextFileError& error) {
-        TEST_ASSERT(error.kind() == TextFileError::READ_FAILED);
+        TEST_ASSERT_EQ((error.kind()), (TextFileError::READ_FAILED));
         failure = error.what();
     }
     std::fclose(input);
-    TEST_ASSERT(failure.find("fseek text file") != std::string::npos);
-    TEST_ASSERT(failure.find("errno") != std::string::npos);
+    TEST_ASSERT_NE((failure.find("fseek text file")), (std::string::npos));
+    TEST_ASSERT_NE((failure.find("errno")), (std::string::npos));
 
     const auto root = fs::unique_test_root("cpp-encoding-read-error");
     fs::create_directories(root);
@@ -130,12 +130,12 @@ static void test_encoding_probe_preserves_native_read_failures() {
     try {
         (void)detect_file_encoding(output, true, 1024U);
     } catch (const TextFileError& error) {
-        TEST_ASSERT(error.kind() == TextFileError::READ_FAILED);
+        TEST_ASSERT_EQ((error.kind()), (TextFileError::READ_FAILED));
         failure = error.what();
     }
     std::fclose(output);
-    TEST_ASSERT(failure.find("fread text file") != std::string::npos);
-    TEST_ASSERT(failure.find("errno") != std::string::npos);
+    TEST_ASSERT_NE((failure.find("fread text file")), (std::string::npos));
+    TEST_ASSERT_NE((failure.find("errno")), (std::string::npos));
     fs::remove_all(root);
 }
 #endif
@@ -145,16 +145,16 @@ static void assert_text_ownership_and_chunk_encoding() {
     input += "🙂";
     const auto allocation = input.data();
     auto file = TextFile::from_bytes(std::move(input), true);
-    TEST_ASSERT(file.text().data() == allocation);
+    TEST_ASSERT_EQ((file.text().data()), (allocation));
     const auto encoding = file.encoding();
     auto text = file.take_text();
-    TEST_ASSERT(text.data() == allocation);
+    TEST_ASSERT_EQ((text.data()), (allocation));
     std::size_t emitted = 0U;
     encode_text_span(encoding, text.data(), text.size(), [&](const char* bytes, std::size_t size) {
-        TEST_ASSERT(bytes == allocation);
+        TEST_ASSERT_EQ((bytes), (allocation));
         emitted += size;
     });
-    TEST_ASSERT(emitted == text.size());
+    TEST_ASSERT_EQ((emitted), (text.size()));
 
     // A descriptor survives independently of the decoded file. Chunks cross
     // the encoder's scratch boundary immediately before a four-byte character.
@@ -179,9 +179,9 @@ static void assert_text_ownership_and_chunk_encoding() {
             encoded.append(bytes, size);
         }
     );
-    TEST_ASSERT(encoded == encode_text(utf16, unicode));
+    TEST_ASSERT_EQ((encoded), (encode_text(utf16, unicode)));
     TEST_ASSERT(largest <= 64U * 1024U);
-    TEST_ASSERT(TextFile::from_bytes(std::move(encoded), true).text() == unicode);
+    TEST_ASSERT_EQ((TextFile::from_bytes(std::move(encoded), true).text()), (unicode));
 }
 
 static void assert_incremental_text_decoder(
@@ -197,7 +197,7 @@ static void assert_incremental_text_decoder(
         };
         decoder.feed(raw.data(), split, false, emit);
         decoder.feed(raw.data() + split, raw.size() - split, true, emit);
-        TEST_ASSERT(decoded == text);
+        TEST_ASSERT_EQ((decoded), (text));
     }
     TextDecoder bytes(encoding, true);
     std::string decoded;
@@ -206,7 +206,7 @@ static void assert_incremental_text_decoder(
             decoded.append(data, size);
         });
     bytes.feed(nullptr, 0U, true, [&](const char*, std::size_t) {});
-    TEST_ASSERT(decoded == text);
+    TEST_ASSERT_EQ((decoded), (text));
 }
 
 static void assert_streaming_encoding_detection(const fs::path& root) {
@@ -229,10 +229,10 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     write_text(path, raw);
     ScopedFile file(fs::open_file(path, "rb"));
     TEST_ASSERT(file.valid());
-    TEST_ASSERT(std::fseek(file.get(), 3L, SEEK_SET) == 0);
+    TEST_ASSERT_EQ((std::fseek(file.get(), 3L, SEEK_SET)), (0));
     const auto found = detect_file_encoding(file.get(), true, raw.size());
     TEST_ASSERT(found.kind_id == utf16le.kind_id && found.bom == utf16le.bom);
-    TEST_ASSERT(std::ftell(file.get()) == 0L);
+    TEST_ASSERT_EQ((std::ftell(file.get())), (0L));
     bool limited = false;
     try {
         detect_file_encoding(file.get(), true, raw.size() - 1U);
@@ -263,24 +263,24 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     for (const char* label : {"GBK", "GB2312"}) {
         LegacyEncoding encoding;
         TEST_ASSERT(legacy_encoding_from_label(label, &encoding));
-        TEST_ASSERT(encoding.id == LEGACY_ENCODING_GB18030);
+        TEST_ASSERT_EQ((encoding.id), (LEGACY_ENCODING_GB18030));
         std::string encoded;
         TEST_ASSERT(legacy_encoding_encode(encoding, "中文🙂", &encoded));
         std::string decoded;
         TEST_ASSERT(legacy_encoding_decode(encoding, encoded, &decoded));
-        TEST_ASSERT(decoded == "中文🙂");
+        TEST_ASSERT_EQ((decoded), ("中文🙂"));
     }
 
     LegacyEncoding big5;
     TEST_ASSERT(legacy_encoding_from_label("BIG5", &big5));
     std::string big5_encoded;
     TEST_ASSERT(legacy_encoding_encode(big5, "\xE7\xB3\x8E", &big5_encoded));
-    TEST_ASSERT(big5_encoded == std::string("\xA2\x61", 2U));
+    TEST_ASSERT_EQ((big5_encoded), (std::string("\xA2\x61", 2U)));
     std::string big5_decoded;
     TEST_ASSERT(legacy_encoding_decode(big5, big5_encoded, &big5_decoded));
-    TEST_ASSERT(big5_decoded == "\xE7\xB3\x8E");
+    TEST_ASSERT_EQ((big5_decoded), ("\xE7\xB3\x8E"));
     TEST_ASSERT(legacy_encoding_decode(big5, std::string("\x87\x40", 2U), &big5_decoded));
-    TEST_ASSERT(big5_decoded == "\xE4\x8F\xB0");
+    TEST_ASSERT_EQ((big5_decoded), ("\xE4\x8F\xB0"));
     TEST_ASSERT(!legacy_encoding_encode(big5, "\xE4\x8F\xB0", &big5_encoded));
 
     LegacyEncoding iso2022_jp;
@@ -288,16 +288,16 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     const std::string iso_text = "日本語と\\円記号¥です。\n";
     std::string iso_bytes;
     TEST_ASSERT(legacy_encoding_encode(iso2022_jp, iso_text, &iso_bytes));
-    TEST_ASSERT(iso_bytes.find("\x1b$B") != std::string::npos);
+    TEST_ASSERT_NE((iso_bytes.find("\x1b$B")), (std::string::npos));
     std::string decoded_iso;
     TEST_ASSERT(legacy_encoding_decode(iso2022_jp, iso_bytes, &decoded_iso));
-    TEST_ASSERT(decoded_iso == iso_text);
+    TEST_ASSERT_EQ((decoded_iso), (iso_text));
     TextFile decoded_file = TextFile::from_bytes(iso_bytes, true);
-    TEST_ASSERT(decoded_file.text() == iso_text);
-    TEST_ASSERT(decoded_file.encoding().legacy.id == LEGACY_ENCODING_ISO_2022_JP);
+    TEST_ASSERT_EQ((decoded_file.text()), (iso_text));
+    TEST_ASSERT_EQ((decoded_file.encoding().legacy.id), (LEGACY_ENCODING_ISO_2022_JP));
     std::string expected_update;
     TEST_ASSERT(legacy_encoding_encode(iso2022_jp, "更新\n", &expected_update));
-    TEST_ASSERT(encode_text(decoded_file.encoding(), "更新\n") == expected_update);
+    TEST_ASSERT_EQ((encode_text(decoded_file.encoding(), "更新\n")), (expected_update));
 
     DetectedTextEncoding iso_encoding;
     iso_encoding.kind_id = 3U;
@@ -313,7 +313,7 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     segmented_iso.finish(collect_iso);
     std::string segmented_text;
     TEST_ASSERT(legacy_encoding_decode(iso2022_jp, segmented_bytes, &segmented_text));
-    TEST_ASSERT(segmented_text == "日本語\\円\n");
+    TEST_ASSERT_EQ((segmented_text), ("日本語\\円\n"));
 
     TextDecoder split_iso(iso_encoding, true);
     std::string split_decoded;
@@ -324,7 +324,7 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
             i + 1U == iso_bytes.size(),
             [&](const char* data, std::size_t size) { split_decoded.append(data, size); }
         );
-    TEST_ASSERT(split_decoded == iso_text);
+    TEST_ASSERT_EQ((split_decoded), (iso_text));
 
     std::string long_iso(32U * 1024U - 1U, 'x');
     long_iso += "日本語。\n";
@@ -333,9 +333,9 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     file.reset(fs::open_file(path, "rb"));
     TEST_ASSERT(file.valid());
     const auto detected_iso = detect_file_encoding(file.get(), true, long_iso_bytes.size());
-    TEST_ASSERT(detected_iso.kind_id == 3U);
-    TEST_ASSERT(detected_iso.legacy.id == LEGACY_ENCODING_ISO_2022_JP);
-    TEST_ASSERT(std::ftell(file.get()) == 0L);
+    TEST_ASSERT_EQ((detected_iso.kind_id), (3U));
+    TEST_ASSERT_EQ((detected_iso.legacy.id), (LEGACY_ENCODING_ISO_2022_JP));
+    TEST_ASSERT_EQ((std::ftell(file.get())), (0L));
     file.close();
 
     const std::pair<const char*, const char*> samples[] = {
@@ -365,7 +365,7 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     edge_decoder.feed(edge.data(), edge.size(), true, [&](const char* data, std::size_t size) {
         actual.append(data, size);
     });
-    TEST_ASSERT(actual == decoded_edge);
+    TEST_ASSERT_EQ((actual), (decoded_edge));
     // GB18030 has two byte encodings of the euro sign. Decoding succeeds, but
     // exact round-trip must reject the noncanonical bytes instead of rewriting.
     DetectedTextEncoding gb;
@@ -427,8 +427,9 @@ static void assert_lazy_patch_lines(const fs::path& root) {
             + "\n@@\n-old\n+first\n+second\n@@ "
               "tail\n+inserted\n*** End Patch\n"
     );
-    TEST_ASSERT(
-        read_text(root / "hunk-after-change.txt") == "before\nfirst\nsecond\ninserted\ntail\n"
+    TEST_ASSERT_EQ(
+        (read_text(root / "hunk-after-change.txt")),
+        ("before\nfirst\nsecond\ninserted\ntail\n")
     );
 }
 
@@ -454,7 +455,7 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
         "*** Begin Patch\n*** Update File: " + fs::name_string("long-implicit-line.txt") + "\n-"
             + long_line + "\n+replacement\n*** End Patch\n"
     );
-    TEST_ASSERT(read_text(root / "long-implicit-line.txt") == "replacement\n");
+    TEST_ASSERT_EQ((read_text(root / "long-implicit-line.txt")), ("replacement\n"));
 
     // All existing non-newline Unicode whitespace classes remain accepted
     // around control lines. Content after +/- is preserved verbatim.
@@ -475,10 +476,10 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
         + "*** Add File: " + fs::name_string("unicode-content.txt") + "" + whitespace + "\n+"
         + literal + "\n" + whitespace + "*** End Patch" + whitespace + "\n";
     const auto result = apply_patch(root.string(), patch);
-    TEST_ASSERT(result.environment_id == "borrowed-environment");
+    TEST_ASSERT_EQ((result.environment_id), ("borrowed-environment"));
     TEST_ASSERT(!fs::exists(root / "unicode-control-old.txt"));
-    TEST_ASSERT(read_text(root / "unicode-control-new.txt") == "keep\nnew\n");
-    TEST_ASSERT(read_text(root / "unicode-content.txt") == literal + "\n");
+    TEST_ASSERT_EQ((read_text(root / "unicode-control-new.txt")), ("keep\nnew\n"));
+    TEST_ASSERT_EQ((read_text(root / "unicode-content.txt")), (literal + "\n"));
 
     expect_patch_failure(
         root,
@@ -501,7 +502,7 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
         );
         TEST_FAIL_MESSAGE("a whitespace-only suffix is not a structural patch line");
     } catch (const std::runtime_error& error) {
-        TEST_ASSERT(std::string(error.what()) == "add file lines must start with +");
+        TEST_ASSERT_EQ((std::string(error.what())), ("add file lines must start with +"));
     }
     TEST_ASSERT(!fs::exists(root / "whitespace-after-stars.txt"));
 
@@ -518,9 +519,9 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
 static void assert_patch_update_preserves_existing_mode(const fs::path& root) {
     const fs::path script = root / "script.sh";
     write_text(script, "#!/bin/sh\nexit 0\n");
-    TEST_ASSERT(chmod(script.string().c_str(), 0755) == 0);
+    TEST_ASSERT_EQ((chmod(script.string().c_str(), 0755)), (0));
     const fs::path alias = root / "script-hardlink.sh";
-    TEST_ASSERT(link(script.string().c_str(), alias.string().c_str()) == 0);
+    TEST_ASSERT_EQ((link(script.string().c_str(), alias.string().c_str())), (0));
 
     const std::string patch = "*** Begin Patch\n"
                               "*** Update File: "
@@ -532,12 +533,12 @@ static void assert_patch_update_preserves_existing_mode(const fs::path& root) {
                                 "*** End Patch\n";
 
     PatchApplyResult result = apply_patch(root.string(), patch);
-    TEST_ASSERT(result.output.find("M " + fs::name_string("script.sh")) != std::string::npos);
+    TEST_ASSERT_NE((result.output.find("M " + fs::name_string("script.sh"))), (std::string::npos));
 
     struct stat st;
-    TEST_ASSERT(stat(script.string().c_str(), &st) == 0);
-    TEST_ASSERT((st.st_mode & 0777) == 0755);
-    TEST_ASSERT(read_text(alias) == "#!/bin/sh\nexit 1\n");
+    TEST_ASSERT_EQ((stat(script.string().c_str(), &st)), (0));
+    TEST_ASSERT_EQ(((st.st_mode & 0777)), (0755));
+    TEST_ASSERT_EQ((read_text(alias)), ("#!/bin/sh\nexit 1\n"));
 }
 
 static void assert_patch_writes_follow_symlinks(const fs::path& root) {
@@ -553,10 +554,10 @@ static void assert_patch_writes_follow_symlinks(const fs::path& root) {
                                     "+new\n"
                                     "*** End Patch\n";
     PatchApplyResult add_result = apply_patch(root.string(), add_patch);
-    TEST_ASSERT(add_result.updated_paths.size() == 1);
-    TEST_ASSERT(add_result.updated_paths[0] == "A symlink.txt");
-    TEST_ASSERT(read_text(target) == "new\n");
-    TEST_ASSERT(fs::read_symlink(link) == fs::path("symlink-target.txt"));
+    TEST_ASSERT_EQ((add_result.updated_paths.size()), (1));
+    TEST_ASSERT_EQ((add_result.updated_paths[0]), ("A symlink.txt"));
+    TEST_ASSERT_EQ((read_text(target)), ("new\n"));
+    TEST_ASSERT_EQ((fs::read_symlink(link)), (fs::path("symlink-target.txt")));
 
     write_text(target, "before\n");
     const std::string update_patch = "*** Begin Patch\n"
@@ -568,10 +569,10 @@ static void assert_patch_writes_follow_symlinks(const fs::path& root) {
                                        "+after\n"
                                        "*** End Patch\n";
     PatchApplyResult update_result = apply_patch(root.string(), update_patch);
-    TEST_ASSERT(update_result.updated_paths.size() == 1);
-    TEST_ASSERT(update_result.updated_paths[0] == "M symlink.txt");
-    TEST_ASSERT(read_text(target) == "after\n");
-    TEST_ASSERT(fs::read_symlink(link) == fs::path("symlink-target.txt"));
+    TEST_ASSERT_EQ((update_result.updated_paths.size()), (1));
+    TEST_ASSERT_EQ((update_result.updated_paths[0]), ("M symlink.txt"));
+    TEST_ASSERT_EQ((read_text(target)), ("after\n"));
+    TEST_ASSERT_EQ((fs::read_symlink(link)), (fs::path("symlink-target.txt")));
 }
 #endif
 
@@ -589,7 +590,7 @@ static void assert_multibyte_utf8_detection() {
         sample += "\xC2\xA9 \xE2\x82\xAC \xF0\x9F\x98\x80\n";
     }
     // Two-, three-, and four-byte characters traverse unnamed detector states.
-    TEST_ASSERT(detect_encoding_label(sample) == "UTF-8");
+    TEST_ASSERT_EQ((detect_encoding_label(sample)), ("UTF-8"));
 }
 #endif
 
@@ -603,8 +604,8 @@ static void assert_patch_size_limits(const fs::path& root) {
         exact_input += prefix;
         exact_input.append(PATCH_MAX_INPUT_BYTES - prefix.size() - suffix.size(), 'a');
         exact_input += suffix;
-        TEST_ASSERT(exact_input.size() == PATCH_MAX_INPUT_BYTES);
-        TEST_ASSERT(apply_patch(root.string(), exact_input).updated_paths.size() == 1U);
+        TEST_ASSERT_EQ((exact_input.size()), (PATCH_MAX_INPUT_BYTES));
+        TEST_ASSERT_EQ((apply_patch(root.string(), exact_input).updated_paths.size()), (1U));
 
         bool limited = false;
         try {
@@ -624,7 +625,7 @@ static void assert_patch_size_limits(const fs::path& root) {
         "*** Begin Patch\n*** Update File: " + fs::name_string("file-at-limit.txt")
             + "\n@@\n-old\n+new\n*** End Patch\n"
     );
-    TEST_ASSERT(exact_update.updated_paths.size() == 1U);
+    TEST_ASSERT_EQ((exact_update.updated_paths.size()), (1U));
     assert_repeated_text(boundary, "new\n", 'x', fill_bytes, "\n");
     // The original file fits, but the result does not. It must be rejected
     // before opening/truncating that file, including a move's destination.
@@ -658,7 +659,7 @@ static void assert_patch_size_limits(const fs::path& root) {
     }
     TEST_ASSERT(limited);
     assert_repeated_text(boundary, "new\n", 'x', fill_bytes, "\n");
-    TEST_ASSERT(read_text(destination) == "keep destination\n");
+    TEST_ASSERT_EQ((read_text(destination)), ("keep destination\n"));
 
     const auto oversized = root / "file-over-limit.txt";
     write_repeated_text(oversized, "new\n", 'x', fill_bytes, "\n!");
@@ -673,22 +674,22 @@ static void assert_patch_size_limits(const fs::path& root) {
         );
     } catch (const PatchApplyPartialError& error) {
         limited = error.limit_exceeded();
-        TEST_ASSERT(
-            error.updated_paths()
-            == std::vector<std::string>({"A " + fs::name_string("before-limit.txt")})
+        TEST_ASSERT_EQ(
+            (error.updated_paths()),
+            (std::vector<std::string>({"A " + fs::name_string("before-limit.txt")}))
         );
     }
     TEST_ASSERT(limited);
-    TEST_ASSERT(read_text(root / "before-limit.txt") == "kept\n");
+    TEST_ASSERT_EQ((read_text(root / "before-limit.txt")), ("kept\n"));
     assert_repeated_text(oversized, "new\n", 'x', fill_bytes, "\n!");
-    TEST_ASSERT(
-        apply_patch(
-            root.string(),
-            "*** Begin Patch\n*** Delete File: " + fs::name_string("file-over-limit.txt")
-                + "\n*** End Patch\n"
+    TEST_ASSERT_EQ(
+        (apply_patch(
+             root.string(),
+             "*** Begin Patch\n*** Delete File: " + fs::name_string("file-over-limit.txt")
+                 + "\n*** End Patch\n"
         )
-            .updated_paths.size()
-        == 1U
+             .updated_paths.size()),
+        (1U)
     );
     TEST_ASSERT(!fs::exists(oversized));
 }
@@ -699,6 +700,7 @@ static bool reduced_patch_test_profile_enabled() {
 }
 
 int main() {
+    TEST_SUITE("patch");
 #ifndef _WIN32
     test_encoding_probe_preserves_native_read_failures();
 #endif
@@ -727,12 +729,13 @@ int main() {
                                        "*** End Patch\n";
 
     PatchApplyResult update_result = apply_patch(root.string(), update_patch);
-    TEST_ASSERT(
-        update_result.output.find("M " + fs::name_string("hello.txt")) != std::string::npos
+    TEST_ASSERT_NE(
+        (update_result.output.find("M " + fs::name_string("hello.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(update_result.updated_paths.size() == 1);
-    TEST_ASSERT(update_result.updated_paths[0] == "M hello.txt");
-    TEST_ASSERT(read_text(root / "hello.txt") == "hello xp\n");
+    TEST_ASSERT_EQ((update_result.updated_paths.size()), (1));
+    TEST_ASSERT_EQ((update_result.updated_paths[0]), ("M hello.txt"));
+    TEST_ASSERT_EQ((read_text(root / "hello.txt")), ("hello xp\n"));
 #ifndef _WIN32
     assert_patch_update_preserves_existing_mode(root);
     assert_patch_writes_follow_symlinks(root);
@@ -749,8 +752,11 @@ int main() {
                                      "*** End Patch\n";
 
     PatchApplyResult crlf_result = apply_patch(root.string(), crlf_patch);
-    TEST_ASSERT(crlf_result.output.find("M " + fs::name_string("crlf.txt")) != std::string::npos);
-    TEST_ASSERT(read_text(root / "crlf.txt") == "hello xp\r\nworld\r\n");
+    TEST_ASSERT_NE(
+        (crlf_result.output.find("M " + fs::name_string("crlf.txt"))),
+        (std::string::npos)
+    );
+    TEST_ASSERT_EQ((read_text(root / "crlf.txt")), ("hello xp\r\nworld\r\n"));
 
     const std::string empty_patch = "*** Begin Patch\n*** End Patch\n";
     PatchApplyResult empty_result = apply_patch(root.string(), empty_patch);
@@ -765,8 +771,8 @@ int main() {
                                                "+created\n"
                                                "*** End Patch\n";
     PatchApplyResult environment_id_result = apply_patch(root.string(), environment_id_patch);
-    TEST_ASSERT(environment_id_result.environment_id == "another-environment");
-    TEST_ASSERT(read_text(root / "environment-id.txt") == "created\n");
+    TEST_ASSERT_EQ((environment_id_result.environment_id), ("another-environment"));
+    TEST_ASSERT_EQ((read_text(root / "environment-id.txt")), ("created\n"));
 
     const std::string empty_environment_id_patch = "*** Begin Patch\n"
                                                    "*** Environment ID: \n"
@@ -785,11 +791,11 @@ int main() {
                                               "*** End Patch\n";
 
     PatchApplyResult blank_context_result = apply_patch(root.string(), blank_context_patch);
-    TEST_ASSERT(
-        blank_context_result.output.find("M " + fs::name_string("blank-context.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (blank_context_result.output.find("M " + fs::name_string("blank-context.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "blank-context.txt") == "before\n\nchanged\n");
+    TEST_ASSERT_EQ((read_text(root / "blank-context.txt")), ("before\n\nchanged\n"));
 
     write_text(root / "eof-separator.txt", "old\n");
     const std::string eof_separator_patch = "*** Begin Patch\n"
@@ -806,11 +812,11 @@ int main() {
                                               "*** End Patch\n";
 
     PatchApplyResult eof_separator_result = apply_patch(root.string(), eof_separator_patch);
-    TEST_ASSERT(
-        eof_separator_result.output.find("M " + fs::name_string("eof-separator.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (eof_separator_result.output.find("M " + fs::name_string("eof-separator.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "eof-separator.txt") == "old\nafter\nfinal\n");
+    TEST_ASSERT_EQ((read_text(root / "eof-separator.txt")), ("old\nafter\nfinal\n"));
 
     const std::string unicode_whitespace_patch = "\xC2\xA0*** Begin Patch\xE3\x80\x80\n"
                                                  "\xE2\x80\x83*** Add File: "
@@ -820,11 +826,11 @@ int main() {
                                                    "\xE2\x80\xAF*** End Patch\xE1\x9A\x80\n";
     PatchApplyResult unicode_whitespace_result =
         apply_patch(root.string(), unicode_whitespace_patch);
-    TEST_ASSERT(
-        unicode_whitespace_result.output.find("A " + fs::name_string("unicode-whitespace.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (unicode_whitespace_result.output.find("A " + fs::name_string("unicode-whitespace.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "unicode-whitespace.txt") == "created\n");
+    TEST_ASSERT_EQ((read_text(root / "unicode-whitespace.txt")), ("created\n"));
 
     const std::string add_patch = "*** Begin Patch\n"
                                   "*** Add File: "
@@ -834,8 +840,11 @@ int main() {
                                     "*** End Patch\n";
 
     PatchApplyResult add_result = apply_patch(root.string(), add_patch);
-    TEST_ASSERT(add_result.output.find("A " + fs::name_string("new.txt")) != std::string::npos);
-    TEST_ASSERT(read_text(root / "new.txt") == "new file\n");
+    TEST_ASSERT_NE(
+        (add_result.output.find("A " + fs::name_string("new.txt"))),
+        (std::string::npos)
+    );
+    TEST_ASSERT_EQ((read_text(root / "new.txt")), ("new file\n"));
 
     const fs::path absolute_path = root / "absolute.txt";
     const std::string absolute_add_patch = "*** Begin Patch\n"
@@ -846,8 +855,8 @@ int main() {
                                              "*** End Patch\n";
 
     PatchApplyResult absolute_add_result = apply_patch(root.string(), absolute_add_patch);
-    TEST_ASSERT(absolute_add_result.output.find("A ") != std::string::npos);
-    TEST_ASSERT(read_text(absolute_path) == "absolute file\n");
+    TEST_ASSERT_NE((absolute_add_result.output.find("A ")), (std::string::npos));
+    TEST_ASSERT_EQ((read_text(absolute_path)), ("absolute file\n"));
 
 #ifdef _WIN32
     const fs::path windows_posix_root = root / "windows-posix-root";
@@ -865,8 +874,8 @@ int main() {
         nullptr,
         windows_posix_root.string()
     );
-    TEST_ASSERT(windows_posix_result.output.find("A ") != std::string::npos);
-    TEST_ASSERT(read_text(windows_posix_workdir / "rooted.txt") == "rooted file\n");
+    TEST_ASSERT_NE((windows_posix_result.output.find("A ")), (std::string::npos));
+    TEST_ASSERT_EQ((read_text(windows_posix_workdir / "rooted.txt")), ("rooted file\n"));
 #endif
 
     const std::string absolute_update_patch = "*** Begin Patch\n"
@@ -879,8 +888,8 @@ int main() {
                                                 "*** End Patch\n";
 
     PatchApplyResult absolute_update_result = apply_patch(root.string(), absolute_update_patch);
-    TEST_ASSERT(absolute_update_result.output.find("M ") != std::string::npos);
-    TEST_ASSERT(read_text(absolute_path) == "absolute update\n");
+    TEST_ASSERT_NE((absolute_update_result.output.find("M ")), (std::string::npos));
+    TEST_ASSERT_EQ((read_text(absolute_path)), ("absolute update\n"));
 
     const std::string move_patch = "*** Begin Patch\n"
                                    "*** Update File: "
@@ -895,9 +904,12 @@ int main() {
                                      "*** End Patch\n";
 
     PatchApplyResult move_result = apply_patch(root.string(), move_patch);
-    TEST_ASSERT(move_result.output.find("M " + fs::name_string("moved.txt")) != std::string::npos);
+    TEST_ASSERT_NE(
+        (move_result.output.find("M " + fs::name_string("moved.txt"))),
+        (std::string::npos)
+    );
     TEST_ASSERT(!fs::exists(root / "new.txt"));
-    TEST_ASSERT(read_text(root / "moved.txt") == "moved file\n");
+    TEST_ASSERT_EQ((read_text(root / "moved.txt")), ("moved file\n"));
 
     const std::string delete_patch = "*** Begin Patch\n"
                                      "*** Delete File: "
@@ -906,8 +918,9 @@ int main() {
                                        "*** End Patch\n";
 
     PatchApplyResult delete_result = apply_patch(root.string(), delete_patch);
-    TEST_ASSERT(
-        delete_result.output.find("D " + fs::name_string("moved.txt")) != std::string::npos
+    TEST_ASSERT_NE(
+        (delete_result.output.find("D " + fs::name_string("moved.txt"))),
+        (std::string::npos)
     );
     TEST_ASSERT(!fs::exists(root / "moved.txt"));
 
@@ -921,11 +934,11 @@ int main() {
                                                "*** End Patch\n";
 
     PatchApplyResult missing_header_result = apply_patch(root.string(), missing_header_patch);
-    TEST_ASSERT(
-        missing_header_result.output.find("M " + fs::name_string("missing-header.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (missing_header_result.output.find("M " + fs::name_string("missing-header.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "missing-header.txt") == "after\nmiddle\n");
+    TEST_ASSERT_EQ((read_text(root / "missing-header.txt")), ("after\nmiddle\n"));
 
     write_text(root / "plain-add.txt", "alpha\nbeta\n");
     const std::string plain_add_patch = "*** Begin Patch\n"
@@ -936,10 +949,11 @@ int main() {
                                           "*** End Patch\n";
 
     PatchApplyResult plain_add_result = apply_patch(root.string(), plain_add_patch);
-    TEST_ASSERT(
-        plain_add_result.output.find("M " + fs::name_string("plain-add.txt")) != std::string::npos
+    TEST_ASSERT_NE(
+        (plain_add_result.output.find("M " + fs::name_string("plain-add.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "plain-add.txt") == "alpha\nbeta\ngamma\n");
+    TEST_ASSERT_EQ((read_text(root / "plain-add.txt")), ("alpha\nbeta\ngamma\n"));
 
     write_text(root / "eof.txt", "before\nmiddle\nbefore\n");
     const std::string eof_patch = "*** Begin Patch\n"
@@ -953,8 +967,11 @@ int main() {
                                     "*** End Patch\n";
 
     PatchApplyResult eof_result = apply_patch(root.string(), eof_patch);
-    TEST_ASSERT(eof_result.output.find("M " + fs::name_string("eof.txt")) != std::string::npos);
-    TEST_ASSERT(read_text(root / "eof.txt") == "before\nmiddle\nafter\n");
+    TEST_ASSERT_NE(
+        (eof_result.output.find("M " + fs::name_string("eof.txt"))),
+        (std::string::npos)
+    );
+    TEST_ASSERT_EQ((read_text(root / "eof.txt")), ("before\nmiddle\nafter\n"));
 
     write_text(root / "eof-fail.txt", "before\nmiddle\ntail\n");
     const std::string eof_fail_patch = "*** Begin Patch\n"
@@ -968,7 +985,7 @@ int main() {
                                          "*** End Patch\n";
 
     expect_patch_failure(root, eof_fail_patch);
-    TEST_ASSERT(read_text(root / "eof-fail.txt") == "before\nmiddle\ntail\n");
+    TEST_ASSERT_EQ((read_text(root / "eof-fail.txt")), ("before\nmiddle\ntail\n"));
 
     write_text(root / "append.txt", "before\ntail\n");
     const std::string append_patch = "*** Begin Patch\n"
@@ -981,10 +998,11 @@ int main() {
                                        "*** End Patch\n";
 
     PatchApplyResult append_result = apply_patch(root.string(), append_patch);
-    TEST_ASSERT(
-        append_result.output.find("M " + fs::name_string("append.txt")) != std::string::npos
+    TEST_ASSERT_NE(
+        (append_result.output.find("M " + fs::name_string("append.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "append.txt") == "before\ntail\nafter\n");
+    TEST_ASSERT_EQ((read_text(root / "append.txt")), ("before\ntail\nafter\n"));
 
     write_text(root / "append-repeat.txt", "before\ntail\nmiddle\ntail\n");
     const std::string append_repeat_patch = "*** Begin Patch\n"
@@ -997,11 +1015,14 @@ int main() {
                                               "*** End Patch\n";
 
     PatchApplyResult append_repeat_result = apply_patch(root.string(), append_repeat_patch);
-    TEST_ASSERT(
-        append_repeat_result.output.find("M " + fs::name_string("append-repeat.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (append_repeat_result.output.find("M " + fs::name_string("append-repeat.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "append-repeat.txt") == "before\ntail\nmiddle\ntail\nafter\n");
+    TEST_ASSERT_EQ(
+        (read_text(root / "append-repeat.txt")),
+        ("before\ntail\nmiddle\ntail\nafter\n")
+    );
 
     write_text(root / "repeat.txt", "a\nmarker\nb\nmarker\nc\n");
     const std::string repeat_patch = "*** Begin Patch\n"
@@ -1015,10 +1036,11 @@ int main() {
                                        "*** End Patch\n";
 
     PatchApplyResult repeat_result = apply_patch(root.string(), repeat_patch);
-    TEST_ASSERT(
-        repeat_result.output.find("M " + fs::name_string("repeat.txt")) != std::string::npos
+    TEST_ASSERT_NE(
+        (repeat_result.output.find("M " + fs::name_string("repeat.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "repeat.txt") == "a\nfirst\nmarker\nb\nsecond\nmarker\nc\n");
+    TEST_ASSERT_EQ((read_text(root / "repeat.txt")), ("a\nfirst\nmarker\nb\nsecond\nmarker\nc\n"));
 
     write_text(root / "repeat-replace.txt", "old\nmarker\nold\nmarker\nold\n");
     const std::string repeat_replace_patch = "*** Begin Patch\n"
@@ -1034,11 +1056,14 @@ int main() {
                                                "*** End Patch\n";
 
     PatchApplyResult repeat_replace_result = apply_patch(root.string(), repeat_replace_patch);
-    TEST_ASSERT(
-        repeat_replace_result.output.find("M " + fs::name_string("repeat-replace.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (repeat_replace_result.output.find("M " + fs::name_string("repeat-replace.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "repeat-replace.txt") == "old\nmarker\nfirst\nmarker\nsecond\n");
+    TEST_ASSERT_EQ(
+        (read_text(root / "repeat-replace.txt")),
+        ("old\nmarker\nfirst\nmarker\nsecond\n")
+    );
 
     write_text(root / "partial-first.txt", "before\n");
     const std::string partial_patch = "*** Begin Patch\n"
@@ -1054,7 +1079,7 @@ int main() {
                                         "*** End Patch\n";
 
     expect_patch_failure(root, partial_patch);
-    TEST_ASSERT(read_text(root / "partial-first.txt") == "after\n");
+    TEST_ASSERT_EQ((read_text(root / "partial-first.txt")), ("after\n"));
 
     write_text(root / "partial-dir-first.txt", "before\n");
     fs::create_directories(root / "partial-dir");
@@ -1071,7 +1096,7 @@ int main() {
                                             "*** End Patch\n";
 
     expect_patch_failure(root, partial_dir_patch);
-    TEST_ASSERT(read_text(root / "partial-dir-first.txt") == "after\n");
+    TEST_ASSERT_EQ((read_text(root / "partial-dir-first.txt")), ("after\n"));
 
     write_text(root / "partial-hunk-first.txt", "before\n");
     write_text(root / "partial-hunk-second.txt", "unchanged\n");
@@ -1091,8 +1116,8 @@ int main() {
                                              "*** End Patch\n";
 
     expect_patch_failure(root, partial_hunk_patch);
-    TEST_ASSERT(read_text(root / "partial-hunk-first.txt") == "after\n");
-    TEST_ASSERT(read_text(root / "partial-hunk-second.txt") == "unchanged\n");
+    TEST_ASSERT_EQ((read_text(root / "partial-hunk-first.txt")), ("after\n"));
+    TEST_ASSERT_EQ((read_text(root / "partial-hunk-second.txt")), ("unchanged\n"));
 
     write_text(root / "partial-parent-first.txt", "before\n");
     write_text(root / "partial-blocked", "not a directory\n");
@@ -1110,7 +1135,7 @@ int main() {
                                                "*** End Patch\n";
 
     expect_patch_failure(root, partial_parent_patch);
-    TEST_ASSERT(read_text(root / "partial-parent-first.txt") == "after\n");
+    TEST_ASSERT_EQ((read_text(root / "partial-parent-first.txt")), ("after\n"));
     TEST_ASSERT(!fs::exists(root / "partial-blocked" / "child.txt"));
 
     const std::string add_then_update_patch = "*** Begin Patch\n"
@@ -1127,15 +1152,15 @@ int main() {
                                                 "*** End Patch\n";
 
     PatchApplyResult add_then_update_result = apply_patch(root.string(), add_then_update_patch);
-    TEST_ASSERT(
-        add_then_update_result.output.find("A " + fs::name_string("planned.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (add_then_update_result.output.find("A " + fs::name_string("planned.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(
-        add_then_update_result.output.find("M " + fs::name_string("planned.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (add_then_update_result.output.find("M " + fs::name_string("planned.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(read_text(root / "planned.txt") == "after\n");
+    TEST_ASSERT_EQ((read_text(root / "planned.txt")), ("after\n"));
 
     write_text(root / "planned-delete.txt", "before\n");
     const std::string update_then_delete_patch = "*** Begin Patch\n"
@@ -1152,13 +1177,13 @@ int main() {
 
     PatchApplyResult update_then_delete_result =
         apply_patch(root.string(), update_then_delete_patch);
-    TEST_ASSERT(
-        update_then_delete_result.output.find("M " + fs::name_string("planned-delete.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (update_then_delete_result.output.find("M " + fs::name_string("planned-delete.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(
-        update_then_delete_result.output.find("D " + fs::name_string("planned-delete.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (update_then_delete_result.output.find("D " + fs::name_string("planned-delete.txt"))),
+        (std::string::npos)
     );
     TEST_ASSERT(!fs::exists(root / "planned-delete.txt"));
 
@@ -1182,12 +1207,12 @@ int main() {
                                                  "*** End Patch\n";
 
     PatchApplyResult move_then_update_result = apply_patch(root.string(), move_then_update_patch);
-    TEST_ASSERT(
-        move_then_update_result.output.find("M " + fs::name_string("planned-move-new.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (move_then_update_result.output.find("M " + fs::name_string("planned-move-new.txt"))),
+        (std::string::npos)
     );
     TEST_ASSERT(!fs::exists(root / "planned-move-old.txt"));
-    TEST_ASSERT(read_text(root / "planned-move-new.txt") == "after\n");
+    TEST_ASSERT_EQ((read_text(root / "planned-move-new.txt")), ("after\n"));
 
     const std::string add_then_delete_patch = "*** Begin Patch\n"
                                               "*** Add File: "
@@ -1200,13 +1225,13 @@ int main() {
                                                 "*** End Patch\n";
 
     PatchApplyResult add_then_delete_result = apply_patch(root.string(), add_then_delete_patch);
-    TEST_ASSERT(
-        add_then_delete_result.output.find("A " + fs::name_string("planned-transient.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (add_then_delete_result.output.find("A " + fs::name_string("planned-transient.txt"))),
+        (std::string::npos)
     );
-    TEST_ASSERT(
-        add_then_delete_result.output.find("D " + fs::name_string("planned-transient.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (add_then_delete_result.output.find("D " + fs::name_string("planned-transient.txt"))),
+        (std::string::npos)
     );
     TEST_ASSERT(!fs::exists(root / "planned-transient.txt"));
 
@@ -1264,7 +1289,7 @@ int main() {
         new_text_rejected = true;
     }
     TEST_ASSERT(new_text_rejected);
-    TEST_ASSERT(fs::read_file_bytes(sjis_path) == before_unrepresentable);
+    TEST_ASSERT_EQ((fs::read_file_bytes(sjis_path)), (before_unrepresentable));
     PatchApplyResult legacy_result = apply_patch_with_options(
         root.string(),
         legacy_patch,
@@ -1272,18 +1297,19 @@ int main() {
         std::string(),
         autodetect_options
     );
-    TEST_ASSERT(
-        legacy_result.output.find("M " + fs::name_string("legacy-sjis.txt")) != std::string::npos
+    TEST_ASSERT_NE(
+        (legacy_result.output.find("M " + fs::name_string("legacy-sjis.txt"))),
+        (std::string::npos)
     );
     // The rewritten file keeps the Shift_JIS bytes for the new first line and
     // the untouched second line, so it is still not valid UTF-8.
-    TEST_ASSERT(
-        fs::read_file_bytes(sjis_path)
-        == std::string(
+    TEST_ASSERT_EQ(
+        (fs::read_file_bytes(sjis_path)),
+        (std::string(
             "\x89\xbf\x8a\x69\x82\xf0\x8d\x58\x90\x56\x82\xb5\x82\xdc\x82\xb7"
             "\x81\x42\x0a"
             "\x8e\x9f\x82\xcc\x8d\x73\x82\xc5\x82\xb7\x81\x42\x0a"
-        )
+        ))
     );
 
     const fs::path iso2022_path = root / "legacy-iso2022-jp.txt";
@@ -1310,9 +1336,9 @@ int main() {
         std::string(),
         autodetect_options
     );
-    TEST_ASSERT(
-        iso2022_result.output.find("M " + fs::name_string("legacy-iso2022-jp.txt"))
-        != std::string::npos
+    TEST_ASSERT_NE(
+        (iso2022_result.output.find("M " + fs::name_string("legacy-iso2022-jp.txt"))),
+        (std::string::npos)
     );
     std::string iso2022_expected_bytes;
     TEST_ASSERT(legacy_encoding_encode(
@@ -1320,7 +1346,7 @@ int main() {
         "日本語を更新します。\n",
         &iso2022_expected_bytes
     ));
-    TEST_ASSERT(fs::read_file_bytes(iso2022_path) == iso2022_expected_bytes);
+    TEST_ASSERT_EQ((fs::read_file_bytes(iso2022_path)), (iso2022_expected_bytes));
 
     // Without the option the same legacy target cannot be decoded.
     const fs::path legacy_plain_path = root / "legacy-plain.txt";
@@ -1338,13 +1364,13 @@ int main() {
                                              "+価格を更新します。\n"
                                              "*** End Patch\n";
     expect_patch_failure(root, legacy_plain_patch);
-    TEST_ASSERT(
-        fs::read_file_bytes(legacy_plain_path)
-        == std::string(
+    TEST_ASSERT_EQ(
+        (fs::read_file_bytes(legacy_plain_path)),
+        (std::string(
             "\x89\xbf\x8a\x69\x82\xf0\x94\xbd\x89\x66\x82\xb5\x82\xdc\x82\xb7"
             "\x81\x42\x0a"
             "\x8e\x9f\x82\xcc\x8d\x73\x82\xc5\x82\xb7\x81\x42\x0a"
-        )
+        ))
     );
 #endif
 

@@ -47,10 +47,10 @@ inline void removed_or_disabled_registrations_skip_the_current_ready_batch() {
             if (mode != 1U)
                 runner.loop.post([&]() { finished.store(true); });
         }));
-        TEST_ASSERT(send_bounded(first[1], "a", 1U, 0) == 1);
-        TEST_ASSERT(send_bounded(second[1], "b", 1U, 0) == 1);
-        TEST_ASSERT(wait_socket_readable(first[0], 3000U) > 0);
-        TEST_ASSERT(wait_socket_readable(second[0], 3000U) > 0);
+        TEST_ASSERT_EQ((send_bounded(first[1], "a", 1U, 0)), (1));
+        TEST_ASSERT_EQ((send_bounded(second[1], "b", 1U, 0)), (1));
+        TEST_ASSERT_SOCKET_READABLE((first[0]), (3000U));
+        TEST_ASSERT_SOCKET_READABLE((second[0]), (3000U));
         runner.start();
         const bool done = test_assert::wait_until_true(finished, 2000U);
         runner.stop();
@@ -74,11 +74,11 @@ inline void posted_bursts_yield_to_native_readiness() {
         observed = completed;
         runner.loop.remove(sockets[0]);
     }));
-    TEST_ASSERT(send_bounded(sockets[1], "x", 1U, 0) == 1);
-    TEST_ASSERT(wait_socket_readable(sockets[0], 3000U) > 0);
+    TEST_ASSERT_EQ((send_bounded(sockets[1], "x", 1U, 0)), (1));
+    TEST_ASSERT_SOCKET_READABLE((sockets[0]), (3000U));
     for (unsigned i = 0U; i < 256U; ++i) {
         runner.loop.post([&, i]() {
-            TEST_ASSERT(completed == i);
+            TEST_ASSERT_EQ((completed), (i));
             if (++completed == 256U)
                 finished.store(true);
         });
@@ -100,7 +100,7 @@ inline void removing_a_registration_releases_its_owner_after_catalog_mutation() 
         SOCKET fd;
         bool* released;
         ~Owner() {
-            TEST_ASSERT(loop->watched_socket_count() == 0U);
+            TEST_ASSERT_EQ((loop->watched_socket_count()), (0U));
             loop->remove(fd);
             *released = true;
         }

@@ -108,25 +108,6 @@ const char* event_type_name(EventType type) {
     return "Unknown";
 }
 
-void report_wait_event_failure(
-    EventType type,
-    std::uint32_t stream_id,
-    unsigned long timeout_ms,
-    const char* reason
-) {
-    if (timeout_ms < 1000UL)
-        return;
-    std::fprintf(
-        stderr,
-        "wait_event failed: event=%s stream_id=%u timeout_ms=%lu reason=%s\n",
-        event_type_name(type),
-        static_cast<unsigned>(stream_id),
-        timeout_ms,
-        reason
-    );
-    std::fflush(stderr);
-}
-
 void write_all(SOCKET fd, const std::vector<std::uint8_t>& bytes) {
     std::size_t offset = 0U;
     while (offset < bytes.size()) {
@@ -137,10 +118,29 @@ void write_all(SOCKET fd, const std::vector<std::uint8_t>& bytes) {
             0
         );
         if (written < 0) {
-            if (test_net::interrupted(last_socket_error())) {
+            const int error = last_socket_error();
+            if (test_net::interrupted(error)) {
                 continue;
             }
-            TEST_FAIL_MESSAGE("socket write failed");
+            test_assert::DiagnosticContext context;
+            context.field("socket_operation", "send")
+                .field("socket", fd)
+                .field("socket_error", error)
+                .field("socket_error_message", socket_error_message("send", error))
+                .field("bytes_written", offset)
+                .field("bytes_expected", bytes.size());
+            TEST_RECORD_CONTEXT(context);
+            TEST_FAIL_MESSAGE("test peer socket write failed");
+        }
+        if (written == 0) {
+            test_assert::DiagnosticContext context;
+            context.field("socket_operation", "send")
+                .field("socket", fd)
+                .field("result", "send returned zero")
+                .field("bytes_written", offset)
+                .field("bytes_expected", bytes.size());
+            TEST_RECORD_CONTEXT(context);
+            TEST_FAIL_MESSAGE("test peer socket write made no progress");
         }
         offset += static_cast<std::size_t>(written);
     }
@@ -162,40 +162,93 @@ bool wait_event(
     Event* result
 ) {
     const auto effective_timeout_ms = test_assert::timeout_ms(timeout_ms);
-    const std::uint64_t deadline = platform::monotonic_ms() + effective_timeout_ms;
+    const std::uint64_t started = platform::monotonic_ms();
+    const std::uint64_t deadline = started + effective_timeout_ms;
+    std::size_t bytes_received = 0U;
+    std::size_t events_seen = 0U;
+    unsigned long readiness_timeouts = 0UL;
+    std::string observed_events;
+    test_assert::DiagnosticContext context;
+    context.field("wait_event", event_type_name(type))
+        .field("stream_id", stream_id)
+        .field("socket", fd)
+        .field("requested_timeout_ms", timeout_ms)
+        .field("effective_timeout_ms", effective_timeout_ms);
     for (;;) {
         for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();
              ++it) {
             if (it->type == type && it->stream_id == stream_id) {
                 *result = std::move(*it);
                 pending_events.erase(it);
+                (void)test_assert::take_diagnostic_context();
                 return true;
             }
         }
         std::vector<Event> events = client.take_events();
         if (!events.empty()) {
+            events_seen += events.size();
             for (std::size_t index = 0U; index < events.size(); ++index) {
+                if (observed_events.size() < 256U) {
+                    if (!observed_events.empty())
+                        observed_events += ", ";
+                    observed_events += event_type_name(events[index].type);
+                    observed_events += "(" + std::to_string(events[index].stream_id) + ")";
+                }
                 pending_events.push_back(std::move(events[index]));
             }
             continue;
         }
+        if (client.failed()) {
+            context.field("result", "mux connection failed")
+                .field("connection_error", client.last_error())
+                .field("bytes_received", bytes_received)
+                .field("events_seen", events_seen)
+                .field("observed_events", observed_events)
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            test_assert::record_diagnostic_context(context);
+            return false;
+        }
         const std::uint64_t now = platform::monotonic_ms();
         if (now >= deadline) {
-            report_wait_event_failure(type, stream_id, effective_timeout_ms, "timed out");
+            context.field("result", "timed out")
+                .field("bytes_received", bytes_received)
+                .field("events_seen", events_seen)
+                .field("observed_events", observed_events)
+                .field("pending_event_count", pending_events.size())
+                .field("readiness_timeouts", readiness_timeouts)
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            test_assert::record_diagnostic_context(context);
             return false;
         }
         const unsigned long remaining = static_cast<unsigned long>(deadline - now);
         const unsigned long slice = remaining < 50UL ? remaining : 50UL;
         const int ready = wait_socket_readable(fd, slice);
-        if (ready < 0)
+        if (ready < 0) {
+            const int error = last_socket_error();
+            context.field("result", "socket readiness failed")
+                .field("socket_error", error)
+                .field("socket_error_message", socket_error_message("wait_socket_readable", error))
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            test_assert::record_diagnostic_context(context);
             return false;
+        }
         if (ready == 0) {
+            ++readiness_timeouts;
             continue;
         }
         char buffer[4096];
         const int received = recv_bounded(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
-        if (received <= 0)
+        if (received <= 0) {
+            const int error = received < 0 ? last_socket_error() : 0;
+            context.field("result", received == 0 ? "peer closed" : "receive failed")
+                .field("recv_result", received)
+                .field("socket_error", error)
+                .field("socket_error_message", socket_error_message("recv", error))
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            test_assert::record_diagnostic_context(context);
             return false;
+        }
+        bytes_received += static_cast<std::size_t>(received);
         client.on_input(
             reinterpret_cast<const std::uint8_t*>(buffer),
             static_cast<std::size_t>(received)
@@ -236,7 +289,7 @@ void native_ping(Connection& client, SOCKET fd, std::uint32_t value) {
     pump(client, fd);
     Event pong;
     TEST_ASSERT(wait_event(client, fd, EventType::PingAck, 0U, 3000UL, &pong));
-    TEST_ASSERT(pong.ping_value == value);
+    TEST_ASSERT_EQ((pong.ping_value), (value));
 }
 
 // Deterministically keep preparation queued while the event loop continues to
@@ -253,9 +306,9 @@ public:
                 entered->set_value();
                 release.wait();
             }));
-            TEST_ASSERT(
-                ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
-                == std::future_status::ready
+            TEST_ASSERT_EQ(
+                (ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
+                (std::future_status::ready)
             );
         }
     }
@@ -303,9 +356,9 @@ void drain_pool_work(BlockingPool& pool, EventLoop& loop) {
     auto ready = done->get_future();
     // Fence already-admitted work without racing the ordinary queue capacity.
     TEST_ASSERT(pool.post_cleanup([done]() { done->set_value(); }));
-    TEST_ASSERT(
-        ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
-        == std::future_status::ready
+    TEST_ASSERT_EQ(
+        (ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
+        (std::future_status::ready)
     );
     on_loop(loop, []() {});
 }
@@ -425,8 +478,11 @@ void activate_candidate(
     MessageKind kind;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, fd, control, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::Activated);
-    TEST_ASSERT(test_wire_fixture::json(kind, body).at("connection_id") == welcome.connection_id);
+    TEST_ASSERT_EQ((kind), (MessageKind::Activated));
+    TEST_ASSERT_EQ(
+        (test_wire_fixture::json(kind, body).at("connection_id")),
+        (welcome.connection_id)
+    );
     TEST_ASSERT(client.finish_stream(control));
     pump(client, fd);
 }
@@ -451,7 +507,7 @@ SOCKET connect_mux_service(
     MessageKind kind;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, sockets[1], control, &kind, &body));
-    TEST_ASSERT(kind == MessageKind::Welcome);
+    TEST_ASSERT_EQ((kind), (MessageKind::Welcome));
     activate_candidate(client, sockets[1], control, body);
     return sockets[1];
 }
@@ -477,7 +533,17 @@ bool read_buffered(
     std::vector<std::uint8_t>* body
 ) {
     const auto timeout_ms = test_assert::timeout_ms(3000UL);
-    const auto deadline = platform::monotonic_ms() + timeout_ms;
+    const std::uint64_t started = platform::monotonic_ms();
+    const auto deadline = started + timeout_ms;
+    std::size_t bytes_received = 0U;
+    std::size_t events_seen = 0U;
+    unsigned long readiness_timeouts = 0UL;
+    test_assert::DiagnosticContext context;
+    context.field("operation", "read mux envelope")
+        .field("stream_id", stream_id)
+        .field("socket", fd)
+        .field("requested_timeout_ms", 3000UL)
+        .field("timeout_ms", timeout_ms);
     for (;;) {
         for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();) {
             if (it->type == EventType::StreamData && it->stream_id == stream_id) {
@@ -498,40 +564,84 @@ bool read_buffered(
                 pending->begin(),
                 pending->begin() + static_cast<std::ptrdiff_t>(consumed)
             );
+            (void)test_assert::take_diagnostic_context();
             return true;
         }
         if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
-            report_wait_event_failure(
-                EventType::StreamData,
-                stream_id,
-                timeout_ms,
-                "invalid envelope"
-            );
+            context.field("result", "invalid envelope")
+                .field("pending_bytes", pending->size())
+                .field("bytes_received", bytes_received)
+                .field("events_seen", events_seen)
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            TEST_RECORD_CONTEXT(context);
             return false;
         }
         if (platform::monotonic_ms() >= deadline) {
-            report_wait_event_failure(
-                EventType::StreamData,
-                stream_id,
-                timeout_ms,
-                "timed out reading envelope"
-            );
+            context.field("result", "timed out reading envelope")
+                .field("pending_bytes", pending->size())
+                .field("bytes_received", bytes_received)
+                .field("events_seen", events_seen)
+                .field("readiness_timeouts", readiness_timeouts)
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            TEST_RECORD_CONTEXT(context);
             return false;
         }
         for (const auto& event : pending_events) {
             if (event.stream_id == stream_id
                 && (event.type == EventType::StreamClosed
                     || event.type == EventType::StreamReset)) {
+                context
+                    .field(
+                        "result",
+                        event.type == EventType::StreamClosed ? "stream closed before envelope"
+                                                              : "stream reset before envelope"
+                    )
+                    .field("pending_bytes", pending->size())
+                    .field("event_stream_id", event.stream_id)
+                    .field("bytes_received", bytes_received)
+                    .field("events_seen", events_seen)
+                    .field("elapsed_ms", platform::monotonic_ms() - started);
+                TEST_RECORD_CONTEXT(context);
                 return false;
             }
         }
+        if (client.failed()) {
+            context.field("result", "mux connection failed")
+                .field("connection_error", client.last_error())
+                .field("pending_bytes", pending->size())
+                .field("bytes_received", bytes_received)
+                .field("events_seen", events_seen)
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            TEST_RECORD_CONTEXT(context);
+            return false;
+        }
         const int ready = wait_socket_readable(fd, 50);
+        if (ready < 0) {
+            const int error = last_socket_error();
+            context.field("result", "socket readiness failed")
+                .field("socket_error", error)
+                .field("socket_error_message", socket_error_message("wait_socket_readable", error))
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            TEST_RECORD_CONTEXT(context);
+            return false;
+        }
+        if (ready == 0)
+            ++readiness_timeouts;
         if (ready > 0) {
             char buffer[4096];
             const int received =
                 recv_bounded(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
-            if (received <= 0)
+            if (received <= 0) {
+                const int error = received < 0 ? last_socket_error() : 0;
+                context.field("result", received == 0 ? "peer closed" : "receive failed")
+                    .field("recv_result", received)
+                    .field("socket_error", error)
+                    .field("socket_error_message", socket_error_message("recv", error))
+                    .field("elapsed_ms", platform::monotonic_ms() - started);
+                TEST_RECORD_CONTEXT(context);
                 return false;
+            }
+            bytes_received += static_cast<std::size_t>(received);
             client.on_input(
                 reinterpret_cast<const std::uint8_t*>(buffer),
                 static_cast<std::size_t>(received)
@@ -539,6 +649,7 @@ bool read_buffered(
             pump(client, fd);
         }
         std::vector<Event> events = client.take_events();
+        events_seen += events.size();
         for (std::size_t i = 0U; i < events.size(); ++i) {
             if (events[i].type == EventType::StreamData && events[i].stream_id == stream_id) {
                 (void)client.consume_stream(stream_id, events[i].data.size());
@@ -607,7 +718,7 @@ inline void send_exec_control(
     MessageKind kind,
     const remote_exec::wire::ExecStartRequest& request
 ) {
-    TEST_ASSERT(kind == MessageKind::ExecOpen);
+    TEST_ASSERT_EQ((kind), (MessageKind::ExecOpen));
     send_fixture(
         client,
         fd,
@@ -623,7 +734,7 @@ inline void send_exec_control(
     MessageKind kind,
     const ExecInputRequest& request
 ) {
-    TEST_ASSERT(kind == MessageKind::ExecWriteStart);
+    TEST_ASSERT_EQ((kind), (MessageKind::ExecWriteStart));
     send_exec_write(client, fd, stream, request);
 }
 
@@ -672,15 +783,15 @@ remote_exec::wire::ExecControlResponse exec_control(
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
-    TEST_ASSERT(
-        kind
-        == (request_kind == MessageKind::ExecOpen ? MessageKind::ExecOpened
-                                                  : MessageKind::ExecWriteResponse)
+    TEST_ASSERT_EQ(
+        (kind),
+        ((request_kind == MessageKind::ExecOpen ? MessageKind::ExecOpened
+                                                : MessageKind::ExecWriteResponse))
     );
     const Json value = test_wire_fixture::json(kind, body);
     TEST_ASSERT(!value.is_discarded());
-    TEST_ASSERT(value.find("output") == value.end());
-    TEST_ASSERT(value.find("running") == value.end());
+    TEST_ASSERT_EQ((value.find("output")), (value.end()));
+    TEST_ASSERT_EQ((value.find("running")), (value.end()));
     remote_exec::wire::ExecControlResponse response;
     std::string error;
     TEST_ASSERT(remote_exec::wire::decode(value, &response, &error));
@@ -720,7 +831,7 @@ CollectedExec collect_exec(Connection& client, SOCKET fd, const std::string& ses
         MessageKind kind;
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
-        TEST_ASSERT(kind == MessageKind::ExecOpened);
+        TEST_ASSERT_EQ((kind), (MessageKind::ExecOpened));
     }
     CollectedExec result;
     std::uint64_t final_offset = 0U;
@@ -738,7 +849,7 @@ CollectedExec collect_exec(Connection& client, SOCKET fd, const std::string& ses
             result.output += chunk.text;
             continue;
         }
-        TEST_ASSERT(kind == MessageKind::ExecTerminal);
+        TEST_ASSERT_EQ((kind), (MessageKind::ExecTerminal));
         remote_exec::wire::SourceTerminal terminal;
         TEST_ASSERT(remote_exec::wire::decode(value, &terminal, &error));
         TEST_ASSERT(terminal.outcome.as_exited());
@@ -768,7 +879,7 @@ CollectedExec collect_exec(Connection& client, SOCKET fd, const std::string& ses
     MessageKind confirmed;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, fd, release_stream, &confirmed, &body));
-    TEST_ASSERT(confirmed == MessageKind::ExecReleased);
+    TEST_ASSERT_EQ((confirmed), (MessageKind::ExecReleased));
     TEST_ASSERT(client.finish_stream(release_stream));
     pump(client, fd);
     return result;
@@ -776,22 +887,29 @@ CollectedExec collect_exec(Connection& client, SOCKET fd, const std::string& ses
 
 SOCKET connect_mux_client(const std::string& endpoint) {
     const std::string::size_type colon = endpoint.rfind(':');
-    TEST_ASSERT(colon != std::string::npos);
+    TEST_ASSERT_NE((colon), (std::string::npos));
     const std::string host = endpoint.substr(0U, colon);
     const int port = std::atoi(endpoint.substr(colon + 1U).c_str());
     TEST_ASSERT(port > 0);
 
     const SOCKET fd = create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    TEST_ASSERT(fd != INVALID_SOCKET);
+    TEST_ASSERT_NE((fd), (INVALID_SOCKET));
     sockaddr_in address;
     std::memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
     address.sin_port = htons(static_cast<unsigned short>(port));
     address.sin_addr.s_addr = inet_addr(host.c_str());
-    TEST_ASSERT(address.sin_addr.s_addr != INADDR_NONE);
+    TEST_ASSERT_NE((address.sin_addr.s_addr), (INADDR_NONE));
     if (connect_socket(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        const int error = last_socket_error();
         close_socket(fd);
-        TEST_FAIL_MESSAGE("connect to mux server failed");
+        test_assert::DiagnosticContext context;
+        context.field("socket_operation", "connect")
+            .field("endpoint", endpoint)
+            .field("socket_error", error)
+            .field("socket_error_message", socket_error_message("connect", error));
+        TEST_RECORD_CONTEXT(context);
+        TEST_FAIL_MESSAGE("test peer could not connect to mux server");
     }
     return fd;
 }
@@ -802,22 +920,29 @@ void set_receive_timeout(SOCKET fd, unsigned long timeout_ms) {
 
 SOCKET connect_endpoint_socket(const std::string& endpoint, int type, int protocol) {
     const std::string::size_type colon = endpoint.rfind(':');
-    TEST_ASSERT(colon != std::string::npos);
+    TEST_ASSERT_NE((colon), (std::string::npos));
     const std::string host = endpoint.substr(0U, colon);
     const int port = std::atoi(endpoint.substr(colon + 1U).c_str());
     TEST_ASSERT(port > 0);
 
     const SOCKET fd = create_socket_cloexec(AF_INET, type, protocol);
-    TEST_ASSERT(fd != INVALID_SOCKET);
+    TEST_ASSERT_NE((fd), (INVALID_SOCKET));
     sockaddr_in address;
     std::memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
     address.sin_port = htons(static_cast<unsigned short>(port));
     address.sin_addr.s_addr = inet_addr(host.c_str());
-    TEST_ASSERT(address.sin_addr.s_addr != INADDR_NONE);
+    TEST_ASSERT_NE((address.sin_addr.s_addr), (INADDR_NONE));
     if (connect_socket(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+        const int error = last_socket_error();
         close_socket(fd);
-        TEST_FAIL_MESSAGE("connect to forwarded endpoint failed");
+        test_assert::DiagnosticContext context;
+        context.field("socket_operation", "connect")
+            .field("endpoint", endpoint)
+            .field("socket_error", error)
+            .field("socket_error_message", socket_error_message("connect", error));
+        TEST_RECORD_CONTEXT(context);
+        TEST_FAIL_MESSAGE("test peer could not connect to forwarded endpoint");
     }
     return fd;
 }
@@ -833,12 +958,21 @@ bool next_event(
     Event* result
 ) {
     const auto effective_timeout_ms = test_assert::timeout_ms(timeout_ms);
-    const std::uint64_t deadline = platform::monotonic_ms() + effective_timeout_ms;
+    const std::uint64_t started = platform::monotonic_ms();
+    const std::uint64_t deadline = started + effective_timeout_ms;
+    test_assert::DiagnosticContext context;
+    context.field("operation", "wait for mux event")
+        .field("event", event_type_name(type))
+        .field("any_stream", any_stream)
+        .field("stream_id", stream_id)
+        .field("socket", fd)
+        .field("timeout_ms", effective_timeout_ms);
     for (;;) {
         for (std::deque<Event>::iterator it = pending->begin(); it != pending->end(); ++it) {
             if (it->type == type && (any_stream || it->stream_id == stream_id)) {
                 *result = std::move(*it);
                 pending->erase(it);
+                (void)test_assert::take_diagnostic_context();
                 return true;
             }
         }
@@ -852,21 +986,39 @@ bool next_event(
         }
         const std::uint64_t now = platform::monotonic_ms();
         if (now >= deadline) {
-            report_wait_event_failure(type, stream_id, effective_timeout_ms, "timed out");
+            context.field("result", "timed out")
+                .field("elapsed_ms", platform::monotonic_ms() - started)
+                .field("pending_event_count", pending->size());
+            TEST_RECORD_CONTEXT(context);
             return false;
         }
         const unsigned long remaining = static_cast<unsigned long>(deadline - now);
         const unsigned long slice = remaining < 50UL ? remaining : 50UL;
         const int ready = wait_socket_readable(fd, slice);
-        if (ready < 0)
+        if (ready < 0) {
+            const int error = last_socket_error();
+            context.field("result", "socket readiness failed")
+                .field("socket_error", error)
+                .field("socket_error_message", socket_error_message("wait_socket_readable", error))
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            TEST_RECORD_CONTEXT(context);
             return false;
+        }
         if (ready == 0) {
             continue;
         }
         char buffer[8192];
         const int received = recv_bounded(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
-        if (received <= 0)
+        if (received <= 0) {
+            const int error = received < 0 ? last_socket_error() : 0;
+            context.field("result", received == 0 ? "peer closed" : "receive failed")
+                .field("recv_result", received)
+                .field("socket_error", error)
+                .field("socket_error_message", socket_error_message("recv", error))
+                .field("elapsed_ms", platform::monotonic_ms() - started);
+            TEST_RECORD_CONTEXT(context);
             return false;
+        }
         client.on_input(
             reinterpret_cast<const std::uint8_t*>(buffer),
             static_cast<std::size_t>(received)
@@ -899,8 +1051,19 @@ bool read_envelope_pending(
     }
     TEST_ASSERT(client.consume_stream(stream_id, event.data.size()));
     std::size_t consumed = 0U;
-    return remote_exec::mux::decode_envelope(event.data, kind, body, &consumed)
-           && consumed == event.data.size();
+    const bool decoded = remote_exec::mux::decode_envelope(event.data, kind, body, &consumed);
+    if (!decoded || consumed != event.data.size()) {
+        test_assert::DiagnosticContext context;
+        context.field("operation", "decode mux envelope")
+            .field("socket", fd)
+            .field("stream_id", stream_id)
+            .field("event_bytes", event.data.size())
+            .field("decoded", decoded)
+            .field("consumed_bytes", consumed);
+        TEST_RECORD_CONTEXT(context);
+        return false;
+    }
+    return true;
 }
 
 bool register_forward(
@@ -937,15 +1100,35 @@ bool register_forward(
         return false;
     }
     if (kind != MessageKind::ForwardRegisterAck) {
+        test_assert::DiagnosticContext context;
+        context.field("operation", "register forward")
+            .field("expected_message_kind", MessageKind::ForwardRegisterAck)
+            .field("actual_message_kind", kind)
+            .field("forward_id", forward_id)
+            .field("socket", fd);
+        TEST_RECORD_CONTEXT(context);
         return false;
     }
     remote_exec::wire::ForwardRegisterAck ack;
     std::string decode_error;
     if (!remote_exec::wire::decode(test_wire_fixture::json(kind, body), &ack, &decode_error)) {
+        test_assert::DiagnosticContext context;
+        context.field("operation", "decode forward registration acknowledgement")
+            .field("message_kind", kind)
+            .field("decode_error", decode_error)
+            .field("body_bytes", body.size());
+        TEST_RECORD_CONTEXT(context);
         return false;
     }
     if (ack.error.has) {
-        std::fprintf(stderr, "forward registration failed: %s\n", ack.error.value.message.c_str());
+        test_assert::DiagnosticContext context;
+        context.field("operation", "register forward")
+            .field("error_code", ack.error.value.code)
+            .field("error_message", ack.error.value.message)
+            .field("forward_id", forward_id)
+            .field("role", role)
+            .field("protocol", protocol);
+        TEST_RECORD_CONTEXT(context);
         return false;
     }
     if (ack.listen_endpoint.has) {

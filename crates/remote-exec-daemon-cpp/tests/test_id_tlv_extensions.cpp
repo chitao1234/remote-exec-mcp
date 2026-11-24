@@ -36,7 +36,7 @@ void vectors(const std::string& path) {
             TEST_ASSERT(!decode(bytes, &value, 0U, &error));
         } else {
             TEST_ASSERT(decode(bytes, &value, 0U, &error));
-            TEST_ASSERT(encode(value, 0U) == hex(canonical));
+            TEST_ASSERT_EQ((encode(value, 0U)), (hex(canonical)));
         }
     }
 }
@@ -53,16 +53,16 @@ void constructors_and_adapters() {
     Extensions map;
     std::string error;
     TEST_ASSERT(extension_json::from_json_object(json, &map, &error));
-    TEST_ASSERT(extension_json::to_json(map) == json);
-    TEST_ASSERT(
-        extension_json::to_json(ExtensionValue::bytes({0U, 255U}))["$id_tlv"]["payload"]
-        == Json::array({0, 255})
+    TEST_ASSERT_EQ((extension_json::to_json(map)), (json));
+    TEST_ASSERT_EQ(
+        (extension_json::to_json(ExtensionValue::bytes({0U, 255U}))["$id_tlv"]["payload"]),
+        (Json::array({0, 255}))
     );
-    TEST_ASSERT(
-        extension_json::to_json(
+    TEST_ASSERT_EQ(
+        (extension_json::to_json(
             ExtensionValue::float64(std::numeric_limits<double>::quiet_NaN())
-        )["$id_tlv"]["kind"]
-        == 4U
+        )["$id_tlv"]["kind"]),
+        (4U)
     );
     ExtensionValue future;
     const std::vector<std::uint8_t> payload = {1U, 2U, 3U};
@@ -89,7 +89,7 @@ void constructors_and_adapters() {
     std::vector<std::string> keys;
     for (const auto& entry : ordered.entries())
         keys.push_back(entry.first);
-    TEST_ASSERT(keys == std::vector<std::string>({"", "a", "z", "é", "中"}));
+    TEST_ASSERT_EQ((keys), (std::vector<std::string>({"", "a", "z", "é", "中"})));
 }
 void counted_collections_reserve_only_a_small_initial_allocation() {
     const std::size_t count = 65536U;
@@ -106,7 +106,7 @@ void counted_collections_reserve_only_a_small_initial_allocation() {
         TEST_ASSERT(allocation_probe::largest <= 128U * 1024U);
     }
     // A failed parse does not publish a partial collection to its caller.
-    TEST_ASSERT(decoded.size() == 1U);
+    TEST_ASSERT_EQ((decoded.size()), (1U));
 
     bytes.resize(prefix + count * 3U, 0U);
     bytes[prefix] = 1U;
@@ -132,7 +132,7 @@ void valid_collections_grow_past_the_initial_reservation() {
     std::vector<Element> decoded;
     std::string error;
     TEST_ASSERT(decode(encode(expected, 0U), &decoded, 0U, &error));
-    TEST_ASSERT(decoded == expected);
+    TEST_ASSERT_EQ((decoded), (expected));
 
     Extensions map;
     for (std::size_t i = 0U; i < 8192U; ++i)
@@ -147,14 +147,15 @@ void valid_collections_grow_past_the_initial_reservation() {
             &error
         )
     );
-    TEST_ASSERT(canonical.payload() == bytes);
+    TEST_ASSERT_EQ((canonical.payload()), (bytes));
     Extensions copy;
     TEST_ASSERT(decode(bytes, &copy, 0U, &error));
-    TEST_ASSERT(copy == map);
+    TEST_ASSERT_EQ((copy), (map));
 }
 } // namespace
 int main(int argc, char** argv) {
-    TEST_ASSERT(argc == 2);
+    TEST_SUITE("id-tlv-extensions");
+    TEST_ASSERT_EQ((argc), (2));
     vectors(argv[1]);
     constructors_and_adapters();
     counted_collections_reserve_only_a_small_initial_allocation();

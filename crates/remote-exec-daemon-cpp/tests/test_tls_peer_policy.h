@@ -92,12 +92,12 @@ inline void run_tls_peer_policy_tests() {
     const Bytes loopback4(ipv4, ipv4 + sizeof(ipv4));
     Bytes loopback6(16U, 0U);
     loopback6.back() = 1U;
-    TEST_ASSERT(tls_server_name_ip_address("127.0.0.1") == loopback4);
-    TEST_ASSERT(tls_server_name_ip_address("::1") == loopback6);
-    TEST_ASSERT(tls_server_name_ip_address("0:0:0:0:0:0:0:1") == loopback6);
-    TEST_ASSERT(tls_server_name_ip_address("::") == Bytes(16U, 0U));
+    TEST_ASSERT_EQ((tls_server_name_ip_address("127.0.0.1")), (loopback4));
+    TEST_ASSERT_EQ((tls_server_name_ip_address("::1")), (loopback6));
+    TEST_ASSERT_EQ((tls_server_name_ip_address("0:0:0:0:0:0:0:1")), (loopback6));
+    TEST_ASSERT_EQ((tls_server_name_ip_address("::")), (Bytes(16U, 0U)));
     const Bytes mapped = tls_server_name_ip_address("::ffff:192.0.2.128");
-    TEST_ASSERT(mapped == tls_server_name_ip_address("0:0:0:0:0:FFFF:c000:0280"));
+    TEST_ASSERT_EQ((mapped), (tls_server_name_ip_address("0:0:0:0:0:FFFF:c000:0280")));
     TEST_ASSERT(mapped.size() == 16U && mapped[10] == 255U && mapped[15] == 128U);
     const char* non_ip[] = {
         "localhost",
@@ -157,7 +157,7 @@ inline void run_tls_peer_policy_tests() {
     TEST_ASSERT(rejected(policy, anonymous));
     policy.pinned_leaf_der.clear();
     policy.expected_broker_id = "broker-a";
-    TEST_ASSERT(authorize_tls_peer(policy, good) == "broker-a");
+    TEST_ASSERT_EQ((authorize_tls_peer(policy, good)), ("broker-a"));
     TEST_ASSERT(rejected(policy, anonymous));
     TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(2U, broker))));
     TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(1U, broker), true)));
@@ -207,10 +207,10 @@ inline void run_tls_peer_policy_tests() {
     const char* valid_ids[] = {"a", "A-Z_a.z~09-", ".a", "a.", "...", "~"};
     for (const auto id : valid_ids) {
         policy.expected_broker_id = id;
-        TEST_ASSERT(authorize_tls_peer(policy, certificate({prefix + id})) == id);
+        TEST_ASSERT_EQ((authorize_tls_peer(policy, certificate({prefix + id}))), (id));
     }
     policy.expected_broker_id = "broker-a";
-    TEST_ASSERT(authorize_tls_peer(policy, certificate({broker, unrelated[6]})) == "broker-a");
+    TEST_ASSERT_EQ((authorize_tls_peer(policy, certificate({broker, unrelated[6]}))), ("broker-a"));
     TEST_ASSERT(
         rejected(policy, certificate({broker, "remote-exec://remote-exec.invalid/daemon/.."}))
     );
@@ -225,14 +225,14 @@ inline void run_tls_peer_policy_tests() {
     policy.expected_broker_id.clear();
     TEST_ASSERT(rejected(policy, good));
     policy.allowed_broker_ids.push_back("broker-a");
-    TEST_ASSERT(authorize_tls_peer(policy, good) == "broker-a");
+    TEST_ASSERT_EQ((authorize_tls_peer(policy, good)), ("broker-a"));
     policy.expected_broker_id = "broker-b";
     TEST_ASSERT(rejected(policy, good));
     policy.allowed_broker_ids.clear();
     policy.expected_broker_id = std::string(200U, 'b');
     const Bytes long_id =
         certificate(std::vector<std::string>(1U, prefix + policy.expected_broker_id));
-    TEST_ASSERT(authorize_tls_peer(policy, long_id) == policy.expected_broker_id);
+    TEST_ASSERT_EQ((authorize_tls_peer(policy, long_id)), (policy.expected_broker_id));
     policy.expected_broker_id = "broker-a";
     // Every truncated certificate, including a partial long-form length, fails
     // without reading beyond the bytes supplied by the TLS provider.
