@@ -1,5 +1,7 @@
 #include "test_assert.h"
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -691,17 +693,28 @@ static void assert_patch_size_limits(const fs::path& root) {
     TEST_ASSERT(!fs::exists(oversized));
 }
 
+static bool reduced_patch_test_profile_enabled() {
+    const char* profile = std::getenv("REMOTE_EXEC_CPP_PATCH_TEST_PROFILE");
+    return profile && std::strcmp(profile, "REDUCED") == 0;
+}
+
 int main() {
 #ifndef _WIN32
     test_encoding_probe_preserves_native_read_failures();
 #endif
 
+    const bool reduced_profile = reduced_patch_test_profile_enabled();
+    if (reduced_profile)
+        std::fprintf(stderr, "test_patch: REDUCED profile enabled\n");
+
     const fs::path root = make_test_root();
-    assert_text_ownership_and_chunk_encoding();
     assert_streaming_encoding_detection(root);
-    assert_lazy_patch_lines(root);
-    assert_borrowed_patch_control_lines(root);
-    assert_patch_size_limits(root);
+    if (!reduced_profile) {
+        assert_text_ownership_and_chunk_encoding();
+        assert_lazy_patch_lines(root);
+        assert_borrowed_patch_control_lines(root);
+        assert_patch_size_limits(root);
+    }
 
     write_text(root / "hello.txt", "hello\n");
     const std::string update_patch = "*** Begin Patch\n"
