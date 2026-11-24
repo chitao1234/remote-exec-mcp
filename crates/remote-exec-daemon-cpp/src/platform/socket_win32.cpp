@@ -39,6 +39,28 @@ int get_socket_name(SOCKET socket, sockaddr* address, socklen_t* address_len) {
 #endif
 }
 
+int get_connect_socket_error(SOCKET socket, int* socket_error) {
+    socklen_t socket_error_len = static_cast<socklen_t>(sizeof(*socket_error));
+#ifdef REMOTE_EXEC_CPP_WINSOCK1
+    int socket_error_len_int = static_cast<int>(socket_error_len);
+    return getsockopt(
+        socket,
+        SOL_SOCKET,
+        SO_ERROR,
+        reinterpret_cast<char*>(socket_error),
+        &socket_error_len_int
+    );
+#else
+    return getsockopt(
+        socket,
+        SOL_SOCKET,
+        SO_ERROR,
+        reinterpret_cast<char*>(socket_error),
+        &socket_error_len
+    );
+#endif
+}
+
 bool parse_numeric_port(const char* service, unsigned short* port) {
     if (service == nullptr || service[0] == '\0') {
         return false;
@@ -524,29 +546,23 @@ SocketConnectResult finish_socket_connect(SOCKET socket, const SocketReadyEvents
     if (!events.writable && !events.exceptional)
         return result;
     int socket_error = 0;
-    socklen_t socket_error_len = static_cast<socklen_t>(sizeof(socket_error));
-#ifdef REMOTE_EXEC_CPP_WINSOCK1
-    int socket_error_len_int = static_cast<int>(socket_error_len);
-    const int queried = getsockopt(
-        socket,
-        SOL_SOCKET,
-        SO_ERROR,
-        reinterpret_cast<char*>(&socket_error),
-        &socket_error_len_int
-    );
-#else
-    const int queried = getsockopt(
-        socket,
-        SOL_SOCKET,
-        SO_ERROR,
-        reinterpret_cast<char*>(&socket_error),
-        &socket_error_len
-    );
-#endif
+    int queried = get_connect_socket_error(socket, &socket_error);
     if (queried != 0) {
         result.status = SocketConnectStatus::Error;
         result.native_error = last_socket_error();
         return result;
+    }
+    if (socket_error == 0 && events.exceptional) {
+        // Some older Winsock providers signal exceptional readiness before
+        // publishing the asynchronous connect result through SO_ERROR.
+        Sleep(10U);
+        socket_error = 0;
+        queried = get_connect_socket_error(socket, &socket_error);
+        if (queried != 0) {
+            result.status = SocketConnectStatus::Error;
+            result.native_error = last_socket_error();
+            return result;
+        }
     }
     if (socket_error != 0) {
         result.status = SocketConnectStatus::Failed;
