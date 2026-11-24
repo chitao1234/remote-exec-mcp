@@ -83,6 +83,27 @@ void encode_text_span(
     const std::function<void(const char*, std::size_t)>& sink
 );
 
+// Maintains stateful encoding state across text spans in one output file.
+class TextEncoder {
+public:
+    explicit TextEncoder(DetectedTextEncoding encoding);
+    ~TextEncoder();
+    TextEncoder(TextEncoder&& other) noexcept;
+    TextEncoder& operator=(TextEncoder&& other) noexcept;
+    TextEncoder(const TextEncoder&) = delete;
+    TextEncoder& operator=(const TextEncoder&) = delete;
+    void feed(
+        const char* text,
+        std::size_t size,
+        const std::function<void(const char*, std::size_t)>& sink
+    );
+    void finish(const std::function<void(const char*, std::size_t)>& sink);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // Check only caller-introduced text before opening an edit/patch destination.
 // Actual source re-encoding and encoded byte limits remain incremental.
 void validate_new_text(const DetectedTextEncoding& encoding, const char* text, std::size_t size);

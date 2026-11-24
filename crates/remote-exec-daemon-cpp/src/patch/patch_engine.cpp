@@ -746,17 +746,25 @@ void write_sequence(
             && !stdio_retry::fwrite_all(output.get(), encoding.bom.data(), encoding.bom.size()))
             throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
     };
+    TextEncoder encoder(encoding);
     lines.chunks(ending, [&](const char* data, std::size_t size) {
         // Conversion and byte checks happen on each bounded chunk. Opening is
         // deferred until the first encoded chunk is ready, without retaining
         // a second whole file or encoding the output twice.
-        encode_text_span(encoding, data, size, [&](const char* bytes, std::size_t count) {
+        encoder.feed(data, size, [&](const char* bytes, std::size_t count) {
             enforce_patch_file_size(path, written + count);
             open_output();
             if (!stdio_retry::fwrite_all(output.get(), bytes, count))
                 throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
             written += count;
         });
+    });
+    encoder.finish([&](const char* bytes, std::size_t count) {
+        enforce_patch_file_size(path, written + count);
+        open_output();
+        if (!stdio_retry::fwrite_all(output.get(), bytes, count))
+            throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
+        written += count;
     });
     open_output();
     if (output.close() != 0)

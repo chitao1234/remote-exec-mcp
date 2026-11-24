@@ -21,6 +21,7 @@ enum LegacyEncodingId {
     LEGACY_ENCODING_GB18030,
     LEGACY_ENCODING_BIG5,
     LEGACY_ENCODING_EUC_KR,
+    LEGACY_ENCODING_ISO_2022_JP,
     // A single-byte encoding, identified by its table slot.
     LEGACY_ENCODING_SINGLE_BYTE_BASE,
 };
@@ -62,3 +63,25 @@ bool legacy_encoding_encode(
     const std::string& utf8,
     std::string* bytes_out
 );
+
+// Stateful ISO-2022-JP conversion for bounded streaming file operations.
+class Iso2022JpDecoder {
+public:
+    Iso2022JpDecoder();
+    bool feed(const char* bytes, std::size_t size, bool final, std::string* utf8_out);
+    bool saw_jis0208() const { return saw_jis0208_; }
+
+private:
+    int state_;
+    unsigned char lead_;
+    bool saw_jis0208_;
+};
+
+class Iso2022JpEncoder {
+public:
+    Iso2022JpEncoder();
+    bool feed(const char* utf8, std::size_t size, bool final, std::string* bytes_out);
+
+private:
+    int state_;
+};

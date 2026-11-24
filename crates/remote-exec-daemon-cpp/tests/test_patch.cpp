@@ -281,6 +281,61 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     TEST_ASSERT(big5_decoded == "\xE4\x8F\xB0");
     TEST_ASSERT(!legacy_encoding_encode(big5, "\xE4\x8F\xB0", &big5_encoded));
 
+    LegacyEncoding iso2022_jp;
+    TEST_ASSERT(legacy_encoding_from_label("ISO-2022-JP", &iso2022_jp));
+    const std::string iso_text = "日本語と\\円記号¥です。\n";
+    std::string iso_bytes;
+    TEST_ASSERT(legacy_encoding_encode(iso2022_jp, iso_text, &iso_bytes));
+    TEST_ASSERT(iso_bytes.find("\x1b$B") != std::string::npos);
+    std::string decoded_iso;
+    TEST_ASSERT(legacy_encoding_decode(iso2022_jp, iso_bytes, &decoded_iso));
+    TEST_ASSERT(decoded_iso == iso_text);
+    TextFile decoded_file = TextFile::from_bytes(iso_bytes, true);
+    TEST_ASSERT(decoded_file.text() == iso_text);
+    TEST_ASSERT(decoded_file.encoding().legacy.id == LEGACY_ENCODING_ISO_2022_JP);
+    std::string expected_update;
+    TEST_ASSERT(legacy_encoding_encode(iso2022_jp, "更新\n", &expected_update));
+    TEST_ASSERT(encode_text(decoded_file.encoding(), "更新\n") == expected_update);
+
+    DetectedTextEncoding iso_encoding;
+    iso_encoding.kind_id = 3U;
+    iso_encoding.legacy = iso2022_jp;
+    TextEncoder segmented_iso(iso_encoding);
+    std::string segmented_bytes;
+    const auto collect_iso = [&](const char* data, std::size_t size) {
+        segmented_bytes.append(data, size);
+    };
+    segmented_iso.feed("日", std::strlen("日"), collect_iso);
+    segmented_iso.feed("本語", std::strlen("本語"), collect_iso);
+    segmented_iso.feed("\\円\n", std::strlen("\\円\n"), collect_iso);
+    segmented_iso.finish(collect_iso);
+    std::string segmented_text;
+    TEST_ASSERT(legacy_encoding_decode(iso2022_jp, segmented_bytes, &segmented_text));
+    TEST_ASSERT(segmented_text == "日本語\\円\n");
+
+    TextDecoder split_iso(iso_encoding, true);
+    std::string split_decoded;
+    for (std::size_t i = 0U; i < iso_bytes.size(); ++i)
+        split_iso.feed(
+            &iso_bytes[i],
+            1U,
+            i + 1U == iso_bytes.size(),
+            [&](const char* data, std::size_t size) { split_decoded.append(data, size); }
+        );
+    TEST_ASSERT(split_decoded == iso_text);
+
+    std::string long_iso(32U * 1024U - 1U, 'x');
+    long_iso += "日本語。\n";
+    const auto long_iso_bytes = encode_text(iso_encoding, long_iso);
+    write_text(path, long_iso_bytes);
+    file.reset(fs::open_file(path, "rb"));
+    TEST_ASSERT(file.valid());
+    const auto detected_iso = detect_file_encoding(file.get(), true, long_iso_bytes.size());
+    TEST_ASSERT(detected_iso.kind_id == 3U);
+    TEST_ASSERT(detected_iso.legacy.id == LEGACY_ENCODING_ISO_2022_JP);
+    TEST_ASSERT(std::ftell(file.get()) == 0L);
+    file.close();
+
     const std::pair<const char*, const char*> samples[] = {
         {"SHIFT_JIS", "日本語ｱ\n"},
         {"EUC-JP", "日本語ｱ\n"},
@@ -1217,6 +1272,42 @@ int main() {
             "\x8e\x9f\x82\xcc\x8d\x73\x82\xc5\x82\xb7\x81\x42\x0a"
         )
     );
+
+    const fs::path iso2022_path = root / "legacy-iso2022-jp.txt";
+    LegacyEncoding iso2022_jp_encoding;
+    TEST_ASSERT(legacy_encoding_from_label("ISO-2022-JP", &iso2022_jp_encoding));
+    const std::string iso2022_original = "日本語です。\n";
+    std::string iso2022_original_bytes;
+    TEST_ASSERT(
+        legacy_encoding_encode(iso2022_jp_encoding, iso2022_original, &iso2022_original_bytes)
+    );
+    fs::write_file_bytes(iso2022_path, iso2022_original_bytes);
+    const std::string iso2022_patch = "*** Begin Patch\n"
+                                      "*** Update File: "
+                                      + fs::name_string("legacy-iso2022-jp.txt")
+                                      + "\n"
+                                        "@@\n"
+                                        "-日本語です。\n"
+                                        "+日本語を更新します。\n"
+                                        "*** End Patch\n";
+    const auto iso2022_result = apply_patch_with_options(
+        root.string(),
+        iso2022_patch,
+        nullptr,
+        std::string(),
+        autodetect_options
+    );
+    TEST_ASSERT(
+        iso2022_result.output.find("M " + fs::name_string("legacy-iso2022-jp.txt"))
+        != std::string::npos
+    );
+    std::string iso2022_expected_bytes;
+    TEST_ASSERT(legacy_encoding_encode(
+        iso2022_jp_encoding,
+        "日本語を更新します。\n",
+        &iso2022_expected_bytes
+    ));
+    TEST_ASSERT(fs::read_file_bytes(iso2022_path) == iso2022_expected_bytes);
 
     // Without the option the same legacy target cannot be decoded.
     const fs::path legacy_plain_path = root / "legacy-plain.txt";

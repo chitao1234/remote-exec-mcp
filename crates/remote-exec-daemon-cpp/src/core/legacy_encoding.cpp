@@ -229,6 +229,86 @@ bool decode_euc_jp(EncodedBytes bytes, std::string* out) {
     return true;
 }
 
+bool decode_iso_2022_jp_byte(
+    int* state,
+    unsigned char* lead,
+    bool* saw_jis0208,
+    unsigned char byte,
+    std::string* out
+) {
+    // States are ASCII, Roman, Katakana, JIS0208, escape, escape-paren,
+    // escape-dollar, and the second byte of a JIS0208 pair.
+    switch (*state) {
+    case 0:
+    case 1:
+    case 2:
+    case 3:
+        if (byte == 0x1bU) {
+            *state = 4;
+            return true;
+        }
+        if (*state == 0 || *state == 1) {
+            if (byte >= 0x80U)
+                return false;
+            if (*state == 1 && byte == 0x5cU)
+                append_utf8(0x00a5U, out);
+            else if (*state == 1 && byte == 0x7eU)
+                append_utf8(0x203eU, out);
+            else
+                out->push_back(static_cast<char>(byte));
+            return true;
+        }
+        if (*state == 2) {
+            if (byte < 0x21U || byte > 0x5fU)
+                return false;
+            append_utf8(0xff61U + (byte - 0x21U), out);
+            return true;
+        }
+        if (byte < 0x21U || byte > 0x7eU)
+            return false;
+        *lead = byte;
+        *state = 7;
+        return true;
+    case 4:
+        if (byte == '(')
+            *state = 5;
+        else if (byte == '$')
+            *state = 6;
+        else
+            return false;
+        return true;
+    case 5:
+        if (byte == 'B')
+            *state = 0;
+        else if (byte == 'J')
+            *state = 1;
+        else if (byte == 'I')
+            *state = 2;
+        else
+            return false;
+        return true;
+    case 6:
+        if (byte != '@' && byte != 'B')
+            return false;
+        *state = 3;
+        *saw_jis0208 = true;
+        return true;
+    case 7: {
+        if (byte < 0x21U || byte > 0x7eU)
+            return false;
+        const std::uint32_t pointer = (*lead - 0x21U) * 94U + (byte - 0x21U);
+        const std::uint16_t point = wt::INDEX_JIS0208[pointer];
+        if (!point)
+            return false;
+        append_utf8(point, out);
+        *state = 3;
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+
 bool decode_big5(EncodedBytes bytes, std::string* out) {
     for (std::size_t i = 0; i < bytes.size(); ++i) {
         const unsigned char byte = static_cast<unsigned char>(bytes[i]);
@@ -575,7 +655,106 @@ bool encode_multi_byte(const LegacyEncoding& encoding, const std::string& utf8, 
     return true;
 }
 
+bool encode_iso_2022_jp_code_point(int* state, std::uint32_t code_point, std::string* out) {
+    if (code_point == 0x2212U)
+        code_point = 0xff0dU;
+    if (code_point >= 0xff61U && code_point <= 0xff9fU) {
+        static const std::uint16_t KATAKANA_TO_JIS0208[63] = {
+            0x3002, 0x300c, 0x300d, 0x3001, 0x30fb, 0x30f2, 0x30a1, 0x30a3, 0x30a5, 0x30a7, 0x30a9,
+            0x30e3, 0x30e5, 0x30e7, 0x30c3, 0x30fc, 0x30a2, 0x30a4, 0x30a6, 0x30a8, 0x30aa, 0x30ab,
+            0x30ad, 0x30af, 0x30b1, 0x30b3, 0x30b5, 0x30b7, 0x30b9, 0x30bb, 0x30bd, 0x30bf, 0x30c1,
+            0x30c4, 0x30c6, 0x30c8, 0x30ca, 0x30cb, 0x30cc, 0x30cd, 0x30ce, 0x30cf, 0x30d2, 0x30d5,
+            0x30d8, 0x30db, 0x30de, 0x30df, 0x30e0, 0x30e1, 0x30e2, 0x30e4, 0x30e6, 0x30e8, 0x30e9,
+            0x30ea, 0x30eb, 0x30ec, 0x30ed, 0x30ef, 0x30f3, 0x309b, 0x309c,
+        };
+        code_point = KATAKANA_TO_JIS0208[code_point - 0xff61U];
+    }
+
+    if (code_point == 0x00a5U || code_point == 0x203eU) {
+        if (*state != 1) {
+            out->append("\x1b(J", 3U);
+            *state = 1;
+        }
+        out->push_back(static_cast<char>(code_point == 0x00a5U ? 0x5cU : 0x7eU));
+        return true;
+    }
+
+    if (code_point < 0x80U) {
+        if (*state != 0) {
+            out->append("\x1b(B", 3U);
+            *state = 0;
+        }
+        out->push_back(static_cast<char>(code_point));
+        return true;
+    }
+
+    std::uint32_t pointer = 0U;
+    if (!lookup_pointer(
+            wt::ENCODE_JIS0208_EUC_JP_POINTS,
+            wt::ENCODE_JIS0208_EUC_JP_POINTERS,
+            sizeof(wt::ENCODE_JIS0208_EUC_JP_POINTS) / sizeof(wt::ENCODE_JIS0208_EUC_JP_POINTS[0]),
+            code_point,
+            &pointer
+        ))
+        return false;
+    if (*state != 2) {
+        out->append("\x1b$B", 3U);
+        *state = 2;
+    }
+    out->push_back(static_cast<char>(pointer / 94U + 0x21U));
+    out->push_back(static_cast<char>(pointer % 94U + 0x21U));
+    return true;
+}
+
 } // namespace
+
+Iso2022JpDecoder::Iso2022JpDecoder() : state_(0), lead_(0U), saw_jis0208_(false) {
+}
+
+bool Iso2022JpDecoder::feed(
+    const char* bytes,
+    std::size_t size,
+    bool final,
+    std::string* utf8_out
+) {
+    utf8_out->clear();
+    for (std::size_t i = 0U; i < size; ++i) {
+        if (!decode_iso_2022_jp_byte(
+                &state_,
+                &lead_,
+                &saw_jis0208_,
+                static_cast<unsigned char>(bytes[i]),
+                utf8_out
+            ))
+            return false;
+    }
+    return !final || (state_ != 4 && state_ != 5 && state_ != 6 && state_ != 7);
+}
+
+Iso2022JpEncoder::Iso2022JpEncoder() : state_(0) {
+}
+
+bool Iso2022JpEncoder::feed(
+    const char* utf8,
+    std::size_t size,
+    bool final,
+    std::string* bytes_out
+) {
+    bytes_out->clear();
+    std::size_t offset = 0U;
+    const std::string input(utf8, size);
+    while (offset < size) {
+        std::uint32_t code_point = 0U;
+        if (!next_utf8_code_point(input, &offset, &code_point)
+            || !encode_iso_2022_jp_code_point(&state_, code_point, bytes_out))
+            return false;
+    }
+    if (final && state_ != 0) {
+        bytes_out->append("\x1b(B", 3U);
+        state_ = 0;
+    }
+    return true;
+}
 
 bool legacy_encoding_from_label(const std::string& label, LegacyEncoding* out) {
     if (label.empty() || label == "UTF-8" || label == "ASCII" || label == "US-ASCII") {
@@ -604,6 +783,10 @@ bool legacy_encoding_from_label(const std::string& label, LegacyEncoding* out) {
         out->id = LEGACY_ENCODING_EUC_KR;
         return true;
     }
+    if (label == "ISO-2022-JP" || label == "ISO_2022_JP") {
+        out->id = LEGACY_ENCODING_ISO_2022_JP;
+        return true;
+    }
 
     std::uint32_t index = 0U;
     if (single_byte_index_for_label(label, &index)) {
@@ -626,6 +809,8 @@ const char* legacy_encoding_name(const LegacyEncoding& encoding) {
         return "BIG5";
     case LEGACY_ENCODING_EUC_KR:
         return "EUC-KR";
+    case LEGACY_ENCODING_ISO_2022_JP:
+        return "ISO-2022-JP";
     default:
         break;
     }
@@ -688,6 +873,10 @@ bool legacy_encoding_decode(
         return decode_big5(bytes, utf8_out);
     case LEGACY_ENCODING_EUC_KR:
         return decode_euc_kr(bytes, utf8_out);
+    case LEGACY_ENCODING_ISO_2022_JP: {
+        Iso2022JpDecoder decoder;
+        return decoder.feed(data, size, true, utf8_out);
+    }
     default:
         return false;
     }
@@ -709,6 +898,10 @@ bool legacy_encoding_encode(
     }
     if (encoding.id == LEGACY_ENCODING_NONE) {
         return false;
+    }
+    if (encoding.id == LEGACY_ENCODING_ISO_2022_JP) {
+        Iso2022JpEncoder encoder;
+        return encoder.feed(utf8.data(), utf8.size(), true, bytes_out);
     }
 
     return encode_multi_byte(encoding, utf8, bytes_out);

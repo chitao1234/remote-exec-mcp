@@ -25,4 +25,20 @@ bool legacy_encoding_encode(const LegacyEncoding&, const std::string&, std::stri
     return false;
 }
 
+Iso2022JpDecoder::Iso2022JpDecoder() : state_(0), lead_(0U), saw_jis0208_(false) {
+}
+
+bool Iso2022JpDecoder::feed(const char*, std::size_t, bool, std::string* utf8_out) {
+    utf8_out->clear();
+    return false;
+}
+
+Iso2022JpEncoder::Iso2022JpEncoder() : state_(0) {
+}
+
+bool Iso2022JpEncoder::feed(const char*, std::size_t, bool, std::string* bytes_out) {
+    bytes_out->clear();
+    return false;
+}
+
 #endif

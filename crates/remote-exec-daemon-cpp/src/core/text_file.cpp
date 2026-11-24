@@ -296,6 +296,36 @@ bool looks_like_text(const std::string& text) {
 TextFile TextFile::from_bytes(std::string bytes, bool allow_autodetect) {
     TextFile file;
     std::string decoded;
+    if (allow_autodetect
+        && !(
+            bytes.size() >= UTF8_BOM_LEN
+            && bytes.compare(0U, UTF8_BOM_LEN, UTF8_BOM, UTF8_BOM_LEN) == 0
+        )) {
+        bool has_jis_escape = false;
+        for (std::size_t i = 0U; i + 2U < bytes.size(); ++i) {
+            has_jis_escape |= bytes[i] == '\x1b' && bytes[i + 1U] == '$'
+                              && (bytes[i + 2U] == '@' || bytes[i + 2U] == 'B');
+        }
+        if (has_jis_escape) {
+            DetectedTextEncoding iso2022_jp;
+            iso2022_jp.kind_id = ENCODING_LEGACY;
+            iso2022_jp.legacy.id = LEGACY_ENCODING_ISO_2022_JP;
+            std::string iso_text;
+            std::string reproduced;
+            if (legacy_encoding_decode(iso2022_jp.legacy, bytes, &iso_text)
+                && legacy_encoding_encode(iso2022_jp.legacy, iso_text, &reproduced)
+                && reproduced == bytes) {
+                if (!looks_like_text(iso_text))
+                    throw TextFileError(
+                        TextFileError::BINARY,
+                        "detected content does not look like text"
+                    );
+                file.encoding_ = iso2022_jp;
+                file.text_ = std::move(iso_text);
+                return file;
+            }
+        }
+    }
     if (utf8_text::valid(reinterpret_cast<const std::uint8_t*>(bytes.data()), bytes.size())) {
         // Deliberately not routed through detection: valid UTF-8 wins over a
         // byte-order mark guess; detection runs only after strict UTF-8
@@ -423,6 +453,60 @@ std::string encode_text(const DetectedTextEncoding& encoding, const std::string&
     if (!encoding.bom.empty())
         encoded.insert(0U, encoding.bom);
     return encoded;
+}
+
+struct TextEncoder::Impl {
+    DetectedTextEncoding encoding;
+    Iso2022JpEncoder iso2022_jp;
+    bool finished = false;
+    explicit Impl(DetectedTextEncoding value) : encoding(std::move(value)) {}
+};
+
+TextEncoder::TextEncoder(DetectedTextEncoding encoding) : impl_(new Impl(std::move(encoding))) {
+}
+TextEncoder::~TextEncoder() = default;
+TextEncoder::TextEncoder(TextEncoder&& other) noexcept = default;
+TextEncoder& TextEncoder::operator=(TextEncoder&& other) noexcept = default;
+
+void TextEncoder::feed(
+    const char* text,
+    std::size_t size,
+    const std::function<void(const char*, std::size_t)>& sink
+) {
+    if (impl_->finished)
+        throw TextFileError(TextFileError::ENCODE_FAILED, "text encoder is already finished");
+    if (!utf8_text::valid(reinterpret_cast<const std::uint8_t*>(text), size))
+        throw TextFileError(TextFileError::ENCODE_FAILED, "updated text is not valid UTF-8");
+    if (impl_->encoding.kind_id == ENCODING_LEGACY
+        && impl_->encoding.legacy.id == LEGACY_ENCODING_ISO_2022_JP) {
+        std::string encoded;
+        if (!impl_->iso2022_jp.feed(text, size, false, &encoded))
+            throw TextFileError(
+                TextFileError::ENCODE_FAILED,
+                "updated text cannot be represented in detected ISO-2022-JP encoding"
+            );
+        if (!encoded.empty())
+            sink(encoded.data(), encoded.size());
+        return;
+    }
+    encode_text_span(impl_->encoding, text, size, sink);
+}
+
+void TextEncoder::finish(const std::function<void(const char*, std::size_t)>& sink) {
+    if (impl_->finished)
+        throw TextFileError(TextFileError::ENCODE_FAILED, "text encoder is already finished");
+    impl_->finished = true;
+    if (impl_->encoding.kind_id == ENCODING_LEGACY
+        && impl_->encoding.legacy.id == LEGACY_ENCODING_ISO_2022_JP) {
+        std::string encoded;
+        if (!impl_->iso2022_jp.feed(nullptr, 0U, true, &encoded))
+            throw TextFileError(
+                TextFileError::ENCODE_FAILED,
+                "unable to finish ISO-2022-JP encoding"
+            );
+        if (!encoded.empty())
+            sink(encoded.data(), encoded.size());
+    }
 }
 
 void encode_text_span(

@@ -181,9 +181,9 @@ void write_encoded_pieces(
     };
     try {
         sink(encoding.bom.data(), encoding.bom.size());
-        emit([&](const char* data, std::size_t size) {
-            encode_text_span(encoding, data, size, sink);
-        });
+        TextEncoder encoder(encoding);
+        emit([&](const char* data, std::size_t size) { encoder.feed(data, size, sink); });
+        encoder.finish(sink);
     } catch (const TextFileError& error) {
         throw FileFailure(
             FileRpcCode::WriteFailed,
@@ -548,6 +548,7 @@ struct FileWriteStream::Impl {
     ScopedFile file;
     std::string path;
     DetectedTextEncoding encoding;
+    TextEncoder encoder;
     std::string carry;
     std::uint64_t expected;
     std::uint64_t received = 0U;
@@ -565,7 +566,7 @@ struct FileWriteStream::Impl {
         bool is_new
     )
         : file(std::move(output)), path(std::move(target)), encoding(std::move(detected)),
-          expected(bytes), max_bytes(limit), created(is_new) {}
+          encoder(encoding), expected(bytes), max_bytes(limit), created(is_new) {}
     void sink(const char* data, std::size_t size) {
         enforce_max_bytes(path, encoded + size, max_bytes);
         if (size && !stdio_retry::fwrite_all(file.get(), data, size))
@@ -619,7 +620,7 @@ struct FileWriteStream::Impl {
             valid += width;
         }
         carry.assign(data + valid, size - valid);
-        encode_text_span(encoding, data, valid, [&](const char* bytes, std::size_t count) {
+        encoder.feed(data, valid, [&](const char* bytes, std::size_t count) {
             sink(bytes, count);
         });
     }
@@ -646,6 +647,17 @@ FileWriteOutcome FileWriteStream::finish() {
             FileRpcCode::InvalidRequest,
             "file write input is truncated or ends in incomplete UTF-8"
         );
+    try {
+        impl_->encoder.finish([&](const char* bytes, std::size_t size) {
+            impl_->sink(bytes, size);
+        });
+    } catch (const TextFileError&) {
+        throw FileFailure(
+            FileRpcCode::WriteFailed,
+            "unable to encode updated text for file `" + impl_->path
+                + "`: " + exception_message(std::current_exception())
+        );
+    }
     if (impl_->file.close() != 0)
         file_io_failed(FileRpcCode::WriteFailed, "fclose after write", impl_->path);
     FileWriteOutcome result;

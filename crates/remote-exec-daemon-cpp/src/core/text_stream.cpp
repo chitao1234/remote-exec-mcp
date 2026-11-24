@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <utility>
 
@@ -15,6 +16,7 @@
 namespace {
 
 const std::size_t BLOCK_BYTES = 32U * 1024U;
+const std::size_t MAX_ISO2022_JP_ROUNDTRIP_PENDING = 8U;
 
 void decode_failed(const char* message) {
     throw TextFileError(TextFileError::DECODE_FAILED, message);
@@ -159,16 +161,50 @@ DetectedTextEncoding detect_impl(FILE* file, bool allow_autodetect, std::uint64_
     rewind_file(file);
     Utf8Probe utf8;
     LegacyEncodingDetector detector;
+    Iso2022JpDecoder iso2022_jp_decoder;
+    Iso2022JpEncoder iso2022_jp_encoder;
+    std::deque<char> iso2022_jp_originals;
+    TextProbe iso2022_jp_text;
+    bool iso2022_jp_valid = allow_autodetect;
     std::string prefix;
     prefix.reserve(1024U);
-    const auto size = scan(file, max_bytes, [&](const char* data, std::size_t count, bool) {
+    const auto size = scan(file, max_bytes, [&](const char* data, std::size_t count, bool final) {
         utf8.feed(data, count);
         if (prefix.size() < 1024U)
             prefix.append(data, std::min(count, 1024U - prefix.size()));
-        if (allow_autodetect)
+        if (allow_autodetect) {
             detector.feed(data, count);
+            if (iso2022_jp_valid) {
+                if (count)
+                    iso2022_jp_originals.insert(iso2022_jp_originals.end(), data, data + count);
+                std::string decoded;
+                std::string encoded;
+                iso2022_jp_valid =
+                    iso2022_jp_decoder.feed(data, count, final, &decoded)
+                    && iso2022_jp_encoder.feed(decoded.data(), decoded.size(), final, &encoded);
+                if (iso2022_jp_valid) {
+                    for (const char byte : encoded) {
+                        if (iso2022_jp_originals.empty() || iso2022_jp_originals.front() != byte) {
+                            iso2022_jp_valid = false;
+                            break;
+                        }
+                        iso2022_jp_originals.pop_front();
+                    }
+                    if (iso2022_jp_originals.size() > MAX_ISO2022_JP_ROUNDTRIP_PENDING)
+                        iso2022_jp_valid = false;
+                    iso2022_jp_text.feed(decoded.data(), decoded.size());
+                }
+            }
+        }
     });
     DetectedTextEncoding encoding;
+    if (allow_autodetect && iso2022_jp_valid && iso2022_jp_decoder.saw_jis0208()
+        && iso2022_jp_originals.empty() && iso2022_jp_text.valid()
+        && !(prefix.size() >= 3U && prefix.compare(0U, 3U, "\xef\xbb\xbf", 3U) == 0)) {
+        encoding.kind_id = 3U;
+        encoding.legacy.id = LEGACY_ENCODING_ISO_2022_JP;
+        return encoding;
+    }
     if (utf8.valid && !utf8.offset)
         return encoding;
     if (!allow_autodetect)
@@ -221,6 +257,9 @@ struct TextDecoder::Impl {
     std::string joined;
     std::string decoded;
     std::string encoded;
+    Iso2022JpDecoder iso2022_jp_decoder;
+    Iso2022JpEncoder iso2022_jp_encoder;
+    std::deque<char> originals;
     std::size_t bom_offset = 0U;
     bool verify;
     Impl(DetectedTextEncoding value, bool roundtrip)
@@ -250,6 +289,31 @@ struct TextDecoder::Impl {
         bool final,
         const std::function<void(const char*, std::size_t)>& sink
     ) {
+        if (encoding.kind_id == 3U && encoding.legacy.id == LEGACY_ENCODING_ISO_2022_JP) {
+            std::string decoded_text;
+            if (!iso2022_jp_decoder.feed(bytes, size, final, &decoded_text))
+                decode_failed("target file is not valid ISO-2022-JP text");
+            if (verify) {
+                if (size)
+                    originals.insert(originals.end(), bytes, bytes + size);
+                std::string reproduced;
+                if (!iso2022_jp_encoder
+                         .feed(decoded_text.data(), decoded_text.size(), final, &reproduced))
+                    decode_failed("detected content did not round-trip cleanly");
+                for (const char byte : reproduced) {
+                    if (originals.empty() || originals.front() != byte)
+                        decode_failed("detected content did not round-trip cleanly");
+                    originals.pop_front();
+                }
+                if (originals.size() > MAX_ISO2022_JP_ROUNDTRIP_PENDING)
+                    decode_failed("detected content did not round-trip cleanly");
+                if (final && !originals.empty())
+                    decode_failed("detected content did not round-trip cleanly");
+            }
+            if (!decoded_text.empty())
+                sink(decoded_text.data(), decoded_text.size());
+            return;
+        }
         while (bom_offset < encoding.bom.size() && size) {
             if (*bytes != encoding.bom[bom_offset])
                 decode_failed("text file byte-order mark changed");

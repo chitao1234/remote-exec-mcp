@@ -243,9 +243,9 @@ valid new principal SAN is also present.
 Text tools and `apply_patch` require UTF-8 by default. Set
 `experimental_apply_patch_target_encoding_autodetect = true` to detect an
 existing file's encoding and preserve it when writing changes. Supported
-encodings include UTF-8/UTF-16, Shift_JIS, EUC-JP, GB18030 (including GBK and
-GB2312), Big5, EUC-KR, Windows-1250 through Windows-1258, ISO-8859-2 through
-ISO-8859-16, KOI8-R/U, Macintosh, and IBM866.
+encodings include UTF-8/UTF-16, Shift_JIS, EUC-JP, ISO-2022-JP, GB18030
+(including GBK and GB2312), Big5, EUC-KR, Windows-1250 through Windows-1258,
+ISO-8859-2 through ISO-8859-16, KOI8-R/U, Macintosh, and IBM866.
 
 Detection is statistical and can misidentify short files. Byte round-trip
 checks reject lossy conversion but cannot prove the detected encoding is
