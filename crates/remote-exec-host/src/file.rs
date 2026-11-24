@@ -108,14 +108,14 @@ pub async fn open_file_read(
     let mut input_at = 0;
     let mut encoding = ReadEncoding::Utf8;
     let mut legacy = None;
+    // ISO-2022-JP bytes can also be valid UTF-8. An escape in the initial
+    // block therefore needs the same encoding probe as malformed UTF-8.
     if autodetect && input_len >= 2 && matches!(&input[..2], [0xff, 0xfe] | [0xfe, 0xff]) {
         encoding = ReadEncoding::Utf16 {
             little_endian: input[0] == 0xff,
         };
         input_at = 2;
-    } else if autodetect
-        && std::str::from_utf8(&input[..input_len]).is_err_and(|err| err.error_len().is_some())
-    {
+    } else if should_probe_file_encoding(&input[..input_len], autodetect) {
         let descriptor = probe_file_encoding(&mut file, true, u64::MAX, None)
             .await
             .map_err(|err| text_read_error(&path, err))?;
@@ -143,6 +143,12 @@ pub async fn open_file_read(
         selection: ReadSelection::new(req.offset, req.limit, req.max_bytes),
         summary: None,
     })
+}
+
+fn should_probe_file_encoding(bytes: &[u8], allow_autodetect: bool) -> bool {
+    allow_autodetect
+        && (std::str::from_utf8(bytes).is_err_and(|err| err.error_len().is_some())
+            || crate::text_file::may_be_iso2022_jp(bytes))
 }
 
 impl FileReadStream {
@@ -787,7 +793,17 @@ fn write_error(path: &Path, err: std::io::Error) -> FileError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadSelection, count_lines};
+    use super::{ReadSelection, count_lines, should_probe_file_encoding};
+
+    #[test]
+    fn read_probe_considers_ascii_compatible_iso2022_jp_signatures() {
+        let bytes = encoding_rs::ISO_2022_JP.encode("日本語\n").0.into_owned();
+        assert!(std::str::from_utf8(&bytes).is_ok());
+        assert!(should_probe_file_encoding(&bytes, true));
+        assert!(should_probe_file_encoding(b"ASCII prefix\x1b", true));
+        assert!(!should_probe_file_encoding(&bytes, false));
+        assert!(!should_probe_file_encoding(b"ordinary utf8 text", true));
+    }
 
     #[tokio::test]
     async fn truncated_legacy_character_maps_to_file_decode_failed() {

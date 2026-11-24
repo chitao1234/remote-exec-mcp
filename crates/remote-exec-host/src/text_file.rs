@@ -434,6 +434,10 @@ pub(crate) async fn probe_file_encoding(
     let mut detector = allow_autodetect.then(|| EncodingDetector::new(Iso2022JpDetection::Allow));
     let mut prefix = Vec::with_capacity(1024);
     let mut iso2022_jp_probe = Iso2022JpProbe::default();
+    let mut iso2022_jp_validator: Option<Iso2022JpValidator> = None;
+    let mut iso2022_jp_prefix_possible = allow_autodetect;
+    let mut iso2022_jp_prefix_characters = 0;
+    let mut iso2022_jp_prefix_controls = 0;
     let mut total = 0u64;
     loop {
         check_probe_cancel(cancel)?;
@@ -457,6 +461,35 @@ pub(crate) async fn probe_file_encoding(
                 .take(1024_usize.saturating_sub(prefix.len())),
         );
         iso2022_jp_probe.feed(&input[..count]);
+        if let Some(validator) = &mut iso2022_jp_validator {
+            if !validator.feed(&input[..count], count == 0) {
+                iso2022_jp_validator = None;
+            }
+        } else if iso2022_jp_prefix_possible {
+            if let Some(escape_at) = input[..count].iter().position(|&byte| byte == 0x1b) {
+                let ascii_prefix = &input[..escape_at];
+                if record_iso2022_jp_ascii_prefix(
+                    ascii_prefix,
+                    &mut iso2022_jp_prefix_characters,
+                    &mut iso2022_jp_prefix_controls,
+                ) {
+                    let mut validator = Iso2022JpValidator::new(
+                        iso2022_jp_prefix_characters,
+                        iso2022_jp_prefix_controls,
+                    );
+                    if validator.feed(&input[escape_at..count], count == 0) {
+                        iso2022_jp_validator = Some(validator);
+                    }
+                }
+                iso2022_jp_prefix_possible = false;
+            } else if !record_iso2022_jp_ascii_prefix(
+                &input[..count],
+                &mut iso2022_jp_prefix_characters,
+                &mut iso2022_jp_prefix_controls,
+            ) {
+                iso2022_jp_prefix_possible = false;
+            }
+        }
         if let Some(detector) = &mut detector {
             detector.feed(&input[..count], count == 0);
         }
@@ -484,15 +517,16 @@ pub(crate) async fn probe_file_encoding(
         }
     }
     let has_utf8_bom = prefix.starts_with(&[0xef, 0xbb, 0xbf]);
-    if allow_autodetect && !has_utf8_bom && iso2022_jp_probe.has_jis_escape {
-        let validation = validate_detected_stream(file, ISO_2022_JP, 0, max_bytes, cancel).await;
-        if validation.is_ok() {
-            file.rewind().await.map_err(TextFileError::Io)?;
-            return Ok(TextEncoding::Detected {
-                encoding: ISO_2022_JP,
-                bom: Vec::new(),
-            });
-        }
+    if allow_autodetect
+        && !has_utf8_bom
+        && iso2022_jp_probe.has_jis_escape
+        && iso2022_jp_validator.is_some()
+    {
+        file.rewind().await.map_err(TextFileError::Io)?;
+        return Ok(TextEncoding::Detected {
+            encoding: ISO_2022_JP,
+            bom: Vec::new(),
+        });
     }
     if valid_utf8 {
         file.rewind().await.map_err(TextFileError::Io)?;
@@ -519,6 +553,105 @@ pub(crate) async fn probe_file_encoding(
         encoding,
         bom: prefix[..bom_len].to_vec(),
     })
+}
+
+/// Validates an ISO-2022-JP candidate alongside the UTF-8/detector pass. The
+/// candidate decoder and encoder retain their state across input chunks, so a
+/// successful candidate needs no separate file validation pass.
+struct Iso2022JpValidator {
+    decoder: encoding_rs::Decoder,
+    encoder: encoding_rs::Encoder,
+    originals: VecDeque<u8>,
+    decoded: Box<[u8]>,
+    encoded: Box<[u8]>,
+    characters: u64,
+    controls: u64,
+}
+
+impl Iso2022JpValidator {
+    fn new(characters: u64, controls: u64) -> Self {
+        Self {
+            decoder: ISO_2022_JP.new_decoder_without_bom_handling(),
+            encoder: ISO_2022_JP.new_encoder(),
+            originals: VecDeque::with_capacity(64 * 1024),
+            decoded: vec![0; 32 * 1024].into_boxed_slice(),
+            encoded: vec![0; 64 * 1024].into_boxed_slice(),
+            characters,
+            controls,
+        }
+    }
+
+    fn feed(&mut self, input: &[u8], final_input: bool) -> bool {
+        if self.originals.len() > 32 * 1024 {
+            return false;
+        }
+        self.originals.extend(input);
+        let mut consumed = 0;
+        loop {
+            let (result, read, written) = self.decoder.decode_to_utf8_without_replacement(
+                &input[consumed..],
+                &mut self.decoded,
+                final_input,
+            );
+            consumed += read;
+            if matches!(result, DecoderResult::Malformed(_, _)) {
+                return false;
+            }
+            let text = std::str::from_utf8(&self.decoded[..written]).expect("decoder emits UTF-8");
+            for ch in text.chars() {
+                if ch == '\0' {
+                    return false;
+                }
+                self.characters += 1;
+                self.controls +=
+                    u64::from(ch.is_control() && !matches!(ch, '\n' | '\r' | '\t' | '\u{000c}'));
+            }
+
+            let last = final_input && result == DecoderResult::InputEmpty;
+            let mut encoded_at = 0;
+            loop {
+                let (result, read, written) = self.encoder.encode_from_utf8_without_replacement(
+                    &text[encoded_at..],
+                    &mut self.encoded,
+                    last,
+                );
+                encoded_at += read;
+                if compare_encoded(&mut self.originals, &self.encoded[..written]).is_err() {
+                    return false;
+                }
+                match result {
+                    EncoderResult::InputEmpty => break,
+                    EncoderResult::OutputFull => {}
+                    EncoderResult::Unmappable(_) => return false,
+                }
+            }
+
+            if result == DecoderResult::InputEmpty {
+                break;
+            }
+        }
+
+        if final_input {
+            self.originals.is_empty()
+                && (self.controls == 0
+                    || self.controls.saturating_mul(20) <= self.characters.max(1))
+        } else {
+            true
+        }
+    }
+}
+
+fn record_iso2022_jp_ascii_prefix(bytes: &[u8], characters: &mut u64, controls: &mut u64) -> bool {
+    for &byte in bytes {
+        if byte >= 0x80 || byte == 0 {
+            return false;
+        }
+        *characters += 1;
+        *controls += u64::from(
+            char::from(byte).is_control() && !matches!(byte, b'\n' | b'\r' | b'\t' | 0x0c),
+        );
+    }
+    true
 }
 
 async fn validate_detected_stream(
@@ -709,6 +842,10 @@ fn has_iso2022_jp_jis_escape(bytes: &[u8]) -> bool {
     bytes.windows(3).any(|sequence| {
         sequence[0] == 0x1b && sequence[1] == b'$' && matches!(sequence[2], b'@' | b'B')
     })
+}
+
+pub(crate) fn may_be_iso2022_jp(bytes: &[u8]) -> bool {
+    bytes.contains(&0x1b)
 }
 
 #[derive(Default)]
