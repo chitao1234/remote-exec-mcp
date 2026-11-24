@@ -7,11 +7,13 @@ Build the NT 3.1 set with the selected 32-bit toolchain:
 
 ```sh
 make -j4 probes-windows-nt31 TLS=off \
-  WINDOWS_CROSS_CXX_X86=/opt/486-gcc-15.2.0-win32/bin/i686-w64-mingw32-g++ \
-  BUILD_DIR=build-nt31-486
+  BUILD_DIR=build-nt31-probes
 ```
 
-Copy the short-named executables from `build-nt31-486/probes/nt31-ws1/` to the
+This uses `i686-w64-mingw32-g++` from `PATH`. For a compiler outside `PATH`,
+set `WINDOWS_CROSS_CXX_X86=/path/to/i686-w64-mingw32-g++`.
+
+Copy the short-named executables from `build-nt31-probes/probes/nt31-ws1/` to the
 target. They do not need a running daemon or broker.
 
 - `nt31mem.exe` reports the system memory totals returned by
