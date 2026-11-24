@@ -336,13 +336,13 @@ WINDOWS_TEST_BUNDLE_DIR ?= $(if $(TEST_BUNDLE_DIR),$(TEST_BUNDLE_DIR),$(if $(BUN
 WINDOWS_TEST_BUNDLE_RUNNER := $(WINDOWS_TEST_BUNDLE_DIR)/$(if $(BUNDLE83),$(BUNDLE83_RUNNER).exe,run-tests.exe)
 WINDOWS_TEST_BUNDLE_MANIFEST := $(WINDOWS_TEST_BUNDLE_DIR)/tests.txt
 WINDOWS_EXEC_PROBE_DIR := $(BUILD_DIR)/probes/$(WINDOWS_VARIANT_AXIS_TAG)
-WINDOWS_API_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31api.exe
-WINDOWS_BACKEND_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31exec.exe
-WINDOWS_PROBE_HELPER := $(MAKEFILE_DIR)tests/probes/winprobe.h
-WINDOWS_BACKEND_PROBE_OBJS := $(filter-out $(WINDOWS_VARIANT_PROD_OBJ_DIR)/src/main.o,$(WINDOWS_VARIANT_OBJS)) $(WINDOWS_VARIANT_PROD_OBJ_DIR)/tests/probes/nt31exec.o
+WINDOWS_MEMORY_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31mem.exe
+WINDOWS_CONTEXT_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31ctx.exe
+WINDOWS_ENCODING_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31enc.exe
+WINDOWS_SOCKET_SEND_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/sockperf.exe
 DEP_FILES += $(WINDOWS_VARIANT_OBJS:.o=.d)
 DEP_FILES += $(WINDOWS_VARIANT_APPLY_PATCH_OBJS:.o=.d)
-DEP_FILES += $(WINDOWS_VARIANT_PROD_OBJ_DIR)/tests/probes/nt31exec.d
+WINDOWS_DIAGNOSTIC_PROBES := $(WINDOWS_MEMORY_PROBE) $(WINDOWS_CONTEXT_PROBE) $(WINDOWS_ENCODING_PROBE) $(WINDOWS_SOCKET_SEND_PROBE)
 
 define run_windows_variant_tests
 $(foreach test,$(WINDOWS_VARIANT_TEST_CASES),$(WINDOWS_TEST_ENV) $(call windows_test_case_bin,$(test)) $(WINDOWS_TEST_CASE_$(test)_ARGS)
@@ -377,24 +377,24 @@ $(WINDOWS_TEST_BUNDLE_RUNNER): $(WINDOWS_TEST_BUNDLE_RUNNER_SRC) $(WINDOWS_TEST_
 	mkdir -p $(dir $@)
 	$(WINDOWS_CXX) $(WINDOWS_VARIANT_TEST_CPPFLAGS) $(WINDOWS_TEST_CXXFLAGS) $(WINDOWS_LDFLAGS) -o $@ $<
 
-$(WINDOWS_API_PROBE).link-config: $(LINK_CONFIG_SCRIPT) force-windows-link-config
-	sh $< $@ $(call link_config_quote,$(WINDOWS_API_PROBE)) $(call link_config_quote,$(WINDOWS_CXX)) $(call link_config_quote,$(WINDOWS_VARIANT_PROD_CPPFLAGS)) $(call link_config_quote,$(WINDOWS_PROD_CXXFLAGS)) $(call link_config_quote,$(WINDOWS_LDFLAGS))
+define define_windows_standalone_probe
+$1.link-config: $(LINK_CONFIG_SCRIPT) force-windows-link-config
+	sh $$< $$@ $$(call link_config_quote,$1) $$(call link_config_quote,$$(WINDOWS_CXX)) $$(call link_config_quote,$$(WINDOWS_PROD_CXXFLAGS)) $$(call link_config_quote,$$(WINDOWS_LDFLAGS)) $$(call link_config_quote,$$(WINDOWS_VARIANT_LDLIBS)) $$(call link_config_quote,$2)
 
-$(WINDOWS_API_PROBE): $(MAKEFILE_DIR)tests/probes/nt31api.cpp $(WINDOWS_PROBE_HELPER) $(WINDOWS_API_PROBE).link-config
-	mkdir -p $(dir $@)
-	$(WINDOWS_CXX) $(WINDOWS_VARIANT_PROD_CPPFLAGS) $(WINDOWS_PROD_CXXFLAGS) $(WINDOWS_LDFLAGS) -o $@ $<
+$1: $2 $1.link-config
+	mkdir -p $$(dir $$@)
+	$$(WINDOWS_CXX) $$(WINDOWS_PROD_CXXFLAGS) $$(WINDOWS_LDFLAGS) -o $$@ $2 $$(WINDOWS_VARIANT_LDLIBS)
+endef
 
-$(WINDOWS_BACKEND_PROBE).link-config: $(LINK_CONFIG_SCRIPT) force-windows-link-config
-	sh $< $@ $(call link_config_quote,$(WINDOWS_BACKEND_PROBE)) $(call link_config_quote,$(WINDOWS_CXX)) $(call link_config_quote,$(WINDOWS_PROD_CXXFLAGS)) $(call link_config_quote,$(WINDOWS_LDFLAGS)) $(call link_config_quote,$(WINDOWS_VARIANT_LDLIBS)) $(call link_config_quote,$(WINDOWS_BACKEND_PROBE_OBJS))
+$(eval $(call define_windows_standalone_probe,$(WINDOWS_MEMORY_PROBE),$(MAKEFILE_DIR)tests/probes/nt31mem.cpp))
+$(eval $(call define_windows_standalone_probe,$(WINDOWS_CONTEXT_PROBE),$(MAKEFILE_DIR)tests/probes/nt31ctx.cpp))
+$(eval $(call define_windows_standalone_probe,$(WINDOWS_ENCODING_PROBE),$(MAKEFILE_DIR)tests/probes/nt31encoding.cpp))
+$(eval $(call define_windows_standalone_probe,$(WINDOWS_SOCKET_SEND_PROBE),$(MAKEFILE_DIR)tests/probes/socket_send_probe.cpp))
 
-$(WINDOWS_BACKEND_PROBE): $(WINDOWS_BACKEND_PROBE_OBJS) $(WINDOWS_BACKEND_PROBE).link-config
-	mkdir -p $(dir $@)
-	$(WINDOWS_CXX) $(WINDOWS_PROD_CXXFLAGS) $(WINDOWS_LDFLAGS) -o $@ $(WINDOWS_BACKEND_PROBE_OBJS) $(WINDOWS_VARIANT_LDLIBS)
+diagnostic-probes-windows: $(WINDOWS_DIAGNOSTIC_PROBES)
+	@echo "Windows diagnostic probes: $(WINDOWS_DIAGNOSTIC_PROBES)"
 
-exec-probes-windows: $(WINDOWS_API_PROBE) $(WINDOWS_BACKEND_PROBE)
-	@echo "Exec probes: $(WINDOWS_EXEC_PROBE_DIR)/nt31api.exe $(WINDOWS_EXEC_PROBE_DIR)/nt31exec.exe"
-
-.PHONY: exec-probes-windows probes-windows-nt31
+.PHONY: diagnostic-probes-windows probes-windows-nt31
 
 $(WINPTY_VERSION_HEADER): $(WINPTY_VENDOR_DIR)/VERSION.txt
 	mkdir -p $(dir $@)
@@ -500,7 +500,7 @@ WINDOWS_XP_ANSI_ALIAS_NAMES := xp-ansi xp-ws2-ansi
 WINDOWS_9X_WS1_ANSI_ALIAS_NAMES := 9x-ws1-ansi
 WINDOWS_9X_WS2_ANSI_ALIAS_NAMES := 9x-ws2-ansi
 
-$(eval $(call define_windows_variant_alias,probes-windows-nt31,exec-probes-windows,$(WINDOWS_CROSS_TOOLCHAIN),$(WINDOWS_WINVER_NT3X),$(WINDOWS_WINSOCK1),$(WINDOWS_CHAR_API_UNICODE),$(WINDOWS_FAMILY_NT),$(WINDOWS_ARCH_X86),WINDOWS_WINPTY=off WINDOWS_VARIANT_LABEL=nt31))
+$(eval $(call define_windows_variant_alias,probes-windows-nt31,diagnostic-probes-windows,$(WINDOWS_CROSS_TOOLCHAIN),$(WINDOWS_WINVER_NT3X),$(WINDOWS_WINSOCK1),$(WINDOWS_CHAR_API_UNICODE),$(WINDOWS_FAMILY_NT),$(WINDOWS_ARCH_X86),WINDOWS_WINPTY=off WINDOWS_VARIANT_LABEL=nt31))
 
 $(eval $(call define_windows_variant_alias_bundle,$(WINDOWS_NT3X_WS1_ALIAS_NAMES),$(WINDOWS_CROSS_TOOLCHAIN),$(WINDOWS_WINVER_NT3X),$(WINDOWS_WINSOCK1),$(WINDOWS_CHAR_API_UNICODE),$(WINDOWS_FAMILY_NT),$(WINDOWS_ARCH_X86),WINDOWS_WINPTY=off WINDOWS_VARIANT_LABEL=nt3x))
 $(eval $(call define_windows_variant_alias_bundle,$(WINDOWS_NT31_WS1_ALIAS_NAMES),$(WINDOWS_CROSS_TOOLCHAIN),$(WINDOWS_WINVER_NT3X),$(WINDOWS_WINSOCK1),$(WINDOWS_CHAR_API_UNICODE),$(WINDOWS_FAMILY_NT),$(WINDOWS_ARCH_X86),WINDOWS_WINPTY=off WINDOWS_VARIANT_LABEL=nt31))
