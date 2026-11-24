@@ -472,16 +472,19 @@ void test_response_source_cleanup_remains_worker_owned_when_pool_is_full() {
         on_loop(fixture.loop, [&]() { source.reset(); });
         TEST_ASSERT(done.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
     }
-    TEST_ASSERT(done.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        done.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     TEST_ASSERT(done.get() != fixture.owner.get_id());
 }
 
 void run_streamed_response_tests() {
-    streamed_response_tests::test_image_path_errors_over_mux();
-    test_twenty_mib_image_streams_through_a_smaller_connection_budget();
-    test_backpressured_image_cancel_and_disconnect_release_the_file();
-    test_image_response_uses_small_independent_fragments_and_waits_for_drain();
-    test_image_response_truncation_returns_error_without_publishing_success();
-    test_streamed_image_timeout_is_an_error_and_known_success_survives_backpressure();
-    test_response_source_cleanup_remains_worker_owned_when_pool_is_full();
+    TEST_RUN(streamed_response_tests::test_image_path_errors_over_mux());
+    TEST_RUN(test_twenty_mib_image_streams_through_a_smaller_connection_budget());
+    TEST_RUN(test_backpressured_image_cancel_and_disconnect_release_the_file());
+    TEST_RUN(test_image_response_uses_small_independent_fragments_and_waits_for_drain());
+    TEST_RUN(test_image_response_truncation_returns_error_without_publishing_success());
+    TEST_RUN(test_streamed_image_timeout_is_an_error_and_known_success_survives_backpressure());
+    TEST_RUN(test_response_source_cleanup_remains_worker_owned_when_pool_is_full());
 }

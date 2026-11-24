@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <deque>
 #include <fstream>
 #include <future>
@@ -83,6 +84,49 @@ std::string bytes_string(const std::vector<std::uint8_t>& value) {
     return std::string(value.begin(), value.end());
 }
 
+const char* event_type_name(EventType type) {
+    switch (type) {
+    case EventType::StreamOpened:
+        return "StreamOpened";
+    case EventType::StreamData:
+        return "StreamData";
+    case EventType::StreamClosed:
+        return "StreamClosed";
+    case EventType::StreamReset:
+        return "StreamReset";
+    case EventType::StreamWritable:
+        return "StreamWritable";
+    case EventType::Ping:
+        return "Ping";
+    case EventType::PingAck:
+        return "PingAck";
+    case EventType::ConnectionClosed:
+        return "ConnectionClosed";
+    case EventType::Error:
+        return "Error";
+    }
+    return "Unknown";
+}
+
+void report_wait_event_failure(
+    EventType type,
+    std::uint32_t stream_id,
+    unsigned long timeout_ms,
+    const char* reason
+) {
+    if (timeout_ms < 1000UL)
+        return;
+    std::fprintf(
+        stderr,
+        "wait_event failed: event=%s stream_id=%u timeout_ms=%lu reason=%s\n",
+        event_type_name(type),
+        static_cast<unsigned>(stream_id),
+        timeout_ms,
+        reason
+    );
+    std::fflush(stderr);
+}
+
 void write_all(SOCKET fd, const std::vector<std::uint8_t>& bytes) {
     std::size_t offset = 0U;
     while (offset < bytes.size()) {
@@ -117,7 +161,8 @@ bool wait_event(
     unsigned long timeout_ms,
     Event* result
 ) {
-    const std::uint64_t deadline = platform::monotonic_ms() + timeout_ms;
+    const auto effective_timeout_ms = test_assert::timeout_ms(timeout_ms);
+    const std::uint64_t deadline = platform::monotonic_ms() + effective_timeout_ms;
     for (;;) {
         for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();
              ++it) {
@@ -136,26 +181,26 @@ bool wait_event(
         }
         const std::uint64_t now = platform::monotonic_ms();
         if (now >= deadline) {
+            report_wait_event_failure(type, stream_id, effective_timeout_ms, "timed out");
             return false;
         }
         const unsigned long remaining = static_cast<unsigned long>(deadline - now);
         const unsigned long slice = remaining < 50UL ? remaining : 50UL;
         const int ready = wait_socket_readable(fd, slice);
-        if (ready < 0) {
+        if (ready < 0)
             return false;
-        }
         if (ready == 0) {
             continue;
         }
         char buffer[4096];
         const int received = recv_bounded(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
-        if (received <= 0) {
+        if (received <= 0)
             return false;
-        }
         client.on_input(
             reinterpret_cast<const std::uint8_t*>(buffer),
             static_cast<std::size_t>(received)
         );
+        pump(client, fd);
     }
 }
 
@@ -208,7 +253,10 @@ public:
                 entered->set_value();
                 release.wait();
             }));
-            TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            TEST_ASSERT(
+                ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+                == std::future_status::ready
+            );
         }
     }
     ~PoolGate() { release(); }
@@ -225,22 +273,40 @@ private:
     bool open_;
 };
 
-void on_loop(EventLoop& loop, const std::function<void()>& action) {
+void on_loop_at(
+    EventLoop& loop,
+    const std::function<void()>& action,
+    const char* caller_file,
+    int caller_line
+) {
     const auto done = std::make_shared<std::promise<void>>();
     auto ready = done->get_future();
     loop.post([action, done]() {
         action();
         done->set_value();
     });
-    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto timeout_ms = test_assert::timeout_ms(3000UL);
+    if (ready.wait_for(std::chrono::milliseconds(timeout_ms)) != std::future_status::ready) {
+        TEST_FAIL_MESSAGE(
+            std::string("event-loop handoff from ") + caller_file + ":"
+            + std::to_string(caller_line) + " timed out after " + std::to_string(timeout_ms)
+            + " ms; set REMOTE_EXEC_CPP_TEST_TIMEOUT_MS "
+              "to increase ordinary test timeouts"
+        );
+    }
 }
+
+#define on_loop(loop, ...) on_loop_at((loop), (__VA_ARGS__), __FILE__, __LINE__)
 
 void drain_pool_work(BlockingPool& pool, EventLoop& loop) {
     const auto done = std::make_shared<std::promise<void>>();
     auto ready = done->get_future();
     // Fence already-admitted work without racing the ordinary queue capacity.
     TEST_ASSERT(pool.post_cleanup([done]() { done->set_value(); }));
-    TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     on_loop(loop, []() {});
 }
 
@@ -410,7 +476,8 @@ bool read_buffered(
     MessageKind* kind,
     std::vector<std::uint8_t>* body
 ) {
-    const auto deadline = platform::monotonic_ms() + 3000U;
+    const auto timeout_ms = test_assert::timeout_ms(3000UL);
+    const auto deadline = platform::monotonic_ms() + timeout_ms;
     for (;;) {
         for (std::deque<Event>::iterator it = pending_events.begin(); it != pending_events.end();) {
             if (it->type == EventType::StreamData && it->stream_id == stream_id) {
@@ -434,9 +501,21 @@ bool read_buffered(
             return true;
         }
         if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
+            report_wait_event_failure(
+                EventType::StreamData,
+                stream_id,
+                timeout_ms,
+                "invalid envelope"
+            );
             return false;
         }
         if (platform::monotonic_ms() >= deadline) {
+            report_wait_event_failure(
+                EventType::StreamData,
+                stream_id,
+                timeout_ms,
+                "timed out reading envelope"
+            );
             return false;
         }
         for (const auto& event : pending_events) {
@@ -451,13 +530,13 @@ bool read_buffered(
             char buffer[4096];
             const int received =
                 recv_bounded(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
-            if (received <= 0) {
+            if (received <= 0)
                 return false;
-            }
             client.on_input(
                 reinterpret_cast<const std::uint8_t*>(buffer),
                 static_cast<std::size_t>(received)
             );
+            pump(client, fd);
         }
         std::vector<Event> events = client.take_events();
         for (std::size_t i = 0U; i < events.size(); ++i) {
@@ -753,7 +832,8 @@ bool next_event(
     unsigned long timeout_ms,
     Event* result
 ) {
-    const std::uint64_t deadline = platform::monotonic_ms() + timeout_ms;
+    const auto effective_timeout_ms = test_assert::timeout_ms(timeout_ms);
+    const std::uint64_t deadline = platform::monotonic_ms() + effective_timeout_ms;
     for (;;) {
         for (std::deque<Event>::iterator it = pending->begin(); it != pending->end(); ++it) {
             if (it->type == type && (any_stream || it->stream_id == stream_id)) {
@@ -772,26 +852,26 @@ bool next_event(
         }
         const std::uint64_t now = platform::monotonic_ms();
         if (now >= deadline) {
+            report_wait_event_failure(type, stream_id, effective_timeout_ms, "timed out");
             return false;
         }
         const unsigned long remaining = static_cast<unsigned long>(deadline - now);
         const unsigned long slice = remaining < 50UL ? remaining : 50UL;
         const int ready = wait_socket_readable(fd, slice);
-        if (ready < 0) {
+        if (ready < 0)
             return false;
-        }
         if (ready == 0) {
             continue;
         }
         char buffer[8192];
         const int received = recv_bounded(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
-        if (received <= 0) {
+        if (received <= 0)
             return false;
-        }
         client.on_input(
             reinterpret_cast<const std::uint8_t*>(buffer),
             static_cast<std::size_t>(received)
         );
+        pump(client, fd);
     }
 }
 

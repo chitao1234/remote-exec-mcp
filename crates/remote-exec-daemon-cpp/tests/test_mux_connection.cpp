@@ -386,7 +386,7 @@ void test_tls_bidirectional_backpressure() {
     std::size_t sent[2] = {0U, 0U}, received[2] = {0U, 0U};
     std::size_t attempt[2] = {16U * 1024U, 16U * 1024U};
     const std::shared_ptr<Stream> sides[] = {client, server};
-    const auto deadline = platform::monotonic_ms() + 3000U;
+    const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     char buffer[16384];
     while ((received[0] < data.size() || received[1] < data.size())
            && platform::monotonic_ms() < deadline) {
@@ -411,7 +411,7 @@ void test_tls_bidirectional_backpressure() {
     const std::string suffix = "registration-tail";
     std::size_t emitted = 0U;
     std::string prefix;
-    const auto tail_deadline = platform::monotonic_ms() + 3000U;
+    const auto tail_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while ((emitted < suffix.size() || prefix.empty())
            && platform::monotonic_ms() < tail_deadline) {
         if (emitted < suffix.size()) {
@@ -500,10 +500,10 @@ void test_known_fatal_stops_business_dispatch_in_the_same_batch() {
         send_bounded(sockets[1], reinterpret_cast<const char*>(batch.data()), batch.size(), 0)
         == static_cast<int>(batch.size())
     );
-    const auto deadline = platform::monotonic_ms() + 3000U;
+    const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     bool closed = false;
     while (!closed && platform::monotonic_ms() < deadline) {
-        TEST_ASSERT(wait_socket_readable(sockets[1], 3000U) > 0);
+        TEST_ASSERT(wait_socket_readable(sockets[1], test_assert::timeout_ms(3000UL)) > 0);
         char ignored[4096];
         closed = recv_bounded(sockets[1], ignored, sizeof(ignored), 0) == 0;
     }
@@ -575,14 +575,22 @@ void test_consumed_source_chunks_release_real_storage() {
     write_all(sockets[1], credit);
     auto receive = [&](std::size_t target) {
         std::size_t bytes = 0U;
-        const auto deadline = platform::monotonic_ms() + 10000U;
-        while (bytes < target && platform::monotonic_ms() < deadline) {
-            const int ready = wait_socket_readable(sockets[1], 3000U);
+        const std::uint64_t started = platform::monotonic_ms();
+        const unsigned long timeout_ms = test_assert::timeout_ms(120000UL);
+        const auto deadline = started + timeout_ms;
+        while (bytes < target) {
+            const std::uint64_t now = platform::monotonic_ms();
+            if (now >= deadline)
+                break;
+            const auto remaining = static_cast<unsigned long>(deadline - now);
+            const int ready = wait_socket_readable(sockets[1], remaining);
             if (ready <= 0)
                 TEST_FAIL_MESSAGE(
                     "source storage receive readiness failed after " + std::to_string(bytes) + "/"
-                    + std::to_string(target)
-                    + " bytes: " + (ready == 0 ? "timed out" : socket_error_message("select"))
+                    + std::to_string(target) + " bytes after "
+                    + std::to_string(platform::monotonic_ms() - started) + "/"
+                    + std::to_string(timeout_ms)
+                    + " ms: " + (ready == 0 ? "timed out" : socket_error_message("select"))
                 );
             std::uint8_t buffer[65536];
             const auto read =
@@ -603,7 +611,9 @@ void test_consumed_source_chunks_release_real_storage() {
         if (bytes != target)
             TEST_FAIL_MESSAGE(
                 "source storage receive expected " + std::to_string(target) + " bytes, received "
-                + std::to_string(bytes)
+                + std::to_string(bytes) + " after "
+                + std::to_string(platform::monotonic_ms() - started) + "/"
+                + std::to_string(timeout_ms) + " ms"
             );
     };
     receive(16U * (length - 1U));
@@ -737,7 +747,10 @@ void test_driver_retry_budget_and_fair_pump() {
         marker->set_value();
     });
     std::thread budget_worker([&]() { budget_loop.run(); });
-    TEST_ASSERT(marker_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        marker_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     budget_worker.join();
     close_socket(sockets[1]);
 }
@@ -803,7 +816,10 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         const auto drained = std::make_shared<std::promise<void>>();
         auto ready = drained->get_future();
         TEST_ASSERT(pool.post([drained]() { drained->set_value(); }));
-        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         TEST_ASSERT(!test_fs::exists(root / "cancelled.txt"));
     }
     on_loop(loop, [&]() { config.request_timeout_ms = 50U; });
@@ -819,7 +835,10 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         const auto drained = std::make_shared<std::promise<void>>();
         auto ready = drained->get_future();
         TEST_ASSERT(pool.post([drained]() { drained->set_value(); }));
-        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         TEST_ASSERT(!test_fs::exists(root / "timeout.txt"));
     }
     on_loop(loop, [&]() { config.request_timeout_ms = 300000U; });
@@ -841,7 +860,10 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         const auto drained = std::make_shared<std::promise<void>>();
         auto ready = drained->get_future();
         TEST_ASSERT(pool.post([drained]() { drained->set_value(); }));
-        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         TEST_ASSERT(!test_fs::exists(root / "fenced.txt"));
     }
     remote_exec::wire::Activate stale_activation;
@@ -855,10 +877,10 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         MessageKind::Activate,
         remote_exec::wire::encode(stale_activation).dump()
     );
-    TEST_ASSERT(wait_socket_readable(stale_fd, 3000U) > 0);
+    TEST_ASSERT(wait_socket_readable(stale_fd, test_assert::timeout_ms(3000UL)) > 0);
     char discard[4096];
     bool closed = false;
-    const auto deadline = platform::monotonic_ms() + 3000U;
+    const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     TEST_ASSERT(socket_set_nonblocking(stale_fd, true));
     while (!closed && platform::monotonic_ms() < deadline) {
         const auto count = recv_bounded(stale_fd, discard, sizeof(discard), 0);
@@ -932,13 +954,13 @@ void test_reverse_activation_uses_alternative_after_registration_rejection() {
     std::thread owner([&]() { server.run(); });
     const auto prefix = remote_exec::mux::handshake_codec::with_preface({});
     const auto registration_peer = [&](SOCKET listener) {
-        TEST_ASSERT(wait_socket_readable(listener, 3000U) > 0);
+        TEST_ASSERT(wait_socket_readable(listener, test_assert::timeout_ms(3000UL)) > 0);
         UniqueSocket peer(accept_port_forward_peer(listener, nullptr, nullptr));
         TEST_ASSERT(peer.valid());
         const auto read_exact = [&](std::size_t size) {
             std::vector<std::uint8_t> bytes(size);
             for (std::size_t offset = 0U; offset < size;) {
-                TEST_ASSERT(wait_socket_readable(peer.get(), 3000U) > 0);
+                TEST_ASSERT(wait_socket_readable(peer.get(), test_assert::timeout_ms(3000UL)) > 0);
                 const auto count = recv_bounded(
                     peer.get(),
                     reinterpret_cast<char*>(bytes.data() + offset),
@@ -994,7 +1016,7 @@ void test_reverse_activation_uses_alternative_after_registration_rejection() {
     const auto awaiting_ack = registration_peer(primary.get());
     server.request_stop();
     owner.join();
-    TEST_ASSERT(wait_socket_readable(awaiting_ack.get(), 3000U) > 0);
+    TEST_ASSERT(wait_socket_readable(awaiting_ack.get(), test_assert::timeout_ms(3000UL)) > 0);
     char byte;
     TEST_ASSERT(recv_bounded(awaiting_ack.get(), &byte, 1U, 0) == 0);
 }
@@ -1293,7 +1315,7 @@ void test_handshake_control_and_metadata() {
         return stream;
     };
     auto accept_tcp = [&]() {
-        TEST_ASSERT(wait_socket_readable(destination.get(), 3000U) > 0);
+        TEST_ASSERT(wait_socket_readable(destination.get(), test_assert::timeout_ms(3000UL)) > 0);
         const SOCKET peer = accept_socket(destination.get(), nullptr, nullptr);
         TEST_ASSERT(peer != INVALID_SOCKET);
         return UniqueSocket(peer);
@@ -1337,7 +1359,7 @@ void test_handshake_control_and_metadata() {
     platform::sleep_ms(10UL);
     TEST_ASSERT(client.finish_stream(half_closed));
     pump(client, client_fd);
-    TEST_ASSERT(wait_socket_readable(first_peer.get(), 3000U) > 0);
+    TEST_ASSERT(wait_socket_readable(first_peer.get(), test_assert::timeout_ms(3000UL)) > 0);
     char tcp_byte;
     TEST_ASSERT(::recv(first_peer.get(), &tcp_byte, 1U, 0) == 0);
     TEST_ASSERT(client.reset_stream(half_closed));
@@ -1354,7 +1376,7 @@ void test_handshake_control_and_metadata() {
     TEST_ASSERT(
         wait_event(client, client_fd, EventType::StreamReset, active_tcp, 3000U, &stopped_tcp)
     );
-    TEST_ASSERT(wait_socket_readable(second_peer.get(), 3000U) > 0);
+    TEST_ASSERT(wait_socket_readable(second_peer.get(), test_assert::timeout_ms(3000UL)) > 0);
     TEST_ASSERT(::recv(second_peer.get(), &tcp_byte, 1U, 0) == 0);
 
     // A queued connect stays owned after removal. Its late socket must be
@@ -1377,7 +1399,7 @@ void test_handshake_control_and_metadata() {
             wait_event(client, client_fd, EventType::StreamReset, queued, 3000U, &stopped_tcp)
         );
         auto late_peer = accept_tcp();
-        TEST_ASSERT(wait_socket_readable(late_peer.get(), 3000U) > 0);
+        TEST_ASSERT(wait_socket_readable(late_peer.get(), test_assert::timeout_ms(3000UL)) > 0);
         TEST_ASSERT(::recv(late_peer.get(), &tcp_byte, 1U, 0) == 0);
     }
     register_tcp();
@@ -1479,7 +1501,7 @@ void test_handshake_control_and_metadata() {
 
         gate.release();
         drain_pool_work(pool, loop);
-        TEST_ASSERT(wait_socket_readable(udp_socket, 3000U) > 0);
+        TEST_ASSERT(wait_socket_readable(udp_socket, test_assert::timeout_ms(3000UL)) > 0);
         char received[256];
         sockaddr_storage sender = {};
         socklen_t sender_size = sizeof(sender);
@@ -1543,7 +1565,7 @@ void test_handshake_control_and_metadata() {
     const auto empty_datagram = request_frame(MessageKind::RawData, "");
     TEST_ASSERT(client.write_stream(valid_udp, empty_datagram.data(), empty_datagram.size()));
     pump(client, client_fd);
-    TEST_ASSERT(wait_socket_readable(udp_socket, 3000U) > 0);
+    TEST_ASSERT(wait_socket_readable(udp_socket, test_assert::timeout_ms(3000UL)) > 0);
     char datagram_byte;
     sockaddr_storage datagram_peer;
     socklen_t datagram_peer_len = sizeof(datagram_peer);
@@ -1574,7 +1596,7 @@ void test_handshake_control_and_metadata() {
     const auto next_datagram = request_frame(MessageKind::RawData, "z");
     TEST_ASSERT(client.write_stream(valid_udp, next_datagram.data(), next_datagram.size()));
     pump(client, client_fd);
-    TEST_ASSERT(wait_socket_readable(udp_socket, 3000U) > 0);
+    TEST_ASSERT(wait_socket_readable(udp_socket, test_assert::timeout_ms(3000UL)) > 0);
     datagram_peer_len = sizeof(datagram_peer);
     TEST_ASSERT(
         recv_port_forward_datagram(
@@ -2460,7 +2482,10 @@ void test_transfer_roundtrip_over_mux() {
         const auto done = std::make_shared<std::promise<void>>();
         auto ready = done->get_future();
         TEST_ASSERT(pool.post([done]() { done->set_value(); }));
-        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         on_loop(loop, []() {});
     };
     remote_exec::wire::ImportOpen request = import_open;
@@ -2842,7 +2867,7 @@ void test_exec_rpc_over_mux() {
             TEST_ASSERT(client.reset_stream(starting));
         pump(client, client_fd);
         native_ping(client, client_fd, static_cast<std::uint32_t>(100U + cut));
-        const auto deadline = platform::monotonic_ms() + 3000U;
+        const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
         while (exec.find_output(response.daemon_session_id) && platform::monotonic_ms() < deadline)
             platform::sleep_ms(1UL);
         TEST_ASSERT(!exec.find_output(response.daemon_session_id));
@@ -2919,7 +2944,7 @@ void test_exec_rpc_over_mux() {
         TEST_ASSERT(read_one(client, client_fd, starting, &kind, &body));
         TEST_ASSERT(kind == MessageKind::Error);
         TEST_ASSERT(test_wire_fixture::json(kind, body)["code"] == "request_timeout");
-        const auto deadline = platform::monotonic_ms() + 3000U;
+        const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
         while (exec.find_output(response.daemon_session_id) && platform::monotonic_ms() < deadline)
             platform::sleep_ms(1UL);
         TEST_ASSERT(!exec.find_output(response.daemon_session_id));
@@ -2948,9 +2973,12 @@ void test_exec_rpc_over_mux() {
         const auto worker_done = std::make_shared<std::promise<void>>();
         auto ready = worker_done->get_future();
         TEST_ASSERT(pool.post([worker_done]() { worker_done->set_value(); }));
-        TEST_ASSERT(ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         bool empty = false;
-        const auto deadline = platform::monotonic_ms() + 3000U;
+        const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
         do {
             empty = test_fs::files_with_extension(test_fs::path(config.exec_replay.dir), ".bin")
                         .empty();
@@ -2967,7 +2995,7 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(quick.daemon_instance_id == metadata.daemon_instance_id);
     const auto quick_replay = exec.find_output(quick.daemon_session_id);
     TEST_ASSERT(quick_replay);
-    const std::uint64_t quick_deadline = platform::monotonic_ms() + 3000U;
+    const std::uint64_t quick_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while (!quick_replay->terminal() && platform::monotonic_ms() < quick_deadline) {
         platform::sleep_ms(1UL);
     }
@@ -2989,7 +3017,8 @@ void test_exec_rpc_over_mux() {
         exec_control(client, client_fd, MessageKind::ExecOpen, progress_request);
     const auto progress_output = exec.find_output(progress_session.daemon_session_id);
     TEST_ASSERT(progress_output);
-    const std::uint64_t output_deadline = platform::monotonic_ms() + 3000U;
+    const std::uint64_t output_deadline =
+        platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while (progress_output->total_bytes() != progress_text.size()
            && platform::monotonic_ms() < output_deadline)
         platform::sleep_ms(1UL);
@@ -3037,7 +3066,7 @@ void test_exec_rpc_over_mux() {
         );
     };
     const auto wait_for_earliest = [&](std::uint64_t expected) {
-        const std::uint64_t deadline = platform::monotonic_ms() + 3000U;
+        const std::uint64_t deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
         while (progress_output->earliest_offset() < expected && platform::monotonic_ms() < deadline)
             platform::sleep_ms(1UL);
         TEST_ASSERT(progress_output->earliest_offset() == expected);
@@ -3076,7 +3105,10 @@ void test_exec_rpc_over_mux() {
             trim_barrier->set_value();
         }
     );
-    TEST_ASSERT(trim_attempted.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        trim_attempted.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     TEST_ASSERT(progress_output->earliest_offset() == 8192U);
 
     send_progress(10240U);
@@ -3219,7 +3251,8 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(background_output.exit_code == 0);
     TEST_ASSERT(background_output.output.find("mux-exec-done") != std::string::npos);
 
-    const std::uint64_t retirement_deadline = platform::monotonic_ms() + 3000UL;
+    const std::uint64_t retirement_deadline =
+        platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     bool retired = false;
     while (!retired && platform::monotonic_ms() < retirement_deadline) {
         std::uint32_t retired_stream = 0U;
@@ -3270,7 +3303,7 @@ void test_exec_rpc_over_mux() {
     // only after the shell is ready, rather than racing that startup setup.
     const auto tty_log = exec.find_output(tty.daemon_session_id);
     bool tty_ready = false;
-    const auto tty_deadline = platform::monotonic_ms() + 3000U;
+    const auto tty_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     do {
         tty_ready = tty_log->read(0U, 4096U).bytes.find("TTY-READY") != std::string::npos;
         if (!tty_ready)
@@ -3442,7 +3475,10 @@ void test_exec_rpc_over_mux() {
             damaged->set_value();
         }
     );
-    TEST_ASSERT(damaged_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        damaged_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     remote_exec::wire::ExecResume resume;
     resume.daemon_session_id = read_session.daemon_session_id;
     resume.from_offset = 0U;
@@ -4010,7 +4046,8 @@ void test_daemon_process_lifecycle(const char* test_program) {
     int child_status = 0;
     std::string endpoint;
     bool ready = false;
-    const std::uint64_t startup_deadline = platform::monotonic_ms() + 10000U;
+    const std::uint64_t startup_deadline =
+        platform::monotonic_ms() + test_assert::timeout_ms(10000UL);
     while (!ready && platform::monotonic_ms() < startup_deadline) {
         const pid_t waited = ::waitpid(daemon_pid, &child_status, WNOHANG);
         if (waited == daemon_pid) {
@@ -4203,8 +4240,14 @@ void test_forward_role_retirement_across_loops() {
             removed_ready.wait_for(std::chrono::milliseconds(20)) == std::future_status::timeout
         );
         blocked.release();
-        TEST_ASSERT(abandoned_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
-        TEST_ASSERT(removed_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            abandoned_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
+        TEST_ASSERT(
+            removed_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
     }
     // A fully attached listener moves as the same role/quota resource to the
     // new loop, retaining its exact ephemeral port after the old watcher ends.
@@ -4221,7 +4264,10 @@ void test_forward_role_retirement_across_loops() {
             }
         );
     });
-    TEST_ASSERT(bound_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        bound_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     const auto endpoint = bound_ready.get();
     // An unaffected listen role is registered again after only the opposite
     // endpoint reconnects. The broker now sends the bound port, not :0.
@@ -4238,7 +4284,10 @@ void test_forward_role_retirement_across_loops() {
             }
         );
     });
-    TEST_ASSERT(same_listener_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        same_listener_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     TEST_ASSERT(same_listener_ready.get() == endpoint);
     on_loop(first_loop, [&]() { attached->close(); });
     const auto rebound = std::make_shared<std::promise<std::string>>();
@@ -4252,14 +4301,20 @@ void test_forward_role_retirement_across_loops() {
             }
         );
     });
-    TEST_ASSERT(rebound_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        rebound_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     TEST_ASSERT(rebound_ready.get() == endpoint);
     const auto removed = std::make_shared<std::promise<void>>();
     auto removed_ready = removed->get_future();
     on_loop(first_loop, [&]() {
         first->remove_forward_async(request.forward_id, [removed]() { removed->set_value(); });
     });
-    TEST_ASSERT(removed_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        removed_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     UniqueSocket replacement(bind_port_forward_socket(endpoint, "tcp"));
     std::string error;
     TEST_ASSERT(ownership->reserve_forward("same-broker", &error));
@@ -4410,7 +4465,7 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     on_loop(loop, [&]() { silent_owner = service.observe("blackhole")->owner; });
     // Stop servicing the transport while it stays open: daemon probes must
     // produce a real close and only then begin the independent TTL.
-    const auto deadline = platform::monotonic_ms() + 3000U;
+    const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while (!silent_owner->expired.load() && platform::monotonic_ms() < deadline)
         platform::sleep_ms(2U);
     TEST_ASSERT(silent_owner->expired.load());
@@ -4527,7 +4582,10 @@ void test_exec_global_cap_reports_daemon_details() {
             owner,
             [promise](const ExecRpcOutcome& outcome) { promise->set_value(outcome); }
         );
-        TEST_ASSERT(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            future.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         const auto result = future.get();
         if (!result.has_error)
             TEST_ASSERT(exec.adopt_session(result.response.daemon_session_id, owner));
@@ -4541,14 +4599,20 @@ void test_exec_global_cap_reports_daemon_details() {
         write_exec_service(exec, request, owner, [promise](const ExecRpcOutcome& outcome) {
             promise->set_value(outcome);
         });
-        TEST_ASSERT(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            future.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         return future.get();
     };
     const auto control_result = [](const std::function<void(const ExecCallback&)>& submit) {
         const auto promise = std::make_shared<std::promise<ExecRpcOutcome>>();
         auto future = promise->get_future();
         submit([promise](const ExecRpcOutcome& result) { promise->set_value(result); });
-        TEST_ASSERT(future.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            future.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         return future.get();
     };
     {
@@ -4576,7 +4640,10 @@ void test_exec_global_cap_reports_daemon_details() {
         exec.abandon_async(provisional.response.daemon_session_id, [abandoned]() {
             abandoned->set_value();
         });
-        TEST_ASSERT(finished.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            finished.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         TEST_ASSERT(
             output->discarded() && !exec.find_output(provisional.response.daemon_session_id)
         );
@@ -4596,7 +4663,10 @@ void test_exec_global_cap_reports_daemon_details() {
         );
         on_loop(loop, [&]() { lease->valid.store(false); });
         blocked.release();
-        TEST_ASSERT(outcome.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        TEST_ASSERT(
+            outcome.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+            == std::future_status::ready
+        );
         const auto result = outcome.get();
         TEST_ASSERT(result.has_error && result.error.code == "unavailable");
         TEST_ASSERT(!test_fs::exists(root / "replaced-pool-job-started"));
@@ -4690,7 +4760,10 @@ void test_exec_global_cap_reports_daemon_details() {
             lease->valid.store(false);
         });
         for (auto& outcome : outcomes) {
-            TEST_ASSERT(outcome.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+            TEST_ASSERT(
+                outcome.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+                == std::future_status::ready
+            );
             const auto result = outcome.get();
             TEST_ASSERT(result.has_error && result.error.code == "unavailable");
         }
@@ -4713,12 +4786,15 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto evicted = std::make_shared<std::promise<void>>();
     auto evicted_ready = evicted->get_future();
     exec.evict_owner_async(owner_a, [evicted]() { evicted->set_value(); });
-    TEST_ASSERT(evicted_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        evicted_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     TEST_ASSERT(!exec.find_output(replacement.response.daemon_session_id));
     const auto recovered = start("true", owner_b);
     TEST_ASSERT(!recovered.has_error);
     const auto completed_replay = exec.find_output(recovered.response.daemon_session_id);
-    const auto completed_deadline = platform::monotonic_ms() + 3000U;
+    const auto completed_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while (!completed_replay->terminal() && platform::monotonic_ms() < completed_deadline)
         platform::sleep_ms(1UL);
     TEST_ASSERT(completed_replay->terminal());
@@ -4732,7 +4808,7 @@ void test_exec_global_cap_reports_daemon_details() {
         true
     );
     TEST_ASSERT(!tty.has_error);
-    const auto ready_deadline = platform::monotonic_ms() + 3000U;
+    const auto ready_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while (!test_fs::exists(ready_file) && platform::monotonic_ms() < ready_deadline)
         platform::sleep_ms(1UL);
     TEST_ASSERT(test_fs::exists(ready_file));
@@ -4791,7 +4867,10 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto ttl_done = std::make_shared<std::promise<void>>();
     auto ttl_ready = ttl_done->get_future();
     exec.evict_owner_async(old_owner, [ttl_done]() { ttl_done->set_value(); });
-    TEST_ASSERT(ttl_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        ttl_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     TEST_ASSERT(!exec.find_output(tty.response.daemon_session_id));
     const auto new_owner = std::make_shared<MuxBrokerOwner>("owner-b");
     const auto cleanup_source = start("true", new_owner);
@@ -4799,7 +4878,7 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto replaced_touch = touch(cleanup_source.response.daemon_session_id, old_owner);
     TEST_ASSERT(replaced_touch.has_error && replaced_touch.error.code == "unavailable");
     const auto cleanup_replay = exec.find_output(cleanup_source.response.daemon_session_id);
-    const auto cleanup_deadline = platform::monotonic_ms() + 3000U;
+    const auto cleanup_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while (!cleanup_replay->terminal() && platform::monotonic_ms() < cleanup_deadline)
         platform::sleep_ms(1UL);
     TEST_ASSERT(cleanup_replay->terminal());
@@ -4829,7 +4908,10 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto still_full = start("true", unrelated_owner);
     TEST_ASSERT(still_full.has_error && still_full.error.code == "exec_session_limit_exceeded");
     replay_fault.restore();
-    TEST_ASSERT(retirement_ready.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    TEST_ASSERT(
+        retirement_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))
+        == std::future_status::ready
+    );
     TEST_ASSERT(retirement_ready.get());
     TEST_ASSERT(!test_fs::exists(replay_path));
     TEST_ASSERT(!exec.find_output(cleanup_source.response.daemon_session_id));
@@ -5118,87 +5200,87 @@ int main(int argc, char** argv) {
     NetworkSession network;
 #ifdef _WIN32
     if (argc == 2 && std::string(argv[1]) == "--exec-output-finish") {
-        test_exec_output_finish_windows::run();
+        TEST_RUN(test_exec_output_finish_windows::run());
         return 0;
     }
 #endif
     if (argc == 2 && std::string(argv[1]) == "--unique-test-roots") {
-        test_unique_test_roots_do_not_reuse_existing_files();
-        test_test_name_profile_codec();
+        TEST_RUN(test_unique_test_roots_do_not_reuse_existing_files());
+        TEST_RUN(test_test_name_profile_codec());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--forward-errors") {
-        forward_error_test::run();
+        TEST_RUN(forward_error_test::run());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--source-storage") {
-        test_consumed_source_chunks_release_real_storage();
-        test_driver_retry_budget_and_fair_pump();
+        TEST_RUN(test_consumed_source_chunks_release_real_storage());
+        TEST_RUN(test_driver_retry_budget_and_fair_pump());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--image-limits") {
-        run_image_limit_tests();
+        TEST_RUN(run_image_limit_tests());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--image-stream") {
-        run_streamed_response_tests();
+        TEST_RUN(run_streamed_response_tests());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--handshake-control") {
-        test_handshake_control_and_metadata();
+        TEST_RUN(test_handshake_control_and_metadata());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--transfer-roundtrip") {
-        test_transfer_roundtrip_over_mux();
+        TEST_RUN(test_transfer_roundtrip_over_mux());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--transfer-writer") {
-        test_transfer_writer_terminal_ownership();
+        TEST_RUN(test_transfer_writer_terminal_ownership());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--receive-input") {
 #if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
         if (test_fs::transcript_store_supported())
-            test_transcript_sink_over_mux();
+            TEST_RUN(test_transcript_sink_over_mux());
 #endif
-        run_file_write_stream_tests();
-        test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap();
+        TEST_RUN(run_file_write_stream_tests());
+        TEST_RUN(test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--exec-finite-tail") {
-        test_exec_finite_tail::run();
+        TEST_RUN(test_exec_finite_tail::run());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--exec-input") {
-        test_finite_exec_input_over_mux();
+        TEST_RUN(test_finite_exec_input_over_mux());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--exec-native") {
-        test_exec_start_payload_ownership();
-        test_exec_native_lifecycle_over_mux();
+        TEST_RUN(test_exec_start_payload_ownership());
+        TEST_RUN(test_exec_native_lifecycle_over_mux());
         return 0;
     }
 #ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
     if (argc == 2 && std::string(argv[1]) == "--tls-principal") {
-        tls_mux_principal_test::run();
+        TEST_RUN(tls_mux_principal_test::run());
         return 0;
     }
 #endif
 #ifndef _WIN32
     if (argc == 2 && std::string(argv[1]) == "--daemon-lifecycle") {
-        test_daemon_process_lifecycle(argv[0]);
+        TEST_RUN(test_daemon_process_lifecycle(argv[0]));
         return 0;
     }
 #endif
     if (argc == 2 && std::string(argv[1]) == "--request-workdir") {
-        request_workdir_tests::run();
+        TEST_RUN(request_workdir_tests::run());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--streamed-response") {
-        test_activation_notification_requires_the_committed_activated_reply();
-        run_streamed_response_tests();
-        run_rpc_backpressure_tests();
-        run_file_write_stream_tests();
+        TEST_RUN(test_activation_notification_requires_the_committed_activated_reply());
+        TEST_RUN(run_streamed_response_tests());
+        TEST_RUN(run_rpc_backpressure_tests());
+        TEST_RUN(run_file_write_stream_tests());
         return 0;
     }
 #ifndef _WIN32
@@ -5216,78 +5298,78 @@ int main(int argc, char** argv) {
         );
         return 2;
     }
-    test_unique_test_roots_do_not_reuse_existing_files();
-    test_test_name_profile_codec();
-    test_typed_message_binding();
-    test_message_factories_reject_unsendable_payloads();
-    run_tls_peer_policy_tests();
-    test_mux_hello_enforces_authenticated_broker_policy();
-    forward_error_test::run();
-    test_ownership_quotas();
-    test_forward_connection_budget_preserves_tcp_bytes_and_fin();
-    test_forward_connection_budget_preserves_udp_datagram();
-    test_forward_registry_sweep_expiry();
-    test_forward_role_retirement_across_loops();
+    TEST_RUN(test_unique_test_roots_do_not_reuse_existing_files());
+    TEST_RUN(test_test_name_profile_codec());
+    TEST_RUN(test_typed_message_binding());
+    TEST_RUN(test_message_factories_reject_unsendable_payloads());
+    TEST_RUN(run_tls_peer_policy_tests());
+    TEST_RUN(test_mux_hello_enforces_authenticated_broker_policy());
+    TEST_RUN(forward_error_test::run());
+    TEST_RUN(test_ownership_quotas());
+    TEST_RUN(test_forward_connection_budget_preserves_tcp_bytes_and_fin());
+    TEST_RUN(test_forward_connection_budget_preserves_udp_datagram());
+    TEST_RUN(test_forward_registry_sweep_expiry());
+    TEST_RUN(test_forward_role_retirement_across_loops());
 #ifdef REMOTE_EXEC_CPP_HAS_TLS
-    test_tls_pinned_client_certificate();
+    TEST_RUN(test_tls_pinned_client_certificate());
 #ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
-    tls_mux_principal_test::run();
+    TEST_RUN(tls_mux_principal_test::run());
 #endif
-    test_tls_bidirectional_backpressure();
-    test_tls_context_shared_across_connection_threads();
+    TEST_RUN(test_tls_bidirectional_backpressure());
+    TEST_RUN(test_tls_context_shared_across_connection_threads());
 #endif
-    test_known_fatal_stops_business_dispatch_in_the_same_batch();
-    test_activation_notification_requires_the_committed_activated_reply();
-    test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued();
-    test_pool_preserves_admitted_cleanup_when_full_and_stopping();
+    TEST_RUN(test_known_fatal_stops_business_dispatch_in_the_same_batch());
+    TEST_RUN(test_activation_notification_requires_the_committed_activated_reply());
+    TEST_RUN(test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued());
+    TEST_RUN(test_pool_preserves_admitted_cleanup_when_full_and_stopping());
 #if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported())
-        test_mux_transcript_lifecycle();
+        TEST_RUN(test_mux_transcript_lifecycle());
 #endif
-    run_transfer_lifecycle_tests();
-    run_file_limit_tests();
-    run_file_write_stream_tests();
-    run_image_limit_tests();
-    run_rpc_backpressure_tests();
-    run_streamed_response_tests();
-    test_consumed_source_chunks_release_real_storage();
-    test_driver_retry_budget_and_fair_pump();
-    test_candidate_commit_fences_queued_rpc_without_renewing_owner();
-    test_handshake_control_and_metadata();
-    test_reverse_activation_uses_alternative_after_registration_rejection();
+    TEST_RUN(run_transfer_lifecycle_tests());
+    TEST_RUN(run_file_limit_tests());
+    TEST_RUN(run_file_write_stream_tests());
+    TEST_RUN(run_image_limit_tests());
+    TEST_RUN(run_rpc_backpressure_tests());
+    TEST_RUN(run_streamed_response_tests());
+    TEST_RUN(test_consumed_source_chunks_release_real_storage());
+    TEST_RUN(test_driver_retry_budget_and_fair_pump());
+    TEST_RUN(test_candidate_commit_fences_queued_rpc_without_renewing_owner());
+    TEST_RUN(test_handshake_control_and_metadata());
+    TEST_RUN(test_reverse_activation_uses_alternative_after_registration_rejection());
 #if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported()) {
-        test_transcript_maintenance_over_mux();
-        test_transcript_sink_over_mux();
-        test_transcript_rotation_releases_quota_over_mux();
+        TEST_RUN(test_transcript_maintenance_over_mux());
+        TEST_RUN(test_transcript_sink_over_mux());
+        TEST_RUN(test_transcript_rotation_releases_quota_over_mux());
     }
 #endif
-    test_transfer_writer_terminal_ownership();
-    test_transfer_roundtrip_over_mux();
-    test_exec_start_payload_ownership();
+    TEST_RUN(test_transfer_writer_terminal_ownership());
+    TEST_RUN(test_transfer_roundtrip_over_mux());
+    TEST_RUN(test_exec_start_payload_ownership());
 #ifdef _WIN32
-    test_exec_output_finish_windows::run();
+    TEST_RUN(test_exec_output_finish_windows::run());
 #endif
-    test_exec_native_lifecycle_over_mux();
-    test_finite_exec_input_over_mux();
-    test_exec_finite_tail::run();
-    request_workdir_tests::run();
+    TEST_RUN(test_exec_native_lifecycle_over_mux());
+    TEST_RUN(test_finite_exec_input_over_mux());
+    TEST_RUN(test_exec_finite_tail::run());
+    TEST_RUN(request_workdir_tests::run());
 #ifndef _WIN32
-    test_exec_rpc_over_mux();
-    test_exec_abandon_lifecycle(argv[0]);
+    TEST_RUN(test_exec_rpc_over_mux());
+    TEST_RUN(test_exec_abandon_lifecycle(argv[0]));
 #endif
-    test_forward_listeners_follow_configured_retention();
-    test_broker_liveness_and_disconnected_owner_deadlines();
+    TEST_RUN(test_forward_listeners_follow_configured_retention());
+    TEST_RUN(test_broker_liveness_and_disconnected_owner_deadlines());
 #ifndef _WIN32
-    test_exec_global_cap_reports_daemon_details();
+    TEST_RUN(test_exec_global_cap_reports_daemon_details());
 #endif
-    test_forward_quota_details_over_mux();
+    TEST_RUN(test_forward_quota_details_over_mux());
 #if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported())
-        test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux();
+        TEST_RUN(test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux());
 #endif
 #ifndef _WIN32
-    test_daemon_process_lifecycle(argv[0]);
+    TEST_RUN(test_daemon_process_lifecycle(argv[0]));
 #endif
     return 0;
 }

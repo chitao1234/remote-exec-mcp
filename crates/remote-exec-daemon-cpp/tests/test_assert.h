@@ -10,9 +10,23 @@
 
 namespace test_assert {
 
+inline unsigned long timeout_ms(unsigned long requested) {
+    // Keep short negative assertions meaningful while allowing slow legacy
+    // targets to lengthen ordinary readiness and worker handoffs globally.
+    if (requested < 1000UL)
+        return requested;
+    const char* configured = std::getenv("REMOTE_EXEC_CPP_TEST_TIMEOUT_MS");
+    if (configured == nullptr || configured[0] == '\0')
+        return requested;
+    char* end = nullptr;
+    const auto value = std::strtoul(configured, &end, 10);
+    return end != configured && *end == '\0' && value > requested ? value : requested;
+}
+
 inline bool wait_until_true(const std::atomic<bool>& value, unsigned long timeout_ms) {
     const std::uint64_t started = platform::monotonic_ms();
-    while (platform::monotonic_ms() - started < timeout_ms) {
+    const auto deadline = started + test_assert::timeout_ms(timeout_ms);
+    while (platform::monotonic_ms() < deadline) {
         if (value.load()) {
             return true;
         }
@@ -54,4 +68,14 @@ inline void require(bool condition, const char* expression, const char* file, in
 #define TEST_FAIL_MESSAGE(message)                                                                 \
     do {                                                                                           \
         ::test_assert::fail_message((message), __FILE__, __LINE__);                                \
+    } while (0)
+
+#define TEST_RUN(...)                                                                              \
+    do {                                                                                           \
+        const char* test_name = #__VA_ARGS__;                                                      \
+        std::fprintf(stderr, "[ RUN      ] %s\n", test_name);                                      \
+        std::fflush(stderr);                                                                       \
+        __VA_ARGS__;                                                                               \
+        std::fprintf(stderr, "[       OK ] %s\n", test_name);                                      \
+        std::fflush(stderr);                                                                       \
     } while (0)
