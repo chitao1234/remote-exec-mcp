@@ -5,7 +5,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufWriter
 use tokio_util::sync::CancellationToken;
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
-use encoding_rs::{DecoderResult, EncoderResult, Encoding, UTF_8, UTF_16BE, UTF_16LE};
+use encoding_rs::{
+    DecoderResult, EncoderResult, Encoding, GB18030, GBK, ISO_2022_JP, UTF_8, UTF_16BE, UTF_16LE,
+};
 
 #[derive(Debug, Clone)]
 pub(crate) struct TextFile {
@@ -59,6 +61,27 @@ impl TextFile {
         bytes: Vec<u8>,
         allow_encoding_autodetect: bool,
     ) -> Result<Self, TextFileError> {
+        if allow_encoding_autodetect
+            && Encoding::for_bom(&bytes).is_none()
+            && has_iso2022_jp_jis_escape(&bytes)
+        {
+            if let Ok(text) = decode_without_replacement(ISO_2022_JP, &bytes) {
+                if text_has_exact_encoding_roundtrip(ISO_2022_JP, &text, &bytes) {
+                    if !looks_like_text(&text) {
+                        return Err(TextFileError::Binary(
+                            "detected ISO-2022-JP content does not look like text".into(),
+                        ));
+                    }
+                    return Ok(Self {
+                        text: text.into_owned(),
+                        encoding: TextEncoding::Detected {
+                            encoding: ISO_2022_JP,
+                            bom: Vec::new(),
+                        },
+                    });
+                }
+            }
+        }
         match String::from_utf8(bytes) {
             Ok(text) => Ok(Self {
                 text,
@@ -77,25 +100,7 @@ impl TextFile {
                     )));
                 }
 
-                let descriptor = TextEncoding::Detected {
-                    encoding,
-                    bom: Vec::new(),
-                };
-                let mut encoder = descriptor.encoder();
-                let mut remaining = text.as_str();
-                let mut compared = 0;
-                loop {
-                    let (read, bytes) = encoder.next(remaining, true)?;
-                    if content_bytes.get(compared..compared + bytes.len()) != Some(bytes) {
-                        break;
-                    }
-                    compared += bytes.len();
-                    remaining = &remaining[read..];
-                    if remaining.is_empty() && bytes.is_empty() {
-                        break;
-                    }
-                }
-                if !remaining.is_empty() || compared != content_bytes.len() {
+                if !text_has_exact_encoding_roundtrip(encoding, &text, content_bytes) {
                     return Err(TextFileError::Decode(format!(
                         "detected {} content did not round-trip cleanly",
                         encoding.name()
@@ -427,7 +432,8 @@ pub(crate) async fn probe_file_encoding(
     let mut utf8 = UTF_8.new_decoder_without_bom_handling();
     let mut valid_utf8 = true;
     let mut detector = allow_autodetect.then(|| EncodingDetector::new(Iso2022JpDetection::Allow));
-    let mut prefix = Vec::with_capacity(4);
+    let mut prefix = Vec::with_capacity(1024);
+    let mut iso2022_jp_probe = Iso2022JpProbe::default();
     let mut total = 0u64;
     loop {
         check_probe_cancel(cancel)?;
@@ -445,7 +451,12 @@ pub(crate) async fn probe_file_encoding(
         if total > max_bytes {
             return Err(TextFileError::TooLarge(max_bytes));
         }
-        prefix.extend(input[..count].iter().take(4 - prefix.len()));
+        prefix.extend(
+            input[..count]
+                .iter()
+                .take(1024_usize.saturating_sub(prefix.len())),
+        );
+        iso2022_jp_probe.feed(&input[..count]);
         if let Some(detector) = &mut detector {
             detector.feed(&input[..count], count == 0);
         }
@@ -472,6 +483,17 @@ pub(crate) async fn probe_file_encoding(
             break;
         }
     }
+    let has_utf8_bom = prefix.starts_with(&[0xef, 0xbb, 0xbf]);
+    if allow_autodetect && !has_utf8_bom && iso2022_jp_probe.has_jis_escape {
+        let validation = validate_detected_stream(file, ISO_2022_JP, 0, max_bytes, cancel).await;
+        if validation.is_ok() {
+            file.rewind().await.map_err(TextFileError::Io)?;
+            return Ok(TextEncoding::Detected {
+                encoding: ISO_2022_JP,
+                bom: Vec::new(),
+            });
+        }
+    }
     if valid_utf8 {
         file.rewind().await.map_err(TextFileError::Io)?;
         return Ok(TextEncoding::Utf8);
@@ -482,9 +504,15 @@ pub(crate) async fn probe_file_encoding(
                 "target file is not valid UTF-8 text".into(),
             ));
         };
-        Encoding::for_bom(&prefix)
-            .unwrap_or_else(|| (detector.guess(None, Utf8Detection::Allow), 0))
+        if let Some((encoding, bom)) = Encoding::for_bom(&prefix) {
+            (encoding, bom)
+        } else if let Some(encoding) = bomless_utf16_encoding(&prefix, total) {
+            (encoding, 0)
+        } else {
+            (detector.guess(None, Utf8Detection::Allow), 0)
+        }
     };
+    let encoding = if encoding == GBK { GB18030 } else { encoding };
     validate_detected_stream(file, encoding, bom_len, max_bytes, cancel).await?;
     file.rewind().await.map_err(TextFileError::Io)?;
     Ok(TextEncoding::Detected {
@@ -632,10 +660,100 @@ fn detect_encoding(bytes: &[u8]) -> (&'static Encoding, usize) {
     if let Some((encoding, bom_len)) = Encoding::for_bom(bytes) {
         return (encoding, bom_len);
     }
+    if let Some(encoding) = bomless_utf16_encoding(bytes, bytes.len() as u64) {
+        return (encoding, 0);
+    }
 
     let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
     detector.feed(bytes, true);
-    (detector.guess(None, Utf8Detection::Allow), 0)
+    let guess = detector.guess(None, Utf8Detection::Allow);
+    if guess == GBK {
+        (GB18030, 0)
+    } else {
+        (guess, 0)
+    }
+}
+
+fn text_has_exact_encoding_roundtrip(
+    encoding: &'static Encoding,
+    text: &str,
+    original: &[u8],
+) -> bool {
+    let descriptor = TextEncoding::Detected {
+        encoding,
+        bom: Vec::new(),
+    };
+    let mut encoder = descriptor.encoder();
+    let mut remaining = text;
+    let mut compared = 0_usize;
+    loop {
+        let Ok((read, bytes)) = encoder.next(remaining, true) else {
+            return false;
+        };
+        let Some(end) = compared.checked_add(bytes.len()) else {
+            return false;
+        };
+        if original.get(compared..end) != Some(bytes) {
+            return false;
+        }
+        compared = end;
+        remaining = &remaining[read..];
+        if remaining.is_empty() && bytes.is_empty() {
+            break;
+        }
+    }
+    remaining.is_empty() && compared == original.len()
+}
+
+fn has_iso2022_jp_jis_escape(bytes: &[u8]) -> bool {
+    bytes.windows(3).any(|sequence| {
+        sequence[0] == 0x1b && sequence[1] == b'$' && matches!(sequence[2], b'@' | b'B')
+    })
+}
+
+#[derive(Default)]
+struct Iso2022JpProbe {
+    tail: Vec<u8>,
+    has_jis_escape: bool,
+}
+
+impl Iso2022JpProbe {
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.has_jis_escape {
+            return;
+        }
+        let mut combined = std::mem::take(&mut self.tail);
+        combined.extend_from_slice(bytes);
+        self.has_jis_escape = has_iso2022_jp_jis_escape(&combined);
+        let keep = combined.len().min(2);
+        self.tail
+            .extend_from_slice(&combined[combined.len() - keep..]);
+    }
+}
+
+fn bomless_utf16_encoding(bytes: &[u8], total: u64) -> Option<&'static Encoding> {
+    if total < 4 || total % 2 != 0 || bytes.len() < 4 {
+        return None;
+    }
+    let prefix = &bytes[..bytes.len().min(1024)];
+    let pairs = prefix.len() / 2;
+    if pairs == 0 {
+        return None;
+    }
+    let even_nuls = prefix.iter().step_by(2).filter(|&&byte| byte == 0).count();
+    let odd_nuls = prefix
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .filter(|&&byte| byte == 0)
+        .count();
+    if odd_nuls * 4 >= pairs * 3 && even_nuls == 0 {
+        Some(UTF_16LE)
+    } else if even_nuls * 4 >= pairs * 3 && odd_nuls == 0 {
+        Some(UTF_16BE)
+    } else {
+        None
+    }
 }
 
 fn decode_without_replacement<'a>(
@@ -697,11 +815,12 @@ fn encode_text_for_encoding(
 
 #[cfg(test)]
 mod tests {
-    use encoding_rs::{BIG5, EUC_KR, GBK, ISO_2022_JP, SHIFT_JIS, UTF_16BE, UTF_16LE};
+    use encoding_rs::{BIG5, EUC_KR, GB18030, GBK, ISO_2022_JP, SHIFT_JIS, UTF_16BE, UTF_16LE};
     use tokio::io::AsyncReadExt;
 
     use super::{
-        TextEncoding, TextFile, TextFileError, encode_text_for_encoding, probe_file_encoding,
+        TextEncoding, TextFile, TextFileError, TextWriter, encode_text_for_encoding,
+        probe_file_encoding,
     };
 
     #[tokio::test]
@@ -819,6 +938,142 @@ mod tests {
             expected
         });
         assert_ne!(file.encode("bye\n").unwrap(), "bye\n".as_bytes());
+    }
+
+    #[test]
+    fn iso2022_jp_escape_precedes_the_valid_utf8_identity_path() {
+        let original = encoding_rs::ISO_2022_JP
+            .encode("日本語です。\n")
+            .0
+            .into_owned();
+        assert!(original.windows(3).any(|part| part == b"\x1b$B"));
+        assert!(std::str::from_utf8(&original).is_ok());
+        let file = TextFile::from_bytes(original.clone(), true).unwrap();
+        assert_eq!(file.text, "日本語です。\n");
+        assert!(matches!(
+            &file.encoding,
+            TextEncoding::Detected { encoding, bom } if *encoding == ISO_2022_JP && bom.is_empty()
+        ));
+        assert_eq!(file.encode("日本語です。\n").unwrap(), original);
+        assert!(matches!(
+            TextFile::from_bytes(original, false),
+            Ok(TextFile {
+                encoding: TextEncoding::Utf8,
+                ..
+            })
+        ));
+
+        let escape_only = b"ordinary UTF-8 with the ASCII escape \x1b(B marker";
+        let utf8 = TextFile::from_bytes(escape_only.to_vec(), true).unwrap();
+        assert!(matches!(utf8.encoding, TextEncoding::Utf8));
+    }
+
+    #[tokio::test]
+    async fn streaming_probe_detects_iso2022_jp_across_chunk_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("iso2022");
+        let mut original = b"x".repeat(32 * 1024 - 1);
+        original.extend(encoding_rs::ISO_2022_JP.encode("日本語。\n").0.iter());
+        tokio::fs::write(&path, &original).await.unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        file.set_max_buf_size(7);
+        let encoding = probe_file_encoding(&mut file, true, u64::MAX, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(encoding, TextEncoding::Detected { encoding, .. } if encoding == ISO_2022_JP)
+        );
+        let mut output = Vec::new();
+        let mut writer = TextWriter::new(&mut output, &encoding, None).await.unwrap();
+        writer.write(&"x".repeat(32 * 1024 - 1)).await.unwrap();
+        writer.write("日本語。\n").await.unwrap();
+        writer.finish().await.unwrap();
+        assert_eq!(output, original);
+    }
+
+    #[test]
+    fn gbk_and_gb18030_content_write_back_with_the_gb18030_codec() {
+        let original = encoding_rs::GB18030
+            .encode("简体中文🙂尾部\n")
+            .0
+            .into_owned();
+        let file = TextFile::from_bytes(original.clone(), true).unwrap();
+        assert_eq!(file.text, "简体中文🙂尾部\n");
+        assert!(
+            matches!(&file.encoding, TextEncoding::Detected { encoding, .. } if *encoding == GB18030)
+        );
+        let written = file.encode("简体中文🙂尾部€\n").unwrap();
+        assert_eq!(
+            encoding_rs::GB18030
+                .decode_without_bom_handling_and_without_replacement(&written)
+                .unwrap(),
+            "简体中文🙂尾部€\n"
+        );
+        let gbk_bytes = encode_text_for_encoding(GBK, "简体中文尾部\n").unwrap();
+        let gbk = TextFile::from_bytes(gbk_bytes, true).unwrap();
+        assert!(
+            matches!(&gbk.encoding, TextEncoding::Detected { encoding, .. } if *encoding == GB18030)
+        );
+        let updated = "简体中文尾部🙂\n";
+        let written = gbk.encode(updated).unwrap();
+        assert_eq!(
+            encoding_rs::GB18030
+                .decode_without_bom_handling_and_without_replacement(&written)
+                .unwrap(),
+            updated
+        );
+        assert_eq!(written, encode_text_for_encoding(GB18030, updated).unwrap());
+    }
+
+    #[tokio::test]
+    async fn streaming_probe_widens_gbk_to_gb18030_for_writeback() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("gbk");
+        let original_text = "简体中文尾部\n".repeat(4000);
+        let original = encode_text_for_encoding(GBK, &original_text).unwrap();
+        tokio::fs::write(&path, &original).await.unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        file.set_max_buf_size(1);
+        let detected = probe_file_encoding(&mut file, true, original.len() as u64, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&detected, TextEncoding::Detected { encoding, .. } if *encoding == GB18030)
+        );
+        let mut output = Vec::new();
+        let mut writer = TextWriter::new(&mut output, &detected, None).await.unwrap();
+        for _ in 0..4000 {
+            writer.write("简体中文尾部\n").await.unwrap();
+        }
+        writer.write("🙂").await.unwrap();
+        writer.finish().await.unwrap();
+        let updated_text = format!("{original_text}🙂");
+        assert_eq!(
+            output,
+            encode_text_for_encoding(GB18030, &updated_text).unwrap()
+        );
+    }
+
+    #[test]
+    fn bomless_utf16_uses_the_existing_high_nul_ratio_heuristic() {
+        let original = "header: plain text\nbody: élan japonais 日本語\n";
+        for encoding in [UTF_16LE, UTF_16BE] {
+            let bytes = encode_text_for_encoding(encoding, original).unwrap();
+            assert!(std::str::from_utf8(&bytes).is_err());
+            let detected = TextFile::from_bytes(bytes.clone(), true).unwrap();
+            assert_eq!(detected.text, original);
+            assert!(
+                matches!(&detected.encoding, TextEncoding::Detected { encoding: got, bom } if *got == encoding && bom.is_empty())
+            );
+            assert_eq!(detected.encode(original).unwrap(), bytes);
+            assert!(TextFile::from_bytes(bytes, false).is_err());
+        }
+
+        // A BOM-less ASCII-only UTF-16 file is also valid UTF-8 containing
+        // NULs, so the established UTF-8 priority remains unchanged.
+        let ambiguous = encode_text_for_encoding(UTF_16LE, "plain ASCII\n").unwrap();
+        let detected = TextFile::from_bytes(ambiguous, true).unwrap();
+        assert!(matches!(detected.encoding, TextEncoding::Utf8));
     }
 
     #[test]

@@ -248,11 +248,11 @@ def _emit_encode_arrays(name, entries):
 def emit_big5_encode(index):
     """Big5 encoding follows the spec's own index Big5 pointer algorithm.
 
-    Pointers below the Hong Kong Supplementary Character Set range are
-    excluded, and six code points use their last pointer instead of the first
-    because those positions are the ones the standard defines.
+    The encoder excludes pointers before lead byte 0xA1, unlike the decoder's
+    index, which has valid entries beginning at pointer 942. Six code points
+    use their last pointer instead of the first.
     """
-    first = 942
+    first = (0xA1 - 0x81) * 157
     last_pointer = {}
     pairs = {}
     for pointer, point in enumerate(index):

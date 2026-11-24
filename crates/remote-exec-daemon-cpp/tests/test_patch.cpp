@@ -258,6 +258,29 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     file.close();
 
 #ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
+    for (const char* label : {"GBK", "GB2312"}) {
+        LegacyEncoding encoding;
+        TEST_ASSERT(legacy_encoding_from_label(label, &encoding));
+        TEST_ASSERT(encoding.id == LEGACY_ENCODING_GB18030);
+        std::string encoded;
+        TEST_ASSERT(legacy_encoding_encode(encoding, "中文🙂", &encoded));
+        std::string decoded;
+        TEST_ASSERT(legacy_encoding_decode(encoding, encoded, &decoded));
+        TEST_ASSERT(decoded == "中文🙂");
+    }
+
+    LegacyEncoding big5;
+    TEST_ASSERT(legacy_encoding_from_label("BIG5", &big5));
+    std::string big5_encoded;
+    TEST_ASSERT(legacy_encoding_encode(big5, "\xE7\xB3\x8E", &big5_encoded));
+    TEST_ASSERT(big5_encoded == std::string("\xA2\x61", 2U));
+    std::string big5_decoded;
+    TEST_ASSERT(legacy_encoding_decode(big5, big5_encoded, &big5_decoded));
+    TEST_ASSERT(big5_decoded == "\xE7\xB3\x8E");
+    TEST_ASSERT(legacy_encoding_decode(big5, std::string("\x87\x40", 2U), &big5_decoded));
+    TEST_ASSERT(big5_decoded == "\xE4\x8F\xB0");
+    TEST_ASSERT(!legacy_encoding_encode(big5, "\xE4\x8F\xB0", &big5_encoded));
+
     const std::pair<const char*, const char*> samples[] = {
         {"SHIFT_JIS", "日本語ｱ\n"},
         {"EUC-JP", "日本語ｱ\n"},
