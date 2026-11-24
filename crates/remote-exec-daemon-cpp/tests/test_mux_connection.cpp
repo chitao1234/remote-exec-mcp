@@ -714,10 +714,14 @@ void test_driver_retry_budget_and_fair_pump() {
     budget_connection->start("");
     unsigned accepted = 0U;
     bool backpressured = false;
-    for (unsigned i = 0U; i < 40U; ++i) {
+    const bool reduced_profile = test_assert::reduced_mux_profile_enabled();
+    const std::size_t budget_payload_bytes = reduced_profile ? 512U * 1024U : payload.size();
+    const std::vector<std::uint8_t> budget_payload(budget_payload_bytes, 'b');
+    const unsigned budget_streams = 40U;
+    for (unsigned i = 0U; i < budget_streams; ++i) {
         std::uint32_t id;
         TEST_ASSERT(budget_connection->open_stream(&id));
-        const auto result = send_owned(budget_connection, id, payload, false);
+        const auto result = send_owned(budget_connection, id, budget_payload, false);
         if (result == MuxSendResult::Accepted)
             ++accepted;
         else {
@@ -728,7 +732,7 @@ void test_driver_retry_budget_and_fair_pump() {
             budget_connection->buffered_for_testing() <= MuxConnection::budget_for_testing()
         );
     }
-    TEST_ASSERT(accepted > 1U && accepted < 40U && backpressured);
+    TEST_ASSERT(accepted > 1U && accepted < budget_streams && backpressured);
     TEST_ASSERT(!budget_connection->closed());
     std::uint32_t ending;
     TEST_ASSERT(budget_connection->open_stream(&ending));
@@ -742,11 +746,26 @@ void test_driver_retry_budget_and_fair_pump() {
     budget_loop.post([&]() {
         // An always-writable socket cannot consume every stream before the
         // already-posted marker/timer gets a turn.
-        TEST_ASSERT(
-            budget_connection->buffered_for_testing()
-            > MuxConnection::data_budget_for_testing() - 2U * 1024U * 1024U
-        );
-        TEST_ASSERT(eager->calls < 100U);
+        test_assert::DiagnosticContext context;
+        context.field("accepted_streams", accepted)
+            .field("requested_streams", budget_streams)
+            .field("payload_bytes_per_stream", budget_payload_bytes)
+            .field("buffered_bytes", budget_connection->buffered_for_testing())
+            .field("data_budget_bytes", MuxConnection::data_budget_for_testing())
+            .field("write_callbacks_before_marker", eager->calls);
+        if (!reduced_profile) {
+            TEST_ASSERT_WITH(
+                context,
+                budget_connection->buffered_for_testing()
+                    > MuxConnection::data_budget_for_testing() - 2U * 1024U * 1024U
+            );
+        } else {
+            std::fprintf(
+                stderr,
+                "[ SKIPPED ] full connection-occupancy lower bound in REDUCED profile\n"
+            );
+        }
+        TEST_ASSERT_WITH(context, eager->calls < 100U);
         budget_connection->close();
         budget_loop.stop();
         marker->set_value();
@@ -1342,10 +1361,7 @@ void test_handshake_control_and_metadata() {
     // may change from :0 to the actual bound endpoint on pair recovery.
     std::uint32_t repeated_connect = 0U;
     TEST_ASSERT(client.open_stream(&repeated_connect));
-    send_fixture(
-        client,
-        client_fd,
-        repeated_connect,
+    const auto repeated_registration = request_frame(
         MessageKind::ForwardRegister,
         Json{
             {"forward_id", "owned-tcp"},
@@ -1355,7 +1371,25 @@ void test_handshake_control_and_metadata() {
             {"connect_endpoint", destination_endpoint}
         }.dump()
     );
-    TEST_ASSERT(read_one(client, client_fd, repeated_connect, &target_kind, &target_body));
+    // This case verifies idempotent registration, not byte-at-a-time request
+    // assembly. The service's short preface deadline should not measure the
+    // cost of a slow target making one send syscall per frame byte.
+    TEST_ASSERT(client.write_stream(
+        repeated_connect,
+        repeated_registration.data(),
+        repeated_registration.size()
+    ));
+    pump(client, client_fd);
+    test_assert::DiagnosticContext repeated_registration_context;
+    repeated_registration_context.field("operation", "idempotent TCP forward registration")
+        .field("forward_id", "owned-tcp")
+        .field("destination_endpoint", destination_endpoint)
+        .field("stream_id", repeated_connect)
+        .field("request_bytes", repeated_registration.size());
+    TEST_ASSERT_WITH(
+        repeated_registration_context,
+        read_one(client, client_fd, repeated_connect, &target_kind, &target_body)
+    );
     TEST_ASSERT_EQ((target_kind), (MessageKind::ForwardRegisterAck));
     TEST_ASSERT(test_wire_fixture::json(target_kind, target_body)["error"].is_null());
     const auto half_closed = dial_tcp();
@@ -5360,6 +5394,12 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 
 int main(int argc, char** argv) {
     TEST_SUITE("mux-connection");
+    if (test_assert::reduced_mux_profile_enabled())
+        std::fprintf(stderr, "[ PROFILE  ] mux-connection REDUCED\n");
+    if (argc == 2 && std::string(argv[1]) == "--typed-message-binding") {
+        TEST_RUN(test_typed_message_binding());
+        return 0;
+    }
 #ifdef _WIN32
     if (test_commands::run_delay_fixture(argc, argv))
         return 0;
@@ -5384,7 +5424,15 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--source-storage") {
-        TEST_RUN(test_consumed_source_chunks_release_real_storage());
+        if (test_assert::reduced_mux_profile_enabled()) {
+            std::fprintf(
+                stderr,
+                "[ SKIPPED ] test_consumed_source_chunks_release_real_storage() in REDUCED "
+                "profile\n"
+            );
+        } else {
+            TEST_RUN(test_consumed_source_chunks_release_real_storage());
+        }
         TEST_RUN(test_driver_retry_budget_and_fair_pump());
         return 0;
     }
@@ -5468,6 +5516,7 @@ int main(int argc, char** argv) {
         );
         return 2;
     }
+    const bool reduced_profile = test_assert::reduced_mux_profile_enabled();
     TEST_RUN(test_unique_test_roots_do_not_reuse_existing_files());
     TEST_RUN(test_test_name_profile_codec());
     TEST_RUN(test_typed_message_binding());
@@ -5502,7 +5551,14 @@ int main(int argc, char** argv) {
     TEST_RUN(run_image_limit_tests());
     TEST_RUN(run_rpc_backpressure_tests());
     TEST_RUN(run_streamed_response_tests());
-    TEST_RUN(test_consumed_source_chunks_release_real_storage());
+    if (reduced_profile) {
+        std::fprintf(
+            stderr,
+            "[ SKIPPED ] test_consumed_source_chunks_release_real_storage() in REDUCED profile\n"
+        );
+    } else {
+        TEST_RUN(test_consumed_source_chunks_release_real_storage());
+    }
     TEST_RUN(test_driver_retry_budget_and_fair_pump());
     TEST_RUN(test_candidate_commit_fences_queued_rpc_without_renewing_owner());
     TEST_RUN(test_handshake_control_and_metadata());

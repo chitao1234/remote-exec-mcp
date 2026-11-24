@@ -292,20 +292,24 @@ inline void test_format_headers_and_limits() {
           webp_lossy(0U, 1U)})
         expect_failure(authority, file, bytes, ImageRpcCode::DecodeFailed);
 
-    const PaddedPng exact(static_cast<std::size_t>(MAX_IMAGE_BYTES), 0x55U);
-    exact.write(file);
-    {
-        const auto image = read_image_original(authority, file.string());
-        TEST_ASSERT_EQ((image.mime_type), ("image/png"));
-        exact.check_source(image.source);
+    if (test_assert::reduced_mux_profile_enabled()) {
+        std::fprintf(stderr, "[ SKIPPED ] exact 20 MiB image boundary in mux REDUCED profile\n");
+    } else {
+        const PaddedPng exact(static_cast<std::size_t>(MAX_IMAGE_BYTES), 0x55U);
+        exact.write(file);
+        {
+            const auto image = read_image_original(authority, file.string());
+            TEST_ASSERT_EQ((image.mime_type), ("image/png"));
+            exact.check_source(image.source);
+        }
+        {
+            ScopedFile append(test_fs::open_file(file, "ab"));
+            TEST_ASSERT(append.valid());
+            TEST_ASSERT_NE((std::fputc(0, append.get())), (EOF));
+            TEST_ASSERT_EQ((append.close()), (0));
+        }
+        expect_failure(authority, file, ImageRpcCode::LimitExceeded);
     }
-    {
-        ScopedFile append(test_fs::open_file(file, "ab"));
-        TEST_ASSERT(append.valid());
-        TEST_ASSERT_NE((std::fputc(0, append.get())), (EOF));
-        TEST_ASSERT_EQ((append.close()), (0));
-    }
-    expect_failure(authority, file, ImageRpcCode::LimitExceeded);
     test_fs::remove_all(root);
 }
 

@@ -459,8 +459,15 @@ void test_cancelled_queued_rpc_releases_its_unclaimed_request_body() {
 void run_rpc_backpressure_tests() {
     test_pending_send_commits_only_accepted_frames_and_keeps_backing();
     test_capacity_waiter_does_not_own_cancelled_work();
-    test_export_reads_one_block_while_an_unrelated_rpc_advances();
-    test_exec_reads_one_block_and_keeps_opened_in_its_fifo();
+    if (test_assert::reduced_mux_profile_enabled()) {
+        std::fprintf(
+            stderr,
+            "[ SKIPPED ] export and exec multi-megabyte backpressure tests in REDUCED profile\n"
+        );
+    } else {
+        test_export_reads_one_block_while_an_unrelated_rpc_advances();
+        test_exec_reads_one_block_and_keeps_opened_in_its_fifo();
+    }
     test_control_replies_keep_fifo_order_while_backpressured();
     test_rpc_reply_waits_for_writable_and_survives_request_fin();
     test_rpc_reply_reset_and_connection_close_release_pending_ownership();

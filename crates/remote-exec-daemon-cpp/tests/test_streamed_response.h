@@ -238,10 +238,12 @@ void test_twenty_mib_image_streams_through_a_smaller_connection_budget() {
 }
 
 void test_backpressured_image_cancel_and_disconnect_release_the_file() {
+    const std::size_t image_bytes =
+        test_assert::reduced_mux_profile_enabled() ? 512U * 1024U : 20U * 1024U * 1024U;
     for (const auto disconnect : {false, true}) {
         streamed_response_tests::ConnectionHarness fixture;
         const auto path = fixture.root / "image.png";
-        image_limit_tests::PaddedPng(20U * 1024U * 1024U, 0x5aU).write(path);
+        image_limit_tests::PaddedPng(image_bytes, 0x5aU).write(path);
         const auto stream = fixture.begin_image();
         std::vector<std::uint8_t> prefix;
         fixture.hold_initial_window(stream, &prefix);
@@ -485,7 +487,15 @@ void test_response_source_cleanup_remains_worker_owned_when_pool_is_full() {
 
 void run_streamed_response_tests() {
     TEST_RUN(streamed_response_tests::test_image_path_errors_over_mux());
-    TEST_RUN(test_twenty_mib_image_streams_through_a_smaller_connection_budget());
+    if (test_assert::reduced_mux_profile_enabled()) {
+        std::fprintf(
+            stderr,
+            "[ SKIPPED ] test_twenty_mib_image_streams_through_a_smaller_connection_budget() "
+            "in REDUCED profile\n"
+        );
+    } else {
+        TEST_RUN(test_twenty_mib_image_streams_through_a_smaller_connection_budget());
+    }
     TEST_RUN(test_backpressured_image_cancel_and_disconnect_release_the_file());
     TEST_RUN(test_image_response_uses_small_independent_fragments_and_waits_for_drain());
     TEST_RUN(test_image_response_truncation_returns_error_without_publishing_success());

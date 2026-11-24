@@ -538,6 +538,7 @@ bool read_buffered(
     std::size_t bytes_received = 0U;
     std::size_t events_seen = 0U;
     unsigned long readiness_timeouts = 0UL;
+    std::string observed_events;
     test_assert::DiagnosticContext context;
     context.field("operation", "read mux envelope")
         .field("stream_id", stream_id)
@@ -570,6 +571,7 @@ bool read_buffered(
         if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
             context.field("result", "invalid envelope")
                 .field("pending_bytes", pending->size())
+                .field("observed_events", observed_events)
                 .field("bytes_received", bytes_received)
                 .field("events_seen", events_seen)
                 .field("elapsed_ms", platform::monotonic_ms() - started);
@@ -579,6 +581,7 @@ bool read_buffered(
         if (platform::monotonic_ms() >= deadline) {
             context.field("result", "timed out reading envelope")
                 .field("pending_bytes", pending->size())
+                .field("observed_events", observed_events)
                 .field("bytes_received", bytes_received)
                 .field("events_seen", events_seen)
                 .field("readiness_timeouts", readiness_timeouts)
@@ -598,6 +601,7 @@ bool read_buffered(
                     )
                     .field("pending_bytes", pending->size())
                     .field("event_stream_id", event.stream_id)
+                    .field("observed_events", observed_events)
                     .field("bytes_received", bytes_received)
                     .field("events_seen", events_seen)
                     .field("elapsed_ms", platform::monotonic_ms() - started);
@@ -609,6 +613,7 @@ bool read_buffered(
             context.field("result", "mux connection failed")
                 .field("connection_error", client.last_error())
                 .field("pending_bytes", pending->size())
+                .field("observed_events", observed_events)
                 .field("bytes_received", bytes_received)
                 .field("events_seen", events_seen)
                 .field("elapsed_ms", platform::monotonic_ms() - started);
@@ -651,6 +656,12 @@ bool read_buffered(
         std::vector<Event> events = client.take_events();
         events_seen += events.size();
         for (std::size_t i = 0U; i < events.size(); ++i) {
+            if (observed_events.size() < 256U) {
+                if (!observed_events.empty())
+                    observed_events += ", ";
+                observed_events += event_type_name(events[i].type);
+                observed_events += "(" + std::to_string(events[i].stream_id) + ")";
+            }
             if (events[i].type == EventType::StreamData && events[i].stream_id == stream_id) {
                 (void)client.consume_stream(stream_id, events[i].data.size());
                 events[i].data.for_each([&](ByteView bytes) {

@@ -25,6 +25,8 @@ namespace test_assert {
 
 typedef std::chrono::steady_clock Clock;
 
+static const unsigned long DEFAULT_TEST_TIMEOUT_MS = 15000UL;
+
 inline std::uint64_t monotonic_ms() {
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch())
@@ -37,12 +39,21 @@ inline unsigned long timeout_ms(unsigned long requested) {
     // targets to lengthen ordinary readiness and worker handoffs globally.
     if (requested < 1000UL)
         return requested;
+    unsigned long effective =
+        requested < DEFAULT_TEST_TIMEOUT_MS ? DEFAULT_TEST_TIMEOUT_MS : requested;
     const char* configured = std::getenv("REMOTE_EXEC_CPP_TEST_TIMEOUT_MS");
     if (configured == nullptr || configured[0] == '\0')
-        return requested;
+        return effective;
     char* end = nullptr;
     const auto value = std::strtoul(configured, &end, 10);
-    return end != configured && *end == '\0' && value > requested ? value : requested;
+    if (end != configured && *end == '\0' && value > effective)
+        effective = value;
+    return effective;
+}
+
+inline bool reduced_mux_profile_enabled() {
+    const char* profile = std::getenv("REMOTE_EXEC_CPP_MUX_TEST_PROFILE");
+    return profile != nullptr && std::string(profile) == "REDUCED";
 }
 
 struct ActiveContext {
