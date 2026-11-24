@@ -5,7 +5,7 @@ use futures_util::FutureExt;
 use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
 use remote_exec_util::reconnect_log::ReconnectLog;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
@@ -1030,7 +1030,7 @@ async fn run_tcp_listener(
         .local_addr()
         .map(|address| address.to_string())
         .unwrap_or_else(|_| "listener".to_string());
-    let stream_sequence = AtomicU64::new(1);
+    let stream_sequence = Arc::new(AtomicU64::new(1));
     let mut relays = JoinSet::new();
     loop {
         let accepted = tokio::select! {
@@ -1060,40 +1060,44 @@ async fn run_tcp_listener(
         }
         active_streams.fetch_add(1, Ordering::AcqRel);
         let active_guard = ActiveTcpGuard(active_streams.clone());
-        let opened = tokio::select! {
-            _ = cancel.cancelled() => break,
-            opened = handle.open_stream() => opened,
-        };
-        let mut stream = match opened {
-            Ok(stream) => stream.with_protocol_minor(minor),
-            Err(error) => {
-                tracing::debug!(forward_id = %forward_id, %error, "forward stream open failed");
-                continue;
-            }
-        };
-        let guard = stream.abort_guard();
-        let sequence = stream_sequence.fetch_add(1, Ordering::Relaxed);
-        let accept = ForwardAccept {
-            forward_id: forward_id.clone(),
-            stream_seq: sequence,
-            peer: peer.to_string(),
-        };
-        let written = tokio::select! {
-            _ = cancel.cancelled() => break,
-            written = write_message::<msg::ForwardAccept>(&mut stream, &accept) => written,
-        };
-        if let Err(error) = written {
-            tracing::debug!(forward_id = %forward_id, %error, "forward accept preface failed");
-            continue;
-        }
-        diagnostics.connected();
+        let relay_handle = handle.clone();
+        let relay_forward_id = forward_id.clone();
+        let relay_stream_sequence = stream_sequence.clone();
         let relay_diagnostics = diagnostics.clone();
         let relay_cancel = cancel.clone();
         relays.spawn(async move {
             let _active = active_guard;
+            let mut stream = tokio::select! {
+                _ = relay_cancel.cancelled() => return,
+                opened = relay_handle.open_stream() => match opened {
+                    Ok(stream) => stream.with_protocol_minor(minor),
+                    Err(error) => {
+                        tracing::debug!(forward_id = %relay_forward_id, %error, "forward stream open failed");
+                        return;
+                    }
+                },
+            };
+            let guard = stream.abort_guard();
+            let sequence = relay_stream_sequence.fetch_add(1, Ordering::Relaxed);
+            let accept = ForwardAccept {
+                forward_id: relay_forward_id.clone(),
+                stream_seq: sequence,
+                peer: peer.to_string(),
+            };
+            let written = tokio::select! {
+                _ = relay_cancel.cancelled() => return,
+                written = write_message::<msg::ForwardAccept>(&mut stream, &accept) => written,
+            };
+            if let Err(error) = written {
+                tracing::debug!(forward_id = %relay_forward_id, %error, "forward accept preface failed");
+                return;
+            }
+            relay_diagnostics.connected();
             let mut socket = socket;
+            let abort = stream.abort_handle();
             let result = tokio::select! {
                 _ = relay_cancel.cancelled() => return,
+                _ = abort.closed() => return,
                 result = tokio::io::copy_bidirectional(&mut stream, &mut socket) => result,
             };
             if result.is_ok() {
@@ -1144,8 +1148,10 @@ async fn relay_tcp_connect(
         anyhow::Error::new(system_error::connect_error(connect_endpoint, &error))
     })?;
     diagnostics.connected();
+    let abort = stream.abort_handle();
     tokio::select! {
         _ = cancel.cancelled() => Ok(()),
+        _ = abort.closed() => Ok(()),
         result = tokio::io::copy_bidirectional(stream, &mut socket) => {
             result.map_err(|error| {
                 anyhow::Error::new(tcp_relay_error(connect_endpoint, &error))
@@ -1338,15 +1344,26 @@ struct UdpPeer {
 /// task can outlive a lane error, cancellation, or LRU eviction.
 fn poll_udp_reply(
     peers: &HashMap<String, UdpPeer>,
+    peer_order: &mut VecDeque<String>,
     buffer: &mut [u8],
     cx: &mut Context<'_>,
 ) -> Poll<(String, std::io::Result<usize>)> {
-    for (peer, state) in peers {
+    for _ in 0..peer_order.len() {
+        let peer = peer_order.pop_front().expect("nonempty UDP peer order");
+        let Some(state) = peers.get(&peer) else {
+            continue;
+        };
         let mut bytes = tokio::io::ReadBuf::new(buffer);
         match state.socket.poll_recv_from(cx, &mut bytes) {
-            Poll::Ready(Ok(_)) => return Poll::Ready((peer.clone(), Ok(bytes.filled().len()))),
-            Poll::Ready(Err(error)) => return Poll::Ready((peer.clone(), Err(error))),
-            Poll::Pending => {}
+            Poll::Ready(Ok(_)) => {
+                peer_order.push_back(peer.clone());
+                return Poll::Ready((peer, Ok(bytes.filled().len())));
+            }
+            Poll::Ready(Err(error)) => {
+                peer_order.push_back(peer.clone());
+                return Poll::Ready((peer, Err(error)));
+            }
+            Poll::Pending => peer_order.push_back(peer),
         }
     }
     Poll::Pending
@@ -1411,6 +1428,7 @@ async fn relay_udp_connect(
     };
     diagnostics.connected();
     let mut peers: HashMap<String, UdpPeer> = HashMap::new();
+    let mut peer_order = VecDeque::new();
     let mut sequence = 0u64;
     stream.set_raw_data_limit(65_536);
     let mut buffer = vec![0u8; 65_536];
@@ -1438,7 +1456,7 @@ async fn relay_udp_connect(
                     None => None,
                 };
                 let received = if !peer_fin && outgoing.is_none() {
-                    match poll_udp_reply(&peers, &mut buffer, cx) {
+                    match poll_udp_reply(&peers, &mut peer_order, &mut buffer, cx) {
                         Poll::Ready(value) => Some(value), Poll::Pending => None,
                     }
                 } else { None };
@@ -1462,6 +1480,7 @@ async fn relay_udp_connect(
                     diagnostics.failed("UDP peer send", &anyhow::Error::new(domain));
                 }
                 peers.remove(&peer);
+                peer_order.retain(|candidate| candidate != &peer);
             }
         }
         if let Some(progress) = progress {
@@ -1487,6 +1506,7 @@ async fn relay_udp_connect(
                                     .map(|(peer, _)| peer.clone());
                                 if let Some(oldest) = oldest {
                                     peers.remove(&oldest);
+                                    peer_order.retain(|candidate| candidate != &oldest);
                                 }
                             }
                             let family = if destination.is_ipv6() {
@@ -1508,6 +1528,7 @@ async fn relay_udp_connect(
                                     _lifetime: UDP_PEER_LIFETIME.try_with(Arc::clone).ok(),
                                 },
                             );
+                            peer_order.push_back(peer.clone());
                         }
                         peers.get_mut(&peer).unwrap().last_used = sequence;
                         incoming = Some((peer, body));
@@ -1529,6 +1550,7 @@ async fn relay_udp_connect(
                         diagnostics.failed("UDP peer receive", &anyhow::Error::new(domain));
                     }
                     peers.remove(&peer);
+                    peer_order.retain(|candidate| candidate != &peer);
                     if incoming
                         .as_ref()
                         .is_some_and(|(pending, _)| pending == &peer)
@@ -1632,6 +1654,7 @@ mod lifecycle_tests {
     use super::*;
     use crate::ownership::{Ownership, OwnershipLimits};
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::oneshot;
 
     #[test]
@@ -1686,6 +1709,177 @@ mod lifecycle_tests {
             listen_endpoint: "127.0.0.1:0".to_string(),
             connect_endpoint: "127.0.0.1:10001".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn tcp_reset_releases_the_connected_socket_and_relay_task() {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), Default::default());
+        let (server, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server_io), Default::default());
+        let mut outgoing = client.open_stream().await.unwrap();
+        outgoing.write_all(b"x").await.unwrap();
+        let mut accepted = inbound.recv().await.unwrap();
+
+        let destination = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = destination.local_addr().unwrap().to_string();
+        let diagnostics = RelayDiagnostics::new("tcp-reset-test".into(), ForwardRole::Connect);
+        let relay = tokio::spawn(async move {
+            relay_tcp_connect(
+                &mut accepted,
+                &endpoint,
+                CancellationToken::new(),
+                Duration::from_secs(1),
+                &diagnostics,
+                TcpStream::connect(&endpoint),
+            )
+            .await
+        });
+        let (mut socket, _) = tokio::time::timeout(Duration::from_secs(2), destination.accept())
+            .await
+            .expect("the relay must connect to its destination")
+            .unwrap();
+        let mut byte = [0; 1];
+        tokio::time::timeout(Duration::from_secs(2), socket.read_exact(&mut byte))
+            .await
+            .expect("the relay should forward stream data")
+            .unwrap();
+        assert_eq!(byte, [b'x']);
+
+        outgoing.abort_handle().abort();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), socket.read(&mut byte))
+                .await
+                .expect("reset must close the connected socket")
+                .unwrap(),
+            0
+        );
+        tokio::time::timeout(Duration::from_secs(2), relay)
+            .await
+            .expect("reset must release the forwarding relay")
+            .unwrap()
+            .unwrap();
+
+        client.ping(Duration::from_secs(2)).await.unwrap();
+        client.close();
+        server.close();
+        tokio::join!(client.wait_closed(), server.wait_closed());
+    }
+
+    #[tokio::test]
+    async fn tcp_listener_keeps_accepting_while_stream_admission_waits_for_ack() {
+        const UNACKNOWLEDGED_STREAMS: usize = 256;
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client, mut inbound, _) =
+            remote_exec_mux::start_client(Box::new(client_io), Default::default());
+        let (server, _, _) = remote_exec_mux::start_server(Box::new(server_io), Default::default());
+        let server = Arc::new(server);
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").await.unwrap());
+        let endpoint = listener.local_addr().unwrap();
+        let active_streams = Arc::new(AtomicUsize::new(0));
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(run_tcp_listener(
+            server.clone(),
+            0,
+            Arc::new(RelayDiagnostics::new(
+                "tcp-admission-test".into(),
+                ForwardRole::Listen,
+            )),
+            listener,
+            active_streams.clone(),
+            cancel.clone(),
+            300,
+        ));
+
+        let mut sockets = Vec::new();
+        let mut unconsumed_streams = Vec::with_capacity(UNACKNOWLEDGED_STREAMS);
+        for _ in 0..UNACKNOWLEDGED_STREAMS {
+            sockets.push(TcpStream::connect(endpoint).await.unwrap());
+            unconsumed_streams.push(
+                tokio::time::timeout(Duration::from_secs(2), inbound.recv())
+                    .await
+                    .expect("each accepted connection should open a mux stream")
+                    .unwrap(),
+            );
+        }
+
+        // Holding the inbound streams unread withholds their yamux ACKs. The
+        // next accepted connection therefore waits for stream admission.
+        sockets.push(TcpStream::connect(endpoint).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active_streams.load(Ordering::Acquire) < UNACKNOWLEDGED_STREAMS + 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the listener should account for its pending admission");
+
+        sockets.push(TcpStream::connect(endpoint).await.unwrap());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while active_streams.load(Ordering::Acquire) < UNACKNOWLEDGED_STREAMS + 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a pending stream open must not block the listener from accepting another socket");
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("cancellation must join listener and relay tasks")
+            .unwrap();
+        drop(unconsumed_streams);
+        drop(sockets);
+        client.close();
+        server.close();
+        tokio::join!(client.wait_closed(), server.wait_closed());
+    }
+
+    #[tokio::test]
+    async fn udp_reply_polling_round_robins_ready_peers() {
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender
+            .send_to(b"first", first.local_addr().unwrap())
+            .await
+            .unwrap();
+        sender
+            .send_to(b"second", second.local_addr().unwrap())
+            .await
+            .unwrap();
+
+        let peers = HashMap::from([
+            (
+                "first".to_string(),
+                UdpPeer {
+                    socket: first,
+                    last_used: 0,
+                    _lifetime: None,
+                },
+            ),
+            (
+                "second".to_string(),
+                UdpPeer {
+                    socket: second,
+                    last_used: 0,
+                    _lifetime: None,
+                },
+            ),
+        ]);
+        let mut order = VecDeque::from(["first".to_string(), "second".to_string()]);
+        let mut buffer = [0; 16];
+
+        let (peer, result) =
+            std::future::poll_fn(|cx| poll_udp_reply(&peers, &mut order, &mut buffer, cx)).await;
+        assert_eq!(peer, "first");
+        assert_eq!(result.unwrap(), 5);
+
+        let (peer, result) =
+            std::future::poll_fn(|cx| poll_udp_reply(&peers, &mut order, &mut buffer, cx)).await;
+        assert_eq!(peer, "second");
+        assert_eq!(result.unwrap(), 6);
     }
 
     async fn record(manager: &ForwardManager, id: &str, role: ForwardRole) -> Arc<RetainedForward> {

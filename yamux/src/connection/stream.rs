@@ -123,15 +123,12 @@ struct AbortControl {
 
 impl AbortHandle {
     /// Observe reset/full closure independently of a borrowed stream half.
-    ///
-    /// Shares the read-side waker slot with `Stream`: only one read or closure
-    /// observer may be polled at a time for this stream.
     pub fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut shared = self.0.shared.lock();
         if matches!(shared.state(), State::Closed) {
             return Poll::Ready(());
         }
-        shared.reader = Some(cx.waker().clone());
+        shared.closed = Some(cx.waker().clone());
         Poll::Pending
     }
 
@@ -145,6 +142,9 @@ impl AbortHandle {
             waker.wake();
         }
         if let Some(waker) = shared.writer.take() {
+            waker.wake();
+        }
+        if let Some(waker) = shared.closed.take() {
             waker.wake();
         }
         drop(shared);
@@ -255,14 +255,13 @@ impl Stream {
         matches!(self.shared().state(), State::Closed)
     }
 
-    /// Observe reset/complete closure while a request is doing asynchronous
-    /// preparation. This does not consume bytes or treat a peer FIN as reset.
+    /// Observe reset/complete closure independently of stream reads.
     pub fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
         let mut shared = self.shared();
         if matches!(shared.state(), State::Closed) {
             return Poll::Ready(());
         }
-        shared.reader = Some(cx.waker().clone());
+        shared.closed = Some(cx.waker().clone());
         Poll::Pending
     }
 
@@ -605,6 +604,7 @@ pub(crate) struct Shared {
     pub(crate) buffer: Chunks,
     pub(crate) reader: Option<Waker>,
     pub(crate) writer: Option<Waker>,
+    closed: Option<Waker>,
     pub(crate) reset_requested: bool,
 }
 
@@ -630,6 +630,7 @@ impl Shared {
             buffer: Chunks::new(),
             reader: None,
             writer: None,
+            closed: None,
             reset_requested: false,
         }
     }
@@ -660,6 +661,12 @@ impl Shared {
             (SendClosed, Open { .. }) => {}
             (SendClosed, RecvClosed) => self.state = Closed,
             (SendClosed, SendClosed) => {}
+        }
+
+        if !matches!(current, Closed) && matches!(self.state, Closed) {
+            if let Some(waker) = self.closed.take() {
+                waker.wake();
+            }
         }
 
         log::trace!(

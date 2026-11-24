@@ -279,6 +279,93 @@ async fn abort_after_fin_wakes_a_peer_writer_with_no_credit() {
 }
 
 #[tokio::test]
+async fn reset_wakes_a_stream_reader_and_its_independent_closure_observer() {
+    use std::pin::Pin;
+    use std::task::Poll;
+
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    let (left, right) = tokio::io::duplex(4096);
+    let (client, _, _) = start_client(Box::new(left), Config::default());
+    let (server, mut inbound, _) = start_server(Box::new(right), Config::default());
+    let mut local = tokio::time::timeout(Duration::from_secs(2), client.open_stream())
+        .await
+        .expect("outbound stream opening should complete")
+        .unwrap();
+    local.write_all(b"x").await.unwrap();
+    let peer = tokio::time::timeout(Duration::from_secs(2), inbound.recv())
+        .await
+        .expect("the peer should accept the stream")
+        .unwrap();
+    let mut peer = peer;
+    assert_eq!(peer.read_u8().await.unwrap(), b'x');
+    let closed = local.abort_handle();
+
+    let (read_registered, read_ready) = tokio::sync::oneshot::channel();
+    let read_task = tokio::spawn(async move {
+        let mut buffer = [0; 1];
+        let mut read_registered = Some(read_registered);
+        std::future::poll_fn(|cx| {
+            let mut read_buffer = ReadBuf::new(&mut buffer);
+            let result = match Pin::new(&mut local).poll_read(cx, &mut read_buffer) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buffer.filled().len())),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            };
+            if let Some(registered) = read_registered.take() {
+                let _ = registered.send(result.is_pending());
+            }
+            result
+        })
+        .await
+    });
+
+    let (observer_registered, observer_ready) = tokio::sync::oneshot::channel();
+    let observer_task = tokio::spawn(async move {
+        let mut observer_registered = Some(observer_registered);
+        let mut closed = Box::pin(closed.closed());
+        std::future::poll_fn(|cx| {
+            let result = std::future::Future::poll(closed.as_mut(), cx);
+            if result.is_pending() {
+                if let Some(registered) = observer_registered.take() {
+                    let _ = registered.send(());
+                }
+            }
+            result
+        })
+        .await;
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), read_ready)
+            .await
+            .expect("the stream reader should be polled")
+            .unwrap(),
+        "the stream read must start pending"
+    );
+    tokio::time::timeout(Duration::from_secs(2), observer_ready)
+        .await
+        .expect("the closure observer should be polled")
+        .unwrap();
+
+    peer.abort_handle().abort();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), read_task)
+            .await
+            .expect("the pending stream read must wake on reset")
+            .unwrap()
+            .unwrap(),
+        0
+    );
+    tokio::time::timeout(Duration::from_secs(2), observer_task)
+        .await
+        .expect("the closure observer must wake independently of stream reads")
+        .unwrap();
+    client.ping(Duration::from_secs(2)).await.unwrap();
+    client.close();
+    server.close();
+}
+
+#[tokio::test]
 async fn cancelling_a_scope_after_fin_resets_only_its_stream() {
     let (left, right) = tokio::io::duplex(4096);
     let (client, _incoming, _) = start_client(Box::new(left), Config::default());

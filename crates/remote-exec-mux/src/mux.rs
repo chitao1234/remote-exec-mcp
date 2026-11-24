@@ -71,8 +71,7 @@ impl StreamAbortHandle {
         self.0.abort();
     }
 
-    /// Wait for reset/full closure while no stream read is being polled.
-    /// This observer and stream reads share the read-side waker slot.
+    /// Wait for reset/full closure independently of stream reads.
     pub async fn closed(&self) {
         std::future::poll_fn(|cx| self.0.poll_closed(cx)).await
     }
