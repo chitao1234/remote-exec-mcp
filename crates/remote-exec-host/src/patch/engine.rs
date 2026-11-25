@@ -1,5 +1,5 @@
 use super::{
-    lines::{LineRange, LineSequence, Selection},
+    lines::{LineRange, LineSequence, Position, Selection},
     matcher,
     parser::UpdateChunk,
 };
@@ -10,26 +10,27 @@ pub(super) fn apply_sequence<'a>(
     hunks: &[UpdateChunk<'a>],
 ) -> Result<LineSequence<'a>, PatchError> {
     let mut lines = LineSequence::new(LineRange::new(current, Selection::Source));
-    let mut search_start = 0;
+    let mut frontier = lines.iter().position();
     for (hunk_index, hunk) in hunks.iter().enumerate() {
         let start = match hunk.change_context {
             Some(context) => matcher::seek_lines(
-                lines.iter(),
-                lines.len(),
+                lines.cursor_from(frontier.clone()),
+                lines.len() - frontier.index(),
                 std::iter::once(context),
                 1,
-                search_start,
                 false,
             )
-            .ok_or_else(|| PatchError::hunk_mismatch("context_not_found", hunk_index + 1))?,
-            None => search_start.min(lines.len()),
+            .ok_or_else(|| PatchError::hunk_mismatch("context_not_found", hunk_index + 1))?
+            .begin
+            .position(),
+            None => frontier.clone(),
         };
         let mut old = hunk.old_lines.clone();
         let mut new = hunk.new_lines.clone();
         let found = if old.is_empty() {
             None
         } else {
-            seek(&lines, &old, start, hunk.is_end_of_file)
+            seek(&lines, &old, start.clone(), hunk.is_end_of_file)
         };
         let found = match found {
             Some(found) => Some(found),
@@ -42,43 +43,49 @@ pub(super) fn apply_sequence<'a>(
                 if new.has_sentinel() {
                     new = new.slice(0, new.len() - 1);
                 }
-                seek(&lines, &old, start, true)
+                seek(&lines, &old, start.clone(), true)
             }
             None => None,
         };
-        let index = if old.is_empty() {
-            if hunk.change_context.is_some() && !hunk.is_end_of_file {
+        let (begin, end) = if old.is_empty() {
+            let begin = if hunk.change_context.is_some() && !hunk.is_end_of_file {
                 start
             } else {
-                lines.len() - usize::from(lines.has_sentinel())
-            }
+                // Pure append may move before the last logical empty row,
+                // including an empty row introduced by a preceding hunk.
+                lines
+                    .cursor_at(lines.len() - usize::from(lines.has_sentinel()))
+                    .position()
+            };
+            (begin.clone(), begin)
         } else {
             found.ok_or_else(|| PatchError::hunk_mismatch("hunk_not_found", hunk_index + 1))?
         };
-        let next = index
-            + new.len()
-            + usize::from(old.is_empty() && hunk.change_context.is_some() && !hunk.is_end_of_file);
-        lines.replace(index, old.len(), new);
-        search_start = next.min(lines.len());
+        frontier = lines.replace_span(begin, end, new);
+        if old.is_empty() && hunk.change_context.is_some() && !hunk.is_end_of_file {
+            let mut next = lines.cursor_from(frontier);
+            next.next();
+            frontier = next.position();
+        }
     }
     Ok(lines)
 }
 
-fn seek(
-    lines: &LineSequence<'_>,
+fn seek<'a>(
+    lines: &LineSequence<'a>,
     pattern: &LineRange<'_>,
-    start: usize,
+    start: Position<'a>,
     eof: bool,
-) -> Option<usize> {
+) -> Option<(Position<'a>, Position<'a>)> {
     if !eof {
-        return matcher::seek_lines(
-            lines.iter(),
-            lines.len(),
+        let found = matcher::seek_lines(
+            lines.cursor_from(start.clone()),
+            lines.len() - start.index(),
             pattern.iter(),
             pattern.len(),
-            start,
             false,
-        );
+        )?;
+        return Some((found.begin.position(), found.end.position()));
     }
     let content_len = lines.len() - usize::from(lines.has_sentinel());
     let candidates = [
@@ -89,20 +96,19 @@ fn seek(
     for count in candidates.into_iter().flatten() {
         let Some(index) = count
             .checked_sub(pattern.len())
-            .filter(|index| start <= *index)
+            .filter(|index| start.index() <= *index)
         else {
             continue;
         };
-        if matcher::seek_lines(
-            lines.iter().take(count),
-            count,
+        // EOF is an anchored comparison, not a search for an earlier match.
+        if let Some(found) = matcher::seek_lines(
+            lines.cursor_at(index),
+            pattern.len(),
             pattern.iter(),
             pattern.len(),
-            index,
-            true,
-        ) == Some(index)
-        {
-            return Some(index);
+            false,
+        ) {
+            return Some((found.begin.position(), found.end.position()));
         }
     }
     None
@@ -246,5 +252,164 @@ mod tests {
 
         let error: crate::HostRpcError = err.into();
         assert_eq!(error.details.to_json()["reason"], "hunk_not_found");
+    }
+    #[test]
+    fn pure_append_can_reexpose_a_previously_inserted_terminal_empty_row() {
+        let chunks = vec![
+            chunk(None, &[], &["a", ""], false),
+            chunk(None, &[], &["b"], false),
+            chunk(None, &[""], &["last"], false),
+        ];
+        assert_eq!(apply_hunks("x", &chunks, "\n").unwrap(), "x\na\nb\nlast");
+    }
+
+    #[test]
+    fn successive_hunks_keep_frontier_in_the_surviving_suffix() {
+        let source = (0..200)
+            .map(|index| format!("line-{index}\n"))
+            .collect::<String>();
+        let chunks = (0..200)
+            .map(|index| {
+                chunk(
+                    None,
+                    &[&format!("line-{index}")],
+                    &[&format!("new-{index}")],
+                    false,
+                )
+            })
+            .collect::<Vec<_>>();
+        let expected = (0..200)
+            .map(|index| format!("new-{index}\n"))
+            .collect::<String>();
+        assert_eq!(apply_hunks(&source, &chunks, "\n").unwrap(), expected);
+    }
+
+    fn vector_apply(current: &str, chunks: &[Chunk<'_>]) -> Option<String> {
+        use super::matcher;
+        let mut lines = LineRange::new(current, Selection::Source)
+            .iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut frontier = 0;
+        for (context, old, new, eof) in chunks {
+            let start = match context {
+                Some(context) => {
+                    frontier
+                        + matcher::seek_lines(
+                            lines[frontier..].iter().map(String::as_str),
+                            lines.len() - frontier,
+                            std::iter::once(*context),
+                            1,
+                            false,
+                        )?
+                        .index
+                }
+                None => frontier.min(lines.len()),
+            };
+            let mut old = old.clone();
+            let mut new = new.clone();
+            let seek = |pattern: &[String]| {
+                if !eof {
+                    return matcher::seek_lines(
+                        lines[start..].iter().map(String::as_str),
+                        lines.len() - start,
+                        pattern.iter().map(String::as_str),
+                        pattern.len(),
+                        false,
+                    )
+                    .map(|found| start + found.index);
+                }
+                let sentinel = lines.last().is_some_and(String::is_empty);
+                for count in [
+                    Some(lines.len() - usize::from(sentinel)),
+                    (sentinel && pattern.len() > 1 && pattern.last().is_some_and(String::is_empty))
+                        .then_some(lines.len()),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let Some(index) = count
+                        .checked_sub(pattern.len())
+                        .filter(|index| *index >= start)
+                    else {
+                        continue;
+                    };
+                    if matcher::seek_lines(
+                        lines[index..].iter().map(String::as_str),
+                        pattern.len(),
+                        pattern.iter().map(String::as_str),
+                        pattern.len(),
+                        false,
+                    )
+                    .is_some()
+                    {
+                        return Some(index);
+                    }
+                }
+                None
+            };
+            let found = if old.is_empty() { None } else { seek(&old) };
+            let found = if found.is_none()
+                && !old.is_empty()
+                && *eof
+                && old.len() > 1
+                && old.last().is_some_and(String::is_empty)
+            {
+                old.pop();
+                if new.last().is_some_and(String::is_empty) {
+                    new.pop();
+                }
+                seek(&old)
+            } else {
+                found
+            };
+            let index = if old.is_empty() {
+                if context.is_some() && !eof {
+                    start
+                } else {
+                    lines.len() - usize::from(lines.last().is_some_and(String::is_empty))
+                }
+            } else {
+                found?
+            };
+            frontier =
+                (index + new.len() + usize::from(old.is_empty() && context.is_some() && !eof))
+                    .min(lines.len() - old.len() + new.len());
+            lines.splice(index..index + old.len(), new);
+        }
+        Some(lines.join("\n"))
+    }
+
+    #[test]
+    fn positioned_edits_match_vector_semantics_for_multiple_hunks() {
+        let alphabet = ["a", "b", "a ", "", "—", "-"];
+        let mut random = 23u64;
+        let mut sample = |max: usize| {
+            random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (random >> 32) as usize % max
+        };
+        for case in 0..600 {
+            let source = (0..sample(15))
+                .map(|_| alphabet[sample(alphabet.len())])
+                .collect::<Vec<_>>()
+                .join("\n");
+            let chunks = (0..1 + sample(8))
+                .map(|_| {
+                    let context = (sample(4) == 0).then(|| alphabet[sample(alphabet.len())]);
+                    let old = (0..sample(4))
+                        .map(|_| alphabet[sample(alphabet.len())].to_string())
+                        .collect();
+                    let new = (0..sample(4))
+                        .map(|_| alphabet[sample(alphabet.len())].to_string())
+                        .collect();
+                    (context, old, new, sample(5) == 0)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                apply_hunks(&source, &chunks, "\n").ok(),
+                vector_apply(&source, &chunks),
+                "case={case}, source={source:?}, chunks={chunks:?}"
+            );
+        }
     }
 }
