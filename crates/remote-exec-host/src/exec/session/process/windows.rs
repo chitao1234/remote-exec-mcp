@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use super::super::output_pump::SessionExit;
 use super::super::reader::native_wait::NativeWait;
-use super::{ExitResult, SessionChild, SessionProcess, wait_error};
+use super::{ExitResult, SessionChild, SessionProcess};
 
 impl SessionChild {
     fn with_process_handle<T>(
