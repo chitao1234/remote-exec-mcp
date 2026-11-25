@@ -1,4 +1,7 @@
 #include <algorithm>
+#ifdef REMOTE_EXEC_CPP_TESTING
+#include <atomic>
+#endif
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -23,6 +26,18 @@
 
 namespace {
 
+#ifdef REMOTE_EXEC_CPP_TESTING
+struct AtomicMatchStats {
+    std::atomic<std::size_t> rows{0U};
+    std::atomic<std::size_t> comparisons{0U};
+    std::atomic<std::size_t> hashed_rows{0U};
+} match_stats;
+std::atomic<bool> force_hash_collision{false};
+#define PATCH_COUNT(field) (match_stats.field.fetch_add(1U, std::memory_order_relaxed))
+#else
+#define PATCH_COUNT(field) ((void)0)
+#endif
+
 enum class PatchKind {
     Add,
     Delete,
@@ -43,6 +58,7 @@ struct LineView {
     std::size_t after = 0U;
     TextView view() const { return TextView(data, size); }
     bool equals(const LineView& other) const {
+        PATCH_COUNT(comparisons);
         return size == other.size && (size == 0U || std::memcmp(data, other.data, size) == 0);
     }
 };
@@ -78,6 +94,7 @@ public:
                 --length;
             }
             *line = LineView{source_.data() + content, length, begin, next_};
+            PATCH_COUNT(rows);
             return true;
         }
         return false;
@@ -113,25 +130,26 @@ struct LineRange {
         }
     }
     LineCursor cursor() const { return LineCursor(source, begin, end, selection); }
-    std::size_t boundary(std::size_t lines) const {
-        if (!lines)
-            return begin;
-        if (lines >= count)
-            return end;
-        auto scan = cursor();
-        LineView line;
-        while (lines--)
-            scan.next(&line);
-        return line.after;
-    }
-    LineRange slice(std::size_t start, std::size_t length) const {
-        return LineRange(source, boundary(start), boundary(start + length), selection);
+    LineRange part(
+        std::size_t start,
+        std::size_t finish,
+        std::size_t rows,
+        std::size_t size
+    ) const {
+        LineRange result;
+        result.source = source;
+        result.begin = start;
+        result.end = finish;
+        result.selection = selection;
+        result.count = rows;
+        result.bytes = size;
+        return result;
     }
 };
 
 struct UpdateChunk {
     bool has_change_context = false;
-    std::string change_context;
+    TextView change_context;
     LineRange old_lines;
     LineRange new_lines;
     bool is_end_of_file = false;
@@ -304,33 +322,30 @@ void enforce_patch_file_size(const std::string& path, std::uint64_t length) {
     }
 }
 
-std::string read_text_file(const PathAuthority& authority, const std::string& path) {
-    path_utils::PathMetadata metadata;
-    if (authority.stat(path, &metadata)) {
-        enforce_patch_file_size(path, metadata.size);
-    }
+TextFile read_patch_source(
+    const PathAuthority& authority,
+    const std::string& path,
+    const path_utils::PathMetadata& metadata,
+    bool allow_autodetect
+) {
+    enforce_patch_file_size(path, metadata.size);
     ScopedFile input = authority.open_read(path);
-    if (!input.valid()) {
+    if (!input.valid())
         throw std::runtime_error("unable to read " + path + ": " + system_error_detail());
+    try {
+        // The returned text owns its decoded allocation. Close the source here,
+        // before the same path can be reopened for an in-place write on Windows.
+        return TextFile::load(
+            input.get(),
+            allow_autodetect,
+            PATCH_MAX_FILE_BYTES,
+            static_cast<std::size_t>(metadata.size)
+        );
+    } catch (const TextFileError& error) {
+        if (error.kind() == TextFileError::TOO_LARGE)
+            throw PatchLimitError(exception_message(std::current_exception()));
+        throw;
     }
-    std::string text;
-    char buffer[8192];
-    while (true) {
-        const std::size_t remaining = PATCH_MAX_FILE_BYTES - text.size();
-        const std::size_t wanted = std::min<std::size_t>(sizeof(buffer), remaining + 1U);
-        const std::size_t received = stdio_retry::fread_some(input.get(), buffer, wanted);
-        if (received > 0U) {
-            enforce_patch_file_size(path, text.size() + received);
-            text.append(buffer, received);
-        }
-        if (received < wanted) {
-            if (std::ferror(input.get()) != 0) {
-                throw std::runtime_error("unable to read " + path + ": " + system_error_detail());
-            }
-            break;
-        }
-    }
-    return text;
 }
 
 void remove_file_required(const PathAuthority& authority, const std::string& path) {
@@ -508,12 +523,17 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                 normalize_patch_path(owned_text(suffix(control, 14U)), windows_posix_root);
             advance();
             const auto begin = position();
+            std::size_t rows = 0U, bytes = 0U;
             while (present && !is_structural_line(current.view())) {
                 if (!current.size || current.data[0] != '+')
                     throw PatchDiagnostic("invalid_add_line", "add file lines must start with +");
+                ++rows;
+                bytes += current.size - 1U;
                 advance();
             }
-            action.lines = LineRange(patch_text, begin, position(), LineSelection::New);
+            action.lines.source = patch_text;
+            action.lines.selection = LineSelection::New;
+            action.lines = action.lines.part(begin, position(), rows, bytes);
         } else if (starts_with(control, "*** Delete File: ")) {
             action.kind = PatchKind::Delete;
             action.path =
@@ -541,19 +561,34 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                                 "invalid update hunk header"
                             );
                         chunk.has_change_context = true;
-                        chunk.change_context = owned_text(suffix(header, 3U));
+                        chunk.change_context = suffix(header, 3U);
                     }
                     advance();
                 } else if (!action.chunks.empty()) {
                     throw PatchDiagnostic("invalid_hunk_header", "invalid update hunk header");
                 }
                 const auto begin = position();
+                std::size_t old_rows = 0U, new_rows = 0U, old_bytes = 0U, new_bytes = 0U;
                 while (present
                        && (!current.size || current.data[0] == ' ' || current.data[0] == '+'
-                           || current.data[0] == '-'))
+                           || current.data[0] == '-')) {
+                    const auto content_bytes = current.size ? current.size - 1U : 0U;
+                    if (!current.size || current.data[0] != '+') {
+                        ++old_rows;
+                        old_bytes += content_bytes;
+                    }
+                    if (!current.size || current.data[0] != '-') {
+                        ++new_rows;
+                        new_bytes += content_bytes;
+                    }
                     advance();
-                chunk.old_lines = LineRange(patch_text, begin, position(), LineSelection::Old);
-                chunk.new_lines = LineRange(patch_text, begin, position(), LineSelection::New);
+                }
+                chunk.old_lines.source = patch_text;
+                chunk.old_lines.selection = LineSelection::Old;
+                chunk.old_lines = chunk.old_lines.part(begin, position(), old_rows, old_bytes);
+                chunk.new_lines.source = patch_text;
+                chunk.new_lines.selection = LineSelection::New;
+                chunk.new_lines = chunk.new_lines.part(begin, position(), new_rows, new_bytes);
                 if (present && equals(trim_patch_whitespace(current.view()), "*** End of File")) {
                     chunk.is_end_of_file = true;
                     advance();
@@ -574,91 +609,199 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
     throw PatchDiagnostic("invalid_footer", "invalid patch footer");
 }
 
-// Each hunk adds at most two surviving original ranges and one patch range.
-// An iterator scans lines lazily, including text installed by previous hunks.
+// Ranges borrow the immutable source/request. Positions are values, never
+// pointers into ranges_: replacing a hunk may relocate descriptor storage.
 class LineSequence {
 public:
-    explicit LineSequence(LineRange range) {
-        if (range.count)
-            ranges_.push_back(range);
-    }
-    std::size_t count() const {
-        std::size_t result = 0U;
-        for (const auto& range : ranges_)
-            result += range.count;
-        return result;
-    }
-    std::size_t rendered_size(std::size_t newline_size) const {
-        std::size_t result = 0U;
-        for (const auto& range : ranges_)
-            result += range.bytes + range.count * newline_size;
-        return result;
-    }
+    struct Position {
+        std::size_t range = 0U;
+        std::size_t physical = 0U;
+        std::size_t range_rows = 0U;
+        std::size_t range_bytes = 0U;
+        std::size_t row = 0U;
+        std::size_t bytes = 0U;
+    };
+    struct Match {
+        Position begin;
+        Position end;
+    };
     class Iterator {
     public:
-        explicit Iterator(const std::vector<LineRange>& ranges) : ranges_(&ranges) {}
+        Iterator(const std::vector<LineRange>& ranges, Position position)
+            : ranges_(&ranges), position_(position) {
+            normalize();
+        }
         bool next(LineView* line) {
-            for (;;) {
-                if (current_.next(line))
-                    return true;
-                if (index_ == ranges_->size())
-                    return false;
-                current_ = (*ranges_)[index_++].cursor();
+            if (position_.range == ranges_->size())
+                return false;
+            const auto& range = (*ranges_)[position_.range];
+            LineCursor scan(range.source, position_.physical, range.end, range.selection);
+            if (!scan.next(line))
+                return false;
+            position_.physical = line->after;
+            ++position_.range_rows;
+            position_.range_bytes += line->size;
+            ++position_.row;
+            position_.bytes += line->size;
+            normalize();
+            return true;
+        }
+        Position position() const { return position_; }
+        void advance(std::size_t rows) {
+            LineView ignored;
+            while (rows && position_.range != ranges_->size()) {
+                const auto& range = (*ranges_)[position_.range];
+                const auto remaining = range.count - position_.range_rows;
+                if (rows >= remaining) {
+                    position_.row += remaining;
+                    position_.bytes += range.bytes - position_.range_bytes;
+                    rows -= remaining;
+                    position_.range_rows = range.count;
+                    normalize();
+                } else {
+                    next(&ignored);
+                    --rows;
+                }
             }
         }
 
     private:
-        const std::vector<LineRange>* ranges_;
-        std::size_t index_ = 0U;
-        LineCursor current_;
-    };
-    Iterator cursor(std::size_t skip = 0U) const {
-        Iterator it(ranges_);
-        LineView ignored;
-        while (skip-- && it.next(&ignored)) {
-        }
-        return it;
-    }
-    std::size_t find(const LineRange& needle, std::size_t start, bool eof) const {
-        const auto total = count();
-        if (needle.count > total || start > total - needle.count)
-            return std::string::npos;
-        auto candidate = eof ? total - needle.count : start;
-        auto scan = cursor(candidate);
-        for (; candidate <= total - needle.count; ++candidate) {
-            auto look = scan;
-            auto pattern = needle.cursor();
-            LineView expected, actual;
-            bool matched = true;
-            while (pattern.next(&expected)) {
-                if (!look.next(&actual) || !actual.equals(expected)) {
-                    matched = false;
-                    break;
-                }
+        void normalize() {
+            while (position_.range < ranges_->size()
+                   && position_.range_rows == (*ranges_)[position_.range].count) {
+                ++position_.range;
+                position_.range_rows = 0U;
+                position_.range_bytes = 0U;
+                position_.physical =
+                    position_.range < ranges_->size() ? (*ranges_)[position_.range].begin : 0U;
             }
-            if (matched)
-                return candidate;
-            if (eof || !scan.next(&actual))
-                break;
         }
-        return std::string::npos;
+        const std::vector<LineRange>* ranges_;
+        Position position_;
+    };
+
+    explicit LineSequence(LineRange range) : count_(range.count), bytes_(range.bytes) {
+        if (range.count)
+            ranges_.push_back(range);
     }
-    std::size_t find_context(const std::string& text, std::size_t start) const {
+    std::size_t count() const { return count_; }
+    std::size_t rendered_size(std::size_t newline_size) const {
+        return bytes_ + count_ * newline_size;
+    }
+    Position start() const {
+        Position result;
+        if (!ranges_.empty())
+            result.physical = ranges_.front().begin;
+        return result;
+    }
+    Position end() const {
+        Position result;
+        result.range = ranges_.size();
+        result.row = count_;
+        result.bytes = bytes_;
+        return result;
+    }
+    Iterator cursor() const { return Iterator(ranges_, start()); }
+    Iterator cursor(Position position) const { return Iterator(ranges_, position); }
+
+    bool find(const LineRange& needle, Position start, bool eof, Match* result) const {
+        if (needle.count > count_ || start.row > count_ - needle.count)
+            return false;
+        auto scan = cursor(start);
+        if (eof)
+            scan.advance(count_ - needle.count - start.row);
+        // Most hunks match the saved frontier exactly. Avoid hash setup there.
+        if (match_at(scan, needle, result))
+            return true;
+        if (eof)
+            return false;
+        const auto last = count_ - needle.count;
+        LineView ignored;
+        if (needle.count <= 8U) {
+            while (scan.position().row < last) {
+                scan.next(&ignored);
+                if (match_at(scan, needle, result))
+                    return true;
+            }
+            return false;
+        }
+
+        // Two cursors make a rolling line window without storing one hash per
+        // source/pattern line. Fingerprints only filter: equality is verified.
+        const std::uint64_t base = 0x100000001b3ULL;
+        std::uint64_t expected = 0U, window = 0U, power = 1U;
+        auto pattern = needle.cursor();
+        auto tail = scan;
+        LineView old, next;
+        for (std::size_t i = 0U; i < needle.count; ++i) {
+            pattern.next(&next);
+            expected = expected * base + line_hash(next);
+            tail.next(&next);
+            window = window * base + line_hash(next);
+            if (i + 1U < needle.count)
+                power *= base;
+        }
+        while (scan.position().row < last) {
+            scan.next(&old);
+            tail.next(&next);
+            window = (window - line_hash(old) * power) * base + line_hash(next);
+            if (window == expected && match_at(scan, needle, result))
+                return true;
+        }
+        return false;
+    }
+    bool find_context(TextView text, Position start, Position* result) const {
         auto scan = cursor(start);
         LineView line;
-        for (; scan.next(&line); ++start)
-            if (line.size == text.size()
-                && (!line.size || std::memcmp(line.data, text.data(), line.size) == 0))
-                return start;
-        return std::string::npos;
+        auto position = scan.position();
+        const LineView expected(text.data(), text.size(), 0U, 0U);
+        while (scan.next(&line)) {
+            if (line.equals(expected)) {
+                *result = position;
+                return true;
+            }
+            position = scan.position();
+        }
+        return false;
     }
-    void replace(std::size_t start, std::size_t removed, const LineRange& inserted) {
-        std::vector<LineRange> next;
-        append_slice(&next, 0U, start);
+    Position replace(const Match& match, const LineRange& inserted) {
+        const auto& begin = match.begin;
+        const auto& end = match.end;
+        scratch_.clear();
+        scratch_.reserve(ranges_.size() + 2U);
+        scratch_.insert(scratch_.end(), ranges_.begin(), ranges_.begin() + begin.range);
+        if (begin.range_rows) {
+            const auto& range = ranges_[begin.range];
+            scratch_.push_back(
+                range.part(range.begin, begin.physical, begin.range_rows, begin.range_bytes)
+            );
+        }
         if (inserted.count)
-            next.push_back(inserted);
-        append_slice(&next, start + removed, count());
-        ranges_ = std::move(next);
+            scratch_.push_back(inserted);
+        Position next;
+        next.range = scratch_.size();
+        next.row = begin.row + inserted.count;
+        next.bytes = begin.bytes + inserted.bytes;
+        if (end.range < ranges_.size()) {
+            const auto& range = ranges_[end.range];
+            if (end.range_rows) {
+                scratch_.push_back(range.part(
+                    end.physical,
+                    range.end,
+                    range.count - end.range_rows,
+                    range.bytes - end.range_bytes
+                ));
+            } else {
+                scratch_.push_back(range);
+            }
+            scratch_.insert(scratch_.end(), ranges_.begin() + end.range + 1U, ranges_.end());
+        }
+        count_ = count_ - (end.row - begin.row) + inserted.count;
+        bytes_ = bytes_ - (end.bytes - begin.bytes) + inserted.bytes;
+        ranges_.swap(scratch_);
+        if (next.range < ranges_.size())
+            next.physical = ranges_[next.range].begin;
+        return next;
     }
     void chunks(
         LineEndingKind ending,
@@ -687,44 +830,61 @@ public:
     }
 
 private:
-    void append_slice(std::vector<LineRange>* result, std::size_t begin, std::size_t end) const {
-        std::size_t offset = 0U;
-        for (const auto& range : ranges_) {
-            const auto from = std::max(begin, offset);
-            const auto through = std::min(end, offset + range.count);
-            if (from < through) {
-                if (from == offset && through == offset + range.count)
-                    result->push_back(range);
-                else
-                    result->push_back(range.slice(from - offset, through - from));
-            }
-            offset += range.count;
-            if (offset >= end)
-                break;
+    static bool match_at(Iterator scan, const LineRange& needle, Match* result) {
+        const auto begin = scan.position();
+        auto pattern = needle.cursor();
+        LineView expected, actual;
+        while (pattern.next(&expected)) {
+            if (!scan.next(&actual) || !actual.equals(expected))
+                return false;
         }
+        result->begin = begin;
+        result->end = scan.position();
+        return true;
+    }
+    static std::uint64_t line_hash(const LineView& line) {
+        PATCH_COUNT(hashed_rows);
+#ifdef REMOTE_EXEC_CPP_TESTING
+        if (force_hash_collision)
+            return 0U;
+#endif
+        std::uint64_t result = 0xcbf29ce484222325ULL;
+        for (std::size_t i = 0U; i < line.size; ++i) {
+            result ^= static_cast<unsigned char>(line.data[i]);
+            result *= 0x100000001b3ULL;
+        }
+        result ^= static_cast<std::uint64_t>(line.size);
+        return result * 0x100000001b3ULL;
     }
     std::vector<LineRange> ranges_;
+    std::vector<LineRange> scratch_;
+    std::size_t count_;
+    std::size_t bytes_;
 };
 
-void apply_update_chunk(LineSequence* lines, std::size_t* cursor, const UpdateChunk& chunk) {
-    auto search_start = std::min(*cursor, lines->count());
-    if (chunk.has_change_context) {
-        search_start = lines->find_context(chunk.change_context, *cursor);
-        if (search_start == std::string::npos)
-            throw PatchDiagnostic("context_not_found", "patch context not found");
-    }
+void apply_update_chunk(
+    LineSequence* lines,
+    LineSequence::Position* frontier,
+    const UpdateChunk& chunk
+) {
+    auto search_start = *frontier;
+    if (chunk.has_change_context
+        && !lines->find_context(chunk.change_context, search_start, &search_start))
+        throw PatchDiagnostic("context_not_found", "patch context not found");
+    LineSequence::Match match;
     if (chunk.old_lines.count) {
-        const auto start = lines->find(chunk.old_lines, search_start, chunk.is_end_of_file);
-        if (start == std::string::npos)
+        if (!lines->find(chunk.old_lines, search_start, chunk.is_end_of_file, &match))
             throw PatchDiagnostic("hunk_not_found", "patch removal not found");
-        lines->replace(start, chunk.old_lines.count, chunk.new_lines);
-        *cursor = start + chunk.new_lines.count;
     } else {
-        const auto start =
-            chunk.has_change_context && !chunk.is_end_of_file ? search_start : lines->count();
-        lines->replace(start, 0U, chunk.new_lines);
-        *cursor = start + chunk.new_lines.count
-                  + (chunk.has_change_context && !chunk.is_end_of_file ? 1U : 0U);
+        match.begin =
+            chunk.has_change_context && !chunk.is_end_of_file ? search_start : lines->end();
+        match.end = match.begin;
+    }
+    *frontier = lines->replace(match, chunk.new_lines);
+    if (!chunk.old_lines.count && chunk.has_change_context && !chunk.is_end_of_file) {
+        auto skip = lines->cursor(*frontier);
+        skip.advance(1U);
+        *frontier = skip.position();
     }
 }
 
@@ -750,11 +910,13 @@ void write_sequence(
             throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
     };
     TextEncoder encoder(encoding);
+    // Original ranges came from validated source text; patch context matched
+    // that source exactly, and added ranges passed introduced-text preflight.
     lines.chunks(ending, [&](const char* data, std::size_t size) {
         // Conversion and byte checks happen on each bounded chunk. Opening is
         // deferred until the first encoded chunk is ready, without retaining
         // a second whole file or encoding the output twice.
-        encoder.feed(data, size, [&](const char* bytes, std::size_t count) {
+        encoder.feed_validated(data, size, [&](const char* bytes, std::size_t count) {
             enforce_patch_file_size(path, written + count);
             open_output();
             if (!stdio_retry::fwrite_all(output.get(), bytes, count))
@@ -774,11 +936,11 @@ void write_sequence(
         throw std::runtime_error("unable to write " + path + ": " + system_error_detail());
 }
 
-void validate_introduced(const LineRange& range, const DetectedTextEncoding& encoding) {
+void validate_introduced(const LineRange& range, NewTextValidator* validator) {
     LineCursor cursor(range.source, range.begin, range.end, LineSelection::Added);
     LineView line;
     while (cursor.next(&line))
-        validate_new_text(encoding, line.data, line.size);
+        validator->feed(line.data, line.size);
 }
 
 void require_metadata_or_missing(
@@ -851,7 +1013,9 @@ void execute_action(
                 throw;
             }
         }
-        validate_introduced(action.lines, encoding);
+        NewTextValidator validator(encoding);
+        validate_introduced(action.lines, &validator);
+        validator.finish();
         write_sequence(authority, source, LineSequence(action.lines), LineEndingKind::Lf, encoding);
         return;
     }
@@ -863,7 +1027,7 @@ void execute_action(
     if (!metadata.is_regular_file)
         throw std::runtime_error("patch target is not a file: " + source);
     auto current =
-        TextFile::from_bytes(read_text_file(authority, source), options.allow_encoding_autodetect);
+        read_patch_source(authority, source, metadata, options.allow_encoding_autodetect);
     const auto destination =
         action.move_to.empty()
             ? source
@@ -872,7 +1036,7 @@ void execute_action(
     if (remove_source)
         ensure_writable_file_target(authority, destination);
     LineSequence lines(LineRange(current.text(), 0U, current.text().size()));
-    std::size_t cursor = 0U;
+    auto cursor = lines.start();
     for (std::size_t i = 0U; i < action.chunks.size(); ++i) {
         try {
             apply_update_chunk(&lines, &cursor, action.chunks[i]);
@@ -881,8 +1045,10 @@ void execute_action(
             throw;
         }
     }
+    NewTextValidator validator(current.encoding());
     for (const auto& chunk : action.chunks)
-        validate_introduced(chunk.new_lines, current.encoding());
+        validate_introduced(chunk.new_lines, &validator);
+    validator.finish();
     write_sequence(
         authority,
         destination,
@@ -998,3 +1164,21 @@ PatchApplyResult apply_patch_view_with_options(
     }
     return PatchApplyResult{out.str(), summary, parsed.environment_id};
 }
+
+#ifdef REMOTE_EXEC_CPP_TESTING
+namespace patch_testing {
+void reset_match_stats(bool collide) {
+    match_stats.rows.store(0U, std::memory_order_relaxed);
+    match_stats.comparisons.store(0U, std::memory_order_relaxed);
+    match_stats.hashed_rows.store(0U, std::memory_order_relaxed);
+    force_hash_collision.store(collide, std::memory_order_relaxed);
+}
+MatchStats get_match_stats() {
+    MatchStats result;
+    result.rows = match_stats.rows.load(std::memory_order_relaxed);
+    result.comparisons = match_stats.comparisons.load(std::memory_order_relaxed);
+    result.hashed_rows = match_stats.hashed_rows.load(std::memory_order_relaxed);
+    return result;
+}
+} // namespace patch_testing
+#endif

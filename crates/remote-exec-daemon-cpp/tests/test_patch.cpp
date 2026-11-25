@@ -1,5 +1,6 @@
 #include "test_assert.h"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,7 @@
 #include "patch/patch_engine.h"
 #include "test_allocation.h"
 #include "test_filesystem.h"
+#include "test_patch_codecs.h"
 
 namespace fs = test_fs;
 
@@ -694,6 +696,150 @@ static void assert_patch_size_limits(const fs::path& root) {
     TEST_ASSERT(!fs::exists(oversized));
 }
 
+static std::string patch_lines(const std::vector<std::string>& lines, char prefix = 0) {
+    std::string text;
+    for (const auto& line : lines) {
+        if (prefix)
+            text.push_back(prefix);
+        text += line;
+        text.push_back('\n');
+    }
+    return text;
+}
+
+static void assert_patch_matcher_differential(const fs::path& root) {
+    // A small independent vector oracle keeps matching priority and the exact
+    // C++ EOF semantics visible while exercising both direct and rolling scans.
+    std::uint32_t random = 0x4237U;
+    const auto next = [&]() {
+        random = random * 1664525U + 1013904223U;
+        return random;
+    };
+    const auto path = root / "matcher-oracle.txt";
+    const auto name = fs::name_string("matcher-oracle.txt");
+    for (unsigned trial = 0U; trial < 200U; ++trial) {
+        std::vector<std::string> source;
+        const auto rows = 12U + next() % 40U;
+        for (unsigned i = 0U; i < rows; ++i)
+            source.push_back(std::string(next() % 3U, static_cast<char>('a' + next() % 3U)));
+        const auto begin = next() % rows;
+        const auto count = 1U + next() % std::min<std::size_t>(16U, rows - begin);
+        std::vector<std::string> old(source.begin() + begin, source.begin() + begin + count);
+        if (trial % 3U == 0U)
+            old.back() += "missing";
+        const bool eof = trial % 4U == 0U;
+        const std::vector<std::string> replacement = {"replacement", trial % 2U ? "tail" : ""};
+        const auto original = patch_lines(source);
+        write_text(path, original);
+        std::size_t match = std::string::npos;
+        for (std::size_t candidate = eof ? rows - count : 0U; candidate <= rows - count;
+             ++candidate) {
+            if (std::equal(old.begin(), old.end(), source.begin() + candidate)) {
+                match = candidate;
+                break;
+            }
+            if (eof)
+                break;
+        }
+        const auto patch = "*** Begin Patch\n*** Update File: " + name + "\n@@\n"
+                           + patch_lines(old, '-') + patch_lines(replacement, '+')
+                           + (eof ? "*** End of File\n" : "") + "*** End Patch\n";
+        patch_testing::reset_match_stats(trial % 2U == 0U);
+        if (match == std::string::npos) {
+            expect_patch_failure(root, patch);
+            TEST_ASSERT_EQ((read_text(path)), (original));
+        } else {
+            source.erase(source.begin() + match, source.begin() + match + count);
+            source.insert(source.begin() + match, replacement.begin(), replacement.end());
+            apply_patch(root.string(), patch);
+            TEST_ASSERT_EQ((read_text(path)), (patch_lines(source)));
+        }
+    }
+    patch_testing::reset_match_stats();
+}
+
+static void assert_patch_matcher_scan_costs(const fs::path& root) {
+    const auto path = root / "matcher-cost.txt";
+    const auto name = fs::name_string("matcher-cost.txt");
+    for (const std::size_t rows : {2048U, 4096U, 8192U}) {
+        const auto pattern_rows = rows / 8U;
+        std::string text, pattern;
+        for (std::size_t i = 0U; i < rows; ++i)
+            text += "a\n";
+        for (std::size_t i = 1U; i < pattern_rows; ++i)
+            pattern += " a\n";
+        pattern += "-b\n+changed\n";
+        write_text(path, text);
+        patch_testing::reset_match_stats();
+        expect_patch_failure(
+            root,
+            "*** Begin Patch\n*** Update File: " + name + "\n@@\n" + pattern + "*** End Patch\n"
+        );
+        const auto stats = patch_testing::get_match_stats();
+        TEST_ASSERT(stats.rows < 8U * rows);
+        TEST_ASSERT(stats.comparisons <= pattern_rows);
+        TEST_ASSERT(stats.hashed_rows <= 3U * rows);
+        TEST_ASSERT_EQ((read_text(path)), (text));
+        if (std::getenv("REMOTE_EXEC_CPP_PATCH_BENCH"))
+            std::fprintf(
+                stderr,
+                "patch repeated-prefix mismatch: rows=%llu pattern=%llu advances=%llu "
+                "comparisons=%llu hashed_rows=%llu\n",
+                static_cast<unsigned long long>(rows),
+                static_cast<unsigned long long>(pattern_rows),
+                static_cast<unsigned long long>(stats.rows),
+                static_cast<unsigned long long>(stats.comparisons),
+                static_cast<unsigned long long>(stats.hashed_rows)
+            );
+    }
+
+    std::string source, patch = "*** Begin Patch\n*** Update File: " + name + "\n";
+    std::string expected;
+    const std::size_t rows = 8192U;
+    for (std::size_t i = 0U; i < rows; ++i) {
+        const auto line = "row-" + std::to_string(i);
+        source += line + "\n";
+        if (i % 8U == 0U) {
+            patch += "@@\n-" + line + "\n+replaced\n";
+            expected += "replaced\n";
+        } else {
+            expected += line + "\n";
+        }
+    }
+    patch += "*** End Patch\n";
+    write_text(path, source);
+    patch_testing::reset_match_stats();
+    apply_patch(root.string(), patch);
+    const auto stats = patch_testing::get_match_stats();
+    TEST_ASSERT(stats.rows < rows * 8U);
+    TEST_ASSERT_EQ((read_text(path)), (expected));
+    if (std::getenv("REMOTE_EXEC_CPP_PATCH_BENCH"))
+        std::fprintf(
+            stderr,
+            "patch 1024 hunks: advances=%llu comparisons=%llu\n",
+            static_cast<unsigned long long>(stats.rows),
+            static_cast<unsigned long long>(stats.comparisons)
+        );
+
+    if (std::getenv("REMOTE_EXEC_CPP_PATCH_BENCH")) {
+        const auto started = std::chrono::steady_clock::now();
+        for (unsigned i = 0U; i < 20U; ++i) {
+            write_text(path, source);
+            apply_patch(root.string(), patch);
+        }
+        const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - started
+        )
+                                 .count();
+        std::fprintf(
+            stderr,
+            "patch benchmark: 20 x 1024 hunks / 8192 rows = %lld us\n",
+            static_cast<long long>(elapsed)
+        );
+    }
+    patch_testing::reset_match_stats();
+}
+
 static bool reduced_patch_test_profile_enabled() {
     const char* profile = std::getenv("REMOTE_EXEC_CPP_PATCH_TEST_PROFILE");
     return profile && std::strcmp(profile, "REDUCED") == 0;
@@ -710,6 +856,9 @@ int main() {
         std::fprintf(stderr, "test_patch: REDUCED profile enabled\n");
 
     const fs::path root = make_test_root();
+    test_patch_codecs::run(root);
+    assert_patch_matcher_differential(root);
+    assert_patch_matcher_scan_costs(root);
     assert_streaming_encoding_detection(root);
     if (!reduced_profile) {
         assert_text_ownership_and_chunk_encoding();

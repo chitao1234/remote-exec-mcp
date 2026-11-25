@@ -433,7 +433,7 @@ bool decode_gb18030(EncodedBytes bytes, std::string* out) {
 
 // Reads one UTF-8 code point. Returns false on malformed input so the encoder
 // never emits bytes for text it cannot represent.
-bool next_utf8_code_point(const std::string& text, std::size_t* offset, std::uint32_t* out) {
+bool next_utf8_code_point(EncodedBytes text, std::size_t* offset, std::uint32_t* out) {
     const unsigned char first = static_cast<unsigned char>(text[*offset]);
     if (first < 0x80U) {
         *out = first;
@@ -470,7 +470,7 @@ bool next_utf8_code_point(const std::string& text, std::size_t* offset, std::uin
     return true;
 }
 
-bool encode_single_byte(const LegacyEncoding& encoding, const std::string& utf8, std::string* out) {
+bool encode_single_byte(const LegacyEncoding& encoding, EncodedBytes utf8, std::string* out) {
     std::size_t offset = 0U;
     while (offset < utf8.size()) {
         std::uint32_t code_point = 0U;
@@ -550,7 +550,7 @@ bool encode_two_byte_pointer(
     }
 }
 
-bool encode_multi_byte(const LegacyEncoding& encoding, const std::string& utf8, std::string* out) {
+bool encode_multi_byte(const LegacyEncoding& encoding, EncodedBytes utf8, std::string* out) {
     std::size_t offset = 0U;
     while (offset < utf8.size()) {
         std::uint32_t code_point = 0U;
@@ -742,7 +742,7 @@ bool Iso2022JpEncoder::feed(
 ) {
     bytes_out->clear();
     std::size_t offset = 0U;
-    const std::string input(utf8, size);
+    const EncodedBytes input{utf8, size};
     while (offset < size) {
         std::uint32_t code_point = 0U;
         if (!next_utf8_code_point(input, &offset, &code_point)
@@ -887,8 +887,18 @@ bool legacy_encoding_encode(
     const std::string& utf8,
     std::string* bytes_out
 ) {
+    return legacy_encoding_encode(encoding, utf8.data(), utf8.size(), bytes_out);
+}
+
+bool legacy_encoding_encode(
+    const LegacyEncoding& encoding,
+    const char* text,
+    std::size_t size,
+    std::string* bytes_out
+) {
+    const EncodedBytes utf8{text, size};
     bytes_out->clear();
-    bytes_out->reserve(utf8.size());
+    bytes_out->reserve(size);
 
     if (encoding.id >= LEGACY_ENCODING_SINGLE_BYTE_BASE) {
         if (encoding.single_byte_index >= wt::SINGLE_BYTE_ENCODING_COUNT) {
@@ -901,7 +911,7 @@ bool legacy_encoding_encode(
     }
     if (encoding.id == LEGACY_ENCODING_ISO_2022_JP) {
         Iso2022JpEncoder encoder;
-        return encoder.feed(utf8.data(), utf8.size(), true, bytes_out);
+        return encoder.feed(text, size, true, bytes_out);
     }
 
     return encode_multi_byte(encoding, utf8, bytes_out);
