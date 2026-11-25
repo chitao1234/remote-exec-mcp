@@ -1617,12 +1617,18 @@ mod recovery_tests {
         let sink = transcripts
             .remote_sink(state.targets["local"].backend(), "idle-archive".into())
             .unwrap();
-        assert!(
-            sink.open()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("does not support transcript sinks")
+        let sink_error = sink.open().await.unwrap_err();
+        let sink_error = sink_error
+            .downcast_ref::<remote_exec_proto::error::Error>()
+            .expect("unsupported local sink is structured");
+        assert_eq!(sink_error.code.as_str(), "internal_error");
+        assert_eq!(sink_error.operation.as_deref(), Some("transcript_sink"));
+        assert_eq!(
+            sink_error
+                .details
+                .get("reason")
+                .and_then(|value| value.as_str()),
+            Some("sink_unsupported")
         );
         let entered = tokio_util::sync::CancellationToken::new();
         let initialization = entered.clone();
@@ -1648,13 +1654,18 @@ mod recovery_tests {
         );
         assert!(state.run_owned_work(async { Ok(()) }).await.is_err());
         assert!(waiter.await.unwrap().is_err());
-        assert!(
-            sink.open()
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("sink is closed"),
-            "retained sink handle cannot keep its manager alive"
+        let closed_error = sink.open().await.unwrap_err();
+        let closed_error = closed_error
+            .downcast_ref::<remote_exec_proto::error::Error>()
+            .expect("closed sink errors stay structured");
+        assert_eq!(closed_error.code.as_str(), "internal_error");
+        assert_eq!(closed_error.operation.as_deref(), Some("transcript_sink"));
+        assert_eq!(
+            closed_error
+                .details
+                .get("reason")
+                .and_then(|value| value.as_str()),
+            Some("sink_closed")
         );
         let resumed = transcripts
             .get_or_start("new-work", async {
