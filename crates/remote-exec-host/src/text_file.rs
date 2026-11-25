@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufWriter};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufWriter};
 use tokio_util::sync::CancellationToken;
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
@@ -34,6 +34,93 @@ pub(crate) enum TextFileError {
 }
 
 impl TextFile {
+    /// Load one patch source. UTF-8 transfers the raw allocation directly;
+    /// other encodings release it before collecting the decoded document.
+    pub(crate) async fn read_file(
+        file: &mut tokio::fs::File,
+        allow_autodetect: bool,
+        max_bytes: u64,
+    ) -> Result<Self, TextFileError> {
+        let length = file.metadata().await.map_err(TextFileError::Io)?.len();
+        if length > max_bytes {
+            return Err(TextFileError::TooLarge(max_bytes));
+        }
+        let mut bytes = Vec::with_capacity(length.min(usize::MAX as u64) as usize);
+        file.take(max_bytes.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(TextFileError::Io)?;
+        if bytes.len() as u64 > max_bytes {
+            return Err(TextFileError::TooLarge(max_bytes));
+        }
+
+        // Canonical ISO-2022-JP can be ASCII and must precede UTF-8 identity.
+        // Validate the candidate into a discard sink, retaining only scratch.
+        let mut decoded_bytes = 0;
+        let iso = if allow_autodetect
+            && Encoding::for_bom(&bytes).is_none()
+            && has_iso2022_jp_jis_escape(&bytes)
+        {
+            let mut input = bytes.as_slice();
+            match decode_validated_reader(&mut input, ISO_2022_JP, 0, max_bytes, None, |block| {
+                decoded_bytes += block.len();
+            })
+            .await
+            {
+                Ok(()) => true,
+                Err(error @ TextFileError::Binary(_)) => return Err(error),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        let (encoding, bom) = if iso {
+            (ISO_2022_JP, Vec::new())
+        } else {
+            match String::from_utf8(bytes) {
+                Ok(text) => {
+                    return Ok(Self {
+                        text,
+                        encoding: TextEncoding::Utf8,
+                    });
+                }
+                Err(error) if !allow_autodetect => {
+                    return Err(TextFileError::Decode(error.to_string()));
+                }
+                Err(error) => bytes = error.into_bytes(),
+            }
+            let (encoding, bom_len) = detect_encoding(&bytes);
+            // Count into a discard sink before releasing the raw document.
+            // Otherwise geometric growth can transiently retain two large
+            // decoded allocations, undoing the source-buffer memory saving.
+            decoded_bytes = 0;
+            let mut input = &bytes[bom_len..];
+            decode_validated_reader(
+                &mut input,
+                encoding,
+                bom_len as u64,
+                max_bytes,
+                None,
+                |block| decoded_bytes += block.len(),
+            )
+            .await?;
+            (encoding, bytes[..bom_len].to_vec())
+        };
+        drop(bytes);
+        file.seek(std::io::SeekFrom::Start(bom.len() as u64))
+            .await
+            .map_err(TextFileError::Io)?;
+        let mut text = String::with_capacity(decoded_bytes);
+        decode_validated_reader(file, encoding, bom.len() as u64, max_bytes, None, |block| {
+            text.push_str(block)
+        })
+        .await?;
+        Ok(Self {
+            text,
+            encoding: TextEncoding::Detected { encoding, bom },
+        })
+    }
+
     #[cfg(test)]
     pub(crate) fn encode(&self, text: &str) -> Result<Vec<u8>, TextFileError> {
         match &self.encoding {
@@ -643,15 +730,29 @@ async fn validate_detected_stream(
     file.seek(std::io::SeekFrom::Start(bom_len as u64))
         .await
         .map_err(TextFileError::Io)?;
+    decode_validated_reader(file, encoding, bom_len as u64, max_bytes, cancel, |_| {}).await
+}
+
+/// Shared validation for a file read or a borrowed candidate buffer. A sink
+/// consumes each decoded block before scratch is reused; it never owns input.
+async fn decode_validated_reader(
+    reader: &mut (impl AsyncRead + Unpin),
+    encoding: &'static Encoding,
+    initial_bytes: u64,
+    max_bytes: u64,
+    cancel: Option<&CancellationToken>,
+    mut decoded_sink: impl FnMut(&str),
+) -> Result<(), TextFileError> {
     let mut decoder = encoding.new_decoder_without_bom_handling();
     let mut encoder = encoding.new_encoder();
     let mut input = vec![0; 32 * 1024].into_boxed_slice();
     let mut decoded = vec![0; 32 * 1024].into_boxed_slice();
     let mut encoded = vec![0; 64 * 1024].into_boxed_slice();
     let mut originals = VecDeque::<u8>::with_capacity(64 * 1024);
-    let mut total = bom_len as u64;
+    let mut total = initial_bytes;
     let mut characters = 0u64;
     let mut controls = 0u64;
+    let mut has_nul = false;
     let roundtrip_error = || {
         TextFileError::Decode(format!(
             "detected {} content did not round-trip cleanly",
@@ -666,7 +767,7 @@ async fn validate_detected_stream(
                 .saturating_add(1)
                 .min(usize::MAX as u64) as usize,
         );
-        let count = file
+        let count = reader
             .read(&mut input[..wanted])
             .await
             .map_err(TextFileError::Io)?;
@@ -697,12 +798,7 @@ async fn validate_detected_stream(
             }
             let text = std::str::from_utf8(&decoded[..written]).expect("decoder produces UTF-8");
             for ch in text.chars() {
-                if ch == '\0' {
-                    return Err(TextFileError::Binary(format!(
-                        "detected {} content does not look like text",
-                        encoding.name()
-                    )));
-                }
+                has_nul |= ch == '\0';
                 characters += 1;
                 controls +=
                     u64::from(ch.is_control() && !matches!(ch, '\n' | '\r' | '\t' | '\u{000c}'));
@@ -739,6 +835,7 @@ async fn validate_detected_stream(
                     }
                 }
             }
+            decoded_sink(text);
             if result == DecoderResult::InputEmpty {
                 break;
             }
@@ -750,7 +847,7 @@ async fn validate_detected_stream(
     if !originals.is_empty() {
         return Err(roundtrip_error());
     }
-    if controls > 0 && controls.saturating_mul(20) > characters.max(1) {
+    if has_nul || (controls > 0 && controls.saturating_mul(20) > characters.max(1)) {
         return Err(TextFileError::Binary(format!(
             "detected {} content does not look like text",
             encoding.name()
@@ -760,11 +857,15 @@ async fn validate_detected_stream(
 }
 
 fn compare_encoded(originals: &mut VecDeque<u8>, encoded: &[u8]) -> Result<(), ()> {
-    for &byte in encoded {
-        if originals.pop_front() != Some(byte) {
-            return Err(());
-        }
+    if encoded.len() > originals.len() {
+        return Err(());
     }
+    let (first, second) = originals.as_slices();
+    let split = encoded.len().min(first.len());
+    if encoded[..split] != first[..split] || encoded[split..] != second[..encoded.len() - split] {
+        return Err(());
+    }
+    originals.drain(..encoded.len());
     Ok(())
 }
 
@@ -938,6 +1039,108 @@ mod tests {
         TextEncoding, TextFile, TextFileError, TextWriter, encode_text_for_encoding,
         probe_file_encoding,
     };
+
+    #[test]
+    fn roundtrip_comparison_handles_a_wrapped_queue_and_keeps_a_failed_prefix() {
+        let mut bytes = std::collections::VecDeque::with_capacity(8);
+        bytes.extend(b"abcdefgh");
+        assert_eq!(super::compare_encoded(&mut bytes, b"abcde"), Ok(()));
+        bytes.extend(b"ijklm");
+        assert_eq!(super::compare_encoded(&mut bytes, b"fgX"), Err(()));
+        assert_eq!(super::compare_encoded(&mut bytes, b"fghijk"), Ok(()));
+        assert_eq!(super::compare_encoded(&mut bytes, b"lmnop"), Err(()));
+        assert_eq!(super::compare_encoded(&mut bytes, b"lm"), Ok(()));
+        assert!(bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn patch_source_loader_matches_owned_decode_across_encodings_and_boundaries() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("patch-source");
+        let mut cases = vec![
+            Vec::new(),
+            b"plain\ntext\r\n".to_vec(),
+            b"\xef\xbb\xbfUTF-8 BOM\n".to_vec(),
+            b"UTF-8 with NUL\0 retains its existing identity semantics\n".to_vec(),
+            b"ASCII invalid ISO candidate\x1b$B\n".to_vec(),
+            b"\x1b$B\0\x1b(B".to_vec(),
+            format!("{}🙂\n", "x".repeat(32 * 1024 - 1)).into_bytes(),
+        ];
+        for (encoding, text) in [
+            (SHIFT_JIS, "価格を更新します。\n"),
+            (GBK, "简体中文文件。\n"),
+            (BIG5, "繁體中文檔案。\n"),
+            (EUC_KR, "한국어 파일입니다.\n"),
+            (ISO_2022_JP, "日本語の文章です。\n"),
+            (UTF_16LE, "UTF-16 little endian\n"),
+            (UTF_16BE, "UTF-16 big endian\n"),
+        ] {
+            let text = text.repeat(4000);
+            let mut bytes = if encoding == UTF_16LE {
+                vec![0xff, 0xfe]
+            } else if encoding == UTF_16BE {
+                vec![0xfe, 0xff]
+            } else {
+                Vec::new()
+            };
+            bytes.extend(encode_text_for_encoding(encoding, &text).unwrap());
+            cases.push(bytes);
+        }
+        for bytes in cases {
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            let expected = TextFile::from_bytes(bytes.clone(), true).unwrap();
+            for block_size in [17, 32 * 1024] {
+                let mut file = tokio::fs::File::open(&path).await.unwrap();
+                file.set_max_buf_size(block_size);
+                let actual = TextFile::read_file(&mut file, true, bytes.len() as u64)
+                    .await
+                    .unwrap();
+                assert_eq!(actual.text, expected.text);
+                assert_eq!(actual.encode(&actual.text).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn patch_source_loader_rejects_invalid_input_and_both_read_limits() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source");
+        for (bytes, autodetect) in [
+            (vec![0xff], false),
+            (vec![0xff, 0xfe, 0x61], true),
+            (vec![0xff, 0, 0xfe, 1, 0xfd, 2], true),
+        ] {
+            tokio::fs::write(&path, &bytes).await.unwrap();
+            let mut file = tokio::fs::File::open(&path).await.unwrap();
+            assert!(
+                TextFile::read_file(&mut file, autodetect, 1024)
+                    .await
+                    .is_err()
+            );
+        }
+        tokio::fs::write(&path, b"too large").await.unwrap();
+        let mut file = tokio::fs::File::open(&path).await.unwrap();
+        assert!(matches!(
+            TextFile::read_file(&mut file, true, 4).await,
+            Err(TextFileError::TooLarge(4))
+        ));
+
+        // Actual byte counts remain authoritative even without a useful size
+        // hint, as required for a source that grows between metadata and read.
+        let mut bytes = b"too large".as_slice();
+        assert!(matches!(
+            super::decode_validated_reader(
+                &mut bytes,
+                encoding_rs::WINDOWS_1252,
+                0,
+                4,
+                None,
+                |_| {},
+            )
+            .await,
+            Err(TextFileError::TooLarge(4))
+        ));
+    }
 
     #[tokio::test]
     async fn file_probe_keeps_utf8_priority_and_rewinds_without_retaining_text() {
