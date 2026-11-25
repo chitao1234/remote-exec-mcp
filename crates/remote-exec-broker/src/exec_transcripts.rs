@@ -289,6 +289,9 @@ impl ExecView {
     pub(crate) fn delivered(&self) -> u64 {
         self.sessions.delivered_through(&self.public_session_id)
     }
+    pub(crate) fn is_running(&self) -> bool {
+        self.sessions.is_running(&self.public_session_id)
+    }
     pub(crate) fn status(&self) -> ExecViewStatus {
         projection(
             self.sessions
@@ -499,39 +502,16 @@ impl ExecView {
         }))
         .await
     }
-    pub(crate) async fn wait_until_finished(&self, timeout: Duration) -> bool {
+    pub(crate) async fn wait_until_finished(&self, timeout: Duration) {
         let mut changes = self.sessions.subscribe();
-        if self.status() != ExecViewStatus::Running {
-            return true;
-        }
-        let waiting = async {
-            loop {
-                if self.status() != ExecViewStatus::Running {
-                    return true;
-                }
+        let _ = tokio::time::timeout(timeout, async {
+            while self.is_running() {
                 if changes.changed().await.is_err() {
-                    return false;
-                }
-            }
-        };
-        tokio::time::timeout(timeout, waiting)
-            .await
-            .unwrap_or(false)
-    }
-    pub(crate) async fn wait_for_change(&self, after: u64, timeout: Duration) -> bool {
-        let mut changes = self.sessions.subscribe();
-        tokio::time::timeout(timeout, async {
-            loop {
-                if self.received() > after || self.status() != ExecViewStatus::Running {
-                    return true;
-                }
-                if changes.changed().await.is_err() {
-                    return false;
+                    break;
                 }
             }
         })
-        .await
-        .unwrap_or(false)
+        .await;
     }
     pub(crate) async fn prepare_fetch(
         self: &Arc<Self>,
@@ -2093,6 +2073,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn removed_mapping_ends_output_wait() {
+        let (_root, _transcripts, view, sessions) = context().await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(view.wait_until_finished(Duration::from_secs(30)), async {
+                sessions.remove(&view.public_session_id).await.unwrap();
+            });
+        })
+        .await
+        .expect("mapping removal must end the 30s wait");
+        let Err(error) = view.prepare_fetch(None).await else {
+            panic!("removed mapping must fail the output fetch");
+        };
+        let error = error.downcast_ref::<DomainError>().unwrap();
+        assert_eq!(
+            error.code.as_str(),
+            RpcErrorCode::UnknownSession.wire_value()
+        );
+    }
+
+    #[tokio::test]
     async fn local_archive_failure_keeps_native_io_and_operation_phase() {
         let (_root, transcripts, _view, _sessions) = context().await;
         let store = transcripts.local_store().await.unwrap();
@@ -3336,55 +3336,48 @@ mod tests {
     #[tokio::test]
     async fn restored_view_is_consistent_before_a_runtime_or_fetch_can_observe_it() {
         for sealed in [false, true] {
-            let (_root, transcripts, view, sessions) = context().await;
-            let record = sessions.snapshot(&view.public_session_id).unwrap();
-            transcripts
-                .local_store()
-                .await
-                .unwrap()
-                .append(&record.session_id, 0, b"restored")
-                .await
-                .unwrap();
+            let (root, transcripts, view, sessions) = context().await;
+            let session_id = view.public_session_id.clone();
+            view.append(0, "first").await.unwrap();
+            offer(&view).await.accept();
+            sessions.shutdown().await.unwrap();
+            drop(view);
+
+            let archive = transcripts.local_store().await.unwrap();
+            archive.append(&session_id, 5, b"restored").await.unwrap();
             if sealed {
-                transcripts
-                    .local_store()
-                    .await
-                    .unwrap()
+                archive
                     .seal(
-                        &record.session_id,
+                        &session_id,
                         &TranscriptSeal {
-                            completion: BrokerCompletion::Captured(terminal(8)),
-                            captured_through: 8,
+                            completion: BrokerCompletion::Captured(terminal(13)),
+                            captured_through: 13,
                         },
                     )
                     .await
                     .unwrap();
             }
-            assert_eq!(
-                sessions
-                    .snapshot(&record.session_id)
-                    .unwrap()
-                    .captured_through,
-                0
-            );
+            let sessions = SessionStore::load(root.path().join("sessions.tlv"), "broker-test", 64)
+                .await
+                .unwrap();
+            let record = sessions.snapshot(&session_id).unwrap();
+            assert_eq!(record.captured_through, 5);
+            assert_eq!(record.delivery, SessionDelivery::Pending(5));
             let restored = transcripts
-                .open_view(
-                    &record,
-                    sessions.clone(),
-                    ViewTranscript::Local(transcripts.local_store().await.unwrap()),
-                )
+                .open_view(&record, sessions, ViewTranscript::Local(archive))
                 .await
                 .unwrap();
             // No output runtime has run. Opening alone must reconcile before
             // any consumer can render the restored bytes with an older cursor.
             let offered = offer(&restored).await;
             assert_eq!(offered.fetch().text, "restored");
-            assert_eq!(offered.fetch().to_offset, 8);
+            assert_eq!(offered.fetch().from_offset, 5);
+            assert_eq!(offered.fetch().to_offset, 13);
             assert_eq!(offered.fetch().running, !sealed);
             offered.accept();
             let next = offer(&restored).await;
             assert!(next.fetch().text.is_empty());
-            assert_eq!(next.fetch().from_offset, 8);
+            assert_eq!(next.fetch().from_offset, 13);
         }
     }
     #[test]

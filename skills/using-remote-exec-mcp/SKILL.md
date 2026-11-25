@@ -118,8 +118,10 @@ Optional fields are `workdir`, `shell`, `tty`, `yield_time_ms`,
 
 - Use only a live `session_id` returned by `remote_exec_command` or the previous
   `remote_write_stdin` call.
-- Omit `chars` or send an empty string to poll without writing. A poll returns
-  when output is available, the command finishes, or the wait budget expires.
+- Omit `chars` or send an empty string to poll without writing.
+- While the session is running, `remote_write_stdin` returns output after
+  `yield_time_ms` within the target's configured bounds. Exit or an error
+  can return sooner.
 - To interrupt a session without a PTY, set `chars` to exactly `"Ctrl+C"`,
   `"Ctrl-C"`, `"^C"`, or the control character U+0003. Text spellings are
   case-insensitive. A PTY receives the text spellings literally and handles

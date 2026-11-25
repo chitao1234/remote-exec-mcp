@@ -34,6 +34,8 @@ pub struct WriteStdinInput {
     /// interrupts the command. Text spellings are ASCII case-insensitive.
     #[serde(default)]
     pub chars: Option<String>,
+    /// Milliseconds to wait before returning output while the session is running.
+    /// The target's configured minimum and maximum apply. Exit or failure can return sooner.
     #[serde(default)]
     pub yield_time_ms: Option<u64>,
     #[serde(default)]

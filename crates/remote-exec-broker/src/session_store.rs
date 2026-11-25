@@ -227,6 +227,14 @@ impl SessionStore {
     pub async fn get(&self, id: &str) -> Option<SessionRecord> {
         self.snapshot(id)
     }
+    pub(crate) fn is_running(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(id)
+            .is_some_and(|record| record.completion.is_none())
+    }
     pub(crate) fn captured_through(&self, id: &str) -> Option<u64> {
         self.inner
             .lock()

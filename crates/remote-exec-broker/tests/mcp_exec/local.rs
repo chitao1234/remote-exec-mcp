@@ -460,24 +460,26 @@ async fn broker_previews_pushed_output_and_keeps_the_full_transcript() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn input_waits_for_its_budget_and_empty_poll_returns_available_push_output() {
+async fn write_stdin_waits_for_its_budget_while_the_session_is_running() {
+    use std::time::{Duration, Instant};
+
     let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
-        "[local.yield_time.write_stdin_poll]\ndefault_ms = 30000\nmin_ms = 30000\nmax_ms = 30000\n",
+        "[local.yield_time.write_stdin_poll]\ndefault_ms = 600\nmin_ms = 300\nmax_ms = 1000\n",
     )
     .await;
     let started = fixture.call_tool("exec_command", serde_json::json!({
-        "target": "local", "cmd": "read line; printf 'received:%s' \"$line\"; while [ ! -f release-output ]; do sleep 0.02; done; printf later; read finish",
+        "target": "local", "cmd": "read line; printf 'received:%s' \"$line\"; while [ ! -f release-output ]; do sleep 0.02; done; printf buffered; while [ ! -f release-more ]; do sleep 0.02; done; printf more; read finish; printf final",
         "shell": "/bin/sh", "login": false, "tty": true, "yield_time_ms": 250
     })).await;
     let id = started.structured_content["session_id"].as_str().unwrap();
-    let began = std::time::Instant::now();
+    let began = Instant::now();
     let written = fixture
         .call_tool(
             "write_stdin",
             serde_json::json!({"session_id": id, "chars": "ping\n", "yield_time_ms": 500}),
         )
         .await;
-    assert!(began.elapsed() >= std::time::Duration::from_millis(450));
+    assert!(began.elapsed() >= Duration::from_millis(500));
     assert!(
         written.structured_content["output"]
             .as_str()
@@ -494,34 +496,64 @@ async fn input_waits_for_its_budget_and_empty_poll_returns_available_push_output
     support::exec_observation::wait_for_session_record(
         &fixture,
         id,
-        |record| record["captured_through"].as_u64().unwrap_or(0) >= delivered + 5,
+        |record| record["captured_through"].as_u64().unwrap_or(0) >= delivered + 8,
         "the gated second output must be captured before polling",
     )
     .await;
-    let polled = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
+    let began = Instant::now();
+    let buffered = tokio::time::timeout(
+        Duration::from_secs(5),
         fixture.call_tool(
             "write_stdin",
-            serde_json::json!({"session_id": id, "chars": "", "yield_time_ms": 30000}),
+            serde_json::json!({"session_id": id, "chars": "", "yield_time_ms": 1}),
         ),
     )
-    .await;
-    let polled = polled.expect("available pushed output must bypass the 30s poll wait");
-    assert!(
-        polled.structured_content["output"]
-            .as_str()
-            .unwrap()
-            .contains("later")
-    );
-    let finished = fixture
-        .call_tool(
+    .await
+    .unwrap();
+    assert!(began.elapsed() >= Duration::from_millis(300));
+    assert_eq!(buffered.structured_content["output"], "buffered");
+    assert_eq!(buffered.structured_content["status"], "running");
+
+    let began = Instant::now();
+    let more = {
+        let poll = fixture.call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id": id, "yield_time_ms": 30000}),
+        );
+        tokio::pin!(poll);
+        tokio::select! {
+            result = &mut poll => panic!("poll returned before more output: {}", result.text_output()),
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+        }
+        tokio::fs::write(fixture.local_workdir().join("release-more"), b"release")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), poll)
+            .await
+            .expect("the configured maximum must cap the requested 30s wait")
+    };
+    assert!(began.elapsed() >= Duration::from_secs(1));
+    assert_eq!(more.structured_content["output"], "more");
+    assert_eq!(more.structured_content["status"], "running");
+
+    let finished = tokio::time::timeout(
+        Duration::from_secs(5),
+        fixture.call_tool(
             "write_stdin",
             serde_json::json!({
-                "session_id": id, "chars": "done\n", "yield_time_ms": 5000,
+                "session_id": id, "chars": "done\n", "yield_time_ms": 30000,
             }),
-        )
-        .await;
+        ),
+    )
+    .await
+    .expect("exit must end the 30s wait");
     assert_eq!(finished.structured_content["exit_code"], 0);
+    assert!(
+        finished.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .ends_with("final")
+    );
     fixture.shutdown().await;
 }
 

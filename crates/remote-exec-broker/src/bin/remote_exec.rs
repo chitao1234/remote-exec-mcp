@@ -281,7 +281,10 @@ struct WriteStdinArgs {
     )]
     chars_file: Option<PathBuf>,
 
-    #[arg(long, help = "Milliseconds to wait for output before returning.")]
+    #[arg(
+        long,
+        help = "Milliseconds to wait before returning output while the session is running, subject to the target's configured bounds."
+    )]
     yield_time_ms: Option<u64>,
 
     #[arg(long, help = "Maximum number of output tokens to return.")]

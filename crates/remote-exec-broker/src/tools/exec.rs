@@ -148,23 +148,17 @@ async fn write_stdin_inner(
         state.notify_exec_poll(&record).await?;
     }
     let acknowledged_at = Instant::now();
-    if view.status() == ExecViewStatus::Running
-        && (had_input || view.received() <= view.delivered())
-    {
+    if view.is_running() {
         let policy = state.exec_yield_policy(&view.target).await?;
-        let bucket = if !had_input {
-            policy.write_stdin_poll
-        } else {
+        let bucket = if had_input {
             policy.write_stdin_input
+        } else {
+            policy.write_stdin_poll
         };
         let deadline = acknowledged_at
             + std::time::Duration::from_millis(bucket.resolve_ms(input.yield_time_ms));
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if !had_input {
-            view.wait_for_change(view.delivered(), remaining).await;
-        } else {
-            view.wait_until_finished(remaining).await;
-        }
+        view.wait_until_finished(deadline.saturating_duration_since(Instant::now()))
+            .await;
     }
     let handoff = view.prepare_fetch(input.max_output_tokens).await?;
     let (fetch, receipt) = handoff.into_parts();

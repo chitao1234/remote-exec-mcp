@@ -58,6 +58,7 @@
       "default": null
     },
     "yield_time_ms": {
+      "description": "Milliseconds to wait before returning output while the session is running.\nThe target's configured minimum and maximum apply. Exit or failure can return sooner.",
       "type": [
         "integer",
         "null"
