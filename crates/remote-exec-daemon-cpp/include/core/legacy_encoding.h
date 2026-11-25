@@ -63,6 +63,12 @@ bool legacy_encoding_encode(
     const std::string& utf8,
     std::string* bytes_out
 );
+bool legacy_encoding_encode(
+    const LegacyEncoding& encoding,
+    const char* utf8,
+    std::size_t size,
+    std::string* bytes_out
+);
 
 // Stateful ISO-2022-JP conversion for bounded streaming file operations.
 class Iso2022JpDecoder {

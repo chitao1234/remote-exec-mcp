@@ -95,3 +95,15 @@ PatchApplyResult apply_patch_view_with_options(
     const std::string& windows_posix_root,
     const PatchApplyOptions& options
 );
+
+#ifdef REMOTE_EXEC_CPP_TESTING
+namespace patch_testing {
+struct MatchStats {
+    std::size_t rows = 0U;
+    std::size_t comparisons = 0U;
+    std::size_t hashed_rows = 0U;
+};
+void reset_match_stats(bool force_hash_collision = false);
+MatchStats get_match_stats();
+} // namespace patch_testing
+#endif

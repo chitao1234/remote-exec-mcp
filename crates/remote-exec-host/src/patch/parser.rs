@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use super::lines::{LineRange, Selection};
+use super::lines::{LineRange, LineStats, Selection};
 
 #[derive(Debug, Clone)]
 pub enum ParseError {
@@ -205,13 +205,15 @@ impl<'a> PatchParser<'a> {
     fn parse_add_file(&mut self, path: PathBuf) -> Result<PatchAction<'a>, ParseError> {
         self.advance();
         let begin = self.position();
+        let mut stats = LineStats::default();
         while !self.at_body_end() && !is_structural_control_line(self.current()) {
             let raw = self.current();
-            raw.strip_prefix('+').ok_or(ParseError::AddLine)?;
+            stats.push(raw.strip_prefix('+').ok_or(ParseError::AddLine)?);
             self.advance();
         }
 
-        let lines = LineRange::new(&self.input[begin..self.position()], Selection::Added);
+        let lines =
+            LineRange::with_stats(&self.input[begin..self.position()], Selection::Added, stats);
         Ok(PatchAction::Add { path, lines })
     }
 
@@ -257,17 +259,39 @@ impl<'a> PatchParser<'a> {
     fn parse_update_chunk(&mut self, is_first_hunk: bool) -> Result<UpdateChunk<'a>, ParseError> {
         let change_context = self.parse_update_chunk_header(is_first_hunk)?;
         let begin = self.position();
+        let mut old = LineStats::default();
+        let mut new = LineStats::default();
+        let mut added = LineStats::default();
         while self.current_line_is_update_chunk_body() {
-            if !self.current().is_empty() && !self.current().starts_with([' ', '-', '+']) {
-                return Err(ParseError::HunkLine);
+            let line = self.current();
+            if line.is_empty() {
+                old.push("");
+                new.push("");
+            } else {
+                if !line.starts_with([' ', '-', '+']) {
+                    return Err(ParseError::HunkLine);
+                }
+                let content = &line[1..];
+                match line.as_bytes()[0] {
+                    b' ' => {
+                        old.push(content);
+                        new.push(content);
+                    }
+                    b'-' => old.push(content),
+                    b'+' => {
+                        new.push(content);
+                        added.push(content);
+                    }
+                    _ => return Err(ParseError::HunkLine),
+                }
             }
             self.advance();
         }
 
         let body = &self.input[begin..self.position()];
-        let old_lines = LineRange::new(body, Selection::Old);
-        let new_lines = LineRange::new(body, Selection::New);
-        let introduced = LineRange::new(body, Selection::Added);
+        let old_lines = LineRange::with_stats(body, Selection::Old, old);
+        let new_lines = LineRange::with_stats(body, Selection::New, new);
+        let introduced = LineRange::with_stats(body, Selection::Added, added);
         let is_end_of_file = self.consume_end_of_file_marker();
         if old_lines.is_empty() && new_lines.is_empty() {
             return Err(ParseError::HunkNoChanges);

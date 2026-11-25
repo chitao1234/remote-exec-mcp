@@ -57,6 +57,14 @@ public:
     // experimental_apply_patch_target_encoding_autodetect behavior; when false
     // only UTF-8 is accepted.
     static TextFile from_bytes(std::string bytes, bool allow_autodetect);
+    // The caller owns the descriptor. UTF-8 reuses the first read's allocation;
+    // other encodings release raw bytes before rereading into decoded text.
+    static TextFile load(
+        FILE* file,
+        bool allow_autodetect,
+        std::uint64_t max_bytes,
+        std::size_t size_hint = 0U
+    );
 
     const std::string& text() const { return text_; }
     std::string take_text() { return std::move(text_); }
@@ -97,6 +105,13 @@ public:
         std::size_t size,
         const std::function<void(const char*, std::size_t)>& sink
     );
+    // Internal input consists of complete, already validated UTF-8 sequences.
+    // Ownership remains with the caller until the synchronous sink returns.
+    void feed_validated(
+        const char* text,
+        std::size_t size,
+        const std::function<void(const char*, std::size_t)>& sink
+    );
     void finish(const std::function<void(const char*, std::size_t)>& sink);
 
 private:
@@ -107,6 +122,19 @@ private:
 // Check only caller-introduced text before opening an edit/patch destination.
 // Actual source re-encoding and encoded byte limits remain incremental.
 void validate_new_text(const DetectedTextEncoding& encoding, const char* text, std::size_t size);
+
+// Reuses one encoder and batches short introduced spans during preflight.
+class NewTextValidator {
+public:
+    explicit NewTextValidator(const DetectedTextEncoding& encoding);
+    void feed(const char* text, std::size_t size);
+    void finish();
+
+private:
+    TextEncoder encoder_;
+    std::string pending_;
+    bool needs_encoding_;
+};
 
 // Scan the same descriptor with bounded buffers and rewind it for its caller.
 // Legacy detection samples the same 1 MiB prefix as the in-memory detector;
@@ -148,5 +176,11 @@ void decode_text_block(
 void encode_text_block(
     const DetectedTextEncoding& encoding,
     const std::string& text,
+    std::string* encoded
+);
+void encode_text_block(
+    const DetectedTextEncoding& encoding,
+    const char* text,
+    std::size_t size,
     std::string* encoded
 );

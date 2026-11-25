@@ -199,6 +199,74 @@ async fn add_file_overwrites_existing_content() {
     assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "new\n");
 }
 
+#[tokio::test]
+async fn add_file_ignores_old_bytes_without_autodetect_but_keeps_target_checks() {
+    let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let path = fixture.workdir.join("replace.txt");
+    tokio::fs::write(&path, [0xff, 0xfe, 0x00]).await.unwrap();
+    let patch = "*** Begin Patch\n*** Add File: replace.txt\n+new text\n*** End Patch\n";
+    let response = fixture
+        .rpc::<_, PatchApplyResponse>(
+            "/v1/patch/apply",
+            &PatchApplyRequest {
+                patch: patch.into(),
+                workdir: None,
+            },
+        )
+        .await;
+    assert_eq!(response.updated_paths, ["A replace.txt"]);
+    assert_eq!(tokio::fs::read(&path).await.unwrap(), b"new text\n");
+
+    tokio::fs::remove_file(&path).await.unwrap();
+    tokio::fs::create_dir(&path).await.unwrap();
+    let error = fixture
+        .rpc_error(
+            "/v1/patch/apply",
+            &PatchApplyRequest {
+                patch: patch.into(),
+                workdir: None,
+            },
+        )
+        .await;
+    assert_eq!(error.wire_code(), "patch_failed");
+    assert!(path.is_dir());
+}
+
+#[tokio::test]
+async fn add_file_only_limits_old_file_size_when_preserving_its_encoding() {
+    for autodetect in [false, true] {
+        let fixture = support::spawn::spawn_daemon_with_extra_config(
+            DEFAULT_TEST_TARGET,
+            &format!("experimental_apply_patch_target_encoding_autodetect = {autodetect}\n"),
+        )
+        .await;
+        let path = fixture.workdir.join("oversized.txt");
+        let old_len = 16 * 1024 * 1024 + 1;
+        tokio::fs::File::create(&path)
+            .await
+            .unwrap()
+            .set_len(old_len)
+            .await
+            .unwrap();
+        let request = PatchApplyRequest {
+            patch: "*** Begin Patch\n*** Add File: oversized.txt\n+replacement\n*** End Patch\n"
+                .into(),
+            workdir: None,
+        };
+        if autodetect {
+            let error = fixture.rpc_error("/v1/patch/apply", &request).await;
+            assert_eq!(error.wire_code(), "patch_limit_exceeded");
+            assert_eq!(tokio::fs::metadata(&path).await.unwrap().len(), old_len);
+        } else {
+            let response = fixture
+                .rpc::<_, PatchApplyResponse>("/v1/patch/apply", &request)
+                .await;
+            assert_eq!(response.updated_paths, ["A oversized.txt"]);
+            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"replacement\n");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn patch_writes_follow_symlinks_and_preserve_the_link() {

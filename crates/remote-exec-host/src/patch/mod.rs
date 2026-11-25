@@ -202,17 +202,24 @@ async fn add_file(
     let summary_path = verify::display_relative(cwd, path);
     let encoding = match authority.stat(&resolved_path).await {
         Ok(metadata) if metadata.is_file() => {
-            enforce_patch_file_bytes(path, metadata.len())?;
-            let mut original = authority.open_read(&resolved_path).await?;
-            crate::text_file::probe_file_encoding(
-                &mut original,
-                state
-                    .config
-                    .experimental_apply_patch_target_encoding_autodetect,
-                MAX_PATCH_FILE_BYTES,
-                None,
-            )
-            .await?
+            if !state
+                .config
+                .experimental_apply_patch_target_encoding_autodetect
+            {
+                // Add replaces the contents. Only encoding-preserving writes
+                // need to read or bound the old document.
+                TextEncoding::Utf8
+            } else {
+                enforce_patch_file_bytes(path, metadata.len())?;
+                let mut original = authority.open_read(&resolved_path).await?;
+                crate::text_file::probe_file_encoding(
+                    &mut original,
+                    true,
+                    MAX_PATCH_FILE_BYTES,
+                    None,
+                )
+                .await?
+            }
         }
         Ok(_) => {
             return Err(PatchError::failed(format!(
@@ -320,15 +327,21 @@ async fn read_patch_text(
     path: &crate::host_path::ResolvedHostPath,
 ) -> Result<crate::text_file::TextFile, PatchError> {
     let mut file = authority.open_read(path).await?;
-    enforce_patch_file_bytes(path.path(), file.metadata().await?.len())?;
-    let bytes = crate::bounded_read::read_up_to(&mut file, MAX_PATCH_FILE_BYTES + 1).await?;
-    enforce_patch_file_bytes(path.path(), bytes.len() as u64)?;
-    Ok(crate::text_file::TextFile::from_bytes(
-        bytes,
+    crate::text_file::TextFile::read_file(
+        &mut file,
         state
             .config
             .experimental_apply_patch_target_encoding_autodetect,
-    )?)
+        MAX_PATCH_FILE_BYTES,
+    )
+    .await
+    .map_err(|error| match error {
+        TextFileError::TooLarge(_) => PatchError::limit_exceeded(format!(
+            "patch file `{}` exceeds the {MAX_PATCH_FILE_BYTES}-byte limit",
+            path.path().display()
+        )),
+        error => error.into(),
+    })
 }
 
 async fn write_patch_sequence(
