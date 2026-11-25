@@ -44,7 +44,13 @@ std::string system_error_detail(int code) {
     );
 }
 
-void enforce_max_bytes(const std::string& path, std::uint64_t length, std::uint64_t max_bytes);
+void enforce_max_bytes(
+    const std::string& path,
+    std::uint64_t length,
+    std::uint64_t max_bytes,
+    const char* resource = "file_bytes",
+    const char* phase = "read"
+);
 
 std::string read_file_bytes(
     const PathAuthority& authority,
@@ -91,12 +97,22 @@ void require_regular_file(const std::string& path, std::uint64_t max_bytes) {
     enforce_max_bytes(path, metadata.size, max_bytes);
 }
 
-void enforce_max_bytes(const std::string& path, std::uint64_t length, std::uint64_t max_bytes) {
+void enforce_max_bytes(
+    const std::string& path,
+    std::uint64_t length,
+    std::uint64_t max_bytes,
+    const char* resource,
+    const char* phase
+) {
     if (length > max_bytes) {
         std::ostringstream out;
         out << "file `" << path << "` is " << length << " bytes, exceeding max_read_bytes "
             << max_bytes;
-        throw FileFailure(FileRpcCode::TooLarge, out.str());
+        throw FileFailure(FileRpcCode::TooLarge, out.str(), path)
+            .with_fact("phase", phase)
+            .with_fact("actual_bytes", length)
+            .with_fact("limit_bytes", max_bytes)
+            .with_fact("limit_resource", resource);
     }
 }
 
@@ -110,11 +126,19 @@ TextFile decode_text(
     } catch (const TextFileError& ex) {
         switch (ex.kind()) {
         case TextFileError::TOO_LARGE:
-            throw FileFailure(FileRpcCode::TooLarge, exception_message(std::current_exception()));
+            throw FileFailure(
+                FileRpcCode::TooLarge,
+                exception_message(std::current_exception()),
+                path
+            )
+                .with_fact("phase", "decode")
+                .with_fact("limit_resource", "file_bytes");
         case TextFileError::READ_FAILED:
             throw FileFailure(
                 FileRpcCode::ReadFailed,
-                "unable to read file `" + path + "`: " + exception_message(std::current_exception())
+                "unable to read file `" + path
+                    + "`: " + exception_message(std::current_exception()),
+                path
             );
         case TextFileError::DECODE_FAILED:
         case TextFileError::ENCODE_FAILED:
@@ -122,11 +146,16 @@ TextFile decode_text(
             throw FileFailure(
                 FileRpcCode::DecodeFailed,
                 "unable to decode file `" + path
-                    + "` as text: " + exception_message(std::current_exception())
+                    + "` as text: " + exception_message(std::current_exception()),
+                path
             );
         }
     }
-    throw FileFailure(FileRpcCode::DecodeFailed, "unable to decode file `" + path + "` as text");
+    throw FileFailure(
+        FileRpcCode::DecodeFailed,
+        "unable to decode file `" + path + "` as text",
+        path
+    );
 }
 
 DetectedTextEncoding probe_encoding(
@@ -141,17 +170,24 @@ DetectedTextEncoding probe_encoding(
         if (error.kind() == TextFileError::TOO_LARGE)
             throw FileFailure(
                 FileRpcCode::TooLarge,
-                "file `" + path + "` exceeds max_read_bytes " + std::to_string(max_bytes)
-            );
+                "file `" + path + "` exceeds max_read_bytes " + std::to_string(max_bytes),
+                path
+            )
+                .with_fact("phase", "read")
+                .with_fact("limit_resource", "file_bytes")
+                .with_fact("limit_bytes", max_bytes);
         if (error.kind() == TextFileError::READ_FAILED)
             throw FileFailure(
                 FileRpcCode::ReadFailed,
-                "unable to read file `" + path + "`: " + exception_message(std::current_exception())
+                "unable to read file `" + path
+                    + "`: " + exception_message(std::current_exception()),
+                path
             );
         throw FileFailure(
             FileRpcCode::DecodeFailed,
             "unable to decode file `" + path
-                + "` as text: " + exception_message(std::current_exception())
+                + "` as text: " + exception_message(std::current_exception()),
+            path
         );
     }
 }
@@ -180,8 +216,10 @@ void write_encoded_pieces(
         throw FileFailure(
             FileRpcCode::WriteFailed,
             "unable to encode updated text for file `" + path
-                + "`: " + exception_message(std::current_exception())
-        );
+                + "`: " + exception_message(std::current_exception()),
+            path
+        )
+            .with_fact("phase", "encode");
     }
     if (output.close() != 0)
         file_io_failed(FileRpcCode::WriteFailed, "fclose after write", path);
@@ -307,7 +345,8 @@ struct FileReadStream::Impl {
     void decode_failed(const std::string& cause = "invalid or incomplete Unicode") const {
         throw FileFailure(
             FileRpcCode::DecodeFailed,
-            "unable to decode file `" + path + "` as text: " + cause
+            "unable to decode file `" + path + "` as text: " + cause,
+            path
         );
     }
     int byte() {
@@ -399,8 +438,13 @@ struct FileReadStream::Impl {
         if (text.size() > max_bytes - emitted)
             throw FileFailure(
                 FileRpcCode::TooLarge,
-                "formatted read exceeds max_read_bytes " + format_u64(max_bytes)
-            );
+                "formatted read exceeds max_read_bytes " + format_u64(max_bytes),
+                path
+            )
+                .with_fact("phase", "read")
+                .with_fact("actual_bytes", emitted + text.size())
+                .with_fact("limit_bytes", max_bytes)
+                .with_fact("limit_resource", "formatted_bytes");
         emitted += text.size();
         chunk->append(text);
     }
@@ -561,7 +605,7 @@ struct FileWriteStream::Impl {
         : file(std::move(output)), path(std::move(target)), encoding(std::move(detected)),
           encoder(encoding), expected(bytes), max_bytes(limit), created(is_new) {}
     void sink(const char* data, std::size_t size) {
-        enforce_max_bytes(path, encoded + size, max_bytes);
+        enforce_max_bytes(path, encoded + size, max_bytes, "encoded_file_bytes", "encode");
         if (size && !stdio_retry::fwrite_all(file.get(), data, size))
             file_io_failed(FileRpcCode::WriteFailed, "write", path);
         encoded += size;
@@ -627,15 +671,18 @@ void FileWriteStream::write(const char* data, std::size_t size) {
         throw FileFailure(
             FileRpcCode::WriteFailed,
             "unable to encode updated text for file `" + impl_->path
-                + "`: " + exception_message(std::current_exception())
-        );
+                + "`: " + exception_message(std::current_exception()),
+            impl_->path
+        )
+            .with_fact("phase", "encode");
     }
 }
 FileWriteOutcome FileWriteStream::finish() {
     if (impl_->received != impl_->expected || !impl_->carry.empty())
         throw FileFailure(
             FileRpcCode::InvalidRequest,
-            "file write input is truncated or ends in incomplete UTF-8"
+            "file write input is truncated or ends in incomplete UTF-8",
+            impl_->path
         );
     try {
         impl_->encoder.finish([&](const char* bytes, std::size_t size) {
@@ -645,8 +692,10 @@ FileWriteOutcome FileWriteStream::finish() {
         throw FileFailure(
             FileRpcCode::WriteFailed,
             "unable to encode updated text for file `" + impl_->path
-                + "`: " + exception_message(std::current_exception())
-        );
+                + "`: " + exception_message(std::current_exception()),
+            impl_->path
+        )
+            .with_fact("phase", "encode");
     }
     if (impl_->file.close() != 0)
         file_io_failed(FileRpcCode::WriteFailed, "fclose after write", impl_->path);
@@ -666,14 +715,14 @@ std::unique_ptr<FileWriteStream> open_file_write(
         throw FileFailure(FileRpcCode::InvalidRequest, "write.max_bytes must be greater than zero");
     const PathAuthority authority(paths);
     const auto path = authority.resolve(raw_path, SANDBOX_WRITE);
-    enforce_max_bytes(path, content_bytes, max_bytes);
+    enforce_max_bytes(path, content_bytes, max_bytes, "file_bytes", "receive");
     path_utils::PathMetadata metadata;
     const bool exists = authority.stat(path, &metadata);
     DetectedTextEncoding encoding;
     if (exists) {
         if (!metadata.is_regular_file)
             throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
-        enforce_max_bytes(path, metadata.size, max_bytes);
+        enforce_max_bytes(path, metadata.size, max_bytes, "file_bytes", "prepare");
         // Old contents are needed only to determine a safe encoding. Keep the
         // read descriptor and detection scratch inside this scope so neither
         // survives opening/truncating the output on Windows or POSIX.

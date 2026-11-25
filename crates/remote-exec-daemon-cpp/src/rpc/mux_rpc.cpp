@@ -72,7 +72,8 @@ public:
                     "source_truncated",
                     source_->length - remaining_ + received,
                     true
-                );
+                )
+                    .with_fact("phase", "read");
             }
             remaining_ -= count;
             auto frames = mux_session_detail::EncodedMessage::raw_data(std::move(bytes))

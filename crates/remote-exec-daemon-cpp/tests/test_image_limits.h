@@ -224,6 +224,24 @@ inline void expect_failure(
     } catch (const ImageFailure& error) {
         failed = true;
         TEST_ASSERT_EQ((error.code), (expected));
+        TEST_ASSERT(!error.path.empty());
+        const auto* phase_value = error.details.get("phase");
+        std::string phase;
+        TEST_ASSERT(phase_value);
+        TEST_ASSERT(phase_value->get(remote_exec::id_tlv::ExtensionKind::String, &phase));
+        if (expected == ImageRpcCode::LimitExceeded) {
+            TEST_ASSERT(error.details.get("limit_resource"));
+            const auto* resource_value = error.details.get("limit_resource");
+            std::string resource;
+            TEST_ASSERT(resource_value->get(remote_exec::id_tlv::ExtensionKind::String, &resource));
+            if (resource == "max_dimension" || resource == "max_pixels") {
+                TEST_ASSERT(error.details.get("limit"));
+                TEST_ASSERT(error.details.get("width"));
+                TEST_ASSERT(error.details.get("height"));
+            } else {
+                TEST_ASSERT(error.details.get("limit_bytes"));
+            }
+        }
     }
     TEST_ASSERT(failed);
 }

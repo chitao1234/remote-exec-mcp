@@ -117,6 +117,34 @@ void test_typed_message_binding() {
         TEST_ASSERT(nested.details.get("path") && nested.details.get("native_error_domain"));
         TEST_ASSERT(nested.system.has && nested.system.value.os_code.has);
         TEST_ASSERT_EQ((nested.system.value.os_code.value), (EIO));
+        std::string phase;
+        TEST_ASSERT(
+            nested.details.get("phase")->get(remote_exec::id_tlv::ExtensionKind::String, &phase)
+        );
+        TEST_ASSERT_EQ((phase), (std::string("read")));
+    }
+    try {
+        throw ImageFailure(ImageRpcCode::LimitExceeded, "image exceeds pixel limit", "image.png")
+            .with_fact("phase", "decode")
+            .with_fact("limit_resource", "max_dimension")
+            .with_fact("limit", std::uint64_t(8000U))
+            .with_fact("width", std::uint64_t(8001U));
+    } catch (...) {
+        const auto structured = rpc_failure(std::current_exception());
+        TEST_ASSERT_EQ((structured.code), ("image_limit_exceeded"));
+        TEST_ASSERT(structured.details.get("path"));
+        TEST_ASSERT(structured.details.get("phase"));
+        TEST_ASSERT(structured.details.get("limit_resource"));
+        std::uint64_t limit = 0U;
+        std::uint64_t width = 0U;
+        TEST_ASSERT(
+            structured.details.get("limit")->get(remote_exec::id_tlv::ExtensionKind::UInt, &limit)
+        );
+        TEST_ASSERT(
+            structured.details.get("width")->get(remote_exec::id_tlv::ExtensionKind::UInt, &width)
+        );
+        TEST_ASSERT_EQ((limit), (8000U));
+        TEST_ASSERT_EQ((width), (8001U));
     }
     try {
         throw 17;

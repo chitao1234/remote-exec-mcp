@@ -47,17 +47,34 @@ inline remote_exec::wire::Error rpc_failure(const std::exception_ptr& failure) {
             std::rethrow_exception(failure);
     } catch (const FileFailure& error) {
         auto result = rpc_failure(file_error_code_name(error.code), error.what());
+        result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
+        if (!result.details.get("phase")) {
+            const char* phase = error.code == FileRpcCode::DecodeFailed  ? "decode"
+                                : error.code == FileRpcCode::ReadFailed  ? "read"
+                                : error.code == FileRpcCode::WriteFailed ? "write"
+                                                                         : nullptr;
+            if (phase)
+                result.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
+        }
         return result;
     } catch (const ImageFailure& error) {
         auto result = rpc_failure(image_error_code_name(error.code), error.what());
+        result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
         if (!error.reason.empty())
             result.details.set("reason", remote_exec::id_tlv::ExtensionValue::string(error.reason));
         if (error.has_offset)
             result.details.set("offset", remote_exec::id_tlv::ExtensionValue::uint(error.offset));
+        if (!result.details.get("phase")) {
+            const char* phase = error.code == ImageRpcCode::DecodeFailed    ? "decode"
+                                : error.code == ImageRpcCode::LimitExceeded ? "decode"
+                                                                            : nullptr;
+            if (phase)
+                result.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
+        }
         return result;
     } catch (const TransferFailure& error) {
         auto result = rpc_failure(transfer_error_code_name(error.code), error.what());

@@ -10,6 +10,20 @@ FileFailure::FileFailure(
       native_code(native_code_value) {
 }
 
+FileFailure FileFailure::with_fact(const std::string& key, const std::string& value) const {
+    FileFailure result(code, what(), path, native_code);
+    result.details = details;
+    result.details.set(key, remote_exec::id_tlv::ExtensionValue::string(value));
+    return result;
+}
+
+FileFailure FileFailure::with_fact(const std::string& key, std::uint64_t value) const {
+    FileFailure result(code, what(), path, native_code);
+    result.details = details;
+    result.details.set(key, remote_exec::id_tlv::ExtensionValue::uint(value));
+    return result;
+}
+
 namespace {
 
 const remote_exec::contract::ErrorSpec* file_spec(FileRpcCode code) {

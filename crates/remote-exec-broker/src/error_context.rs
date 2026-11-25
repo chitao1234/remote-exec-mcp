@@ -134,6 +134,11 @@ fn message(
         Some(FileDecodeFailed) => "Could not decode the file as text.",
         Some(FileMissing) => "The file was not found.",
         Some(FileNotFile) => "The path does not refer to a file.",
+        Some(FileTooLarge)
+            if details.get("phase").and_then(ExtensionValue::as_str) == Some("encode") =>
+        {
+            "The encoded file exceeds the size limit."
+        }
         Some(FileTooLarge) => "The file exceeds the size limit.",
         Some(FileOldStringNotFound) => "The requested text was not found.",
         Some(FileOldStringAmbiguous) => "The requested text matched more than once.",
@@ -267,6 +272,9 @@ fn message(
     if let Some(limit) = details.get("limit_bytes").and_then(ExtensionValue::as_uint) {
         message.push_str(&format!(" Limit {limit} bytes."));
     }
+    if let Some(limit) = details.get("limit").and_then(ExtensionValue::as_uint) {
+        message.push_str(&format!(" Limit {limit}."));
+    }
     if let Some(resource) = details
         .get("limit_resource")
         .and_then(ExtensionValue::as_str)
@@ -356,5 +364,17 @@ mod tests {
             .with_operation("exec_capture")
             .with_extension("phase", ExtensionValue::string("replay_append"));
         assert_eq!(render(error).message, "Could not save exec output.");
+    }
+
+    #[test]
+    fn renders_non_byte_limits_without_claiming_they_are_bytes() {
+        let error = Error::new(RpcErrorCode::ImageLimitExceeded, "")
+            .with_extension("path", ExtensionValue::string("image.png"))
+            .with_extension("limit_resource", ExtensionValue::string("max_dimension"))
+            .with_extension("limit", ExtensionValue::uint(8000));
+        assert_eq!(
+            render(error).message,
+            "The image exceeds a size or decoding limit. File `image.png`. Limit 8000. Limit resource `max_dimension`."
+        );
     }
 }

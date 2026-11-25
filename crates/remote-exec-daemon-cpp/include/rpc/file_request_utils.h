@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "core/id_tlv_extensions.h"
 #include "generated/contract.h"
 
 // Wire error codes for the file tools. Names match remote-exec-proto's
@@ -31,10 +32,13 @@ public:
         const std::string& path = {},
         int native_code = 0
     );
+    FileFailure with_fact(const std::string& key, const std::string& value) const;
+    FileFailure with_fact(const std::string& key, std::uint64_t value) const;
 
     FileRpcCode code;
     std::string path;
     int native_code;
+    remote_exec::id_tlv::Extensions details;
 };
 
 const char* file_error_code_name(FileRpcCode code);

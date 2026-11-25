@@ -18,19 +18,26 @@ namespace {
 
 ImageFailure missing_image_failure(const std::string& path, int code) {
     return ImageFailure(
-        ImageRpcCode::Missing,
-        "unable to locate image at `" + path + "`: No such file or directory",
-        path,
-        code
-    );
+               ImageRpcCode::Missing,
+               "unable to locate image at `" + path + "`: No such file or directory",
+               path,
+               code
+    )
+        .with_fact("phase", "metadata");
 }
 
 ImageFailure not_file_image_failure(const std::string& path) {
-    return ImageFailure(ImageRpcCode::NotFile, "image path `" + path + "` is not a file");
+    return ImageFailure(ImageRpcCode::NotFile, "image path `" + path + "` is not a file", path)
+        .with_fact("phase", "metadata");
 }
 
-ImageFailure decode_failed_image(const std::string& message) {
-    return ImageFailure(ImageRpcCode::DecodeFailed, message);
+ImageFailure decode_failed_image(
+    const std::string& path,
+    const std::string& message,
+    const std::string& reason
+) {
+    return ImageFailure(ImageRpcCode::DecodeFailed, message, path, 0, reason)
+        .with_fact("phase", "decode");
 }
 
 [[noreturn]] void image_io_failed(const char* operation, const std::string& path) {
@@ -43,15 +50,21 @@ ImageFailure decode_failed_image(const std::string& message) {
             : context + " failed without an errno value",
         path,
         code
-    );
+    )
+        .with_fact("phase", "read");
 }
 
 void check_image_bytes(const std::string& path, std::uint64_t size) {
     if (size > MAX_IMAGE_BYTES)
         throw ImageFailure(
             ImageRpcCode::LimitExceeded,
-            "image `" + path + "` exceeds the 20 MiB image limit"
-        );
+            "image `" + path + "` exceeds the 20 MiB image limit",
+            path
+        )
+            .with_fact("phase", "read")
+            .with_fact("limit_resource", "source_bytes")
+            .with_fact("actual_bytes", size)
+            .with_fact("limit_bytes", MAX_IMAGE_BYTES);
 }
 
 // The image path passes its original file through. Dimension checks use only
@@ -72,11 +85,18 @@ public:
             image_io_failed("fread image header", path_);
         position_ = offset + received;
         if (received != count)
-            throw decode_failed_image(
+            throw ImageFailure(
+                ImageRpcCode::DecodeFailed,
                 "unexpected EOF reading image header `" + path_ + "` at offset "
-                + std::to_string(offset) + " (read " + std::to_string(received) + "/"
-                + std::to_string(count) + " bytes)"
-            );
+                    + std::to_string(offset) + " (read " + std::to_string(received) + "/"
+                    + std::to_string(count) + " bytes)",
+                path_,
+                0,
+                "truncated_header",
+                offset + received,
+                true
+            )
+                .with_fact("phase", "decode");
         return true;
     }
 
@@ -108,7 +128,8 @@ std::uint64_t require_regular_image_file(const PathAuthority& authority, const s
             + " (errno " + std::to_string(error_code) + ")",
         path,
         error_code
-    );
+    )
+        .with_fact("phase", "metadata");
 }
 
 std::uint32_t be16(const std::uint8_t* data) {
@@ -129,13 +150,28 @@ std::uint32_t le32(const std::uint8_t* data) {
 
 void check_dimensions(const std::string& path, std::uint32_t width, std::uint32_t height) {
     if (!width || !height)
-        throw decode_failed_image("invalid image dimensions at `" + path + "`");
-    if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION
-        || static_cast<std::uint64_t>(width) * height > MAX_IMAGE_PIXELS)
+        throw decode_failed_image(
+            path,
+            "invalid image dimensions at `" + path + "`",
+            "invalid_dimensions"
+        );
+    const bool dimension_limit = width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION;
+    const std::uint64_t pixels = static_cast<std::uint64_t>(width) * height;
+    const bool pixel_limit = pixels > MAX_IMAGE_PIXELS;
+    if (dimension_limit || pixel_limit) {
+        const char* resource = dimension_limit ? "max_dimension" : "max_pixels";
+        const std::uint64_t limit = dimension_limit ? MAX_IMAGE_DIMENSION : MAX_IMAGE_PIXELS;
         throw ImageFailure(
             ImageRpcCode::LimitExceeded,
-            "image `" + path + "` exceeds image dimension/pixel limits"
-        );
+            "image `" + path + "` exceeds image dimension/pixel limits",
+            path
+        )
+            .with_fact("phase", "decode")
+            .with_fact("limit_resource", resource)
+            .with_fact("limit", limit)
+            .with_fact("width", width)
+            .with_fact("height", height);
+    }
 }
 
 std::string inspect_image(const std::string& path, ImageHeader& input) {
@@ -143,10 +179,18 @@ std::string inspect_image(const std::string& path, ImageHeader& input) {
     const auto count =
         static_cast<std::size_t>(std::min<std::uint64_t>(sizeof(header), input.size()));
     if (!input.read(0U, header, count))
-        throw decode_failed_image("unable to read image header at `" + path + "`");
+        throw decode_failed_image(
+            path,
+            "unable to read image header at `" + path + "`",
+            "truncated_header"
+        );
     if (count >= 8U && std::memcmp(header, "\x89PNG\r\n\x1A\n", 8U) == 0) {
         if (count < 33U || be32(header + 8U) != 13U || std::memcmp(header + 12U, "IHDR", 4U))
-            throw decode_failed_image("invalid PNG dimensions at `" + path + "`");
+            throw decode_failed_image(
+                path,
+                "invalid PNG dimensions at `" + path + "`",
+                "invalid_dimensions"
+            );
         check_dimensions(path, be32(header + 16U), be32(header + 20U));
         return "image/png";
     }
@@ -158,7 +202,11 @@ std::string inspect_image(const std::string& path, ImageHeader& input) {
                 break;
             do {
                 if (!input.read(offset++, &marker, 1U))
-                    throw decode_failed_image("truncated JPEG at `" + path + "`");
+                    throw decode_failed_image(
+                        path,
+                        "truncated JPEG at `" + path + "`",
+                        "truncated_header"
+                    );
             } while (marker == 0xffU);
             if (marker == 0xd9U || marker == 0xdaU)
                 break;
@@ -182,7 +230,7 @@ std::string inspect_image(const std::string& path, ImageHeader& input) {
     } else if (count >= 12U && std::memcmp(header, "RIFF", 4U) == 0
                && std::memcmp(header + 8U, "WEBP", 4U) == 0) {
         if (le32(header + 4U) > input.size() - 8U)
-            throw decode_failed_image("truncated WebP at `" + path + "`");
+            throw decode_failed_image(path, "truncated WebP at `" + path + "`", "truncated_header");
         std::uint64_t offset = 12U;
         while (input.size() - offset >= 8U) {
             std::uint8_t chunk[18];
@@ -219,7 +267,11 @@ std::string inspect_image(const std::string& path, ImageHeader& input) {
             offset += advance;
         }
     }
-    throw decode_failed_image("unable to read image dimensions at `" + path + "`");
+    throw decode_failed_image(
+        path,
+        "unable to read image dimensions at `" + path + "`",
+        "invalid_header"
+    );
 }
 
 } // namespace

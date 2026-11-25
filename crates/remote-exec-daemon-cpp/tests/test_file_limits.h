@@ -37,6 +37,7 @@ inline void run_file_limit_tests() {
         missing_failed = error.code == FileRpcCode::Missing;
         TEST_ASSERT_NE((std::string(error.what()).find("missing.txt")), (std::string::npos));
         TEST_ASSERT_NE((std::string(error.what()).find("errno")), (std::string::npos));
+        TEST_ASSERT_EQ((error.path), ((root / "missing.txt").string()));
     }
     TEST_ASSERT(missing_failed);
 

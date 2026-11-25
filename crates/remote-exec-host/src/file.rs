@@ -15,9 +15,7 @@ use crate::error::FileError;
 use crate::host_path::ResolvedHostPath;
 use crate::path_authority::PathAuthority;
 use crate::sandbox::SandboxAccess;
-use crate::text_file::{
-    TextFile, TextFileError, TextFileErrorKind, TextWriter, probe_file_encoding,
-};
+use crate::text_file::{TextFile, TextFileError, TextWriter, probe_file_encoding};
 
 pub async fn read_file_local(
     state: Arc<AppState>,
@@ -89,10 +87,10 @@ pub async fn open_file_read(
         .await
         .map_err(|err| metadata_error(&path, err))?;
     if !metadata.is_file() {
-        return Err(FileError::not_file(format!(
-            "file path `{}` is not a file",
-            path.display()
-        )));
+        return Err(
+            FileError::not_file(format!("file path `{}` is not a file", path.display()))
+                .with_fact("path", ExtensionValue::string(path.to_string_lossy())),
+        );
     }
     let mut file = authority
         .open_read(&resolved)
@@ -271,6 +269,19 @@ impl FileReadStream {
     }
 
     pub async fn next_chunk(&mut self) -> Result<Option<String>, FileError> {
+        let result = self.next_chunk_inner().await;
+        result.map_err(|error| {
+            let phase = match error.code() {
+                remote_exec_proto::rpc::RpcErrorCode::FileDecodeFailed => "decode",
+                _ => "read",
+            };
+            error
+                .with_fact("path", ExtensionValue::string(self.path.to_string_lossy()))
+                .with_fact("phase", ExtensionValue::string(phase))
+        })
+    }
+
+    async fn next_chunk_inner(&mut self) -> Result<Option<String>, FileError> {
         if self.summary.is_some() {
             return Ok(None);
         }
@@ -323,7 +334,13 @@ impl ReadSelection {
             return Err(FileError::too_large(format!(
                 "formatted read exceeds max_read_bytes {}",
                 self.max_bytes
-            )));
+            ))
+            .with_fact(
+                "actual_bytes",
+                ExtensionValue::uint(self.emitted + text.len() as u64),
+            )
+            .with_fact("limit_bytes", ExtensionValue::uint(self.max_bytes))
+            .with_fact("limit_resource", ExtensionValue::string("formatted_bytes")));
         }
         self.emitted += text.len() as u64;
         output.push_str(text);
@@ -457,9 +474,11 @@ pub async fn open_file_write_cancellable(
     };
     let path = resolved.path().to_path_buf();
     if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
-        return Err(FileError::write_failed(
-            "file write preparation was cancelled",
-        ));
+        return Err(
+            FileError::write_failed("file write preparation was cancelled")
+                .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+                .with_fact("phase", ExtensionValue::string("prepare")),
+        );
     }
     let file = authority
         .open_write(&resolved, false)
@@ -491,6 +510,8 @@ impl FileWriteStream {
         if bytes.len() as u64 > self.expected.saturating_sub(self.received) {
             return Err(
                 FileError::invalid_request("file write exceeds its declared input length")
+                    .with_fact("path", ExtensionValue::string(self.path.to_string_lossy()))
+                    .with_fact("phase", ExtensionValue::string("receive"))
                     .with_fact("reason", ExtensionValue::string("file_write_length")),
             );
         }
@@ -535,7 +556,10 @@ impl FileWriteStream {
         if self.received != self.expected || !self.carry.is_empty() {
             return Err(FileError::invalid_request(
                 "file write input is truncated or ends in incomplete UTF-8",
-            ));
+            )
+            .with_fact("path", ExtensionValue::string(self.path.to_string_lossy()))
+            .with_fact("phase", ExtensionValue::string("receive"))
+            .with_fact("reason", ExtensionValue::string("file_write_length")));
         }
         self.file
             .finish()
@@ -690,15 +714,18 @@ async fn ensure_writable_file_target(
             enforce_max_bytes(path, metadata.len(), max_bytes)?;
             Ok(WritableFileTarget { created: false })
         }
-        Ok(_) => Err(FileError::not_file(format!(
-            "file path `{}` is not a file",
-            path.display()
-        ))),
+        Ok(_) => Err(
+            FileError::not_file(format!("file path `{}` is not a file", path.display()))
+                .with_fact("path", ExtensionValue::string(path.to_string_lossy())),
+        ),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(WritableFileTarget { created: true }),
         Err(err) => Err(FileError::write_failed(format!(
             "unable to access file `{}`: {err}",
             path.display()
-        ))),
+        ))
+        .with_io(err)
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+        .with_fact("phase", ExtensionValue::string("metadata"))),
     }
 }
 
@@ -751,6 +778,7 @@ fn metadata_error(path: &Path, err: std::io::Error) -> FileError {
     };
     failure
         .with_io(err)
+        .with_fact("phase", ExtensionValue::string("metadata"))
         .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
@@ -762,58 +790,71 @@ fn enforce_max_bytes(path: &Path, len: u64, max_bytes: u64) -> Result<(), FileEr
         ))
         .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
         .with_fact("actual_bytes", ExtensionValue::uint(len))
-        .with_fact("limit_bytes", ExtensionValue::uint(max_bytes)));
+        .with_fact("limit_bytes", ExtensionValue::uint(max_bytes))
+        .with_fact("limit_resource", ExtensionValue::string("file_bytes")));
     }
     Ok(())
 }
 
 fn text_read_error(path: &Path, err: TextFileError) -> FileError {
-    let failure = match err.kind() {
-        TextFileErrorKind::TooLarge => {
-            FileError::too_large(format!("file `{}`: {err}", path.display()))
+    let failure = match err {
+        TextFileError::TooLarge(limit) => FileError::too_large(format!(
+            "file `{}`: file exceeds max_read_bytes {limit}",
+            path.display()
+        ))
+        .with_fact("limit_resource", ExtensionValue::string("file_bytes"))
+        .with_fact("limit_bytes", ExtensionValue::uint(limit))
+        .with_fact("phase", ExtensionValue::string("read")),
+        TextFileError::Io(error) => {
+            FileError::read_failed(format!("unable to read file `{}`: {error}", path.display()))
+                .with_io(error)
+                .with_fact("phase", ExtensionValue::string("read"))
         }
-        TextFileErrorKind::Io => {
-            let failure =
-                FileError::read_failed(format!("unable to read file `{}`: {err}", path.display()));
-            match err {
-                TextFileError::Io(error) => failure.with_io(error),
-                _ => failure,
-            }
-        }
-        TextFileErrorKind::Decode | TextFileErrorKind::Encode | TextFileErrorKind::Binary => {
-            FileError::decode_failed(format!(
-                "unable to decode file `{}` as text: {err}",
-                path.display()
-            ))
-        }
+        error => FileError::decode_failed(format!(
+            "unable to decode file `{}` as text: {error}",
+            path.display()
+        ))
+        .with_fact("phase", ExtensionValue::string("decode")),
     };
     failure.with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 fn text_write_encoding_error(path: &Path, err: TextFileError) -> FileError {
-    if matches!(err, TextFileError::TooLarge(_)) {
-        return FileError::too_large(format!("file `{}`: {err}", path.display()));
+    match err {
+        TextFileError::TooLarge(limit) => {
+            return FileError::too_large(format!(
+                "file `{}`: file exceeds max_read_bytes {limit}",
+                path.display()
+            ))
+            .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+            .with_fact("phase", ExtensionValue::string("encode"))
+            .with_fact(
+                "limit_resource",
+                ExtensionValue::string("encoded_file_bytes"),
+            )
+            .with_fact("limit_bytes", ExtensionValue::uint(limit));
+        }
+        TextFileError::Io(err) => return write_error(path, err),
+        err => FileError::write_failed(format!(
+            "unable to encode updated text for file `{}`: {err}",
+            path.display()
+        ))
+        .with_fact("phase", ExtensionValue::string("encode"))
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy())),
     }
-    if let TextFileError::Io(err) = err {
-        return write_error(path, err);
-    }
-    FileError::write_failed(format!(
-        "unable to encode updated text for file `{}`: {err}",
-        path.display()
-    ))
-    .with_fact("phase", ExtensionValue::string("encode"))
-    .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 fn write_error(path: &Path, err: std::io::Error) -> FileError {
     FileError::write_failed(format!("unable to write file `{}`: {err}", path.display()))
         .with_io(err)
+        .with_fact("phase", ExtensionValue::string("write"))
         .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::{ReadSelection, count_lines, should_probe_file_encoding};
+    use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 
     #[test]
     fn read_probe_considers_ascii_compatible_iso2022_jp_signatures() {
@@ -830,6 +871,7 @@ mod tests {
         use super::{FileReadStream, LegacyReadDecoder, ReadEncoding};
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("legacy.txt");
+        let expected_path = path.to_string_lossy().into_owned();
         std::fs::write(&path, [0x82]).unwrap(); // Incomplete Shift_JIS lead byte.
         let mut stream = FileReadStream {
             file: tokio::fs::File::open(&path).await.unwrap(),
@@ -853,6 +895,21 @@ mod tests {
             error.code(),
             remote_exec_proto::rpc::RpcErrorCode::FileDecodeFailed
         );
+        let host_error: crate::error::HostRpcError = error.into();
+        assert_eq!(
+            host_error
+                .details
+                .get("path")
+                .and_then(ExtensionValue::as_str),
+            Some(expected_path.as_str())
+        );
+        assert_eq!(
+            host_error
+                .details
+                .get("phase")
+                .and_then(ExtensionValue::as_str),
+            Some("decode")
+        );
         assert!(stream.completion().is_none());
     }
 
@@ -874,6 +931,14 @@ mod tests {
             remote_exec_proto::rpc::RpcErrorCode::FileWriteFailed
         );
         assert!(error.to_string().contains("unable to write file"));
+        let host_error: crate::error::HostRpcError = error.into();
+        assert_eq!(
+            host_error
+                .details
+                .get("phase")
+                .and_then(ExtensionValue::as_str),
+            Some("write")
+        );
     }
 
     #[test]

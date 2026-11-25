@@ -68,6 +68,10 @@ public:
     std::string reason;
     std::uint64_t offset;
     bool has_offset;
+    remote_exec::id_tlv::Extensions details;
+
+    ImageFailure with_fact(const std::string& key, const std::string& value) const;
+    ImageFailure with_fact(const std::string& key, std::uint64_t value) const;
 };
 
 const char* transfer_error_code_name(TransferRpcCode code);

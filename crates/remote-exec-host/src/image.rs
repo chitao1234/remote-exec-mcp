@@ -30,8 +30,12 @@ pub async fn read_image_local(
         has_workdir = req.workdir.is_some(),
         "image_read received"
     );
-    let cwd = crate::exec::resolve_workdir_for_operation(&state, req.workdir.as_deref())
-        .map_err(|err| ImageError::internal(err.to_string()))?;
+    let cwd = crate::exec::resolve_workdir_for_operation(&state, req.workdir.as_deref()).map_err(
+        |err| {
+            ImageError::internal(err.to_string())
+                .with_fact("phase", ExtensionValue::string("workdir"))
+        },
+    )?;
     let authority = PathAuthority::for_state(&state);
     let resolved_path = authority
         .resolve_from(cwd.path(), &req.path, SandboxAccess::Read)
@@ -44,7 +48,8 @@ pub async fn read_image_local(
     if !metadata.is_file() {
         return Err(
             ImageError::not_file(format!("image path `{}` is not a file", path.display()))
-                .with_fact("path", ExtensionValue::string(path.to_string_lossy())),
+                .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+                .with_fact("phase", ExtensionValue::string("metadata")),
         );
     }
 
@@ -109,6 +114,7 @@ fn process_error(path: &Path, err: impl Display) -> ImageError {
         path.display()
     ))
     .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+    .with_fact("phase", ExtensionValue::string("decode"))
 }
 
 fn decode_error(path: &Path, err: image::ImageError) -> ImageError {
@@ -136,6 +142,7 @@ fn metadata_error(path: &Path, err: std::io::Error) -> ImageError {
     error
         .with_io(err)
         .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+        .with_fact("phase", ExtensionValue::string("metadata"))
 }
 
 fn read_error(path: &Path, err: std::io::Error) -> ImageError {
@@ -145,6 +152,7 @@ fn read_error(path: &Path, err: std::io::Error) -> ImageError {
     ))
     .with_io(err)
     .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+    .with_fact("phase", ExtensionValue::string("read"))
 }
 
 fn check_bytes(path: &Path, bytes: u64, limit: u64) -> Result<(), ImageError> {
@@ -155,7 +163,9 @@ fn check_bytes(path: &Path, bytes: u64, limit: u64) -> Result<(), ImageError> {
         ))
         .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
         .with_fact("actual_bytes", ExtensionValue::uint(bytes))
-        .with_fact("limit_bytes", ExtensionValue::uint(limit)));
+        .with_fact("limit_bytes", ExtensionValue::uint(limit))
+        .with_fact("limit_resource", ExtensionValue::string("source_bytes"))
+        .with_fact("phase", ExtensionValue::string("read")));
     }
     Ok(())
 }
@@ -199,13 +209,16 @@ fn encode_processed_image(path: &Path, image: &DynamicImage) -> Result<Vec<u8>, 
         ))
         .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
         .with_fact("phase", ExtensionValue::string("encode"))
-        .with_fact("limit_bytes", ExtensionValue::uint(MAX_IMAGE_BYTES)));
+        .with_fact("limit_bytes", ExtensionValue::uint(MAX_IMAGE_BYTES))
+        .with_fact("limit_resource", ExtensionValue::string("encoded_bytes")));
     }
     result.map_err(|err| {
         ImageError::internal(format!(
             "unable to encode image at `{}`: {err}",
             path.display()
         ))
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+        .with_fact("phase", ExtensionValue::string("encode"))
     })?;
     Ok(out.bytes.into_inner())
 }
@@ -255,13 +268,17 @@ fn render_image_bytes(
             "max_pixels" => MAX_PIXELS,
             _ => MAX_DECODE_BYTES,
         };
-        return Err(ImageError::limit_exceeded("")
+        let failure = ImageError::limit_exceeded("")
             .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
             .with_fact("phase", ExtensionValue::string("decode"))
             .with_fact("limit_resource", ExtensionValue::string(resource))
-            .with_fact("limit_bytes", ExtensionValue::uint(limit))
             .with_fact("width", ExtensionValue::uint(u64::from(width)))
-            .with_fact("height", ExtensionValue::uint(u64::from(height))));
+            .with_fact("height", ExtensionValue::uint(u64::from(height)));
+        return Err(if resource == "max_decode_bytes" {
+            failure.with_fact("limit_bytes", ExtensionValue::uint(limit))
+        } else {
+            failure.with_fact("limit", ExtensionValue::uint(limit))
+        });
     }
     if passthrough_format(source_format) {
         drop(decoder);
@@ -282,7 +299,8 @@ fn image_mime(format: ImageFormat) -> Result<&'static str, ImageError> {
         other => {
             return Err(ImageError::internal(format!(
                 "unexpected output image format `{other:?}`"
-            )));
+            ))
+            .with_fact("phase", ExtensionValue::string("encode")));
         }
     };
 
@@ -292,6 +310,8 @@ fn image_mime(format: ImageFormat) -> Result<&'static str, ImageError> {
 #[cfg(test)]
 mod tests {
     use std::io::{Cursor, Seek, SeekFrom, Write};
+
+    use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 
     use super::{ImageOutput, MAX_IMAGE_BYTES};
 
@@ -317,6 +337,49 @@ mod tests {
             remote_exec_proto::rpc::RpcErrorCode::ImageLimitExceeded
         );
         assert!(error.to_string().contains("encoded image"));
+        let host_error: crate::error::HostRpcError = error.into();
+        assert_eq!(
+            host_error
+                .details
+                .get("limit_resource")
+                .and_then(ExtensionValue::as_str),
+            Some("encoded_bytes")
+        );
+        assert_eq!(
+            host_error
+                .details
+                .get("phase")
+                .and_then(ExtensionValue::as_str),
+            Some("encode")
+        );
+    }
+
+    #[test]
+    fn source_byte_limit_keeps_path_and_byte_budget_facts() {
+        let path = std::path::Path::new("large.png");
+        let error = super::check_bytes(path, 11, 10).unwrap_err();
+        let host_error: crate::error::HostRpcError = error.into();
+        assert_eq!(
+            host_error
+                .details
+                .get("path")
+                .and_then(ExtensionValue::as_str),
+            Some("large.png")
+        );
+        assert_eq!(
+            host_error
+                .details
+                .get("limit_resource")
+                .and_then(ExtensionValue::as_str),
+            Some("source_bytes")
+        );
+        assert_eq!(
+            host_error
+                .details
+                .get("limit_bytes")
+                .and_then(ExtensionValue::as_uint),
+            Some(10)
+        );
     }
 
     #[test]

@@ -49,6 +49,20 @@ ImageFailure::ImageFailure(
       reason(reason_value), offset(offset_value), has_offset(has_offset_value) {
 }
 
+ImageFailure ImageFailure::with_fact(const std::string& key, const std::string& value) const {
+    ImageFailure result(code, what(), path, native_code, reason, offset, has_offset);
+    result.details = details;
+    result.details.set(key, remote_exec::id_tlv::ExtensionValue::string(value));
+    return result;
+}
+
+ImageFailure ImageFailure::with_fact(const std::string& key, std::uint64_t value) const {
+    ImageFailure result(code, what(), path, native_code, reason, offset, has_offset);
+    result.details = details;
+    result.details.set(key, remote_exec::id_tlv::ExtensionValue::uint(value));
+    return result;
+}
+
 namespace {
 
 const remote_exec::contract::ErrorSpec* spec_for_variant(const char* variant) {

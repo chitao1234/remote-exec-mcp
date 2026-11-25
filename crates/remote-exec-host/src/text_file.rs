@@ -24,15 +24,6 @@ pub(crate) enum TextEncoding {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TextFileErrorKind {
-    Io,
-    Decode,
-    Encode,
-    Binary,
-    TooLarge,
-}
-
 #[derive(Debug)]
 pub(crate) enum TextFileError {
     Io(std::io::Error),
@@ -371,18 +362,6 @@ impl<W: AsyncWrite + Unpin> TextWriter<W> {
 
     pub(crate) async fn flush(&mut self) -> std::io::Result<()> {
         self.writer.flush().await
-    }
-}
-
-impl TextFileError {
-    pub(crate) fn kind(&self) -> TextFileErrorKind {
-        match self {
-            Self::Io(_) => TextFileErrorKind::Io,
-            Self::Decode(_) => TextFileErrorKind::Decode,
-            Self::Encode(_) => TextFileErrorKind::Encode,
-            Self::Binary(_) => TextFileErrorKind::Binary,
-            Self::TooLarge(_) => TextFileErrorKind::TooLarge,
-        }
     }
 }
 
