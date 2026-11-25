@@ -119,9 +119,9 @@ inline remote_exec::wire::ExecStartRequest exec_hold_request(
 ) {
     remote_exec::wire::ExecStartRequest request;
 #ifdef _WIN32
-    request.cmd = std::to_string(milliseconds) + (file.empty() ? "" : " " + file);
-    request.shell.has = true;
-    request.shell.value = exec_hold_path().string();
+    request.cmd = quote_shell_path(exec_hold_path()) + " " + std::to_string(milliseconds);
+    if (!file.empty())
+        request.cmd += " " + quote_shell_path(test_fs::path(file));
 #else
     request.cmd = quote_shell_path(exec_hold_path()) + " " + std::to_string(milliseconds);
     if (!file.empty())
