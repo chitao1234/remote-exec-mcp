@@ -107,7 +107,8 @@ private:
     struct StreamState {
         StreamState()
             : input(), handled(false), startup(), registering_forward(),
-              registering_role(remote_exec::wire::ForwardRole::Listen) {}
+              registering_role(remote_exec::wire::ForwardRole::Listen), opened_at_ms(0U),
+              request_started_at_ms(0U) {}
 
         std::shared_ptr<remote_exec::mux::ReceiveInput> input;
         bool handled;
@@ -117,6 +118,8 @@ private:
         std::shared_ptr<ExecInputState> exec_input;
         std::string registering_forward;
         remote_exec::wire::ForwardRole registering_role;
+        std::uint64_t opened_at_ms;
+        std::uint64_t request_started_at_ms;
     };
 
     void process_handshake_stream();
@@ -230,9 +233,17 @@ private:
     // An egress queue, independent of whether the producer has retired its
     // request handler or transferred the stream to exec output.
     struct Reply {
+        Reply()
+            : request_started_at_ms(0U), source_started_at_ms(0U), source_read_count(0U),
+              source_send_attempt(0U) {}
+
         std::deque<PendingSend> pending;
         std::shared_ptr<MuxRpc::Result::Producer> source;
         std::shared_ptr<RpcResponseRead> read;
+        std::uint64_t request_started_at_ms;
+        std::uint64_t source_started_at_ms;
+        std::uint64_t source_read_count;
+        std::uint64_t source_send_attempt;
     };
     std::map<std::uint32_t, Reply> replies_;
     std::map<std::uint32_t, EventLoop::Timer> rpc_timers_;

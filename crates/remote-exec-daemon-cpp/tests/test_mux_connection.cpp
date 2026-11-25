@@ -5494,6 +5494,16 @@ int main(int argc, char** argv) {
         TEST_RUN(request_workdir_tests::run());
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--streamed-response-probe") {
+        TEST_RUN(test_twenty_mib_image_streams_through_a_smaller_connection_budget());
+        TEST_RUN(test_backpressured_image_cancel_and_disconnect_release_the_file());
+        TEST_RUN(test_streamed_image_timeout_is_an_error_and_known_success_survives_backpressure());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--handshake-control-probe") {
+        TEST_RUN(test_handshake_control_and_metadata());
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--streamed-response") {
         TEST_RUN(test_activation_notification_requires_the_committed_activated_reply());
         TEST_RUN(run_streamed_response_tests());

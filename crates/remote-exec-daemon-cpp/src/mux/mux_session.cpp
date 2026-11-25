@@ -118,7 +118,17 @@ struct ExecAttachState {
 };
 
 struct RpcResponseRead {
+    RpcResponseRead()
+        : chunk(), trace_enabled(false), had_error(false), queued_at_ms(0U),
+          worker_started_at_ms(0U), worker_finished_at_ms(0U), chunk_index(0U) {}
+
     MuxRpc::Result::Chunk chunk;
+    bool trace_enabled;
+    bool had_error;
+    std::uint64_t queued_at_ms;
+    std::uint64_t worker_started_at_ms;
+    std::uint64_t worker_finished_at_ms;
+    std::uint64_t chunk_index;
 };
 
 // A queued task holds only the handoff slot. Cancellation can release an
@@ -268,6 +278,7 @@ void MuxSession::on_stream_opened(std::uint32_t stream_id) {
     }
     assert(stream_role(stream_id) == StreamRole::None);
     streams_[stream_id] = StreamState();
+    streams_[stream_id].opened_at_ms = platform::monotonic_ms();
     streams_[stream_id].input =
         std::make_shared<remote_exec::mux::ReceiveInput>(stream_id, options_.consume);
     if (options_.loop != nullptr) {
@@ -702,7 +713,19 @@ void MuxSession::handle_forward_register(std::uint32_t stream_id, const OwnedByt
     }
     streams_[stream_id].registering_forward = registration.forward_id;
     streams_[stream_id].registering_role = registration.role;
+    if (log_enabled(LOG_TRACE))
+        log_message(
+            LOG_TRACE,
+            "mux",
+            LogMessageBuilder("forward registration request")
+                .field("stream_id", stream_id)
+                .quoted_field("forward_id", registration.forward_id)
+                .field("role", static_cast<unsigned>(registration.role))
+                .field("protocol", static_cast<unsigned>(registration.protocol))
+                .str()
+        );
     const std::weak_ptr<MuxSession> weak = shared_from_this();
+    const std::string forward_id = registration.forward_id;
     const std::uint64_t timeout = options_.config ? options_.config->request_timeout_ms : 300000UL;
     rpc_timers_[stream_id] = options_.loop->add_timer(
         platform::monotonic_ms() + timeout,
@@ -714,10 +737,24 @@ void MuxSession::handle_forward_register(std::uint32_t stream_id, const OwnedByt
     );
     forward_->register_forward_async(
         registration,
-        [weak, stream_id](const remote_exec::wire::ForwardRegisterAck& ack) {
+        [weak, stream_id, forward_id](const remote_exec::wire::ForwardRegisterAck& ack) {
             const auto self = weak.lock();
             if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end())
                 return;
+            if (log_enabled(LOG_TRACE))
+                log_message(
+                    LOG_TRACE,
+                    "mux",
+                    LogMessageBuilder("forward registration result")
+                        .field("stream_id", stream_id)
+                        .quoted_field("forward_id", forward_id)
+                        .field("result", ack.error.has ? "error" : "accepted")
+                        .quoted_field(
+                            "error_code",
+                            ack.error.has ? ack.error.value.code : std::string()
+                        )
+                        .str()
+                );
             self->cancel_rpc_timer(stream_id);
             self->send_stream(
                 stream_id,
@@ -800,6 +837,18 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
     const auto status = input->next(protocol_minor_, &message);
     if (status == remote_exec::mux::EnvelopeStatus::Truncated)
         return;
+    if (status == remote_exec::mux::EnvelopeStatus::Ok && log_enabled(LOG_TRACE)) {
+        log_message(
+            LOG_TRACE,
+            "mux",
+            LogMessageBuilder("mux request preface completed")
+                .field("stream_id", stream_id)
+                .quoted_field("kind", remote_exec::contract::message_kind_name(message.kind))
+                .field("wire_bytes", message.wire_bytes)
+                .field("elapsed_ms", platform::monotonic_ms() - it->second.opened_at_ms)
+                .str()
+        );
+    }
     cancel_rpc_timer(stream_id);
     if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
         input->clear();
@@ -969,6 +1018,7 @@ void MuxSession::dispatch_typed_rpc(
 
     const std::uint64_t timeout_ms =
         static_cast<std::uint64_t>(options_.config->request_timeout_ms);
+    streams_[stream_id].request_started_at_ms = platform::monotonic_ms();
     std::weak_ptr<MuxSession> weak = shared_from_this();
     rpc_timers_[stream_id] = options_.loop->add_timer(
         platform::monotonic_ms() + timeout_ms,
@@ -1028,7 +1078,19 @@ void MuxSession::dispatch_typed_rpc(
                     self->cancel_rpc_timer(stream_id);
                     self->send_wire_error(stream_id, error);
                 } else if (source) {
-                    self->replies_[stream_id].source = source;
+                    auto& reply = self->replies_[stream_id];
+                    reply.source = source;
+                    reply.request_started_at_ms = request->second.request_started_at_ms;
+                    reply.source_started_at_ms = platform::monotonic_ms();
+                    if (log_enabled(LOG_TRACE))
+                        log_message(
+                            LOG_TRACE,
+                            "mux",
+                            LogMessageBuilder("streamed response source ready")
+                                .field("stream_id", stream_id)
+                                .quoted_field("operation", source->operation())
+                                .str()
+                        );
                     self->flush_replies(stream_id);
                 } else {
                     self->cancel_rpc_timer(stream_id);
@@ -1055,6 +1117,17 @@ void MuxSession::on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey
     if (!consume_rpc_timer(stream_id, fired))
         return;
     const auto it = streams_.find(stream_id);
+    if (it != streams_.end())
+        log_message(
+            LOG_DEBUG,
+            "mux",
+            LogMessageBuilder("mux request preface timed out")
+                .field("stream_id", stream_id)
+                .field("elapsed_ms", platform::monotonic_ms() - it->second.opened_at_ms)
+                .field("buffered_bytes", it->second.input ? it->second.input->size() : 0U)
+                .field("resident_bytes", it->second.input ? it->second.input->resident_bytes() : 0U)
+                .str()
+        );
     if (closed_ || it == streams_.end() || it->second.handled) {
         return;
     }
@@ -1068,6 +1141,28 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
     if (!consume_rpc_timer(stream_id, fired))
         return;
     if (replies_.count(stream_id)) {
+        const auto& reply = replies_.find(stream_id)->second;
+        std::size_t pending_bytes = 0U;
+        for (const auto& frame : reply.pending)
+            pending_bytes += frame.bytes.size();
+        log_message(
+            LOG_DEBUG,
+            "mux",
+            LogMessageBuilder("streamed response timed out")
+                .field("stream_id", stream_id)
+                .quoted_field("operation", reply.source ? reply.source->operation() : "unknown")
+                .field("request_elapsed_ms", platform::monotonic_ms() - reply.request_started_at_ms)
+                .field("source_elapsed_ms", platform::monotonic_ms() - reply.source_started_at_ms)
+                .field("source_chunks", reply.source_read_count)
+                .field("pending_frames", reply.pending.size())
+                .field("pending_bytes", pending_bytes)
+                .field(
+                    "queued_bytes",
+                    options_.queued_bytes ? options_.queued_bytes(stream_id) : 0U
+                )
+                .field("read_in_flight", reply.read ? 1 : 0)
+                .str()
+        );
         // Transport-accepted envelopes retain their owner and drain in order.
         // Only not-yet-accepted data and interest in the source are withdrawn.
         cancel_replies(stream_id);
@@ -1957,7 +2052,37 @@ bool MuxSession::flush_replies(std::uint32_t stream_id) {
         return true;
     auto& reply = found->second;
     const auto result = drain_pending(reply.pending, [&](OwnedBytes& bytes, bool finish) {
-        return options_.send(stream_id, bytes, finish);
+        const bool trace = reply.source && log_enabled(LOG_TRACE);
+        const auto bytes_before = trace ? bytes.size() : 0U;
+        const auto retained_before = trace ? bytes.retained_size() : 0U;
+        const auto queued_before =
+            trace && options_.queued_bytes ? options_.queued_bytes(stream_id) : 0U;
+        const auto sent = options_.send(stream_id, bytes, finish);
+        if (trace) {
+            ++reply.source_send_attempt;
+            const char* result_name = sent == MuxSendResult::Accepted        ? "accepted"
+                                      : sent == MuxSendResult::Backpressured ? "backpressured"
+                                                                             : "closed";
+            log_message(
+                LOG_TRACE,
+                "mux",
+                LogMessageBuilder("streamed response send")
+                    .field("stream_id", stream_id)
+                    .field("chunk", reply.source_read_count)
+                    .field("attempt", reply.source_send_attempt)
+                    .field("result", result_name)
+                    .field("bytes", bytes_before)
+                    .field("retained_bytes", retained_before)
+                    .field("finish", finish)
+                    .field("queued_before", queued_before)
+                    .field(
+                        "queued_after",
+                        options_.queued_bytes ? options_.queued_bytes(stream_id) : 0U
+                    )
+                    .str()
+            );
+        }
+        return sent;
     });
     if (result == PendingDrain::Backpressured)
         return false;
@@ -1990,10 +2115,17 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
         return;
     const auto work = std::make_shared<RpcResponseRead>();
     reply.read = work;
+    work->trace_enabled = log_enabled(LOG_TRACE);
+    work->chunk_index = ++reply.source_read_count;
+    reply.source_send_attempt = 0U;
+    if (work->trace_enabled)
+        work->queued_at_ms = platform::monotonic_ms();
     const auto source = reply.source;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     EventLoop* loop = options_.loop;
     const bool posted = options_.pool->post([weak, source, work, stream_id, loop]() {
+        if (work->trace_enabled)
+            work->worker_started_at_ms = platform::monotonic_ms();
         if (source->cancelled.load())
             return;
         try {
@@ -2010,6 +2142,8 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
             work->chunk.error->operation.has = true;
             work->chunk.error->operation.value = source->operation();
         }
+        if (work->trace_enabled)
+            work->worker_finished_at_ms = platform::monotonic_ms();
         loop->post([weak, work, stream_id]() {
             const auto self = weak.lock();
             if (!self || self->closed_)
@@ -2019,6 +2153,7 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
                 return;
             if (work->chunk.error) {
                 report_rpc_failure("mux_rpc", stream_id, *work->chunk.error);
+                work->had_error = true;
                 work->chunk.bytes = encode_message<remote_exec::contract::MessageKind::Error>(
                                         *work->chunk.error,
                                         self->protocol_minor_
@@ -2028,6 +2163,32 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
             }
             auto& reply = found->second;
             reply.read.reset();
+            if (work->trace_enabled) {
+                const auto callback_at_ms = platform::monotonic_ms();
+                log_message(
+                    LOG_TRACE,
+                    "mux",
+                    LogMessageBuilder("streamed response source chunk")
+                        .field("stream_id", stream_id)
+                        .quoted_field(
+                            "operation",
+                            reply.source ? reply.source->operation() : "unknown"
+                        )
+                        .field("chunk", work->chunk_index)
+                        .field("encoded_bytes", work->chunk.bytes.size())
+                        .field("finish", work->chunk.finish)
+                        .field("error", work->had_error)
+                        .field("worker_queue_ms", work->worker_started_at_ms - work->queued_at_ms)
+                        .field(
+                            "source_next_ms",
+                            work->worker_finished_at_ms - work->worker_started_at_ms
+                        )
+                        .field("loop_handoff_ms", callback_at_ms - work->worker_finished_at_ms)
+                        .field("source_elapsed_ms", callback_at_ms - reply.source_started_at_ms)
+                        .field("request_elapsed_ms", callback_at_ms - reply.request_started_at_ms)
+                        .str()
+                );
+            }
             // The operation result is known. Sending its terminal may wait for
             // flow control, but that cannot turn success into a later timeout.
             if (work->chunk.finish)
@@ -2069,6 +2230,35 @@ void MuxSession::cancel_replies(std::uint32_t stream_id) {
     const auto found = replies_.find(stream_id);
     if (found == replies_.end())
         return;
+    if (found->second.source && log_enabled(LOG_TRACE)) {
+        std::size_t pending_size = 0U;
+        for (const auto& frame : found->second.pending)
+            pending_size += frame.bytes.size();
+        log_message(
+            LOG_TRACE,
+            "mux",
+            LogMessageBuilder("streamed response source released")
+                .field("stream_id", stream_id)
+                .quoted_field("operation", found->second.source->operation())
+                .field(
+                    "source_elapsed_ms",
+                    platform::monotonic_ms() - found->second.source_started_at_ms
+                )
+                .field(
+                    "request_elapsed_ms",
+                    platform::monotonic_ms() - found->second.request_started_at_ms
+                )
+                .field("chunks", found->second.source_read_count)
+                .field("pending_frames", found->second.pending.size())
+                .field("pending_bytes", pending_size)
+                .field(
+                    "queued_bytes",
+                    options_.queued_bytes ? options_.queued_bytes(stream_id) : 0U
+                )
+                .field("read_in_flight", found->second.read ? 1 : 0)
+                .str()
+        );
+    }
     if (found->second.source)
         found->second.source->cancelled.store(true);
     replies_.erase(found);
