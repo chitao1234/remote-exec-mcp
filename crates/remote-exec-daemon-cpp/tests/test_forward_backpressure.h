@@ -22,6 +22,7 @@ struct ForwardBudgetHarness {
     std::vector<std::uint32_t> fillers;
     std::vector<Sent> sent;
     std::set<std::uint32_t> awaiting_drain;
+    std::uint64_t fill_elapsed_ms = 0U;
     std::size_t refused = 0U;
     std::size_t resets = 0U;
     BasicMutex changed_mutex;
@@ -117,6 +118,7 @@ struct ForwardBudgetHarness {
         return ack;
     }
     void fill() {
+        const auto started = platform::monotonic_ms();
         on_loop(loop, [&]() {
             for (unsigned i = 0U; i < 3U; ++i) {
                 std::uint32_t id;
@@ -163,6 +165,7 @@ struct ForwardBudgetHarness {
             }
             TEST_ASSERT(budget - connection->buffered_for_testing() < 12U);
         });
+        fill_elapsed_ms += platform::monotonic_ms() - started;
     }
     void release(std::uint32_t relay) {
         on_loop(loop, [&]() {
@@ -198,6 +201,14 @@ struct ForwardBudgetHarness {
             if (!ready)
                 changed.timed_wait_ms(changed_mutex, 10U);
         }
+        bool connection_closed = false;
+        bool hello_complete = false;
+        std::size_t connection_buffered = 0U;
+        on_loop(loop, [&]() {
+            connection_closed = connection->closed();
+            hello_complete = connection->hello_complete();
+            connection_buffered = connection->buffered_for_testing();
+        });
         BasicLockGuard lock(changed_mutex);
         test_assert::DiagnosticContext context;
         context.field("operation", "forward budget admission")
@@ -207,6 +218,10 @@ struct ForwardBudgetHarness {
             .field("actual_backpressured_messages", refused)
             .field("resets", resets)
             .field("awaiting_drain", awaiting_drain.size())
+            .field("fill_elapsed_ms", fill_elapsed_ms)
+            .field("connection_closed", connection_closed)
+            .field("hello_complete", hello_complete)
+            .field("connection_buffered_bytes", connection_buffered)
             .field("timeout_ms", timeout_ms)
             .field("elapsed_ms", platform::monotonic_ms() - started);
         TEST_ASSERT_WITH(

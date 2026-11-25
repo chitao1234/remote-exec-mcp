@@ -5386,6 +5386,11 @@ int main(int argc, char** argv) {
         TEST_RUN(forward_error_test::run());
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--forward-budget") {
+        TEST_RUN(test_forward_connection_budget_preserves_tcp_bytes_and_fin());
+        TEST_RUN(test_forward_connection_budget_preserves_udp_datagram());
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--source-storage") {
         if (test_assert::reduced_mux_profile_enabled()) {
             std::fprintf(
