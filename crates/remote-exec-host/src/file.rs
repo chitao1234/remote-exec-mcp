@@ -821,20 +821,18 @@ fn text_read_error(path: &Path, err: TextFileError) -> FileError {
 
 fn text_write_encoding_error(path: &Path, err: TextFileError) -> FileError {
     match err {
-        TextFileError::TooLarge(limit) => {
-            return FileError::too_large(format!(
-                "file `{}`: file exceeds max_read_bytes {limit}",
-                path.display()
-            ))
-            .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
-            .with_fact("phase", ExtensionValue::string("encode"))
-            .with_fact(
-                "limit_resource",
-                ExtensionValue::string("encoded_file_bytes"),
-            )
-            .with_fact("limit_bytes", ExtensionValue::uint(limit));
-        }
-        TextFileError::Io(err) => return write_error(path, err),
+        TextFileError::TooLarge(limit) => FileError::too_large(format!(
+            "file `{}`: file exceeds max_read_bytes {limit}",
+            path.display()
+        ))
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+        .with_fact("phase", ExtensionValue::string("encode"))
+        .with_fact(
+            "limit_resource",
+            ExtensionValue::string("encoded_file_bytes"),
+        )
+        .with_fact("limit_bytes", ExtensionValue::uint(limit)),
+        TextFileError::Io(err) => write_error(path, err),
         err => FileError::write_failed(format!(
             "unable to encode updated text for file `{}`: {err}",
             path.display()
