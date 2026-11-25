@@ -1019,26 +1019,18 @@ fn cpp_daemon_binary() -> PathBuf {
         );
         return path;
     }
-    cpp_daemon_default_binaries().into_iter().find(|path| path.is_file()).expect(
-        "C++ integration tests require a built daemon; build remote-exec-daemon-cpp or set REMOTE_EXEC_CPP_DAEMON before running these ignored tests",
-    )
-}
-
-fn cpp_daemon_default_binaries() -> Vec<PathBuf> {
-    let daemon_dir = cpp_daemon_dir();
-    if cfg!(windows) {
-        vec![
-            daemon_dir.join("build/msvc-native/remote-exec-daemon-cpp-msvc.exe"),
-            daemon_dir.join("build/msvc-xp/remote-exec-daemon-cpp-xp-msvc.exe"),
-            daemon_dir.join("build/remote-exec-daemon-cpp-native-xp-ws2.exe"),
-            daemon_dir.join("build/remote-exec-daemon-cpp-xp-ws2.exe"),
-            daemon_dir.join("build/remote-exec-daemon-cpp-2000-ws2.exe"),
-            daemon_dir.join("build/remote-exec-daemon-cpp-nt4-ws2.exe"),
-            daemon_dir.join("build/remote-exec-daemon-cpp-nt4-ws1.exe"),
-        ]
+    let name = if cfg!(windows) {
+        "remote-exec-daemon-cpp.exe"
     } else {
-        vec![daemon_dir.join("build/remote-exec-daemon-cpp")]
-    }
+        "remote-exec-daemon-cpp"
+    };
+    let path = cpp_daemon_dir().join("build").join(name);
+    assert!(
+        path.is_file(),
+        "C++ integration tests require a built daemon at {} or a REMOTE_EXEC_CPP_DAEMON override",
+        path.display()
+    );
+    path
 }
 
 fn cpp_daemon_dir() -> PathBuf {

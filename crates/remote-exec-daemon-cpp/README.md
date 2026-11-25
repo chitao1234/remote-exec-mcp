@@ -85,10 +85,22 @@ Windows. Corresponding `all-*` targets build without running tests. For custom
 combinations, set `WINDOWS_ARCH`, `WINDOWS_WINVER`, `WINDOWS_FAMILY`,
 `WINDOWS_CHAR_API`, or `WINDOWS_WINSOCK_VERSION`.
 
-Build outputs are under `build/`. GNU Windows binaries include the Windows/TLS
-variant in their names. MSVC outputs are under `build/msvc-native`,
-`build/msvc-xp`, or `build/msvc-xp-x64`. Each daemon build also produces the
-standalone `apply_patch` CLI.
+The default `BUILD_DIR` is `build`. The daemon, `apply_patch` and test
+executables use fixed filenames within that directory. Windows executables
+have the `.exe` extension.
+
+Use a separate `BUILD_DIR` for each toolchain or build configuration, including
+different TLS providers, SDKs, and compiler flags. Each of these commands can
+be repeated incrementally with the same options.
+
+```sh
+make BUILD_DIR=build-xp all-windows-xp TLS=off
+make BUILD_DIR=build-2k all-windows-2000 TLS=off
+```
+
+To reuse an existing build directory for a different configuration, run
+`make clean BUILD_DIR=...` or `nmake /f NMakefile clean BUILD_DIR=...` first.
+Clean removes the entire directory, including any dependencies prepared there.
 
 ## TLS builds
 
@@ -113,7 +125,7 @@ Prepare a dependency when a suitable system installation is unavailable:
 
 ```sh
 make prepare-openssl
-make TLS=openssl OPENSSL_ROOT="$PWD/build/deps/openssl-3.5.7"
+make BUILD_DIR=build-openssl TLS=openssl OPENSSL_ROOT="$PWD/build/deps/openssl-3.5.7"
 
 make prepare-openssl-xp OPENSSL_DEPS_DIR="$PWD/build/deps-mingw-xp"
 make all-windows-xp \
@@ -136,20 +148,19 @@ supported API-compatible libraries.
 
 ```sh
 make prepare-mbedtls MBEDTLS_JOBS=4
-make TLS=mbedtls MBEDTLS_ROOT="$PWD/build/deps/mbedtls-3.6.8"
+make BUILD_DIR=build-mbedtls-3 TLS=mbedtls MBEDTLS_ROOT="$PWD/build/deps/mbedtls-3.6.8"
 
 make prepare-mbedtls MBEDTLS_VERSION=2.28.10 MBEDTLS_JOBS=4
-make TLS=mbedtls MBEDTLS_ROOT="$PWD/build/deps/mbedtls-2.28.10"
+make BUILD_DIR=build-mbedtls-2 TLS=mbedtls MBEDTLS_ROOT="$PWD/build/deps/mbedtls-2.28.10"
 
 make prepare-polarssl POLARSSL_JOBS=4
-make TLS=polarssl POLARSSL_ROOT="$PWD/build/deps/polarssl-1.3.9"
+make BUILD_DIR=build-polarssl TLS=polarssl POLARSSL_ROOT="$PWD/build/deps/polarssl-1.3.9"
 ```
 
 Use `TLS=polarssl` for Mbed TLS 1.3.22 as well. For an existing dependency, set
 `MBEDTLS_ROOT`, `MBEDTLS_CPPFLAGS`, and `MBEDTLS_LDLIBS`, or the corresponding
 `POLARSSL_*` variables. Custom library layouts or Windows dependencies may need
-explicit `*_LDLIBS` including system libraries. Use `MBEDTLS_BUILD_TAG` or
-`POLARSSL_BUILD_TAG` to distinguish custom variants, including on NMAKE.
+explicit `*_LDLIBS` including system libraries.
 
 The prepare targets require CMake and a C compiler. For a version without a
 pinned archive, supply its `*_VERSION`, `*_SHA256`, and `*_URL`. Use `*_ARCHIVE`
@@ -163,11 +174,11 @@ legacy 1.3 family:
 
 ```sh
 make prepare-mbedtls-xp MBEDTLS_DEPS_DIR="$PWD/build/deps-mbedtls-xp"
-make all-windows-xp TLS=mbedtls \
+make BUILD_DIR=build-xp-mbedtls all-windows-xp TLS=mbedtls \
   MBEDTLS_ROOT="$PWD/build/deps-mbedtls-xp/mbedtls-2.28.10"
 
 make prepare-polarssl-xp POLARSSL_DEPS_DIR="$PWD/build/deps-polarssl-xp"
-make all-windows-xp TLS=polarssl \
+make BUILD_DIR=build-xp-polarssl all-windows-xp TLS=polarssl \
   POLARSSL_ROOT="$PWD/build/deps-polarssl-xp/polarssl-1.3.9"
 ```
 
@@ -180,7 +191,7 @@ GNU and BSD make accept the same provider flags. NMAKE requires MSVC-built
 libraries, for example:
 
 ```bat
-nmake /f NMakefile check-msvc-xp TLS=mbedtls MBEDTLS_ROOT=C:\deps\mbedtls-2.28.10 MBEDTLS_BUILD_TAG=mbedtls-2.28.10
+nmake /f NMakefile BUILD_DIR=build-msvc-mbedtls check-msvc-xp TLS=mbedtls MBEDTLS_ROOT=C:\deps\mbedtls-2.28.10
 ```
 
 ### wolfSSL
@@ -193,20 +204,20 @@ Keep X.509 key usage checks enabled. With the 3.3.3 Autotools build, use
 `-fcommon` to the dependency's C flags.
 
 ```sh
-make TLS=wolfssl WOLFSSL_ROOT=/path/to/wolfssl
-bmake TLS=wolfssl WOLFSSL_ROOT=/path/to/wolfssl
-make all-windows-xp TLS=wolfssl WOLFSSL_ROOT=/path/to/xp/wolfssl
+make BUILD_DIR=build-wolfssl TLS=wolfssl WOLFSSL_ROOT=/path/to/wolfssl
+bmake BUILD_DIR=build-bsd-wolfssl TLS=wolfssl WOLFSSL_ROOT=/path/to/wolfssl
+make BUILD_DIR=build-xp-wolfssl all-windows-xp TLS=wolfssl WOLFSSL_ROOT=/path/to/xp/wolfssl
 ```
 
 For NMAKE, supply a wolfSSL library built with MSVC for the selected Windows
 target.
 
 ```bat
-nmake /f NMakefile all-msvc-native TLS=wolfssl WOLFSSL_ROOT=C:\deps\wolfssl WOLFSSL_BUILD_TAG=wolfssl-3.3.3
+nmake /f NMakefile BUILD_DIR=build-msvc-wolfssl all-msvc-native TLS=wolfssl WOLFSSL_ROOT=C:\deps\wolfssl
 ```
 
-Use `WOLFSSL_CPPFLAGS` and `WOLFSSL_LDLIBS` for custom installations and
-`WOLFSSL_BUILD_TAG` to distinguish builds. A library built with
+Use `WOLFSSL_CPPFLAGS` and `WOLFSSL_LDLIBS` for custom installations. Keep
+separate build directories for custom libraries. A library built with
 `WOLFSSL_USER_SETTINGS` needs that define and the matching `user_settings.h`
 on the include path. Windows builds need a dependency targeting the same
 architecture and OS as the daemon.
@@ -273,19 +284,20 @@ make test-bundle-posix
 bmake test-bundle-posix
 
 # Cross-build and stage without invoking Wine.
-make test-bundle-windows-xp TLS=off
-make test-bundle-windows-x64 TLS=off
+make BUILD_DIR=build-xp test-bundle-windows-xp TLS=off
+make BUILD_DIR=build-x64 test-bundle-windows-x64 TLS=off
 ```
 
 From the matching Visual Studio developer prompt:
 
 ```bat
-nmake /f NMakefile test-bundle-msvc-native TLS=off
-nmake /f NMakefile test-bundle-msvc-xp TLS=off
-nmake /f NMakefile test-bundle-msvc-xp-x64 TLS=off
+nmake /f NMakefile BUILD_DIR=build-msvc test-bundle-msvc-native TLS=off
+nmake /f NMakefile BUILD_DIR=build-msvc-xp test-bundle-msvc-xp TLS=off
+nmake /f NMakefile BUILD_DIR=build-msvc-x64 test-bundle-msvc-xp-x64 TLS=off
 ```
 
-Each command prints a directory under `build/test-bundles/`. Copy the whole
+Each command prints its bundle directory, normally `BUILD_DIR/bundle` or
+`BUILD_DIR/bundle83` for the GNU 8.3 naming profile. Copy the whole
 directory, preserving layout and POSIX executable permissions. On the target:
 
 ```sh
@@ -303,11 +315,11 @@ run-tests.exe mux wire-codecs
 To choose a staging directory:
 
 ```sh
-make test-bundle-windows-xp TLS=off TEST_BUNDLE_DIR=/staging/cpp-xp-tests
+make BUILD_DIR=build-xp test-bundle-windows-xp TLS=off TEST_BUNDLE_DIR=/staging/cpp-xp-tests
 ```
 
 ```bat
-nmake /f NMakefile test-bundle-msvc-xp TLS=off TEST_BUNDLE_DIR=C:\staging\cpp-xp-tests
+nmake /f NMakefile BUILD_DIR=build-msvc-xp test-bundle-msvc-xp TLS=off TEST_BUNDLE_DIR=C:\staging\cpp-xp-tests
 ```
 
 Use a fresh or variant-specific custom destination; `make clean` does not remove
