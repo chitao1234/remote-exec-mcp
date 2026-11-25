@@ -264,6 +264,8 @@ bool check_fixture_dispatch(const std::string& dir) {
             test_wire_fixture::encode_typed_body_json(kind, Json::object(), 0U);
         } catch (const std::logic_error&) {
             return false;
+        } catch (const std::runtime_error&) {
+            // Known messages may require fields; invalid fixtures are rejected.
         }
     }
     for (const auto kind : {MessageKind::Hello, MessageKind::Welcome}) {
@@ -305,10 +307,15 @@ bool check_fixture_dispatch(const std::string& dir) {
         return false;
     const std::vector<std::uint8_t> raw = {0U, 255U, '"', '\\', '\n'};
     const std::string raw_fixture(raw.begin(), raw.end());
-    if (test_wire_fixture::encode_wire_body(MessageKind::RawData, raw_fixture) != raw
-        || test_wire_fixture::encode_wire_body(MessageKind::FileReadRequest, "{}")
-               != std::vector<std::uint8_t>{0U})
+    if (test_wire_fixture::encode_wire_body(MessageKind::RawData, raw_fixture) != raw)
         return false;
+    for (const std::string invalid : {"{}", "null", "not JSON"}) {
+        try {
+            test_wire_fixture::encode_wire_body(MessageKind::FileReadRequest, invalid);
+            return false;
+        } catch (const std::runtime_error&) {
+        }
+    }
     try {
         test_wire_fixture::decode_typed_body_json(MessageKind::RawData, raw, 0U);
         return false;

@@ -15,7 +15,7 @@
 #include "core/event_loop.h"
 #include "core/stream.h"
 #include "exec/exec_service.h"
-#include "generated/wire_codecs.h"
+#include "generated/wire_tlv.h"
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
 #include "mux/mux_service.h"
@@ -25,7 +25,6 @@
 #include "test_assert.h"
 #include "test_filesystem.h"
 #include "test_socket.h"
-#include "test_wire_fixture.h"
 
 // Protocol peers and loop/pool rendezvous are shared by native business tests.
 // Production code retains ownership of every real session, worker and socket.
@@ -257,21 +256,56 @@ bool wait_event(
     }
 }
 
-std::vector<std::uint8_t> request_frame(MessageKind kind, const std::string& body) {
-    return remote_exec::mux::encode_envelope(kind, test_wire_fixture::encode_wire_body(kind, body));
+// Ordinary peers negotiate the current maximum; decode_welcome checks that
+// assumption before business frames use this fixture version.
+template <typename T> std::vector<std::uint8_t> request_frame(MessageKind kind, const T& value) {
+    return remote_exec::mux::encode_envelope(
+        kind,
+        remote_exec::id_tlv::encode(value, remote_exec::contract::kMaxProtocolMinor)
+    );
 }
 
-std::string hello_body(const std::string& broker) {
+inline std::vector<std::uint8_t> request_frame(
+    MessageKind kind,
+    const remote_exec::wire::Hello& hello
+) {
+    TEST_ASSERT_EQ((kind), (MessageKind::Hello));
+    return remote_exec::mux::encode_envelope(
+        kind,
+        remote_exec::mux::handshake_codec::encode_hello(hello)
+    );
+}
+
+// Raw vectors are explicit protocol bytes, including deliberately malformed TLV.
+inline std::vector<std::uint8_t> request_frame(
+    MessageKind kind,
+    const std::vector<std::uint8_t>& body
+) {
+    return remote_exec::mux::encode_envelope(kind, body);
+}
+
+inline std::vector<std::uint8_t> request_frame(MessageKind kind, const std::string& body) {
+    TEST_ASSERT_EQ((kind), (MessageKind::RawData));
+    return request_frame(kind, string_bytes(body));
+}
+
+template <std::size_t N>
+std::vector<std::uint8_t> request_frame(MessageKind kind, const char (&body)[N]) {
+    return request_frame(kind, std::string(body, N - 1U));
+}
+
+remote_exec::wire::Hello hello_body(const std::string& broker) {
     remote_exec::wire::Hello hello;
     hello.min_minor = remote_exec::contract::kMinProtocolMinor;
     hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
     hello.broker_id = broker;
-    return remote_exec::wire::encode(hello).dump();
+    return hello;
 }
 
 remote_exec::wire::Welcome decode_welcome(const std::vector<std::uint8_t>& body) {
     remote_exec::wire::Welcome welcome;
     TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(body, &welcome));
+    TEST_ASSERT_EQ((welcome.protocol_minor), (remote_exec::contract::kMaxProtocolMinor));
     return welcome;
 }
 
@@ -282,6 +316,17 @@ template <typename T> T decode_tlv(const std::vector<std::uint8_t>& body) {
         remote_exec::id_tlv::decode(body, &value, remote_exec::contract::kMaxProtocolMinor, &error)
     );
     return value;
+}
+
+inline std::string extension_string(
+    const remote_exec::id_tlv::Extensions& details,
+    const std::string& key
+) {
+    const auto value = details.get(key);
+    TEST_ASSERT(value);
+    std::string text;
+    TEST_ASSERT(value->get(remote_exec::id_tlv::ExtensionKind::String, &text));
+    return text;
 }
 
 void native_ping(Connection& client, SOCKET fd, std::uint32_t value) {
@@ -392,14 +437,6 @@ bool read_one(
     std::vector<std::uint8_t>* body
 );
 
-void send_fixture(
-    Connection& client,
-    SOCKET fd,
-    std::uint32_t stream_id,
-    MessageKind kind,
-    const std::string& body
-);
-
 // Shared large-message sender: the receiver must release real yamux credit
 // while parsing/consuming input; application frames may exceed one window.
 inline void send_windowed_frame(
@@ -432,10 +469,7 @@ void send_tlv(
     MessageKind kind,
     const T& value
 ) {
-    const auto frame = remote_exec::mux::encode_envelope(
-        kind,
-        remote_exec::id_tlv::encode(value, remote_exec::contract::kMaxProtocolMinor)
-    );
+    const auto frame = request_frame(kind, value);
     for (std::size_t offset = 0U; offset < frame.size(); ++offset) {
         TEST_ASSERT(client.write_stream(stream_id, frame.data() + offset, 1U));
         pump(client, fd);
@@ -476,23 +510,16 @@ void activate_candidate(
     std::uint32_t control,
     const std::vector<std::uint8_t>& welcome_body
 ) {
-    remote_exec::wire::Welcome welcome;
-    TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(welcome_body, &welcome));
+    const auto welcome = decode_welcome(welcome_body);
     remote_exec::wire::Activate activate;
     activate.connection_id = welcome.connection_id;
-    send_fixture(
-        client,
-        fd,
-        control,
-        MessageKind::Activate,
-        remote_exec::wire::encode(activate).dump()
-    );
+    send_tlv(client, fd, control, MessageKind::Activate, activate);
     MessageKind kind;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, fd, control, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::Activated));
     TEST_ASSERT_EQ(
-        (test_wire_fixture::json(kind, body).at("connection_id")),
+        (decode_tlv<remote_exec::wire::Activated>(body).connection_id),
         (welcome.connection_id)
     );
     TEST_ASSERT(client.finish_stream(control));
@@ -515,7 +542,7 @@ SOCKET connect_mux_service(
     reset_pending_events();
     std::uint32_t control;
     TEST_ASSERT(client.open_stream(&control));
-    send_fixture(client, sockets[1], control, MessageKind::Hello, hello_body(principal));
+    send_tlv(client, sockets[1], control, MessageKind::Hello, hello_body(principal));
     MessageKind kind;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, sockets[1], control, &kind, &body));
@@ -686,20 +713,6 @@ bool read_buffered(
     }
 }
 
-void send_fixture(
-    Connection& client,
-    SOCKET fd,
-    std::uint32_t stream_id,
-    MessageKind kind,
-    const std::string& body
-) {
-    const std::vector<std::uint8_t> frame = request_frame(kind, body);
-    for (std::size_t offset = 0U; offset < frame.size(); ++offset) {
-        TEST_ASSERT(client.write_stream(stream_id, frame.data() + offset, 1U));
-        pump(client, fd);
-    }
-}
-
 std::string read_text_file(const test_fs::path& path) {
     std::ifstream input(path.string().c_str(), std::ios::binary);
     TEST_ASSERT(static_cast<bool>(input));
@@ -742,13 +755,7 @@ inline void send_exec_control(
     const remote_exec::wire::ExecStartRequest& request
 ) {
     TEST_ASSERT_EQ((kind), (MessageKind::ExecOpen));
-    send_fixture(
-        client,
-        fd,
-        stream,
-        kind,
-        Json{{"kind", "start"}, {"value", remote_exec::wire::encode(request)}}.dump()
-    );
+    send_tlv(client, fd, stream, kind, remote_exec::wire::ExecOpen::start(request));
 }
 inline void send_exec_control(
     Connection& client,
@@ -811,17 +818,11 @@ remote_exec::wire::ExecControlResponse exec_control(
         ((request_kind == MessageKind::ExecOpen ? MessageKind::ExecOpened
                                                 : MessageKind::ExecWriteResponse))
     );
-    const Json value = test_wire_fixture::json(kind, body);
-    TEST_ASSERT(!value.is_discarded());
-    TEST_ASSERT_EQ((value.find("output")), (value.end()));
-    TEST_ASSERT_EQ((value.find("running")), (value.end()));
-    remote_exec::wire::ExecControlResponse response;
-    std::string error;
-    TEST_ASSERT(remote_exec::wire::decode(value, &response, &error));
+    const auto response = decode_tlv<remote_exec::wire::ExecControlResponse>(body);
     TEST_ASSERT(!response.daemon_session_id.empty());
     TEST_ASSERT(!response.daemon_instance_id.empty());
     if (request_kind == MessageKind::ExecOpen) {
-        send_fixture(client, fd, stream, MessageKind::ExecTakeover, "{}");
+        send_tlv(client, fd, stream, MessageKind::ExecTakeover, remote_exec::wire::ExecTakeover{});
         started_exec_streams[response.daemon_session_id] = stream;
     }
     return response;
@@ -844,12 +845,12 @@ CollectedExec collect_exec(Connection& client, SOCKET fd, const std::string& ses
         remote_exec::wire::ExecResume resume;
         resume.daemon_session_id = session_id;
         resume.from_offset = 0U;
-        send_fixture(
+        send_tlv(
             client,
             fd,
             stream,
             MessageKind::ExecOpen,
-            remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(resume)).dump()
+            remote_exec::wire::ExecOpen::resume(resume)
         );
         MessageKind kind;
         std::vector<std::uint8_t> body;
@@ -862,19 +863,15 @@ CollectedExec collect_exec(Connection& client, SOCKET fd, const std::string& ses
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
-        const Json value = test_wire_fixture::json(kind, body);
-        std::string error;
         if (kind == MessageKind::ReplayInfo || kind == MessageKind::ExecGap)
             continue;
         if (kind == MessageKind::ExecOutputChunk) {
-            remote_exec::wire::ExecOutputChunk chunk;
-            TEST_ASSERT(remote_exec::wire::decode(value, &chunk, &error));
+            const auto chunk = decode_tlv<remote_exec::wire::ExecOutputChunk>(body);
             result.output += chunk.text;
             continue;
         }
         TEST_ASSERT_EQ((kind), (MessageKind::ExecTerminal));
-        remote_exec::wire::SourceTerminal terminal;
-        TEST_ASSERT(remote_exec::wire::decode(value, &terminal, &error));
+        const auto terminal = decode_tlv<remote_exec::wire::SourceTerminal>(body);
         TEST_ASSERT(terminal.outcome.as_exited());
         const auto exited = terminal.outcome.as_exited();
         result.exit_code = exited->as_code() ? *exited->as_code() : 128 + *exited->as_signal();
@@ -892,13 +889,7 @@ CollectedExec collect_exec(Connection& client, SOCKET fd, const std::string& ses
     remote_exec::wire::ExecRelease release;
     release.daemon_session_id = session_id;
     release.mode = remote_exec::wire::ExecReleaseMode::committed(final_offset);
-    send_fixture(
-        client,
-        fd,
-        release_stream,
-        MessageKind::ExecRelease,
-        remote_exec::wire::encode(release).dump()
-    );
+    send_tlv(client, fd, release_stream, MessageKind::ExecRelease, release);
     MessageKind confirmed;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, fd, release_stream, &confirmed, &body));
@@ -1110,13 +1101,7 @@ bool register_forward(
     registration.protocol = protocol;
     registration.listen_endpoint = listen_endpoint;
     registration.connect_endpoint = connect_endpoint;
-    send_fixture(
-        client,
-        fd,
-        management,
-        MessageKind::ForwardRegister,
-        remote_exec::wire::encode(registration).dump()
-    );
+    send_tlv(client, fd, management, MessageKind::ForwardRegister, registration);
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     if (!read_envelope_pending(client, fd, pending, management, &kind, &body, 5000UL)) {
@@ -1134,7 +1119,12 @@ bool register_forward(
     }
     remote_exec::wire::ForwardRegisterAck ack;
     std::string decode_error;
-    if (!remote_exec::wire::decode(test_wire_fixture::json(kind, body), &ack, &decode_error)) {
+    if (!remote_exec::id_tlv::decode(
+            body,
+            &ack,
+            remote_exec::contract::kMaxProtocolMinor,
+            &decode_error
+        )) {
         test_assert::DiagnosticContext context;
         context.field("operation", "decode forward registration acknowledgement")
             .field("message_kind", kind)

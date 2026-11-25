@@ -116,10 +116,11 @@ public:
                 1U,
                 request_frame(MessageKind::Hello, hello_body("transfer-owner"))
             );
-            session->on_stream_data(
-                1U,
-                request_frame(MessageKind::Activate, Json{{"connection_id", candidate}}.dump())
-            );
+            session->on_stream_data(1U, request_frame(MessageKind::Activate, [&]() {
+                                        remote_exec::wire::Activate request;
+                                        request.connection_id = candidate;
+                                        return request;
+                                    }()));
         });
     }
     ~TransferHarness() {
@@ -146,8 +147,8 @@ public:
         exec.reset();
         test_fs::remove_all(root);
     }
-    void feed(std::uint32_t id, MessageKind kind, const Json& body) {
-        on_loop(loop, [&]() { session->on_stream_data(id, request_frame(kind, body.dump())); });
+    template <typename T> void feed(std::uint32_t id, MessageKind kind, const T& body) {
+        on_loop(loop, [&]() { session->on_stream_data(id, request_frame(kind, body)); });
     }
     Reply reply(std::uint32_t id) {
         BasicLockGuard lock(mutex);
@@ -174,19 +175,17 @@ public:
         open.roots.push_back(source);
         on_loop(loop, [&]() {
             session->on_stream_opened(id);
-            session->on_stream_data(
-                id,
-                request_frame(MessageKind::ImportOpen, remote_exec::wire::encode(open).dump())
-            );
+            session->on_stream_data(id, request_frame(MessageKind::ImportOpen, open));
         });
         const auto accepted = reply(id);
         TEST_ASSERT_EQ((accepted.kind), (MessageKind::TransferAccept));
         remote_exec::wire::TransferAccept value;
         std::string error;
         TEST_ASSERT(
-            remote_exec::wire::decode(
-                test_wire_fixture::json(accepted.kind, accepted.body),
+            remote_exec::id_tlv::decode(
+                accepted.body,
                 &value,
+                remote_exec::contract::kMaxProtocolMinor,
                 &error
             )
         );
@@ -201,9 +200,8 @@ public:
         entry.rel_path = "";
         entry.kind = remote_exec::wire::EntryKind::File;
         entry.size = 4U;
-        auto batch = request_frame(MessageKind::RootStart, remote_exec::wire::encode(root).dump());
-        const auto start =
-            request_frame(MessageKind::EntryStart, remote_exec::wire::encode(entry).dump());
+        auto batch = request_frame(MessageKind::RootStart, root);
+        const auto start = request_frame(MessageKind::EntryStart, entry);
         batch.insert(batch.end(), start.begin(), start.end());
         const auto data = request_frame(MessageKind::RawData, "data");
         batch.insert(batch.end(), data.begin(), data.end());
@@ -224,10 +222,7 @@ void test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases() {
         open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
         on_loop(fixture.loop, [&]() {
             fixture.session->on_stream_opened(3U);
-            fixture.session->on_stream_data(
-                3U,
-                request_frame(MessageKind::ExportOpen, remote_exec::wire::encode(open).dump())
-            );
+            fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
         });
         gate.release();
         TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
@@ -245,10 +240,7 @@ void test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases() {
         const auto weak = std::weak_ptr<MuxSession>(fixture.session);
         on_loop(fixture.loop, [&]() {
             fixture.session->on_stream_opened(3U);
-            fixture.session->on_stream_data(
-                3U,
-                request_frame(MessageKind::ExportOpen, remote_exec::wire::encode(open).dump())
-            );
+            fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
             fixture.session->on_connection_closed();
             fixture.session.reset();
         });
@@ -333,17 +325,14 @@ void test_transfer_export_backpressure_waits_for_writable_without_timer() {
     open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
     on_loop(fixture.loop, [&]() {
         fixture.session->on_stream_opened(3U);
-        fixture.session->on_stream_data(
-            3U,
-            request_frame(MessageKind::ExportOpen, remote_exec::wire::encode(open).dump())
-        );
+        fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
         fixture.block_data = true;
     });
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
     remote_exec::wire::TransferAccept accept;
     accept.compression = remote_exec::wire::TransferCompression::None;
     accept.root_plan.push_back("source");
-    fixture.feed(3U, MessageKind::TransferAccept, remote_exec::wire::encode(accept));
+    fixture.feed(3U, MessageKind::TransferAccept, accept);
     TEST_ASSERT_ATOMIC_TRUE((fixture.backpressured), (3000U));
     fixture.drain_work();
     const auto attempts = fixture.blocked_attempts.load();
@@ -377,7 +366,7 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
     on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
     const auto failed = fixture.reply(3U);
     TEST_ASSERT(failed.kind == MessageKind::Error && failed.finish);
-    TEST_ASSERT_EQ((test_wire_fixture::json(failed.kind, failed.body)["code"]), ("bad_request"));
+    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(failed.body).code), ("bad_request"));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         // The transfer handler has retired. A decoded suffix or queued wake
@@ -389,13 +378,8 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
     });
     const auto next = fixture.import(5U);
     fixture.begin_file(5U, next.root_plan[0]);
-    fixture
-        .feed(5U, MessageKind::EntryEnd, remote_exec::wire::encode(remote_exec::wire::EntryEnd()));
-    fixture.feed(
-        5U,
-        MessageKind::TransferComplete,
-        remote_exec::wire::encode(remote_exec::wire::TransferComplete())
-    );
+    fixture.feed(5U, MessageKind::EntryEnd, remote_exec::wire::EntryEnd());
+    fixture.feed(5U, MessageKind::TransferComplete, remote_exec::wire::TransferComplete());
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TransferComplete));
     TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "destination")), ("data"));
     TEST_ASSERT_EQ((fixture.resets.load()), (0U));
@@ -412,8 +396,8 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
     entry.root_index = 0U;
     entry.kind = remote_exec::wire::EntryKind::File;
     entry.size = length;
-    fixture.feed(3U, MessageKind::RootStart, remote_exec::wire::encode(root));
-    fixture.feed(3U, MessageKind::EntryStart, remote_exec::wire::encode(entry));
+    fixture.feed(3U, MessageKind::RootStart, root);
+    fixture.feed(3U, MessageKind::EntryStart, entry);
     fixture.drain_work();
     std::atomic<std::size_t> credited(0U);
     on_loop(fixture.loop, [&]() {
@@ -464,13 +448,8 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
             fixture.drain_work();
     }
     fixture.drain_work();
-    fixture
-        .feed(3U, MessageKind::EntryEnd, remote_exec::wire::encode(remote_exec::wire::EntryEnd()));
-    fixture.feed(
-        3U,
-        MessageKind::TransferComplete,
-        remote_exec::wire::encode(remote_exec::wire::TransferComplete())
-    );
+    fixture.feed(3U, MessageKind::EntryEnd, remote_exec::wire::EntryEnd());
+    fixture.feed(3U, MessageKind::TransferComplete, remote_exec::wire::TransferComplete());
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TransferComplete));
     fixture.drain_work();
     {

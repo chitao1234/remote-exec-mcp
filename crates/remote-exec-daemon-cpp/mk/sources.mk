@@ -230,8 +230,6 @@ REACTOR_SRCS = \
 	$(SOURCE_PREFIX)src/exec/control_sequence_filter.cpp \
 	$(SOURCE_PREFIX)src/runtime/reactor_server.cpp
 
-TEST_JSON_SRCS = $(SOURCE_PREFIX)src/generated/wire_codecs.cpp
-
 BASE_COMMON_SRCS_NO_MAIN = \
 	$(CONFIG_SRCS) \
 	$(TLS_SRCS) \
@@ -431,13 +429,11 @@ HOST_MUX_SRCS = \
 WINDOWS_MUX_TEST_SRCS = $(HOST_MUX_SRCS)
 
 HOST_MUX_CONNECTION_SRCS = \
-	$(TEST_JSON_SRCS) \
 	$(SOURCE_PREFIX)tests/test_mux_connection.cpp \
 	$(POSIX_BASE_SRCS_NO_MAIN) \
 	$(POSIX_PROCESS_SESSION_SRCS)
 
 WINDOWS_MUX_CONNECTION_TEST_SRCS = \
-	$(TEST_JSON_SRCS) \
 	$(SOURCE_PREFIX)tests/test_mux_connection.cpp \
 	$(WINDOWS_BASE_SRCS_NO_MAIN) \
 	$(WINDOWS_DAEMON_SUPPORT_SRCS_NO_ERROR)

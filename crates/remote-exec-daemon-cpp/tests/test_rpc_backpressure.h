@@ -83,12 +83,12 @@ void test_export_reads_one_block_while_an_unrelated_rpc_advances() {
     open.transfer_id = "single-block-export";
     open.sources.push_back((fixture.root / "source").string());
     open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
-    fixture.feed(3U, MessageKind::ExportOpen, remote_exec::wire::encode(open));
+    fixture.feed(3U, MessageKind::ExportOpen, open);
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
     remote_exec::wire::TransferAccept accept;
     accept.compression = remote_exec::wire::TransferCompression::None;
     accept.root_plan.push_back("source");
-    fixture.feed(3U, MessageKind::TransferAccept, remote_exec::wire::encode(accept));
+    fixture.feed(3U, MessageKind::TransferAccept, accept);
     for (;;) {
         if (fixture.reply(3U).kind == MessageKind::RawData)
             break;
@@ -98,11 +98,13 @@ void test_export_reads_one_block_while_an_unrelated_rpc_advances() {
         TEST_ASSERT(blocks == 1U && queued <= 256U * 1024U + 16U);
         fixture.session->on_stream_opened(5U);
     });
-    fixture.feed(
-        5U,
-        MessageKind::FileReadRequest,
-        Json{{"path", "missing"}, {"limit", 1U}, {"max_bytes", 1024U}}
-    );
+    fixture.feed(5U, MessageKind::FileReadRequest, [&]() {
+        remote_exec::wire::FileReadRequest request;
+        request.path = "missing";
+        request.limit = 1U;
+        request.max_bytes = 1024U;
+        return request;
+    }());
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT_EQ((blocks), (1U));
@@ -152,11 +154,7 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
     remote_exec::wire::ExecStartRequest start;
     start = test_commands::delay_request(30000U);
     start.tty = false;
-    fixture.feed(
-        3U,
-        MessageKind::ExecOpen,
-        remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(start))
-    );
+    fixture.feed(3U, MessageKind::ExecOpen, remote_exec::wire::ExecOpen::start(start));
     TEST_ASSERT_ATOMIC_TRUE((blocked_opened), (3000U));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
@@ -171,7 +169,7 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
     TEST_ASSERT(remote_exec::id_tlv::decode(opened.body, &control, 0U, &error));
     const auto output = fixture.exec->find_output(control.daemon_session_id);
     TEST_ASSERT(output && output->append(std::string(2U * 1024U * 1024U, 'e')));
-    fixture.feed(3U, MessageKind::ExecTakeover, Json::object());
+    fixture.feed(3U, MessageKind::ExecTakeover, remote_exec::wire::ExecTakeover{});
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::ReplayInfo));
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::ExecOutputChunk));
     fixture.drain_work();
@@ -179,11 +177,13 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
         TEST_ASSERT(blocks == 1U && queued <= 256U * 1024U + 128U);
         fixture.session->on_stream_opened(5U);
     });
-    fixture.feed(
-        5U,
-        MessageKind::FileReadRequest,
-        Json{{"path", "missing"}, {"limit", 1U}, {"max_bytes", 1024U}}
-    );
+    fixture.feed(5U, MessageKind::FileReadRequest, [&]() {
+        remote_exec::wire::FileReadRequest request;
+        request.path = "missing";
+        request.limit = 1U;
+        request.max_bytes = 1024U;
+        return request;
+    }());
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT_EQ((blocks), (1U));
@@ -240,10 +240,11 @@ void test_control_replies_keep_fifo_order_while_backpressured() {
     TEST_ASSERT(!candidate.empty() && attempts == 1U && accepted.empty());
     // A peer that has already learned the candidate can advance the input
     // while its output is blocked. Activated must stay behind Welcome.
-    session->on_stream_data(
-        1U,
-        request_frame(MessageKind::Activate, Json{{"connection_id", candidate}}.dump())
-    );
+    session->on_stream_data(1U, request_frame(MessageKind::Activate, [&]() {
+                                remote_exec::wire::Activate request;
+                                request.connection_id = candidate;
+                                return request;
+                            }()));
     TEST_ASSERT(attempts == 1U && accepted.empty());
     allow = true;
     session->on_stream_writable(1U);
@@ -281,11 +282,11 @@ void test_rpc_reply_waits_for_writable_and_survives_request_fin() {
         };
         fixture.session->on_stream_opened(3U);
     });
-    fixture.feed(
-        3U,
-        MessageKind::PatchApplyRequest,
-        Json{{"patch", "*** Begin Patch\n*** Add File: source\n+" + source + "\n*** End Patch\n"}}
-    );
+    fixture.feed(3U, MessageKind::PatchApplyRequest, [&]() {
+        remote_exec::wire::PatchApplyRequest request;
+        request.patch = "*** Begin Patch\n*** Add File: source\n+" + source + "\n*** End Patch\n";
+        return request;
+    }());
     TEST_ASSERT_ATOMIC_TRUE((blocked), (3000U));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
@@ -302,9 +303,7 @@ void test_rpc_reply_waits_for_writable_and_survives_request_fin() {
     const auto reply = fixture.reply(3U);
     TEST_ASSERT(reply.kind == MessageKind::PatchApplyResponse && reply.finish);
     TEST_ASSERT_NE(
-        (test_wire_fixture::json(reply.kind, reply.body)["output"].get<std::string>().find(
-            "A source"
-        )),
+        (decode_tlv<remote_exec::wire::PatchApplyResponse>(reply.body).output.find("A source")),
         (std::string::npos)
     );
     on_loop(fixture.loop, [&]() {
@@ -334,11 +333,13 @@ void test_rpc_reply_reset_and_connection_close_release_pending_ownership() {
             };
             fixture.session->on_stream_opened(3U);
         });
-        fixture.feed(
-            3U,
-            MessageKind::FileReadRequest,
-            Json{{"path", "missing"}, {"limit", 1U}, {"max_bytes", 1024U}}
-        );
+        fixture.feed(3U, MessageKind::FileReadRequest, [&]() {
+            remote_exec::wire::FileReadRequest request;
+            request.path = "missing";
+            request.limit = 1U;
+            request.max_bytes = 1024U;
+            return request;
+        }());
         TEST_ASSERT_ATOMIC_TRUE((blocked), (3000U));
         fixture.drain_work();
         on_loop(fixture.loop, [&]() {
@@ -440,10 +441,11 @@ void test_cancelled_queued_rpc_releases_its_unclaimed_request_body() {
             fixture.session->on_stream_opened(3U);
             const auto marker = std::make_shared<int>(1);
             retained = marker;
-            OwnedBytes request(request_frame(
-                MessageKind::PatchApplyRequest,
-                Json{{"patch", std::string(128U * 1024U, 'p')}}.dump()
-            ));
+            OwnedBytes request(request_frame(MessageKind::PatchApplyRequest, [&]() {
+                remote_exec::wire::PatchApplyRequest request;
+                request.patch = std::string(128U * 1024U, 'p');
+                return request;
+            }()));
             request.retain(marker);
             fixture.session->on_stream_data(3U, std::move(request));
         });

@@ -33,12 +33,11 @@
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
-#include "core/json_value.h"
 #include "core/state_lock.h"
 #include "core/stream.h"
 #include "exec/exec_service.h"
 #include "exec/transcript_store.h"
-#include "generated/wire_codecs.h"
+#include "generated/wire_tlv.h"
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
 #include "mux/mux_connection.h"
@@ -67,7 +66,6 @@
 #include "test_tls_mux_principal.h"
 #include "test_tls_peer_policy.h"
 #include "test_tls_shared_context.h"
-#include "test_wire_fixture.h"
 #include "tls/features.h"
 #include "tls/tls_connection_transport.h"
 #include "transfer/transfer_stream.h"
@@ -275,7 +273,7 @@ bool mux_hello_is_accepted(
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, sockets[1]);
-    send_fixture(client, sockets[1], control, MessageKind::Hello, hello_body(hello_broker_id));
+    send_tlv(client, sockets[1], control, MessageKind::Hello, hello_body(hello_broker_id));
     MessageKind response_kind = MessageKind::Error;
     std::vector<std::uint8_t> response_body;
     const bool accepted = read_one(client, sockets[1], control, &response_kind, &response_body);
@@ -541,7 +539,7 @@ void test_known_fatal_stops_business_dispatch_in_the_same_batch() {
     reset_pending_events();
     std::uint32_t control;
     TEST_ASSERT(client.open_stream(&control));
-    send_fixture(client, sockets[1], control, MessageKind::Hello, hello_body("fatal-test"));
+    send_tlv(client, sockets[1], control, MessageKind::Hello, hello_body("fatal-test"));
     MessageKind kind;
     std::vector<std::uint8_t> welcome;
     TEST_ASSERT(read_one(client, sockets[1], control, &kind, &welcome));
@@ -549,7 +547,7 @@ void test_known_fatal_stops_business_dispatch_in_the_same_batch() {
     activate_candidate(client, sockets[1], control, welcome);
     std::uint32_t request;
     TEST_ASSERT(client.open_stream(&request));
-    const auto frame = request_frame(MessageKind::FileReadRequest, "null");
+    const auto frame = request_frame(MessageKind::FileReadRequest, std::vector<std::uint8_t>{0U});
     TEST_ASSERT(client.write_stream(request, frame.data(), frame.size()));
     auto batch = client.take_output();
     remote_exec::mux::FrameHeader fatal;
@@ -608,7 +606,7 @@ void test_consumed_source_chunks_release_real_storage() {
     reset_pending_events();
     std::uint32_t control;
     TEST_ASSERT(peer.open_stream(&control));
-    send_fixture(peer, sockets[1], control, MessageKind::Hello, hello_body("source-storage"));
+    send_tlv(peer, sockets[1], control, MessageKind::Hello, hello_body("source-storage"));
     MessageKind kind;
     std::vector<std::uint8_t> welcome;
     TEST_ASSERT(read_one(peer, sockets[1], control, &kind, &welcome));
@@ -867,7 +865,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         reset_pending_events();
         std::uint32_t control;
         TEST_ASSERT(client.open_stream(&control));
-        send_fixture(client, sockets[1], control, MessageKind::Hello, hello_body("same-owner"));
+        send_tlv(client, sockets[1], control, MessageKind::Hello, hello_body("same-owner"));
         MessageKind kind;
         TEST_ASSERT(read_one(client, sockets[1], control, &kind, welcome));
         TEST_ASSERT(kind == MessageKind::Welcome && control == 1U);
@@ -915,7 +913,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(old, old_fd, timed_out, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        TEST_ASSERT_EQ((test_wire_fixture::json(kind, body)["code"]), ("request_timeout"));
+        TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(body).code), ("request_timeout"));
         gate.release();
         const auto drained = std::make_shared<std::promise<void>>();
         auto ready = drained->get_future();
@@ -955,13 +953,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     remote_exec::wire::Welcome stale_value;
     TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(stale_welcome, &stale_value));
     stale_activation.connection_id = stale_value.connection_id;
-    send_fixture(
-        stale,
-        stale_fd,
-        1U,
-        MessageKind::Activate,
-        remote_exec::wire::encode(stale_activation).dump()
-    );
+    send_tlv(stale, stale_fd, 1U, MessageKind::Activate, stale_activation);
     TEST_ASSERT_SOCKET_READABLE((stale_fd), (test_assert::timeout_ms(3000UL)));
     char discard[4096];
     bool closed = false;
@@ -1089,7 +1081,7 @@ void test_reverse_activation_uses_alternative_after_registration_rejection() {
         reset_pending_events();
         std::uint32_t control;
         TEST_ASSERT(client.open_stream(&control));
-        send_fixture(client, peer.get(), control, MessageKind::Hello, hello_body("reverse-owner"));
+        send_tlv(client, peer.get(), control, MessageKind::Hello, hello_body("reverse-owner"));
         MessageKind kind;
         std::vector<std::uint8_t> welcome;
         TEST_ASSERT(read_one(client, peer.get(), control, &kind, &welcome));
@@ -1210,7 +1202,7 @@ void test_handshake_control_and_metadata() {
     pump(client, client_fd);
 
     const std::vector<std::uint8_t> target_request =
-        request_frame(MessageKind::FileReadRequest, "null");
+        request_frame(MessageKind::FileReadRequest, std::vector<std::uint8_t>{0U});
     std::uint32_t premature = 0U;
     TEST_ASSERT(client.open_stream(&premature));
     TEST_ASSERT(client.write_stream(premature, target_request.data(), target_request.size()));
@@ -1257,7 +1249,7 @@ void test_handshake_control_and_metadata() {
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, client_fd, stream, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        TEST_ASSERT_EQ((test_wire_fixture::json(kind, body).at("code")), ("exec_disabled"));
+        TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(body).code), ("exec_disabled"));
     }
 
     remote_exec::wire::Welcome welcome;
@@ -1285,14 +1277,14 @@ void test_handshake_control_and_metadata() {
     std::vector<std::uint8_t> target_body;
     TEST_ASSERT(read_one(client, client_fd, target_stream, &target_kind, &target_body));
     TEST_ASSERT_EQ((target_kind), (MessageKind::Error));
-    const Json target = remote_exec::wire::encode(welcome.metadata);
-    TEST_ASSERT(!target.is_discarded());
-    TEST_ASSERT_EQ((target.value("target", std::string())), ("cpp-mux-test"));
-    TEST_ASSERT_EQ((target.value("daemon_instance_id", std::string())), ("cpp-mux-instance"));
-    const Json wait_policy = target["exec_yield_policy"]["exec_command"];
-    TEST_ASSERT_EQ((wait_policy.value("default_ms", 0UL)), (1234UL));
-    TEST_ASSERT_EQ((wait_policy.value("min_ms", 0UL)), (100UL));
-    TEST_ASSERT_EQ((wait_policy.value("max_ms", 0UL)), (7000UL));
+    const auto target = welcome.metadata;
+
+    TEST_ASSERT_EQ((target.target), ("cpp-mux-test"));
+    TEST_ASSERT_EQ((target.daemon_instance_id), ("cpp-mux-instance"));
+    const auto wait_policy = target.exec_yield_policy.exec_command;
+    TEST_ASSERT_EQ((wait_policy.default_ms), (1234UL));
+    TEST_ASSERT_EQ((wait_policy.min_ms), (100UL));
+    TEST_ASSERT_EQ((wait_policy.max_ms), (7000UL));
 
     std::uint32_t write_stream = 0U;
     TEST_ASSERT(client.open_stream(&write_stream));
@@ -1353,10 +1345,10 @@ void test_handshake_control_and_metadata() {
         remote_exec::mux::decode_envelope(error_event.data, &error_kind, &error_body, &consumed)
     );
     TEST_ASSERT_EQ((error_kind), (MessageKind::Error));
-    Json error = test_wire_fixture::json(error_kind, error_body);
-    TEST_ASSERT(!error.is_discarded());
-    TEST_ASSERT_EQ((error.value("kind", std::string())), ("invalid_input"));
-    TEST_ASSERT_EQ((error.value("code", std::string())), ("bad_request"));
+    auto error = decode_tlv<remote_exec::wire::Error>(error_body);
+
+    TEST_ASSERT_EQ((error.kind), ("invalid_input"));
+    TEST_ASSERT_EQ((error.code), ("bad_request"));
 
     // The role owns its TCP children through half-close, cancellation and
     // removal. One live-slot makes a leaked FIN->RST child observable without
@@ -1367,36 +1359,31 @@ void test_handshake_control_and_metadata() {
     auto register_tcp = [&]() {
         std::uint32_t request = 0U;
         TEST_ASSERT(client.open_stream(&request));
-        send_fixture(
-            client,
-            client_fd,
-            request,
-            MessageKind::ForwardRegister,
-            Json{
-                {"forward_id", "owned-tcp"},
-                {"role", "connect"},
-                {"protocol", "tcp"},
-                {"listen_endpoint", "127.0.0.1:0"},
-                {"connect_endpoint", destination_endpoint}
-            }.dump()
-        );
+        send_tlv(client, client_fd, request, MessageKind::ForwardRegister, [&]() {
+            remote_exec::wire::ForwardRegister request;
+            request.forward_id = "owned-tcp";
+            request.role = remote_exec::wire::ForwardRole::Connect;
+            request.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+            request.listen_endpoint = "127.0.0.1:0";
+            request.connect_endpoint = destination_endpoint;
+            return request;
+        }());
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, client_fd, request, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::ForwardRegisterAck));
-        TEST_ASSERT(test_wire_fixture::json(kind, body)["error"].is_null());
+        TEST_ASSERT(!decode_tlv<remote_exec::wire::ForwardRegisterAck>(body).error.has);
     };
     auto dial_tcp = [&]() {
         std::uint32_t stream = 0U;
         TEST_ASSERT(client.open_stream(&stream));
-        send_fixture(
-            client,
-            client_fd,
-            stream,
-            MessageKind::ForwardDial,
-            Json{{"forward_id", "owned-tcp"}, {"stream_seq", stream}, {"peer", "127.0.0.1:1"}}
-                .dump()
-        );
+        send_tlv(client, client_fd, stream, MessageKind::ForwardDial, [&]() {
+            remote_exec::wire::ForwardDial request;
+            request.forward_id = "owned-tcp";
+            request.stream_seq = stream;
+            request.peer = "127.0.0.1:1";
+            return request;
+        }());
         return stream;
     };
     auto accept_tcp = [&]() {
@@ -1408,13 +1395,11 @@ void test_handshake_control_and_metadata() {
     auto remove_tcp = [&]() {
         std::uint32_t request = 0U;
         TEST_ASSERT(client.open_stream(&request));
-        send_fixture(
-            client,
-            client_fd,
-            request,
-            MessageKind::ForwardRemove,
-            "{\"forward_id\":\"owned-tcp\"}"
-        );
+        send_tlv(client, client_fd, request, MessageKind::ForwardRemove, [&]() {
+            remote_exec::wire::ForwardRemove request;
+            request.forward_id = "owned-tcp";
+            return request;
+        }());
         return request;
     };
     register_tcp();
@@ -1422,16 +1407,15 @@ void test_handshake_control_and_metadata() {
     // may change from :0 to the actual bound endpoint on pair recovery.
     std::uint32_t repeated_connect = 0U;
     TEST_ASSERT(client.open_stream(&repeated_connect));
-    const auto repeated_registration = request_frame(
-        MessageKind::ForwardRegister,
-        Json{
-            {"forward_id", "owned-tcp"},
-            {"role", "connect"},
-            {"protocol", "tcp"},
-            {"listen_endpoint", "127.0.0.1:43210"},
-            {"connect_endpoint", destination_endpoint}
-        }.dump()
-    );
+    const auto repeated_registration = request_frame(MessageKind::ForwardRegister, [&]() {
+        remote_exec::wire::ForwardRegister request;
+        request.forward_id = "owned-tcp";
+        request.role = remote_exec::wire::ForwardRole::Connect;
+        request.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+        request.listen_endpoint = "127.0.0.1:43210";
+        request.connect_endpoint = destination_endpoint;
+        return request;
+    }());
     // This case verifies idempotent registration, not byte-at-a-time request
     // assembly. The service's short preface deadline should not measure the
     // cost of a slow target making one send syscall per frame byte.
@@ -1452,7 +1436,7 @@ void test_handshake_control_and_metadata() {
         read_one(client, client_fd, repeated_connect, &target_kind, &target_body)
     );
     TEST_ASSERT_EQ((target_kind), (MessageKind::ForwardRegisterAck));
-    TEST_ASSERT(test_wire_fixture::json(target_kind, target_body)["error"].is_null());
+    TEST_ASSERT(!decode_tlv<remote_exec::wire::ForwardRegisterAck>(target_body).error.has);
     const auto half_closed = dial_tcp();
     auto first_peer = accept_tcp();
     // Let native async connect completion settle before testing half-close.
@@ -1539,19 +1523,19 @@ void test_handshake_control_and_metadata() {
     udp_registration.connect_endpoint = "127.0.0.1:" + std::to_string(ntohs(udp_address.sin_port));
     std::uint32_t udp_register_stream = 0U;
     TEST_ASSERT(client.open_stream(&udp_register_stream));
-    send_fixture(
+    send_tlv(
         client,
         client_fd,
         udp_register_stream,
         MessageKind::ForwardRegister,
-        remote_exec::wire::encode(udp_registration).dump()
+        udp_registration
     );
     MessageKind udp_kind = MessageKind::Error;
     std::vector<std::uint8_t> udp_body;
     TEST_ASSERT(read_one(client, client_fd, udp_register_stream, &udp_kind, &udp_body));
     TEST_ASSERT_EQ((udp_kind), (MessageKind::ForwardRegisterAck));
-    const auto registration_result = test_wire_fixture::json(udp_kind, udp_body);
-    TEST_ASSERT_EQ((registration_result.find("error")), (registration_result.end()));
+    const auto registration_result = decode_tlv<remote_exec::wire::ForwardRegisterAck>(udp_body);
+    TEST_ASSERT(!registration_result.error.has);
     auto dial_udp = [&]() {
         std::uint32_t stream_id = 0U;
         TEST_ASSERT(client.open_stream(&stream_id));
@@ -1559,13 +1543,7 @@ void test_handshake_control_and_metadata() {
         dial.forward_id = udp_registration.forward_id;
         dial.stream_seq = stream_id;
         dial.peer = "127.0.0.1:12345";
-        send_fixture(
-            client,
-            client_fd,
-            stream_id,
-            MessageKind::ForwardDial,
-            remote_exec::wire::encode(dial).dump()
-        );
+        send_tlv(client, client_fd, stream_id, MessageKind::ForwardDial, dial);
         return stream_id;
     };
     {
@@ -1620,13 +1598,12 @@ void test_handshake_control_and_metadata() {
         pump(client, client_fd);
     }
     const std::uint32_t invalid_udp = dial_udp();
-    send_fixture(
-        client,
-        client_fd,
-        invalid_udp,
-        MessageKind::DatagramHeader,
-        "{\"peer\":\"127.0.0.1:12345\",\"length\":2}"
-    );
+    send_tlv(client, client_fd, invalid_udp, MessageKind::DatagramHeader, [&]() {
+        remote_exec::wire::DatagramHeader request;
+        request.peer = "127.0.0.1:12345";
+        request.length = 2;
+        return request;
+    }());
     const auto bad_datagram = request_frame(MessageKind::RawData, "x");
     TEST_ASSERT(client.write_stream(invalid_udp, bad_datagram.data(), bad_datagram.size()));
     pump(client, client_fd);
@@ -1646,7 +1623,13 @@ void test_handshake_control_and_metadata() {
     native_ping(client, client_fd, 8U);
     std::uint32_t independent = 0U;
     TEST_ASSERT(client.open_stream(&independent));
-    send_fixture(client, client_fd, independent, MessageKind::FileReadRequest, "null");
+    send_tlv(
+        client,
+        client_fd,
+        independent,
+        MessageKind::FileReadRequest,
+        std::vector<std::uint8_t>{0U}
+    );
     TEST_ASSERT(read_one(client, client_fd, independent, &target_kind, &target_body));
     TEST_ASSERT_EQ((target_kind), (MessageKind::Error));
     TEST_ASSERT(
@@ -1667,13 +1650,12 @@ void test_handshake_control_and_metadata() {
             "REMOTE_EXEC_CPP_SKIP_UDP_ZERO_DATAGRAM_TEST=1\n"
         );
     } else {
-        send_fixture(
-            client,
-            client_fd,
-            valid_udp,
-            MessageKind::DatagramHeader,
-            "{\"peer\":\"127.0.0.1:12345\",\"length\":0}"
-        );
+        send_tlv(client, client_fd, valid_udp, MessageKind::DatagramHeader, [&]() {
+            remote_exec::wire::DatagramHeader request;
+            request.peer = "127.0.0.1:12345";
+            request.length = 0;
+            return request;
+        }());
         const auto empty_datagram = request_frame(MessageKind::RawData, "");
         TEST_ASSERT(client.write_stream(valid_udp, empty_datagram.data(), empty_datagram.size()));
         pump(client, client_fd);
@@ -1697,13 +1679,12 @@ void test_handshake_control_and_metadata() {
             );
     }
     // A new source peer replaces the oldest idle peer at the local cap.
-    send_fixture(
-        client,
-        client_fd,
-        valid_udp,
-        MessageKind::DatagramHeader,
-        "{\"peer\":\"127.0.0.1:12346\",\"length\":1}"
-    );
+    send_tlv(client, client_fd, valid_udp, MessageKind::DatagramHeader, [&]() {
+        remote_exec::wire::DatagramHeader request;
+        request.peer = "127.0.0.1:12346";
+        request.length = 1;
+        return request;
+    }());
     const auto next_datagram = request_frame(MessageKind::RawData, "z");
     TEST_ASSERT(client.write_stream(valid_udp, next_datagram.data(), next_datagram.size()));
     pump(client, client_fd);
@@ -1721,13 +1702,11 @@ void test_handshake_control_and_metadata() {
     );
     std::uint32_t remove_udp = 0U;
     TEST_ASSERT(client.open_stream(&remove_udp));
-    send_fixture(
-        client,
-        client_fd,
-        remove_udp,
-        MessageKind::ForwardRemove,
-        "{\"forward_id\":\"fragmented-udp\"}"
-    );
+    send_tlv(client, client_fd, remove_udp, MessageKind::ForwardRemove, [&]() {
+        remote_exec::wire::ForwardRemove request;
+        request.forward_id = "fragmented-udp";
+        return request;
+    }());
     TEST_ASSERT(read_one(client, client_fd, remove_udp, &udp_kind, &udp_body));
     TEST_ASSERT_EQ((udp_kind), (MessageKind::ForwardRemoveAck));
     TEST_ASSERT(wait_event(client, client_fd, EventType::StreamReset, valid_udp, 3000U, &reset));
@@ -1803,7 +1782,7 @@ void test_transcript_maintenance_over_mux() {
             reset_pending_events();
             std::uint32_t control;
             TEST_ASSERT(client.open_stream(&control));
-            send_fixture(client, peer.get(), control, MessageKind::Hello, hello_body("ttl-owner"));
+            send_tlv(client, peer.get(), control, MessageKind::Hello, hello_body("ttl-owner"));
             MessageKind kind;
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), control, &kind, &body));
@@ -1812,16 +1791,15 @@ void test_transcript_maintenance_over_mux() {
             for (const auto id : {"first", "second"}) {
                 std::uint32_t stream;
                 TEST_ASSERT(client.open_stream(&stream));
-                send_fixture(
-                    client,
-                    peer.get(),
-                    stream,
-                    MessageKind::TranscriptOpen,
-                    Json{{"public_session_id", id}, {"mode", "create_new"}}.dump()
-                );
+                send_tlv(client, peer.get(), stream, MessageKind::TranscriptOpen, [&]() {
+                    remote_exec::wire::TranscriptOpen request;
+                    request.public_session_id = id;
+                    request.mode = remote_exec::wire::TranscriptOpenMode::CreateNew;
+                    return request;
+                }());
                 TEST_ASSERT(read_one(client, peer.get(), stream, &kind, &body));
                 TEST_ASSERT_EQ((kind), (MessageKind::TranscriptOpenResult));
-                const auto path = test_wire_fixture::json(kind, body).at("path").get<std::string>();
+                const auto path = decode_tlv<remote_exec::wire::TranscriptOpenResult>(body).path;
                 TEST_ASSERT(test_fs::exists(test_fs::path(path)));
                 TEST_ASSERT(client.finish_stream(stream));
                 pump(client, peer.get());
@@ -1891,7 +1869,7 @@ void test_transcript_sink_over_mux() {
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);
-    send_fixture(client, client_fd, control, MessageKind::Hello, hello_body("test-broker"));
+    send_tlv(client, client_fd, control, MessageKind::Hello, hello_body("test-broker"));
     MessageKind welcome_kind = MessageKind::Error;
     std::vector<std::uint8_t> welcome_body;
     TEST_ASSERT(read_one(client, client_fd, control, &welcome_kind, &welcome_body));
@@ -1904,36 +1882,34 @@ void test_transcript_sink_over_mux() {
     std::uint32_t sink = 0U;
     TEST_ASSERT(client.open_stream(&sink));
     pump(client, client_fd);
-    send_fixture(
-        client,
-        client_fd,
-        sink,
-        MessageKind::TranscriptOpen,
-        "{\"public_session_id\":\"sess_cpp_sink\",\"mode\":\"create_new\"}"
-    );
+    send_tlv(client, client_fd, sink, MessageKind::TranscriptOpen, [&]() {
+        remote_exec::wire::TranscriptOpen request;
+        request.public_session_id = "sess_cpp_sink";
+        request.mode = remote_exec::wire::TranscriptOpenMode::CreateNew;
+        return request;
+    }());
 
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     std::vector<std::uint8_t> pending;
     TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
     if (kind == MessageKind::Error) {
-        const Json error = test_wire_fixture::json(kind, body);
-        TEST_FAIL_MESSAGE(error.dump());
+        const auto error = decode_tlv<remote_exec::wire::Error>(body);
+        TEST_FAIL_MESSAGE(error.code + ": " + error.message);
     }
     TEST_ASSERT_EQ((kind), (MessageKind::TranscriptOpenResult));
-    const Json opened = test_wire_fixture::json(kind, body);
-    TEST_ASSERT(!opened.is_discarded());
-    const std::string transcript_path = opened.value("path", std::string());
-    TEST_ASSERT(!transcript_path.empty());
-    TEST_ASSERT_EQ((opened.value("received_offset", 1UL)), (0UL));
+    const auto opened = decode_tlv<remote_exec::wire::TranscriptOpenResult>(body);
 
-    send_fixture(
-        client,
-        client_fd,
-        sink,
-        MessageKind::TranscriptAppendHeader,
-        "{\"from_offset\":0,\"length\":5}"
-    );
+    const std::string transcript_path = opened.path;
+    TEST_ASSERT(!transcript_path.empty());
+    TEST_ASSERT_EQ((opened.received_offset), (0UL));
+
+    send_tlv(client, client_fd, sink, MessageKind::TranscriptAppendHeader, [&]() {
+        remote_exec::wire::TranscriptAppendHeader request;
+        request.from_offset = 0;
+        request.length = 5;
+        return request;
+    }());
     const std::vector<std::uint8_t> hello = string_bytes("hello");
     const std::vector<std::uint8_t> hello_frame =
         remote_exec::mux::encode_envelope(MessageKind::RawData, hello);
@@ -1941,44 +1917,41 @@ void test_transcript_sink_over_mux() {
     pump(client, client_fd);
     TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::TranscriptAck));
-    Json ack = test_wire_fixture::json(kind, body);
-    TEST_ASSERT_EQ((ack.value("through_offset", 0UL)), (5UL));
+    auto ack = decode_tlv<remote_exec::wire::TranscriptAck>(body);
+    TEST_ASSERT_EQ((ack.through_offset), (5UL));
 
-    send_fixture(
-        client,
-        client_fd,
-        sink,
-        MessageKind::TranscriptRead,
-        "{\"from_offset\":0,\"max_bytes\":64}"
-    );
+    send_tlv(client, client_fd, sink, MessageKind::TranscriptRead, [&]() {
+        remote_exec::wire::TranscriptRead request;
+        request.from_offset = 0;
+        request.max_bytes = 64;
+        return request;
+    }());
     TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::TranscriptReadResult));
-    Json read = test_wire_fixture::json(kind, body);
-    TEST_ASSERT_EQ((read.value("from_offset", 1UL)), (0UL));
-    TEST_ASSERT_EQ((read.value("length", 0UL)), (5UL));
-    TEST_ASSERT_EQ((read.value("total_bytes", 0UL)), (5UL));
+    auto read = decode_tlv<remote_exec::wire::TranscriptReadResult>(body);
+    TEST_ASSERT_EQ((read.from_offset), (0UL));
+    TEST_ASSERT_EQ((read.length), (5UL));
+    TEST_ASSERT_EQ((read.total_bytes), (5UL));
     TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::RawData));
     TEST_ASSERT_EQ((bytes_string(body)), ("hello"));
 
     std::uint32_t interrupted_sink = 0U;
     TEST_ASSERT(client.open_stream(&interrupted_sink));
-    send_fixture(
-        client,
-        client_fd,
-        interrupted_sink,
-        MessageKind::TranscriptOpen,
-        "{\"public_session_id\":\"sess_cpp_sink\",\"mode\":\"resume\"}"
-    );
+    send_tlv(client, client_fd, interrupted_sink, MessageKind::TranscriptOpen, [&]() {
+        remote_exec::wire::TranscriptOpen request;
+        request.public_session_id = "sess_cpp_sink";
+        request.mode = remote_exec::wire::TranscriptOpenMode::Resume;
+        return request;
+    }());
     TEST_ASSERT(read_one(client, client_fd, interrupted_sink, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::TranscriptOpenResult));
-    send_fixture(
-        client,
-        client_fd,
-        interrupted_sink,
-        MessageKind::TranscriptAppendHeader,
-        "{\"from_offset\":5,\"length\":3}"
-    );
+    send_tlv(client, client_fd, interrupted_sink, MessageKind::TranscriptAppendHeader, [&]() {
+        remote_exec::wire::TranscriptAppendHeader request;
+        request.from_offset = 5;
+        request.length = 3;
+        return request;
+    }());
     const auto partial_payload = request_frame(MessageKind::RawData, "bad");
     TEST_ASSERT(
         client.write_stream(interrupted_sink, partial_payload.data(), partial_payload.size() - 1U)
@@ -2030,12 +2003,12 @@ void test_transcript_sink_over_mux() {
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
     native_ping(client, client_fd, 88U);
 
-    send_fixture(
+    send_tlv(
         client,
         client_fd,
         sink,
         MessageKind::TranscriptSeal,
-        remote_exec::wire::encode(test_exec::seal(5U + large.size())).dump()
+        test_exec::seal(5U + large.size())
     );
     Event closed;
     TEST_ASSERT(wait_event(client, client_fd, EventType::StreamClosed, sink, 3000UL, &closed));
@@ -2102,7 +2075,7 @@ void test_transcript_rotation_releases_quota_over_mux() {
         std::uint32_t control = 0U;
         TEST_ASSERT(client.open_stream(&control));
         pump(client, client_fd);
-        send_fixture(client, client_fd, control, MessageKind::Hello, hello_body("broker-a"));
+        send_tlv(client, client_fd, control, MessageKind::Hello, hello_body("broker-a"));
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
@@ -2112,27 +2085,25 @@ void test_transcript_rotation_releases_quota_over_mux() {
         std::uint32_t sink = 0U;
         TEST_ASSERT(client.open_stream(&sink));
         pump(client, client_fd);
-        send_fixture(
-            client,
-            client_fd,
-            sink,
-            MessageKind::TranscriptOpen,
-            "{\"public_session_id\":\"sess_cpp_rotation\",\"mode\":\"create_new\"}"
-        );
+        send_tlv(client, client_fd, sink, MessageKind::TranscriptOpen, [&]() {
+            remote_exec::wire::TranscriptOpen request;
+            request.public_session_id = "sess_cpp_rotation";
+            request.mode = remote_exec::wire::TranscriptOpenMode::CreateNew;
+            return request;
+        }());
         std::vector<std::uint8_t> pending;
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::TranscriptOpenResult));
-        const Json opened = test_wire_fixture::json(kind, body);
-        const std::string transcript_path = opened.value("path", std::string());
+        const auto opened = decode_tlv<remote_exec::wire::TranscriptOpenResult>(body);
+        const std::string transcript_path = opened.path;
         TEST_ASSERT(!transcript_path.empty());
 
-        send_fixture(
-            client,
-            client_fd,
-            sink,
-            MessageKind::TranscriptAppendHeader,
-            "{\"from_offset\":0,\"length\":4}"
-        );
+        send_tlv(client, client_fd, sink, MessageKind::TranscriptAppendHeader, [&]() {
+            remote_exec::wire::TranscriptAppendHeader request;
+            request.from_offset = 0;
+            request.length = 4;
+            return request;
+        }());
         const std::vector<std::uint8_t> first = string_bytes("aaaa");
         const std::vector<std::uint8_t> first_frame =
             remote_exec::mux::encode_envelope(MessageKind::RawData, first);
@@ -2140,16 +2111,15 @@ void test_transcript_rotation_releases_quota_over_mux() {
         pump(client, client_fd);
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::TranscriptAck));
-        Json ack = test_wire_fixture::json(kind, body);
-        TEST_ASSERT_EQ((ack.value("through_offset", 0UL)), (4UL));
+        auto ack = decode_tlv<remote_exec::wire::TranscriptAck>(body);
+        TEST_ASSERT_EQ((ack.through_offset), (4UL));
 
-        send_fixture(
-            client,
-            client_fd,
-            sink,
-            MessageKind::TranscriptAppendHeader,
-            "{\"from_offset\":4,\"length\":4}"
-        );
+        send_tlv(client, client_fd, sink, MessageKind::TranscriptAppendHeader, [&]() {
+            remote_exec::wire::TranscriptAppendHeader request;
+            request.from_offset = 4;
+            request.length = 4;
+            return request;
+        }());
         const std::vector<std::uint8_t> second = string_bytes("bbbb");
         const std::vector<std::uint8_t> second_frame =
             remote_exec::mux::encode_envelope(MessageKind::RawData, second);
@@ -2157,33 +2127,26 @@ void test_transcript_rotation_releases_quota_over_mux() {
         pump(client, client_fd);
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::TranscriptAck));
-        ack = test_wire_fixture::json(kind, body);
-        TEST_ASSERT_EQ((ack.value("through_offset", 0UL)), (8UL));
+        ack = decode_tlv<remote_exec::wire::TranscriptAck>(body);
+        TEST_ASSERT_EQ((ack.through_offset), (8UL));
 
-        send_fixture(
-            client,
-            client_fd,
-            sink,
-            MessageKind::TranscriptRead,
-            "{\"from_offset\":0,\"max_bytes\":64}"
-        );
+        send_tlv(client, client_fd, sink, MessageKind::TranscriptRead, [&]() {
+            remote_exec::wire::TranscriptRead request;
+            request.from_offset = 0;
+            request.max_bytes = 64;
+            return request;
+        }());
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::TranscriptReadResult));
-        const Json read = test_wire_fixture::json(kind, body);
-        TEST_ASSERT_EQ((read.value("from_offset", 0UL)), (5UL));
-        TEST_ASSERT_EQ((read.value("length", 0UL)), (3UL));
-        TEST_ASSERT_EQ((read.value("total_bytes", 0UL)), (8UL));
+        const auto read = decode_tlv<remote_exec::wire::TranscriptReadResult>(body);
+        TEST_ASSERT_EQ((read.from_offset), (5UL));
+        TEST_ASSERT_EQ((read.length), (3UL));
+        TEST_ASSERT_EQ((read.total_bytes), (8UL));
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::RawData));
         TEST_ASSERT_EQ((bytes_string(body)), ("bbb"));
 
-        send_fixture(
-            client,
-            client_fd,
-            sink,
-            MessageKind::TranscriptSeal,
-            remote_exec::wire::encode(test_exec::seal(8U)).dump()
-        );
+        send_tlv(client, client_fd, sink, MessageKind::TranscriptSeal, test_exec::seal(8U));
         Event closed;
         TEST_ASSERT(wait_event(client, client_fd, EventType::StreamClosed, sink, 3000UL, &closed));
         TEST_ASSERT_EQ((read_text_file(test_fs::path(transcript_path))), ("bbb"));
@@ -2269,8 +2232,8 @@ void test_transfer_writer_terminal_ownership() {
     TEST_ASSERT(test_fs::exists(stale_a) || test_fs::exists(stale_b));
     TEST_ASSERT_EQ((read_text_file(destination / "new")), ("abc"));
     TEST_ASSERT_EQ(
-        (remote_exec::wire::encode(writer.abort()).dump()),
-        (remote_exec::wire::encode(partial).dump())
+        (remote_exec::id_tlv::encode(writer.abort(), 0U)),
+        (remote_exec::id_tlv::encode(partial, 0U))
     );
 
     stop->requested.store(false);
@@ -2390,7 +2353,7 @@ void test_transfer_roundtrip_over_mux() {
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);
-    send_fixture(client, client_fd, control, MessageKind::Hello, hello_body("transfer-broker"));
+    send_tlv(client, client_fd, control, MessageKind::Hello, hello_body("transfer-broker"));
     MessageKind welcome_kind = MessageKind::Error;
     std::vector<std::uint8_t> welcome_body;
     TEST_ASSERT(read_one(client, client_fd, control, &welcome_kind, &welcome_body));
@@ -2467,13 +2430,7 @@ void test_transfer_roundtrip_over_mux() {
     std::uint32_t import_stream = 0U;
     TEST_ASSERT(client.open_stream(&import_stream));
     pump(client, client_fd);
-    send_fixture(
-        client,
-        client_fd,
-        import_stream,
-        MessageKind::ImportOpen,
-        remote_exec::wire::encode(import_open).dump()
-    );
+    send_tlv(client, client_fd, import_stream, MessageKind::ImportOpen, import_open);
     TEST_ASSERT(read_buffered(client, client_fd, import_stream, &pending, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::TransferAccept));
 
@@ -2483,12 +2440,12 @@ void test_transfer_roundtrip_over_mux() {
         TEST_ASSERT(client.write_stream(import_stream, frame.data(), frame.size()));
         pump(client, client_fd);
     }
-    send_fixture(
+    send_tlv(
         client,
         client_fd,
         import_stream,
         MessageKind::TransferComplete,
-        remote_exec::wire::encode(remote_exec::wire::TransferComplete()).dump()
+        remote_exec::wire::TransferComplete()
     );
 
     TEST_ASSERT(client.finish_stream(import_stream));
@@ -2547,13 +2504,7 @@ void test_transfer_roundtrip_over_mux() {
                                  remote_exec::wire::TransferAccept* accepted) {
         std::uint32_t id = 0U;
         TEST_ASSERT(client.open_stream(&id));
-        send_fixture(
-            client,
-            client_fd,
-            id,
-            MessageKind::ImportOpen,
-            remote_exec::wire::encode(request).dump()
-        );
+        send_tlv(client, client_fd, id, MessageKind::ImportOpen, request);
         std::vector<std::uint8_t> received;
         MessageKind received_kind = MessageKind::Error;
         std::vector<std::uint8_t> received_body;
@@ -2563,9 +2514,10 @@ void test_transfer_roundtrip_over_mux() {
         TEST_ASSERT_EQ((received_kind), (MessageKind::TransferAccept));
         std::string error;
         TEST_ASSERT(
-            remote_exec::wire::decode(
-                test_wire_fixture::json(received_kind, received_body),
+            remote_exec::id_tlv::decode(
+                received_body,
                 accepted,
+                remote_exec::contract::kMaxProtocolMinor,
                 &error
             )
         );
@@ -2579,23 +2531,17 @@ void test_transfer_roundtrip_over_mux() {
             read_buffered(client, client_fd, id, &received, &received_kind, &received_body)
         );
         TEST_ASSERT_EQ((received_kind), (MessageKind::Error));
-        const Json error = test_wire_fixture::json(received_kind, received_body);
-        TEST_ASSERT_EQ((error["code"]), (code));
-        TEST_ASSERT(error["details"].contains("partial"));
-        TEST_ASSERT_EQ((error["details"]["partial"]["files"]), (error["details"]["files_copied"]));
+        const auto error = decode_tlv<remote_exec::wire::Error>(received_body);
+        TEST_ASSERT_EQ((error.code), (code));
+        TEST_ASSERT(error.transfer.has && error.transfer.value.outcome.as_snapshot());
+
         return error;
     };
     const auto root_start = [&](std::uint32_t id, std::uint32_t index, const std::string& name) {
         remote_exec::wire::RootStart frame;
         frame.root_index = index;
         frame.name = name;
-        send_fixture(
-            client,
-            client_fd,
-            id,
-            MessageKind::RootStart,
-            remote_exec::wire::encode(frame).dump()
-        );
+        send_tlv(client, client_fd, id, MessageKind::RootStart, frame);
     };
     const auto drain_pool = [&]() {
         const auto done = std::make_shared<std::promise<void>>();
@@ -2615,24 +2561,24 @@ void test_transfer_roundtrip_over_mux() {
 
     // Complete is a business result, not permission to omit planned roots.
     std::uint32_t id = open_import(request, &accepted);
-    send_fixture(
+    send_tlv(
         client,
         client_fd,
         id,
         MessageKind::TransferComplete,
-        remote_exec::wire::encode(remote_exec::wire::TransferComplete()).dump()
+        remote_exec::wire::TransferComplete()
     );
     TEST_ASSERT_EQ(
-        (expect_error(id, "bad_request")["details"]["partial"]["destination_state"]),
-        ("unchanged")
+        (expect_error(id, "bad_request").transfer.value.outcome.as_snapshot()->destination_state),
+        (remote_exec::wire::DestinationState::Unchanged)
     );
     TEST_ASSERT(!test_fs::exists(root / "invalid-import"));
 
     id = open_import(request, &accepted);
-    send_fixture(client, client_fd, id, MessageKind::TransferComplete, "null");
+    send_tlv(client, client_fd, id, MessageKind::TransferComplete, std::vector<std::uint8_t>{0U});
     (void)expect_error(id, "bad_request");
     id = open_import(request, &accepted);
-    send_fixture(client, client_fd, id, MessageKind::Roots, "{}");
+    send_tlv(client, client_fd, id, MessageKind::Roots, std::vector<std::uint8_t>{0U});
     (void)expect_error(id, "bad_request");
     id = open_import(request, &accepted);
     root_start(id, 0U, "wrong-root-name");
@@ -2648,12 +2594,12 @@ void test_transfer_roundtrip_over_mux() {
     request.roots.push_back(second_root);
     id = open_import(request, &accepted);
     root_start(id, 0U, accepted.root_plan[0]);
-    send_fixture(
+    send_tlv(
         client,
         client_fd,
         id,
         MessageKind::TransferComplete,
-        remote_exec::wire::encode(remote_exec::wire::TransferComplete()).dump()
+        remote_exec::wire::TransferComplete()
     );
     (void)expect_error(id, "bad_request");
     request.roots.pop_back();
@@ -2665,56 +2611,38 @@ void test_transfer_roundtrip_over_mux() {
     entry.root_index = 0U;
     entry.kind = remote_exec::wire::EntryKind::File;
     entry.size = 5U;
-    send_fixture(
-        client,
-        client_fd,
-        id,
-        MessageKind::EntryStart,
-        remote_exec::wire::encode(entry).dump()
+    send_tlv(client, client_fd, id, MessageKind::EntryStart, entry);
+    send_tlv(client, client_fd, id, MessageKind::EntryEnd, std::vector<std::uint8_t>{0U});
+    TEST_ASSERT_EQ(
+        (expect_error(id, "bad_request").transfer.value.outcome.as_snapshot()->files),
+        (0U)
     );
-    send_fixture(client, client_fd, id, MessageKind::EntryEnd, "null");
-    TEST_ASSERT_EQ((expect_error(id, "bad_request")["details"]["partial"]["files"]), (0U));
 
     id = open_import(request, &accepted);
     root_start(id, 0U, accepted.root_plan[0]);
     entry.size = config.transfer_limits.max_entry_bytes + 1U;
-    send_fixture(
-        client,
-        client_fd,
-        id,
-        MessageKind::EntryStart,
-        remote_exec::wire::encode(entry).dump()
-    );
-    const Json limited = expect_error(id, "transfer_limit_exceeded");
-    TEST_ASSERT_EQ((limited["kind"]), ("resource_exhausted"));
-    TEST_ASSERT_EQ((limited["details"]["partial"]["files"]), (0U));
+    send_tlv(client, client_fd, id, MessageKind::EntryStart, entry);
+    const auto limited = expect_error(id, "transfer_limit_exceeded");
+    TEST_ASSERT_EQ((limited.kind), ("resource_exhausted"));
+    TEST_ASSERT_EQ((limited.transfer.value.outcome.as_snapshot()->files), (0U));
     entry.size = 5U;
 
     id = open_import(request, &accepted);
     root_start(id, 0U, accepted.root_plan[0]);
-    send_fixture(
-        client,
-        client_fd,
-        id,
-        MessageKind::EntryStart,
-        remote_exec::wire::encode(entry).dump()
-    );
+    send_tlv(client, client_fd, id, MessageKind::EntryStart, entry);
     TEST_ASSERT(client.finish_stream(id));
     pump(client, client_fd);
-    TEST_ASSERT_EQ((expect_error(id, "bad_request")["details"]["partial"]["files"]), (0U));
+    TEST_ASSERT_EQ(
+        (expect_error(id, "bad_request").transfer.value.outcome.as_snapshot()->files),
+        (0U)
+    );
 
     // Preserve an upstream error and unknown details while attaching the final
     // destination snapshot; an unfinished file must not count as copied.
     request.destination = (root / "partial-import").string();
     id = open_import(request, &accepted);
     root_start(id, 0U, accepted.root_plan[0]);
-    send_fixture(
-        client,
-        client_fd,
-        id,
-        MessageKind::EntryStart,
-        remote_exec::wire::encode(entry).dump()
-    );
+    send_tlv(client, client_fd, id, MessageKind::EntryStart, entry);
     const auto data = remote_exec::mux::encode_envelope(MessageKind::RawData, string_bytes("abc"));
     TEST_ASSERT(client.write_stream(id, data.data(), data.size()));
     remote_exec::wire::Error upstream;
@@ -2723,36 +2651,32 @@ void test_transfer_roundtrip_over_mux() {
     upstream.message = "original source failure";
     upstream.retryable = true;
     upstream.details.set("original", remote_exec::id_tlv::ExtensionValue::string("preserved"));
-    send_fixture(
-        client,
-        client_fd,
-        id,
-        MessageKind::Error,
-        remote_exec::wire::encode(upstream).dump()
+    upstream.details.set(
+        "partial",
+        remote_exec::id_tlv::ExtensionValue::string("upstream extension")
     );
-    const Json error = expect_error(id, upstream.code);
-    TEST_ASSERT(error["kind"] == upstream.kind && error["message"] == "");
-    TEST_ASSERT_EQ((error["retryable"]), (true));
-    TEST_ASSERT_EQ((error["details"]["original"]), ("preserved"));
-    TEST_ASSERT_EQ((error["details"]["partial"]["bytes"]), (3U));
-    TEST_ASSERT_EQ((error["details"]["partial"]["files"]), (0U));
+    send_tlv(client, client_fd, id, MessageKind::Error, upstream);
+    const auto error = expect_error(id, upstream.code);
+    TEST_ASSERT(error.kind == upstream.kind && error.message == "");
+    TEST_ASSERT_EQ((error.retryable), (true));
+    TEST_ASSERT_EQ((extension_string(error.details, "original")), ("preserved"));
+    TEST_ASSERT_EQ((extension_string(error.details, "partial")), ("upstream extension"));
+    TEST_ASSERT_EQ((error.transfer.value.outcome.as_snapshot()->bytes), (3U));
+    TEST_ASSERT_EQ((error.transfer.value.outcome.as_snapshot()->files), (0U));
     TEST_ASSERT_EQ((read_text_file(root / "partial-import")), ("abc"));
 
     request.destination = (destination / "source" / "a.txt").string();
     request.overwrite = remote_exec::wire::TransferOverwrite::Fail;
     id = open_import(request, &accepted);
     root_start(id, 0U, accepted.root_plan[0]);
-    send_fixture(
-        client,
-        client_fd,
-        id,
-        MessageKind::EntryStart,
-        remote_exec::wire::encode(entry).dump()
+    send_tlv(client, client_fd, id, MessageKind::EntryStart, entry);
+    const auto collision = expect_error(id, "transfer_destination_exists");
+    TEST_ASSERT_EQ((collision.kind), ("conflict"));
+    TEST_ASSERT_EQ(
+        (collision.transfer.value.outcome.as_snapshot()->destination_state),
+        (remote_exec::wire::DestinationState::Unchanged)
     );
-    const Json collision = expect_error(id, "transfer_destination_exists");
-    TEST_ASSERT_EQ((collision["kind"]), ("conflict"));
-    TEST_ASSERT_EQ((collision["details"]["partial"]["destination_state"]), ("unchanged"));
-    TEST_ASSERT_EQ((collision["details"]["files_copied"]), (0U));
+    TEST_ASSERT_EQ((collision.transfer.value.outcome.as_snapshot()->files), (0U));
     TEST_ASSERT_EQ((read_text_file(destination / "source" / "a.txt")), ("hello"));
 
     // A queued ImportOpen remains read-only after reset, even though the pool
@@ -2762,13 +2686,7 @@ void test_transfer_roundtrip_over_mux() {
     {
         PoolGate gate(pool, 1U);
         TEST_ASSERT(client.open_stream(&id));
-        send_fixture(
-            client,
-            client_fd,
-            id,
-            MessageKind::ImportOpen,
-            remote_exec::wire::encode(request).dump()
-        );
+        send_tlv(client, client_fd, id, MessageKind::ImportOpen, request);
         native_ping(client, client_fd, 701U);
         TEST_ASSERT(client.reset_stream(id));
         pump(client, client_fd);
@@ -2788,22 +2706,15 @@ void test_transfer_roundtrip_over_mux() {
         PoolGate gate(pool, 1U);
         remote_exec::wire::RootStart begin;
         begin.name = accepted.root_plan[0];
-        std::vector<std::uint8_t> batch =
-            request_frame(MessageKind::RootStart, remote_exec::wire::encode(begin).dump());
+        std::vector<std::uint8_t> batch = request_frame(MessageKind::RootStart, begin);
         entry.rel_path = "late.txt";
         entry.size = 0U;
-        const auto start =
-            request_frame(MessageKind::EntryStart, remote_exec::wire::encode(entry).dump());
+        const auto start = request_frame(MessageKind::EntryStart, entry);
         batch.insert(batch.end(), start.begin(), start.end());
-        const auto end = request_frame(
-            MessageKind::EntryEnd,
-            remote_exec::wire::encode(remote_exec::wire::EntryEnd()).dump()
-        );
+        const auto end = request_frame(MessageKind::EntryEnd, remote_exec::wire::EntryEnd());
         batch.insert(batch.end(), end.begin(), end.end());
-        const auto finish = request_frame(
-            MessageKind::TransferComplete,
-            remote_exec::wire::encode(remote_exec::wire::TransferComplete()).dump()
-        );
+        const auto finish =
+            request_frame(MessageKind::TransferComplete, remote_exec::wire::TransferComplete());
         batch.insert(batch.end(), finish.begin(), finish.end());
         TEST_ASSERT(client.write_stream(id, batch.data(), batch.size()));
         pump(client, client_fd);
@@ -2927,17 +2838,18 @@ void test_exec_rpc_over_mux() {
     remote_exec::wire::ExecStartRequest unpublished;
     unpublished.cmd = "sleep 30";
     unpublished.tty = false;
-    const auto accept_frame = request_frame(MessageKind::ExecTakeover, "{}");
+    const auto accept_frame =
+        request_frame(MessageKind::ExecTakeover, remote_exec::wire::ExecTakeover{});
     const std::size_t cuts[] = {0U, 1U, accept_frame.size() / 2U, accept_frame.size() - 1U};
     for (std::size_t cut : cuts) {
         std::uint32_t starting = 0U;
         TEST_ASSERT(client.open_stream(&starting));
-        send_fixture(
+        send_tlv(
             client,
             client_fd,
             starting,
             MessageKind::ExecOpen,
-            remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(unpublished)).dump()
+            remote_exec::wire::ExecOpen::start(unpublished)
         );
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
@@ -2946,7 +2858,12 @@ void test_exec_rpc_over_mux() {
         remote_exec::wire::ExecControlResponse response;
         std::string error;
         TEST_ASSERT(
-            remote_exec::wire::decode(test_wire_fixture::json(kind, body), &response, &error)
+            remote_exec::id_tlv::decode(
+                body,
+                &response,
+                remote_exec::contract::kMaxProtocolMinor,
+                &error
+            )
         );
         TEST_ASSERT(exec.find_output(response.daemon_session_id));
         if (cut == 0U) {
@@ -2963,12 +2880,12 @@ void test_exec_rpc_over_mux() {
             TEST_ASSERT(client.open_stream(&resumed));
             remote_exec::wire::ExecResume resume;
             resume.daemon_session_id = response.daemon_session_id;
-            send_fixture(
+            send_tlv(
                 client,
                 client_fd,
                 resumed,
                 MessageKind::ExecOpen,
-                remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(resume)).dump()
+                remote_exec::wire::ExecOpen::resume(resume)
             );
             TEST_ASSERT(read_one(client, client_fd, resumed, &kind, &body));
             TEST_ASSERT_EQ((kind), (MessageKind::ExecOpened));
@@ -2997,12 +2914,12 @@ void test_exec_rpc_over_mux() {
         // original Start remains open, waiting for its first Takeover.
         std::uint32_t starting = 0U;
         TEST_ASSERT(client.open_stream(&starting));
-        send_fixture(
+        send_tlv(
             client,
             client_fd,
             starting,
             MessageKind::ExecOpen,
-            remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(unpublished)).dump()
+            remote_exec::wire::ExecOpen::start(unpublished)
         );
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
@@ -3011,7 +2928,12 @@ void test_exec_rpc_over_mux() {
         remote_exec::wire::ExecControlResponse response;
         std::string error;
         TEST_ASSERT(
-            remote_exec::wire::decode(test_wire_fixture::json(kind, body), &response, &error)
+            remote_exec::id_tlv::decode(
+                body,
+                &response,
+                remote_exec::contract::kMaxProtocolMinor,
+                &error
+            )
         );
         const auto output = exec.find_output(response.daemon_session_id);
         TEST_ASSERT(output);
@@ -3022,17 +2944,17 @@ void test_exec_rpc_over_mux() {
         );
         std::uint32_t releasing = 0U;
         TEST_ASSERT(client.open_stream(&releasing));
-        send_fixture(
-            client,
-            client_fd,
-            releasing,
-            MessageKind::ExecRelease,
-            remote_exec::wire::encode(release).dump()
-        );
+        send_tlv(client, client_fd, releasing, MessageKind::ExecRelease, release);
         TEST_ASSERT(read_one(client, client_fd, releasing, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::ExecReleased));
         TEST_ASSERT(output->discarded() && !exec.find_output(response.daemon_session_id));
-        send_fixture(client, client_fd, starting, MessageKind::ExecTakeover, "{}");
+        send_tlv(
+            client,
+            client_fd,
+            starting,
+            MessageKind::ExecTakeover,
+            remote_exec::wire::ExecTakeover{}
+        );
         Event reset;
         TEST_ASSERT(wait_event(client, client_fd, EventType::StreamReset, starting, 3000U, &reset));
     }
@@ -3045,12 +2967,12 @@ void test_exec_rpc_over_mux() {
         TEST_ASSERT(client.open_stream(&starting));
         auto immediate = unpublished;
         immediate.cmd = "true";
-        send_fixture(
+        send_tlv(
             client,
             client_fd,
             starting,
             MessageKind::ExecOpen,
-            remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(immediate)).dump()
+            remote_exec::wire::ExecOpen::start(immediate)
         );
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
@@ -3059,11 +2981,16 @@ void test_exec_rpc_over_mux() {
         remote_exec::wire::ExecControlResponse response;
         std::string error;
         TEST_ASSERT(
-            remote_exec::wire::decode(test_wire_fixture::json(kind, body), &response, &error)
+            remote_exec::id_tlv::decode(
+                body,
+                &response,
+                remote_exec::contract::kMaxProtocolMinor,
+                &error
+            )
         );
         TEST_ASSERT(read_one(client, client_fd, starting, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        TEST_ASSERT_EQ((test_wire_fixture::json(kind, body)["code"]), ("request_timeout"));
+        TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(body).code), ("request_timeout"));
         const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
         while (exec.find_output(response.daemon_session_id) && platform::monotonic_ms() < deadline)
             platform::sleep_ms(1UL);
@@ -3078,12 +3005,12 @@ void test_exec_rpc_over_mux() {
         PoolGate blocked(pool, 1U);
         std::uint32_t starting = 0U;
         TEST_ASSERT(client.open_stream(&starting));
-        send_fixture(
+        send_tlv(
             client,
             client_fd,
             starting,
             MessageKind::ExecOpen,
-            remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(unpublished)).dump()
+            remote_exec::wire::ExecOpen::start(unpublished)
         );
         native_ping(client, client_fd, 200U);
         TEST_ASSERT(client.reset_stream(starting));
@@ -3162,9 +3089,10 @@ void test_exec_rpc_over_mux() {
         remote_exec::wire::ExecOutputChunk chunk;
         std::string progress_error;
         TEST_ASSERT(
-            remote_exec::wire::decode(
-                test_wire_fixture::json(progress_kind, progress_body),
+            remote_exec::id_tlv::decode(
+                progress_body,
                 &chunk,
+                remote_exec::contract::kMaxProtocolMinor,
                 &progress_error
             )
         );
@@ -3177,13 +3105,7 @@ void test_exec_rpc_over_mux() {
     const auto send_progress = [&](std::uint64_t through_offset) {
         remote_exec::wire::ExecProgress progress;
         progress.through_offset = through_offset;
-        send_fixture(
-            client,
-            client_fd,
-            progress_stream,
-            MessageKind::ExecProgress,
-            remote_exec::wire::encode(progress).dump()
-        );
+        send_tlv(client, client_fd, progress_stream, MessageKind::ExecProgress, progress);
     };
     const auto wait_for_earliest = [&](std::uint64_t expected) {
         const std::uint64_t deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
@@ -3244,12 +3166,12 @@ void test_exec_rpc_over_mux() {
     remote_exec::wire::ExecResume progress_resume;
     progress_resume.daemon_session_id = progress_session.daemon_session_id;
     progress_resume.from_offset = 10240U;
-    send_fixture(
+    send_tlv(
         client,
         client_fd,
         invalid_progress_stream,
         MessageKind::ExecOpen,
-        remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(progress_resume)).dump()
+        remote_exec::wire::ExecOpen::resume(progress_resume)
     );
     TEST_ASSERT(
         read_one(client, client_fd, invalid_progress_stream, &progress_kind, &progress_body)
@@ -3257,12 +3179,12 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT_EQ((progress_kind), (MessageKind::ExecOpened));
     remote_exec::wire::ExecProgress invalid_progress;
     invalid_progress.through_offset = progress_output->total_bytes() + 1U;
-    send_fixture(
+    send_tlv(
         client,
         client_fd,
         invalid_progress_stream,
         MessageKind::ExecProgress,
-        remote_exec::wire::encode(invalid_progress).dump()
+        invalid_progress
     );
     Event invalid_progress_reset;
     TEST_ASSERT(wait_event(
@@ -3281,13 +3203,7 @@ void test_exec_rpc_over_mux() {
     stop_progress.daemon_session_id = progress_session.daemon_session_id;
     std::uint32_t stop_progress_stream = 0U;
     TEST_ASSERT(client.open_stream(&stop_progress_stream));
-    send_fixture(
-        client,
-        client_fd,
-        stop_progress_stream,
-        MessageKind::ExecStop,
-        remote_exec::wire::encode(stop_progress).dump()
-    );
+    send_tlv(client, client_fd, stop_progress_stream, MessageKind::ExecStop, stop_progress);
     TEST_ASSERT(read_one(client, client_fd, stop_progress_stream, &progress_kind, &progress_body));
     TEST_ASSERT_EQ((progress_kind), (MessageKind::ExecStopped));
     const CollectedExec remaining_progress_output =
@@ -3317,19 +3233,10 @@ void test_exec_rpc_over_mux() {
     remote_exec::wire::ExecRelease incomplete;
     incomplete.daemon_session_id = terminal_session.daemon_session_id;
     incomplete.mode = remote_exec::wire::ExecReleaseMode::committed(2U);
-    send_fixture(
-        client,
-        client_fd,
-        incomplete_stream,
-        MessageKind::ExecRelease,
-        remote_exec::wire::encode(incomplete).dump()
-    );
+    send_tlv(client, client_fd, incomplete_stream, MessageKind::ExecRelease, incomplete);
     TEST_ASSERT(read_one(client, client_fd, incomplete_stream, &terminal_kind, &terminal_body));
     TEST_ASSERT_EQ((terminal_kind), (MessageKind::Error));
-    TEST_ASSERT_EQ(
-        (test_wire_fixture::json(terminal_kind, terminal_body)["code"]),
-        ("bad_request")
-    );
+    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(terminal_body).code), ("bad_request"));
     TEST_ASSERT(exec.find_output(terminal_session.daemon_session_id));
     const auto terminal_recovered =
         collect_exec(client, client_fd, terminal_session.daemon_session_id);
@@ -3359,10 +3266,7 @@ void test_exec_rpc_over_mux() {
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, client_fd, closed_stdin_stream, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
-    TEST_ASSERT_EQ(
-        (test_wire_fixture::json(kind, body).value("code", std::string())),
-        ("invalid_non_pty_input")
-    );
+    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(body).code), ("invalid_non_pty_input"));
     {
         std::ofstream released(gate.string().c_str());
         released << "ready";
@@ -3388,17 +3292,16 @@ void test_exec_rpc_over_mux() {
         remote_exec::wire::ExecResume attach;
         attach.daemon_session_id = background.daemon_session_id;
         attach.from_offset = 0U;
-        send_fixture(
+        send_tlv(
             client,
             client_fd,
             retired_stream,
             MessageKind::ExecOpen,
-            remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(attach)).dump()
+            remote_exec::wire::ExecOpen::resume(attach)
         );
         TEST_ASSERT(read_one(client, client_fd, retired_stream, &kind, &body));
         if (kind == MessageKind::Error) {
-            retired = test_wire_fixture::json(kind, body).value("code", std::string())
-                      == "unknown_session";
+            retired = decode_tlv<remote_exec::wire::Error>(body).code == "unknown_session";
         } else {
             TEST_ASSERT(client.reset_stream(retired_stream));
             pump(client, client_fd);
@@ -3415,9 +3318,9 @@ void test_exec_rpc_over_mux() {
     send_exec_write(client, client_fd, unknown_stream, write);
     TEST_ASSERT(read_one(client, client_fd, unknown_stream, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
-    const Json unknown = test_wire_fixture::json(kind, body);
-    TEST_ASSERT_EQ((unknown.value("kind", std::string())), ("not_found"));
-    TEST_ASSERT_EQ((unknown.value("code", std::string())), ("unknown_session"));
+    const auto unknown = decode_tlv<remote_exec::wire::Error>(body);
+    TEST_ASSERT_EQ((unknown.kind), ("not_found"));
+    TEST_ASSERT_EQ((unknown.code), ("unknown_session"));
 
     remote_exec::wire::ExecStartRequest tty_start;
     tty_start.cmd = "printf 'TTY-READY\\n'; IFS= read -r line; printf 'LINE:%s\\n' \"$line\"";
@@ -3455,8 +3358,8 @@ void test_exec_rpc_over_mux() {
     send_exec_write(client, client_fd, resize_stream, tty_write);
     TEST_ASSERT(read_one(client, client_fd, resize_stream, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
-    const Json resize_error = test_wire_fixture::json(kind, body);
-    TEST_ASSERT_EQ((resize_error.value("code", std::string())), ("tty_unsupported"));
+    const auto resize_error = decode_tlv<remote_exec::wire::Error>(body);
+    TEST_ASSERT_EQ((resize_error.code), ("tty_unsupported"));
 #endif
     tty_write.pty_size.has = false;
     tty_write.chars = "hello\n";
@@ -3493,19 +3396,18 @@ void test_exec_rpc_over_mux() {
     std::uint32_t terminate_stream = 0U;
     TEST_ASSERT(client.open_stream(&terminate_stream));
     pump(client, client_fd);
-    send_fixture(
-        client,
-        client_fd,
-        terminate_stream,
-        MessageKind::ExecStop,
-        remote_exec::wire::encode(terminate).dump()
-    );
+    send_tlv(client, client_fd, terminate_stream, MessageKind::ExecStop, terminate);
     TEST_ASSERT(read_one(client, client_fd, terminate_stream, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::ExecStopped));
     remote_exec::wire::ExecStopped terminated;
     std::string decode_error;
     TEST_ASSERT(
-        remote_exec::wire::decode(test_wire_fixture::json(kind, body), &terminated, &decode_error)
+        remote_exec::id_tlv::decode(
+            body,
+            &terminated,
+            remote_exec::contract::kMaxProtocolMinor,
+            &decode_error
+        )
     );
     // Termination acknowledgement preserves replay until the stream terminal ACK.
     collect_exec(client, client_fd, terminate.daemon_session_id);
@@ -3531,9 +3433,10 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT_EQ((kind), (MessageKind::ExecTerminal));
     remote_exec::wire::SourceTerminal failed_terminal;
     TEST_ASSERT(
-        remote_exec::wire::decode(
-            test_wire_fixture::json(kind, body),
+        remote_exec::id_tlv::decode(
+            body,
             &failed_terminal,
+            remote_exec::contract::kMaxProtocolMinor,
             &decode_error
         )
     );
@@ -3542,7 +3445,13 @@ void test_exec_rpc_over_mux() {
     native_ping(client, client_fd, 401U);
     std::uint32_t sibling = 0U;
     TEST_ASSERT(client.open_stream(&sibling));
-    send_fixture(client, client_fd, sibling, MessageKind::FileReadRequest, "null");
+    send_tlv(
+        client,
+        client_fd,
+        sibling,
+        MessageKind::FileReadRequest,
+        std::vector<std::uint8_t>{0U}
+    );
     TEST_ASSERT(read_one(client, client_fd, sibling, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
     TEST_ASSERT(pending_frames[capture_stream].empty());
@@ -3554,13 +3463,7 @@ void test_exec_rpc_over_mux() {
         remote_exec::wire::ExecReleaseMode::abandon(remote_exec::wire::ExecCloseCause::Abandoned);
     std::uint32_t cancelled_release;
     TEST_ASSERT(client.open_stream(&cancelled_release));
-    send_fixture(
-        client,
-        client_fd,
-        cancelled_release,
-        MessageKind::ExecRelease,
-        remote_exec::wire::encode(abandoned).dump()
-    );
+    send_tlv(client, client_fd, cancelled_release, MessageKind::ExecRelease, abandoned);
     native_ping(client, client_fd, 403U);
     TEST_ASSERT(test_fs::is_directory(capture_path));
     TEST_ASSERT(exec.find_output(capture_session.daemon_session_id));
@@ -3569,13 +3472,7 @@ void test_exec_rpc_over_mux() {
     native_ping(client, client_fd, 402U);
     std::uint32_t resumed_release;
     TEST_ASSERT(client.open_stream(&resumed_release));
-    send_fixture(
-        client,
-        client_fd,
-        resumed_release,
-        MessageKind::ExecRelease,
-        remote_exec::wire::encode(abandoned).dump()
-    );
+    send_tlv(client, client_fd, resumed_release, MessageKind::ExecRelease, abandoned);
     capture_fault.restore();
     TEST_ASSERT(read_one(client, client_fd, resumed_release, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::ExecReleased));
@@ -3614,12 +3511,12 @@ void test_exec_rpc_over_mux() {
     resume.from_offset = 0U;
     std::uint32_t broken_reader;
     TEST_ASSERT(client.open_stream(&broken_reader));
-    send_fixture(
+    send_tlv(
         client,
         client_fd,
         broken_reader,
         MessageKind::ExecOpen,
-        remote_exec::wire::encode(remote_exec::wire::ExecOpen::resume(resume)).dump()
+        remote_exec::wire::ExecOpen::resume(resume)
     );
     TEST_ASSERT(read_one(client, client_fd, broken_reader, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::ExecOpened));
@@ -3627,7 +3524,12 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT_EQ((kind), (MessageKind::ExecReadFailure));
     remote_exec::wire::ExecReadFailure read_failure;
     TEST_ASSERT(
-        remote_exec::wire::decode(test_wire_fixture::json(kind, body), &read_failure, &decode_error)
+        remote_exec::id_tlv::decode(
+            body,
+            &read_failure,
+            remote_exec::contract::kMaxProtocolMinor,
+            &decode_error
+        )
     );
     std::string replay_phase;
     const auto phase = read_failure.error.details.get("phase");
@@ -3636,20 +3538,14 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT_EQ((replay_phase), ("replay_read"));
     TEST_ASSERT(read_failure.known_terminal.has);
     TEST_ASSERT_EQ(
-        (remote_exec::wire::encode(read_failure.known_terminal.value)),
-        (remote_exec::wire::encode(*original_terminal))
+        (remote_exec::id_tlv::encode(read_failure.known_terminal.value, 0U)),
+        (remote_exec::id_tlv::encode(*original_terminal, 0U))
     );
     TEST_ASSERT_EQ((read_output->terminal()), (original_terminal));
     abandoned.daemon_session_id = read_session.daemon_session_id;
     std::uint32_t failed_read_release;
     TEST_ASSERT(client.open_stream(&failed_read_release));
-    send_fixture(
-        client,
-        client_fd,
-        failed_read_release,
-        MessageKind::ExecRelease,
-        remote_exec::wire::encode(abandoned).dump()
-    );
+    send_tlv(client, client_fd, failed_read_release, MessageKind::ExecRelease, abandoned);
     TEST_ASSERT(read_one(client, client_fd, failed_read_release, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::ExecReleased));
     TEST_ASSERT(!exec.find_output(read_session.daemon_session_id));
@@ -3867,7 +3763,12 @@ bool run_tcp_forward_interop(
     }
     remote_exec::wire::ForwardAccept accept;
     std::string decode_error;
-    if (!remote_exec::wire::decode(test_wire_fixture::json(kind, body), &accept, &decode_error)) {
+    if (!remote_exec::id_tlv::decode(
+            body,
+            &accept,
+            remote_exec::contract::kMaxProtocolMinor,
+            &decode_error
+        )) {
         test_assert::DiagnosticContext context;
         context.field("operation", "decode TCP ForwardAccept")
             .field("message_kind", kind)
@@ -3885,13 +3786,7 @@ bool run_tcp_forward_interop(
     dial.forward_id = accept.forward_id;
     dial.stream_seq = accept.stream_seq;
     dial.peer = accept.peer;
-    send_fixture(
-        client,
-        fd,
-        dialed,
-        MessageKind::ForwardDial,
-        remote_exec::wire::encode(dial).dump()
-    );
+    send_tlv(client, fd, dialed, MessageKind::ForwardDial, dial);
 
     std::atomic<bool> stop(false);
     const auto accepted_stream = opened.stream_id;
@@ -4015,7 +3910,12 @@ bool run_udp_forward_interop(
     }
     remote_exec::wire::ForwardAccept accept;
     std::string decode_error;
-    if (!remote_exec::wire::decode(test_wire_fixture::json(kind, body), &accept, &decode_error)) {
+    if (!remote_exec::id_tlv::decode(
+            body,
+            &accept,
+            remote_exec::contract::kMaxProtocolMinor,
+            &decode_error
+        )) {
         test_assert::DiagnosticContext context;
         context.field("operation", "decode UDP ForwardAccept")
             .field("message_kind", kind)
@@ -4032,13 +3932,7 @@ bool run_udp_forward_interop(
     dial.forward_id = accept.forward_id;
     dial.stream_seq = accept.stream_seq;
     dial.peer = accept.peer;
-    send_fixture(
-        client,
-        fd,
-        dialed,
-        MessageKind::ForwardDial,
-        remote_exec::wire::encode(dial).dump()
-    );
+    send_tlv(client, fd, dialed, MessageKind::ForwardDial, dial);
 
     std::atomic<bool> stop(false);
     const auto accepted_stream = opened.stream_id;
@@ -4144,7 +4038,7 @@ int run_mux_client(
     hello.min_minor = remote_exec::contract::kMinProtocolMinor;
     hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
     hello.broker_id = "cpp-mux-interop-client";
-    send_fixture(client, fd, control, MessageKind::Hello, remote_exec::wire::encode(hello).dump());
+    send_tlv(client, fd, control, MessageKind::Hello, hello);
 
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
@@ -4338,7 +4232,7 @@ void test_daemon_process_lifecycle(const char* test_program) {
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);
-    send_fixture(client, client_fd, control, MessageKind::Hello, hello_body("lifecycle-broker"));
+    send_tlv(client, client_fd, control, MessageKind::Hello, hello_body("lifecycle-broker"));
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
@@ -5251,7 +5145,7 @@ void test_forward_quota_details_over_mux() {
     std::uint32_t control = 0U;
     TEST_ASSERT(client.open_stream(&control));
     pump(client, client_fd);
-    send_fixture(client, client_fd, control, MessageKind::Hello, hello_body("broker-a"));
+    send_tlv(client, client_fd, control, MessageKind::Hello, hello_body("broker-a"));
     MessageKind kind = MessageKind::Error;
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
@@ -5262,67 +5156,71 @@ void test_forward_quota_details_over_mux() {
         PoolGate blocked(pool, 2U);
         std::uint32_t pending = 0U, removing = 0U;
         TEST_ASSERT(client.open_stream(&pending));
-        send_fixture(
-            client,
-            client_fd,
-            pending,
-            MessageKind::ForwardRegister,
-            "{\"forward_id\":\"fwd-pending\",\"role\":\"listen\",\"protocol\":\"tcp\","
-            "\"listen_endpoint\":\"127.0.0.1:0\",\"connect_endpoint\":\"127.0.0.1:9\"}"
-        );
+        send_tlv(client, client_fd, pending, MessageKind::ForwardRegister, [&]() {
+            remote_exec::wire::ForwardRegister request;
+            request.forward_id = "fwd-pending";
+            request.role = remote_exec::wire::ForwardRole::Listen;
+            request.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+            request.listen_endpoint = "127.0.0.1:0";
+            request.connect_endpoint = "127.0.0.1:9";
+            return request;
+        }());
         native_ping(client, client_fd, 301U);
         TEST_ASSERT(client.open_stream(&removing));
-        send_fixture(
-            client,
-            client_fd,
-            removing,
-            MessageKind::ForwardRemove,
-            "{\"forward_id\":\"fwd-pending\"}"
-        );
+        send_tlv(client, client_fd, removing, MessageKind::ForwardRemove, [&]() {
+            remote_exec::wire::ForwardRemove request;
+            request.forward_id = "fwd-pending";
+            return request;
+        }());
         native_ping(client, client_fd, 302U);
         blocked.release();
         TEST_ASSERT(read_one(client, client_fd, pending, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::ForwardRegisterAck));
-        TEST_ASSERT_EQ((test_wire_fixture::json(kind, body)["error"]["code"]), ("unavailable"));
+        const auto pending_ack = decode_tlv<remote_exec::wire::ForwardRegisterAck>(body);
+        TEST_ASSERT(pending_ack.error.has);
+        TEST_ASSERT_EQ((pending_ack.error.value.code), ("unavailable"));
         TEST_ASSERT(read_one(client, client_fd, removing, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::ForwardRemoveAck));
     }
 
     std::uint32_t register_one = 0U;
     TEST_ASSERT(client.open_stream(&register_one));
-    send_fixture(
-        client,
-        client_fd,
-        register_one,
-        MessageKind::ForwardRegister,
-        "{\"forward_id\":\"fwd-one\",\"role\":\"listen\",\"protocol\":\"tcp\","
-        "\"listen_endpoint\":\"127.0.0.1:0\",\"connect_endpoint\":\"127.0.0.1:9\"}"
-    );
+    send_tlv(client, client_fd, register_one, MessageKind::ForwardRegister, [&]() {
+        remote_exec::wire::ForwardRegister request;
+        request.forward_id = "fwd-one";
+        request.role = remote_exec::wire::ForwardRole::Listen;
+        request.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+        request.listen_endpoint = "127.0.0.1:0";
+        request.connect_endpoint = "127.0.0.1:9";
+        return request;
+    }());
     TEST_ASSERT(client.finish_stream(register_one));
     pump(client, client_fd);
     TEST_ASSERT(read_one(client, client_fd, register_one, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::ForwardRegisterAck));
-    Json first = test_wire_fixture::json(kind, body);
-    TEST_ASSERT(first["error"].is_null());
+    auto first = decode_tlv<remote_exec::wire::ForwardRegisterAck>(body);
+    TEST_ASSERT(!first.error.has);
 
     std::uint32_t register_two = 0U;
     TEST_ASSERT(client.open_stream(&register_two));
-    send_fixture(
-        client,
-        client_fd,
-        register_two,
-        MessageKind::ForwardRegister,
-        "{\"forward_id\":\"fwd-two\",\"role\":\"listen\",\"protocol\":\"tcp\","
-        "\"listen_endpoint\":\"127.0.0.1:0\",\"connect_endpoint\":\"127.0.0.1:9\"}"
-    );
+    send_tlv(client, client_fd, register_two, MessageKind::ForwardRegister, [&]() {
+        remote_exec::wire::ForwardRegister request;
+        request.forward_id = "fwd-two";
+        request.role = remote_exec::wire::ForwardRole::Listen;
+        request.protocol = remote_exec::wire::ForwardProtocol::Tcp;
+        request.listen_endpoint = "127.0.0.1:0";
+        request.connect_endpoint = "127.0.0.1:9";
+        return request;
+    }());
     TEST_ASSERT(client.finish_stream(register_two));
     pump(client, client_fd);
     TEST_ASSERT(read_one(client, client_fd, register_two, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::ForwardRegisterAck));
-    const Json second = test_wire_fixture::json(kind, body);
-    TEST_ASSERT_EQ((second["error"]["code"]), ("forward_limit_exceeded"));
-    TEST_ASSERT_EQ((second["error"]["details"]["limit"]), ("broker"));
-    TEST_ASSERT_EQ((second["error"]["details"]["resource"]), ("forward_streams"));
+    const auto second = decode_tlv<remote_exec::wire::ForwardRegisterAck>(body);
+    TEST_ASSERT(second.error.has && second.error.value.quota.has);
+    TEST_ASSERT_EQ((second.error.value.code), ("forward_limit_exceeded"));
+    TEST_ASSERT_EQ((second.error.value.quota.value.scope), ("broker"));
+    TEST_ASSERT_EQ((second.error.value.quota.value.resource), ("forward_streams"));
 
     loop.post([&service, &loop]() {
         service.close_all();
@@ -5383,7 +5281,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
         std::uint32_t control = 0U;
         TEST_ASSERT(client.open_stream(&control));
         pump(client, client_fd);
-        send_fixture(client, client_fd, control, MessageKind::Hello, hello_body("broker-a"));
+        send_tlv(client, client_fd, control, MessageKind::Hello, hello_body("broker-a"));
         MessageKind kind = MessageKind::Error;
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, client_fd, control, &kind, &body));
@@ -5393,24 +5291,22 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
         std::uint32_t sink = 0U;
         TEST_ASSERT(client.open_stream(&sink));
         pump(client, client_fd);
-        send_fixture(
-            client,
-            client_fd,
-            sink,
-            MessageKind::TranscriptOpen,
-            "{\"public_session_id\":\"sess_cpp_quota\",\"mode\":\"create_new\"}"
-        );
+        send_tlv(client, client_fd, sink, MessageKind::TranscriptOpen, [&]() {
+            remote_exec::wire::TranscriptOpen request;
+            request.public_session_id = "sess_cpp_quota";
+            request.mode = remote_exec::wire::TranscriptOpenMode::CreateNew;
+            return request;
+        }());
         std::vector<std::uint8_t> pending;
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::TranscriptOpenResult));
 
-        send_fixture(
-            client,
-            client_fd,
-            sink,
-            MessageKind::TranscriptAppendHeader,
-            "{\"from_offset\":0,\"length\":5}"
-        );
+        send_tlv(client, client_fd, sink, MessageKind::TranscriptAppendHeader, [&]() {
+            remote_exec::wire::TranscriptAppendHeader request;
+            request.from_offset = 0;
+            request.length = 5;
+            return request;
+        }());
         const std::vector<std::uint8_t> payload = string_bytes("hello");
         const std::vector<std::uint8_t> frame =
             remote_exec::mux::encode_envelope(MessageKind::RawData, payload);
@@ -5418,8 +5314,8 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
         pump(client, client_fd);
         TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::TranscriptAck));
-        const Json ack = test_wire_fixture::json(kind, body);
-        TEST_ASSERT_EQ((ack["through_offset"]), (5U));
+        const auto ack = decode_tlv<remote_exec::wire::TranscriptAck>(body);
+        TEST_ASSERT_EQ((ack.through_offset), (5U));
         TEST_ASSERT_EQ((store->retained_bytes_for_broker("broker-a")), (3U));
 
         loop.post([&service, &loop]() {

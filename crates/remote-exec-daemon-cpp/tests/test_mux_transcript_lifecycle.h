@@ -79,10 +79,11 @@ public:
                 1U,
                 request_frame(MessageKind::Hello, hello_body("transcript-owner"))
             );
-            session->on_stream_data(
-                1U,
-                request_frame(MessageKind::Activate, Json{{"connection_id", candidate}}.dump())
-            );
+            session->on_stream_data(1U, request_frame(MessageKind::Activate, [&]() {
+                                        remote_exec::wire::Activate request;
+                                        request.connection_id = candidate;
+                                        return request;
+                                    }()));
         });
     }
     ~TranscriptHarness() {
@@ -104,19 +105,19 @@ public:
         std::uint32_t stream,
         const std::string& id,
         bool wait = true,
-        const char* mode = "create_new",
+        remote_exec::wire::TranscriptOpenMode mode =
+            remote_exec::wire::TranscriptOpenMode::CreateNew,
         std::uint64_t from_offset = 0U
     ) {
         on_loop(loop, [&]() {
             session->on_stream_opened(stream);
-            session->on_stream_data(
-                stream,
-                request_frame(
-                    MessageKind::TranscriptOpen,
-                    Json{{"public_session_id", id}, {"mode", mode}, {"from_offset", from_offset}}
-                        .dump()
-                )
-            );
+            session->on_stream_data(stream, request_frame(MessageKind::TranscriptOpen, [&]() {
+                                        remote_exec::wire::TranscriptOpen request;
+                                        request.public_session_id = id;
+                                        request.mode = mode;
+                                        request.from_offset = from_offset;
+                                        return request;
+                                    }()));
         });
         if (wait)
             TEST_ASSERT_EQ((reply(stream).kind), (MessageKind::TranscriptOpenResult));
@@ -132,10 +133,12 @@ public:
         return value;
     }
     void append(std::uint32_t stream, std::uint64_t from, const std::string& bytes) {
-        auto frame = request_frame(
-            MessageKind::TranscriptAppendHeader,
-            Json{{"from_offset", from}, {"length", bytes.size()}}.dump()
-        );
+        auto frame = request_frame(MessageKind::TranscriptAppendHeader, [&]() {
+            remote_exec::wire::TranscriptAppendHeader request;
+            request.from_offset = from;
+            request.length = bytes.size();
+            return request;
+        }());
         const auto payload = request_frame(MessageKind::RawData, bytes);
         frame.insert(frame.end(), payload.begin(), payload.end());
         feed(stream, frame);
@@ -203,7 +206,7 @@ void test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect() 
 void test_transcript_replay_uses_store_cursor_and_cancelled_append_is_fenced() {
     TranscriptHarness fixture;
     fixture.open(3U, "shared");
-    fixture.open(5U, "shared", true, "resume");
+    fixture.open(5U, "shared", true, remote_exec::wire::TranscriptOpenMode::Resume);
     fixture.append(3U, 0U, "data");
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
     fixture.append(5U, 0U, "data");
@@ -233,13 +236,13 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     test_fs::create_directories(blocker); // deterministic even for a privileged test runner
     fixture.append(3U, 0U, "saved");
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
-    fixture.feed(
-        3U,
-        request_frame(
-            MessageKind::ExecGap,
-            Json{{"from_offset", 5U}, {"to_offset", 8U}, {"reason", "sink_outage"}}.dump()
-        )
-    );
+    fixture.feed(3U, request_frame(MessageKind::ExecGap, [&]() {
+                     remote_exec::wire::GapInfo request;
+                     request.from_offset = 5U;
+                     request.to_offset = 8U;
+                     request.reason = remote_exec::wire::GapReason::SinkOutage;
+                     return request;
+                 }()));
     const auto failure = fixture.reply(3U);
     TEST_ASSERT(failure.kind == MessageKind::Error && failure.finish);
     TEST_ASSERT_EQ(
@@ -248,7 +251,7 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     );
     TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (5U));
     test_fs::remove_all(blocker);
-    fixture.open(5U, "persist", true, "resume");
+    fixture.open(5U, "persist", true, remote_exec::wire::TranscriptOpenMode::Resume);
     fixture.append(5U, 0U, "saved");
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
     TEST_ASSERT_EQ(
@@ -256,13 +259,13 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
         ("saved")
     );
     TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (5U));
-    fixture.feed(
-        5U,
-        request_frame(
-            MessageKind::ExecGap,
-            Json{{"from_offset", 8U}, {"to_offset", 10U}, {"reason", "sink_outage"}}.dump()
-        )
-    );
+    fixture.feed(5U, request_frame(MessageKind::ExecGap, [&]() {
+                     remote_exec::wire::GapInfo request;
+                     request.from_offset = 8U;
+                     request.to_offset = 10U;
+                     request.reason = remote_exec::wire::GapReason::SinkOutage;
+                     return request;
+                 }()));
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
     const auto metadata =
         read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.tlv");
@@ -277,10 +280,12 @@ void test_transcript_backpressure_retains_one_bounded_read_and_resumes() {
     on_loop(fixture.loop, [&]() { fixture.blocked = true; });
     std::vector<std::uint8_t> batch;
     for (unsigned n = 0U; n < 3U; ++n) {
-        const auto frame = request_frame(
-            MessageKind::TranscriptRead,
-            Json{{"from_offset", 0U}, {"max_bytes", std::uint64_t(1U) << 40U}}.dump()
-        );
+        const auto frame = request_frame(MessageKind::TranscriptRead, [&]() {
+            remote_exec::wire::TranscriptRead request;
+            request.from_offset = 0U;
+            request.max_bytes = std::uint64_t(1U) << 40U;
+            return request;
+        }());
         batch.insert(batch.end(), frame.begin(), frame.end());
     }
     fixture.feed(3U, batch);
@@ -294,7 +299,7 @@ void test_transcript_backpressure_retains_one_bounded_read_and_resumes() {
         const auto metadata = fixture.reply(3U);
         TEST_ASSERT_EQ((metadata.kind), (MessageKind::TranscriptReadResult));
         TEST_ASSERT_EQ(
-            (test_wire_fixture::json(metadata.kind, metadata.body)["length"].get<std::uint64_t>()),
+            (decode_tlv<remote_exec::wire::TranscriptReadResult>(metadata.body).length),
             (64U * 1024U)
         );
         const auto data = fixture.reply(3U);
@@ -841,11 +846,11 @@ void test_transcript_create_conflict_is_a_stream_error_and_resume_remains_usable
     fixture.open(5U, "collision", false);
     const auto rejected = fixture.reply(5U);
     TEST_ASSERT_EQ((rejected.kind), (MessageKind::Error));
-    const auto error = test_wire_fixture::json(rejected.kind, rejected.body);
-    TEST_ASSERT(error["code"] == "transcript_exists" && error["kind"] == "conflict");
+    const auto error = decode_tlv<remote_exec::wire::Error>(rejected.body);
+    TEST_ASSERT(error.code == "transcript_exists" && error.kind == "conflict");
     fixture.append(3U, 0U, "kept");
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
-    fixture.open(7U, "collision", true, "resume");
+    fixture.open(7U, "collision", true, remote_exec::wire::TranscriptOpenMode::Resume);
 }
 
 void test_transcript_open_sink_continues_after_retention_and_reports_retained_base() {
@@ -861,37 +866,33 @@ void test_transcript_open_sink_continues_after_retention_and_reports_retained_ba
     fixture.append(3U, 4U, "next");
     const auto ack = fixture.reply(3U);
     TEST_ASSERT_EQ((ack.kind), (MessageKind::TranscriptAck));
-    const auto value = test_wire_fixture::json(ack.kind, ack.body);
-    TEST_ASSERT(value["through_offset"] == 8U && value["earliest_offset"] == 4U);
+    const auto value = decode_tlv<remote_exec::wire::TranscriptAck>(ack.body);
+    TEST_ASSERT(value.through_offset == 8U && value.earliest_offset == 4U);
     TEST_ASSERT_EQ((read_text_file(owner / "retained.log")), ("next"));
-    fixture.feed(
-        3U,
-        request_frame(
-            MessageKind::TranscriptRead,
-            Json{{"from_offset", 0U}, {"max_bytes", 64U}}.dump()
-        )
-    );
+    fixture.feed(3U, request_frame(MessageKind::TranscriptRead, [&]() {
+                     remote_exec::wire::TranscriptRead request;
+                     request.from_offset = 0U;
+                     request.max_bytes = 64U;
+                     return request;
+                 }()));
     const auto read = fixture.reply(3U);
     TEST_ASSERT_EQ((read.kind), (MessageKind::TranscriptReadResult));
-    const auto range = test_wire_fixture::json(read.kind, read.body);
-    TEST_ASSERT(range["earliest_offset"] == 4U && range["from_offset"] == 4U);
+    const auto range = decode_tlv<remote_exec::wire::TranscriptReadResult>(read.body);
+    TEST_ASSERT(range.earliest_offset == 4U && range.from_offset == 4U);
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::RawData));
-    fixture.feed(
-        3U,
-        request_frame(
-            MessageKind::TranscriptSeal,
-            remote_exec::wire::encode(test_exec::seal(8U)).dump()
-        )
-    );
+    fixture.feed(3U, request_frame(MessageKind::TranscriptSeal, test_exec::seal(8U)));
     const auto sealed = fixture.reply(3U);
     TEST_ASSERT_EQ((sealed.kind), (MessageKind::TranscriptSealed));
-    TEST_ASSERT_EQ((test_wire_fixture::json(sealed.kind, sealed.body)["earliest_offset"]), (4U));
+    TEST_ASSERT_EQ(
+        (decode_tlv<remote_exec::wire::TranscriptSealed>(sealed.body).earliest_offset),
+        (4U)
+    );
 
-    fixture.open(7U, "unavailable", false, "resume");
+    fixture.open(7U, "unavailable", false, remote_exec::wire::TranscriptOpenMode::Resume);
     const auto missing = fixture.reply(7U);
     TEST_ASSERT_EQ((missing.kind), (MessageKind::Error));
     TEST_ASSERT_EQ(
-        (test_wire_fixture::json(missing.kind, missing.body)["code"]),
+        (decode_tlv<remote_exec::wire::Error>(missing.body).code),
         ("transcript_not_found")
     );
     TEST_ASSERT(!test_fs::exists(owner / "unavailable.log"));
@@ -910,33 +911,27 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
     std::string failure;
     TEST_ASSERT(fixture.store->maintain(&failure));
     TEST_ASSERT(!test_fs::exists(owner / "expired-read.log"));
-    fixture.feed(
-        3U,
-        request_frame(
-            MessageKind::TranscriptRead,
-            Json{{"from_offset", 0U}, {"max_bytes", 64U}}.dump()
-        )
-    );
+    fixture.feed(3U, request_frame(MessageKind::TranscriptRead, [&]() {
+                     remote_exec::wire::TranscriptRead request;
+                     request.from_offset = 0U;
+                     request.max_bytes = 64U;
+                     return request;
+                 }()));
     const auto missing = fixture.reply(3U);
     TEST_ASSERT_EQ((missing.kind), (MessageKind::Error));
-    const auto missing_error = test_wire_fixture::json(missing.kind, missing.body);
-    TEST_ASSERT(
-        missing_error["code"] == "transcript_not_found" && missing_error["kind"] == "not_found"
-    );
+    const auto missing_error = decode_tlv<remote_exec::wire::Error>(missing.body);
+    TEST_ASSERT(missing_error.code == "transcript_not_found" && missing_error.kind == "not_found");
     TEST_ASSERT(!test_fs::exists(owner / "expired-read.log"));
 
     // Finishing a known source is a continuation even if no append follows
     // expiry. Its terminal is retained at the known nonzero capture cursor.
-    fixture.feed(
-        5U,
-        request_frame(
-            MessageKind::TranscriptSeal,
-            remote_exec::wire::encode(test_exec::seal(4U)).dump()
-        )
-    );
+    fixture.feed(5U, request_frame(MessageKind::TranscriptSeal, test_exec::seal(4U)));
     const auto sealed = fixture.reply(5U);
     TEST_ASSERT_EQ((sealed.kind), (MessageKind::TranscriptSealed));
-    TEST_ASSERT_EQ((test_wire_fixture::json(sealed.kind, sealed.body)["earliest_offset"]), (4U));
+    TEST_ASSERT_EQ(
+        (decode_tlv<remote_exec::wire::TranscriptSealed>(sealed.body).earliest_offset),
+        (4U)
+    );
     TEST_ASSERT(read_text_file(owner / "expired-seal.log").empty());
 
     // Both physical half-pairs remain corruption, including an unknown name
@@ -947,11 +942,16 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
              {7U, "payload-only"},
              {9U, "metadata-only"}
          }) {
-        fixture.open(request.first, request.second, false, "resume");
+        fixture.open(
+            request.first,
+            request.second,
+            false,
+            remote_exec::wire::TranscriptOpenMode::Resume
+        );
         const auto damaged = fixture.reply(request.first);
         TEST_ASSERT_EQ((damaged.kind), (MessageKind::Error));
         TEST_ASSERT_EQ(
-            (test_wire_fixture::json(damaged.kind, damaged.body)["code"]),
+            (decode_tlv<remote_exec::wire::Error>(damaged.body).code),
             ("internal_error")
         );
     }

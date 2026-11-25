@@ -73,9 +73,9 @@ inline void test_exec_native_lifecycle_over_mux() {
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), queued.back(), &kind, &body));
             TEST_ASSERT_EQ((kind), (MessageKind::Error));
-            const auto error = test_wire_fixture::json(kind, body);
-            TEST_ASSERT_EQ((error.at("code")), ("busy"));
-            TEST_ASSERT_EQ((error.at("retryable")), (true));
+            const auto error = decode_tlv<remote_exec::wire::Error>(body);
+            TEST_ASSERT_EQ((error.code), ("busy"));
+            TEST_ASSERT_EQ((error.retryable), (true));
             queued.pop_back();
             for (const auto stream : queued)
                 TEST_ASSERT(client.reset_stream(stream));
@@ -87,7 +87,8 @@ inline void test_exec_native_lifecycle_over_mux() {
 
         // Interrupt Start before Takeover at every relevant frame boundary.
         // The next start must regain the sole physical source slot.
-        const auto takeover = request_frame(MessageKind::ExecTakeover, "{}");
+        const auto takeover =
+            request_frame(MessageKind::ExecTakeover, remote_exec::wire::ExecTakeover{});
         const std::size_t cuts[] = {0U, 1U, takeover.size() / 2U, takeover.size() - 1U};
         for (const auto cut : cuts) {
             remote_exec::wire::ExecStartRequest start;
@@ -95,12 +96,12 @@ inline void test_exec_native_lifecycle_over_mux() {
             start.tty = false;
             std::uint32_t stream;
             TEST_ASSERT(client.open_stream(&stream));
-            send_fixture(
+            send_tlv(
                 client,
                 peer.get(),
                 stream,
                 MessageKind::ExecOpen,
-                remote_exec::wire::encode(remote_exec::wire::ExecOpen::start(start)).dump()
+                remote_exec::wire::ExecOpen::start(start)
             );
             MessageKind kind;
             std::vector<std::uint8_t> body;

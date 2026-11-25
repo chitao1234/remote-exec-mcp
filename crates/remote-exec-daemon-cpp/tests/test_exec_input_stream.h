@@ -39,7 +39,7 @@ inline void test_finite_exec_input_over_mux() {
         Connection client(Mode::Client);
         UniqueSocket peer(connect_mux_service(service, loop, 1U, "finite-owner", client));
         const auto write_data = [&](std::uint32_t stream, const std::string& data) {
-            send_fixture(client, peer.get(), stream, MessageKind::RawData, data);
+            send_tlv(client, peer.get(), stream, MessageKind::RawData, data);
         };
         const auto begin = [&](const std::string& id, std::uint64_t length) {
             std::uint32_t stream;
@@ -60,20 +60,24 @@ inline void test_finite_exec_input_over_mux() {
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), stream, &kind, &body));
             if (kind != expected) {
-                TEST_FAIL_MESSAGE(
+                std::string diagnostic =
                     "finite exec input stream " + std::to_string(stream) + " expected "
                     + remote_exec::contract::message_kind_name(expected) + ", received "
                     + remote_exec::contract::message_kind_name(kind)
-                    + "; body=" + test_wire_fixture::json(kind, body).dump()
-                );
+                    + "; body=" + std::to_string(body.size()) + " bytes";
+                if (kind == MessageKind::Error) {
+                    const auto error = decode_tlv<remote_exec::wire::Error>(body);
+                    diagnostic += "; " + error.code + ": " + error.message;
+                }
+                TEST_FAIL_MESSAGE(diagnostic);
             }
             return body;
         };
         const auto rejected_interrupt = [&](std::uint32_t stream) {
             const auto error =
-                test_wire_fixture::json(MessageKind::Error, response(stream, MessageKind::Error));
-            TEST_ASSERT_EQ((error.at("code")), ("invalid_non_pty_input"));
-            TEST_ASSERT_EQ((error.at("message")), (""));
+                decode_tlv<remote_exec::wire::Error>(response(stream, MessageKind::Error));
+            TEST_ASSERT_EQ((error.code), ("invalid_non_pty_input"));
+            TEST_ASSERT_EQ((error.message), (""));
         };
         remote_exec::wire::ExecStartRequest start;
         start = test_commands::delay_request(30000UL);
@@ -108,31 +112,25 @@ inline void test_finite_exec_input_over_mux() {
         TEST_ASSERT(client.write_stream(truncated, raw_header.data(), 1U));
         finish(truncated);
         const auto truncated_error =
-            test_wire_fixture::json(MessageKind::Error, response(truncated, MessageKind::Error));
+            decode_tlv<remote_exec::wire::Error>(response(truncated, MessageKind::Error));
         TEST_ASSERT_EQ(
-            (truncated_error.at("details").value("reason", std::string("MISSING"))),
+            (extension_string(truncated_error.details, "reason")),
             ("invalid_stdin_stream")
         );
         const auto short_body = begin(running.daemon_session_id, 6U);
         write_data(short_body, "xxxxx");
         finish(short_body);
         const auto short_error =
-            test_wire_fixture::json(MessageKind::Error, response(short_body, MessageKind::Error));
-        if (!short_error.contains("details") || !short_error.at("details").contains("reason"))
-            TEST_FAIL_MESSAGE("short exec input error: " + short_error.dump());
-        TEST_ASSERT_EQ(
-            (short_error.at("details").value("reason", std::string("MISSING"))),
-            ("stdin_length")
-        );
+            decode_tlv<remote_exec::wire::Error>(response(short_body, MessageKind::Error));
+        TEST_ASSERT(short_error.details.get("reason"));
+        TEST_ASSERT_EQ((extension_string(short_error.details, "reason")), ("stdin_length"));
         const auto oversized_frame = begin(running.daemon_session_id, 0U);
         write_data(oversized_frame, "x");
         finish(oversized_frame);
-        const auto oversized_error = test_wire_fixture::json(
-            MessageKind::Error,
-            response(oversized_frame, MessageKind::Error)
-        );
+        const auto oversized_error =
+            decode_tlv<remote_exec::wire::Error>(response(oversized_frame, MessageKind::Error));
         TEST_ASSERT_EQ(
-            (oversized_error.at("details").value("reason", std::string("MISSING"))),
+            (extension_string(oversized_error.details, "reason")),
             ("stdin_frame_limit")
         );
         const auto unexpected_frame = begin(running.daemon_session_id, 0U);
@@ -140,12 +138,10 @@ inline void test_finite_exec_input_over_mux() {
         unexpected.through_offset = 0U;
         send_tlv(client, peer.get(), unexpected_frame, MessageKind::ExecProgress, unexpected);
         finish(unexpected_frame);
-        const auto unexpected_error = test_wire_fixture::json(
-            MessageKind::Error,
-            response(unexpected_frame, MessageKind::Error)
-        );
+        const auto unexpected_error =
+            decode_tlv<remote_exec::wire::Error>(response(unexpected_frame, MessageKind::Error));
         TEST_ASSERT_EQ(
-            (unexpected_error.at("details").value("reason", std::string("MISSING"))),
+            (extension_string(unexpected_error.details, "reason")),
             ("unexpected_stdin_frame")
         );
         TEST_ASSERT(!exec.find_output(running.daemon_session_id)->terminal());
@@ -283,12 +279,10 @@ inline void test_finite_exec_input_over_mux() {
             finish(input);
             response(input, MessageKind::ExecWriteResponse);
             const auto late_input = begin(completed.daemon_session_id, 1U);
-            const auto late_error = test_wire_fixture::json(
-                MessageKind::Error,
-                response(late_input, MessageKind::Error)
-            );
-            TEST_ASSERT_EQ((late_error.at("code")), ("exec_session_exited"));
-            TEST_ASSERT_EQ((late_error.at("message")), (""));
+            const auto late_error =
+                decode_tlv<remote_exec::wire::Error>(response(late_input, MessageKind::Error));
+            TEST_ASSERT_EQ((late_error.code), ("exec_session_exited"));
+            TEST_ASSERT_EQ((late_error.message), (""));
             const auto captured = collect_exec(client, peer.get(), completed.daemon_session_id);
             TEST_ASSERT_NE((captured.output.find("DONE:done")), (std::string::npos));
             if (!explicit_stop)

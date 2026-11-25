@@ -467,7 +467,7 @@ inline void failed_activation_notification_keeps_the_committed_connection() {
     Connection client(Mode::Client);
     std::uint32_t control;
     TEST_ASSERT(client.open_stream(&control));
-    send_fixture(client, pair[1], control, MessageKind::Hello, hello_body("result-broker"));
+    send_tlv(client, pair[1], control, MessageKind::Hello, hello_body("result-broker"));
     MessageKind kind;
     std::vector<std::uint8_t> welcome;
     TEST_ASSERT(read_one(client, pair[1], control, &kind, &welcome));

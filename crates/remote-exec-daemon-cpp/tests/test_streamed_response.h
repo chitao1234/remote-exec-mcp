@@ -49,7 +49,7 @@ struct ConnectionHarness {
         reset_pending_events();
         std::uint32_t control;
         TEST_ASSERT(client.open_stream(&control));
-        send_fixture(client, peer.get(), control, MessageKind::Hello, hello_body("image-owner"));
+        send_tlv(client, peer.get(), control, MessageKind::Hello, hello_body("image-owner"));
         MessageKind kind;
         std::vector<std::uint8_t> welcome;
         TEST_ASSERT(read_one(client, peer.get(), control, &kind, &welcome));
@@ -121,12 +121,14 @@ inline void test_image_path_errors_over_mux() {
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(harness.client, harness.peer.get(), stream, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        const auto error = test_wire_fixture::json(kind, body);
-        if (error.at("code") != code)
-            TEST_FAIL_MESSAGE("image " + path.filename().string() + ": " + error.dump());
-        TEST_ASSERT(error.at("message") == "");
+        const auto error = decode_tlv<remote_exec::wire::Error>(body);
+        if (error.code != code)
+            TEST_FAIL_MESSAGE(
+                "image " + path.filename().string() + ": " + error.code + ": " + error.message
+            );
+        TEST_ASSERT(error.message == "");
         TEST_ASSERT(
-            error.at("details").at("path").get<std::string>().find(path.filename().string())
+            extension_string(error.details, "path").find(path.filename().string())
             != std::string::npos
         );
     };
@@ -295,11 +297,13 @@ void test_image_response_uses_small_independent_fragments_and_waits_for_drain() 
         };
         fixture.session->on_stream_opened(3U);
     });
-    fixture.feed(
-        3U,
-        MessageKind::ImageReadRequest,
-        Json{{"path", "image.png"}, {"detail", "original"}}
-    );
+    fixture.feed(3U, MessageKind::ImageReadRequest, [&]() {
+        remote_exec::wire::ImageReadRequest request;
+        request.path = "image.png";
+        request.detail.has = true;
+        request.detail.value = "original";
+        return request;
+    }());
     for (;;) {
         TEST_ASSERT_ATOMIC_TRUE((sent), (3000U));
         fixture.drain_work();
@@ -361,7 +365,11 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
         };
         fixture.session->on_stream_opened(3U);
     });
-    fixture.feed(3U, MessageKind::ImageReadRequest, Json{{"path", "image.png"}});
+    fixture.feed(3U, MessageKind::ImageReadRequest, [&]() {
+        remote_exec::wire::ImageReadRequest request;
+        request.path = "image.png";
+        return request;
+    }());
     TEST_ASSERT_ATOMIC_TRUE((sent), (3000U));
     fixture.drain_work();
     test_fs::write_file_bytes(path, "short");
@@ -435,7 +443,11 @@ void test_streamed_image_timeout_is_an_error_and_known_success_survives_backpres
             };
             fixture.session->on_stream_opened(3U);
         });
-        fixture.feed(3U, MessageKind::ImageReadRequest, Json{{"path", "image.png"}});
+        fixture.feed(3U, MessageKind::ImageReadRequest, [&]() {
+            remote_exec::wire::ImageReadRequest request;
+            request.path = "image.png";
+            return request;
+        }());
         if (completed) {
             TEST_ASSERT_ATOMIC_TRUE((elapsed), (3000U));
             on_loop(fixture.loop, [&]() {

@@ -29,13 +29,11 @@ void test_activation_notification_requires_the_committed_activated_reply() {
         session->on_stream_opened(1U);
         session->on_stream_data(1U, request_frame(MessageKind::Hello, hello_body("owner")));
         TEST_ASSERT_EQ((notifications), (0U));
-        session->on_stream_data(
-            1U,
-            request_frame(
-                MessageKind::Activate,
-                Json{{"connection_id", invalid ? "wrong-candidate" : candidate}}.dump()
-            )
-        );
+        session->on_stream_data(1U, request_frame(MessageKind::Activate, [&]() {
+                                    remote_exec::wire::Activate request;
+                                    request.connection_id = invalid ? "wrong-candidate" : candidate;
+                                    return request;
+                                }()));
         TEST_ASSERT_EQ((notifications), (0U));
         accept = true;
         session->on_stream_writable(1U);
@@ -91,10 +89,11 @@ void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
             session = std::make_shared<MuxSession>(options);
             session->on_stream_opened(1U);
             session->on_stream_data(1U, request_frame(MessageKind::Hello, hello_body("owner")));
-            session->on_stream_data(
-                1U,
-                request_frame(MessageKind::Activate, Json{{"connection_id", candidate}}.dump())
-            );
+            session->on_stream_data(1U, request_frame(MessageKind::Activate, [&]() {
+                                        remote_exec::wire::Activate request;
+                                        request.connection_id = candidate;
+                                        return request;
+                                    }()));
             session->on_stream_opened(3U);
             remote_exec::wire::FileWriteStart request;
             request.path = "cancelled";
