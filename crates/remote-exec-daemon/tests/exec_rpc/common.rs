@@ -24,15 +24,9 @@ async fn configured_default_shell_overrides_environment_when_request_omits_shell
     )
     .await;
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &test_exec_start_request(
-                None,
-                case.command,
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-                Some(false),
-            ),
+        .exec_start_and_collect(
+            &test_exec_start_request(None, case.command, false, Some(false)),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
     assert_eq!(response.exit_code, Some(0), "{response:#?}");
@@ -57,20 +51,14 @@ async fn exec_policy_is_advertised_without_delaying_control_acknowledgements() {
 
     tokio::time::timeout(Duration::from_secs(10), async {
         let ack: remote_exec_proto::rpc::ExecControlResponse = fixture
-            .rpc("/v1/exec/start", &platform::long_running_command())
-            .await;
+            .exec_start(&platform::long_running_command()).await.unwrap();
         assert!(!ack.daemon_session_id.is_empty());
         let write: remote_exec_proto::rpc::ExecControlResponse = fixture
-            .rpc(
-                "/v1/exec/write",
-                &ExecWriteRequest {
+            .exec_write(&ExecWriteRequest {
                     daemon_session_id: ack.daemon_session_id.clone(),
                     chars: String::new(),
-                    collect_wait_ms: None,
                     pty_size: None,
-                },
-            )
-            .await;
+                }).await.unwrap();
         assert_eq!(write.daemon_session_id, ack.daemon_session_id);
     })
     .await

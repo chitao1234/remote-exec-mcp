@@ -6,7 +6,7 @@ use std::path::Path;
 
 use image::{GenericImageView, ImageFormat};
 use remote_exec_proto::generated::contract::MessageKind;
-use remote_exec_proto::rpc::{ImageReadRequest, ImageReadResponse};
+use remote_exec_proto::rpc::ImageReadRequest;
 use remote_exec_test_support::images::{blank_png, large_png, png_at_file_size};
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
@@ -37,15 +37,13 @@ async fn assert_passthrough(
     let original = tokio::fs::read(&path).await.unwrap();
 
     let response = fixture
-        .rpc::<ImageReadRequest, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: format!("{prefix}.{extension}"),
-                workdir: Some(".".to_string()),
-                detail: None,
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: format!("{prefix}.{extension}"),
+            workdir: Some(".".to_string()),
+            detail: None,
+        })
+        .await
+        .unwrap();
 
     let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, expected_mime);
@@ -61,15 +59,13 @@ async fn image_read_preserves_large_passthrough_bytes_by_default() {
     let original = tokio::fs::read(&path).await.unwrap();
 
     let response = fixture
-        .rpc::<ImageReadRequest, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: "tall.webp".to_string(),
-                workdir: Some(".".to_string()),
-                detail: None,
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: "tall.webp".to_string(),
+            workdir: Some(".".to_string()),
+            detail: None,
+        })
+        .await
+        .unwrap();
 
     let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/webp");
@@ -89,8 +85,7 @@ async fn image_read_round_trips_real_large_png_and_exact_image_byte_limit() {
             .await
             .unwrap();
         let mut stream = mux
-            .write_request(
-                MessageKind::ImageReadRequest,
+            .write_request::<remote_exec_proto::generated::messages::message::ImageReadRequest>(
                 &ImageReadRequest {
                     path: "large.png".into(),
                     workdir: None,
@@ -122,8 +117,7 @@ async fn prepared_image_survives_backpressure_beyond_the_operation_deadline() {
         .unwrap();
     let mux = fixture.connect_mux().await;
     let mut stream = mux
-        .write_request(
-            MessageKind::ImageReadRequest,
+        .write_request::<remote_exec_proto::generated::messages::message::ImageReadRequest>(
             &ImageReadRequest {
                 path: "slow.png".into(),
                 workdir: None,
@@ -157,29 +151,26 @@ async fn image_read_rejects_one_byte_above_image_limit_and_stays_usable() {
         .set_len(20 * 1024 * 1024 + 1)
         .await
         .unwrap();
-    let error = fixture
-        .rpc_error(
-            "/v1/image/read",
-            &ImageReadRequest {
+    let error = crate::support::rpc_codec::remote_error(
+        fixture
+            .image_read(&ImageReadRequest {
                 path: "oversized.png".into(),
                 workdir: None,
                 detail: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(error.wire_code(), "image_limit_exceeded");
     assert_eq!(error.details.to_json()["limit_bytes"], 20 * 1024 * 1024);
     tokio::fs::write(&path, blank_png(2, 2)).await.unwrap();
     let response = fixture
-        .rpc::<_, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: "oversized.png".into(),
-                workdir: None,
-                detail: None,
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: "oversized.png".into(),
+            workdir: None,
+            detail: None,
+        })
+        .await
+        .unwrap();
     assert_eq!(response.mime_type, "image/png");
 }
 
@@ -192,16 +183,15 @@ async fn small_encoded_images_still_enforce_dimension_and_total_pixel_limits() {
         tokio::fs::write(fixture.workdir.join("dimensions.png"), original)
             .await
             .unwrap();
-        let error = fixture
-            .rpc_error(
-                "/v1/image/read",
-                &ImageReadRequest {
+        let error = crate::support::rpc_codec::remote_error(
+            fixture
+                .image_read(&ImageReadRequest {
                     path: "dimensions.png".into(),
                     workdir: None,
                     detail: Some("original".into()),
-                },
-            )
-            .await;
+                })
+                .await,
+        );
         assert_eq!(error.wire_code(), "image_limit_exceeded");
     }
 }
@@ -219,16 +209,15 @@ async fn image_conversion_has_a_separate_source_byte_budget() {
         .set_len(16 * 1024 * 1024 + 1)
         .await
         .unwrap();
-    let error = fixture
-        .rpc_error(
-            "/v1/image/read",
-            &ImageReadRequest {
+    let error = crate::support::rpc_codec::remote_error(
+        fixture
+            .image_read(&ImageReadRequest {
                 path: "oversized.bmp".into(),
                 workdir: None,
                 detail: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(error.wire_code(), "image_limit_exceeded");
     assert_eq!(error.details.to_json()["limit_bytes"], 16 * 1024 * 1024);
 }
@@ -264,16 +253,15 @@ async fn image_conversion_reports_a_png_that_exceeds_the_output_budget() {
     tokio::fs::write(fixture.workdir.join("indexed.tga"), tga)
         .await
         .unwrap();
-    let error = fixture
-        .rpc_error(
-            "/v1/image/read",
-            &ImageReadRequest {
+    let error = crate::support::rpc_codec::remote_error(
+        fixture
+            .image_read(&ImageReadRequest {
                 path: "indexed.tga".into(),
                 workdir: None,
                 detail: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(error.wire_code(), "image_limit_exceeded");
     assert_eq!(error.details.to_json()["phase"], "encode");
     assert_eq!(error.details.to_json()["limit_bytes"], 20 * 1024 * 1024);
@@ -294,15 +282,13 @@ async fn image_read_preserves_original_detail_for_passthrough_formats() {
     let original = tokio::fs::read(&path).await.unwrap();
 
     let response = fixture
-        .rpc::<ImageReadRequest, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: "original.webp".to_string(),
-                workdir: Some(".".to_string()),
-                detail: Some("original".to_string()),
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: "original.webp".to_string(),
+            workdir: Some(".".to_string()),
+            detail: Some("original".to_string()),
+        })
+        .await
+        .unwrap();
 
     let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/webp");
@@ -328,15 +314,13 @@ async fn image_read_reencodes_gif_in_default_mode() {
     let original = tokio::fs::read(&path).await.unwrap();
 
     let response = fixture
-        .rpc::<ImageReadRequest, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: "anim.gif".to_string(),
-                workdir: Some(".".to_string()),
-                detail: None,
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: "anim.gif".to_string(),
+            workdir: Some(".".to_string()),
+            detail: None,
+        })
+        .await
+        .unwrap();
 
     let (mime, bytes) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/png");
@@ -351,15 +335,13 @@ async fn image_read_transcodes_ppm_to_png() {
     tokio::fs::write(&path, original).await.unwrap();
 
     let response = fixture
-        .rpc::<ImageReadRequest, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: "chart.ppm".to_string(),
-                workdir: Some(".".to_string()),
-                detail: None,
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: "chart.ppm".to_string(),
+            workdir: Some(".".to_string()),
+            detail: None,
+        })
+        .await
+        .unwrap();
 
     let (mime, bytes) = (response.mime_type, response.bytes.0);
     let image = image::load_from_memory(&bytes).unwrap();
@@ -381,15 +363,13 @@ async fn image_read_transcodes_additional_non_native_formats_to_png() {
         let original = tokio::fs::read(&path).await.unwrap();
 
         let response = fixture
-            .rpc::<ImageReadRequest, ImageReadResponse>(
-                "/v1/image/read",
-                &ImageReadRequest {
-                    path: format!("chart.{extension}"),
-                    workdir: Some(".".to_string()),
-                    detail: None,
-                },
-            )
-            .await;
+            .image_read(&ImageReadRequest {
+                path: format!("chart.{extension}"),
+                workdir: Some(".".to_string()),
+                detail: None,
+            })
+            .await
+            .unwrap();
 
         let (mime, bytes) = (response.mime_type, response.bytes.0);
         let image = image::load_from_memory(&bytes).unwrap();
@@ -403,16 +383,15 @@ async fn image_read_transcodes_additional_non_native_formats_to_png() {
 async fn image_read_reports_missing_file_with_path_context() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
-    let err = fixture
-        .rpc_error(
-            "/v1/image/read",
-            &ImageReadRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .image_read(&ImageReadRequest {
                 path: "missing.png".to_string(),
                 workdir: Some(".".to_string()),
                 detail: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "image_missing");
     assert!(
@@ -432,15 +411,13 @@ async fn image_read_accepts_msys_style_absolute_paths_on_windows() {
     let original = tokio::fs::read(&path).await.unwrap();
 
     let response = fixture
-        .rpc::<ImageReadRequest, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: support::msys_style_path(&path),
-                workdir: None,
-                detail: None,
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: support::msys_style_path(&path),
+            workdir: None,
+            detail: None,
+        })
+        .await
+        .unwrap();
 
     let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/png");
@@ -470,15 +447,13 @@ async fn image_read_accepts_windows_posix_root_paths_on_windows() {
     let original = tokio::fs::read(&path).await.unwrap();
 
     let response = fixture
-        .rpc::<ImageReadRequest, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: "/assets/synthetic-root.png".to_string(),
-                workdir: None,
-                detail: None,
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: "/assets/synthetic-root.png".to_string(),
+            workdir: None,
+            detail: None,
+        })
+        .await
+        .unwrap();
 
     let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/png");
@@ -491,16 +466,15 @@ async fn image_read_rejects_directory_paths_with_path_context() {
     let dir = fixture.workdir.join("nested");
     tokio::fs::create_dir_all(&dir).await.unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/image/read",
-            &ImageReadRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .image_read(&ImageReadRequest {
                 path: "nested".to_string(),
                 workdir: Some(".".to_string()),
                 detail: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "image_not_file");
     assert_eq!(
@@ -515,16 +489,15 @@ async fn image_read_wraps_invalid_image_failures_with_path_context() {
     let path = fixture.workdir.join("broken.png");
     write_invalid_bytes(&path).await;
 
-    let err = fixture
-        .rpc_error(
-            "/v1/image/read",
-            &ImageReadRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .image_read(&ImageReadRequest {
                 path: "broken.png".to_string(),
                 workdir: Some(".".to_string()),
                 detail: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "image_decode_failed");
     assert!(
@@ -542,15 +515,13 @@ async fn image_read_accepts_detail_as_a_noop() {
     write_png(&path, 32, 32).await;
 
     let response = fixture
-        .rpc::<ImageReadRequest, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: "small.png".to_string(),
-                workdir: Some(".".to_string()),
-                detail: Some("low".to_string()),
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: "small.png".to_string(),
+            workdir: Some(".".to_string()),
+            detail: Some("low".to_string()),
+        })
+        .await
+        .unwrap();
 
     let (mime, returned) = (response.mime_type, response.bytes.0);
     assert_eq!(mime, "image/png");
@@ -581,15 +552,13 @@ allow = {allow}
     write_png(&visible.join("ok.png"), 16, 16).await;
 
     let response = fixture
-        .rpc::<ImageReadRequest, ImageReadResponse>(
-            "/v1/image/read",
-            &ImageReadRequest {
-                path: "../visible/ok.png".to_string(),
-                workdir: Some("hidden".to_string()),
-                detail: None,
-            },
-        )
-        .await;
+        .image_read(&ImageReadRequest {
+            path: "../visible/ok.png".to_string(),
+            workdir: Some("hidden".to_string()),
+            detail: None,
+        })
+        .await
+        .unwrap();
 
     assert_eq!(response.mime_type, "image/png");
     assert!(!response.bytes.0.is_empty());
@@ -615,16 +584,15 @@ allow = {allow}
     tokio::fs::create_dir_all(&hidden).await.unwrap();
     write_png(&hidden.join("blocked.png"), 16, 16).await;
 
-    let err = fixture
-        .rpc_error(
-            "/v1/image/read",
-            &ImageReadRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .image_read(&ImageReadRequest {
                 path: "hidden/blocked.png".to_string(),
                 workdir: None,
                 detail: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "sandbox_denied");
     assert!(err.message.is_empty());
@@ -647,16 +615,15 @@ async fn image_read_reports_permission_denied_as_internal_error() {
     blocked_perms.set_mode(0o000);
     std::fs::set_permissions(&hidden, blocked_perms).unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/image/read",
-            &ImageReadRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .image_read(&ImageReadRequest {
                 path: "hidden/blocked.png".to_string(),
                 workdir: None,
                 detail: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     let mut restored_perms = std::fs::metadata(&hidden).unwrap().permissions();
     restored_perms.set_mode(original_mode);

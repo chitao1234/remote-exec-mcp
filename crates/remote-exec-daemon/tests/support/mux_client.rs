@@ -2,16 +2,15 @@
 
 #![allow(dead_code, reason = "Shared across daemon integration test crates")]
 
-use remote_exec_test_support::wire_fixture::write_json;
 use std::net::SocketAddr;
 
 use remote_exec_mux::{
-    BoxedIo, BoxedIoStream, MuxHandle, MuxStream, read_frame, read_welcome, start_client,
-    write_frame, write_hello,
+    BoxedIo, BoxedIoStream, MuxHandle, MuxStream, read_welcome, start_client, write_frame,
+    write_hello,
 };
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, MessageKind};
+use remote_exec_proto::generated::messages::TlvMessage;
 use remote_exec_proto::wire_contract::Hello;
-use serde::Serialize;
 use tokio::net::TcpStream;
 use yamux::Config;
 
@@ -72,33 +71,66 @@ impl TestMux {
         Ok(())
     }
 
-    pub async fn send_control<T: Serialize>(&mut self, kind: MessageKind, value: &T) {
+    pub async fn send_control<M: TlvMessage>(&mut self, value: &M::Payload) {
         if matches!(
-            kind,
+            M::KIND,
             MessageKind::ForwardRegister | MessageKind::ForwardRemove
         ) {
-            self.control = self.client.open_stream().await.unwrap();
+            self.control = self.open_stream().await.unwrap();
         }
-        write_json(&mut self.control, kind, value).await.unwrap();
+        remote_exec_mux::write_message::<M>(&mut self.control, value)
+            .await
+            .unwrap();
     }
 
-    pub async fn read_control<T: remote_exec_proto::id_tlv::value::Value>(
-        &mut self,
-        expected: MessageKind,
-    ) -> T {
-        let (kind, body) = read_frame(&mut self.control).await.unwrap();
-        assert_eq!(kind, expected);
-        remote_exec_test_support::wire_fixture::decode(&body).unwrap()
-    }
-
-    pub async fn write_request<T: Serialize>(&self, kind: MessageKind, value: &T) -> MuxStream {
-        let mut stream = self
-            .client
-            .open_stream()
+    pub async fn read_control<M: TlvMessage>(&mut self) -> M::Payload {
+        super::rpc_codec::read_reply::<M>(&mut self.control)
             .await
             .unwrap()
-            .with_protocol_minor(self.welcome.protocol_minor);
-        write_json(&mut stream, kind, value).await.unwrap();
+    }
+
+    pub async fn open_stream(&self) -> Result<MuxStream, remote_exec_mux::MuxError> {
+        Ok(self
+            .client
+            .open_stream()
+            .await?
+            .with_protocol_minor(self.welcome.protocol_minor))
+    }
+
+    pub async fn try_write_request<M: TlvMessage>(
+        &self,
+        value: &M::Payload,
+    ) -> Result<MuxStream, remote_exec_mux::RpcError> {
+        let mut stream = self.open_stream().await?;
+        remote_exec_mux::write_message::<M>(&mut stream, value).await?;
+        Ok(stream)
+    }
+
+    pub async fn write_request<M: TlvMessage>(&self, value: &M::Payload) -> MuxStream {
+        self.try_write_request::<M>(value).await.unwrap()
+    }
+
+    /// Send a complete input before handing its stream back to a staged test.
+    /// Ordinary operations use the concurrent exchange through DaemonFixture.
+    pub async fn exec_write(
+        &self,
+        request: &remote_exec_proto::rpc::ExecWriteRequest,
+    ) -> MuxStream {
+        let mut stream = self.open_stream().await.unwrap();
+        remote_exec_mux::exec::send_exec_write(&mut stream, request)
+            .await
+            .unwrap();
+        stream
+    }
+
+    pub async fn file_write(
+        &self,
+        request: &remote_exec_proto::rpc::FileWriteRequest,
+    ) -> MuxStream {
+        let mut stream = self.open_stream().await.unwrap();
+        remote_exec_mux::file::send_file_write(&mut stream, request)
+            .await
+            .unwrap();
         stream
     }
 
@@ -115,18 +147,14 @@ impl TestMux {
 }
 
 /// Encode a frame for deliberate byte fragmentation and truncation tests.
-pub fn frame_bytes<T: Serialize>(kind: MessageKind, value: &T) -> Vec<u8> {
-    remote_exec_proto::envelope::encode_frame(kind, &super::rpc_codec::encode_request(kind, value))
-        .unwrap()
+pub fn frame_bytes<M: TlvMessage>(value: &M::Payload, minor: u16) -> Vec<u8> {
+    let message = remote_exec_proto::message_codec::encode::<M>(value, minor).unwrap();
+    remote_exec_proto::envelope::encode_frame(M::KIND, message.body()).unwrap()
 }
 
 /// Send each byte independently without inventing a second protocol decoder.
-pub async fn write_fragmented_frame<T: Serialize>(
-    stream: &mut MuxStream,
-    kind: MessageKind,
-    value: &T,
-) {
-    write_fragmented_bytes(stream, &frame_bytes(kind, value)).await;
+pub async fn write_fragmented_frame<M: TlvMessage>(stream: &mut MuxStream, value: &M::Payload) {
+    write_fragmented_bytes(stream, &frame_bytes::<M>(value, stream.protocol_minor())).await;
 }
 
 pub async fn write_fragmented_bytes(stream: &mut MuxStream, frame: &[u8]) {

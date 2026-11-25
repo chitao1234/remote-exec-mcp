@@ -1,9 +1,11 @@
+use remote_exec_mux::write_message;
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_test_support::wire;
 use std::time::Duration;
 
 use remote_exec_mux::{read_frame, write_frame};
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::wire_contract::*;
-use remote_exec_test_support::wire_fixture::write_json;
 
 mod support;
 
@@ -18,8 +20,7 @@ async fn open_sink(
     let mut stream = open_sink_stream(mux, session_id, mode, 0).await;
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::TranscriptOpenResult);
-    let result: TranscriptOpenResult =
-        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let result: TranscriptOpenResult = wire::decode(&body, stream.protocol_minor()).unwrap();
     (stream, result)
 }
 
@@ -29,10 +30,9 @@ async fn open_sink_stream(
     mode: TranscriptOpenMode,
     from_offset: u64,
 ) -> remote_exec_mux::MuxStream {
-    let mut stream = mux.client.open_stream().await.unwrap();
-    write_json(
+    let mut stream = mux.open_stream().await.unwrap();
+    write_message::<msg::TranscriptOpen>(
         &mut stream,
-        MessageKind::TranscriptOpen,
         &TranscriptOpen {
             public_session_id: session_id.to_string(),
             mode,
@@ -45,9 +45,8 @@ async fn open_sink_stream(
 }
 
 async fn append(stream: &mut remote_exec_mux::MuxStream, from_offset: u64, bytes: &[u8]) -> u64 {
-    write_json(
+    write_message::<msg::TranscriptAppendHeader>(
         stream,
-        MessageKind::TranscriptAppendHeader,
         &TranscriptAppendHeader {
             from_offset,
             length: bytes.len() as u64,
@@ -62,11 +61,11 @@ async fn append(stream: &mut remote_exec_mux::MuxStream, from_offset: u64, bytes
     if kind == MessageKind::Error {
         panic!(
             "transcript append failed: {:?}",
-            remote_exec_test_support::wire_fixture::decode::<Error>(&body).unwrap()
+            wire::decode::<Error>(&body, stream.protocol_minor()).unwrap()
         );
     }
     assert_eq!(kind, MessageKind::TranscriptAck);
-    let ack: TranscriptAck = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let ack: TranscriptAck = wire::decode(&body, stream.protocol_minor()).unwrap();
     ack.through_offset
 }
 
@@ -82,7 +81,7 @@ async fn absent_archive_requires_explicit_continuation_at_the_known_offset() {
                 open_sink_stream(&mux, "missing", TranscriptOpenMode::Resume, 300).await;
             let (kind, body) = read_frame(&mut missing).await.unwrap();
             assert_eq!(kind, MessageKind::Error);
-            let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            let error: Error = wire::decode(&body, missing.protocol_minor()).unwrap();
             assert_eq!(error.code, "transcript_not_found");
 
             let mut continued =
@@ -90,7 +89,7 @@ async fn absent_archive_requires_explicit_continuation_at_the_known_offset() {
             let (kind, body) = read_frame(&mut continued).await.unwrap();
             assert_eq!(kind, MessageKind::TranscriptOpenResult);
             let opened: TranscriptOpenResult =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                wire::decode(&body, continued.protocol_minor()).unwrap();
             assert_eq!(
                 (
                     opened.earliest_offset,
@@ -119,7 +118,7 @@ async fn absent_archive_requires_explicit_continuation_at_the_known_offset() {
             let (kind, body) = read_frame(&mut resumed).await.unwrap();
             assert_eq!(kind, MessageKind::TranscriptOpenResult);
             let opened: TranscriptOpenResult =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                wire::decode(&body, resumed.protocol_minor()).unwrap();
             assert_eq!((opened.earliest_offset, opened.received_offset), (300, 305));
             mux.assert_alive().await;
         },
@@ -144,7 +143,7 @@ async fn new_transcript_rejects_existing_names_without_changing_the_archive() {
                 let (kind, body) = read_frame(&mut original).await.unwrap();
                 assert_eq!(kind, MessageKind::TranscriptOpenResult);
                 let opened: TranscriptOpenResult =
-                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                    wire::decode(&body, original.protocol_minor()).unwrap();
                 let path = std::path::Path::new(&opened.path);
                 assert_eq!(
                     path.file_name().unwrap(),
@@ -162,7 +161,7 @@ async fn new_transcript_rejects_existing_names_without_changing_the_archive() {
                     open_sink_stream(&mux, session_id, TranscriptOpenMode::CreateNew, 0).await;
                 let (kind, body) = read_frame(&mut collision).await.unwrap();
                 assert_eq!(kind, MessageKind::Error);
-                let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                let error: Error = wire::decode(&body, collision.protocol_minor()).unwrap();
                 assert_eq!(error.code, "transcript_exists");
                 assert!(!error.retryable);
                 assert_eq!(std::fs::read(&opened.path).unwrap(), payload);
@@ -202,9 +201,8 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
             assert_eq!(append(&mut stream, 0, b"hello").await, 5);
             assert_eq!(append(&mut stream, 5, b" world").await, 11);
 
-            write_json(
+            write_message::<msg::TranscriptRead>(
                 &mut stream,
-                MessageKind::TranscriptRead,
                 &TranscriptRead {
                     from_offset: 0,
                     max_bytes: 64,
@@ -214,8 +212,7 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
             .unwrap();
             let (kind, body) = read_frame(&mut stream).await.unwrap();
             assert_eq!(kind, MessageKind::TranscriptReadResult);
-            let read: TranscriptReadResult =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            let read: TranscriptReadResult = wire::decode(&body, stream.protocol_minor()).unwrap();
             assert_eq!(read.from_offset, 0);
             assert_eq!(read.file_offset, 0);
             assert_eq!(read.length, 11);
@@ -224,9 +221,8 @@ async fn transcript_sink_appends_reads_and_closes_idempotently() {
             assert_eq!(kind, MessageKind::RawData);
             assert_eq!(payload, b"hello world");
 
-            write_json(
+            write_message::<msg::TranscriptSeal>(
                 &mut stream,
-                MessageKind::TranscriptSeal,
                 &TranscriptSeal {
                     completion: BrokerCompletion::Captured(SourceTerminal {
                         final_offset: 11,
@@ -266,9 +262,8 @@ async fn read_sink(
     stream: &mut remote_exec_mux::MuxStream,
     from_offset: u64,
 ) -> (TranscriptReadResult, Vec<u8>) {
-    write_json(
+    write_message::<msg::TranscriptRead>(
         stream,
-        MessageKind::TranscriptRead,
         &TranscriptRead {
             from_offset,
             max_bytes: 1024,
@@ -278,7 +273,7 @@ async fn read_sink(
     .unwrap();
     let (kind, body) = read_frame(stream).await.unwrap();
     assert_eq!(kind, MessageKind::TranscriptReadResult);
-    let read: TranscriptReadResult = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let read: TranscriptReadResult = wire::decode(&body, stream.protocol_minor()).unwrap();
     let (kind, bytes) = read_frame(stream).await.unwrap();
     assert_eq!(kind, MessageKind::RawData);
     assert_eq!(read.length, bytes.len() as u64);
@@ -465,9 +460,8 @@ async fn transcript_payload_must_be_complete_before_acknowledgement() {
                 let session_id = format!("fragmented-{cut}");
                 let (mut stream, _) =
                     open_sink(&mux, &session_id, TranscriptOpenMode::CreateNew).await;
-                support::mux_client::write_fragmented_frame(
+                support::mux_client::write_fragmented_frame::<msg::TranscriptAppendHeader>(
                     &mut stream,
-                    MessageKind::TranscriptAppendHeader,
                     &TranscriptAppendHeader {
                         from_offset: 0,
                         length: body.len() as u64,
@@ -488,8 +482,7 @@ async fn transcript_payload_must_be_complete_before_acknowledgement() {
                 support::mux_client::write_fragmented_bytes(&mut stream, &frame[cut..]).await;
                 let (kind, body) = read_frame(&mut stream).await.unwrap();
                 assert_eq!(kind, MessageKind::TranscriptAck);
-                let ack: TranscriptAck =
-                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                let ack: TranscriptAck = wire::decode(&body, stream.protocol_minor()).unwrap();
                 assert_eq!(ack.through_offset, 130);
             }
         },
@@ -509,9 +502,8 @@ async fn transcript_truncated_payload_does_not_advance_the_reconnect_cursor() {
             let session_id = "truncated-append";
             let (mut stream, _) = open_sink(&mux, session_id, TranscriptOpenMode::CreateNew).await;
             assert_eq!(append(&mut stream, 0, b"first").await, 5);
-            write_json(
+            write_message::<msg::TranscriptAppendHeader>(
                 &mut stream,
-                MessageKind::TranscriptAppendHeader,
                 &TranscriptAppendHeader {
                     from_offset: 5,
                     length: 6,
@@ -550,9 +542,8 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
             let (mut stream, opened) =
                 open_sink(&mux, "sess_gap_range", TranscriptOpenMode::CreateNew).await;
             assert_eq!(append(&mut stream, 0, b"pre").await, 3);
-            write_json(
+            write_message::<msg::ExecGap>(
                 &mut stream,
-                MessageKind::ExecGap,
                 &GapInfo {
                     from_offset: 3,
                     to_offset: 100,
@@ -564,15 +555,14 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
             let (kind, body) = read_frame(&mut stream).await.unwrap();
             assert_eq!(kind, MessageKind::TranscriptAck);
             assert_eq!(
-                remote_exec_test_support::wire_fixture::decode::<TranscriptAck>(&body)
+                wire::decode::<TranscriptAck>(&body, stream.protocol_minor())
                     .unwrap()
                     .through_offset,
                 100
             );
             assert_eq!(append(&mut stream, 100, b"END").await, 103);
-            write_json(
+            write_message::<msg::TranscriptSeal>(
                 &mut stream,
-                MessageKind::TranscriptSeal,
                 &TranscriptSeal {
                     completion: BrokerCompletion::Captured(SourceTerminal {
                         final_offset: 103,
@@ -600,9 +590,8 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
             for (requested, actual, physical, expected) in
                 [(0, 0, 0, b"pre".as_slice()), (3, 100, 3, b"END".as_slice())]
             {
-                write_json(
+                write_message::<msg::TranscriptRead>(
                     &mut stream,
-                    MessageKind::TranscriptRead,
                     &TranscriptRead {
                         from_offset: requested,
                         max_bytes: 1000,
@@ -613,7 +602,7 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
                 let (kind, body) = read_frame(&mut stream).await.unwrap();
                 assert_eq!(kind, MessageKind::TranscriptReadResult);
                 let header: TranscriptReadResult =
-                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                    wire::decode(&body, stream.protocol_minor()).unwrap();
                 assert_eq!(
                     (header.from_offset, header.file_offset, header.total_bytes),
                     (actual, physical, 103)
@@ -633,9 +622,8 @@ async fn invalid_transcript_boundaries_remain_request_errors() {
     let (mut stream, opened) =
         open_sink(&mux, "invalid-boundaries", TranscriptOpenMode::CreateNew).await;
     assert_eq!(append(&mut stream, 0, b"complete").await, 8);
-    write_json(
+    write_message::<msg::ExecGap>(
         &mut stream,
-        MessageKind::ExecGap,
         &GapInfo {
             from_offset: 9,
             to_offset: 10,
@@ -646,13 +634,12 @@ async fn invalid_transcript_boundaries_remain_request_errors() {
     .unwrap();
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let error: Error = wire::decode(&body, stream.protocol_minor()).unwrap();
     assert_eq!(error.code, "bad_request");
 
     let (mut stream, _) = open_sink(&mux, "invalid-boundaries", TranscriptOpenMode::Resume).await;
-    write_json(
+    write_message::<msg::TranscriptSeal>(
         &mut stream,
-        MessageKind::TranscriptSeal,
         &TranscriptSeal {
             completion: BrokerCompletion::Captured(SourceTerminal {
                 final_offset: 9,
@@ -666,7 +653,7 @@ async fn invalid_transcript_boundaries_remain_request_errors() {
     .unwrap();
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let error: Error = wire::decode(&body, stream.protocol_minor()).unwrap();
     assert_eq!(error.code, "bad_request");
     assert_eq!(std::fs::read(&opened.path).unwrap(), b"complete");
     mux.assert_alive().await;
@@ -681,9 +668,8 @@ async fn gap_checkpoint_failure_is_a_storage_error() {
     assert_eq!(append(&mut stream, 0, b"complete").await, 8);
     let temporary = std::path::Path::new(&opened.path).with_extension("tlv.tmp");
     std::fs::create_dir(&temporary).unwrap();
-    write_json(
+    write_message::<msg::ExecGap>(
         &mut stream,
-        MessageKind::ExecGap,
         &GapInfo {
             from_offset: 8,
             to_offset: 8,
@@ -694,7 +680,7 @@ async fn gap_checkpoint_failure_is_a_storage_error() {
     .unwrap();
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let error: Error = wire::decode(&body, stream.protocol_minor()).unwrap();
     assert_eq!(error.code, "internal_error");
     assert_eq!(error.operation.as_deref(), Some("transcript_gap"));
     assert_eq!(std::fs::read(&opened.path).unwrap(), b"complete");
@@ -721,12 +707,12 @@ async fn seal_storage_failure_is_internal_and_retry_preserves_the_archive() {
         }),
         captured_through: 8,
     };
-    write_json(&mut stream, MessageKind::TranscriptSeal, &seal)
+    write_message::<msg::TranscriptSeal>(&mut stream, &seal)
         .await
         .unwrap();
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let error: Error = wire::decode(&body, stream.protocol_minor()).unwrap();
     assert_eq!(error.code, "internal_error");
     assert_eq!(error.operation.as_deref(), Some("transcript_seal"));
     assert_eq!(std::fs::read(&opened.path).unwrap(), b"complete");
@@ -734,7 +720,7 @@ async fn seal_storage_failure_is_internal_and_retry_preserves_the_archive() {
     let (mut resumed, reopened) =
         open_sink(&mux, "seal-storage-error", TranscriptOpenMode::Resume).await;
     assert!(reopened.seal.is_none());
-    write_json(&mut resumed, MessageKind::TranscriptSeal, &seal)
+    write_message::<msg::TranscriptSeal>(&mut resumed, &seal)
         .await
         .unwrap();
     assert_eq!(

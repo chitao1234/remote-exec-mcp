@@ -354,7 +354,7 @@ mod tests {
     use remote_exec_mux::read_frame;
     use remote_exec_proto::generated::contract::MessageKind;
     use remote_exec_proto::wire_contract::{ForwardRemove, ForwardRemoveAck};
-    use remote_exec_test_support::{test_helpers::within, wire_fixture::write_json};
+    use remote_exec_test_support::test_helpers::within;
 
     fn work(id: &str, record: Arc<ForwardRecordPermit>) -> CleanupWork {
         CleanupWork {
@@ -382,9 +382,10 @@ mod tests {
     }
 
     async fn acknowledge(stream: &mut remote_exec_mux::MuxStream, id: &str) {
-        write_json(
+        remote_exec_mux::write_message::<
+            remote_exec_proto::generated::messages::message::ForwardRemoveAck,
+        >(
             stream,
-            MessageKind::ForwardRemoveAck,
             &ForwardRemoveAck {
                 forward_id: id.into(),
             },
@@ -417,9 +418,11 @@ mod tests {
                 let (kind, body) = read_frame(&mut stream).await.unwrap();
                 assert_eq!(kind, MessageKind::ForwardRemove);
                 assert_eq!(
-                    remote_exec_test_support::wire_fixture::decode::<ForwardRemove>(&body)
-                        .unwrap()
-                        .forward_id,
+                    remote_exec_proto::message_codec::decode::<
+                        remote_exec_proto::generated::messages::message::ForwardRemove,
+                    >(&body, stream.protocol_minor())
+                    .unwrap()
+                    .forward_id,
                     "one"
                 );
                 assert!(
@@ -465,7 +468,10 @@ mod tests {
                         .unwrap();
                     let (_, body) = read_frame(&mut stream).await.unwrap();
                     let removal: ForwardRemove =
-                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                        remote_exec_proto::message_codec::decode::<
+                            remote_exec_proto::generated::messages::message::ForwardRemove,
+                        >(&body, stream.protocol_minor())
+                        .unwrap();
                     if removal.forward_id == "sibling" {
                         acknowledge(&mut stream, "sibling").await;
                     } else {

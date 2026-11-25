@@ -1,4 +1,6 @@
-use remote_exec_test_support::wire_fixture::write_json;
+use remote_exec_mux::write_message;
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_test_support::wire;
 use std::path::Path;
 
 use remote_exec_mux::{read_frame, write_frame};
@@ -15,7 +17,6 @@ use support::spawn;
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
 fn destination_snapshot(error: &remote_exec_proto::wire_contract::Error) -> &TransferComplete {
-    assert!(error.details.get("partial").is_none());
     match &error
         .transfer
         .as_ref()
@@ -32,10 +33,9 @@ async fn open_export(
     sources: Vec<String>,
     compression: TransferCompression,
 ) -> (remote_exec_mux::MuxStream, Roots) {
-    let mut export = mux.client.open_stream().await.unwrap();
-    write_json(
+    let mut export = mux.open_stream().await.unwrap();
+    write_message::<msg::ExportOpen>(
         &mut export,
-        MessageKind::ExportOpen,
         &ExportOpen {
             transfer_id: "mux-transfer".to_string(),
             sources,
@@ -48,10 +48,8 @@ async fn open_export(
     .unwrap();
     let (kind, body) = read_frame(&mut export).await.unwrap();
     assert_eq!(kind, MessageKind::Roots);
-    (
-        export,
-        remote_exec_test_support::wire_fixture::decode(&body).unwrap(),
-    )
+    let roots = wire::decode(&body, export.protocol_minor()).unwrap();
+    (export, roots)
 }
 
 async fn run_transfer(
@@ -64,10 +62,9 @@ async fn run_transfer(
     compression: TransferCompression,
 ) -> TransferComplete {
     let (mut export, roots) = open_export(mux, sources, compression).await;
-    let mut import = mux.client.open_stream().await.unwrap();
-    write_json(
+    let mut import = mux.open_stream().await.unwrap();
+    write_message::<msg::ImportOpen>(
         &mut import,
-        MessageKind::ImportOpen,
         &ImportOpen {
             transfer_id: "mux-transfer".to_string(),
             destination: destination.display().to_string(),
@@ -83,8 +80,8 @@ async fn run_transfer(
     .unwrap();
     let (kind, body) = read_frame(&mut import).await.unwrap();
     assert_eq!(kind, MessageKind::TransferAccept);
-    let accept: TransferAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-    write_json(&mut export, MessageKind::TransferAccept, &accept)
+    let accept: TransferAccept = wire::decode(&body, import.protocol_minor()).unwrap();
+    write_message::<msg::TransferAccept>(&mut export, &accept)
         .await
         .unwrap();
 
@@ -101,7 +98,7 @@ async fn run_transfer(
                     committed_roots: Vec::new(),
                     warnings: Vec::new(),
                 };
-                write_json(&mut import, MessageKind::TransferComplete, &marker)
+                write_message::<msg::TransferComplete>(&mut import, &marker)
                     .await
                     .unwrap();
                 // FIN ends input after the complete marker; the destination
@@ -120,7 +117,7 @@ async fn run_transfer(
 
     let (kind, body) = read_frame(&mut import).await.unwrap();
     assert_eq!(kind, MessageKind::TransferComplete);
-    remote_exec_test_support::wire_fixture::decode(&body).unwrap()
+    wire::decode(&body, import.protocol_minor()).unwrap()
 }
 
 #[tokio::test]
@@ -241,10 +238,9 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
     let destination = fixture.workdir.join("truncated-import");
     std::fs::create_dir_all(&destination).unwrap();
     std::fs::write(destination.join("stale.txt"), b"keep until complete").unwrap();
-    let mut import = mux.client.open_stream().await.unwrap();
-    support::mux_client::write_fragmented_frame(
+    let mut import = mux.open_stream().await.unwrap();
+    support::mux_client::write_fragmented_frame::<msg::ImportOpen>(
         &mut import,
-        MessageKind::ImportOpen,
         &ImportOpen {
             transfer_id: "truncated-transfer".into(),
             destination: destination.display().to_string(),
@@ -263,10 +259,9 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
     .await;
     let (kind, body) = read_frame(&mut import).await.unwrap();
     assert_eq!(kind, MessageKind::TransferAccept);
-    let accept: TransferAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-    support::mux_client::write_fragmented_frame(
+    let accept: TransferAccept = wire::decode(&body, import.protocol_minor()).unwrap();
+    support::mux_client::write_fragmented_frame::<msg::RootStart>(
         &mut import,
-        MessageKind::RootStart,
         &RootStart {
             root_index: 0,
             name: accept.root_plan[0].clone(),
@@ -291,12 +286,10 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
             symlink_target: None,
         },
     ] {
-        support::mux_client::write_fragmented_frame(&mut import, MessageKind::EntryStart, &entry)
-            .await;
+        support::mux_client::write_fragmented_frame::<msg::EntryStart>(&mut import, &entry).await;
         if entry.kind == EntryKind::Directory {
-            write_json(
+            write_message::<msg::EntryEnd>(
                 &mut import,
-                MessageKind::EntryEnd,
                 &remote_exec_proto::wire_contract::EntryEnd {},
             )
             .await
@@ -318,7 +311,7 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
         "a truncated payload cannot complete"
     );
     let error: remote_exec_proto::wire_contract::Error =
-        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+        wire::decode(&body, import.protocol_minor()).unwrap();
     assert_eq!(error.code, "bad_request");
     assert_eq!(destination_snapshot(&error).bytes, 0);
     assert_eq!(
@@ -340,10 +333,9 @@ async fn open_single_root_import(
     compression: TransferCompression,
 ) -> (remote_exec_mux::MuxStream, TransferAccept) {
     use remote_exec_proto::wire_contract::{Root, RootKind};
-    let mut stream = mux.client.open_stream().await.unwrap();
-    write_json(
+    let mut stream = mux.open_stream().await.unwrap();
+    write_message::<msg::ImportOpen>(
         &mut stream,
-        MessageKind::ImportOpen,
         &ImportOpen {
             transfer_id: "terminal-test".into(),
             destination: destination.display().to_string(),
@@ -363,32 +355,40 @@ async fn open_single_root_import(
     .unwrap();
     let (kind, body) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::TransferAccept);
-    (
-        stream,
-        remote_exec_test_support::wire_fixture::decode(&body).unwrap(),
-    )
+    let accept = wire::decode(&body, stream.protocol_minor()).unwrap();
+    (stream, accept)
 }
 
 #[tokio::test]
 async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-invalid-transfer").await;
-    let complete = serde_json::json!({
-        "entries": 0, "files": 0, "directories": 0, "bytes": 0,
-        "destination_state": "merged", "committed_roots": [], "warnings": [],
-    });
+    let complete = TransferComplete {
+        entries: 0,
+        files: 0,
+        directories: 0,
+        bytes: 0,
+        destination_state: DestinationState::Merged,
+        committed_roots: Vec::new(),
+        warnings: Vec::new(),
+    };
     for (index, (kind, body)) in [
         (
             MessageKind::TransferComplete,
-            remote_exec_test_support::wire_fixture::encode_request(
-                MessageKind::TransferComplete,
+            remote_exec_proto::message_codec::encode::<msg::TransferComplete>(
                 &complete,
-            ),
+                mux.welcome.protocol_minor,
+            )
+            .unwrap()
+            .into_parts()
+            .1,
         ),
-        (MessageKind::TransferComplete, b"{}".to_vec()),
-        (MessageKind::EntryEnd, b"{}".to_vec()),
-        (MessageKind::EntryEnd, b"invalid-json".to_vec()),
-        (MessageKind::Roots, b"{}".to_vec()),
+        // Invalid field ID, an out-of-sequence valid empty message,
+        // a truncated TLV varint, and an unexpected message kind.
+        (MessageKind::TransferComplete, vec![0]),
+        (MessageKind::EntryEnd, Vec::new()),
+        (MessageKind::EntryEnd, vec![0x80]),
+        (MessageKind::Roots, Vec::new()),
     ]
     .into_iter()
     .enumerate()
@@ -401,7 +401,7 @@ async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
         let error: remote_exec_proto::wire_contract::Error =
-            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            wire::decode(&body, stream.protocol_minor()).unwrap();
         assert_eq!(error.code, "bad_request");
         assert_eq!(
             destination_snapshot(&error).destination_state,
@@ -429,22 +429,30 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
             .await
             .0;
         cause.details = remote_exec_proto::id_tlv::extensions::Extensions::from_json_object(
-            &serde_json::json!({"origin": "source", "retry_context": 7}),
+            &serde_json::json!({
+                "origin": "source", "retry_context": 7, "partial": "upstream extension",
+            }),
         )
         .unwrap();
+        cause.details.insert(
+            "future",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::from_raw(200, &[0, 255, 17])
+                .unwrap(),
+        );
         remote_exec_mux::write_error(&mut stream, &cause)
             .await
             .unwrap();
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
         let error: remote_exec_proto::wire_contract::Error =
-            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            wire::decode(&body, stream.protocol_minor()).unwrap();
         assert_eq!(error.code, cause.code.as_str());
         assert_eq!(error.kind, cause.kind.as_str());
         assert!(error.message.is_empty());
         assert_eq!(error.retryable, cause.retryable);
         assert_eq!(error.details.to_json()["origin"], "source");
         assert_eq!(error.details.to_json()["retry_context"], 7);
+        assert_eq!(error.details, cause.details);
         assert_eq!(destination_snapshot(&error).bytes, 0);
         assert_eq!(
             destination_snapshot(&error).destination_state,
@@ -494,7 +502,7 @@ async fn export_rejects_a_second_accept_but_keeps_legal_request_half_close() {
                 MessageKind::Error => {
                     assert!(duplicate);
                     let error: remote_exec_proto::wire_contract::Error =
-                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                        wire::decode(&body, export.protocol_minor()).unwrap();
                     assert_eq!(error.code, "bad_request");
                     break;
                 }
@@ -559,7 +567,7 @@ async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
             .unwrap();
         assert_eq!(kind, MessageKind::Error);
         let error: remote_exec_proto::wire_contract::Error =
-            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            wire::decode(&body, export.protocol_minor()).unwrap();
         assert_eq!(error.code, code);
         assert!(error.message.is_empty(), "{error:?}");
         assert_eq!(
@@ -626,9 +634,8 @@ async fn export_rejects_an_unexpected_frame_after_data_and_keeps_the_link_usable
         .unwrap();
     let sources = vec![source.display().to_string()];
     let (mut export, _) = open_export(&mux, sources.clone(), TransferCompression::None).await;
-    write_json(
+    write_message::<msg::TransferAccept>(
         &mut export,
-        MessageKind::TransferAccept,
         &TransferAccept {
             destination_mode: TransferMode::Exact,
             resolved_destination: "unused".into(),
@@ -657,9 +664,10 @@ async fn export_rejects_an_unexpected_frame_after_data_and_keeps_the_link_usable
         let error = loop {
             let (kind, body) = read_frame(&mut export).await.unwrap();
             if kind == MessageKind::Error {
-                break remote_exec_test_support::wire_fixture::decode::<
-                    remote_exec_proto::wire_contract::Error,
-                >(&body)
+                break wire::decode::<remote_exec_proto::wire_contract::Error>(
+                    &body,
+                    export.protocol_minor(),
+                )
                 .unwrap();
             }
             assert_eq!(kind, MessageKind::RawData);
@@ -701,9 +709,8 @@ async fn export_peer_error_after_data_stops_the_stream_without_a_success_result(
         TransferCompression::None,
     )
     .await;
-    write_json(
+    write_message::<msg::TransferAccept>(
         &mut export,
-        MessageKind::TransferAccept,
         &TransferAccept {
             destination_mode: TransferMode::Exact,
             resolved_destination: "unused".into(),
@@ -758,9 +765,8 @@ async fn import_reset_after_writing_a_prefix_releases_the_destination_for_retry(
     let destination = fixture.workdir.join("destination");
     let (mut import, accept) =
         open_single_root_import(&mux, &destination, TransferCompression::None).await;
-    write_json(
+    write_message::<msg::RootStart>(
         &mut import,
-        MessageKind::RootStart,
         &RootStart {
             root_index: 0,
             name: accept.root_plan[0].clone(),
@@ -768,9 +774,8 @@ async fn import_reset_after_writing_a_prefix_releases_the_destination_for_retry(
     )
     .await
     .unwrap();
-    write_json(
+    write_message::<msg::EntryStart>(
         &mut import,
-        MessageKind::EntryStart,
         &EntryStart {
             root_index: 0,
             rel_path: String::new(),
@@ -850,9 +855,8 @@ async fn compressed_import_keeps_original_raw_boundaries_across_native_pieces() 
                 state as u8
             })
             .collect();
-        write_json(
+        write_message::<msg::RootStart>(
             &mut stream,
-            MessageKind::RootStart,
             &RootStart {
                 root_index: 0,
                 name: accept.root_plan[0].clone(),
@@ -860,9 +864,8 @@ async fn compressed_import_keeps_original_raw_boundaries_across_native_pieces() 
         )
         .await
         .unwrap();
-        write_json(
+        write_message::<msg::EntryStart>(
             &mut stream,
-            MessageKind::EntryStart,
             &EntryStart {
                 root_index: 0,
                 rel_path: String::new(),
@@ -918,12 +921,11 @@ async fn compressed_import_keeps_original_raw_boundaries_across_native_pieces() 
             .await
             .unwrap();
         if case == "valid" {
-            write_json(&mut stream, MessageKind::EntryEnd, &EntryEnd {})
+            write_message::<msg::EntryEnd>(&mut stream, &EntryEnd {})
                 .await
                 .unwrap();
-            write_json(
+            write_message::<msg::TransferComplete>(
                 &mut stream,
-                MessageKind::TransferComplete,
                 &TransferComplete {
                     entries: 0,
                     files: 0,
@@ -947,7 +949,7 @@ async fn compressed_import_keeps_original_raw_boundaries_across_native_pieces() 
         } else {
             assert_eq!(kind, MessageKind::Error);
             let error: remote_exec_proto::wire_contract::Error =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                wire::decode(&body, stream.protocol_minor()).unwrap();
             assert_eq!(destination_snapshot(&error).bytes, 0);
             assert_eq!(std::fs::metadata(&destination).unwrap().len(), 0);
         }

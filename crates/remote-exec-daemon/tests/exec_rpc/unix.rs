@@ -1,6 +1,5 @@
 use super::*;
-use crate::support::rpc_codec::read_response_json;
-use remote_exec_proto::generated::contract::MessageKind;
+use crate::support::rpc_codec::read_reply;
 
 const EXPECTED_ENV_OVERLAY_OUTPUT: &str = "dumb|1|cat|cat|1|C|en_US.UTF-8|";
 const ENV_OVERLAY_COMMAND: &str = "printf '%s|%s|%s|%s|%s|%s|%s|%s' \"$TERM\" \"$NO_COLOR\" \"$PAGER\" \"$GIT_PAGER\" \"$CODEX_CI\" \"$LANG\" \"$LC_CTYPE\" \"$LC_ALL\"";
@@ -21,7 +20,7 @@ pub(super) fn configured_shell_case() -> common::ConfiguredShellCase {
 }
 
 pub(super) fn long_running_command() -> ExecStartRequest {
-    unix_start_request("sleep 30", false, Some(1))
+    unix_start_request("sleep 30", false)
 }
 
 fn pty_size_output_matches(output: &str, rows: u16, cols: u16) -> bool {
@@ -52,17 +51,16 @@ async fn collect_exec_output_until_exit(
         }
 
         let next = fixture
-            .exec_and_collect::<ExecWriteRequest>(
-                "/v1/exec/write",
+            .exec_write_and_collect(
                 &ExecWriteRequest {
                     daemon_session_id: response
                         .daemon_session_id()
                         .expect("running response should carry daemon_session_id")
                         .to_string(),
                     chars: String::new(),
-                    collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
                     pty_size: None,
                 },
+                std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
             )
             .await;
         output.push_str(&next.output);
@@ -76,9 +74,9 @@ async fn collect_exec_output_until_exit(
 async fn exec_start_returns_a_live_session_for_long_running_tty_processes() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request("printf ready; sleep 2", true, Some(250)),
+        .exec_start_and_collect(
+            &unix_start_request("printf ready; sleep 2", true),
+            std::time::Duration::from_millis(250),
         )
         .await;
 
@@ -95,9 +93,9 @@ async fn exec_start_includes_session_limit_warning_when_threshold_crossed() {
     )
     .await;
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request("printf ready; sleep 2", false, Some(250)),
+        .exec_start_and_collect(
+            &unix_start_request("printf ready; sleep 2", false),
+            std::time::Duration::from_millis(250),
         )
         .await;
 
@@ -134,15 +132,9 @@ async fn exec_start_uses_login_shell_by_default_when_login_is_omitted() {
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &test_exec_start_request(
-                None,
-                "printf '%s' \"$LOGIN_SENTINEL\"",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-                None,
-            ),
+        .exec_start_and_collect(
+            &test_exec_start_request(None, "printf '%s' \"$LOGIN_SENTINEL\"", false, None),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -172,15 +164,14 @@ async fn macos_login_profiles_work_in_pipe_and_pty_modes() {
         for tty in [false, true] {
             for login in [None, Some(false)] {
                 let response = fixture
-                    .exec_and_collect::<ExecStartRequest>(
-                        "/v1/exec/start",
+                    .exec_start_and_collect(
                         &test_exec_start_request(
                             Some(shell),
                             "printf '%s' \"$LOGIN_SENTINEL\"",
                             tty,
-                            Some(COMPLETED_COMMAND_WAIT_MS),
                             login,
                         ),
+                        std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
                     )
                     .await;
                 assert_eq!(response.exit_code, Some(0), "{response:#?}");
@@ -206,12 +197,15 @@ async fn exec_start_rejects_explicit_login_when_disabled_by_config() {
     )
     .await;
 
-    let err = fixture
-        .rpc_error(
-            "/v1/exec/start",
-            &unix_start_request_with_login("printf should-not-run", false, Some(250), Some(true)),
-        )
-        .await;
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .exec_start(&unix_start_request_with_login(
+                "printf should-not-run",
+                false,
+                Some(true),
+            ))
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "login_shell_disabled");
     assert!(err.message.is_empty());
@@ -234,15 +228,9 @@ async fn exec_start_uses_non_login_shell_when_policy_disabled_and_login_is_omitt
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &test_exec_start_request(
-                None,
-                "printf '%s' \"$LOGIN_SENTINEL\"",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-                None,
-            ),
+        .exec_start_and_collect(
+            &test_exec_start_request(None, "printf '%s' \"$LOGIN_SENTINEL\"", false, None),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -256,12 +244,11 @@ async fn exec_start_rejects_tty_when_disabled_by_config() {
         support::spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, r#"pty = "none""#)
             .await;
 
-    let err = fixture
-        .rpc_error(
-            "/v1/exec/start",
-            &unix_start_request("printf should-not-run", true, Some(250)),
-        )
-        .await;
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .exec_start(&unix_start_request("printf should-not-run", true))
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "tty_disabled");
 }
@@ -276,12 +263,11 @@ deny = ["/"]
     )
     .await;
 
-    let err = fixture
-        .rpc_error(
-            "/v1/exec/start",
-            &unix_start_request("printf should-not-run", false, Some(250)),
-        )
-        .await;
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .exec_start(&unix_start_request("printf should-not-run", false))
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "sandbox_denied");
     assert!(err.message.is_empty());
@@ -296,9 +282,9 @@ async fn env_overlay_is_applied_in_pipe_mode() {
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request(ENV_OVERLAY_COMMAND, false, Some(COMPLETED_COMMAND_WAIT_MS)),
+        .exec_start_and_collect(
+            &unix_start_request(ENV_OVERLAY_COMMAND, false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -315,9 +301,9 @@ async fn env_overlay_is_applied_in_pty_mode() {
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request(&format!("{ENV_OVERLAY_COMMAND}; sleep 1"), true, Some(250)),
+        .exec_start_and_collect(
+            &unix_start_request(&format!("{ENV_OVERLAY_COMMAND}; sleep 1"), true),
+            std::time::Duration::from_millis(250),
         )
         .await;
 
@@ -338,13 +324,12 @@ async fn env_overlay_prefers_lang_c_plus_lc_ctype_when_c_utf8_is_unavailable() {
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &unix_start_request(
                 "printf '%s|%s|%s' \"$LANG\" \"$LC_CTYPE\" \"$LC_ALL\"",
                 false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
             ),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -364,13 +349,12 @@ async fn env_overlay_falls_back_to_lang_c_only_when_no_utf8_locale_is_available(
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &unix_start_request(
                 "printf '%s|%s|%s' \"$LANG\" \"$LC_CTYPE\" \"$LC_ALL\"",
                 false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
             ),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -383,13 +367,12 @@ async fn exec_push_preserves_output_larger_than_the_default_preview() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &unix_start_request(
                 "awk 'BEGIN { for (i = 0; i < 25000; ++i) printf \"x \" }'",
                 false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
             ),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -403,13 +386,12 @@ async fn exec_push_preserves_complete_output() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &unix_start_request(
                 "awk 'BEGIN { for (i = 0; i < 100; ++i) printf \"a\" }'",
                 false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
             ),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -422,13 +404,9 @@ async fn exec_push_preserves_trailing_newline() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request(
-                "printf 'one two\\n'",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
+        .exec_start_and_collect(
+            &unix_start_request("printf 'one two\\n'", false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -441,13 +419,9 @@ async fn exec_output_drains_late_output_after_exit() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request(
-                "(sleep 0.6; printf 'late tail') &",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
+        .exec_start_and_collect(
+            &unix_start_request("(sleep 0.6; printf 'late tail') &", false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -461,13 +435,12 @@ async fn normal_nonzero_exec_result_does_not_sweep_redirected_background_work() 
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     // The child is finite and writes its own marker after result delivery.
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &unix_start_request(
                 "(sleep 1; printf survived > background-alive) </dev/null >/dev/null 2>&1 & exit 7",
                 false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
             ),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
     assert!(!response.running());
@@ -489,13 +462,9 @@ async fn root_exit_drain_finishes_even_while_a_child_retains_output() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let started = std::time::Instant::now();
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request(
-                "(sleep 0.6; printf late; sleep 5) & exit 17",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
+        .exec_start_and_collect(
+            &unix_start_request("(sleep 0.6; printf late; sleep 5) & exit 17", false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
     assert!(!response.running());
@@ -510,13 +479,12 @@ async fn exec_output_preserves_pipe_mode_output_after_external_pipeline_steps() 
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &unix_start_request(
                 "printf 'marker\\n'; printf 'external\\n' | cat; printf 'done\\n'",
                 false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
             ),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -529,29 +497,27 @@ async fn exec_output_preserves_pipe_mode_output_after_external_pipeline_steps() 
 async fn exec_push_preserves_all_pty_output_between_collections() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let started = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &unix_start_request(
                 "sleep 0.4; printf 'one two three four five six'; sleep 30",
                 true,
-                Some(250),
             ),
+            std::time::Duration::from_millis(250),
         )
         .await;
     assert!(started.running());
 
     let response = fixture
-        .exec_and_collect::<ExecWriteRequest>(
-            "/v1/exec/write",
+        .exec_write_and_collect(
             &ExecWriteRequest {
                 daemon_session_id: started
                     .daemon_session_id()
                     .expect("live session")
                     .to_string(),
                 chars: "".to_string(),
-                collect_wait_ms: Some(5_000),
                 pty_size: None,
             },
+            std::time::Duration::from_millis(5_000),
         )
         .await;
 
@@ -564,9 +530,9 @@ async fn exec_push_preserves_all_pty_output_between_collections() {
 async fn exec_write_rejects_non_tty_sessions_when_chars_are_present() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let started = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request("sleep 1", false, Some(250)),
+        .exec_start_and_collect(
+            &unix_start_request("sleep 1", false),
+            std::time::Duration::from_millis(250),
         )
         .await;
 
@@ -574,17 +540,15 @@ async fn exec_write_rejects_non_tty_sessions_when_chars_are_present() {
         .daemon_session_id()
         .expect("live session")
         .to_string();
-    let err = fixture
-        .rpc_error(
-            "/v1/exec/write",
-            &ExecWriteRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .exec_write(&ExecWriteRequest {
                 daemon_session_id: session_id,
                 chars: "pwd\n".to_string(),
-                collect_wait_ms: Some(250),
                 pty_size: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "invalid_non_pty_input");
     assert!(err.message.is_empty());
@@ -594,30 +558,28 @@ async fn exec_write_rejects_non_tty_sessions_when_chars_are_present() {
 async fn exec_write_round_trips_pty_input_without_echo_assumptions() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let started = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &unix_start_request(
                 "IFS= read -r line; printf '__RESULT__:%s:__END__' \"$line\"",
                 true,
-                Some(250),
             ),
+            std::time::Duration::from_millis(250),
         )
         .await;
 
     assert!(started.running());
 
     let response = fixture
-        .exec_and_collect::<ExecWriteRequest>(
-            "/v1/exec/write",
+        .exec_write_and_collect(
             &ExecWriteRequest {
                 daemon_session_id: started
                     .daemon_session_id()
                     .expect("live session")
                     .to_string(),
                 chars: "ping pong\n".to_string(),
-                collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
                 pty_size: None,
             },
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -629,24 +591,22 @@ async fn exec_write_round_trips_pty_input_without_echo_assumptions() {
 async fn exec_write_resumes_after_pty_backpressure() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let started = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &unix_start_request(
                 "stty raw -echo; printf ready; sleep 0.5; head -c 262144 | wc -c",
                 true,
-                Some(250),
             ),
+            std::time::Duration::from_millis(250),
         )
         .await;
     let response = fixture
-        .exec_and_collect::<ExecWriteRequest>(
-            "/v1/exec/write",
+        .exec_write_and_collect(
             &ExecWriteRequest {
                 daemon_session_id: started.daemon_session_id().unwrap().to_owned(),
                 chars: "x".repeat(262144),
-                collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
                 pty_size: None,
             },
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
     assert_eq!(response.exit_code, Some(0));
@@ -657,32 +617,27 @@ async fn exec_write_resumes_after_pty_backpressure() {
 async fn exec_write_resizes_pty_before_polling_output() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let started = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request(
-                "printf ready; IFS= read -r _; stty -a; sleep 30",
-                true,
-                Some(250),
-            ),
+        .exec_start_and_collect(
+            &unix_start_request("printf ready; IFS= read -r _; stty -a; sleep 30", true),
+            std::time::Duration::from_millis(250),
         )
         .await;
     assert!(started.running());
 
     let response = fixture
-        .exec_and_collect::<ExecWriteRequest>(
-            "/v1/exec/write",
+        .exec_write_and_collect(
             &ExecWriteRequest {
                 daemon_session_id: started
                     .daemon_session_id()
                     .expect("live session")
                     .to_string(),
                 chars: "\n".to_string(),
-                collect_wait_ms: Some(2_000),
                 pty_size: Some(remote_exec_proto::rpc::ExecPtySize {
                     rows: 33,
                     cols: 101,
                 }),
             },
+            std::time::Duration::from_millis(2_000),
         )
         .await;
 
@@ -698,27 +653,25 @@ async fn exec_write_resizes_pty_before_polling_output() {
 async fn exec_write_rejects_zero_pty_size() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let started = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &unix_start_request("sleep 30", true, Some(250)),
+        .exec_start_and_collect(
+            &unix_start_request("sleep 30", true),
+            std::time::Duration::from_millis(250),
         )
         .await;
     assert!(started.running());
 
-    let err = fixture
-        .rpc_error(
-            "/v1/exec/write",
-            &ExecWriteRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .exec_write(&ExecWriteRequest {
                 daemon_session_id: started
                     .daemon_session_id()
                     .expect("live session")
                     .to_string(),
                 chars: String::new(),
-                collect_wait_ms: Some(250),
                 pty_size: Some(remote_exec_proto::rpc::ExecPtySize { rows: 0, cols: 80 }),
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "invalid_pty_size");
     assert!(err.message.is_empty());
@@ -731,30 +684,28 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = fixture.connect_mux().await;
     let mut slow = mux
-        .write_request(
-            MessageKind::ExecOpen,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(
             &remote_exec_proto::wire_contract::ExecOpen::Start(
                 serde_json::from_value(
-                    serde_json::to_value(unix_start_request("sleep 30", true, None)).unwrap(),
+                    serde_json::to_value(unix_start_request("sleep 30", true)).unwrap(),
                 )
                 .unwrap(),
             ),
         )
         .await;
-    let slow_response: ExecControlResponse = read_response_json(&mut slow, MessageKind::ExecOpen)
-        .await
-        .unwrap();
+    let slow_response: ExecControlResponse =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut slow)
+            .await
+            .unwrap();
     crate::support::exec::accept_start(&mut slow).await;
     let slow = slow_response;
     let mut fast = mux
-        .write_request(
-            MessageKind::ExecOpen,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(
             &remote_exec_proto::wire_contract::ExecOpen::Start(
                 serde_json::from_value(
                     serde_json::to_value(unix_start_request(
                         "read line; printf '%s' \"$line\"",
                         true,
-                        None,
                     ))
                     .unwrap(),
                 )
@@ -762,9 +713,10 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
             ),
         )
         .await;
-    let fast_response: ExecControlResponse = read_response_json(&mut fast, MessageKind::ExecOpen)
-        .await
-        .unwrap();
+    let fast_response: ExecControlResponse =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut fast)
+            .await
+            .unwrap();
     crate::support::exec::accept_start(&mut fast).await;
     let fast = fast_response;
     for (id, chars) in [
@@ -772,19 +724,17 @@ async fn exec_write_acknowledges_without_waiting_for_unrelated_output() {
         (&fast.daemon_session_id, "ping\n"),
     ] {
         let mut request = mux
-            .write_request(
-                MessageKind::ExecWriteStart,
-                &ExecWriteRequest {
-                    daemon_session_id: id.clone(),
-                    chars: chars.to_string(),
-                    collect_wait_ms: None,
-                    pty_size: None,
-                },
-            )
+            .exec_write(&ExecWriteRequest {
+                daemon_session_id: id.clone(),
+                chars: chars.to_string(),
+                pty_size: None,
+            })
             .await;
         let ack: ExecControlResponse = tokio::time::timeout(
             Duration::from_secs(1),
-            read_response_json(&mut request, MessageKind::ExecWriteStart),
+            read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+                &mut request,
+            ),
         )
         .await
         .expect("write ACK must be immediate")

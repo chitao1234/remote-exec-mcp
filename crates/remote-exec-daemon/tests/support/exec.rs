@@ -1,49 +1,16 @@
 //! Explicit push-output collection for shell and PTY behavior tests.
 #![allow(dead_code, reason = "shared by daemon integration tests")]
-use super::rpc_codec::read_response_json;
+use super::rpc_codec::read_reply;
 use remote_exec_mux::read_frame;
-use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_mux::write_message;
+use remote_exec_proto::generated::{contract::MessageKind, messages::message};
 use remote_exec_proto::rpc::{ExecControlResponse, ExecWarning};
+pub use remote_exec_proto::rpc::{ExecStartRequest, ExecWriteRequest};
 use remote_exec_proto::wire_contract::{
     ExecOpen, ExecOutputChunk, ExecProgress, ExecRelease, ExecReleaseMode, ExecResume,
     ExecTakeover, GapInfo, ProcessExit, SourceOutcome, SourceTerminal,
 };
-use remote_exec_test_support::wire_fixture::write_json;
-use serde::Serialize;
 use std::time::Duration;
-
-#[derive(Serialize)]
-pub struct ExecStartRequest {
-    pub cmd: String,
-    pub workdir: Option<String>,
-    pub shell: Option<String>,
-    pub tty: bool,
-    pub login: Option<bool>,
-    #[serde(skip)]
-    pub collect_wait_ms: Option<u64>,
-}
-#[derive(Serialize)]
-pub struct ExecWriteRequest {
-    pub daemon_session_id: String,
-    pub chars: String,
-    pub pty_size: Option<remote_exec_proto::rpc::ExecPtySize>,
-    #[serde(skip)]
-    pub collect_wait_ms: Option<u64>,
-}
-
-pub trait CollectRequest: Serialize {
-    fn wait_ms(&self) -> u64;
-}
-impl CollectRequest for ExecStartRequest {
-    fn wait_ms(&self) -> u64 {
-        self.collect_wait_ms.unwrap_or(250)
-    }
-}
-impl CollectRequest for ExecWriteRequest {
-    fn wait_ms(&self) -> u64 {
-        self.collect_wait_ms.unwrap_or(250)
-    }
-}
 
 /// Captured push output for daemon behavior assertions; never serialized.
 #[derive(Debug)]
@@ -65,32 +32,50 @@ impl CollectedExec {
 }
 
 impl super::fixture::DaemonFixture {
-    pub async fn exec_and_collect<Req: CollectRequest>(
+    pub async fn exec_start_and_collect(
         &self,
-        path: &str,
-        body: &Req,
+        request: &ExecStartRequest,
+        wait: Duration,
     ) -> CollectedExec {
-        let operation = match path {
-            "/v1/exec/start" => MessageKind::ExecOpen,
-            "/v1/exec/write" => MessageKind::ExecWriteStart,
-            _ => panic!("unexpected exec operation: {path}"),
-        };
         let mux = self.connect_mux().await;
-        let mut rpc = if operation == MessageKind::ExecOpen {
-            let start = serde_json::from_value(serde_json::to_value(body).unwrap()).unwrap();
-            mux.write_request(operation, &ExecOpen::Start(start)).await
-        } else {
-            mux.write_request(operation, body).await
-        };
-        let ack: ExecControlResponse = read_response_json(&mut rpc, operation).await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(body.wait_ms());
+        let mut stream = mux
+            .write_request::<message::ExecOpen>(&ExecOpen::Start(request.clone()))
+            .await;
+        let ack = read_reply::<message::ExecOpened>(&mut stream)
+            .await
+            .unwrap();
+        self.collect_exec(&mux, Some(stream), ack, wait).await
+    }
+
+    pub async fn exec_write_and_collect(
+        &self,
+        request: &ExecWriteRequest,
+        wait: Duration,
+    ) -> CollectedExec {
+        let mux = self.connect_mux().await;
+        let stream = mux.open_stream().await.unwrap();
+        let ack = remote_exec_mux::exec::exec_write(stream, request)
+            .await
+            .unwrap();
+        self.collect_exec(&mux, None, ack, wait).await
+    }
+
+    async fn collect_exec(
+        &self,
+        mux: &super::mux_client::TestMux,
+        initial: Option<remote_exec_mux::MuxStream>,
+        ack: ExecControlResponse,
+        wait: Duration,
+    ) -> CollectedExec {
+        let deadline = tokio::time::Instant::now() + wait;
         let mut offsets = self.exec_offsets.lock().await;
         let offset = offsets.entry(ack.daemon_session_id.clone()).or_default();
-        let mut stream = if operation == MessageKind::ExecOpen {
-            accept_start(&mut rpc).await;
-            rpc
-        } else {
-            attach(&mux, &ack.daemon_session_id, *offset).await
+        let mut stream = match initial {
+            Some(mut stream) => {
+                accept_start(&mut stream).await;
+                stream
+            }
+            None => attach(mux, &ack.daemon_session_id, *offset).await,
         };
         let mut text = String::new();
         let mut exit = None;
@@ -100,19 +85,24 @@ impl super::fixture::DaemonFixture {
                 MessageKind::ReplayInfo | MessageKind::ExecOpened => {}
                 MessageKind::ExecOutputChunk => {
                     let chunk: ExecOutputChunk =
-                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                        remote_exec_test_support::wire::decode(&body, stream.protocol_minor())
+                            .unwrap();
                     *offset += chunk.text.len() as u64;
                     text.push_str(&chunk.text);
                 }
                 MessageKind::ExecGap => {
                     let gap: GapInfo =
-                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                        remote_exec_test_support::wire::decode(&body, stream.protocol_minor())
+                            .unwrap();
                     panic!("unexpected output gap in behavior test: {gap:?}");
                 }
                 MessageKind::ExecTerminal => {
                     exit = Some(
-                        remote_exec_test_support::wire_fixture::decode::<SourceTerminal>(&body)
-                            .unwrap(),
+                        remote_exec_test_support::wire::decode::<SourceTerminal>(
+                            &body,
+                            stream.protocol_minor(),
+                        )
+                        .unwrap(),
                     );
                     break;
                 }
@@ -124,15 +114,14 @@ impl super::fixture::DaemonFixture {
         }
         if let Some(terminal) = &exit {
             release(
-                &mux,
+                mux,
                 &ack.daemon_session_id,
                 ExecReleaseMode::Committed(terminal.final_offset),
             )
             .await;
         } else {
-            write_json(
+            write_message::<message::ExecProgress>(
                 &mut stream,
-                MessageKind::ExecProgress,
                 &ExecProgress {
                     through_offset: *offset,
                 },
@@ -159,7 +148,7 @@ impl super::fixture::DaemonFixture {
 /// Confirm that the caller saved the start identity, then wait for the same
 /// stream to enter the shared output protocol before detaching or reading it.
 pub async fn accept_start(stream: &mut remote_exec_mux::MuxStream) {
-    write_json(stream, MessageKind::ExecTakeover, &ExecTakeover {})
+    write_message::<message::ExecTakeover>(stream, &ExecTakeover {})
         .await
         .unwrap();
     let (kind, _) = read_frame(stream).await.unwrap();
@@ -171,10 +160,9 @@ pub async fn attach(
     id: &str,
     offset: u64,
 ) -> remote_exec_mux::MuxStream {
-    let mut stream = mux.client.open_stream().await.unwrap();
-    write_json(
+    let mut stream = mux.open_stream().await.unwrap();
+    write_message::<message::ExecOpen>(
         &mut stream,
-        MessageKind::ExecOpen,
         &ExecOpen::Resume(ExecResume {
             daemon_session_id: id.to_string(),
             from_offset: offset,
@@ -192,13 +180,16 @@ pub async fn collect_to_exit(stream: &mut remote_exec_mux::MuxStream) -> (String
         match kind {
             MessageKind::ReplayInfo | MessageKind::ExecOpened => {}
             MessageKind::ExecOutputChunk => output.push_str(
-                &remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
-                    .unwrap()
-                    .text,
+                &remote_exec_test_support::wire::decode::<ExecOutputChunk>(
+                    &body,
+                    stream.protocol_minor(),
+                )
+                .unwrap()
+                .text,
             ),
             MessageKind::ExecTerminal => {
                 let terminal: SourceTerminal =
-                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                    remote_exec_test_support::wire::decode(&body, stream.protocol_minor()).unwrap();
                 let (code, signal) = match terminal.outcome {
                     SourceOutcome::Exited(ProcessExit::Code(code)) => (code, None),
                     SourceOutcome::Exited(ProcessExit::Signal(signal)) => (0, Some(signal)),
@@ -227,16 +218,13 @@ pub struct ObservedExit {
 
 pub async fn release(mux: &super::mux_client::TestMux, id: &str, mode: ExecReleaseMode) {
     let mut stream = mux
-        .write_request(
-            MessageKind::ExecRelease,
-            &ExecRelease {
-                daemon_session_id: id.to_string(),
-                mode,
-            },
-        )
+        .write_request::<message::ExecRelease>(&ExecRelease {
+            daemon_session_id: id.to_string(),
+            mode,
+        })
         .await;
     let _: remote_exec_proto::wire_contract::ExecReleased =
-        read_response_json(&mut stream, MessageKind::ExecRelease)
+        read_reply::<message::ExecReleased>(&mut stream)
             .await
             .unwrap();
 }
@@ -264,9 +252,12 @@ impl TestBackgroundProcess {
                 let (kind, body) = read_frame(stream).await.unwrap();
                 match kind {
                     MessageKind::ExecOutputChunk => text.push_str(
-                        &remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
-                            .unwrap()
-                            .text,
+                        &remote_exec_test_support::wire::decode::<ExecOutputChunk>(
+                            &body,
+                            stream.protocol_minor(),
+                        )
+                        .unwrap()
+                        .text,
                     ),
                     MessageKind::ExecOpened | MessageKind::ReplayInfo => {}
                     other => panic!("escaped writer did not become ready: {other:?}"),

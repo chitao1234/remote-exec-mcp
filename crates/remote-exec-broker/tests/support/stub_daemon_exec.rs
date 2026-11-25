@@ -1,7 +1,9 @@
+use remote_exec_mux::write_message;
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 use remote_exec_proto::rpc::{
     ExecControlResponse, ExecStartRequest, ExecWriteRequest, RpcErrorCode,
 };
-use remote_exec_test_support::wire_fixture::write_json;
 
 use super::StubDaemonState;
 use remote_exec_proto::error::Error as DomainError;
@@ -36,11 +38,10 @@ pub(crate) async fn set_exec_write_behavior(state: &StubDaemonState, behavior: E
     *state.exec_write_behavior.lock().await = behavior;
 }
 
-// Values are intentional here: malformed control payloads exercise decoding.
 pub(super) async fn exec_start(
     state: StubDaemonState,
     _req: ExecStartRequest,
-) -> serde_json::Value {
+) -> ExecControlResponse {
     let mut calls = state.exec_start_calls.lock().await;
     *calls += 1;
     if *calls > 1 {
@@ -56,28 +57,26 @@ pub(super) async fn exec_start(
     let daemon_session_id = state.daemon_session_id.lock().await.clone();
 
     state.exec_finished.send_replace(false);
-    match behavior {
-        ExecStartBehavior::Success
-        | ExecStartBehavior::ReplayGap
-        | ExecStartBehavior::CaptureFailure
-        | ExecStartBehavior::CaptureFailureFirst
-        | ExecStartBehavior::ZeroOutput => serde_json::to_value(ExecControlResponse {
-            daemon_session_id,
-            daemon_instance_id,
-            warnings,
-        })
-        .unwrap(),
-        ExecStartBehavior::RunningMissingDaemonSessionId => {
-            serde_json::json!({ "daemon_session_id": "", "daemon_instance_id": daemon_instance_id, "warnings": warnings })
-        }
+    ExecControlResponse {
+        daemon_session_id: if matches!(behavior, ExecStartBehavior::RunningMissingDaemonSessionId) {
+            String::new()
+        } else {
+            daemon_session_id
+        },
+        daemon_instance_id,
+        warnings,
     }
 }
 
-// Keep malformed payload injection separate from ordinary typed RPC helpers.
+pub(super) enum ExecWriteReply {
+    Typed(ExecControlResponse),
+    Malformed(Vec<u8>),
+}
+
 pub(super) async fn exec_write(
     state: StubDaemonState,
     req: ExecWriteRequest,
-) -> Result<serde_json::Value, DomainError> {
+) -> Result<ExecWriteReply, DomainError> {
     let expected_daemon_session_id = state.daemon_session_id.lock().await.clone();
     if req.daemon_session_id != expected_daemon_session_id {
         return Err(DomainError::new(
@@ -86,12 +85,11 @@ pub(super) async fn exec_write(
         ));
     }
     if req.chars.is_empty() && req.pty_size.is_none() {
-        return Ok(serde_json::to_value(ExecControlResponse {
+        return Ok(ExecWriteReply::Typed(ExecControlResponse {
             daemon_session_id: req.daemon_session_id,
             daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
             warnings: Vec::new(),
-        })
-        .unwrap());
+        }));
     }
 
     *state.last_exec_write_request.lock().await = Some(req.clone());
@@ -117,22 +115,21 @@ pub(super) async fn exec_write(
     drop(behavior);
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
 
-    let body = match response_behavior {
-        ExecWriteBehavior::MalformedMissingInstanceId => {
-            serde_json::json!({"daemon_session_id": req.daemon_session_id, "warnings": []})
-        }
-        _ => {
-            state.exec_finished.send_replace(true);
-            serde_json::to_value(ExecControlResponse {
-                daemon_session_id: req.daemon_session_id,
-                daemon_instance_id,
-                warnings: Vec::new(),
-            })
-            .unwrap()
-        }
-    };
-
-    Ok(body)
+    if matches!(
+        response_behavior,
+        ExecWriteBehavior::MalformedMissingInstanceId
+    ) {
+        // Deliberately omit required field 2, daemon_instance_id.
+        let mut writer = remote_exec_proto::id_tlv::Writer::new();
+        writer.field(1, req.daemon_session_id.as_bytes()).unwrap();
+        return Ok(ExecWriteReply::Malformed(writer.as_slice().to_vec()));
+    }
+    state.exec_finished.send_replace(true);
+    Ok(ExecWriteReply::Typed(ExecControlResponse {
+        daemon_session_id: req.daemon_session_id,
+        daemon_instance_id,
+        warnings: Vec::new(),
+    }))
 }
 
 pub(super) async fn serve(
@@ -146,13 +143,13 @@ pub(super) async fn serve(
     use remote_exec_proto::wire_contract::*;
     match kind {
         MessageKind::ExecOpen => {
-            match remote_exec_test_support::wire_fixture::decode::<ExecOpen>(body)? {
+            match message_codec::decode::<msg::ExecOpen>(body, stream.protocol_minor())? {
                 ExecOpen::Start(request) => {
                     let response = exec_start(state.clone(), request).await;
                     let id = state.daemon_session_id.lock().await.clone();
                     let delay = *state.exec_start_delay.lock().await;
                     let mut byte = [0; 1];
-                    let sent = tokio::select! {_=tokio::time::sleep(delay)=>write_json(stream,MessageKind::ExecOpened,&response).await.is_ok(),_=tokio::io::AsyncReadExt::read(stream,&mut byte)=>false};
+                    let sent = tokio::select! {_=tokio::time::sleep(delay)=>write_message::<msg::ExecOpened>(stream,&response).await.is_ok(),_=tokio::io::AsyncReadExt::read(stream,&mut byte)=>false};
                     let takeover = if sent {
                         read_frame(stream).await.ok()
                     } else {
@@ -192,9 +189,8 @@ pub(super) async fn serve(
                         .await?;
                         return Ok(());
                     }
-                    write_json(
+                    write_message::<msg::ExecOpened>(
                         stream,
-                        MessageKind::ExecOpened,
                         &ExecControlResponse {
                             daemon_session_id: resume.daemon_session_id.clone(),
                             daemon_instance_id: state.daemon_instance_id.lock().await.clone(),
@@ -211,11 +207,12 @@ pub(super) async fn serve(
                 .exec_terminate_calls
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             state.exec_finished.send_replace(true);
-            write_json(stream, MessageKind::ExecStopped, &ExecStopped {}).await?;
+            write_message::<msg::ExecStopped>(stream, &ExecStopped {}).await?;
             Ok(())
         }
         MessageKind::ExecRelease => {
-            let release: ExecRelease = remote_exec_test_support::wire_fixture::decode(body)?;
+            let release: ExecRelease =
+                message_codec::decode::<msg::ExecRelease>(body, stream.protocol_minor())?;
             state
                 .exec_release_calls
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -261,7 +258,7 @@ pub(super) async fn serve(
             state
                 .exec_active
                 .store(false, std::sync::atomic::Ordering::Release);
-            write_json(stream, MessageKind::ExecReleased, &ExecReleased {}).await?;
+            write_message::<msg::ExecReleased>(stream, &ExecReleased {}).await?;
             Ok(())
         }
         _ => unreachable!(),
@@ -273,7 +270,6 @@ async fn output(
     request: &remote_exec_proto::wire_contract::ExecResume,
 ) -> anyhow::Result<()> {
     use remote_exec_mux::read_frame;
-    use remote_exec_proto::generated::contract::MessageKind;
     use remote_exec_proto::wire_contract::*;
     let delay = *state.exec_attach_delay.lock().await;
     tokio::time::sleep(delay).await;
@@ -284,9 +280,8 @@ async fn output(
     }
     let behavior = *state.exec_start_behavior.lock().await;
     if matches!(behavior, ExecStartBehavior::ZeroOutput) {
-        write_json(
+        write_message::<msg::ExecTerminal>(
             stream,
-            MessageKind::ExecTerminal,
             &SourceTerminal {
                 final_offset: 0,
                 outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
@@ -302,18 +297,16 @@ async fn output(
         ExecStartBehavior::CaptureFailure | ExecStartBehavior::CaptureFailureFirst
     ) {
         let end = if matches!(behavior, ExecStartBehavior::CaptureFailure) {
-            write_json(
+            write_message::<msg::ReplayInfo>(
                 stream,
-                MessageKind::ReplayInfo,
                 &ReplayInfo {
                     earliest_offset: 0,
                     total_bytes: 4,
                 },
             )
             .await?;
-            write_json(
+            write_message::<msg::ExecOutputChunk>(
                 stream,
-                MessageKind::ExecOutputChunk,
                 &ExecOutputChunk {
                     from_offset: 0,
                     text: "kept".into(),
@@ -328,9 +321,8 @@ async fn output(
             &DomainError::new(RpcErrorCode::FileWriteFailed, "replay capture failed")
                 .with_operation("exec_capture"),
         );
-        write_json(
+        write_message::<msg::ExecTerminal>(
             stream,
-            MessageKind::ExecTerminal,
             &SourceTerminal {
                 final_offset: end,
                 outcome: SourceOutcome::CaptureFailed(CaptureFailure {
@@ -342,9 +334,8 @@ async fn output(
         )
         .await?;
     } else if matches!(behavior, ExecStartBehavior::ReplayGap) {
-        write_json(
+        write_message::<msg::ReplayInfo>(
             stream,
-            MessageKind::ReplayInfo,
             &ReplayInfo {
                 earliest_offset: 100,
                 total_bytes: 103,
@@ -352,9 +343,8 @@ async fn output(
         )
         .await?;
         if request.from_offset < 100 {
-            write_json(
+            write_message::<msg::ExecGap>(
                 stream,
-                MessageKind::ExecGap,
                 &GapInfo {
                     from_offset: request.from_offset,
                     to_offset: 100,
@@ -364,9 +354,8 @@ async fn output(
             .await?;
         }
         if request.from_offset < 103 {
-            write_json(
+            write_message::<msg::ExecOutputChunk>(
                 stream,
-                MessageKind::ExecOutputChunk,
                 &ExecOutputChunk {
                     from_offset: request.from_offset.max(100),
                     text: "END"[(request.from_offset.max(100) - 100) as usize..].into(),
@@ -374,9 +363,8 @@ async fn output(
             )
             .await?;
         }
-        write_json(
+        write_message::<msg::ExecTerminal>(
             stream,
-            MessageKind::ExecTerminal,
             &SourceTerminal {
                 final_offset: 103,
                 outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
@@ -390,9 +378,8 @@ async fn output(
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut finished = state.exec_finished.subscribe();
         let initial = *finished.borrow_and_update();
-        write_json(
+        write_message::<msg::ReplayInfo>(
             stream,
-            MessageKind::ReplayInfo,
             &ReplayInfo {
                 earliest_offset: 0,
                 total_bytes: if initial { 16 } else { 5 },
@@ -409,9 +396,8 @@ async fn output(
             let end = start + text.len() as u64;
             if offset < end {
                 let skip = offset.saturating_sub(start) as usize;
-                write_json(
+                write_message::<msg::ExecOutputChunk>(
                     stream,
-                    MessageKind::ExecOutputChunk,
                     &ExecOutputChunk {
                         from_offset: start + skip as u64,
                         text: text[skip..].into(),
@@ -421,9 +407,8 @@ async fn output(
                 offset = end;
             }
         }
-        write_json(
+        write_message::<msg::ExecTerminal>(
             stream,
-            MessageKind::ExecTerminal,
             &SourceTerminal {
                 final_offset: 16,
                 outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
@@ -461,7 +446,8 @@ pub(super) async fn transcript(
     use remote_exec_mux::{read_frame, write_frame};
     use remote_exec_proto::generated::contract::MessageKind;
     use remote_exec_proto::wire_contract::*;
-    let open: TranscriptOpen = remote_exec_test_support::wire_fixture::decode(body)?;
+    let open: TranscriptOpen =
+        message_codec::decode::<msg::TranscriptOpen>(body, stream.protocol_minor())?;
     let store = state
         .transcripts
         .get_or_try_init(|| {
@@ -510,13 +496,25 @@ pub(super) async fn transcript(
         .transcript_open_calls
         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     wait_transcript_response(stream, &state, MessageKind::TranscriptOpen).await?;
-    write_json(stream, MessageKind::TranscriptOpenResult, &opened).await?;
+    write_message::<msg::TranscriptOpenResult>(
+        stream,
+        &TranscriptOpenResult {
+            path: opened.path.display().to_string(),
+            received_offset: opened.received_offset,
+            total_bytes: opened.total_bytes,
+            earliest_offset: opened.earliest_offset,
+            seal: opened.seal,
+        },
+    )
+    .await?;
     loop {
         let (kind, body) = read_frame(stream).await?;
         match kind {
             MessageKind::TranscriptAppendHeader => {
-                let header: TranscriptAppendHeader =
-                    remote_exec_test_support::wire_fixture::decode(&body)?;
+                let header = message_codec::decode::<msg::TranscriptAppendHeader>(
+                    &body,
+                    stream.protocol_minor(),
+                )?;
                 let (kind, bytes) = read_frame(stream).await?;
                 anyhow::ensure!(
                     kind == MessageKind::RawData && bytes.len() as u64 == header.length,
@@ -544,9 +542,8 @@ pub(super) async fn transcript(
                     .await?;
                 let (earliest_offset, through_offset) =
                     store.offsets(&open.public_session_id).await?;
-                write_json(
+                write_message::<msg::TranscriptAck>(
                     stream,
-                    MessageKind::TranscriptAck,
                     &TranscriptAck {
                         earliest_offset,
                         through_offset,
@@ -555,7 +552,8 @@ pub(super) async fn transcript(
                 .await?;
             }
             MessageKind::ExecGap => {
-                let gap: GapInfo = remote_exec_test_support::wire_fixture::decode(&body)?;
+                let gap: GapInfo =
+                    message_codec::decode::<msg::ExecGap>(&body, stream.protocol_minor())?;
                 let reason = match gap.reason {
                     GapReason::ReplayOverflow => remote_exec_host::exec::transcript_store::TranscriptGapReason::ReplayOverflow,
                     GapReason::SinkOutage => remote_exec_host::exec::transcript_store::TranscriptGapReason::SinkOutage,
@@ -571,9 +569,8 @@ pub(super) async fn transcript(
                     .await?;
                 let (earliest_offset, through_offset) =
                     store.offsets(&open.public_session_id).await?;
-                write_json(
+                write_message::<msg::TranscriptAck>(
                     stream,
-                    MessageKind::TranscriptAck,
                     &TranscriptAck {
                         earliest_offset,
                         through_offset,
@@ -583,7 +580,7 @@ pub(super) async fn transcript(
             }
             MessageKind::TranscriptRead => {
                 let request: TranscriptRead =
-                    remote_exec_test_support::wire_fixture::decode(&body)?;
+                    message_codec::decode::<msg::TranscriptRead>(&body, stream.protocol_minor())?;
                 state
                     .transcript_read_calls
                     .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -598,9 +595,8 @@ pub(super) async fn transcript(
                 let from = chunk.from_offset;
                 let total = chunk.total_bytes;
                 let bytes = chunk.bytes;
-                write_json(
+                write_message::<msg::TranscriptReadResult>(
                     stream,
-                    MessageKind::TranscriptReadResult,
                     &TranscriptReadResult {
                         earliest_offset: chunk.earliest_offset,
                         from_offset: from,
@@ -613,7 +609,8 @@ pub(super) async fn transcript(
                 write_frame(stream, MessageKind::RawData, &bytes).await?;
             }
             MessageKind::TranscriptSeal => {
-                let seal: TranscriptSeal = remote_exec_test_support::wire_fixture::decode(&body)?;
+                let seal: TranscriptSeal =
+                    message_codec::decode::<msg::TranscriptSeal>(&body, stream.protocol_minor())?;
                 if *state.transcript_rejected.borrow() == Some(MessageKind::TranscriptSeal) {
                     remote_exec_mux::write_error(
                         stream,
@@ -626,9 +623,8 @@ pub(super) async fn transcript(
                     return Ok(());
                 }
                 let sealed = store.seal(&open.public_session_id, &seal).await?;
-                write_json(
+                write_message::<msg::TranscriptSealed>(
                     stream,
-                    MessageKind::TranscriptSealed,
                     &TranscriptSealed {
                         earliest_offset: sealed.earliest_offset,
                     },

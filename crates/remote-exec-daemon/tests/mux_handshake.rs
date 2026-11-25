@@ -1,7 +1,6 @@
-use remote_exec_test_support::wire_fixture::write_json;
 use std::time::Duration;
 
-use crate::support::rpc_codec::read_response_json;
+use crate::support::rpc_codec::read_reply;
 
 use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MessageKind};
 use remote_exec_proto::wire_contract::{Activate, Hello};
@@ -61,16 +60,17 @@ async fn uncommitted_candidates_cannot_fence_the_incumbent_or_dispatch_business(
     assert!(
         tokio::time::timeout(
             Duration::from_millis(100),
-            read_response_json::<serde_json::Value>(&mut premature, MessageKind::FileReadRequest),
+            read_reply::<remote_exec_proto::generated::messages::message::FileReadComplete>(
+                &mut premature
+            ),
         )
         .await
         .is_err(),
         "candidate dispatched a business request before Activate"
     );
     incumbent.assert_alive().await;
-    write_json(
+    remote_exec_mux::write_message::<remote_exec_proto::generated::messages::message::Activate>(
         &mut candidate.control,
-        MessageKind::Activate,
         &Activate {
             connection_id: incumbent.welcome.connection_id.clone(),
         },
@@ -110,9 +110,8 @@ async fn a_committed_candidate_does_not_revive_the_incumbent_if_its_ack_is_aband
     let fixture = support::spawn::spawn_daemon("candidate-host").await;
     let incumbent = fixture.connect_mux_as("owner").await.unwrap();
     let mut candidate = fixture.connect_candidate_as("owner").await.unwrap();
-    write_json(
+    remote_exec_mux::write_message::<remote_exec_proto::generated::messages::message::Activate>(
         &mut candidate.control,
-        MessageKind::Activate,
         &Activate {
             connection_id: candidate.welcome.connection_id.clone(),
         },

@@ -1,4 +1,4 @@
-use crate::support::rpc_codec::read_response_json;
+use crate::support::rpc_codec::read_reply;
 use remote_exec_mux::MuxState;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWriteRequest};
@@ -21,8 +21,7 @@ async fn mux_welcome_metadata_and_exec_round_trip() {
     assert_eq!(mux.welcome.metadata.target, DEFAULT_TEST_TARGET);
 
     let mut stream = mux
-        .write_request(
-            MessageKind::ExecOpen,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(
             &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
                 cmd: "printf mux-ok".to_string(),
                 workdir: None,
@@ -32,9 +31,10 @@ async fn mux_welcome_metadata_and_exec_round_trip() {
             }),
         )
         .await;
-    let response: ExecControlResponse = read_response_json(&mut stream, MessageKind::ExecOpen)
-        .await
-        .unwrap();
+    let response: ExecControlResponse =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut stream)
+            .await
+            .unwrap();
     assert!(!response.daemon_session_id.is_empty());
     support::exec::accept_start(&mut stream).await;
     let mut output = stream;
@@ -48,10 +48,11 @@ async fn mux_invalid_request_returns_structured_error() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
 
-    let mut stream = mux.write_raw(MessageKind::ExecOpen, b"not-json").await;
-    let error = read_response_json::<serde_json::Value>(&mut stream, MessageKind::ExecOpen)
-        .await
-        .expect_err("invalid request must fail");
+    let mut stream = mux.write_raw(MessageKind::ExecOpen, b"\x80").await;
+    let error =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut stream)
+            .await
+            .expect_err("invalid request must fail");
     let message = error.to_string();
     assert!(message.contains("bad_request"), "{message}");
 }
@@ -86,8 +87,7 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
     let broker_b = support::mux_client::connect(fixture.addr, "broker-b").await;
 
     let mut stream = broker_a
-        .write_request(
-            MessageKind::ExecOpen,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(
             &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
                 cmd: "sleep 30".to_string(),
                 workdir: None,
@@ -97,46 +97,42 @@ async fn two_brokers_can_use_one_daemon_without_cross_broker_access() {
             }),
         )
         .await;
-    let started: ExecControlResponse = read_response_json(&mut stream, MessageKind::ExecOpen)
-        .await
-        .unwrap();
+    let started: ExecControlResponse =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut stream)
+            .await
+            .unwrap();
     support::exec::accept_start(&mut stream).await;
     let daemon_session_id = started.daemon_session_id.clone();
 
     let mut stream = broker_b
-        .write_request(
-            MessageKind::ExecWriteStart,
-            &ExecWriteRequest {
-                daemon_session_id: daemon_session_id.clone(),
-                chars: String::new(),
-                pty_size: None,
-            },
-        )
+        .exec_write(&ExecWriteRequest {
+            daemon_session_id: daemon_session_id.clone(),
+            chars: String::new(),
+            pty_size: None,
+        })
         .await;
-    let error = read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteStart)
-        .await
-        .expect_err("broker B must not access broker A's session");
+    let error = read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+        &mut stream,
+    )
+    .await
+    .expect_err("broker B must not access broker A's session");
     assert!(error.to_string().contains("unauthorized"), "{error}");
 
     let mut stream = broker_a
-        .write_request(
-            MessageKind::ExecWriteStart,
-            &ExecWriteRequest {
-                daemon_session_id,
-                chars: String::new(),
-                pty_size: None,
-            },
-        )
+        .exec_write(&ExecWriteRequest {
+            daemon_session_id,
+            chars: String::new(),
+            pty_size: None,
+        })
         .await;
-    read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteStart)
+    read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(&mut stream)
         .await
         .expect("broker A should still access its own session");
 }
 
 async fn start_sleeping_session(mux: &support::mux_client::TestMux) -> ExecControlResponse {
     let mut stream = mux
-        .write_request(
-            MessageKind::ExecOpen,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(
             &remote_exec_proto::wire_contract::ExecOpen::Start(ExecStartRequest {
                 cmd: "sleep 30".to_string(),
                 workdir: None,
@@ -146,9 +142,10 @@ async fn start_sleeping_session(mux: &support::mux_client::TestMux) -> ExecContr
             }),
         )
         .await;
-    let response = read_response_json(&mut stream, MessageKind::ExecOpen)
-        .await
-        .unwrap();
+    let response =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut stream)
+            .await
+            .unwrap();
     support::exec::accept_start(&mut stream).await;
     response
 }
@@ -175,19 +172,18 @@ async fn global_session_cap_evicts_same_broker_session() {
     assert!(!second.daemon_session_id.is_empty());
 
     let mut stream = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
-            &ExecWriteRequest {
-                daemon_session_id: first_session_id,
-                chars: String::new(),
-                pty_size: None,
-            },
-        )
+        .exec_write(&ExecWriteRequest {
+            daemon_session_id: first_session_id,
+            chars: String::new(),
+            pty_size: None,
+        })
         .await;
     let error = remote_error(
-        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteStart)
-            .await
-            .expect_err("the previous same-broker session should have been retired"),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+            &mut stream,
+        )
+        .await
+        .expect_err("the previous same-broker session should have been retired"),
     );
     assert_eq!(error.code.as_str(), "unknown_session");
 }
@@ -207,19 +203,18 @@ async fn broker_session_quota_evicts_same_broker_session() {
     assert!(!second.daemon_session_id.is_empty());
 
     let mut stream = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
-            &ExecWriteRequest {
-                daemon_session_id: first_session_id,
-                chars: String::new(),
-                pty_size: None,
-            },
-        )
+        .exec_write(&ExecWriteRequest {
+            daemon_session_id: first_session_id,
+            chars: String::new(),
+            pty_size: None,
+        })
         .await;
     let error = remote_error(
-        read_response_json::<ExecControlResponse>(&mut stream, MessageKind::ExecWriteStart)
-            .await
-            .expect_err("the previous same-broker session should have been retired"),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+            &mut stream,
+        )
+        .await
+        .expect_err("the previous same-broker session should have been retired"),
     );
     assert_eq!(error.code.as_str(), "unknown_session");
 }
@@ -246,7 +241,7 @@ async fn exec_attach_rejects_an_unknown_owner_handle() {
     let error = match remote_exec_mux::read_frame(&mut stream).await {
         Ok((MessageKind::Error, body)) => {
             let wire: remote_exec_proto::wire_contract::Error =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                remote_exec_test_support::wire::decode(&body, stream.protocol_minor()).unwrap();
             remote_exec_proto::error::Error::from_wire(&wire)
         }
         other => panic!("expected unknown_session error, got {other:?}"),
@@ -260,11 +255,13 @@ async fn partial_management_frame_does_not_block_native_ping_or_other_streams() 
     use tokio::io::AsyncWriteExt;
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
-    let frame = support::mux_client::frame_bytes(
-        MessageKind::ForwardRemove,
+    let frame = support::mux_client::frame_bytes::<
+        remote_exec_proto::generated::messages::message::ForwardRemove,
+    >(
         &ForwardRemove {
             forward_id: "missing".into(),
         },
+        remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR,
     );
     for cut in 1..frame.len() {
         let mut stream = mux.client.open_stream().await.unwrap();
@@ -291,13 +288,15 @@ async fn streamed_write_start_and_data_resume_at_every_byte_boundary_until_fin()
     let mux = support::mux_client::connect(fixture.addr, "broker-fragments").await;
     let path = fixture.workdir.join("fragmented.txt");
     let contents = "a🙂\nb\n";
-    let start = support::mux_client::frame_bytes(
-        MessageKind::FileWriteStart,
+    let start = support::mux_client::frame_bytes::<
+        remote_exec_proto::generated::messages::message::FileWriteStart,
+    >(
         &FileWriteStart {
             path: path.display().to_string(),
             content_bytes: contents.len() as u64,
             max_bytes: 128,
         },
+        remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR,
     );
     let data = remote_exec_proto::envelope::encode_frame(MessageKind::RawData, contents.as_bytes())
         .unwrap();
@@ -337,10 +336,11 @@ async fn streamed_write_start_and_data_resume_at_every_byte_boundary_until_fin()
                 "all data without FIN must not publish success"
             );
             stream.shutdown().await.unwrap();
-            let response: FileWriteResponse =
-                read_response_json(&mut stream, MessageKind::FileWriteStart)
-                    .await
-                    .unwrap();
+            let response: FileWriteResponse = read_reply::<
+                remote_exec_proto::generated::messages::message::FileWriteResponse,
+            >(&mut stream)
+            .await
+            .unwrap();
             assert!(response.created);
             assert_eq!(response.line_count, 2);
             assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
@@ -362,8 +362,7 @@ async fn streamed_write_reset_or_short_fin_never_publishes_success_and_recovers(
             "truncated.txt"
         });
         let mut stream = mux
-            .write_request(
-                MessageKind::FileWriteStart,
+            .write_request::<remote_exec_proto::generated::messages::message::FileWriteStart>(
                 &FileWriteStart {
                     path: path.display().to_string(),
                     content_bytes: 8,
@@ -382,7 +381,9 @@ async fn streamed_write_reset_or_short_fin_never_publishes_success_and_recovers(
         assert!(
             tokio::time::timeout(
                 std::time::Duration::from_secs(3),
-                read_response_json::<FileWriteResponse>(&mut stream, MessageKind::FileWriteStart)
+                read_reply::<remote_exec_proto::generated::messages::message::FileWriteResponse>(
+                    &mut stream
+                )
             )
             .await
             .unwrap()
@@ -395,13 +396,12 @@ async fn streamed_write_reset_or_short_fin_never_publishes_success_and_recovers(
             content: "recovered\n".into(),
             max_bytes: 128,
         };
-        let mut recovered = mux
-            .write_request(MessageKind::FileWriteStart, &request)
-            .await;
-        let response: FileWriteResponse =
-            read_response_json(&mut recovered, MessageKind::FileWriteStart)
-                .await
-                .unwrap();
+        let mut recovered = mux.file_write(&request).await;
+        let response: FileWriteResponse = read_reply::<
+            remote_exec_proto::generated::messages::message::FileWriteResponse,
+        >(&mut recovered)
+        .await
+        .unwrap();
         assert_eq!(response.line_count, 1);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), request.content);
     }
@@ -450,8 +450,7 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
         (truncated, "file_write_failed", "phase", "receive"),
     ] {
         let mut stream = mux
-            .write_request(
-                MessageKind::FileWriteStart,
+            .write_request::<remote_exec_proto::generated::messages::message::FileWriteStart>(
                 &FileWriteStart {
                     path: path.into(),
                     content_bytes: 6,
@@ -466,7 +465,9 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
         stream.shutdown().await.unwrap();
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            read_response_json::<FileWriteResponse>(&mut stream, MessageKind::FileWriteStart),
+            read_reply::<remote_exec_proto::generated::messages::message::FileWriteResponse>(
+                &mut stream,
+            ),
         )
         .await
         .expect("rejected file write must finish");
@@ -479,18 +480,17 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
         assert_eq!(std::fs::read(fixture.workdir.join(path)).unwrap(), b"ab");
 
         let mut retry = mux
-            .write_request(
-                MessageKind::FileWriteStart,
-                &FileWriteRequest {
-                    path: path.into(),
-                    content: "recovered\n".into(),
-                    max_bytes: 64,
-                },
-            )
+            .file_write(&FileWriteRequest {
+                path: path.into(),
+                content: "recovered\n".into(),
+                max_bytes: 64,
+            })
             .await;
         let recovered: FileWriteResponse = tokio::time::timeout(
             Duration::from_secs(3),
-            read_response_json(&mut retry, MessageKind::FileWriteStart),
+            read_reply::<remote_exec_proto::generated::messages::message::FileWriteResponse>(
+                &mut retry,
+            ),
         )
         .await
         .expect("a subsequent write must complete on the same connection")
@@ -511,8 +511,7 @@ async fn streamed_write_retains_unicode_decoder_state_between_data_messages() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-split-unicode").await;
     let mut stream = mux
-        .write_request(
-            MessageKind::FileWriteStart,
+        .write_request::<remote_exec_proto::generated::messages::message::FileWriteStart>(
             &FileWriteStart {
                 path: "split.txt".into(),
                 content_bytes: 8,
@@ -528,9 +527,11 @@ async fn streamed_write_retains_unicode_decoder_state_between_data_messages() {
     tokio::io::AsyncWriteExt::shutdown(&mut stream)
         .await
         .unwrap();
-    let response: FileWriteResponse = read_response_json(&mut stream, MessageKind::FileWriteStart)
-        .await
-        .unwrap();
+    let response: FileWriteResponse = read_reply::<
+        remote_exec_proto::generated::messages::message::FileWriteResponse,
+    >(&mut stream)
+    .await
+    .unwrap();
     assert_eq!(response.line_count, 2);
     assert_eq!(
         std::fs::read_to_string(fixture.workdir.join("split.txt")).unwrap(),
@@ -550,13 +551,13 @@ async fn complete_rpc_request_with_fin_still_executes_and_returns_its_response()
         content: "a complete request survives request-side FIN".into(),
         max_bytes: 100,
     };
-    let mut stream = mux
-        .write_request(MessageKind::FileWriteStart, &request)
-        .await;
+    let mut stream = mux.file_write(&request).await;
     stream.shutdown().await.unwrap();
     let response: FileWriteResponse = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        read_response_json(&mut stream, MessageKind::FileWriteStart),
+        read_reply::<remote_exec_proto::generated::messages::message::FileWriteResponse>(
+            &mut stream,
+        ),
     )
     .await
     .expect("half-closing the request must not prevent a response")
@@ -574,8 +575,7 @@ async fn one_large_raw_frame_streams_to_disk_without_waiting_for_its_whole_body(
     let mux = support::mux_client::connect(fixture.addr, "broker-large-write-frame").await;
     let bytes = vec![b'x'; 8 * 1024 * 1024 - 1];
     let mut stream = mux
-        .write_request(
-            MessageKind::FileWriteStart,
+        .write_request::<remote_exec_proto::generated::messages::message::FileWriteStart>(
             &FileWriteStart {
                 path: "large-frame.txt".into(),
                 content_bytes: bytes.len() as u64,
@@ -588,10 +588,11 @@ async fn one_large_raw_frame_streams_to_disk_without_waiting_for_its_whole_body(
             .await
             .unwrap();
         stream.shutdown().await.unwrap();
-        let response: FileWriteResponse =
-            read_response_json(&mut stream, MessageKind::FileWriteStart)
-                .await
-                .unwrap();
+        let response: FileWriteResponse = read_reply::<
+            remote_exec_proto::generated::messages::message::FileWriteResponse,
+        >(&mut stream)
+        .await
+        .unwrap();
         assert_eq!(response.line_count, 1);
     })
     .await

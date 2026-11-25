@@ -1,4 +1,4 @@
-//! Explicit fixture adapters. Production wire values never pass through JSON.
+//! JSON fixtures for codec conformance tests; behavior tests use `wire`.
 use remote_exec_proto::{
     generated::contract::MessageKind,
     id_tlv::value::{self, Value},
@@ -57,109 +57,6 @@ pub fn decode_wire_body_json(
     }
 }
 
-/// Tests deliberately sending invalid typed requests still send malformed TLV.
-pub fn encode_request<T: Serialize>(kind: MessageKind, request: &T) -> Vec<u8> {
-    encode_wire_body_json(kind, serde_json::to_value(request).unwrap(), 0)
-        .unwrap_or_else(|_| vec![0])
-}
-
-pub async fn write_json<W: remote_exec_mux::FrameWrite + tokio::io::AsyncWrite, T: Serialize>(
-    writer: &mut W,
-    kind: MessageKind,
-    value: &T,
-) -> Result<(), remote_exec_mux::FrameError> {
-    if kind == MessageKind::FileWriteStart {
-        if let Ok(request) = serde_json::from_value::<remote_exec_proto::rpc::FileWriteRequest>(
-            serde_json::to_value(value).expect("serialize file write fixture"),
-        ) {
-            return remote_exec_mux::file::send_file_write(writer, &request).await;
-        }
-    }
-    if kind == MessageKind::ExecWriteStart {
-        if let Ok(request) = serde_json::from_value::<remote_exec_proto::rpc::ExecWriteRequest>(
-            serde_json::to_value(value).expect("serialize stdin fixture"),
-        ) {
-            return remote_exec_mux::exec::send_exec_write(writer, &request).await;
-        }
-    }
-    remote_exec_mux::write_frame(writer, kind, &encode_request(kind, value)).await
-}
-
-pub async fn read_response_json<T: DeserializeOwned>(
-    stream: &mut remote_exec_mux::MuxStream,
-    request_kind: MessageKind,
-) -> Result<T, remote_exec_mux::RpcError> {
-    use remote_exec_proto::generated::messages::{RpcOperation, message};
-    let guard = stream.abort_guard();
-    if request_kind == MessageKind::ImageReadRequest {
-        let response = remote_exec_mux::image::read_image_response(stream, 20 * 1024 * 1024).await;
-        if matches!(&response, Ok(_) | Err(remote_exec_mux::RpcError::Remote(_))) {
-            guard.disarm();
-        }
-        return response.and_then(|response| {
-            serde_json::to_value(response)
-                .and_then(serde_json::from_value)
-                .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()))
-        });
-    }
-    if request_kind == MessageKind::FileReadRequest {
-        let response = remote_exec_mux::file::read_file_response(stream, u64::MAX).await;
-        if matches!(&response, Ok(_) | Err(remote_exec_mux::RpcError::Remote(_))) {
-            guard.disarm();
-        }
-        return response.and_then(|response| {
-            serde_json::to_value(response)
-                .and_then(serde_json::from_value)
-                .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()))
-        });
-    }
-    let (kind, body) = remote_exec_mux::read_frame(stream).await?;
-    if kind == MessageKind::Error {
-        let wire = remote_exec_proto::message_codec::decode::<message::Error>(
-            &body,
-            stream.protocol_minor(),
-        )
-        .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()))?;
-        guard.disarm();
-        return Err(remote_exec_mux::RpcError::Remote(
-            remote_exec_mux::wire_to_domain(&wire),
-        ));
-    }
-    let expected = match request_kind {
-        MessageKind::FileWriteStart => MessageKind::FileWriteResponse,
-        MessageKind::ExecWriteStart => MessageKind::ExecWriteResponse,
-        MessageKind::ExecOpen => MessageKind::ExecOpened,
-        MessageKind::ExecRelease => MessageKind::ExecReleased,
-        other => RpcOperation::from_request_kind(other)
-            .expect("fixture request must have a response")
-            .response_kind(),
-    };
-    if kind != expected {
-        return Err(remote_exec_mux::RpcError::Protocol(format!(
-            "expected {}, received {}",
-            expected.name(),
-            kind.name()
-        )));
-    }
-    let value = decode_wire_body_json(expected, &body, stream.protocol_minor())
-        .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()))?;
-    let result = serde_json::from_value(value)
-        .map_err(|error| remote_exec_mux::RpcError::Protocol(error.to_string()));
-    if result.is_ok() {
-        guard.disarm();
-    }
-    result
-}
-
-/// Typed baseline decode for protocol tests, without a JSON intermediate.
-pub fn decode<T: Value>(body: &[u8]) -> Result<T, value::CodecError> {
-    value::decode(body, 0)
-}
-
-pub fn encode<T: Value>(value: &T) -> Result<Vec<u8>, value::CodecError> {
-    value::encode(value, 0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,9 +103,8 @@ mod tests {
             encode_typed_body_json(MessageKind::RawData, serde_json::json!([0, 255]), 0).is_err()
         );
         assert!(decode_typed_body_json(MessageKind::RawData, &[0, 255], 0).is_err());
-        assert_eq!(
-            encode_request(MessageKind::FileReadRequest, &serde_json::json!({})),
-            [0]
+        assert!(
+            encode_wire_body_json(MessageKind::FileReadRequest, serde_json::json!({}), 0,).is_err()
         );
     }
 }

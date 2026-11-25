@@ -1,7 +1,6 @@
 use super::*;
 #[cfg(feature = "winpty")]
-use crate::support::rpc_codec::read_response_json;
-use remote_exec_proto::generated::contract::MessageKind;
+use crate::support::rpc_codec::read_reply;
 
 const WINDOWS_PIPE_MODE_EXTERNAL_PIPELINE_CMD: &str =
     r#"echo marker&echo external|findstr .&echo done"#;
@@ -25,7 +24,7 @@ pub(super) fn configured_shell_case() -> common::ConfiguredShellCase {
 }
 
 pub(super) fn long_running_command() -> ExecStartRequest {
-    windows_cmd_start_request("ping -n 31 127.0.0.1 >nul", false, Some(1))
+    windows_cmd_start_request("ping -n 31 127.0.0.1 >nul", false)
 }
 
 #[tokio::test]
@@ -33,15 +32,9 @@ async fn exec_start_allows_login_requests_on_windows_when_enabled() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_start_request_with_shell(
-                Some("cmd.exe"),
-                "echo windows-ready",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-                true,
-            ),
+        .exec_start_and_collect(
+            &windows_start_request_with_shell(Some("cmd.exe"), "echo windows-ready", false, true),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -72,9 +65,9 @@ async fn exec_start_runs_quoted_cmd_script_path_with_spaces_on_windows() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_cmd_start_request(&command, false, Some(COMPLETED_COMMAND_WAIT_MS)),
+        .exec_start_and_collect(
+            &windows_cmd_start_request(&command, false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -87,13 +80,9 @@ async fn exec_start_preserves_default_powershell_nested_cmd_quotes_on_windows() 
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_start_request(
-                r#"cmd /c "echo hello world""#,
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
+        .exec_start_and_collect(
+            &windows_start_request(r#"cmd /c "echo hello world""#, false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -109,18 +98,16 @@ async fn exec_start_rejects_login_requests_on_windows_when_disabled_by_config() 
     )
     .await;
 
-    let err = fixture
-        .rpc_error(
-            "/v1/exec/start",
-            &windows_start_request_with_shell(
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .exec_start(&windows_start_request_with_shell(
                 Some("cmd.exe"),
                 "echo should-not-run",
                 false,
-                Some(250),
                 true,
-            ),
-        )
-        .await;
+            ))
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "login_shell_disabled");
 }
@@ -132,15 +119,9 @@ async fn exec_start_prefers_git_bash_when_shell_is_omitted_on_windows() {
 
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &test_exec_start_request(
-                None,
-                "printf '%s' git-bash-ready",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-                Some(false),
-            ),
+        .exec_start_and_collect(
+            &test_exec_start_request(None, "printf '%s' git-bash-ready", false, Some(false)),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -155,15 +136,14 @@ async fn exec_start_resolves_bare_bash_shell_requests_to_git_bash_on_windows() {
 
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &windows_start_request_with_shell(
                 Some("bash.exe"),
                 "printf '%s' explicit-git-bash",
                 false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
                 false,
             ),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -181,16 +161,15 @@ async fn exec_start_preserves_workdir_for_git_bash_login_shells_on_windows() {
     std::fs::create_dir_all(&workdir).unwrap();
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &ExecStartRequest {
                 cmd: "printf '%s' \"$(pwd -W)\"".to_string(),
                 workdir: Some(workdir.display().to_string()),
                 shell: Some("bash.exe".to_string()),
                 tty: false,
-                collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
                 login: Some(true),
             },
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -208,16 +187,15 @@ async fn exec_start_accepts_msys_style_workdir_on_windows() {
     std::fs::create_dir_all(&workdir).unwrap();
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &ExecStartRequest {
                 cmd: "echo %CD%".to_string(),
                 workdir: Some(support::msys_style_path(&workdir)),
                 shell: Some("cmd.exe".to_string()),
                 tty: false,
-                collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
                 login: Some(false),
             },
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -243,16 +221,15 @@ async fn exec_start_accepts_windows_posix_root_workdirs_on_windows() {
     std::fs::create_dir_all(&workdir).unwrap();
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &ExecStartRequest {
                 cmd: "echo %CD%".to_string(),
                 workdir: Some("/tmp/demo".to_string()),
                 shell: Some("cmd.exe".to_string()),
                 tty: false,
-                collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
                 login: Some(false),
             },
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -276,15 +253,9 @@ async fn exec_start_resolves_windows_posix_root_shells_and_sets_chere_invoking()
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &test_exec_start_request(
-                None,
-                "printf '%s' \"$CHERE_INVOKING\"",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-                Some(true),
-            ),
+        .exec_start_and_collect(
+            &test_exec_start_request(None, "printf '%s' \"$CHERE_INVOKING\"", false, Some(true)),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -311,15 +282,9 @@ async fn exec_start_uses_git_bash_login_profiles_when_shell_is_omitted() {
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &test_exec_start_request(
-                None,
-                "printf '%s' \"$LOGIN_SENTINEL\"",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-                None,
-            ),
+        .exec_start_and_collect(
+            &test_exec_start_request(None, "printf '%s' \"$LOGIN_SENTINEL\"", false, None),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -333,18 +298,16 @@ async fn exec_start_rejects_tty_when_disabled_by_config_on_windows() {
         support::spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, r#"pty = "none""#)
             .await;
 
-    let err = fixture
-        .rpc_error(
-            "/v1/exec/start",
-            &windows_start_request_with_shell(
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .exec_start(&windows_start_request_with_shell(
                 Some("cmd.exe"),
                 "echo should-not-run",
                 true,
-                Some(250),
                 false,
-            ),
-        )
-        .await;
+            ))
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "tty_disabled");
 }
@@ -363,15 +326,14 @@ async fn exec_start_prefers_git_bash_for_windows_pty_when_shell_is_omitted() {
 
     for_each_windows_pty_backend!(backend, fixture, {
         let response = fixture
-            .exec_and_collect::<ExecStartRequest>(
-                "/v1/exec/start",
+            .exec_start_and_collect(
                 &windows_git_bash_start_request(
                     None,
                     "printf '%s' git-bash-pty-ready",
                     true,
-                    Some(COMPLETED_COMMAND_WAIT_MS),
                     false,
                 ),
+                std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
             )
             .await;
 
@@ -413,16 +375,15 @@ async fn exec_start_preserves_workdir_for_git_bash_login_shells_over_windows_pty
         std::fs::create_dir_all(&workdir).unwrap();
 
         let response = fixture
-            .exec_and_collect::<ExecStartRequest>(
-                "/v1/exec/start",
+            .exec_start_and_collect(
                 &ExecStartRequest {
                     cmd: "printf '%s' \"$(pwd -W)\"".to_string(),
                     workdir: Some(workdir.display().to_string()),
                     shell: Some("bash.exe".to_string()),
                     tty: true,
-                    collect_wait_ms: Some(COMPLETED_COMMAND_WAIT_MS),
                     login: Some(true),
                 },
+                std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
             )
             .await;
 
@@ -452,14 +413,7 @@ async fn env_overlay_is_applied_in_pipe_mode_on_windows() {
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_start_request(
-                r#"[Console]::Out.Write("$env:TERM|$env:NO_COLOR|$env:PAGER|$env:GIT_PAGER|$env:CODEX_CI|$env:LANG|$env:LC_CTYPE|$env:LC_ALL")"#,
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
-        )
+        .exec_start_and_collect(&windows_start_request(r#"[Console]::Out.Write("$env:TERM|$env:NO_COLOR|$env:PAGER|$env:GIT_PAGER|$env:CODEX_CI|$env:LANG|$env:LC_CTYPE|$env:LC_ALL")"#, false), std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS))
         .await;
 
     assert_eq!(response.exit_code, Some(0));
@@ -475,14 +429,7 @@ async fn env_overlay_is_applied_in_pty_mode_on_windows() {
     let environment = env_overlay_environment();
     for_each_windows_pty_backend_with_environment!(backend, fixture, environment, {
         let response = fixture
-            .exec_and_collect::<ExecStartRequest>(
-                "/v1/exec/start",
-                &windows_start_request(
-                    r#"[Console]::Out.Write("$env:TERM|$env:NO_COLOR|$env:PAGER|$env:GIT_PAGER|$env:CODEX_CI|$env:LANG|$env:LC_CTYPE|$env:LC_ALL")"#,
-                    true,
-                    Some(COMPLETED_COMMAND_WAIT_MS),
-                ),
-            )
+            .exec_start_and_collect(&windows_start_request(r#"[Console]::Out.Write("$env:TERM|$env:NO_COLOR|$env:PAGER|$env:GIT_PAGER|$env:CODEX_CI|$env:LANG|$env:LC_CTYPE|$env:LC_ALL")"#, true), std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS))
             .await;
 
         assert_eq!(
@@ -507,13 +454,9 @@ async fn exec_push_preserves_output_larger_than_the_default_preview_on_windows()
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_start_request(
-                "[Console]::Out.Write(('x ' * 25000))",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
+        .exec_start_and_collect(
+            &windows_start_request("[Console]::Out.Write(('x ' * 25000))", false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -527,13 +470,9 @@ async fn exec_push_preserves_complete_output_on_windows() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_start_request(
-                "[Console]::Out.Write(('a' * 100))",
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
+        .exec_start_and_collect(
+            &windows_start_request("[Console]::Out.Write(('a' * 100))", false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -546,13 +485,9 @@ async fn exec_push_preserves_trailing_newline_on_windows() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_start_request(
-                r#"[Console]::Out.Write("one two`n")"#,
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
+        .exec_start_and_collect(
+            &windows_start_request(r#"[Console]::Out.Write("one two`n")"#, false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -564,9 +499,9 @@ async fn exec_push_preserves_trailing_newline_on_windows() {
 async fn exec_push_preserves_all_pty_output_between_collections_on_windows() {
     for_each_windows_pty_backend!(backend, fixture, {
         let started = fixture
-            .exec_and_collect::<ExecStartRequest>(
-                "/v1/exec/start",
-                &windows_start_request(&windows_probe_command("delayed_tokens"), true, Some(250)),
+            .exec_start_and_collect(
+                &windows_start_request(&windows_probe_command("delayed_tokens"), true),
+                std::time::Duration::from_millis(250),
             )
             .await;
         assert!(
@@ -576,17 +511,16 @@ async fn exec_push_preserves_all_pty_output_between_collections_on_windows() {
         );
 
         let response = fixture
-            .exec_and_collect::<ExecWriteRequest>(
-                "/v1/exec/write",
+            .exec_write_and_collect(
                 &ExecWriteRequest {
                     daemon_session_id: started
                         .daemon_session_id()
                         .expect("live session")
                         .to_string(),
                     chars: String::new(),
-                    collect_wait_ms: Some(5_000),
                     pty_size: None,
                 },
+                std::time::Duration::from_millis(5_000),
             )
             .await;
 
@@ -628,9 +562,9 @@ async fn exec_start_normalizes_winpty_repainted_split_lines_on_windows() {
     .await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_cmd_start_request("echo hello", true, Some(COMPLETED_COMMAND_WAIT_MS)),
+        .exec_start_and_collect(
+            &windows_cmd_start_request("echo hello", true),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -669,9 +603,9 @@ async fn exec_write_resizes_winpty_sessions_on_windows() {
     .await;
     let command = "$null = [Console]::In.ReadLine(); [Console]::Out.WriteLine(\"SIZE:$([Console]::WindowHeight):$([Console]::WindowWidth)\"); Start-Sleep -Seconds 1";
     let started = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_start_request(command, true, Some(250)),
+        .exec_start_and_collect(
+            &windows_start_request(command, true),
+            std::time::Duration::from_millis(250),
         )
         .await;
 
@@ -681,17 +615,16 @@ async fn exec_write_resizes_winpty_sessions_on_windows() {
         .expect("live session")
         .to_string();
     let mut response = fixture
-        .exec_and_collect::<ExecWriteRequest>(
-            "/v1/exec/write",
+        .exec_write_and_collect(
             &ExecWriteRequest {
                 daemon_session_id: session_id.clone(),
                 chars: "go\n".to_string(),
-                collect_wait_ms: Some(1_000),
                 pty_size: Some(remote_exec_proto::rpc::ExecPtySize {
                     rows: 33,
                     cols: 101,
                 }),
             },
+            std::time::Duration::from_millis(1_000),
         )
         .await;
 
@@ -701,14 +634,13 @@ async fn exec_write_resizes_winpty_sessions_on_windows() {
             break;
         }
         response = fixture
-            .exec_and_collect::<ExecWriteRequest>(
-                "/v1/exec/write",
+            .exec_write_and_collect(
                 &ExecWriteRequest {
                     daemon_session_id: session_id.clone(),
                     chars: String::new(),
-                    collect_wait_ms: Some(1_000),
                     pty_size: None,
                 },
+                std::time::Duration::from_millis(1_000),
             )
             .await;
         output.push_str(&response.output);
@@ -724,9 +656,9 @@ async fn exec_write_resizes_winpty_sessions_on_windows() {
 async fn exec_write_rejects_non_tty_sessions_when_chars_are_present_on_windows() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let started = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_start_request("Start-Sleep -Seconds 1", false, Some(250)),
+        .exec_start_and_collect(
+            &windows_start_request("Start-Sleep -Seconds 1", false),
+            std::time::Duration::from_millis(250),
         )
         .await;
 
@@ -734,17 +666,15 @@ async fn exec_write_rejects_non_tty_sessions_when_chars_are_present_on_windows()
         .daemon_session_id()
         .expect("live session")
         .to_string();
-    let err = fixture
-        .rpc_error(
-            "/v1/exec/write",
-            &ExecWriteRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .exec_write(&ExecWriteRequest {
                 daemon_session_id: session_id,
                 chars: "pwd\n".to_string(),
-                collect_wait_ms: Some(250),
                 pty_size: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "invalid_non_pty_input");
     assert!(err.message.is_empty());
@@ -755,13 +685,9 @@ async fn exec_output_preserves_pipe_mode_output_after_external_pipeline_steps_on
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_cmd_start_request(
-                WINDOWS_PIPE_MODE_EXTERNAL_PIPELINE_CMD,
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
+        .exec_start_and_collect(
+            &windows_cmd_start_request(WINDOWS_PIPE_MODE_EXTERNAL_PIPELINE_CMD, false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -778,13 +704,9 @@ async fn exec_output_uses_one_pipe_for_stdout_and_stderr_in_pipe_mode_on_windows
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .exec_and_collect::<ExecStartRequest>(
-            "/v1/exec/start",
-            &windows_cmd_start_request(
-                WINDOWS_PIPE_MODE_STDOUT_STDERR_CMD,
-                false,
-                Some(COMPLETED_COMMAND_WAIT_MS),
-            ),
+        .exec_start_and_collect(
+            &windows_cmd_start_request(WINDOWS_PIPE_MODE_STDOUT_STDERR_CMD, false),
+            std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
         )
         .await;
 
@@ -802,43 +724,28 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
 
     for_each_windows_pty_backend!(backend, fixture, {
         let slow = fixture
-            .exec_and_collect::<ExecStartRequest>(
-                "/v1/exec/start",
-                &windows_cmd_start_request(
-                    "echo slow & ping -n 30 127.0.0.1 >nul",
-                    true,
-                    Some(250),
-                ),
+            .exec_start_and_collect(
+                &windows_cmd_start_request("echo slow & ping -n 30 127.0.0.1 >nul", true),
+                std::time::Duration::from_millis(250),
             )
             .await;
         let fast = fixture
-            .exec_and_collect::<ExecStartRequest>(
-                "/v1/exec/start",
-                &windows_cmd_start_request(
-                    "setlocal EnableDelayedExpansion & set /P line= & echo !line! & ping -n 30 127.0.0.1 >nul",
-                    true,
-                    Some(250),
-                ),
-            )
+            .exec_start_and_collect(&windows_cmd_start_request("setlocal EnableDelayedExpansion & set /P line= & echo !line! & ping -n 30 127.0.0.1 >nul", true), std::time::Duration::from_millis(250))
             .await;
 
         let slow_mux = fixture.connect_mux().await;
         let slow_session_id = slow.daemon_session_id().expect("slow session").to_string();
         let slow_poll = tokio::spawn(async move {
             let mut stream = slow_mux
-                .write_request(
-                    MessageKind::ExecWriteStart,
-                    &ExecWriteRequest {
-                        daemon_session_id: slow_session_id,
-                        chars: String::new(),
-                        collect_wait_ms: Some(5_000),
-                        pty_size: None,
-                    },
-                )
+                .exec_write(&ExecWriteRequest {
+                    daemon_session_id: slow_session_id,
+                    chars: String::new(),
+                    pty_size: None,
+                })
                 .await;
-            crate::support::rpc_codec::read_response_json::<
-                remote_exec_proto::rpc::ExecControlResponse,
-            >(&mut stream, MessageKind::ExecWriteStart)
+            read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+                &mut stream,
+            )
             .await
             .unwrap()
         });
@@ -850,14 +757,13 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
         let started = Instant::now();
         let fast_session_id = fast.daemon_session_id().expect("fast session").to_string();
         let fast_response = fixture
-            .exec_and_collect::<ExecWriteRequest>(
-                "/v1/exec/write",
+            .exec_write_and_collect(
                 &ExecWriteRequest {
                     daemon_session_id: fast_session_id.clone(),
                     chars: "ping\n".to_string(),
-                    collect_wait_ms: Some(250),
                     pty_size: None,
                 },
+                std::time::Duration::from_millis(250),
             )
             .await;
 
@@ -870,14 +776,13 @@ async fn exec_write_does_not_block_unrelated_sessions_on_same_daemon_on_windows(
         let mut fast_output = fast_response.output.clone();
         if fast_output.is_empty() && fast_response.running() {
             let poll = fixture
-                .exec_and_collect::<ExecWriteRequest>(
-                    "/v1/exec/write",
+                .exec_write_and_collect(
                     &ExecWriteRequest {
                         daemon_session_id: fast_session_id,
                         chars: String::new(),
-                        collect_wait_ms: Some(1_000),
                         pty_size: None,
                     },
+                    std::time::Duration::from_millis(1_000),
                 )
                 .await;
             fast_output.push_str(&poll.output);
@@ -929,15 +834,14 @@ async fn exec_start_accepts_git_bash_aliases_on_windows() {
     for alias in ["bash", "sh", "git-bash"] {
         let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
         let response = fixture
-            .exec_and_collect::<ExecStartRequest>(
-                "/v1/exec/start",
+            .exec_start_and_collect(
                 &windows_start_request_with_shell(
                     Some(alias),
                     "printf '%s' alias-ok",
                     false,
-                    Some(COMPLETED_COMMAND_WAIT_MS),
                     false,
                 ),
+                std::time::Duration::from_millis(COMPLETED_COMMAND_WAIT_MS),
             )
             .await;
 
@@ -970,8 +874,7 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
     .await;
     let mux = fixture.connect_mux().await;
     let mut started = mux
-        .write_request(
-            MessageKind::ExecOpen,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(
             &remote_exec_proto::wire_contract::ExecOpen::Start(
                 remote_exec_proto::rpc::ExecStartRequest {
                     cmd: "echo ready & ping -n 31 127.0.0.1 >nul".into(),
@@ -983,9 +886,10 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
             ),
         )
         .await;
-    let response: ExecControlResponse = read_response_json(&mut started, MessageKind::ExecOpen)
-        .await
-        .unwrap();
+    let response: ExecControlResponse =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut started)
+            .await
+            .unwrap();
     support::exec::accept_start(&mut started).await;
     let request = remote_exec_proto::rpc::ExecWriteRequest {
         daemon_session_id: response.daemon_session_id.clone(),
@@ -1011,8 +915,7 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
     // do not infer a blocked WriteFile from the command's lack of stdin reads.
     mux.assert_alive().await;
     let mut stop = mux
-        .write_request(
-            MessageKind::ExecStop,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecStop>(
             &remote_exec_proto::wire_contract::ExecStop {
                 daemon_session_id: response.daemon_session_id.clone(),
                 cause: remote_exec_proto::wire_contract::ExecCloseCause::Stopped,
@@ -1021,7 +924,7 @@ async fn winpty_large_stdin_and_stop_keep_control_and_retirement_usable() {
         .await;
     let _: remote_exec_proto::wire_contract::ExecStopped = tokio::time::timeout(
         Duration::from_secs(5),
-        read_response_json(&mut stop, MessageKind::ExecStop),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecStopped>(&mut stop),
     )
     .await
     .unwrap()

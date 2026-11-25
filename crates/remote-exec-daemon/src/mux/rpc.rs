@@ -292,18 +292,24 @@ mod tests {
         for kind in [MessageKind::FileWriteStart, MessageKind::TranscriptOpen] {
             let mut request = client.open_stream().await.unwrap();
             let body = if kind == MessageKind::FileWriteStart {
-                remote_exec_test_support::wire_fixture::encode(&FileWriteStart {
-                    path: path.to_string_lossy().into_owned(),
-                    content_bytes: 26,
-                    max_bytes: 1024,
-                })
+                remote_exec_test_support::wire::encode(
+                    &FileWriteStart {
+                        path: path.to_string_lossy().into_owned(),
+                        content_bytes: 26,
+                        max_bytes: 1024,
+                    },
+                    request.protocol_minor(),
+                )
                 .unwrap()
             } else {
-                remote_exec_test_support::wire_fixture::encode(&TranscriptOpen {
-                    mode: remote_exec_proto::wire_contract::TranscriptOpenMode::CreateNew,
-                    from_offset: 0,
-                    public_session_id: "stale-transcript".into(),
-                })
+                remote_exec_test_support::wire::encode(
+                    &TranscriptOpen {
+                        mode: remote_exec_proto::wire_contract::TranscriptOpenMode::CreateNew,
+                        from_offset: 0,
+                        public_session_id: "stale-transcript".into(),
+                    },
+                    request.protocol_minor(),
+                )
                 .unwrap()
             };
             remote_exec_mux::write_frame(&mut request, kind, &body)
@@ -311,10 +317,11 @@ mod tests {
                 .unwrap();
             let mut delayed = inbound.recv().await.unwrap();
             let (kind, body) = remote_exec_mux::read_frame(&mut delayed).await.unwrap();
+            let minor = delayed.protocol_minor();
             if kind == MessageKind::FileWriteStart {
                 super::super::file::serve_write(
                     delayed,
-                    remote_exec_test_support::wire_fixture::decode(&body).unwrap(),
+                    remote_exec_test_support::wire::decode(&body, minor).unwrap(),
                     state.clone(),
                     cancel.clone(),
                     Duration::from_secs(1),
@@ -323,7 +330,7 @@ mod tests {
             } else {
                 super::super::transcript::serve(
                     delayed,
-                    remote_exec_test_support::wire_fixture::decode(&body).unwrap(),
+                    remote_exec_test_support::wire::decode(&body, minor).unwrap(),
                     state.clone(),
                     cancel.clone(),
                     ownership.clone(),

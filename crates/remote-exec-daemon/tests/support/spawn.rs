@@ -308,7 +308,7 @@ async fn spawn_daemon_with_pty_mode(
     let err = startup_failure_error(
         target,
         addr,
-        "health endpoint",
+        "mux handshake",
         startup,
         shutdown,
         server_thread,
@@ -465,7 +465,7 @@ exec_output = {{ dir = {exec_output_dir} }}
     let err = startup_failure_error(
         target,
         addr,
-        "health endpoint",
+        "mux handshake",
         startup,
         shutdown,
         server_thread,

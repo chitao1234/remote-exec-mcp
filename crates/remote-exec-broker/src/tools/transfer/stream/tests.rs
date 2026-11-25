@@ -1,5 +1,6 @@
 use super::*;
-use remote_exec_test_support::wire_fixture::write_json;
+use remote_exec_mux::write_message;
+use remote_exec_proto::generated::messages::message as msg;
 use std::pin::Pin;
 
 use remote_exec_mux::{FrameWrite, Framed, MuxError, read_frame, write_frame};
@@ -389,7 +390,7 @@ async fn caller_cancellation_resets_destination_while_finish_is_running() {
         .await
     });
     read_frame(&mut source_peer).await.unwrap();
-    write_json(&mut source_peer, MessageKind::TransferComplete, &complete())
+    write_message::<msg::TransferComplete>(&mut source_peer, &complete())
         .await
         .unwrap();
     assert_eq!(
@@ -427,13 +428,9 @@ async fn normal_finish_is_not_limited_by_abort_timeout_and_preserves_both_warnin
             code: "source_warning".into(),
             message: "source warning".into(),
         });
-        write_json(
-            &mut source_peer,
-            MessageKind::TransferComplete,
-            &source_complete,
-        )
-        .await
-        .unwrap();
+        write_message::<msg::TransferComplete>(&mut source_peer, &source_complete)
+            .await
+            .unwrap();
         assert_eq!(
             read_frame(&mut destination_peer).await.unwrap().0,
             MessageKind::TransferComplete
@@ -445,13 +442,9 @@ async fn normal_finish_is_not_limited_by_abort_timeout_and_preserves_both_warnin
             code: "destination_warning".into(),
             message: "destination warning".into(),
         });
-        write_json(
-            &mut destination_peer,
-            MessageKind::TransferComplete,
-            &destination_complete,
-        )
-        .await
-        .unwrap();
+        write_message::<msg::TransferComplete>(&mut destination_peer, &destination_complete)
+            .await
+            .unwrap();
         let complete = result(task).await.unwrap();
         assert_eq!(complete.warnings.len(), 2);
         assert_eq!(complete.committed_roots, ["/destination"]);
@@ -473,7 +466,7 @@ async fn destination_fin_failure_preserves_its_authoritative_completion() {
         .await
     });
     read_frame(&mut source_peer).await.unwrap();
-    write_json(&mut source_peer, MessageKind::TransferComplete, &complete())
+    write_message::<msg::TransferComplete>(&mut source_peer, &complete())
         .await
         .unwrap();
     assert_eq!(
@@ -481,13 +474,9 @@ async fn destination_fin_failure_preserves_its_authoritative_completion() {
         MessageKind::TransferComplete
     );
     let expected = complete();
-    write_json(
-        &mut destination_peer,
-        MessageKind::TransferComplete,
-        &expected,
-    )
-    .await
-    .unwrap();
+    write_message::<msg::TransferComplete>(&mut destination_peer, &expected)
+        .await
+        .unwrap();
     assert_eq!(result(task).await.unwrap(), expected);
     assert_eq!(shutdowns.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
@@ -508,7 +497,7 @@ async fn source_fin_failure_still_waits_for_authoritative_destination_success_or
             .await
         });
         read_frame(&mut source_peer).await.unwrap();
-        write_json(&mut source_peer, MessageKind::TransferComplete, &complete())
+        write_message::<msg::TransferComplete>(&mut source_peer, &complete())
             .await
             .unwrap();
         assert_eq!(
@@ -535,13 +524,9 @@ async fn source_fin_failure_still_waits_for_authoritative_destination_success_or
             assert_eq!(result(task).await.unwrap_err(), expected);
         } else {
             let expected = complete();
-            write_json(
-                &mut destination_peer,
-                MessageKind::TransferComplete,
-                &expected,
-            )
-            .await
-            .unwrap();
+            write_message::<msg::TransferComplete>(&mut destination_peer, &expected)
+                .await
+                .unwrap();
             assert_eq!(result(task).await.unwrap(), expected);
         }
     }
@@ -670,7 +655,7 @@ async fn setup_deadline_drops_only_that_stream_and_later_transfer_recovers() {
         roots: vec![],
         compression: TransferCompression::None,
     };
-    write_json(&mut next, MessageKind::Roots, &roots)
+    write_message::<msg::Roots>(&mut next, &roots)
         .await
         .unwrap();
     let (_stream, received) = result(second).await.unwrap();

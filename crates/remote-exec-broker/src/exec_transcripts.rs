@@ -2382,8 +2382,10 @@ mod tests {
                 let mut peer = inbound.recv().await.unwrap();
                 let (kind, body) = remote_exec_mux::read_frame(&mut peer).await.unwrap();
                 assert_eq!(kind, MessageKind::TranscriptOpen);
-                let open: TranscriptOpen =
-                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                let open: TranscriptOpen = remote_exec_proto::message_codec::decode::<
+                    msg::TranscriptOpen,
+                >(&body, peer.protocol_minor())
+                .unwrap();
                 assert_eq!(open.public_session_id, *id);
                 assert_eq!(open.mode, mode);
                 if mode == TranscriptOpenMode::Continue {

@@ -1,13 +1,14 @@
-use super::rpc_codec::read_response_json;
-use remote_exec_proto::generated::contract::MessageKind;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::thread::JoinHandle;
 
-use remote_exec_mux::BoxedIo;
-use remote_exec_proto::error::Error as DomainError;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
+use remote_exec_mux::{BoxedIo, MuxError, RpcError};
+use remote_exec_proto::generated::messages::{Rpc, RpcRequest, RpcResponse, message};
+use remote_exec_proto::rpc::{
+    ExecControlResponse, ExecStartRequest, ExecWriteRequest, FileReadRequest, FileReadResponse,
+    FileWriteRequest, FileWriteResponse, ImageReadRequest, ImageReadResponse,
+};
+use remote_exec_proto::wire_contract::ExecOpen;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
 
@@ -136,86 +137,87 @@ impl DaemonFixture {
         super::mux_client::try_connect_io(io, broker_id).await
     }
 
-    pub async fn rpc<Req, Resp>(&self, path: &str, body: &Req) -> Resp
-    where
-        Req: Serialize,
-        Resp: DeserializeOwned,
-    {
-        self.rpc_result(path, body).await.unwrap()
+    async fn try_mux(&self) -> Result<super::mux_client::TestMux, RpcError> {
+        let io = connect_io(self.addr, self.tls.as_ref())
+            .await
+            .map_err(|error| MuxError::Io(std::io::Error::other(error)))?;
+        Ok(super::mux_client::try_connect_io(io, &self.broker_id).await?)
     }
 
-    pub async fn rpc_result<Req, Resp>(&self, path: &str, body: &Req) -> anyhow::Result<Resp>
-    where
-        Req: Serialize,
-        Resp: DeserializeOwned,
-    {
-        let operation = operation_for_path(path);
-        let io = connect_io(self.addr, self.tls.as_ref()).await?;
-        let mux = super::mux_client::try_connect_io(io, &self.broker_id).await?;
-        let mut stream = if operation == MessageKind::ExecOpen {
-            let start = serde_json::from_value(serde_json::to_value(body).unwrap()).unwrap();
-            mux.write_request(
-                operation,
-                &remote_exec_proto::wire_contract::ExecOpen::Start(start),
-            )
-            .await
-        } else {
-            mux.write_request(operation, body).await
-        };
-        let response = read_response_json(&mut stream, operation)
-            .await
-            .map_err(|error| anyhow::anyhow!(error))?;
-        if operation == MessageKind::ExecOpen {
-            super::exec::accept_start(&mut stream).await;
+    pub async fn rpc<R: Rpc>(&self, request: &RpcRequest<R>) -> Result<RpcResponse<R>, RpcError> {
+        let mux = self.try_mux().await?;
+        let mut stream = mux.try_write_request::<R::RequestMessage>(request).await?;
+        remote_exec_mux::rpc::read_response_tlv::<R>(&mut stream).await
+    }
+
+    pub async fn file_read(&self, request: &FileReadRequest) -> Result<FileReadResponse, RpcError> {
+        let mux = self.try_mux().await?;
+        let mut stream = mux
+            .try_write_request::<message::FileReadRequest>(request)
+            .await?;
+        let abort = stream.abort_guard();
+        let result =
+            remote_exec_mux::file::read_file_response(&mut stream, request.max_bytes).await;
+        if matches!(&result, Ok(_) | Err(RpcError::Remote(_))) {
+            abort.disarm();
         }
+        result
+    }
+
+    pub async fn file_write(
+        &self,
+        request: &FileWriteRequest,
+    ) -> Result<FileWriteResponse, RpcError> {
+        let mux = self.try_mux().await?;
+        let stream = mux.open_stream().await?;
+        remote_exec_mux::file::file_write(stream, request).await
+    }
+
+    pub async fn image_read(
+        &self,
+        request: &ImageReadRequest,
+    ) -> Result<ImageReadResponse, RpcError> {
+        let mux = self.try_mux().await?;
+        let mut stream = mux
+            .try_write_request::<message::ImageReadRequest>(request)
+            .await?;
+        let abort = stream.abort_guard();
+        let result = remote_exec_mux::image::read_image_response(
+            &mut stream,
+            remote_exec_host::image::MAX_IMAGE_BYTES,
+        )
+        .await;
+        if matches!(&result, Ok(_) | Err(RpcError::Remote(_))) {
+            abort.disarm();
+        }
+        result
+    }
+
+    pub async fn exec_start(
+        &self,
+        request: &ExecStartRequest,
+    ) -> Result<ExecControlResponse, RpcError> {
+        let mux = self.try_mux().await?;
+        let mut stream = mux
+            .try_write_request::<message::ExecOpen>(&ExecOpen::Start(request.clone()))
+            .await?;
+        let response = super::rpc_codec::read_reply::<message::ExecOpened>(&mut stream).await?;
+        super::exec::accept_start(&mut stream).await;
         Ok(response)
     }
 
-    pub async fn rpc_error<Req>(&self, path: &str, body: &Req) -> DomainError
-    where
-        Req: Serialize,
-    {
-        let operation = operation_for_path(path);
-        let mux = super::mux_client::connect_io(
-            connect_io(self.addr, self.tls.as_ref()).await.unwrap(),
-            &self.broker_id,
-        )
-        .await;
-        let mut stream = if operation == MessageKind::ExecOpen {
-            let start = serde_json::from_value(serde_json::to_value(body).unwrap()).unwrap();
-            mux.write_request(
-                operation,
-                &remote_exec_proto::wire_contract::ExecOpen::Start(start),
-            )
-            .await
-        } else {
-            mux.write_request(operation, body).await
-        };
-        match read_response_json::<serde_json::Value>(&mut stream, operation).await {
-            Ok(value) => panic!("expected an RPC error, got {value}"),
-            Err(error) => match error {
-                remote_exec_mux::RpcError::Remote(error) => error,
-                other => panic!("unexpected RPC failure: {other}"),
-            },
-        }
+    pub async fn exec_write(
+        &self,
+        request: &ExecWriteRequest,
+    ) -> Result<ExecControlResponse, RpcError> {
+        let mux = self.try_mux().await?;
+        let stream = mux.open_stream().await?;
+        remote_exec_mux::exec::exec_write(stream, request).await
     }
 }
 
 fn unique_broker_id() -> String {
     format!("daemon-test-{}", uuid::Uuid::new_v4())
-}
-
-fn operation_for_path(path: &str) -> MessageKind {
-    match path {
-        "/v1/exec/start" => MessageKind::ExecOpen,
-        "/v1/exec/write" => MessageKind::ExecWriteStart,
-        "/v1/patch/apply" => MessageKind::PatchApplyRequest,
-        "/v1/image/read" => MessageKind::ImageReadRequest,
-        "/v1/file/read" => MessageKind::FileReadRequest,
-        "/v1/file/write" => MessageKind::FileWriteStart,
-        "/v1/file/edit" => MessageKind::FileEditRequest,
-        other => panic!("unsupported daemon test RPC path `{other}`"),
-    }
 }
 
 pub async fn connect_io(

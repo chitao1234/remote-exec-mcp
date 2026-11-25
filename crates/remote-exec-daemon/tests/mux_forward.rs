@@ -1,10 +1,12 @@
 use remote_exec_mux::read_frame;
+use remote_exec_mux::write_message;
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::wire_contract::{
     DatagramHeader, ForwardAccept, ForwardDial, ForwardProtocol, ForwardRegister,
     ForwardRegisterAck, ForwardRemove, ForwardRemoveAck, ForwardRole,
 };
-use remote_exec_test_support::wire_fixture::write_json;
+use remote_exec_test_support::wire;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -30,39 +32,32 @@ async fn register(
     listen_endpoint: String,
     connect_endpoint: String,
 ) {
-    mux.send_control(
-        MessageKind::ForwardRegister,
-        &ForwardRegister {
-            forward_id: "fwd-test".to_string(),
-            role,
-            protocol,
-            listen_endpoint,
-            connect_endpoint,
-        },
-    )
+    mux.send_control::<msg::ForwardRegister>(&ForwardRegister {
+        forward_id: "fwd-test".to_string(),
+        role,
+        protocol,
+        listen_endpoint,
+        connect_endpoint,
+    })
     .await;
-    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    let ack: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
     assert_eq!(ack.forward_id, "fwd-test");
     assert!(ack.error.is_none(), "{:?}", ack.error);
 }
 
 async fn remove(mux: &mut support::mux_client::TestMux) {
-    mux.send_control(
-        MessageKind::ForwardRemove,
-        &ForwardRemove {
-            forward_id: "fwd-test".into(),
-        },
-    )
+    mux.send_control::<msg::ForwardRemove>(&ForwardRemove {
+        forward_id: "fwd-test".into(),
+    })
     .await;
-    let ack: ForwardRemoveAck = mux.read_control(MessageKind::ForwardRemoveAck).await;
+    let ack: ForwardRemoveAck = mux.read_control::<msg::ForwardRemoveAck>().await;
     assert_eq!(ack.forward_id, "fwd-test");
 }
 
 async fn dial(mux: &support::mux_client::TestMux) -> remote_exec_mux::MuxStream {
-    let mut stream = mux.client.open_stream().await.unwrap();
-    write_json(
+    let mut stream = mux.open_stream().await.unwrap();
+    write_message::<msg::ForwardDial>(
         &mut stream,
-        MessageKind::ForwardDial,
         &ForwardDial {
             forward_id: "fwd-test".into(),
             stream_seq: 1,
@@ -75,9 +70,8 @@ async fn dial(mux: &support::mux_client::TestMux) -> remote_exec_mux::MuxStream 
 }
 
 async fn send_datagram(stream: &mut remote_exec_mux::MuxStream, peer: &str, bytes: &[u8]) {
-    write_json(
+    write_message::<msg::DatagramHeader>(
         stream,
-        MessageKind::DatagramHeader,
         &DatagramHeader {
             peer: peer.into(),
             length: bytes.len() as u32,
@@ -101,9 +95,8 @@ async fn reusing_a_forward_id_with_different_settings_preserves_the_listener() {
         listen_endpoint: "127.0.0.1:0".into(),
         connect_endpoint: "127.0.0.1:1234".into(),
     };
-    mux.send_control(MessageKind::ForwardRegister, &original)
-        .await;
-    let active: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    mux.send_control::<msg::ForwardRegister>(&original).await;
+    let active: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
     assert!(active.error.is_none());
     for (protocol, connect_endpoint) in [
         (ForwardProtocol::Udp, "127.0.0.1:1234"),
@@ -114,14 +107,12 @@ async fn reusing_a_forward_id_with_different_settings_preserves_the_listener() {
             connect_endpoint: connect_endpoint.into(),
             ..original.clone()
         };
-        mux.send_control(MessageKind::ForwardRegister, &changed)
-            .await;
-        let rejected: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+        mux.send_control::<msg::ForwardRegister>(&changed).await;
+        let rejected: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
         assert_eq!(rejected.error.unwrap().code, "forward_already_attached");
     }
-    mux.send_control(MessageKind::ForwardRegister, &original)
-        .await;
-    let repeated: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    mux.send_control::<msg::ForwardRegister>(&original).await;
+    let repeated: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
     assert_eq!(repeated, active);
     remove(&mut mux).await;
 }
@@ -153,6 +144,8 @@ async fn tcp_forward_relays_through_both_daemon_roles() {
     )
     .await;
 
+    let connect_minor = connect_mux.welcome.protocol_minor;
+    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -166,16 +159,23 @@ async fn tcp_forward_relays_through_both_daemon_roles() {
         ..
     } = listen_mux;
     let relay = tokio::spawn(async move {
-        let mut accepted = inbound.recv().await.expect("forward accept stream");
+        let mut accepted = inbound
+            .recv()
+            .await
+            .expect("forward accept stream")
+            .with_protocol_minor(listen_minor);
         let (kind, body) = read_frame(&mut accepted).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardAccept);
-        let accept: ForwardAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+        let accept: ForwardAccept = wire::decode(&body, accepted.protocol_minor()).unwrap();
         assert_eq!(accept.forward_id, "fwd-test");
 
-        let mut dialed = connect_client.open_stream().await.unwrap();
-        write_json(
+        let mut dialed = connect_client
+            .open_stream()
+            .await
+            .unwrap()
+            .with_protocol_minor(connect_minor);
+        write_message::<msg::ForwardDial>(
             &mut dialed,
-            MessageKind::ForwardDial,
             &ForwardDial {
                 forward_id: accept.forward_id,
                 stream_seq: accept.stream_seq,
@@ -224,6 +224,8 @@ async fn udp_forward_relays_datagrams_and_replies() {
     )
     .await;
 
+    let connect_minor = connect_mux.welcome.protocol_minor;
+    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -237,15 +239,22 @@ async fn udp_forward_relays_datagrams_and_replies() {
         ..
     } = listen_mux;
     let relay = tokio::spawn(async move {
-        let mut listen_stream = inbound.recv().await.expect("UDP forward stream");
+        let mut listen_stream = inbound
+            .recv()
+            .await
+            .expect("UDP forward stream")
+            .with_protocol_minor(listen_minor);
         let (kind, body) = read_frame(&mut listen_stream).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardAccept);
-        let _: ForwardAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+        let _: ForwardAccept = wire::decode(&body, listen_stream.protocol_minor()).unwrap();
 
-        let mut connect_stream = connect_client.open_stream().await.unwrap();
-        write_json(
+        let mut connect_stream = connect_client
+            .open_stream()
+            .await
+            .unwrap()
+            .with_protocol_minor(connect_minor);
+        write_message::<msg::ForwardDial>(
             &mut connect_stream,
-            MessageKind::ForwardDial,
             &ForwardDial {
                 forward_id: "fwd-test".to_string(),
                 stream_seq: 0,
@@ -306,6 +315,8 @@ async fn tcp_forward_rejects_streams_at_the_daemon_limit() {
     )
     .await;
 
+    let connect_minor = connect_mux.welcome.protocol_minor;
+    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -319,15 +330,18 @@ async fn tcp_forward_rejects_streams_at_the_daemon_limit() {
         ..
     } = listen_mux;
     let relay = tokio::spawn(async move {
-        while let Some(mut accepted) = inbound.recv().await {
+        while let Some(accepted) = inbound.recv().await {
+            let mut accepted = accepted.with_protocol_minor(listen_minor);
             let (kind, body) = read_frame(&mut accepted).await.unwrap();
             assert_eq!(kind, MessageKind::ForwardAccept);
-            let accept: ForwardAccept =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-            let mut dialed = connect_client.open_stream().await.unwrap();
-            write_json(
+            let accept: ForwardAccept = wire::decode(&body, accepted.protocol_minor()).unwrap();
+            let mut dialed = connect_client
+                .open_stream()
+                .await
+                .unwrap()
+                .with_protocol_minor(connect_minor);
+            write_message::<msg::ForwardDial>(
                 &mut dialed,
-                MessageKind::ForwardDial,
                 &ForwardDial {
                     forward_id: accept.forward_id,
                     stream_seq: accept.stream_seq,
@@ -435,6 +449,8 @@ async fn udp_forward_reuses_bounded_peer_capacity_for_new_addresses() {
     )
     .await;
 
+    let connect_minor = connect_mux.welcome.protocol_minor;
+    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -448,15 +464,22 @@ async fn udp_forward_reuses_bounded_peer_capacity_for_new_addresses() {
         ..
     } = listen_mux;
     let relay = tokio::spawn(async move {
-        let mut listen_stream = inbound.recv().await.expect("UDP forward stream");
+        let mut listen_stream = inbound
+            .recv()
+            .await
+            .expect("UDP forward stream")
+            .with_protocol_minor(listen_minor);
         let (kind, body) = read_frame(&mut listen_stream).await.unwrap();
         assert_eq!(kind, MessageKind::ForwardAccept);
-        let _: ForwardAccept = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+        let _: ForwardAccept = wire::decode(&body, listen_stream.protocol_minor()).unwrap();
 
-        let mut connect_stream = connect_client.open_stream().await.unwrap();
-        write_json(
+        let mut connect_stream = connect_client
+            .open_stream()
+            .await
+            .unwrap()
+            .with_protocol_minor(connect_minor);
+        write_message::<msg::ForwardDial>(
             &mut connect_stream,
-            MessageKind::ForwardDial,
             &ForwardDial {
                 forward_id: "fwd-test".to_string(),
                 stream_seq: 0,
@@ -544,6 +567,8 @@ async fn tcp_forward_rejects_streams_at_the_connect_daemon_limit() {
     )
     .await;
 
+    let connect_minor = connect_mux.welcome.protocol_minor;
+    let listen_minor = listen_mux.welcome.protocol_minor;
     let support::mux_client::TestMux {
         client: connect_client,
         control: _connect_control,
@@ -557,15 +582,18 @@ async fn tcp_forward_rejects_streams_at_the_connect_daemon_limit() {
         ..
     } = listen_mux;
     let relay = tokio::spawn(async move {
-        while let Some(mut accepted) = inbound.recv().await {
+        while let Some(accepted) = inbound.recv().await {
+            let mut accepted = accepted.with_protocol_minor(listen_minor);
             let (kind, body) = read_frame(&mut accepted).await.unwrap();
             assert_eq!(kind, MessageKind::ForwardAccept);
-            let accept: ForwardAccept =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-            let mut dialed = connect_client.open_stream().await.unwrap();
-            write_json(
+            let accept: ForwardAccept = wire::decode(&body, accepted.protocol_minor()).unwrap();
+            let mut dialed = connect_client
+                .open_stream()
+                .await
+                .unwrap()
+                .with_protocol_minor(connect_minor);
+            write_message::<msg::ForwardDial>(
                 &mut dialed,
-                MessageKind::ForwardDial,
                 &ForwardDial {
                     forward_id: accept.forward_id,
                     stream_seq: accept.stream_seq,
@@ -640,18 +668,15 @@ async fn tcp_forward_register_reports_bind_conflict() {
     let endpoint = occupied.local_addr().unwrap().to_string();
     let mut mux = support::mux_client::connect(fixture.addr, "broker-test").await;
 
-    mux.send_control(
-        MessageKind::ForwardRegister,
-        &ForwardRegister {
-            forward_id: "fwd-conflict".to_string(),
-            role: ForwardRole::Listen,
-            protocol: ForwardProtocol::Tcp,
-            listen_endpoint: endpoint.clone(),
-            connect_endpoint: "127.0.0.1:9".to_string(),
-        },
-    )
+    mux.send_control::<msg::ForwardRegister>(&ForwardRegister {
+        forward_id: "fwd-conflict".to_string(),
+        role: ForwardRole::Listen,
+        protocol: ForwardProtocol::Tcp,
+        listen_endpoint: endpoint.clone(),
+        connect_endpoint: "127.0.0.1:9".to_string(),
+    })
     .await;
-    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    let ack: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
     assert_eq!(ack.forward_id, "fwd-conflict");
     let error = ack.error.expect("bind conflict should fail");
     assert_eq!(error.kind, "conflict");
@@ -679,18 +704,15 @@ async fn tcp_forward_register_reports_unresolvable_endpoint() {
     let endpoint = "does-not-exist.invalid:12345".to_string();
     let mut mux = support::mux_client::connect(fixture.addr, "broker-test").await;
 
-    mux.send_control(
-        MessageKind::ForwardRegister,
-        &ForwardRegister {
-            forward_id: "fwd-unresolved".to_string(),
-            role: ForwardRole::Listen,
-            protocol: ForwardProtocol::Tcp,
-            listen_endpoint: endpoint.clone(),
-            connect_endpoint: "127.0.0.1:9".to_string(),
-        },
-    )
+    mux.send_control::<msg::ForwardRegister>(&ForwardRegister {
+        forward_id: "fwd-unresolved".to_string(),
+        role: ForwardRole::Listen,
+        protocol: ForwardProtocol::Tcp,
+        listen_endpoint: endpoint.clone(),
+        connect_endpoint: "127.0.0.1:9".to_string(),
+    })
     .await;
-    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    let ack: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
     let error = ack.error.expect("unresolvable endpoint should fail");
     assert_eq!(error.kind, "not_found");
     assert_eq!(error.code, "unknown_endpoint");
@@ -722,18 +744,15 @@ async fn forward_quota_exhaustion_reports_broker_scope() {
     )
     .await;
 
-    mux.send_control(
-        MessageKind::ForwardRegister,
-        &ForwardRegister {
-            forward_id: "fwd-over-quota".to_string(),
-            role: ForwardRole::Listen,
-            protocol: ForwardProtocol::Tcp,
-            listen_endpoint: format!("127.0.0.1:{}", free_port()),
-            connect_endpoint: echo.to_string(),
-        },
-    )
+    mux.send_control::<msg::ForwardRegister>(&ForwardRegister {
+        forward_id: "fwd-over-quota".to_string(),
+        role: ForwardRole::Listen,
+        protocol: ForwardProtocol::Tcp,
+        listen_endpoint: format!("127.0.0.1:{}", free_port()),
+        connect_endpoint: echo.to_string(),
+    })
     .await;
-    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    let ack: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
     let error = ack.error.expect("second forward should exceed quota");
     assert_eq!(error.code, "forward_limit_exceeded");
     let quota = error
@@ -759,9 +778,9 @@ async fn listener_survives_a_broker_reconnect_within_the_grace_window() {
 
     let bound = {
         let mut mux = support::mux_client::connect(fixture.addr, "broker-a").await;
-        mux.send_control(MessageKind::ForwardRegister, &registration)
+        mux.send_control::<msg::ForwardRegister>(&registration)
             .await;
-        let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+        let ack: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
         assert!(ack.error.is_none(), "{:?}", ack.error);
         let bound = ack.listen_endpoint.expect("bound listen endpoint");
         drop(mux);
@@ -779,15 +798,12 @@ async fn listener_survives_a_broker_reconnect_within_the_grace_window() {
     drop(probe);
 
     let mut mux = support::mux_client::connect(fixture.addr, "broker-a").await;
-    mux.send_control(
-        MessageKind::ForwardRegister,
-        &ForwardRegister {
-            listen_endpoint: bound.clone(),
-            ..registration
-        },
-    )
+    mux.send_control::<msg::ForwardRegister>(&ForwardRegister {
+        listen_endpoint: bound.clone(),
+        ..registration
+    })
     .await;
-    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    let ack: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
     assert!(ack.error.is_none(), "{:?}", ack.error);
     assert_eq!(ack.listen_endpoint.as_deref(), Some(bound.as_str()));
 }
@@ -802,18 +818,15 @@ async fn reconnected_owner_does_not_renew_an_unclaimed_listener_past_its_configu
     .await;
     let mut first = support::mux_client::connect(fixture.addr, "unclaimed-forward").await;
     first
-        .send_control(
-            MessageKind::ForwardRegister,
-            &ForwardRegister {
-                forward_id: "orphan".into(),
-                role: ForwardRole::Listen,
-                protocol: ForwardProtocol::Tcp,
-                listen_endpoint: "127.0.0.1:0".into(),
-                connect_endpoint: "127.0.0.1:9".into(),
-            },
-        )
+        .send_control::<msg::ForwardRegister>(&ForwardRegister {
+            forward_id: "orphan".into(),
+            role: ForwardRole::Listen,
+            protocol: ForwardProtocol::Tcp,
+            listen_endpoint: "127.0.0.1:0".into(),
+            connect_endpoint: "127.0.0.1:9".into(),
+        })
         .await;
-    let ack: ForwardRegisterAck = first.read_control(MessageKind::ForwardRegisterAck).await;
+    let ack: ForwardRegisterAck = first.read_control::<msg::ForwardRegisterAck>().await;
     assert!(ack.error.is_none(), "{:?}", ack.error);
     let bound = ack.listen_endpoint.unwrap();
     // Replacement keeps the resource owner alive, but never claims this ID.
@@ -833,20 +846,15 @@ async fn reconnected_owner_does_not_renew_an_unclaimed_listener_past_its_configu
     .expect("detached expiry must run even though the owner reconnected");
     // Actual listener cleanup returns its slot to the same still-connected owner.
     replacement
-        .send_control(
-            MessageKind::ForwardRegister,
-            &ForwardRegister {
-                forward_id: "replacement".into(),
-                role: ForwardRole::Listen,
-                protocol: ForwardProtocol::Tcp,
-                listen_endpoint: bound.clone(),
-                connect_endpoint: "127.0.0.1:9".into(),
-            },
-        )
+        .send_control::<msg::ForwardRegister>(&ForwardRegister {
+            forward_id: "replacement".into(),
+            role: ForwardRole::Listen,
+            protocol: ForwardProtocol::Tcp,
+            listen_endpoint: bound.clone(),
+            connect_endpoint: "127.0.0.1:9".into(),
+        })
         .await;
-    let ack: ForwardRegisterAck = replacement
-        .read_control(MessageKind::ForwardRegisterAck)
-        .await;
+    let ack: ForwardRegisterAck = replacement.read_control::<msg::ForwardRegisterAck>().await;
     assert!(ack.error.is_none(), "{:?}", ack.error);
     assert_eq!(ack.listen_endpoint, Some(bound));
 }
@@ -866,10 +874,9 @@ async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
         destination.local_addr().unwrap().to_string(),
     )
     .await;
-    let mut stream = mux.client.open_stream().await.unwrap();
-    support::mux_client::write_fragmented_frame(
+    let mut stream = mux.open_stream().await.unwrap();
+    support::mux_client::write_fragmented_frame::<msg::ForwardDial>(
         &mut stream,
-        MessageKind::ForwardDial,
         &ForwardDial {
             forward_id: "fwd-test".into(),
             stream_seq: 0,
@@ -878,9 +885,8 @@ async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
     )
     .await;
     let data = [b'x'; 130];
-    support::mux_client::write_fragmented_frame(
+    support::mux_client::write_fragmented_frame::<msg::DatagramHeader>(
         &mut stream,
-        MessageKind::DatagramHeader,
         &DatagramHeader {
             peer: "peer-one".into(),
             length: data.len() as u32,
@@ -913,9 +919,8 @@ async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
             .unwrap();
     assert_eq!(&received[..length], &data);
     // A declared-length mismatch is a stream error, not a shorter UDP datagram.
-    write_json(
+    write_message::<msg::DatagramHeader>(
         &mut stream,
-        MessageKind::DatagramHeader,
         &DatagramHeader {
             peer: "peer-one".into(),
             length: 4,
@@ -941,10 +946,9 @@ async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
         .is_err()
     );
     // The registration remains usable on a clean stream, including empty UDP.
-    let mut resumed = mux.client.open_stream().await.unwrap();
-    write_json(
+    let mut resumed = mux.open_stream().await.unwrap();
+    write_message::<msg::ForwardDial>(
         &mut resumed,
-        MessageKind::ForwardDial,
         &ForwardDial {
             forward_id: "fwd-test".into(),
             stream_seq: 1,
@@ -953,9 +957,8 @@ async fn udp_payload_is_delivered_only_after_a_complete_matching_frame() {
     )
     .await
     .unwrap();
-    write_json(
+    write_message::<msg::DatagramHeader>(
         &mut resumed,
-        MessageKind::DatagramHeader,
         &DatagramHeader {
             peer: "peer-one".into(),
             length: 0,
@@ -1144,7 +1147,7 @@ async fn udp_lru_releases_evicted_return_sockets_and_keeps_admitting_new_peers()
             .unwrap();
         assert_eq!(kind, MessageKind::DatagramHeader);
         assert_eq!(
-            remote_exec_test_support::wire_fixture::decode::<DatagramHeader>(&body)
+            wire::decode::<DatagramHeader>(&body, stream.protocol_minor())
                 .unwrap()
                 .peer,
             peer
@@ -1167,18 +1170,15 @@ async fn udp_lru_releases_evicted_return_sockets_and_keeps_admitting_new_peers()
 async fn remove_ack_releases_a_bound_listener_for_immediate_rebind() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mut mux = support::mux_client::connect(fixture.addr, "broker-remove-listener").await;
-    mux.send_control(
-        MessageKind::ForwardRegister,
-        &ForwardRegister {
-            forward_id: "fwd-test".into(),
-            role: ForwardRole::Listen,
-            protocol: ForwardProtocol::Tcp,
-            listen_endpoint: "127.0.0.1:0".into(),
-            connect_endpoint: "127.0.0.1:12345".into(),
-        },
-    )
+    mux.send_control::<msg::ForwardRegister>(&ForwardRegister {
+        forward_id: "fwd-test".into(),
+        role: ForwardRole::Listen,
+        protocol: ForwardProtocol::Tcp,
+        listen_endpoint: "127.0.0.1:0".into(),
+        connect_endpoint: "127.0.0.1:12345".into(),
+    })
     .await;
-    let ack: ForwardRegisterAck = mux.read_control(MessageKind::ForwardRegisterAck).await;
+    let ack: ForwardRegisterAck = mux.read_control::<msg::ForwardRegisterAck>().await;
     assert!(ack.error.is_none());
     let bound = ack.listen_endpoint.unwrap();
     remove(&mut mux).await;

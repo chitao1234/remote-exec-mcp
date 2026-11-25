@@ -259,29 +259,27 @@ async fn windows_pty_debug_report_prints_backend_diagnostics() {
 
     let fixture = support::spawn::spawn_daemon("builder-a").await;
     let start = fixture
-        .exec_and_collect::<support::exec::ExecStartRequest>(
-            "/v1/exec/start",
+        .exec_start_and_collect(
             &support::exec::ExecStartRequest {
                 cmd: "echo hello & ping -n 30 127.0.0.1 >nul".to_string(),
                 workdir: None,
                 shell: Some("cmd.exe".to_string()),
                 tty: true,
-                collect_wait_ms: Some(250),
                 login: Some(false),
             },
+            std::time::Duration::from_millis(250),
         )
         .await;
     println!("daemon exec_start response: {start:#?}");
     if let Some(session_id) = start.daemon_session_id() {
         let poll = fixture
-            .exec_and_collect::<support::exec::ExecWriteRequest>(
-                "/v1/exec/write",
+            .exec_write_and_collect(
                 &support::exec::ExecWriteRequest {
                     daemon_session_id: session_id.to_string(),
                     chars: "".to_string(),
-                    collect_wait_ms: Some(250),
                     pty_size: None,
                 },
+                std::time::Duration::from_millis(250),
             )
             .await;
         println!("daemon exec_write response: {poll:#?}");

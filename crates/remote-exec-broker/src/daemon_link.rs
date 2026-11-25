@@ -1,8 +1,6 @@
 //! Broker-side yamux connection to one daemon.
 
 use remote_exec_proto::generated::messages::message as msg;
-#[cfg(test)]
-use remote_exec_test_support::wire_fixture::write_json;
 use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -1653,9 +1651,8 @@ mod inbound_tests {
         } else {
             for sequence in 0..2 {
                 let mut stream = server.open_stream().await.unwrap();
-                write_json(
+                write_message::<msg::ForwardAccept>(
                     &mut stream,
-                    MessageKind::ForwardAccept,
                     &ForwardAccept {
                         forward_id: "blocked".into(),
                         stream_seq: sequence,
@@ -1668,9 +1665,8 @@ mod inbound_tests {
             }
         }
         let mut healthy = server.open_stream().await.unwrap();
-        write_json(
+        write_message::<msg::ForwardAccept>(
             &mut healthy,
-            MessageKind::ForwardAccept,
             &ForwardAccept {
                 forward_id: "ready".into(),
                 stream_seq: 10,
@@ -1865,10 +1861,10 @@ mod tests {
             let _ = remote_exec_mux::write_welcome(&mut control, &welcome).await;
             let (kind, body) = read_frame(&mut control).await.unwrap();
             assert_eq!(kind, MessageKind::Activate);
-            let activate: Activate = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-            write_json(
+            let activate: Activate =
+                message_codec::decode::<msg::Activate>(&body, control.protocol_minor()).unwrap();
+            write_message::<msg::Activated>(
                 &mut control,
-                MessageKind::Activated,
                 &Activated {
                     connection_id: activate.connection_id,
                 },
@@ -2496,10 +2492,10 @@ pub(crate) mod health_tests {
         });
         let (kind, body) = read_frame(&mut control).await.unwrap();
         assert_eq!(kind, MessageKind::Activate);
-        let activate: Activate = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-        write_json(
+        let activate: Activate =
+            message_codec::decode::<msg::Activate>(&body, control.protocol_minor()).unwrap();
+        write_message::<msg::Activated>(
             &mut control,
-            MessageKind::Activated,
             &Activated {
                 connection_id: activate.connection_id,
             },
@@ -2608,9 +2604,8 @@ pub(crate) mod health_tests {
             read_frame(&mut second).await.unwrap().0,
             MessageKind::ForwardRemove
         );
-        write_json(
+        write_message::<msg::ForwardRemoveAck>(
             &mut second,
-            MessageKind::ForwardRemoveAck,
             &ForwardRemoveAck {
                 forward_id: "second".into(),
             },
@@ -2629,9 +2624,8 @@ pub(crate) mod health_tests {
             tokio::spawn(async move { requester.remove_forward_cleanup("expected").await });
         let mut stream = inbound.recv().await.unwrap();
         read_frame(&mut stream).await.unwrap();
-        write_json(
+        write_message::<msg::ForwardRemoveAck>(
             &mut stream,
-            MessageKind::ForwardRemoveAck,
             &ForwardRemoveAck {
                 forward_id: "other".into(),
             },

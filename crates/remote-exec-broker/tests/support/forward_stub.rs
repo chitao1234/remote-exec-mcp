@@ -1,6 +1,9 @@
 //! Deterministic barriers for MCP forward setup and cleanup cancellation tests.
 
-use remote_exec_test_support::wire_fixture::write_json;
+use remote_exec_mux::write_message;
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -149,7 +152,7 @@ impl ForwardStub {
             MessageKind::ForwardRegister => {
                 self.register_calls.fetch_add(1, Ordering::Release);
                 let request: ForwardRegister =
-                    remote_exec_test_support::wire_fixture::decode(body)?;
+                    message_codec::decode::<msg::ForwardRegister>(body, stream.protocol_minor())?;
                 let barrier = {
                     let mut pending = self.register_barrier.lock().await;
                     match &mut *pending {
@@ -173,9 +176,8 @@ impl ForwardStub {
                     request.role == ForwardRole::Connect,
                 ));
                 self.removed.lock().await.remove(&request.forward_id);
-                write_json(
+                write_message::<msg::ForwardRegisterAck>(
                     stream,
-                    MessageKind::ForwardRegisterAck,
                     &ForwardRegisterAck {
                         forward_id: request.forward_id.clone(),
                         listen_endpoint: None,
@@ -200,9 +202,8 @@ impl ForwardStub {
                     tokio::spawn(async move {
                         let opening = async {
                             let mut lane = mux.open_stream().await?;
-                            write_json(
+                            write_message::<msg::ForwardAccept>(
                                 &mut lane,
-                                MessageKind::ForwardAccept,
                                 &ForwardAccept {
                                     forward_id: request.forward_id,
                                     stream_seq: 0,
@@ -221,7 +222,8 @@ impl ForwardStub {
                 }
             }
             MessageKind::ForwardRemove => {
-                let request: ForwardRemove = remote_exec_test_support::wire_fixture::decode(body)?;
+                let request: ForwardRemove =
+                    message_codec::decode::<msg::ForwardRemove>(body, stream.protocol_minor())?;
                 let barrier = {
                     let mut pending = self.remove_barrier.lock().await;
                     if pending.as_ref().is_some_and(|(repeat, _)| *repeat) {
@@ -242,9 +244,8 @@ impl ForwardStub {
                     .retain(|(id, _)| id != &request.forward_id);
                 self.removed.lock().await.insert(request.forward_id.clone());
                 self.changed.notify_waiters();
-                write_json(
+                write_message::<msg::ForwardRemoveAck>(
                     stream,
-                    MessageKind::ForwardRemoveAck,
                     &ForwardRemoveAck {
                         forward_id: request.forward_id,
                     },

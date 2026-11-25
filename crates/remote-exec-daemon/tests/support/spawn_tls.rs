@@ -81,7 +81,7 @@ async fn spawn_daemon_with_tls_pty_mode(
     let err = super::startup_failure_error(
         target,
         addr,
-        "health endpoint",
+        "mux handshake",
         startup,
         shutdown,
         server_thread,
@@ -176,7 +176,7 @@ pub async fn spawn_daemon_with_pinned_client_cert(
     }
 
     let readiness_target = match pinned_client_cert {
-        PinnedClientCert::MatchingBrokerLeaf => "health endpoint",
+        PinnedClientCert::MatchingBrokerLeaf => "mux handshake",
         PinnedClientCert::MismatchedDaemonLeaf => "listener",
     };
     let err = super::startup_failure_error(
@@ -278,7 +278,7 @@ pub async fn spawn_daemon_with_principals(
     let err = super::startup_failure_error(
         target,
         addr,
-        "health endpoint",
+        "mux handshake",
         startup,
         shutdown,
         server_thread,

@@ -25,8 +25,7 @@ async fn finite_read_timeout_follows_accepted_data_with_a_typed_error() {
     .unwrap();
     let mux = fixture.connect_mux().await;
     let mut stream = mux
-        .write_request(
-            MessageKind::FileReadRequest,
+        .write_request::<remote_exec_proto::generated::messages::message::FileReadRequest>(
             &FileReadRequest {
                 path: "large.log".into(),
                 offset: None,
@@ -60,8 +59,7 @@ async fn resetting_a_backpressured_file_read_releases_the_source_descriptor() {
         .unwrap();
     let mux = fixture.connect_mux().await;
     let mut stream = mux
-        .write_request(
-            MessageKind::FileReadRequest,
+        .write_request::<remote_exec_proto::generated::messages::message::FileReadRequest>(
             &FileReadRequest {
                 path: "cancel-read.txt".into(),
                 offset: None,
@@ -104,7 +102,7 @@ async fn malformed_file_text_after_streamed_data_returns_a_typed_error() {
         max_bytes: 64 * 1024,
     };
     let mut stream = mux
-        .write_request(MessageKind::FileReadRequest, &request)
+        .write_request::<remote_exec_proto::generated::messages::message::FileReadRequest>(&request)
         .await;
     let (bytes, error) = tokio::time::timeout(Duration::from_secs(5), async {
         let mut bytes = Vec::new();
@@ -141,7 +139,7 @@ async fn malformed_file_text_after_streamed_data_returns_a_typed_error() {
 
     request.limit = 1;
     let mut retry = mux
-        .write_request(MessageKind::FileReadRequest, &request)
+        .write_request::<remote_exec_proto::generated::messages::message::FileReadRequest>(&request)
         .await;
     let response = tokio::time::timeout(
         Duration::from_secs(5),
@@ -171,8 +169,7 @@ async fn completed_read_keeps_success_while_its_final_data_is_backpressured() {
         .unwrap();
     let mux = fixture.connect_mux().await;
     let mut stream = mux
-        .write_request(
-            MessageKind::FileReadRequest,
+        .write_request::<remote_exec_proto::generated::messages::message::FileReadRequest>(
             &FileReadRequest {
                 path: "complete.log".into(),
                 offset: None,
@@ -201,8 +198,7 @@ async fn write_timeout_delivers_error_after_deadline_and_the_target_recovers() {
             .await;
     let mux = fixture.connect_mux().await;
     let mut stream = mux
-        .write_request(
-            MessageKind::FileWriteStart,
+        .write_request::<remote_exec_proto::generated::messages::message::FileWriteStart>(
             &FileWriteStart {
                 path: "timed-out.txt".into(),
                 content_bytes: 10,
@@ -219,15 +215,13 @@ async fn write_timeout_delivers_error_after_deadline_and_the_target_recovers() {
     assert_eq!(error.code, "request_timeout");
     mux.assert_alive().await;
     let response: remote_exec_proto::rpc::FileWriteResponse = fixture
-        .rpc(
-            "/v1/file/write",
-            &remote_exec_proto::rpc::FileWriteRequest {
-                path: "timed-out.txt".into(),
-                content: "recovered".into(),
-                max_bytes: 128,
-            },
-        )
-        .await;
+        .file_write(&remote_exec_proto::rpc::FileWriteRequest {
+            path: "timed-out.txt".into(),
+            content: "recovered".into(),
+            max_bytes: 128,
+        })
+        .await
+        .unwrap();
     assert!(response.created || fixture.workdir.join("timed-out.txt").exists());
     assert_eq!(
         std::fs::read_to_string(fixture.workdir.join("timed-out.txt")).unwrap(),

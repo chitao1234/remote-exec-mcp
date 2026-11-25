@@ -2,8 +2,7 @@ mod support;
 
 use encoding_rs::SHIFT_JIS;
 use remote_exec_proto::rpc::{
-    FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
-    FileWriteResponse,
+    FileEditRequest, FileReadRequest, FileReadResponse, FileWriteRequest,
 };
 use remote_exec_test_support::test_helpers::{DEFAULT_TEST_TARGET, utf16le_bom_bytes};
 use support::encoded_bytes;
@@ -16,16 +15,14 @@ async fn read_file_formats_line_numbers_and_reminders() {
         .unwrap();
 
     let response = fixture
-        .rpc::<_, FileReadResponse>(
-            "/v1/file/read",
-            &FileReadRequest {
-                path: "sample.txt".to_string(),
-                offset: Some(0),
-                limit: 2,
-                max_bytes: 1024,
-            },
-        )
-        .await;
+        .file_read(&FileReadRequest {
+            path: "sample.txt".to_string(),
+            offset: Some(0),
+            limit: 2,
+            max_bytes: 1024,
+        })
+        .await
+        .unwrap();
 
     assert_eq!(
         response.output,
@@ -41,44 +38,39 @@ async fn write_and_edit_file_update_default_workdir_paths() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let write = fixture
-        .rpc::<_, FileWriteResponse>(
-            "/v1/file/write",
-            &FileWriteRequest {
-                path: "demo.txt".to_string(),
-                content: "red blue red\n".to_string(),
-                max_bytes: 1024,
-            },
-        )
-        .await;
+        .file_write(&FileWriteRequest {
+            path: "demo.txt".to_string(),
+            content: "red blue red\n".to_string(),
+            max_bytes: 1024,
+        })
+        .await
+        .unwrap();
     assert!(write.created);
     assert_eq!(write.line_count, 1);
 
-    let err = fixture
-        .rpc_error(
-            "/v1/file/edit",
-            &FileEditRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
                 path: "demo.txt".to_string(),
                 old_string: "red".to_string(),
                 new_string: "green".to_string(),
                 replace_all: false,
                 max_bytes: 1024,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(err.wire_code(), "file_old_string_ambiguous");
 
     let edit = fixture
-        .rpc::<_, FileEditResponse>(
-            "/v1/file/edit",
-            &FileEditRequest {
-                path: "demo.txt".to_string(),
-                old_string: "red".to_string(),
-                new_string: "green".to_string(),
-                replace_all: true,
-                max_bytes: 1024,
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
+            path: "demo.txt".to_string(),
+            old_string: "red".to_string(),
+            new_string: "green".to_string(),
+            replace_all: true,
+            max_bytes: 1024,
+        })
+        .await
+        .unwrap();
     assert_eq!(edit.replacements, 2);
     assert_eq!(edit.line_count, 1);
     assert_eq!(
@@ -96,43 +88,40 @@ async fn read_write_and_edit_enforce_existing_file_size_limit() {
         .await
         .unwrap();
 
-    let read = fixture
-        .rpc_error(
-            "/v1/file/read",
-            &FileReadRequest {
+    let read = crate::support::rpc_codec::remote_error(
+        fixture
+            .file_read(&FileReadRequest {
                 path: "large.txt".to_string(),
                 offset: None,
                 limit: 10,
                 max_bytes: 4,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(read.wire_code(), "file_too_large");
 
-    let write = fixture
-        .rpc_error(
-            "/v1/file/write",
-            &FileWriteRequest {
+    let write = crate::support::rpc_codec::remote_error(
+        fixture
+            .file_write(&FileWriteRequest {
                 path: "large.txt".to_string(),
                 content: "small\n".to_string(),
                 max_bytes: 4,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(write.wire_code(), "file_too_large");
 
-    let edit = fixture
-        .rpc_error(
-            "/v1/file/edit",
-            &FileEditRequest {
+    let edit = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
                 path: "large.txt".to_string(),
                 old_string: "0".to_string(),
                 new_string: "x".to_string(),
                 replace_all: false,
                 max_bytes: 4,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(edit.wire_code(), "file_too_large");
     assert_eq!(
         tokio::fs::read_to_string(fixture.workdir.join("large.txt"))
@@ -141,16 +130,14 @@ async fn read_write_and_edit_enforce_existing_file_size_limit() {
         "0123456789\n"
     );
     let exact = fixture
-        .rpc::<_, FileReadResponse>(
-            "/v1/file/read",
-            &FileReadRequest {
-                path: "large.txt".to_string(),
-                offset: None,
-                limit: 10,
-                max_bytes: 128,
-            },
-        )
-        .await;
+        .file_read(&FileReadRequest {
+            path: "large.txt".to_string(),
+            offset: None,
+            limit: 10,
+            max_bytes: 128,
+        })
+        .await
+        .unwrap();
     assert!(exact.output.contains("0123456789"));
     assert!(exact.eof);
 }
@@ -184,45 +171,42 @@ allow = {write_allow}
         .await
         .unwrap();
 
-    let read = fixture
-        .rpc_error(
-            "/v1/file/read",
-            &FileReadRequest {
+    let read = crate::support::rpc_codec::remote_error(
+        fixture
+            .file_read(&FileReadRequest {
                 path: "blocked-read.txt".to_string(),
                 offset: None,
                 limit: 10,
                 max_bytes: 1024,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(read.wire_code(), "sandbox_denied");
     assert!(read.message.is_empty());
 
-    let write = fixture
-        .rpc_error(
-            "/v1/file/write",
-            &FileWriteRequest {
+    let write = crate::support::rpc_codec::remote_error(
+        fixture
+            .file_write(&FileWriteRequest {
                 path: "blocked-write.txt".to_string(),
                 content: "updated\n".to_string(),
                 max_bytes: 1024,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(write.wire_code(), "sandbox_denied");
     assert!(write.message.is_empty());
 
-    let edit = fixture
-        .rpc_error(
-            "/v1/file/edit",
-            &FileEditRequest {
+    let edit = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
                 path: "blocked-write.txt".to_string(),
                 old_string: "blocked".to_string(),
                 new_string: "updated".to_string(),
                 replace_all: false,
                 max_bytes: 1024,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(edit.wire_code(), "sandbox_denied");
     assert!(edit.message.is_empty());
 }
@@ -234,18 +218,17 @@ async fn edit_rejects_empty_old_string() {
         .await
         .unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/file/edit",
-            &FileEditRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
                 path: "demo.txt".to_string(),
                 old_string: String::new(),
                 new_string: "updated".to_string(),
                 replace_all: false,
                 max_bytes: 1024,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "bad_request");
     assert_eq!(err.details.to_json()["field"], "old_string");
@@ -264,17 +247,16 @@ async fn file_tools_reject_zero_limits_and_invalid_targets_without_mutation() {
         #[cfg(unix)]
         ("existing.txt/child", 1, 128, "file_read_failed"),
     ] {
-        let error = fixture
-            .rpc_error(
-                "/v1/file/read",
-                &FileReadRequest {
+        let error = crate::support::rpc_codec::remote_error(
+            fixture
+                .file_read(&FileReadRequest {
                     path: path.into(),
                     offset: None,
                     limit,
                     max_bytes,
-                },
-            )
-            .await;
+                })
+                .await,
+        );
         assert_eq!(error.wire_code(), code);
     }
     for (path, max_bytes, code) in [
@@ -283,16 +265,15 @@ async fn file_tools_reject_zero_limits_and_invalid_targets_without_mutation() {
         (".", 128, "file_not_file"),
         ("existing.txt/child", 128, "file_write_failed"),
     ] {
-        let error = fixture
-            .rpc_error(
-                "/v1/file/write",
-                &FileWriteRequest {
+        let error = crate::support::rpc_codec::remote_error(
+            fixture
+                .file_write(&FileWriteRequest {
                     path: path.into(),
                     content: "replacement".into(),
                     max_bytes,
-                },
-            )
-            .await;
+                })
+                .await,
+        );
         assert_eq!(error.wire_code(), code);
     }
     for (path, max_bytes, code) in [
@@ -300,18 +281,17 @@ async fn file_tools_reject_zero_limits_and_invalid_targets_without_mutation() {
         (".", 128, "file_not_file"),
         ("existing.txt", 128, "file_old_string_not_found"),
     ] {
-        let error = fixture
-            .rpc_error(
-                "/v1/file/edit",
-                &FileEditRequest {
+        let error = crate::support::rpc_codec::remote_error(
+            fixture
+                .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
                     path: path.into(),
                     old_string: "absent".into(),
                     new_string: "replacement".into(),
                     replace_all: false,
                     max_bytes,
-                },
-            )
-            .await;
+                })
+                .await,
+        );
         assert_eq!(error.wire_code(), code);
     }
     assert_eq!(tokio::fs::read(existing).await.unwrap(), b"original");
@@ -354,7 +334,7 @@ async fn malformed_utf16_is_rejected_in_both_byte_orders() {
             }
             bytes.extend_from_slice(tail);
             tokio::fs::write(&path, &bytes).await.unwrap();
-            let error = fixture.rpc_error("/v1/file/read", &request).await;
+            let error = crate::support::rpc_codec::remote_error(fixture.file_read(&request).await);
             assert_eq!(error.wire_code(), "file_decode_failed");
             assert!(
                 error.details.to_json()["path"]
@@ -368,7 +348,7 @@ async fn malformed_utf16_is_rejected_in_both_byte_orders() {
     tokio::fs::write(&path, utf16le_bom_bytes("recovered"))
         .await
         .unwrap();
-    let response: FileReadResponse = fixture.rpc("/v1/file/read", &request).await;
+    let response: FileReadResponse = fixture.file_read(&request).await.unwrap();
     assert!(response.output.starts_with("1: recovered"));
 }
 
@@ -385,48 +365,42 @@ async fn read_write_and_edit_preserve_autodetected_utf16le_encoding() {
         .unwrap();
 
     let read = fixture
-        .rpc::<_, FileReadResponse>(
-            "/v1/file/read",
-            &FileReadRequest {
-                path: "utf16.txt".to_string(),
-                offset: None,
-                limit: 10,
-                max_bytes: 1024,
-            },
-        )
-        .await;
+        .file_read(&FileReadRequest {
+            path: "utf16.txt".to_string(),
+            offset: None,
+            limit: 10,
+            max_bytes: 1024,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         read.output,
         "1: hello\n2: world\n\n(EOF reached, file has 2 lines)"
     );
 
     fixture
-        .rpc::<_, FileEditResponse>(
-            "/v1/file/edit",
-            &FileEditRequest {
-                path: "utf16.txt".to_string(),
-                old_string: "world".to_string(),
-                new_string: "there".to_string(),
-                replace_all: false,
-                max_bytes: 1024,
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
+            path: "utf16.txt".to_string(),
+            old_string: "world".to_string(),
+            new_string: "there".to_string(),
+            replace_all: false,
+            max_bytes: 1024,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         tokio::fs::read(&path).await.unwrap(),
         utf16le_bom_bytes("hello\nthere\n")
     );
 
     fixture
-        .rpc::<_, FileWriteResponse>(
-            "/v1/file/write",
-            &FileWriteRequest {
-                path: "utf16.txt".to_string(),
-                content: "done\n".to_string(),
-                max_bytes: 1024,
-            },
-        )
-        .await;
+        .file_write(&FileWriteRequest {
+            path: "utf16.txt".to_string(),
+            content: "done\n".to_string(),
+            max_bytes: 1024,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         tokio::fs::read(&path).await.unwrap(),
         utf16le_bom_bytes("done\n")
@@ -445,16 +419,15 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
         .await
         .unwrap();
 
-    let write = fixture
-        .rpc_error(
-            "/v1/file/write",
-            &FileWriteRequest {
+    let write = crate::support::rpc_codec::remote_error(
+        fixture
+            .file_write(&FileWriteRequest {
                 path: "shift-jis.txt".to_string(),
                 content: "価格 😀\n".to_string(),
                 max_bytes: 1024,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(write.wire_code(), "file_write_failed");
     assert_eq!(write.details.to_json()["phase"], "encode");
 
@@ -464,18 +437,17 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
         .await
         .unwrap();
 
-    let edit = fixture
-        .rpc_error(
-            "/v1/file/edit",
-            &FileEditRequest {
+    let edit = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
                 path: "shift-jis.txt".to_string(),
                 old_string: "価格".to_string(),
                 new_string: "価格 😀".to_string(),
                 replace_all: false,
                 max_bytes: 1024,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(edit.wire_code(), "file_write_failed");
     assert_eq!(edit.details.to_json()["phase"], "encode");
     assert_eq!(
@@ -491,17 +463,15 @@ async fn edit_expands_from_borrowed_pieces_without_applying_the_read_limit_to_th
     tokio::fs::write(&path, "a".repeat(4096)).await.unwrap();
     let replacement = "b".repeat(2048);
     let edited = fixture
-        .rpc::<_, FileEditResponse>(
-            "/v1/file/edit",
-            &FileEditRequest {
-                path: "expansion.txt".into(),
-                old_string: "a".into(),
-                new_string: replacement.clone(),
-                replace_all: true,
-                max_bytes: 4096,
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
+            path: "expansion.txt".into(),
+            old_string: "a".into(),
+            new_string: replacement.clone(),
+            replace_all: true,
+            max_bytes: 4096,
+        })
+        .await
+        .unwrap();
     assert_eq!(edited.replacements, 4096);
     assert_eq!(edited.line_count, 1);
     assert_eq!(
@@ -527,16 +497,14 @@ async fn range_read_skips_large_lines_and_stops_before_unselected_invalid_bytes(
         .await
         .unwrap();
     let response = fixture
-        .rpc::<_, FileReadResponse>(
-            "/v1/file/read",
-            &FileReadRequest {
-                path: "large.txt".into(),
-                offset: Some(2),
-                limit: 1,
-                max_bytes: 128,
-            },
-        )
-        .await;
+        .file_read(&FileReadRequest {
+            path: "large.txt".into(),
+            offset: Some(2),
+            limit: 1,
+            max_bytes: 128,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         response.output,
         "2: selected\n\n(showing lines 2-2; total lines unknown)"
@@ -563,16 +531,14 @@ async fn range_read_counts_only_when_it_reaches_real_eof() {
             .await
             .unwrap();
         let response = fixture
-            .rpc::<_, FileReadResponse>(
-                "/v1/file/read",
-                &FileReadRequest {
-                    path: "range.txt".into(),
-                    offset: Some(offset),
-                    limit: 1,
-                    max_bytes: 128,
-                },
-            )
-            .await;
+            .file_read(&FileReadRequest {
+                path: "range.txt".into(),
+                offset: Some(offset),
+                limit: 1,
+                max_bytes: 128,
+            })
+            .await
+            .unwrap();
         assert_eq!(response.output, expected);
         assert_eq!(response.total_lines, Some(count));
         assert!(response.eof);
@@ -591,16 +557,14 @@ async fn range_read_streams_bom_utf16_across_native_read_boundaries() {
         .await
         .unwrap();
     let response = fixture
-        .rpc::<_, FileReadResponse>(
-            "/v1/file/read",
-            &FileReadRequest {
-                path: "range.txt".into(),
-                offset: Some(2),
-                limit: 1,
-                max_bytes: 128,
-            },
-        )
-        .await;
+        .file_read(&FileReadRequest {
+            path: "range.txt".into(),
+            offset: Some(2),
+            limit: 1,
+            max_bytes: 128,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         response.output,
         "2: selected\n\n(EOF reached, file has 2 lines)"
@@ -627,16 +591,14 @@ async fn legacy_range_read_uses_the_returned_budget_without_buffering_the_source
         .await
         .unwrap();
     let response = fixture
-        .rpc::<_, FileReadResponse>(
-            "/v1/file/read",
-            &FileReadRequest {
-                path: "legacy.txt".into(),
-                offset: Some(2),
-                limit: 1,
-                max_bytes: 128,
-            },
-        )
-        .await;
+        .file_read(&FileReadRequest {
+            path: "legacy.txt".into(),
+            offset: Some(2),
+            limit: 1,
+            max_bytes: 128,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         response.output,
         "2: 選択した価格\n\n(showing lines 2-2; total lines unknown)"
@@ -656,31 +618,28 @@ async fn write_probes_large_old_encoding_and_rejects_invalid_sources_before_trun
     let original = encoded_bytes(SHIFT_JIS, &"価格を更新します。\n".repeat(8000));
     tokio::fs::write(&path, original).await.unwrap();
     fixture
-        .rpc::<_, FileWriteResponse>(
-            "/v1/file/write",
-            &FileWriteRequest {
-                path: "old.txt".into(),
-                content: "更新した価格\n".into(),
-                max_bytes: 1024 * 1024,
-            },
-        )
-        .await;
+        .file_write(&FileWriteRequest {
+            path: "old.txt".into(),
+            content: "更新した価格\n".into(),
+            max_bytes: 1024 * 1024,
+        })
+        .await
+        .unwrap();
     assert_eq!(
         tokio::fs::read(&path).await.unwrap(),
         encoded_bytes(SHIFT_JIS, "更新した価格\n")
     );
     for bytes in [vec![0xff, 0, 0xfe, 1, 0xfd, 2], vec![0xff, 0xfe, b'x']] {
         tokio::fs::write(&path, &bytes).await.unwrap();
-        let error = fixture
-            .rpc_error(
-                "/v1/file/write",
-                &FileWriteRequest {
+        let error = crate::support::rpc_codec::remote_error(
+            fixture
+                .file_write(&FileWriteRequest {
                     path: "old.txt".into(),
                     content: "must not replace invalid input".into(),
                     max_bytes: 1024,
-                },
-            )
-            .await;
+                })
+                .await,
+        );
         assert_eq!(error.wire_code(), "file_decode_failed");
         assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
     }
@@ -692,28 +651,26 @@ async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
     let path = fixture.workdir.join("legacy.txt");
     let original = encoded_bytes(SHIFT_JIS, "価格を更新します。\n");
     tokio::fs::write(&path, &original).await.unwrap();
-    let read = fixture
-        .rpc_error(
-            "/v1/file/read",
-            &FileReadRequest {
+    let read = crate::support::rpc_codec::remote_error(
+        fixture
+            .file_read(&FileReadRequest {
                 path: "legacy.txt".into(),
                 offset: None,
                 limit: 8,
                 max_bytes: 1024,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(read.wire_code(), "file_decode_failed");
-    let error = fixture
-        .rpc_error(
-            "/v1/file/write",
-            &FileWriteRequest {
+    let error = crate::support::rpc_codec::remote_error(
+        fixture
+            .file_write(&FileWriteRequest {
                 path: "legacy.txt".into(),
                 content: "must not replace encoded input".into(),
                 max_bytes: 1024,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(error.wire_code(), "file_decode_failed");
     assert_eq!(tokio::fs::read(path).await.unwrap(), original);
 }
@@ -729,16 +686,15 @@ async fn write_budget_counts_the_encoded_utf16_output() {
     tokio::fs::write(&path, utf16le_bom_bytes("x"))
         .await
         .unwrap();
-    let error = fixture
-        .rpc_error(
-            "/v1/file/write",
-            &FileWriteRequest {
+    let error = crate::support::rpc_codec::remote_error(
+        fixture
+            .file_write(&FileWriteRequest {
                 path: "utf16.txt".into(),
                 content: "abc".into(),
                 max_bytes: 5,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(error.wire_code(), "file_too_large");
     assert!(tokio::fs::metadata(path).await.unwrap().len() <= 5);
 }

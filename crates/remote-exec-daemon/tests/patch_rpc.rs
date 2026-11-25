@@ -1,7 +1,7 @@
 mod support;
 
 use encoding_rs::{BIG5, EUC_KR, GBK, SHIFT_JIS};
-use remote_exec_proto::rpc::{PatchApplyRequest, PatchApplyResponse};
+use remote_exec_proto::rpc::PatchApplyRequest;
 use remote_exec_test_support::test_helpers::utf16le_bom_bytes;
 use support::encoded_bytes;
 use support::test_helpers::DEFAULT_TEST_TARGET;
@@ -16,14 +16,12 @@ async fn patch_input_limit_accepts_an_exact_fit_and_rejects_before_actions() {
     let patch = format!("{header}{contents}{footer}");
     assert_eq!(patch.len(), limit);
     let response = fixture
-        .rpc::<_, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch,
-                workdir: None,
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch,
+            workdir: None,
+        })
+        .await
+        .unwrap();
     assert_eq!(response.updated_paths, ["A exact.txt"]);
     assert_eq!(
         tokio::fs::read_to_string(fixture.workdir.join("exact.txt"))
@@ -36,15 +34,14 @@ async fn patch_input_limit_accepts_an_exact_fit_and_rejects_before_actions() {
         "*** Begin Patch\n*** Add File: rejected.txt\n+{}\n*** End Patch\n",
         "x".repeat(limit)
     );
-    let error = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let error = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch,
                 workdir: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(error.wire_code(), "patch_limit_exceeded");
     assert!(!fixture.workdir.join("rejected.txt").exists());
 }
@@ -57,27 +54,22 @@ async fn patch_file_limit_checks_encoded_output_before_truncating_an_exact_fit_s
     tokio::fs::write(&path, &original).await.unwrap();
 
     let response = fixture
-        .rpc::<_, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: "*** Begin Patch\n*** Update File: exact.txt\n@@\n-header\n+HEADER\n*** End Patch\n".into(),
-                workdir: None,
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch:
+                "*** Begin Patch\n*** Update File: exact.txt\n@@\n-header\n+HEADER\n*** End Patch\n"
+                    .into(),
+            workdir: None,
+        })
+        .await
+        .unwrap();
     assert_eq!(response.updated_paths, ["M exact.txt"]);
     let expected = original.replacen("header", "HEADER", 1);
     assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), expected);
 
-    let error = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let error = crate::support::rpc_codec::remote_error(fixture.rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: "*** Begin Patch\n*** Update File: exact.txt\n@@\n-HEADER\n+HEADER grows\n*** End Patch\n".into(),
                 workdir: None,
-            },
-        )
-        .await;
+            }).await);
     assert_eq!(error.wire_code(), "patch_limit_exceeded");
     assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), expected);
 }
@@ -91,10 +83,9 @@ async fn disabled_apply_patch_rejects_before_touching_the_filesystem() {
     .await;
     let destination = fixture.workdir.join("disabled.txt");
 
-    let error = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let error = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: concat!(
                     "*** Begin Patch\n",
                     "*** Add File: disabled.txt\n",
@@ -103,9 +94,9 @@ async fn disabled_apply_patch_rejects_before_touching_the_filesystem() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(error.wire_code(), "patch_disabled");
     assert!(error.message.is_empty());
@@ -120,14 +111,12 @@ async fn assert_update_file_outcome(initial_content: &str, patch: &str, expected
     tokio::fs::write(&path, initial_content).await.unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: patch.to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: patch.to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("M plain.txt"));
     assert_eq!(
@@ -142,10 +131,9 @@ async fn assert_later_action_preserves_earlier_updates(
     fixture: &support::fixture::DaemonFixture,
     later_action: &str,
 ) {
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: format!(
                     concat!(
                         "*** Begin Patch\n",
@@ -159,9 +147,9 @@ async fn assert_later_action_preserves_earlier_updates(
                     later_action = later_action
                 ),
                 workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "patch_failed");
     assert_eq!(
@@ -179,14 +167,12 @@ async fn add_file_overwrites_existing_content() {
     tokio::fs::write(&path, "old\n").await.unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: "*** Begin Patch\n*** Add File: demo.txt\n+new\n*** End Patch\n".to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: "*** Begin Patch\n*** Add File: demo.txt\n+new\n*** End Patch\n".to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("Success."));
     assert!(
@@ -206,28 +192,25 @@ async fn add_file_ignores_old_bytes_without_autodetect_but_keeps_target_checks()
     tokio::fs::write(&path, [0xff, 0xfe, 0x00]).await.unwrap();
     let patch = "*** Begin Patch\n*** Add File: replace.txt\n+new text\n*** End Patch\n";
     let response = fixture
-        .rpc::<_, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: patch.into(),
-                workdir: None,
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: patch.into(),
+            workdir: None,
+        })
+        .await
+        .unwrap();
     assert_eq!(response.updated_paths, ["A replace.txt"]);
     assert_eq!(tokio::fs::read(&path).await.unwrap(), b"new text\n");
 
     tokio::fs::remove_file(&path).await.unwrap();
     tokio::fs::create_dir(&path).await.unwrap();
-    let error = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let error = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: patch.into(),
                 workdir: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
     assert_eq!(error.wire_code(), "patch_failed");
     assert!(path.is_dir());
 }
@@ -254,13 +237,18 @@ async fn add_file_only_limits_old_file_size_when_preserving_its_encoding() {
             workdir: None,
         };
         if autodetect {
-            let error = fixture.rpc_error("/v1/patch/apply", &request).await;
+            let error = crate::support::rpc_codec::remote_error(
+                fixture
+                    .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&request)
+                    .await,
+            );
             assert_eq!(error.wire_code(), "patch_limit_exceeded");
             assert_eq!(tokio::fs::metadata(&path).await.unwrap().len(), old_len);
         } else {
             let response = fixture
-                .rpc::<_, PatchApplyResponse>("/v1/patch/apply", &request)
-                .await;
+                .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&request)
+                .await
+                .unwrap();
             assert_eq!(response.updated_paths, ["A oversized.txt"]);
             assert_eq!(tokio::fs::read(&path).await.unwrap(), b"replacement\n");
         }
@@ -279,14 +267,12 @@ async fn patch_writes_follow_symlinks_and_preserve_the_link() {
     symlink("target.txt", &link).unwrap();
 
     let add_response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: "*** Begin Patch\n*** Add File: link.txt\n+new\n*** End Patch\n".to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: "*** Begin Patch\n*** Add File: link.txt\n+new\n*** End Patch\n".to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert_eq!(add_response.updated_paths, vec!["A link.txt"]);
     assert_eq!(tokio::fs::read_to_string(&target).await.unwrap(), "new\n");
@@ -297,22 +283,20 @@ async fn patch_writes_follow_symlinks_and_preserve_the_link() {
 
     tokio::fs::write(&target, "before\n").await.unwrap();
     let update_response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Update File: link.txt\n",
-                    "@@\n",
-                    "-before\n",
-                    "+after\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Update File: link.txt\n",
+                "@@\n",
+                "-before\n",
+                "+after\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert_eq!(update_response.updated_paths, vec!["M link.txt"]);
     assert_eq!(tokio::fs::read_to_string(&target).await.unwrap(), "after\n");
@@ -328,10 +312,9 @@ async fn malformed_patch_does_not_apply_earlier_actions() {
     let path = fixture.workdir.join("first.txt");
     tokio::fs::write(&path, "before\n").await.unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: concat!(
                     "*** Begin Patch\n",
                     "*** Update File: first.txt\n",
@@ -341,9 +324,9 @@ async fn malformed_patch_does_not_apply_earlier_actions() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "patch_failed");
     assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "before\n");
@@ -354,14 +337,12 @@ async fn apply_patch_accepts_codex_parser_tolerances() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let empty_response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: "*** Begin Patch\n*** End Patch\n".to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: "*** Begin Patch\n*** End Patch\n".to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
     assert_eq!(empty_response.updated_paths, Vec::<String>::new());
 
     let blank_context_path = fixture.workdir.join("blank-context.txt");
@@ -369,23 +350,21 @@ async fn apply_patch_accepts_codex_parser_tolerances() {
         .await
         .unwrap();
     fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Update File: blank-context.txt\n",
-                    " before\n",
-                    "\n",
-                    "-after\n",
-                    "+changed\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Update File: blank-context.txt\n",
+                " before\n",
+                "\n",
+                "-after\n",
+                "+changed\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
     assert_eq!(
         tokio::fs::read_to_string(blank_context_path).await.unwrap(),
         "before\n\nchanged\n"
@@ -396,46 +375,42 @@ async fn apply_patch_accepts_codex_parser_tolerances() {
         .await
         .unwrap();
     fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Update File: eof-separator.txt\n",
-                    "@@\n",
-                    " old\n",
-                    "+after\n",
-                    "*** End of File\n",
-                    "\n",
-                    "@@\n",
-                    "+final\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Update File: eof-separator.txt\n",
+                "@@\n",
+                " old\n",
+                "+after\n",
+                "*** End of File\n",
+                "\n",
+                "@@\n",
+                "+final\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
     assert_eq!(
         tokio::fs::read_to_string(eof_separator_path).await.unwrap(),
         "old\nafter\nfinal\n"
     );
 
     let unicode_whitespace_response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "\u{00a0}*** Begin Patch\u{3000}\n",
-                    "\u{2003}*** Add File: unicode-whitespace.txt\u{2002}\n",
-                    "+created\n",
-                    "\u{202f}*** End Patch\u{1680}\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "\u{00a0}*** Begin Patch\u{3000}\n",
+                "\u{2003}*** Add File: unicode-whitespace.txt\u{2002}\n",
+                "+created\n",
+                "\u{202f}*** End Patch\u{1680}\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
     assert_eq!(
         unicode_whitespace_response.updated_paths,
         vec!["A unicode-whitespace.txt"]
@@ -452,21 +427,19 @@ async fn apply_patch_accepts_codex_parser_tolerances() {
 async fn apply_patch_exposes_environment_id_without_routing() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Environment ID: another-environment\n",
-                    "*** Add File: environment-id.txt\n",
-                    "+created\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Environment ID: another-environment\n",
+                "*** Add File: environment-id.txt\n",
+                "+created\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert_eq!(
         response.environment_id.as_deref(),
@@ -490,22 +463,20 @@ async fn update_file_preserves_crlf_line_endings() {
         .unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Update File: crlf.txt\n",
-                    "@@\n",
-                    "-hello\n",
-                    "+hello daemon\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Update File: crlf.txt\n",
+                "@@\n",
+                "-hello\n",
+                "+hello daemon\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("M crlf.txt"));
     assert_eq!(
@@ -522,14 +493,12 @@ async fn apply_patch_accepts_msys_style_workdir_on_windows() {
     tokio::fs::create_dir_all(&workdir).await.unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: "*** Begin Patch\n*** Add File: demo.txt\n+new\n*** End Patch\n".to_string(),
-                workdir: Some(support::msys_style_path(&workdir)),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: "*** Begin Patch\n*** Add File: demo.txt\n+new\n*** End Patch\n".to_string(),
+            workdir: Some(support::msys_style_path(&workdir)),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("A demo.txt"));
     assert_eq!(
@@ -547,17 +516,15 @@ async fn apply_patch_accepts_cygwin_style_absolute_paths_on_windows() {
     let path = fixture.workdir.join("cygdrive-demo.txt");
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: format!(
-                    "*** Begin Patch\n*** Add File: {}\n+new\n*** End Patch\n",
-                    support::cygwin_style_path(&path)
-                ),
-                workdir: None,
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: format!(
+                "*** Begin Patch\n*** Add File: {}\n+new\n*** End Patch\n",
+                support::cygwin_style_path(&path)
+            ),
+            workdir: None,
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("A cygdrive-demo.txt"));
     assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "new\n");
@@ -582,14 +549,12 @@ async fn apply_patch_accepts_windows_posix_root_paths_on_windows() {
     tokio::fs::create_dir_all(&workdir).await.unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: "*** Begin Patch\n*** Add File: demo.txt\n+new\n*** End Patch\n".to_string(),
-                workdir: Some("/usr/src".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: "*** Begin Patch\n*** Add File: demo.txt\n+new\n*** End Patch\n".to_string(),
+            workdir: Some("/usr/src".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("A demo.txt"));
     assert_eq!(
@@ -708,10 +673,9 @@ async fn update_file_rejects_singleton_empty_eof_hunk_without_trailing_newline()
     let path = fixture.workdir.join("plain.txt");
     tokio::fs::write(&path, "alpha").await.unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: concat!(
                     "*** Begin Patch\n",
                     "*** Update File: plain.txt\n",
@@ -723,9 +687,9 @@ async fn update_file_rejects_singleton_empty_eof_hunk_without_trailing_newline()
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "patch_failed");
     assert_eq!(tokio::fs::read_to_string(path).await.unwrap(), "alpha");
@@ -739,24 +703,22 @@ async fn update_move_accepts_horizontal_whitespace_on_control_lines() {
     tokio::fs::write(&source, "old\n").await.unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    " \t*** Begin Patch\t\n",
-                    "\t*** Update File: old.txt  \n",
-                    "  *** Move to: new.txt\t\n",
-                    " \t@@\t\n",
-                    "-old\n",
-                    "+new\n",
-                    "\t*** End of File \n",
-                    "  *** End Patch\t\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                " \t*** Begin Patch\t\n",
+                "\t*** Update File: old.txt  \n",
+                "  *** Move to: new.txt\t\n",
+                " \t@@\t\n",
+                "-old\n",
+                "+new\n",
+                "\t*** End of File \n",
+                "  *** End Patch\t\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("M new.txt"));
     assert_eq!(
@@ -774,10 +736,9 @@ async fn update_file_rejects_non_eof_match_for_end_of_file_marker() {
         .await
         .unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: concat!(
                     "*** Begin Patch\n",
                     "*** Update File: plain.txt\n",
@@ -789,9 +750,9 @@ async fn update_file_rejects_non_eof_match_for_end_of_file_marker() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "patch_failed");
     assert_eq!(
@@ -823,10 +784,9 @@ async fn update_file_rejects_eof_pure_addition_when_context_is_missing() {
     let path = fixture.workdir.join("plain.txt");
     tokio::fs::write(&path, "before\ntail\n").await.unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: concat!(
                     "*** Begin Patch\n",
                     "*** Update File: plain.txt\n",
@@ -837,9 +797,9 @@ async fn update_file_rejects_eof_pure_addition_when_context_is_missing() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "patch_failed");
     assert_eq!(
@@ -899,23 +859,21 @@ async fn later_binary_delete_runs_after_earlier_updates() {
         .unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Update File: first.txt\n",
-                    "@@\n",
-                    "-before\n",
-                    "+after\n",
-                    "*** Delete File: binary.txt\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Update File: first.txt\n",
+                "@@\n",
+                "-before\n",
+                "+after\n",
+                "*** Delete File: binary.txt\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("M first.txt"));
     assert!(response.output.contains("D binary.txt"));
@@ -940,10 +898,9 @@ async fn utf16le_update_source_still_fails_when_autodetect_is_disabled() {
         .await
         .unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: concat!(
                     "*** Begin Patch\n",
                     "*** Update File: utf16.txt\n",
@@ -954,9 +911,9 @@ async fn utf16le_update_source_still_fails_when_autodetect_is_disabled() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "patch_failed");
     assert_eq!(
@@ -978,22 +935,20 @@ async fn update_file_autodetects_utf16le_target_encoding_when_enabled() {
         .unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Update File: utf16.txt\n",
-                    "@@\n",
-                    "-hello\n",
-                    "+hello daemon\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Update File: utf16.txt\n",
+                "@@\n",
+                "-hello\n",
+                "+hello daemon\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("M utf16.txt"));
     assert_eq!(
@@ -1015,14 +970,12 @@ async fn delete_file_autodetects_utf16le_target_encoding_when_enabled() {
         .unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: "*** Begin Patch\n*** Delete File: utf16.txt\n*** End Patch\n".to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: "*** Begin Patch\n*** Delete File: utf16.txt\n*** End Patch\n".to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("D utf16.txt"));
     assert!(tokio::fs::metadata(path).await.is_err());
@@ -1078,26 +1031,24 @@ async fn update_file_autodetects_common_east_asian_encodings_when_enabled() {
             .unwrap();
 
         let response = fixture
-            .rpc::<PatchApplyRequest, PatchApplyResponse>(
-                "/v1/patch/apply",
-                &PatchApplyRequest {
-                    patch: format!(
-                        concat!(
-                            "*** Begin Patch\n",
-                            "*** Update File: {filename}\n",
-                            "@@\n",
-                            "-{old_line}\n",
-                            "+{new_line}\n",
-                            "*** End Patch\n",
-                        ),
-                        filename = filename,
-                        old_line = old_line,
-                        new_line = new_line,
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+                patch: format!(
+                    concat!(
+                        "*** Begin Patch\n",
+                        "*** Update File: {filename}\n",
+                        "@@\n",
+                        "-{old_line}\n",
+                        "+{new_line}\n",
+                        "*** End Patch\n",
                     ),
-                    workdir: Some(".".to_string()),
-                },
-            )
-            .await;
+                    filename = filename,
+                    old_line = old_line,
+                    new_line = new_line,
+                ),
+                workdir: Some(".".to_string()),
+            })
+            .await
+            .unwrap();
 
         assert!(response.output.contains(&format!("M {filename}")));
         assert_eq!(
@@ -1122,15 +1073,12 @@ async fn add_file_overwrite_preserves_utf16le_target_encoding_when_enabled() {
         .unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: "*** Begin Patch\n*** Add File: utf16.txt\n+after\n*** End Patch\n"
-                    .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: "*** Begin Patch\n*** Add File: utf16.txt\n+after\n*** End Patch\n".to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("A utf16.txt"));
     assert_eq!(
@@ -1149,10 +1097,9 @@ async fn later_parent_file_conflict_preserves_earlier_updates() {
         .await
         .unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: concat!(
                     "*** Begin Patch\n",
                     "*** Update File: first.txt\n",
@@ -1165,9 +1112,9 @@ async fn later_parent_file_conflict_preserves_earlier_updates() {
                 )
                 .to_string(),
                 workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "patch_failed");
     assert_eq!(
@@ -1184,24 +1131,22 @@ async fn add_then_update_same_file_uses_planned_content() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Add File: planned.txt\n",
-                    "+before\n",
-                    "*** Update File: planned.txt\n",
-                    "@@\n",
-                    "-before\n",
-                    "+after\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Add File: planned.txt\n",
+                "+before\n",
+                "*** Update File: planned.txt\n",
+                "@@\n",
+                "-before\n",
+                "+after\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("A planned.txt"));
     assert!(response.output.contains("M planned.txt"));
@@ -1221,23 +1166,21 @@ async fn update_then_delete_same_file_runs_sequentially() {
         .unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Update File: planned.txt\n",
-                    "@@\n",
-                    "-before\n",
-                    "+after\n",
-                    "*** Delete File: planned.txt\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Update File: planned.txt\n",
+                "@@\n",
+                "-before\n",
+                "+after\n",
+                "*** Delete File: planned.txt\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("M planned.txt"));
     assert!(response.output.contains("D planned.txt"));
@@ -1261,23 +1204,21 @@ async fn move_only_update_renames_source_to_destination() {
     };
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Update File: old.txt\n",
-                    "*** Move to: new.txt\n",
-                    "@@\n",
-                    "-unchanged\n",
-                    "+unchanged\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Update File: old.txt\n",
+                "*** Move to: new.txt\n",
+                "@@\n",
+                "-unchanged\n",
+                "+unchanged\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("M new.txt"));
     assert!(tokio::fs::metadata(&source).await.is_err());
@@ -1303,27 +1244,25 @@ async fn move_then_update_destination_uses_planned_destination_content() {
         .unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Update File: old.txt\n",
-                    "*** Move to: new.txt\n",
-                    "@@\n",
-                    "-before\n",
-                    "+middle\n",
-                    "*** Update File: new.txt\n",
-                    "@@\n",
-                    "-middle\n",
-                    "+after\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Update File: old.txt\n",
+                "*** Move to: new.txt\n",
+                "@@\n",
+                "-before\n",
+                "+middle\n",
+                "*** Update File: new.txt\n",
+                "@@\n",
+                "-middle\n",
+                "+after\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("M new.txt"));
     assert!(
@@ -1344,21 +1283,19 @@ async fn add_then_delete_same_file_leaves_no_file() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: concat!(
-                    "*** Begin Patch\n",
-                    "*** Add File: transient.txt\n",
-                    "+hello\n",
-                    "*** Delete File: transient.txt\n",
-                    "*** End Patch\n",
-                )
-                .to_string(),
-                workdir: Some(".".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: concat!(
+                "*** Begin Patch\n",
+                "*** Add File: transient.txt\n",
+                "+hello\n",
+                "*** Delete File: transient.txt\n",
+                "*** End Patch\n",
+            )
+            .to_string(),
+            workdir: Some(".".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("A transient.txt"));
     assert!(response.output.contains("D transient.txt"));
@@ -1402,15 +1339,13 @@ async fn apply_patch_uses_resolved_paths_not_workdir_for_sandbox_checks() {
         .unwrap();
 
     let response = fixture
-        .rpc::<PatchApplyRequest, PatchApplyResponse>(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
-                patch: "*** Begin Patch\n*** Add File: ../visible/demo.txt\n+ok\n*** End Patch\n"
-                    .to_string(),
-                workdir: Some("blocked".to_string()),
-            },
-        )
-        .await;
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
+            patch: "*** Begin Patch\n*** Add File: ../visible/demo.txt\n+ok\n*** End Patch\n"
+                .to_string(),
+            workdir: Some("blocked".to_string()),
+        })
+        .await
+        .unwrap();
 
     assert!(response.output.contains("A ../visible/demo.txt"));
     assert_eq!(
@@ -1432,16 +1367,15 @@ async fn apply_patch_rejects_writes_outside_sandbox() {
         .await
         .unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: "*** Begin Patch\n*** Add File: blocked/nope.txt\n+nope\n*** End Patch\n"
                     .to_string(),
                 workdir: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "sandbox_denied");
     assert!(err.message.is_empty());
@@ -1469,16 +1403,15 @@ async fn apply_patch_denies_a_denied_child_inside_an_allowed_root() {
         .await
         .unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: "*** Begin Patch\n*** Add File: visible/.git/config\n+x\n*** End Patch\n"
                     .to_string(),
                 workdir: None,
-            },
-        )
-        .await;
+            })
+            .await,
+    );
 
     assert_eq!(err.wire_code(), "sandbox_denied");
     assert!(
@@ -1505,16 +1438,11 @@ async fn later_sandbox_denial_preserves_earlier_updates() {
         .await
         .unwrap();
 
-    let err = fixture
-        .rpc_error(
-            "/v1/patch/apply",
-            &PatchApplyRequest {
+    let err = crate::support::rpc_codec::remote_error(fixture.rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
                 patch: "*** Begin Patch\n*** Update File: visible/first.txt\n@@\n-before\n+after\n*** Add File: blocked/nope.txt\n+nope\n*** End Patch\n"
                     .to_string(),
                 workdir: None,
-            },
-        )
-        .await;
+            }).await);
 
     assert_eq!(err.wire_code(), "sandbox_denied");
     assert_eq!(
@@ -1540,10 +1468,10 @@ async fn patch_preflights_only_introduced_text_before_modifying_a_legacy_target(
     let path = fixture.workdir.join("preflight.txt");
     let source = encoded_bytes(SHIFT_JIS, "価格を更新します。\n次の行です。\n");
     tokio::fs::write(&path, &source).await.unwrap();
-    let error = fixture.rpc_error("/v1/patch/apply", &PatchApplyRequest {
+    let error = crate::support::rpc_codec::remote_error(fixture.rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
         patch: "*** Begin Patch\n*** Update File: preflight.txt\n@@\n-価格を更新します。\n+価格🙂\n*** End Patch\n".into(),
         workdir: None,
-    }).await;
+    }).await);
     assert_eq!(error.wire_code(), "patch_failed");
     assert_eq!(tokio::fs::read(&path).await.unwrap(), source);
 }
@@ -1559,10 +1487,10 @@ async fn non_utf8_patch_size_failure_may_leave_the_actual_written_prefix() {
     let source = utf16le_bom_bytes(&format!("head\n{}\n", "a".repeat(8 * 1024 * 1024 - 7)));
     assert_eq!(source.len(), 16 * 1024 * 1024);
     tokio::fs::write(&path, &source).await.unwrap();
-    let error = fixture.rpc_error("/v1/patch/apply", &PatchApplyRequest {
+    let error = crate::support::rpc_codec::remote_error(fixture.rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
         patch: "*** Begin Patch\n*** Update File: encoded-limit.txt\n@@\n-head\n+HEAD\n+extra\n*** End Patch\n".into(),
         workdir: None,
-    }).await;
+    }).await);
     assert_eq!(error.wire_code(), "patch_limit_exceeded");
     let actual = tokio::fs::read(&path).await.unwrap();
     assert!(actual.starts_with(&utf16le_bom_bytes("HEAD\nextra\n")));

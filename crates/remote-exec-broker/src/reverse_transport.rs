@@ -598,10 +598,11 @@ mod tests {
         .unwrap();
         let (kind, body) = remote_exec_mux::read_frame(&mut control).await.unwrap();
         assert_eq!(kind, MessageKind::Activate);
-        let activate: Activate = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
-        remote_exec_test_support::wire_fixture::write_json(
-            &mut control,
-            MessageKind::Activated,
+        let activate: Activate = remote_exec_proto::message_codec::decode::<
+            remote_exec_proto::generated::messages::message::Activate,
+        >(&body, control.protocol_minor())
+        .unwrap();
+        remote_exec_mux::write_message::<remote_exec_proto::generated::messages::message::Activated>(&mut control,
             &Activated {
                 connection_id: activate.connection_id,
             },

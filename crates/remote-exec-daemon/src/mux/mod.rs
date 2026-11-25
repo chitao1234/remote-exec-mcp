@@ -673,9 +673,10 @@ mod management_tests {
         let endpoint = reservation.local_addr().unwrap();
         drop(reservation);
         let mut request = client.open_stream().await.unwrap();
-        remote_exec_test_support::wire_fixture::write_json(
+        remote_exec_mux::write_message::<
+            remote_exec_proto::generated::messages::message::ForwardRegister,
+        >(
             &mut request,
-            MessageKind::ForwardRegister,
             &ForwardRegister {
                 forward_id: "cancelled".into(),
                 role: ForwardRole::Listen,

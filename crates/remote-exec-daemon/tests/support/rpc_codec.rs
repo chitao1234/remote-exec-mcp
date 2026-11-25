@@ -1,2 +1,6 @@
-//! Shared explicit fixture conversion; production RPC stays typed.
-pub use remote_exec_test_support::wire_fixture::{encode_request, read_response_json};
+//! Typed reply and error assertions shared by daemon protocol tests.
+#[allow(
+    unused_imports,
+    reason = "Shared across daemon integration test crates"
+)]
+pub use remote_exec_test_support::wire::{read_reply, remote_error};

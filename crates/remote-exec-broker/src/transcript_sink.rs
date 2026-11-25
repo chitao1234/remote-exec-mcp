@@ -2,8 +2,6 @@
 
 use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
-#[cfg(test)]
-use remote_exec_test_support::wire_fixture::write_json;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::task::Poll;
@@ -908,8 +906,11 @@ pub(crate) mod tests {
                 for (offset, text) in [(3, b"def"), (6, b"ghi")] {
                     let (kind, body) = read_frame(&mut peer).await.unwrap();
                     assert_eq!(kind, MessageKind::TranscriptAppendHeader);
-                    let header: TranscriptAppendHeader =
-                        remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                    let header = message_codec::decode::<msg::TranscriptAppendHeader>(
+                        &body,
+                        peer.protocol_minor(),
+                    )
+                    .unwrap();
                     assert_eq!((header.from_offset, header.length), (offset, 3));
                     assert_eq!(
                         read_frame(&mut peer).await.unwrap(),
@@ -947,8 +948,9 @@ pub(crate) mod tests {
                 open_test_archive(&mut inbound, TranscriptOpenMode::Continue, 3, 6).await;
             let (kind, body) = read_frame(&mut peer).await.unwrap();
             assert_eq!(kind, MessageKind::TranscriptAppendHeader);
-            let header: TranscriptAppendHeader =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            let header =
+                message_codec::decode::<msg::TranscriptAppendHeader>(&body, peer.protocol_minor())
+                    .unwrap();
             assert_eq!((header.from_offset, header.length), (6, 3));
             assert_eq!(
                 read_frame(&mut peer).await.unwrap(),
@@ -1072,8 +1074,8 @@ pub(crate) mod tests {
                     open_test_archive(&mut inbound, TranscriptOpenMode::Continue, 3, 3).await;
                 let (kind, body) = read_frame(&mut peer).await.unwrap();
                 assert_eq!(kind, MessageKind::ExecGap);
-                let received: GapInfo =
-                    remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                let received =
+                    message_codec::decode::<msg::ExecGap>(&body, peer.protocol_minor()).unwrap();
                 assert_eq!(received, gap);
                 write_message::<msg::TranscriptAck>(
                     &mut peer,
@@ -1283,7 +1285,7 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(kind, MessageKind::TranscriptAppendHeader);
             assert_eq!(
-                remote_exec_test_support::wire_fixture::decode::<TranscriptAppendHeader>(&body)
+                message_codec::decode::<msg::TranscriptAppendHeader>(&body, peer.protocol_minor())
                     .unwrap()
                     .from_offset,
                 from
@@ -1311,9 +1313,8 @@ pub(crate) mod tests {
             duplicate.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        write_json(
+        write_message::<msg::TranscriptAck>(
             &mut peer,
-            MessageKind::TranscriptAck,
             &TranscriptAck {
                 through_offset: 3,
                 earliest_offset: 0,
@@ -1327,9 +1328,8 @@ pub(crate) mod tests {
             second.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)
         ));
-        write_json(
+        write_message::<msg::TranscriptAck>(
             &mut peer,
-            MessageKind::TranscriptAck,
             &TranscriptAck {
                 through_offset: 6,
                 earliest_offset: 0,

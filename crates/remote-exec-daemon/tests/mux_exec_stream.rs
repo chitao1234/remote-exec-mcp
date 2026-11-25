@@ -1,4 +1,4 @@
-use crate::support::rpc_codec::read_response_json;
+use crate::support::rpc_codec::read_reply;
 use std::time::Duration;
 
 use remote_exec_mux::{MuxStream, read_frame};
@@ -7,9 +7,6 @@ use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::ExecWriteRequest;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest};
 use remote_exec_proto::wire_contract::*;
-#[cfg(unix)]
-use remote_exec_test_support::wire_fixture::write_json;
-
 mod support;
 
 use support::exec::{accept_start, attach, collect_to_exit, release};
@@ -32,11 +29,14 @@ async fn provisional(
     tty: bool,
 ) -> (MuxStream, ExecControlResponse) {
     let mut stream = mux
-        .write_request(MessageKind::ExecOpen, &request(cmd, tty))
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(&request(
+            cmd, tty,
+        ))
         .await;
-    let response = read_response_json(&mut stream, MessageKind::ExecOpen)
-        .await
-        .unwrap();
+    let response =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut stream)
+            .await
+            .unwrap();
     (stream, response)
 }
 
@@ -66,8 +66,7 @@ async fn stdin_rejects_unexpected_and_truncated_frames_after_admitting_the_write
         let mut output = attach(&mux, &session.daemon_session_id, 0).await;
         replay_info(&mut output).await;
         let mut input = mux
-            .write_request(
-                MessageKind::ExecWriteStart,
+            .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
                 &ExecWriteStart {
                     daemon_session_id: session.daemon_session_id.clone(),
                     content_bytes: 9,
@@ -91,7 +90,9 @@ async fn stdin_rejects_unexpected_and_truncated_frames_after_admitting_the_write
         }
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart),
+            read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+                &mut input,
+            ),
         )
         .await
         .unwrap();
@@ -152,8 +153,7 @@ async fn stdin_metadata_rejection_does_not_wait_for_body_or_fin() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = fixture.connect_mux().await;
     let mut input = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
             &ExecWriteStart {
                 daemon_session_id: "missing-source".into(),
                 content_bytes: 1 << 30,
@@ -163,7 +163,9 @@ async fn stdin_metadata_rejection_does_not_wait_for_body_or_fin() {
         .await;
     let error = tokio::time::timeout(
         Duration::from_secs(2),
-        read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+            &mut input,
+        ),
     )
     .await
     .unwrap()
@@ -188,17 +190,15 @@ async fn empty_stdin_poll_accepts_stopped_source_but_not_a_released_source() {
         MessageKind::ExecOutputChunk
     );
     let mut stop = mux
-        .write_request(
-            MessageKind::ExecStop,
-            &ExecStop {
-                daemon_session_id: response.daemon_session_id.clone(),
-                cause: ExecCloseCause::Stopped,
-            },
-        )
+        .write_request::<remote_exec_proto::generated::messages::message::ExecStop>(&ExecStop {
+            daemon_session_id: response.daemon_session_id.clone(),
+            cause: ExecCloseCause::Stopped,
+        })
         .await;
-    let _: ExecStopped = read_response_json(&mut stop, MessageKind::ExecStop)
-        .await
-        .unwrap();
+    let _: ExecStopped =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecStopped>(&mut stop)
+            .await
+            .unwrap();
     let (_, exit) = collect_to_exit(&mut output).await;
     let metadata = ExecWriteStart {
         daemon_session_id: response.daemon_session_id.clone(),
@@ -206,18 +206,19 @@ async fn empty_stdin_poll_accepts_stopped_source_but_not_a_released_source() {
         pty_size: None,
     };
     let mut poll = mux
-        .write_request(MessageKind::ExecWriteStart, &metadata)
+        .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(&metadata)
         .await;
     remote_exec_mux::write_frame(&mut poll, MessageKind::RawData, &[])
         .await
         .unwrap();
     poll.shutdown().await.unwrap();
-    let _: ExecControlResponse = read_response_json(&mut poll, MessageKind::ExecWriteStart)
-        .await
-        .unwrap();
+    let _: ExecControlResponse =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(&mut poll)
+            .await
+            .unwrap();
 
     let mut late_poll = mux
-        .write_request(MessageKind::ExecWriteStart, &metadata)
+        .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(&metadata)
         .await;
     remote_exec_mux::write_frame(&mut late_poll, MessageKind::RawData, &[])
         .await
@@ -230,10 +231,11 @@ async fn empty_stdin_poll_accepts_stopped_source_but_not_a_released_source() {
     .await;
     gone(&mux, &response.daemon_session_id).await;
     late_poll.shutdown().await.unwrap();
-    let error =
-        read_response_json::<ExecControlResponse>(&mut late_poll, MessageKind::ExecWriteStart)
-            .await
-            .unwrap_err();
+    let error = read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+        &mut late_poll,
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "unknown_session")
     );
@@ -263,7 +265,11 @@ async fn pipe_interrupt_waits_for_fin_and_escalates_if_sigint_is_ignored() {
             content_bytes: 6,
             pty_size: None,
         };
-        let mut abandoned = mux.write_request(MessageKind::ExecWriteStart, &start).await;
+        let mut abandoned = mux
+            .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
+                &start,
+            )
+            .await;
         remote_exec_mux::write_frame(&mut abandoned, MessageKind::RawData, b"Ctrl+C")
             .await
             .unwrap();
@@ -280,17 +286,22 @@ async fn pipe_interrupt_waits_for_fin_and_escalates_if_sigint_is_ignored() {
                 .await
                 .is_err()
         );
-        let mut committed = mux.write_request(MessageKind::ExecWriteStart, &start).await;
+        let mut committed = mux
+            .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
+                &start,
+            )
+            .await;
         for bytes in [b"cTr".as_slice(), b"L-", b"c"] {
             remote_exec_mux::write_frame(&mut committed, MessageKind::RawData, bytes)
                 .await
                 .unwrap();
         }
         committed.shutdown().await.unwrap();
-        let _: ExecControlResponse =
-            read_response_json(&mut committed, MessageKind::ExecWriteStart)
-                .await
-                .unwrap();
+        let _: ExecControlResponse = read_reply::<
+            remote_exec_proto::generated::messages::message::ExecWriteResponse,
+        >(&mut committed)
+        .await
+        .unwrap();
         let (text, exit) =
             tokio::time::timeout(Duration::from_secs(3), collect_to_exit(&mut output))
                 .await
@@ -327,15 +338,14 @@ async fn stdin_fragmented_utf8_and_crlf_finish_with_one_control_response() {
     let (kind, body) = read_frame(&mut output).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
     assert_eq!(
-        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
+        remote_exec_test_support::wire::decode::<ExecOutputChunk>(&body, output.protocol_minor())
             .unwrap()
             .text,
         "ready"
     );
     let content = "中\r\n".as_bytes();
     let mut input = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
             &ExecWriteStart {
                 daemon_session_id: response.daemon_session_id.clone(),
                 content_bytes: content.len() as u64,
@@ -354,13 +364,14 @@ async fn stdin_fragmented_utf8_and_crlf_finish_with_one_control_response() {
     assert_eq!(text, "received:<中>");
     assert_eq!(exit.code, 0);
     input.shutdown().await.unwrap();
-    let written: ExecControlResponse = read_response_json(&mut input, MessageKind::ExecWriteStart)
-        .await
-        .unwrap();
+    let written: ExecControlResponse = read_reply::<
+        remote_exec_proto::generated::messages::message::ExecWriteResponse,
+    >(&mut input)
+    .await
+    .unwrap();
     assert_eq!(written.daemon_session_id, response.daemon_session_id);
     let mut late_input = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
             &ExecWriteStart {
                 daemon_session_id: response.daemon_session_id.clone(),
                 content_bytes: 1,
@@ -368,10 +379,11 @@ async fn stdin_fragmented_utf8_and_crlf_finish_with_one_control_response() {
             },
         )
         .await;
-    let error =
-        read_response_json::<ExecControlResponse>(&mut late_input, MessageKind::ExecWriteStart)
-            .await
-            .unwrap_err();
+    let error = read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+        &mut late_input,
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "exec_session_exited")
     );
@@ -401,8 +413,7 @@ async fn stopped_source_rejects_input_that_still_has_unwritten_bytes() {
         MessageKind::ExecOutputChunk
     );
     let mut input = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
             &ExecWriteStart {
                 daemon_session_id: response.daemon_session_id.clone(),
                 content_bytes: 2,
@@ -416,26 +427,26 @@ async fn stopped_source_rejects_input_that_still_has_unwritten_bytes() {
     let (kind, body) = read_frame(&mut output).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
     assert_eq!(
-        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
+        remote_exec_test_support::wire::decode::<ExecOutputChunk>(&body, output.protocol_minor())
             .unwrap()
             .text,
         "consumed"
     );
     let mut stop = mux
-        .write_request(
-            MessageKind::ExecStop,
-            &ExecStop {
-                daemon_session_id: response.daemon_session_id.clone(),
-                cause: ExecCloseCause::Stopped,
-            },
-        )
+        .write_request::<remote_exec_proto::generated::messages::message::ExecStop>(&ExecStop {
+            daemon_session_id: response.daemon_session_id.clone(),
+            cause: ExecCloseCause::Stopped,
+        })
         .await;
-    let _: ExecStopped = read_response_json(&mut stop, MessageKind::ExecStop)
-        .await
-        .unwrap();
-    let error = read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart)
-        .await
-        .unwrap_err();
+    let _: ExecStopped =
+        read_reply::<remote_exec_proto::generated::messages::message::ExecStopped>(&mut stop)
+            .await
+            .unwrap();
+    let error = read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+        &mut input,
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(error, remote_exec_mux::RpcError::Remote(error) if matches!(error.code.as_str(), "exec_session_closing" | "exec_session_exited"))
     );
@@ -464,8 +475,7 @@ async fn stdin_rejects_truncated_and_invalid_utf8_after_partial_input_and_recove
             MessageKind::ExecOutputChunk
         );
         let mut input = mux
-            .write_request(
-                MessageKind::ExecWriteStart,
+            .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
                 &ExecWriteStart {
                     daemon_session_id: response.daemon_session_id.clone(),
                     content_bytes: 2,
@@ -478,9 +488,11 @@ async fn stdin_rejects_truncated_and_invalid_utf8_after_partial_input_and_recove
             .unwrap();
         input.shutdown().await.unwrap();
         let error =
-            read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart)
-                .await
-                .unwrap_err();
+            read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+                &mut input,
+            )
+            .await
+            .unwrap_err();
         assert!(
             matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "bad_request")
         );
@@ -519,8 +531,7 @@ async fn stdin_rejects_excess_bytes_and_invalid_utf8_after_a_written_prefix() {
     ] {
         let (id, mut output) = start_stdin_probe(&mux).await;
         let mut input = mux
-            .write_request(
-                MessageKind::ExecWriteStart,
+            .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
                 &ExecWriteStart {
                     daemon_session_id: id.clone(),
                     content_bytes: 2,
@@ -537,7 +548,9 @@ async fn stdin_rejects_excess_bytes_and_invalid_utf8_after_a_written_prefix() {
             .unwrap();
         let error = tokio::time::timeout(
             Duration::from_secs(3),
-            read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart),
+            read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+                &mut input,
+            ),
         )
         .await
         .expect("invalid stdin must be rejected before FIN")
@@ -557,7 +570,7 @@ async fn replay_info(stream: &mut MuxStream) -> ReplayInfo {
     assert_eq!(kind, MessageKind::ExecOpened);
     let (kind, body) = read_frame(stream).await.unwrap();
     assert_eq!(kind, MessageKind::ReplayInfo);
-    remote_exec_test_support::wire_fixture::decode(&body).unwrap()
+    remote_exec_test_support::wire::decode(&body, stream.protocol_minor()).unwrap()
 }
 
 async fn gone(mux: &support::mux_client::TestMux, id: &str) {
@@ -565,7 +578,8 @@ async fn gone(mux: &support::mux_client::TestMux, id: &str) {
         loop {
             let mut probe = attach(mux, id, 0).await;
             if let Ok((MessageKind::Error, body)) = read_frame(&mut probe).await {
-                let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                let error: Error =
+                    remote_exec_test_support::wire::decode(&body, probe.protocol_minor()).unwrap();
                 if error.code == "unknown_session" {
                     return;
                 }
@@ -643,7 +657,9 @@ async fn incomplete_takeover_is_reclaimed_at_every_byte_without_restarting() {
     )
     .await;
     let mux = support::mux_client::connect(fixture.addr, "broker-start-cancel").await;
-    let takeover = support::mux_client::frame_bytes(MessageKind::ExecTakeover, &ExecTakeover {});
+    let takeover = support::mux_client::frame_bytes::<
+        remote_exec_proto::generated::messages::message::ExecTakeover,
+    >(&ExecTakeover {}, mux.welcome.protocol_minor);
     for cut in 0..takeover.len() {
         let (mut stream, response) = provisional(&mux, "true", false).await;
         stream.write_all(&takeover[..cut]).await.unwrap();
@@ -705,11 +721,14 @@ async fn exec_start_deadline_keeps_eviction_owned_and_does_not_spawn_the_waiter(
     let capture = source_file(&fixture);
     let fault = support::FileCleanupFault::new(&capture);
     let mut incoming = mux
-        .write_request(MessageKind::ExecOpen, &request("touch must-not-run", false))
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(&request(
+            "touch must-not-run",
+            false,
+        ))
         .await;
     let error = tokio::time::timeout(
         Duration::from_secs(4),
-        read_response_json::<ExecControlResponse>(&mut incoming, MessageKind::ExecOpen),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut incoming),
     )
     .await
     .expect("the start deadline must expire while eviction is pending")
@@ -757,46 +776,42 @@ async fn provisional_source_uses_physical_owner_without_implicitly_completing_ta
         true,
     ).await;
     let id = response.daemon_session_id.clone();
-    for (operation, request) in [
-        (
-            MessageKind::ExecOpen,
-            serde_json::to_value(ExecOpen::Resume(ExecResume {
-                daemon_session_id: id.clone(),
-                from_offset: 0,
-            }))
-            .unwrap(),
-        ),
-        (
-            MessageKind::ExecWriteStart,
-            serde_json::to_value(ExecWriteRequest {
+    let requests = [
+        other
+            .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(
+                &ExecOpen::Resume(ExecResume {
+                    daemon_session_id: id.clone(),
+                    from_offset: 0,
+                }),
+            )
+            .await,
+        other
+            .exec_write(&ExecWriteRequest {
                 daemon_session_id: id.clone(),
                 chars: "x".into(),
                 pty_size: None,
             })
-            .unwrap(),
-        ),
-        (
-            MessageKind::ExecStop,
-            serde_json::to_value(ExecStop {
+            .await,
+        other
+            .write_request::<remote_exec_proto::generated::messages::message::ExecStop>(&ExecStop {
                 daemon_session_id: id.clone(),
                 cause: ExecCloseCause::Stopped,
             })
-            .unwrap(),
-        ),
-        (
-            MessageKind::ExecRelease,
-            serde_json::to_value(ExecRelease {
-                daemon_session_id: id.clone(),
-                mode: ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
-            })
-            .unwrap(),
-        ),
-    ] {
-        let mut stream = other.write_request(operation, &request).await;
+            .await,
+        other
+            .write_request::<remote_exec_proto::generated::messages::message::ExecRelease>(
+                &ExecRelease {
+                    daemon_session_id: id.clone(),
+                    mode: ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
+                },
+            )
+            .await,
+    ];
+    for mut stream in requests {
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
         assert_eq!(
-            remote_exec_test_support::wire_fixture::decode::<Error>(&body)
+            remote_exec_test_support::wire::decode::<Error>(&body, stream.protocol_minor())
                 .unwrap()
                 .code,
             "unauthorized"
@@ -807,28 +822,27 @@ async fn provisional_source_uses_physical_owner_without_implicitly_completing_ta
     let (kind, body) = read_frame(&mut resumed).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
     assert_eq!(
-        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
+        remote_exec_test_support::wire::decode::<ExecOutputChunk>(&body, resumed.protocol_minor())
             .unwrap()
             .text,
         "ready"
     );
     let mut input = owner
-        .write_request(
-            MessageKind::ExecWriteStart,
-            &ExecWriteRequest {
-                daemon_session_id: id.clone(),
-                chars: "x".into(),
-                pty_size: None,
-            },
-        )
+        .exec_write(&ExecWriteRequest {
+            daemon_session_id: id.clone(),
+            chars: "x".into(),
+            pty_size: None,
+        })
         .await;
-    let _: ExecControlResponse = read_response_json(&mut input, MessageKind::ExecWriteStart)
-        .await
-        .unwrap();
+    let _: ExecControlResponse = read_reply::<
+        remote_exec_proto::generated::messages::message::ExecWriteResponse,
+    >(&mut input)
+    .await
+    .unwrap();
     let (kind, body) = read_frame(&mut resumed).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
     assert_eq!(
-        remote_exec_test_support::wire_fixture::decode::<ExecOutputChunk>(&body)
+        remote_exec_test_support::wire::decode::<ExecOutputChunk>(&body, resumed.protocol_minor())
             .unwrap()
             .text,
         "wrote"
@@ -878,11 +892,14 @@ async fn slow_takeover_cannot_be_selected_by_concurrent_capacity_admission() {
     )
     .await;
     let mut second = mux
-        .write_request(MessageKind::ExecOpen, &request("printf invalid", false))
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(&request(
+            "printf invalid",
+            false,
+        ))
         .await;
     let error = tokio::time::timeout(
         Duration::from_secs(2),
-        read_response_json::<ExecControlResponse>(&mut second, MessageKind::ExecOpen),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut second),
     )
     .await
     .unwrap()
@@ -934,10 +951,12 @@ async fn invalid_request_is_rejected_before_stopping_a_capacity_victim() {
             tty: false,
             login,
         });
-        let mut invalid = mux.write_request(MessageKind::ExecOpen, &open).await;
+        let mut invalid = mux
+            .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(&open)
+            .await;
         let error = tokio::time::timeout(
             Duration::from_secs(2),
-            read_response_json::<ExecControlResponse>(&mut invalid, MessageKind::ExecOpen),
+            read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut invalid),
         )
         .await
         .unwrap()
@@ -971,8 +990,7 @@ async fn terminal_fin_preserves_source_until_an_independent_exact_release() {
     let mut resumed = attach(&mux, &response.daemon_session_id, 0).await;
     assert_eq!(collect_to_exit(&mut resumed).await.0, text);
     let mut invalid = mux
-        .write_request(
-            MessageKind::ExecRelease,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecRelease>(
             &ExecRelease {
                 daemon_session_id: response.daemon_session_id.clone(),
                 mode: ExecReleaseMode::Committed(7),
@@ -980,7 +998,7 @@ async fn terminal_fin_preserves_source_until_an_independent_exact_release() {
         )
         .await;
     assert!(
-        read_response_json::<ExecReleased>(&mut invalid, MessageKind::ExecRelease)
+        read_reply::<remote_exec_proto::generated::messages::message::ExecReleased>(&mut invalid)
             .await
             .is_err()
     );
@@ -1036,13 +1054,12 @@ async fn progress_trims_replay_and_empty_write_reports_activity_separately() {
     replay_info(&mut output).await;
     let (kind, body) = read_frame(&mut output).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
-    let first: ExecOutputChunk = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let first: ExecOutputChunk =
+        remote_exec_test_support::wire::decode(&body, output.protocol_minor()).unwrap();
     assert_eq!((first.from_offset, first.text.as_str()), (0, "aaaaaaaa"));
-    write_json(
-        &mut output,
-        MessageKind::ExecProgress,
-        &ExecProgress { through_offset: 8 },
-    )
+    remote_exec_mux::write_message::<
+        remote_exec_proto::generated::messages::message::ExecProgress,
+    >(&mut output, &ExecProgress { through_offset: 8 })
     .await
     .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
@@ -1057,19 +1074,17 @@ async fn progress_trims_replay_and_empty_write_reports_activity_separately() {
     .await
     .unwrap();
     let mut activity = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
-            &remote_exec_proto::rpc::ExecWriteRequest {
-                daemon_session_id: response.daemon_session_id.clone(),
-                chars: String::new(),
-                pty_size: None,
-            },
-        )
+        .exec_write(&remote_exec_proto::rpc::ExecWriteRequest {
+            daemon_session_id: response.daemon_session_id.clone(),
+            chars: String::new(),
+            pty_size: None,
+        })
         .await;
-    let _: remote_exec_proto::rpc::ExecControlResponse =
-        read_response_json(&mut activity, MessageKind::ExecWriteStart)
-            .await
-            .unwrap();
+    let _: remote_exec_proto::rpc::ExecControlResponse = read_reply::<
+        remote_exec_proto::generated::messages::message::ExecWriteResponse,
+    >(&mut activity)
+    .await
+    .unwrap();
     std::fs::write(gate, b"done").unwrap();
     let (tail, exit) = collect_to_exit(&mut output).await;
     assert_eq!(tail, "bbbbbbbb");
@@ -1089,12 +1104,14 @@ async fn incomplete_release_at_every_byte_keeps_a_finished_source_until_complete
     let response = start_detached(&mux, "printf retained", false).await;
     let mut initial = attach(&mux, &response.daemon_session_id, 0).await;
     let (_, exit) = collect_to_exit(&mut initial).await;
-    let frame = support::mux_client::frame_bytes(
-        MessageKind::ExecRelease,
+    let frame = support::mux_client::frame_bytes::<
+        remote_exec_proto::generated::messages::message::ExecRelease,
+    >(
         &ExecRelease {
             daemon_session_id: response.daemon_session_id.clone(),
             mode: ExecReleaseMode::Committed(exit.final_offset),
         },
+        mux.welcome.protocol_minor,
     );
     for cut in 0..frame.len() {
         let mut stream = mux.client.open_stream().await.unwrap();
@@ -1128,8 +1145,7 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
     let path = source_file(&fixture);
     let fault = support::FileCleanupFault::new(&path);
     let mut first = mux
-        .write_request(
-            MessageKind::ExecRelease,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecRelease>(
             &ExecRelease {
                 daemon_session_id: response.daemon_session_id.clone(),
                 mode: ExecReleaseMode::Committed(exit.final_offset),
@@ -1143,23 +1159,20 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
     );
     drop(first);
     let mut control = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
-            &ExecWriteRequest {
-                daemon_session_id: response.daemon_session_id.clone(),
-                chars: String::new(),
-                pty_size: None,
-            },
-        )
+        .exec_write(&ExecWriteRequest {
+            daemon_session_id: response.daemon_session_id.clone(),
+            chars: String::new(),
+            pty_size: None,
+        })
         .await;
-    let retained: ExecControlResponse =
-        read_response_json(&mut control, MessageKind::ExecWriteStart)
-            .await
-            .unwrap();
+    let retained: ExecControlResponse = read_reply::<
+        remote_exec_proto::generated::messages::message::ExecWriteResponse,
+    >(&mut control)
+    .await
+    .unwrap();
     assert_eq!(retained.daemon_session_id, response.daemon_session_id);
     let mut second = mux
-        .write_request(
-            MessageKind::ExecRelease,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecRelease>(
             &ExecRelease {
                 daemon_session_id: response.daemon_session_id.clone(),
                 mode: ExecReleaseMode::Committed(exit.final_offset),
@@ -1174,7 +1187,7 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
     fault.restore();
     let _: ExecReleased = tokio::time::timeout(
         Duration::from_secs(3),
-        read_response_json(&mut second, MessageKind::ExecRelease),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecReleased>(&mut second),
     )
     .await
     .unwrap()
@@ -1209,7 +1222,7 @@ async fn replay_read_failure_after_terminal_keeps_the_committed_process_result()
         let (kind, body) = read_frame(&mut failed).await.unwrap();
         assert_eq!(kind, MessageKind::ExecReadFailure);
         let failure: ExecReadFailure =
-            remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+            remote_exec_test_support::wire::decode(&body, failed.protocol_minor()).unwrap();
         assert_eq!(
             failure
                 .error
@@ -1328,20 +1341,18 @@ async fn stop_acceptance_does_not_wait_for_output_replay_or_release() {
     replay_info(&mut output).await;
     let (kind, body) = read_frame(&mut output).await.unwrap();
     assert_eq!(kind, MessageKind::ExecOutputChunk);
-    let chunk: ExecOutputChunk = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+    let chunk: ExecOutputChunk =
+        remote_exec_test_support::wire::decode(&body, output.protocol_minor()).unwrap();
     assert_eq!(chunk.text, "leader-exiting");
     let mut stop = mux
-        .write_request(
-            MessageKind::ExecStop,
-            &ExecStop {
-                daemon_session_id: response.daemon_session_id.clone(),
-                cause: ExecCloseCause::Stopped,
-            },
-        )
+        .write_request::<remote_exec_proto::generated::messages::message::ExecStop>(&ExecStop {
+            daemon_session_id: response.daemon_session_id.clone(),
+            cause: ExecCloseCause::Stopped,
+        })
         .await;
     let _: ExecStopped = tokio::time::timeout(
         Duration::from_secs(2),
-        read_response_json(&mut stop, MessageKind::ExecStop),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecStopped>(&mut stop),
     )
     .await
     .unwrap()
@@ -1381,7 +1392,7 @@ async fn expect_stdin_probe_output(output: &mut MuxStream, expected: &str) {
             let (kind, body) = read_frame(output).await.unwrap();
             assert_eq!(kind, MessageKind::ExecOutputChunk);
             let chunk: ExecOutputChunk =
-                remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+                remote_exec_test_support::wire::decode(&body, output.protocol_minor()).unwrap();
             received.push_str(&chunk.text);
         }
         assert_eq!(received, expected);
@@ -1397,8 +1408,7 @@ async fn send_stalled_stdin(
     output: &mut MuxStream,
 ) -> MuxStream {
     let mut input = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
             &ExecWriteStart {
                 daemon_session_id: id.into(),
                 content_bytes: 4 * 1024 * 1024,
@@ -1474,7 +1484,9 @@ async fn native_stdin_deadline_stops_process_and_releases_capacity() {
     let mut input = send_stalled_stdin(&mux, &id, &mut output).await;
     let error = tokio::time::timeout(
         Duration::from_secs(4),
-        read_response_json::<ExecControlResponse>(&mut input, MessageKind::ExecWriteStart),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+            &mut input,
+        ),
     )
     .await
     .expect("the stdin write deadline must interrupt native I/O")
@@ -1501,8 +1513,7 @@ async fn resize_only_requests_reject_non_tty_sessions_without_stopping_them() {
     replay_info(&mut output).await;
     expect_stdin_probe_output(&mut output, "ready").await;
     let mut control = mux
-        .write_request(
-            MessageKind::ExecWriteStart,
+        .write_request::<remote_exec_proto::generated::messages::message::ExecWriteStart>(
             &ExecWriteStart {
                 daemon_session_id: id.clone(),
                 content_bytes: 0,
@@ -1512,7 +1523,9 @@ async fn resize_only_requests_reject_non_tty_sessions_without_stopping_them() {
         .await;
     let error = tokio::time::timeout(
         Duration::from_secs(2),
-        read_response_json::<ExecControlResponse>(&mut control, MessageKind::ExecWriteStart),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecWriteResponse>(
+            &mut control,
+        ),
     )
     .await
     .unwrap()
@@ -1583,7 +1596,10 @@ async fn cancelled_capacity_admission_keeps_its_shared_retirement_owner() {
         MessageKind::ExecOutputChunk
     );
     let incoming = mux
-        .write_request(MessageKind::ExecOpen, &request("printf next", false))
+        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(&request(
+            "printf next",
+            false,
+        ))
         .await;
     let (_, exit) = collect_to_exit(&mut output).await;
     drop(incoming);

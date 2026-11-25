@@ -1,3 +1,6 @@
+use remote_exec_mux::write_message;
+use remote_exec_proto::generated::messages::message as msg;
+use remote_exec_proto::message_codec;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -5,9 +8,8 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::{
-    DaemonIdentity, ExecWarning, ExecWriteRequest, FileEditRequest, ImageReadRequest,
-    ImageReadResponse, PatchApplyRequest, PatchApplyResponse, RpcErrorCode, TargetCapabilities,
-    TargetInfoResponse,
+    DaemonIdentity, ExecWarning, ExecWriteRequest, ImageReadResponse, PatchApplyRequest,
+    PatchApplyResponse, RpcErrorCode, TargetCapabilities, TargetInfoResponse,
 };
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -428,14 +430,13 @@ async fn serve_mux_connection(
         "expected activation after Welcome"
     );
     let activate: remote_exec_proto::wire_contract::Activate =
-        remote_exec_test_support::wire_fixture::decode(&body)?;
+        message_codec::decode::<msg::Activate>(&body, control.protocol_minor())?;
     anyhow::ensure!(
         activate.connection_id == welcome.connection_id,
         "wrong candidate activation"
     );
-    remote_exec_test_support::wire_fixture::write_json(
+    write_message::<msg::Activated>(
         &mut control,
-        MessageKind::Activated,
         &remote_exec_proto::wire_contract::Activated {
             connection_id: activate.connection_id,
         },
@@ -523,9 +524,7 @@ async fn handle_stub_stream(
         return stub_daemon_exec::transcript(stream, state, &body).await;
     }
     if kind == MessageKind::ExecWriteStart {
-        let start = remote_exec_proto::message_codec::decode::<
-            remote_exec_proto::generated::messages::message::ExecWriteStart,
-        >(&body, stream.protocol_minor())?;
+        let start = message_codec::decode::<msg::ExecWriteStart>(&body, stream.protocol_minor())?;
         let mut chars = Vec::new();
         loop {
             match remote_exec_mux::read_frame_piece(stream).await {
@@ -540,38 +539,28 @@ async fn handle_stub_stream(
             chars: String::from_utf8(chars)?,
             pty_size: start.pty_size,
         };
-        write_stub_result(
-            stream,
-            MessageKind::ExecWriteResponse,
-            stub_daemon_exec::exec_write(state, request).await,
-        )
-        .await?;
+        write_stub_exec_write_result(stream, stub_daemon_exec::exec_write(state, request).await)
+            .await?;
         tokio::io::AsyncWriteExt::shutdown(stream).await?;
         return Ok(());
     }
     if kind == MessageKind::FileWriteStart {
-        let start = remote_exec_proto::message_codec::decode::<
-            remote_exec_proto::generated::messages::message::FileWriteStart,
-        >(&body, stream.protocol_minor())?;
+        let start = message_codec::decode::<msg::FileWriteStart>(&body, stream.protocol_minor())?;
         let request = stub_daemon_file::read_file_write(stream, start).await;
         let response = match request {
             Ok(request) => stub_daemon_file::file_write(state, request).await,
             Err(error) => Err(error),
         };
         match response {
-            Ok(response) => {
-                remote_exec_mux::write_message::<
-                    remote_exec_proto::generated::messages::message::FileWriteResponse,
-                >(stream, &response)
-                .await?
-            }
+            Ok(response) => write_message::<msg::FileWriteResponse>(stream, &response).await?,
             Err(error) => remote_exec_mux::write_error(stream, &error).await?,
         }
         let _ = tokio::io::AsyncWriteExt::shutdown(stream).await;
         return Ok(());
     }
     if kind == MessageKind::FileReadRequest {
-        let request = remote_exec_test_support::wire_fixture::decode(&body)?;
+        let request =
+            message_codec::decode::<msg::FileReadRequest>(&body, stream.protocol_minor())?;
         match stub_daemon_file::file_read(state, request).await {
             Ok(response) => remote_exec_mux::file::write_file_response(stream, response).await?,
             Err(error) => remote_exec_mux::write_error(stream, &error).await?,
@@ -580,7 +569,8 @@ async fn handle_stub_stream(
         return Ok(());
     }
     if kind == MessageKind::ImageReadRequest {
-        let request: ImageReadRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
+        let request =
+            message_codec::decode::<msg::ImageReadRequest>(&body, stream.protocol_minor())?;
         if matches!(
             &*state.image_read_response.lock().await,
             StubImageReadResponse::PartialError(_)
@@ -608,7 +598,8 @@ async fn handle_stub_stream(
             unreachable!("exec control dispatch handled above")
         }
         remote_exec_mux::RpcOperation::PatchApply => {
-            let request: PatchApplyRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
+            let request =
+                message_codec::decode::<msg::PatchApplyRequest>(&body, stream.protocol_minor())?;
             write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::PatchApply>(
                 stream,
                 patch_apply(state, request).await,
@@ -616,7 +607,8 @@ async fn handle_stub_stream(
             .await?;
         }
         remote_exec_mux::RpcOperation::FileEdit => {
-            let request: FileEditRequest = remote_exec_proto::id_tlv::value::decode(&body, 0)?;
+            let request =
+                message_codec::decode::<msg::FileEditRequest>(&body, stream.protocol_minor())?;
             write_stub_tlv_result::<remote_exec_proto::generated::messages::rpc::FileEdit>(
                 stream,
                 stub_daemon_file::file_edit(state, request).await,
@@ -628,28 +620,16 @@ async fn handle_stub_stream(
     Ok(())
 }
 
-async fn write_stub_result<T: serde::Serialize>(
+async fn write_stub_exec_write_result(
     stream: &mut remote_exec_mux::MuxStream,
-    kind: MessageKind,
-    result: Result<T, DomainError>,
+    result: Result<stub_daemon_exec::ExecWriteReply, DomainError>,
 ) -> anyhow::Result<()> {
-    if kind == MessageKind::ExecWriteResponse {
-        if let Ok(response) = &result {
-            let fields = serde_json::to_value(response)?;
-            if fields.get("daemon_instance_id").is_none() {
-                // Deliberately omit field 2 from a framed TLV acknowledgement.
-                let mut writer = remote_exec_proto::id_tlv::Writer::new();
-                writer
-                    .field(1, fields["daemon_session_id"].as_str().unwrap().as_bytes())
-                    .unwrap();
-                remote_exec_mux::write_frame(stream, kind, writer.as_slice()).await?;
-                return Ok(());
-            }
-        }
-    }
     match result {
-        Ok(response) => {
-            remote_exec_test_support::wire_fixture::write_json(stream, kind, &response).await?
+        Ok(stub_daemon_exec::ExecWriteReply::Typed(response)) => {
+            write_message::<msg::ExecWriteResponse>(stream, &response).await?
+        }
+        Ok(stub_daemon_exec::ExecWriteReply::Malformed(body)) => {
+            remote_exec_mux::write_frame(stream, MessageKind::ExecWriteResponse, &body).await?
         }
         Err(error) => remote_exec_mux::write_error(stream, &error).await?,
     }
