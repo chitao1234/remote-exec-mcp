@@ -58,10 +58,13 @@ impl SessionProcess {
                     }
                     Ok(WaitStatus::StillAlive) => None,
                     Err(nix::errno::Errno::EINTR) => continue,
-                    Err(error) => Some(Err(wait_error(format!(
-                        "waitpid for exec pid {} failed: {error}",
-                        self.native.pid.as_raw()
-                    )))),
+                    Err(error) => {
+                        let io_error = std::io::Error::from_raw_os_error(error as i32);
+                        Some(Err(super::wait_io_error(
+                            format!("waitpid for exec pid {} failed", self.native.pid.as_raw()),
+                            io_error,
+                        )))
+                    }
                     Ok(_) => None,
                 };
                 if let Some(result) = result {

@@ -1210,6 +1210,14 @@ async fn replay_read_failure_after_terminal_keeps_the_committed_process_result()
         assert_eq!(kind, MessageKind::ExecReadFailure);
         let failure: ExecReadFailure =
             remote_exec_test_support::wire_fixture::decode(&body).unwrap();
+        assert_eq!(
+            failure
+                .error
+                .details
+                .get("phase")
+                .and_then(|value| value.as_str()),
+            Some("replay_read")
+        );
         let terminal = failure
             .known_terminal
             .expect("immutable source terminal remains known");

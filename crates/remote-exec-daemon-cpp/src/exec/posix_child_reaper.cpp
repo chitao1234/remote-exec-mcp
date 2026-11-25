@@ -195,8 +195,10 @@ private:
             if (waited == child->pid)
                 completed = std::make_shared<const ProcessExitResult>(decode_status(status));
             else if (waited < 0) {
+                const int native_code = errno;
                 ProcessExitResult failure;
-                failure.failure = errno_error::operation_failed("waitpid", errno);
+                failure.failure = errno_error::operation_failed("waitpid", native_code);
+                failure.native_code = native_code;
                 completed = std::make_shared<const ProcessExitResult>(std::move(failure));
             }
             if (completed) {

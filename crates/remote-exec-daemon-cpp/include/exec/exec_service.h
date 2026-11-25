@@ -196,7 +196,9 @@ private:
     void record_capture_failure(
         const std::shared_ptr<ExecSession>& session,
         const char* operation,
-        const std::string& message
+        const char* phase,
+        const std::string& message,
+        int native_code = 0
     );
     void join_exit_waiter(const std::shared_ptr<ExecSession>& session);
     void detach_output(const std::shared_ptr<ExecSession>& session);

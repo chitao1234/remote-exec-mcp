@@ -35,6 +35,23 @@ pub(super) struct SessionProcess {
 fn wait_error(message: impl Into<String>) -> crate::HostRpcError {
     crate::HostRpcError::internal(remote_exec_proto::rpc::RpcErrorCode::Internal, message)
         .with_operation("exec_wait")
+        .with_extension(
+            "phase",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("process_wait"),
+        )
+}
+
+fn wait_io_error(message: impl Into<String>, error: std::io::Error) -> crate::HostRpcError {
+    remote_exec_proto::system_error::with_io(
+        crate::HostRpcError::internal(remote_exec_proto::rpc::RpcErrorCode::Internal, message)
+            .with_operation("exec_wait")
+            .with_extension(
+                "phase",
+                remote_exec_proto::id_tlv::extensions::ExtensionValue::string("process_wait"),
+            ),
+        None,
+        &error,
+    )
 }
 
 impl SessionProcess {
@@ -223,7 +240,17 @@ mod tests {
         let failure = process.result().unwrap().unwrap_err();
         assert_eq!(failure.operation.as_deref(), Some("exec_wait"));
         assert_eq!(failure.code.as_str(), "internal_error");
-        assert!(failure.message.contains("ECHILD") || failure.message.contains("No child"));
+        assert_eq!(
+            failure
+                .details
+                .get("phase")
+                .and_then(|value| value.as_str()),
+            Some("process_wait")
+        );
+        assert_eq!(
+            failure.system.as_ref().and_then(|system| system.os_code),
+            Some(nix::libc::ECHILD)
+        );
         process.stop().await.unwrap(); // Reaping failure revokes signal rights too.
         process.close().await;
     }

@@ -22,6 +22,7 @@
 #include "exec/process_session.h"
 #include "platform/platform.h"
 #include "policy/filesystem_sandbox.h"
+#include "rpc/error_context.h"
 #include "rpc/exec_request_utils.h"
 #include "rpc/rpc_failures.h"
 
@@ -161,7 +162,9 @@ struct ExecRetirementWork {
 void ExecService::record_capture_failure(
     const std::shared_ptr<ExecSession>& session,
     const char* operation,
-    const std::string& message
+    const char* phase,
+    const std::string& message,
+    int native_code
 ) {
     if (session->capture_failure) {
         log_message(
@@ -174,6 +177,8 @@ void ExecService::record_capture_failure(
     auto error = catalog_error("internal_error", message).error;
     error.operation.has = true;
     error.operation.value = operation;
+    error.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
+    attach_errno(error, native_code);
     session->capture_failure = std::make_shared<const remote_exec::wire::Error>(std::move(error));
     log_message(
         LOG_ERROR,
@@ -1060,12 +1065,14 @@ void ExecService::capture_output(const std::shared_ptr<ExecSession>& session) {
                     record_capture_failure(
                         session,
                         "exec_capture",
+                        "output_read",
                         "read output: " + exception_message(batch->failure)
                     );
                 if (append_failure)
                     record_capture_failure(
                         session,
                         "exec_capture",
+                        "replay_append",
                         "append output: " + exception_message(append_failure)
                     );
                 stop_session(session, false);
@@ -1119,7 +1126,13 @@ void ExecService::process_exited(
     if (session->close)
         session->close->interrupt_grace.cancel();
     if (!result.failure.empty()) {
-        record_capture_failure(session, "exec_wait", result.failure);
+        record_capture_failure(
+            session,
+            "exec_wait",
+            "process_wait",
+            result.failure,
+            result.native_code
+        );
         stop_session(session, false);
     }
     if (!session->output_finished && !session->output->discarded()) {
@@ -1199,6 +1212,7 @@ void ExecService::maybe_complete(const std::shared_ptr<ExecSession>& session) {
                 record_capture_failure(
                     session,
                     "exec_capture",
+                    "replay_finalize",
                     "finalize output: " + exception_message(flush_failure)
                 );
                 remote_exec::wire::CaptureFailure failure;

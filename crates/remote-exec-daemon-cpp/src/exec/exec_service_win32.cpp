@@ -108,7 +108,12 @@ void ExecService::finish_native_output(
                 work->worker.join();
             work->phase = ExecCleanupWork::Phase::Complete;
             if (work->failure)
-                record_capture_failure(session, "exec_capture", exception_message(work->failure));
+                record_capture_failure(
+                    session,
+                    "exec_capture",
+                    "output_finish",
+                    exception_message(work->failure)
+                );
             maybe_complete(session);
         });
     });

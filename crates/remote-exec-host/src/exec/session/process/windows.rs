@@ -198,9 +198,10 @@ impl SessionProcess {
         let mut code = 0;
         if unsafe { GetExitCodeProcess(wait.raw_handle(), &mut code) } == 0 {
             let cause = std::io::Error::last_os_error();
-            Err(wait_error(format!(
-                "GetExitCodeProcess for exec pid {pid} failed: {cause}"
-            )))
+            Err(super::wait_io_error(
+                format!("GetExitCodeProcess for exec pid {pid} failed"),
+                cause,
+            ))
         } else {
             Ok(SessionExit::Exited(code as i32))
         }

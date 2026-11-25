@@ -27,6 +27,7 @@ struct ProcessExitResult {
     int exit_code = 1;
     int signal = 0;
     std::string failure;
+    int native_code = 0;
 };
 
 class ProcessSession {

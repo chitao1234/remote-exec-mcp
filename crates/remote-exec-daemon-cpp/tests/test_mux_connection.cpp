@@ -3572,6 +3572,11 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(
         remote_exec::wire::decode(test_wire_fixture::json(kind, body), &read_failure, &decode_error)
     );
+    std::string replay_phase;
+    const auto phase = read_failure.error.details.get("phase");
+    TEST_ASSERT(phase != nullptr);
+    TEST_ASSERT(phase->get(remote_exec::id_tlv::ExtensionKind::String, &replay_phase));
+    TEST_ASSERT_EQ((replay_phase), ("replay_read"));
     TEST_ASSERT(read_failure.known_terminal.has);
     TEST_ASSERT_EQ(
         (remote_exec::wire::encode(read_failure.known_terminal.value)),

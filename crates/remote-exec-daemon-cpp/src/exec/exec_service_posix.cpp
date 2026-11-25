@@ -80,6 +80,7 @@ void ExecService::finish_native_output(
         record_capture_failure(
             session,
             "exec_capture",
+            "output_finish",
             exception_message(std::current_exception())
         );
     }

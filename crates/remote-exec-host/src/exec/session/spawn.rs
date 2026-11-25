@@ -299,7 +299,11 @@ fn capture_read_error(error: std::io::Error) -> crate::HostRpcError {
             remote_exec_proto::rpc::RpcErrorCode::FileReadFailed,
             error.to_string(),
         )
-        .with_operation("exec_capture"),
+        .with_operation("exec_capture")
+        .with_extension(
+            "phase",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("output_read"),
+        ),
         None,
         &error,
     )
@@ -311,6 +315,10 @@ fn capture_reader_panic(panic: &(dyn std::any::Any + Send)) -> crate::HostRpcErr
         format!("exec output reader panicked: {}", panic_message(panic)),
     )
     .with_operation("exec_capture")
+    .with_extension(
+        "phase",
+        remote_exec_proto::id_tlv::extensions::ExtensionValue::string("output_reader_panic"),
+    )
 }
 
 #[cfg(not(windows))]
@@ -419,6 +427,17 @@ mod tests {
                 .unwrap()
                 .unwrap_err();
             assert_eq!(failure.operation.as_deref(), Some("exec_capture"));
+            assert_eq!(
+                failure
+                    .details
+                    .get("phase")
+                    .and_then(|value| value.as_str()),
+                Some(if panics {
+                    "output_reader_panic"
+                } else {
+                    "output_read"
+                })
+            );
             if panics {
                 assert_eq!(failure.code.as_str(), "internal_error");
                 assert!(failure.message.contains("reader decoder panic"));

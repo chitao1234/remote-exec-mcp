@@ -419,7 +419,11 @@ impl SessionOutput {
                     RpcErrorCode::Internal,
                     format!("exec capture work ended without a result: {error:#}"),
                 )
-                .with_operation("exec_capture"),
+                .with_operation("exec_capture")
+                .with_extension(
+                    "phase",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string("worker_join"),
+                ),
             )
             .await;
         } else {
@@ -633,7 +637,14 @@ impl SessionOutput {
             Ok(()) => true,
             Err(error) => {
                 self.fail_capture(remote_exec_proto::system_error::with_io(
-                    DomainError::internal(RpcErrorCode::FileWriteFailed, error.to_string()),
+                    DomainError::internal(RpcErrorCode::FileWriteFailed, "")
+                        .with_operation("exec_capture")
+                        .with_extension(
+                            "phase",
+                            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                                "replay_append",
+                            ),
+                        ),
                     None,
                     &error,
                 ))
@@ -722,7 +733,11 @@ pub(super) fn start_output_pump(
                     panic_message(panic.as_ref())
                 ),
             )
-            .with_operation("exec_capture");
+            .with_operation("exec_capture")
+            .with_extension(
+                "phase",
+                remote_exec_proto::id_tlv::extensions::ExtensionValue::string("output_pump"),
+            );
             if owner.state().terminal.is_none() && !owner.inner.cancel.is_cancelled() {
                 owner.fail_capture(error).await;
             } else {
@@ -788,6 +803,13 @@ async fn run_pump(
                         finish_failure = Some(DomainError::internal(
                             RpcErrorCode::Internal,
                             format!("failed to finish native output: {error:#}"),
+                        )
+                        .with_operation("exec_capture")
+                        .with_extension(
+                            "phase",
+                            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                                "output_finish",
+                            ),
                         ));
                         output.request_reader(ReadInterest::Abandon);
                     }
@@ -860,7 +882,11 @@ async fn run_pump(
                     RpcErrorCode::Internal,
                     format!("required exec capture worker failed: {error:#}"),
                 )
-                .with_operation("exec_capture"),
+                .with_operation("exec_capture")
+                .with_extension(
+                    "phase",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string("worker_join"),
+                ),
             )
             .await;
         return;
@@ -873,11 +899,20 @@ async fn run_pump(
         }
         Err(error) => {
             output
-                .fail_capture(remote_exec_proto::system_error::with_io(
-                    DomainError::internal(RpcErrorCode::FileWriteFailed, error.to_string()),
-                    None,
-                    &error,
-                ))
+                .fail_capture(
+                    remote_exec_proto::system_error::with_io(
+                        DomainError::internal(RpcErrorCode::FileWriteFailed, ""),
+                        None,
+                        &error,
+                    )
+                    .with_operation("exec_capture")
+                    .with_extension(
+                        "phase",
+                        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                            "replay_finalize",
+                        ),
+                    ),
+                )
                 .await
         }
     }
@@ -1198,6 +1233,13 @@ mod tests {
                     .expect("missing worker result must fail");
                 assert_eq!(failure.code.as_str(), "internal_error");
                 assert_eq!(failure.operation.as_deref(), Some("exec_capture"));
+                assert_eq!(
+                    failure
+                        .details
+                        .get("phase")
+                        .and_then(|value| value.as_str()),
+                    Some("worker_join")
+                );
             }
         }
     }
@@ -1257,6 +1299,10 @@ mod tests {
         let error = output.capture_error().expect("capture failure");
         assert_eq!(error.code.as_str(), "file_write_failed");
         assert_eq!(error.operation.as_deref(), Some("exec_capture"));
+        assert_eq!(
+            error.details.get("phase").and_then(|value| value.as_str()),
+            Some("replay_append")
+        );
         assert_eq!(output.state().exit_code(), None);
         let mut tail = output.tail(output.attach().unwrap(), 0);
         assert!(matches!(
@@ -1296,6 +1342,10 @@ mod tests {
         let error = output.capture_error().expect("failed final capture flush");
         assert_eq!(error.code.as_str(), "file_write_failed");
         assert_eq!(error.operation.as_deref(), Some("exec_capture"));
+        assert_eq!(
+            error.details.get("phase").and_then(|value| value.as_str()),
+            Some("replay_finalize")
+        );
         assert_eq!(output.state().exit_code(), None);
         output.cleanup().await.unwrap();
     }

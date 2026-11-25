@@ -1419,6 +1419,10 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
                 failure.error.code = "internal_error";
                 failure.error.operation.has = true;
                 failure.error.operation.value = "exec_replay";
+                failure.error.details.set(
+                    "phase",
+                    remote_exec::id_tlv::ExtensionValue::string("replay_read")
+                );
                 if (result->snapshot.terminal) {
                     failure.known_terminal.has = true;
                     failure.known_terminal.value = *result->snapshot.terminal;

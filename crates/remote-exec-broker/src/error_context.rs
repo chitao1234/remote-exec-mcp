@@ -90,7 +90,16 @@ fn message(
             "Could not read the saved exec output."
         }
         Some(Internal | FileReadFailed | FileWriteFailed) if operation == Some("exec_capture") => {
-            "Could not capture the exec output."
+            match details.get("phase").and_then(ExtensionValue::as_str) {
+                Some("output_read") => "Could not read process output.",
+                Some("output_pump") => "Exec output processing failed.",
+                Some("output_reader_panic") => "Exec output reader failed.",
+                Some("worker_join") => "Could not finish exec capture work.",
+                Some("replay_append") => "Could not save exec output.",
+                Some("replay_finalize") => "Could not finish saving exec output.",
+                Some("output_finish") => "Could not finish reading process output.",
+                _ => "Could not capture the exec output.",
+            }
         }
         Some(Internal) if operation == Some("exec_wait") => {
             "Could not determine the process exit status."
@@ -314,5 +323,13 @@ mod tests {
             "Could not read the file. File `/tmp/input.txt`. errno 13 (permission_denied)."
         );
         assert_eq!(rendered.code.as_str(), "file_read_failed");
+    }
+
+    #[test]
+    fn capture_failure_rendering_uses_its_structured_phase() {
+        let error = Error::internal(RpcErrorCode::Internal, "")
+            .with_operation("exec_capture")
+            .with_extension("phase", ExtensionValue::string("replay_append"));
+        assert_eq!(render(error).message, "Could not save exec output.");
     }
 }

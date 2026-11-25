@@ -112,6 +112,12 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
                             .with_operation("exec_replay"),
                         None,
                         &error,
+                    )
+                    .with_extension(
+                        "phase",
+                        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                            "replay_read",
+                        ),
                     );
                     send_read_failure(&sender, &output, error).await;
                     return;

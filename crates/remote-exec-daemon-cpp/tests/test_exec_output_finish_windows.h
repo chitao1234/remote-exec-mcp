@@ -164,10 +164,12 @@ inline void run() {
             if (scenario == Scenario::FlushFailure) {
                 const auto failure = terminal->outcome.as_capture_failed();
                 TEST_ASSERT(failure);
-                TEST_ASSERT_NE(
-                    (failure->error.message.find("final console scrape failure")),
-                    (std::string::npos)
-                );
+                TEST_ASSERT_EQ((failure->error.message), (""));
+                std::string phase;
+                const auto phase_value = failure->error.details.get("phase");
+                TEST_ASSERT(phase_value != nullptr);
+                TEST_ASSERT(phase_value->get(remote_exec::id_tlv::ExtensionKind::String, &phase));
+                TEST_ASSERT_EQ((phase), ("output_finish"));
                 TEST_ASSERT(failure->process_exit.has);
                 TEST_ASSERT_EQ((*failure->process_exit.value.as_code()), (17));
             } else {
