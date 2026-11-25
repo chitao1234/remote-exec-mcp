@@ -352,9 +352,14 @@ void on_loop_at(
 #define on_loop(loop, ...) on_loop_at((loop), (__VA_ARGS__), __FILE__, __LINE__)
 
 void drain_pool_work(BlockingPool& pool, EventLoop& loop) {
+    // Flush owner-loop work first: a queued loop callback may submit its pool
+    // job only after the worker fence has already been placed.
+    on_loop(loop, []() {});
     const auto done = std::make_shared<std::promise<void>>();
     auto ready = done->get_future();
-    // Fence already-admitted work without racing the ordinary queue capacity.
+    // Fence work submitted by the loop callbacks above without racing ordinary
+    // queue capacity. Its completions are posted back to the loop before this
+    // worker task returns, so the final loop fence observes them.
     TEST_ASSERT(pool.post_cleanup([done]() { done->set_value(); }));
     TEST_ASSERT_EQ(
         (ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
