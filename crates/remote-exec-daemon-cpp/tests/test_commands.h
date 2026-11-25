@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -10,8 +11,31 @@
 
 namespace test_commands {
 
+inline test_fs::path& executable_path_override() {
+    static test_fs::path value;
+    return value;
+}
+
+inline void initialize_executable_path(const char* argv0) {
+    if (argv0 == nullptr || argv0[0] == '\0')
+        return;
 #ifdef _WIN32
+    executable_path_override() = test_fs::path::physical(argv0);
+#else
+    if (argv0[0] == '/') {
+        executable_path_override() = test_fs::path::physical(argv0);
+        return;
+    }
+    char cwd[4096];
+    if (getcwd(cwd, sizeof(cwd)) != nullptr)
+        executable_path_override() = test_fs::path::physical(std::string(cwd) + "/" + argv0);
+    else
+        executable_path_override() = test_fs::path::physical(argv0);
+#endif
+}
+
 inline test_fs::path executable_path() {
+#ifdef _WIN32
     remote_exec_win32::NativeChar module[MAX_PATH];
     const DWORD length = remote_exec_win32::get_module_file_name_native(nullptr, module, MAX_PATH);
     if (length == 0U || length >= MAX_PATH)
@@ -22,8 +46,22 @@ inline test_fs::path executable_path() {
             "test executable"
         )
     );
-}
+#else
+    if (!executable_path_override().string().empty())
+        return executable_path_override();
+    return test_fs::path::physical("test_mux_connection");
 #endif
+}
+
+inline test_fs::path exec_hold_path() {
+#ifdef _WIN32
+    const std::string name = test_fs::bundle_profile_enabled() ? "THOLD.EXE" : "test_exec_hold.exe";
+    return executable_path().parent_path() / name;
+#else
+    const std::string name = test_fs::bundle_profile_enabled() ? "THOLD" : "test_exec_hold";
+    return executable_path().parent_path() / name;
+#endif
+}
 
 #ifdef _WIN32
 // Test programs using delay_command dispatch this before their normal suite.
@@ -73,6 +111,24 @@ inline std::string quote_shell_path(const test_fs::path& path) {
     quoted += "'";
     return quoted;
 #endif
+}
+
+inline remote_exec::wire::ExecStartRequest exec_hold_request(
+    unsigned long milliseconds,
+    const std::string& file
+) {
+    remote_exec::wire::ExecStartRequest request;
+#ifdef _WIN32
+    request.cmd = std::to_string(milliseconds) + (file.empty() ? "" : " " + file);
+    request.shell.has = true;
+    request.shell.value = exec_hold_path().string();
+#else
+    request.cmd = quote_shell_path(exec_hold_path()) + " " + std::to_string(milliseconds);
+    if (!file.empty())
+        request.cmd += " " + quote_shell_path(test_fs::path(file));
+#endif
+    request.tty = false;
+    return request;
 }
 
 // A single shell command that waits without producing output. Windows 9x

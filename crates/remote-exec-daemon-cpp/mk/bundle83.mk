@@ -12,6 +12,7 @@ BUNDLE83_NAMES_FILE := NAMES.TXT
 BUNDLE83_RUNNER := RT
 BUNDLE83_DAEMON := DAEMON
 BUNDLE83_APPLY_PATCH := PATCH
+BUNDLE83_EXEC_HOLD := THOLD
 
 # Program names are explicit: the set is finite and stable.
 BUNDLE83_PROGRAM_test_basic_mutex := TBMUTEX

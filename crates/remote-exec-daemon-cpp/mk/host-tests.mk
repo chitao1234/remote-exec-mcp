@@ -34,6 +34,7 @@ HOST_WIRE_CODECS_BIN = test_wire_codecs
 HOST_ID_TLV_EXTENSIONS_BIN = test_id_tlv_extensions
 HOST_CONSOLE_OUTPUT_BIN = test_console_output
 HOST_WINSOCK1_SOCKET_BACKEND_BIN = test_winsock1_socket_backend
+HOST_EXEC_HOLD_BIN = test_exec_hold
 
 HOST_BASIC_MUTEX_NAME = basic-mutex
 HOST_PATCH_NAME = patch

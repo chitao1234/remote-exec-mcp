@@ -5356,6 +5356,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 
 int main(int argc, char** argv) {
     TEST_SUITE("mux-connection");
+    test_commands::initialize_executable_path(argc > 0 ? argv[0] : nullptr);
     if (test_assert::reduced_mux_profile_enabled())
         std::fprintf(stderr, "[ PROFILE  ] mux-connection REDUCED\n");
     if (argc == 2 && std::string(argv[1]) == "--typed-message-binding") {

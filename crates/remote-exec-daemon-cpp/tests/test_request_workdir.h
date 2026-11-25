@@ -156,16 +156,11 @@ inline void exercise_patch_and_image(Connection& client, SOCKET fd, const test_f
 }
 
 inline void exercise_exec_options(Connection& client, SOCKET fd) {
-    remote_exec::wire::ExecStartRequest start;
-    const auto marker = test_commands::quote_shell_path(test_fs::name("marker.txt"));
-#ifdef _WIN32
-    start.cmd = "type " + marker;
-#else
-    start.cmd = "printf '%s:' \"$0\"; cat " + marker;
-    start.shell.has = true;
-    // The alias selects the same executable with a distinct shell argv[0].
-    start.shell.value = "/bin/./sh";
-#endif
+    // Keep the child alive while the invalid resize requests are sent. A
+    // short command such as `type` makes this test depend on process exit
+    // scheduling, which is especially visible on legacy Windows.
+    remote_exec::wire::ExecStartRequest start =
+        test_commands::exec_hold_request(10000UL, test_fs::name_string("marker.txt"));
     start.login.has = true;
     start.login.value = false;
     start.workdir.has = true;
@@ -188,7 +183,13 @@ inline void exercise_exec_options(Connection& client, SOCKET fd) {
 #ifdef _WIN32
     TEST_ASSERT_NE((output.output.find("allowed-marker")), (std::string::npos));
 #else
-    TEST_ASSERT_EQ((output.output), ("/bin/./sh:allowed-marker\n"));
+    TEST_ASSERT_EQ((output.output), ("allowed-marker\n"));
+    start.cmd = "printf '%s:' \"$0\"; cat marker.txt";
+    start.shell.has = true;
+    start.shell.value = "/bin/./sh";
+    const auto shell_opened = exec_control(client, fd, MessageKind::ExecOpen, start);
+    const auto shell_output = collect_exec(client, fd, shell_opened.daemon_session_id);
+    TEST_ASSERT_EQ((shell_output.output), ("/bin/./sh:allowed-marker\n"));
 #endif
 
     const auto expect_start_error = [&](const char* code) {

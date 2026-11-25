@@ -249,6 +249,8 @@ POSIX_TEST_BUNDLE_DIR ?= ${BUILD_DIR}/test-bundles/posix-${POSIX_TLS}${POSIX_TLS
 .endif
 POSIX_TEST_BUNDLE_RUNNER = ${POSIX_TEST_BUNDLE_DIR}/run-tests
 POSIX_TEST_BUNDLE_MANIFEST = ${POSIX_TEST_BUNDLE_DIR}/tests.txt
+POSIX_EXEC_HOLD_SRC = ${MAKEFILE_DIR}tests/test_exec_hold.cpp
+POSIX_EXEC_HOLD = ${BUILD_DIR}/${HOST_EXEC_HOLD_BIN}
 
 .if "${POSIX_TLS}" == "mbedtls" || "${POSIX_TLS}" == "polarssl"
 check-posix-tls-provider:
@@ -293,9 +295,9 @@ test-host-apply-patch-cli: ${POSIX_APPLY_PATCH_TARGET} ${POSIX_APPLY_PATCH_TEST_
 test-host-build-version:
 	sh ${MAKEFILE_DIR}tests/test_build_version.sh
 
-test-bundle-posix: all-posix ${HOST_TEST_BINS} ${POSIX_TEST_BUNDLE_RUNNER}
+test-bundle-posix: all-posix ${HOST_TEST_BINS} ${POSIX_TEST_BUNDLE_RUNNER} ${POSIX_EXEC_HOLD}
 	mkdir -p ${POSIX_TEST_BUNDLE_DIR}/config ${POSIX_TEST_BUNDLE_DIR}/tests/wire-fixtures
-	cp ${POSIX_TARGET} ${POSIX_APPLY_PATCH_TARGET} ${HOST_TEST_BINS} ${POSIX_TEST_BUNDLE_DIR}/
+	cp ${POSIX_TARGET} ${POSIX_APPLY_PATCH_TARGET} ${POSIX_EXEC_HOLD} ${HOST_TEST_BINS} ${POSIX_TEST_BUNDLE_DIR}/
 	cp ${MAKEFILE_DIR}config/daemon-cpp.example.ini ${POSIX_TEST_BUNDLE_DIR}/config/
 	cp -R ${MAKEFILE_DIR}tests/fixtures ${POSIX_TEST_BUNDLE_DIR}/tests/
 	cp -R ${MAKEFILE_DIR}../../tests/contracts ${POSIX_TEST_BUNDLE_DIR}/tests/
@@ -313,7 +315,7 @@ ${HOST_${test}_TEST_TARGET}: ${HOST_${test}}
 	${TEST_LOG_ENV} ${HOST_${test}} ${HOST_${test}_ARGS}
 .endfor
 
-test-host-mux-connection: ${POSIX_TARGET}
+test-host-mux-connection: ${POSIX_TARGET} ${POSIX_EXEC_HOLD}
 
 # Public binary paths are shared by the cached provider object directories.
 # Compare link inputs on each invocation; preserve the stamp when unchanged.
@@ -332,6 +334,10 @@ ${POSIX_APPLY_PATCH_TARGET}: ${POSIX_APPLY_PATCH_OBJS} ${POSIX_APPLY_PATCH_TARGE
 	${HOST_CXX} ${HOST_PROD_CXXFLAGS} ${HOST_PROD_LDFLAGS} -o ${.TARGET} ${POSIX_APPLY_PATCH_OBJS} ${HOST_PROD_LDLIBS}
 
 ${POSIX_TEST_BUNDLE_RUNNER}: ${POSIX_TEST_BUNDLE_RUNNER_SRC}
+	mkdir -p ${.TARGET:H}
+	${HOST_CXX} ${HOST_TEST_CXXFLAGS} ${HOST_TEST_LDFLAGS} -o ${.TARGET} ${.ALLSRC}
+
+${POSIX_EXEC_HOLD}: ${POSIX_EXEC_HOLD_SRC}
 	mkdir -p ${.TARGET:H}
 	${HOST_CXX} ${HOST_TEST_CXXFLAGS} ${HOST_TEST_LDFLAGS} -o ${.TARGET} ${.ALLSRC}
 
