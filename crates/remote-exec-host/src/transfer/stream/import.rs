@@ -288,13 +288,16 @@ fn prepare_plan(
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => {
-            return Err(destination_path_error(crate::error::io_context(
-                error,
-                format!(
-                    "inspecting transfer destination `{}`",
-                    destination.display()
+            return Err(destination_path_error_at(
+                &destination,
+                crate::error::io_context(
+                    error,
+                    format!(
+                        "inspecting transfer destination `{}`",
+                        destination.display()
+                    ),
                 ),
-            )));
+            ));
         }
     };
     let destination_is_dir = destination_metadata
@@ -312,7 +315,9 @@ fn prepare_plan(
     let mut locations = Vec::with_capacity(root_paths.len());
     for path in &root_paths {
         check_cancel(stop)?;
-        locations.push(root_location(path, false).map_err(destination_path_error)?);
+        locations.push(
+            root_location(path, false).map_err(|error| destination_path_error_at(path, error))?,
+        );
     }
     for (index, path) in locations.iter().enumerate() {
         for other in &locations[..index] {
@@ -738,8 +743,9 @@ impl Writer {
             ));
         }
         check_cancel(&self.stop)?;
-        let location =
-            root_location(&self.plan.root_paths[index], false).map_err(destination_path_error)?;
+        let root_path = &self.plan.root_paths[index];
+        let location = root_location(root_path, false)
+            .map_err(|error| destination_path_error_at(root_path, error))?;
         for earlier in self.started_locations.iter().flatten() {
             check_cancel(&self.stop)?;
             if overlap(&location, earlier) {
@@ -787,7 +793,7 @@ impl Writer {
         let path = self
             .destination_paths
             .entry(&root, &rel, self.plan.limits.max_entries)
-            .map_err(destination_path_error)?;
+            .map_err(|error| destination_path_error_at(&root.join(&rel), error))?;
         let actual_rel = path
             .strip_prefix(&root)
             .map_err(|_| TransferError::internal("destination escaped its root"))?;
@@ -808,7 +814,7 @@ impl Writer {
         let existing = match fs::symlink_metadata(&path) {
             Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(destination_path_error(error)),
+            Err(error) => return Err(destination_path_error_at(&path, error)),
         };
         if let Some(metadata) = &existing {
             if self.plan.overwrite == TransferOverwrite::Fail {
@@ -840,7 +846,8 @@ impl Writer {
             EntryKind::Directory => {
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
-                fs::create_dir_all(&path).map_err(destination_path_error)?;
+                fs::create_dir_all(&path)
+                    .map_err(|error| destination_path_error_at(&path, error))?;
                 self.current = Some(CurrentEntry::Directory {
                     path: path.clone(),
                     mode: entry.mode,
@@ -849,7 +856,8 @@ impl Writer {
             EntryKind::File => {
                 check_cancel(&self.stop)?;
                 self.plan.changed = true;
-                let file = fs::File::create(&path).map_err(destination_path_error)?;
+                let file = fs::File::create(&path)
+                    .map_err(|error| destination_path_error_at(&path, error))?;
                 self.current = Some(CurrentEntry::File(FileEntry {
                     rel_path: entry.rel_path,
                     path: path.clone(),
@@ -869,7 +877,7 @@ impl Writer {
         }
         self.destination_paths
             .remember(&path)
-            .map_err(destination_path_error)?;
+            .map_err(|error| destination_path_error_at(&path, error))?;
         Ok(())
     }
 
@@ -984,7 +992,10 @@ impl Writer {
                         current.rel_path, current.written, current.size
                     )));
                 }
-                current.file.flush().map_err(destination_path_error)?;
+                current
+                    .file
+                    .flush()
+                    .map_err(|error| destination_path_error_at(&current.path, error))?;
                 check_cancel(&self.stop)?;
                 set_path_mode(&current.path, current.mode)?;
             }
@@ -1183,12 +1194,23 @@ fn validate_wire_component(value: &str) -> Result<(), TransferError> {
 }
 
 fn destination_path_error(error: std::io::Error) -> TransferError {
-    match error.kind() {
-        std::io::ErrorKind::OutOfMemory => TransferError::limit_exceeded(error.to_string()),
-        std::io::ErrorKind::AlreadyExists => TransferError::destination_exists(error.to_string()),
-        std::io::ErrorKind::InvalidInput => TransferError::invalid_sequence(error.to_string()),
-        _ => TransferError::internal(error.to_string()),
-    }
+    let failure = match error.kind() {
+        std::io::ErrorKind::OutOfMemory => TransferError::limit("max_entries"),
+        std::io::ErrorKind::AlreadyExists => TransferError::destination_exists(""),
+        std::io::ErrorKind::InvalidInput => TransferError::invalid_sequence(""),
+        _ => TransferError::internal(""),
+    };
+    failure.with_io(error).with_fact(
+        "phase",
+        remote_exec_proto::id_tlv::extensions::ExtensionValue::string("destination_io"),
+    )
+}
+
+fn destination_path_error_at(path: &Path, error: std::io::Error) -> TransferError {
+    destination_path_error(error).with_fact(
+        "path",
+        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(path.to_string_lossy()),
+    )
 }
 
 fn remove_existing(
@@ -1199,7 +1221,8 @@ fn remove_existing(
     changed: &mut bool,
 ) -> Result<(), TransferError> {
     check_cancel(stop)?;
-    let metadata = fs::symlink_metadata(path).map_err(destination_path_error)?;
+    let metadata =
+        fs::symlink_metadata(path).map_err(|error| destination_path_error_at(path, error))?;
     if let Some(sandbox) = sandbox.filter(|sandbox| !sandbox.is_unrestricted(SandboxAccess::Write))
     {
         PathAuthority::for_sandbox(Some(sandbox))
@@ -1212,13 +1235,15 @@ fn remove_existing(
                 )
             })?;
         if metadata.is_dir() {
-            for child in fs::read_dir(path).map_err(destination_path_error)? {
-                let child = child.map_err(destination_path_error)?;
+            for child in
+                fs::read_dir(path).map_err(|error| destination_path_error_at(path, error))?
+            {
+                let child = child.map_err(|error| destination_path_error_at(path, error))?;
                 remove_existing(&child.path(), Some(sandbox), cache, stop, changed)?;
             }
             check_cancel(stop)?;
             *changed = true;
-            return fs::remove_dir(path).map_err(destination_path_error);
+            return fs::remove_dir(path).map_err(|error| destination_path_error_at(path, error));
         }
     }
     check_cancel(stop)?;
@@ -1228,7 +1253,7 @@ fn remove_existing(
     } else {
         fs::remove_file(path)
     }
-    .map_err(destination_path_error)
+    .map_err(|error| destination_path_error_at(path, error))
 }
 
 fn remove_unwritten(
@@ -1325,6 +1350,29 @@ fn create_symlink(_target: &str, path: &Path) -> Result<(), TransferError> {
 #[cfg(test)]
 mod decoder_tests {
     use super::*;
+
+    #[test]
+    fn destination_io_failure_keeps_system_and_path_facts() {
+        let path = Path::new("destination/file");
+        let error = destination_path_error_at(
+            path,
+            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+        );
+        let error: remote_exec_proto::error::Error = error.into();
+        assert_eq!(error.code.as_str(), "internal_error");
+        assert_eq!(
+            error.details.get("path").and_then(|value| value.as_str()),
+            Some("destination/file")
+        );
+        assert_eq!(
+            error.details.get("phase").and_then(|value| value.as_str()),
+            Some("destination_io")
+        );
+        assert_eq!(
+            error.system.as_ref().map(|system| system.kind.as_str()),
+            Some("permission_denied")
+        );
+    }
 
     fn compressed(bytes: &[u8]) -> Vec<u8> {
         let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();

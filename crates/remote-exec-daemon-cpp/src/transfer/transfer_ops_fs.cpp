@@ -80,13 +80,21 @@ void remove_existing_path_recursive(
             );
         }
         if (!path_utils::remove_directory(path)) {
-            throw std::runtime_error("unable to remove existing directory " + path);
+            const int native_code = errno;
+            throw TransferFailure(TransferRpcCode::Internal, "unable to remove existing directory")
+                .with_path(path)
+                .with_fact("phase", "destination_remove")
+                .with_errno(native_code);
         }
         return;
     }
 
     if (!path_utils::remove_path(path)) {
-        throw std::runtime_error("unable to remove existing file " + path);
+        const int native_code = errno;
+        throw TransferFailure(TransferRpcCode::Internal, "unable to remove existing file")
+            .with_path(path)
+            .with_fact("phase", "destination_remove")
+            .with_errno(native_code);
     }
 }
 

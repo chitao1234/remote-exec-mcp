@@ -656,10 +656,12 @@ fn root_kind(
     if metadata.file_type().is_symlink() {
         match symlink_mode {
             TransferSymlinkMode::Preserve => Ok(RootKind::Symlink),
-            TransferSymlinkMode::Skip => Err(TransferError::source_unsupported(format!(
-                "transfer source contains skipped symlink `{}`",
-                path.display()
-            ))),
+            TransferSymlinkMode::Skip => Err(TransferError::source_unsupported("")
+                .with_fact(
+                    "reason",
+                    ExtensionValue::string("symlink_skipped_by_policy"),
+                )
+                .with_fact("path", ExtensionValue::string(path.to_string_lossy()))),
             TransferSymlinkMode::Follow => {
                 let target = std::fs::metadata(path).map_err(|err| map_source_error(path, err))?;
                 if target.is_dir() {
@@ -667,10 +669,12 @@ fn root_kind(
                 } else if target.is_file() {
                     Ok(RootKind::File)
                 } else {
-                    Err(TransferError::source_unsupported(format!(
-                        "transfer source symlink target `{}` is not a regular file or directory",
-                        path.display()
-                    )))
+                    Err(TransferError::source_unsupported("")
+                        .with_fact(
+                            "reason",
+                            ExtensionValue::string("unsupported_symlink_target"),
+                        )
+                        .with_fact("path", ExtensionValue::string(path.to_string_lossy())))
                 }
             }
         }
@@ -679,10 +683,9 @@ fn root_kind(
     } else if metadata.is_file() {
         Ok(RootKind::File)
     } else {
-        Err(TransferError::source_unsupported(format!(
-            "transfer source path `{}` is not a regular file or directory",
-            path.display()
-        )))
+        Err(TransferError::source_unsupported("")
+            .with_fact("reason", ExtensionValue::string("unsupported_source_type"))
+            .with_fact("path", ExtensionValue::string(path.to_string_lossy())))
     }
 }
 
@@ -721,17 +724,21 @@ fn mode_bits(_metadata: &std::fs::Metadata) -> Option<u32> {
 }
 
 fn map_source_error(path: &Path, error: std::io::Error) -> TransferError {
-    if error.kind() == std::io::ErrorKind::NotFound {
-        TransferError::source_missing(format!(
-            "transfer source path `{}` does not exist",
-            path.display()
-        ))
+    let failure = if error.kind() == std::io::ErrorKind::NotFound {
+        TransferError::source_missing("")
     } else {
-        TransferError::internal(format!(
-            "reading transfer source `{}`: {error}",
-            path.display()
-        ))
-    }
+        TransferError::internal("")
+    };
+    failure
+        .with_io(error)
+        .with_fact(
+            "phase",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("source_read"),
+        )
+        .with_fact(
+            "path",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(path.to_string_lossy()),
+        )
 }
 
 #[cfg(test)]

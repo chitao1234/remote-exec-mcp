@@ -211,11 +211,7 @@ private:
         } catch (const TransferFailure& failure) {
             failed(*result, rpc_failure(std::current_exception()));
         } catch (const SandboxError& failure) {
-            auto error =
-                error_value(TransferRpcCode::Internal, exception_message(std::current_exception()));
-            error.kind = "permission_denied";
-            error.code = "sandbox_denied";
-            failed(*result, error);
+            failed(*result, rpc_failure(std::current_exception()));
         } catch (const std::exception& failure) {
             failed(
                 *result,

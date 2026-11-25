@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::sandbox::{FilesystemSandbox, SandboxPathList};
 
 use crate::{host_path, path_compare};
@@ -24,23 +25,105 @@ impl SandboxAccess {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SandboxError {
-    Denied { message: String },
-    NotAbsolute { path: PathBuf },
+    Denied {
+        message: String,
+        path: Option<PathBuf>,
+        access: Option<SandboxAccess>,
+        rule: Option<PathBuf>,
+    },
+    NotAbsolute {
+        path: PathBuf,
+        access: Option<SandboxAccess>,
+    },
 }
 
 impl SandboxError {
     pub(crate) fn denied(message: impl Into<String>) -> Self {
         Self::Denied {
             message: message.into(),
+            path: None,
+            access: None,
+            rule: None,
         }
+    }
+
+    fn denied_path(
+        message: impl Into<String>,
+        path: &Path,
+        access: SandboxAccess,
+        rule: Option<&Path>,
+    ) -> Self {
+        Self::Denied {
+            message: message.into(),
+            path: Some(path.to_path_buf()),
+            access: Some(access),
+            rule: rule.map(Path::to_path_buf),
+        }
+    }
+
+    pub(crate) fn with_context(mut self, path: &Path, access: SandboxAccess) -> Self {
+        match &mut self {
+            Self::Denied {
+                path: denied_path,
+                access: denied_access,
+                ..
+            } => {
+                if denied_path.is_none() {
+                    *denied_path = Some(path.to_path_buf());
+                }
+                if denied_access.is_none() {
+                    *denied_access = Some(access);
+                }
+            }
+            Self::NotAbsolute {
+                path: not_absolute_path,
+                access: denied_access,
+            } => {
+                *not_absolute_path = path.to_path_buf();
+                *denied_access = Some(access);
+            }
+        }
+        self
+    }
+
+    pub(crate) fn facts(&self) -> Vec<(&'static str, ExtensionValue)> {
+        let mut facts = Vec::new();
+        match self {
+            Self::Denied {
+                path, access, rule, ..
+            } => {
+                if let Some(path) = path {
+                    facts.push(("path", ExtensionValue::string(path.to_string_lossy())));
+                }
+                if let Some(access) = access {
+                    facts.push(("access", ExtensionValue::string(access.label())));
+                }
+                if let Some(rule) = rule {
+                    facts.push((
+                        "sandbox_rule",
+                        ExtensionValue::string(rule.to_string_lossy()),
+                    ));
+                }
+            }
+            Self::NotAbsolute { path, access } => {
+                facts.push(("reason", ExtensionValue::string("path_not_absolute")));
+                facts.push(("path", ExtensionValue::string(path.to_string_lossy())));
+                if let Some(access) = access {
+                    facts.push(("access", ExtensionValue::string(access.label())));
+                }
+            }
+        }
+        facts
     }
 }
 
 impl std::fmt::Display for SandboxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Denied { message } => f.write_str(message),
-            Self::NotAbsolute { path } => write!(f, "path `{}` is not absolute", path.display()),
+            Self::Denied { message, .. } => f.write_str(message),
+            Self::NotAbsolute { path, .. } => {
+                write!(f, "path `{}` is not absolute", path.display())
+            }
         }
     }
 }
@@ -93,6 +176,7 @@ pub fn authorize_path(
     if !path.is_absolute() {
         return Err(SandboxError::NotAbsolute {
             path: path.to_path_buf(),
+            access: Some(access),
         });
     }
 
@@ -104,7 +188,8 @@ pub fn authorize_path(
         return Ok(());
     }
 
-    let resolved = canonicalize_for_sandbox(path)?;
+    let resolved =
+        canonicalize_for_sandbox(path).map_err(|error| error.with_context(path, access))?;
     authorize_canonical_path(Some(sandbox), access, &resolved)
 }
 
@@ -127,12 +212,17 @@ pub(crate) fn authorize_canonical_path(
         .iter()
         .find(|deny_root| path_compare::path_is_within(resolved, deny_root))
     {
-        return Err(SandboxError::denied(format!(
-            "{} access to `{}` is denied by sandbox rule `{}`",
-            access.label(),
-            resolved.display(),
-            deny_root.display()
-        )));
+        return Err(SandboxError::denied_path(
+            format!(
+                "{} access to `{}` is denied by sandbox rule `{}`",
+                access.label(),
+                resolved.display(),
+                deny_root.display()
+            ),
+            resolved,
+            access,
+            Some(deny_root),
+        ));
     }
 
     if let Some(allow) = &rules.allow {
@@ -140,11 +230,16 @@ pub(crate) fn authorize_canonical_path(
             .iter()
             .any(|allow_root| path_compare::path_is_within(resolved, allow_root))
         {
-            return Err(SandboxError::denied(format!(
-                "{} access to `{}` is outside the configured sandbox",
-                access.label(),
-                resolved.display()
-            )));
+            return Err(SandboxError::denied_path(
+                format!(
+                    "{} access to `{}` is outside the configured sandbox",
+                    access.label(),
+                    resolved.display()
+                ),
+                resolved,
+                access,
+                None,
+            ));
         }
     }
 
@@ -260,6 +355,12 @@ mod tests {
         )
         .expect_err("relative path should be rejected");
         assert!(matches!(err, SandboxError::NotAbsolute { .. }));
+        let facts = err.facts();
+        assert!(facts.iter().any(|(key, _)| *key == "path"));
+        assert!(facts.iter().any(|(key, _)| *key == "access"));
+        assert!(facts.iter().any(|(key, value)| {
+            *key == "reason" && value.as_str() == Some("path_not_absolute")
+        }));
     }
 
     #[test]
@@ -285,14 +386,20 @@ mod tests {
             )
             .is_ok()
         );
+        let denied = authorize_path(
+            Some(&compiled),
+            SandboxAccess::Read,
+            &nested.join("blocked.txt"),
+        )
+        .unwrap_err();
+        let facts = denied.facts();
+        assert!(facts.iter().any(|(key, _)| *key == "path"));
         assert!(
-            authorize_path(
-                Some(&compiled),
-                SandboxAccess::Read,
-                &nested.join("blocked.txt"),
-            )
-            .is_err()
+            facts
+                .iter()
+                .any(|(key, value)| { *key == "access" && value.as_str() == Some("read") })
         );
+        assert!(facts.iter().any(|(key, _)| *key == "sandbox_rule"));
     }
 
     #[test]

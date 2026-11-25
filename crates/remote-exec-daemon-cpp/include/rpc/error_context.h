@@ -61,14 +61,23 @@ inline remote_exec::wire::Error rpc_failure(const std::exception_ptr& failure) {
         return result;
     } catch (const TransferFailure& error) {
         auto result = rpc_failure(transfer_error_code_name(error.code), error.what());
-        if (error.fact_key)
-            result.details.set(
-                error.fact_key,
-                remote_exec::id_tlv::ExtensionValue::string(error.fact_value)
-            );
+        result.details = error.details;
+        attach_error_path(result, error.path);
+        attach_errno(result, error.native_code);
         return result;
     } catch (const SandboxError& error) {
-        return rpc_failure("sandbox_denied", error.what());
+        auto result = rpc_failure("sandbox_denied", error.what());
+        attach_error_path(result, error.path);
+        if (!error.access.empty())
+            result.details.set("access", remote_exec::id_tlv::ExtensionValue::string(error.access));
+        if (!error.rule.empty())
+            result.details.set(
+                "sandbox_rule",
+                remote_exec::id_tlv::ExtensionValue::string(error.rule)
+            );
+        if (!error.reason.empty())
+            result.details.set("reason", remote_exec::id_tlv::ExtensionValue::string(error.reason));
+        return result;
     } catch (const PortForwardError& error) {
         auto result = rpc_failure(error.code().c_str(), error.what());
         result.system = error.system();

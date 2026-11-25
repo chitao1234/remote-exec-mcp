@@ -327,11 +327,16 @@ async fn destination_metadata_io_failure_is_not_treated_as_absence() {
         Ok(_) => panic!("non-directory ancestor must fail preparation"),
         Err(error) => error,
     };
-    assert!(
-        error.message.contains("inspecting transfer destination"),
-        "{}",
-        error.message
+    assert!(error.message.is_empty(), "{error}");
+    assert_eq!(
+        error.details.get("path").and_then(|value| value.as_str()),
+        Some(destination.to_string_lossy().as_ref())
     );
+    assert_eq!(
+        error.details.get("phase").and_then(|value| value.as_str()),
+        Some("destination_io")
+    );
+    assert!(error.system.is_some());
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -637,7 +642,13 @@ async fn destination_name_scan_obeys_the_metadata_budget_before_overwriting() {
         } else {
             let error = result.unwrap_err();
             assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
-            assert!(error.message.contains("destination name metadata"));
+            assert_eq!(
+                error
+                    .details
+                    .get("limit_resource")
+                    .and_then(|value| value.as_str()),
+                Some("max_entries")
+            );
             assert_eq!(
                 partial(&error).destination_state,
                 DestinationState::Unchanged
@@ -1633,9 +1644,21 @@ async fn export_read_failure_after_prepare_is_a_typed_source_error() {
         }
     };
     assert_eq!(error.code(), RpcErrorCode::Internal);
+    let error: remote_exec_proto::error::Error = error.into();
+    assert_eq!(
+        error.details.get("phase").and_then(|value| value.as_str()),
+        Some("source_read")
+    );
     assert!(
-        error.to_string().contains("reading transfer source"),
-        "{error}"
+        error
+            .details
+            .get("path")
+            .and_then(|value| value.as_str())
+            .is_some()
+    );
+    assert_eq!(
+        error.system.as_ref().map(|system| system.kind.as_str()),
+        Some("permission_denied")
     );
     assert!(stream.recv().await.is_none());
     std::fs::set_permissions(&source, original).unwrap();

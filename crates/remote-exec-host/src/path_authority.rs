@@ -107,6 +107,7 @@ impl<'a> PathAuthority<'a> {
         if !path.is_absolute() {
             return Err(SandboxError::NotAbsolute {
                 path: path.to_path_buf(),
+                access: Some(access),
             });
         }
         if sandbox.is_unrestricted(access) {
@@ -170,6 +171,7 @@ impl<'a> PathAuthority<'a> {
         if !path.is_absolute() {
             return Err(SandboxError::NotAbsolute {
                 path: path.to_path_buf(),
+                access: Some(access),
             });
         }
         if sandbox.is_unrestricted(access) {

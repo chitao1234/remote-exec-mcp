@@ -243,6 +243,12 @@ fn message(
     if let Some(field) = details.get("field").and_then(ExtensionValue::as_str) {
         message.push_str(&format!(" Field `{field}`."));
     }
+    if let Some(access) = details.get("access").and_then(ExtensionValue::as_str) {
+        message.push_str(&format!(" Access `{access}`."));
+    }
+    if let Some(rule) = details.get("sandbox_rule").and_then(ExtensionValue::as_str) {
+        message.push_str(&format!(" Sandbox rule `{rule}`."));
+    }
     if let Some(path) = details.get("path").and_then(ExtensionValue::as_str) {
         message.push_str(&format!(" File `{path}`."));
     }
@@ -252,6 +258,12 @@ fn message(
     if let Some(offset) = details.get("offset").and_then(ExtensionValue::as_uint) {
         message.push_str(&format!(" Offset {offset} bytes."));
     }
+    if let Some(width) = details.get("width").and_then(ExtensionValue::as_uint) {
+        message.push_str(&format!(" Width {width}."));
+    }
+    if let Some(height) = details.get("height").and_then(ExtensionValue::as_uint) {
+        message.push_str(&format!(" Height {height}."));
+    }
     if let Some(limit) = details.get("limit_bytes").and_then(ExtensionValue::as_uint) {
         message.push_str(&format!(" Limit {limit} bytes."));
     }
@@ -259,7 +271,7 @@ fn message(
         .get("limit_resource")
         .and_then(ExtensionValue::as_str)
     {
-        message.push_str(&format!(" Endpoint limit `{resource}`."));
+        message.push_str(&format!(" Limit resource `{resource}`."));
     }
     if let Some(system) = system {
         if let Some(endpoint) = &system.endpoint {
@@ -323,6 +335,19 @@ mod tests {
             "Could not read the file. File `/tmp/input.txt`. errno 13 (permission_denied)."
         );
         assert_eq!(rendered.code.as_str(), "file_read_failed");
+    }
+
+    #[test]
+    fn renders_sandbox_path_access_and_rule_facts() {
+        let error = Error::new(RpcErrorCode::SandboxDenied, "")
+            .with_extension("path", ExtensionValue::string("/private/key"))
+            .with_extension("access", ExtensionValue::string("read"))
+            .with_extension("sandbox_rule", ExtensionValue::string("/workspace"));
+        let rendered = render(error);
+        assert_eq!(
+            rendered.message,
+            "The target's filesystem policy denied access. Access `read`. Sandbox rule `/workspace`. File `/private/key`."
+        );
     }
 
     #[test]

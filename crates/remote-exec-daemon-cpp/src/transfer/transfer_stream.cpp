@@ -1,6 +1,7 @@
 #include "transfer/transfer_stream.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -45,6 +46,19 @@ void set_lifecycle_observer_for_testing(const std::function<void(bool)>& observe
 namespace {
 
 const std::size_t EXPORT_CHUNK_BYTES = 256U * 1024U;
+
+TransferFailure transfer_io_failure(
+    TransferRpcCode code,
+    const std::string& message,
+    const std::string& path,
+    const char* phase,
+    int native_code
+) {
+    return TransferFailure(code, message)
+        .with_path(path)
+        .with_fact("phase", phase)
+        .with_errno(native_code);
+}
 
 void check_stop(const std::shared_ptr<StopSignal>& stop) {
     if (stop && stop->stopped()) {
@@ -320,9 +334,13 @@ PreparedExport prepare_export(
             resolve_authorized_transfer_path(paths, open.sources[i], SANDBOX_READ);
         path_utils::PathMetadata metadata;
         if (!path_utils::path_metadata_no_follow(source, &metadata) || !metadata.exists) {
-            throw TransferFailure(
+            const int native_code = errno;
+            throw transfer_io_failure(
                 TransferRpcCode::SourceMissing,
-                "transfer source path `" + source + "` does not exist"
+                "transfer source path does not exist",
+                source,
+                "source_metadata",
+                native_code
             );
         }
         const remote_exec::wire::RootKind kind = root_kind(source, metadata, result.symlink_mode);
@@ -456,8 +474,14 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
             export_request_.authorizer(path);
         path_utils::PathMetadata metadata;
         if (!path_utils::path_metadata_no_follow(path, &metadata)) {
-            *error = "unable to inspect transfer source `" + path + "`";
-            return false;
+            const int native_code = errno;
+            throw transfer_io_failure(
+                native_code == ENOENT ? TransferRpcCode::SourceMissing : TransferRpcCode::Internal,
+                "unable to inspect transfer source",
+                path,
+                "source_metadata",
+                native_code
+            );
         }
         if (metadata.is_symlink) {
             if (export_request_.symlink_mode == TransferSymlinkMode::Skip) {
@@ -467,8 +491,14 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
             if (export_request_.symlink_mode == TransferSymlinkMode::Preserve) {
                 std::string target;
                 if (!path_utils::read_symlink_target(path, &target)) {
-                    *error = "unable to read symlink `" + path + "`";
-                    return false;
+                    const int native_code = errno;
+                    throw transfer_io_failure(
+                        TransferRpcCode::Internal,
+                        "unable to read transfer source symlink",
+                        path,
+                        "source_readlink",
+                        native_code
+                    );
                 }
                 step->kind = ExportStep::EntryStart;
                 step->entry_start = remote_exec::wire::EntryStart();
@@ -480,8 +510,15 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
                 return true;
             }
             if (!path_utils::path_metadata(path, &metadata)) {
-                *error = "unable to follow transfer source `" + path + "`";
-                return false;
+                const int native_code = errno;
+                throw transfer_io_failure(
+                    native_code == ENOENT ? TransferRpcCode::SourceMissing
+                                          : TransferRpcCode::Internal,
+                    "unable to follow transfer source",
+                    path,
+                    "source_metadata",
+                    native_code
+                );
             }
         }
         if (metadata.is_directory) {
@@ -556,8 +593,14 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
         check_stop(export_request_.stop);
         file_ = path_utils::open_file(path, "rb");
         if (file_ == nullptr) {
-            *error = "unable to open transfer source file `" + path + "`";
-            return false;
+            const int native_code = errno;
+            throw transfer_io_failure(
+                native_code == ENOENT ? TransferRpcCode::SourceMissing : TransferRpcCode::Internal,
+                "unable to open transfer source file",
+                path,
+                "source_open",
+                native_code
+            );
         }
         step->kind = ExportStep::EntryStart;
         step->entry_start = remote_exec::wire::EntryStart();
@@ -585,6 +628,7 @@ void ExportStream::start_entry(const std::string& relative) {
 }
 
 bool ExportStream::next(ExportStep* step, std::string* error) {
+    (void)error;
     check_stop(export_request_.stop);
     if (complete_) {
         return false;
@@ -608,8 +652,14 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                 const std::size_t received =
                     stdio_retry::fread_some(file_, reinterpret_cast<char*>(buffer.data()), wanted);
                 if (received == 0U) {
-                    *error = "unable to read transfer source file `" + entry_path_ + "`";
-                    return false;
+                    const int native_code = errno;
+                    throw transfer_io_failure(
+                        TransferRpcCode::Internal,
+                        "unable to read transfer source file",
+                        entry_path_,
+                        "source_read",
+                        native_code
+                    );
                 }
                 if (bytes_ > max_bytes_ || received > max_bytes_ - bytes_) {
                     throw TransferFailure(
@@ -861,21 +911,33 @@ void ImportWriter::close_current(bool checked) {
     if (current_file_ == nullptr) {
         return;
     }
+    errno = 0;
     const bool flush_failed = checked && std::fflush(current_file_) != 0;
+    const int flush_error = flush_failed ? errno : 0;
+    errno = 0;
     const bool close_failed = std::fclose(current_file_) != 0;
+    const int close_error = close_failed ? errno : 0;
     current_file_ = nullptr;
     if (checked && (flush_failed || close_failed)) {
-        throw TransferFailure(
+        const int native_code = flush_failed ? flush_error : close_error;
+        throw transfer_io_failure(
             TransferRpcCode::Internal,
-            "unable to close destination file `" + current_path_ + "`"
+            "unable to close destination file",
+            current_path_,
+            flush_failed ? "destination_flush" : "destination_close",
+            native_code
         );
     }
     if (checked && current_has_mode_) {
         check_active();
         if (!path_utils::set_path_mode(current_path_, current_mode_)) {
-            throw TransferFailure(
+            const int native_code = errno;
+            throw transfer_io_failure(
                 TransferRpcCode::Internal,
-                "unable to set destination file mode `" + current_path_ + "`"
+                "unable to set destination file mode",
+                current_path_,
+                "destination_mode",
+                native_code
             );
         }
     }
@@ -1055,9 +1117,13 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
         modified_ = true;
         current_file_ = path_utils::open_file(path, "wb");
         if (current_file_ == nullptr) {
-            throw TransferFailure(
+            const int native_code = errno;
+            throw transfer_io_failure(
                 TransferRpcCode::Internal,
-                "unable to create destination file `" + path + "`"
+                "unable to create destination file",
+                path,
+                "destination_open",
+                native_code
             );
         }
     } else {
@@ -1184,9 +1250,13 @@ void ImportWriter::data(ByteView bytes) {
 #endif
         }
         if (accepted == 0U || std::ferror(current_file_)) {
-            throw TransferFailure(
+            const int native_code = errno;
+            throw transfer_io_failure(
                 TransferRpcCode::Internal,
-                "unable to write destination file `" + current_path_ + "`"
+                "unable to write destination file",
+                current_path_,
+                "destination_write",
+                native_code
             );
         }
     }
@@ -1290,13 +1360,19 @@ void ImportWriter::finalize_directories(std::size_t index, bool best_effort) {
             }
             modified_ = true;
             if (!path_utils::set_path_mode(directory.path, directory.mode.value)) {
-                const std::string message =
-                    "unable to set destination directory mode `" + directory.path + "`";
+                const int native_code = errno;
+                const auto failure = transfer_io_failure(
+                    TransferRpcCode::Internal,
+                    "unable to set destination directory mode",
+                    directory.path,
+                    "destination_mode",
+                    native_code
+                );
                 if (!best_effort)
-                    throw TransferFailure(TransferRpcCode::Internal, message);
+                    throw failure;
                 remote_exec::wire::TransferWarning warning;
                 warning.code = "transfer_directory_mode_cleanup_failed";
-                warning.message = message;
+                warning.message = failure.what();
                 append_transfer_warning(warnings_, warning);
                 pending.pop_back();
                 continue;

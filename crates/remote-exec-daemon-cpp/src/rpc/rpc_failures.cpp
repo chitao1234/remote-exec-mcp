@@ -6,7 +6,34 @@ TransferFailure::TransferFailure(
     const char* fact_key,
     const char* fact_value
 )
-    : std::runtime_error(message), code(code), fact_key(fact_key), fact_value(fact_value) {
+    : std::runtime_error(message), code(code) {
+    if (fact_key && fact_value)
+        details.set(fact_key, remote_exec::id_tlv::ExtensionValue::string(fact_value));
+}
+
+TransferFailure TransferFailure::with_fact(const std::string& key, const std::string& value) const {
+    TransferFailure result(code, what());
+    result.details = details;
+    result.path = path;
+    result.native_code = native_code;
+    result.details.set(key, remote_exec::id_tlv::ExtensionValue::string(value));
+    return result;
+}
+
+TransferFailure TransferFailure::with_path(const std::string& value) const {
+    TransferFailure result(code, what());
+    result.details = details;
+    result.path = value;
+    result.native_code = native_code;
+    return result;
+}
+
+TransferFailure TransferFailure::with_errno(int value) const {
+    TransferFailure result(code, what());
+    result.details = details;
+    result.path = path;
+    result.native_code = value;
+    return result;
 }
 
 ImageFailure::ImageFailure(

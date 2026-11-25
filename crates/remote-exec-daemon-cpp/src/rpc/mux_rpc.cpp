@@ -417,8 +417,8 @@ MuxRpc::Result MuxRpc::patch_apply(
             response.environment_id.value = applied.environment_id;
         }
         return Result::success<remote_exec::contract::RpcOperation::PatchApply>(response, minor);
-    } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", exception_message(std::current_exception()), minor);
+    } catch (const SandboxError&) {
+        return Result::failure(rpc_failure(std::current_exception()), minor);
     } catch (const PatchDiagnostic& error) {
         return make_error("patch_failed", "", minor, error.updated_paths(), &error);
     } catch (const PatchApplyPartialError& error) {

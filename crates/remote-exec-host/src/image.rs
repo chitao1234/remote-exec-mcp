@@ -113,10 +113,10 @@ fn process_error(path: &Path, err: impl Display) -> ImageError {
 
 fn decode_error(path: &Path, err: image::ImageError) -> ImageError {
     match err {
-        image::ImageError::Limits(_) => ImageError::limit_exceeded(format!(
-            "image `{}` exceeds image decode limits: {err}",
-            path.display()
-        )),
+        image::ImageError::Limits(_) => ImageError::limit_exceeded("")
+            .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+            .with_fact("phase", ExtensionValue::string("decode"))
+            .with_fact("limit_resource", ExtensionValue::string("decoder")),
         _ => process_error(path, err),
     }
 }
@@ -243,10 +243,25 @@ fn render_image_bytes(
         || u64::from(width) * u64::from(height) > MAX_PIXELS
         || decoder.total_bytes() > MAX_DECODE_BYTES
     {
-        return Err(ImageError::limit_exceeded(format!(
-            "image `{}` dimensions {width}x{height} exceed image limits ({MAX_DIMENSION} per side, {MAX_PIXELS} pixels)",
-            path.display()
-        )));
+        let resource = if width > MAX_DIMENSION || height > MAX_DIMENSION {
+            "max_dimension"
+        } else if u64::from(width) * u64::from(height) > MAX_PIXELS {
+            "max_pixels"
+        } else {
+            "max_decode_bytes"
+        };
+        let limit = match resource {
+            "max_dimension" => u64::from(MAX_DIMENSION),
+            "max_pixels" => MAX_PIXELS,
+            _ => MAX_DECODE_BYTES,
+        };
+        return Err(ImageError::limit_exceeded("")
+            .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+            .with_fact("phase", ExtensionValue::string("decode"))
+            .with_fact("limit_resource", ExtensionValue::string(resource))
+            .with_fact("limit_bytes", ExtensionValue::uint(limit))
+            .with_fact("width", ExtensionValue::uint(u64::from(width)))
+            .with_fact("height", ExtensionValue::uint(u64::from(height))));
     }
     if passthrough_format(source_format) {
         drop(decoder);

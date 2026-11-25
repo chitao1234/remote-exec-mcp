@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "core/id_tlv_extensions.h"
 #include "generated/contract.h"
 
 enum class TransferRpcCode {
@@ -39,10 +40,14 @@ public:
         const char* fact_key = nullptr,
         const char* fact_value = nullptr
     );
+    TransferFailure with_fact(const std::string& key, const std::string& value) const;
+    TransferFailure with_path(const std::string& path) const;
+    TransferFailure with_errno(int code) const;
 
     TransferRpcCode code;
-    const char* fact_key;
-    const char* fact_value;
+    remote_exec::id_tlv::Extensions details;
+    std::string path;
+    int native_code = 0;
 };
 
 class ImageFailure : public std::runtime_error {

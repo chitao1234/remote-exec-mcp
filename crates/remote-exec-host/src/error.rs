@@ -242,19 +242,31 @@ impl From<crate::text_file::TextFileError> for PatchError {
 
 impl From<crate::sandbox::SandboxError> for PatchError {
     fn from(value: crate::sandbox::SandboxError) -> Self {
-        Self::sandbox_denied(value.to_string())
+        let mut error = Self::sandbox_denied(value.to_string());
+        for (name, fact) in value.facts() {
+            error = error.with_fact(name, fact);
+        }
+        error
     }
 }
 
 impl From<crate::sandbox::SandboxError> for FileError {
     fn from(value: crate::sandbox::SandboxError) -> Self {
-        Self::sandbox_denied(value.to_string())
+        let mut error = Self::sandbox_denied(value.to_string());
+        for (name, fact) in value.facts() {
+            error = error.with_fact(name, fact);
+        }
+        error
     }
 }
 
 impl From<crate::sandbox::SandboxError> for ImageError {
     fn from(value: crate::sandbox::SandboxError) -> Self {
-        Self::sandbox_denied(value.to_string())
+        let mut error = Self::sandbox_denied(value.to_string());
+        for (name, fact) in value.facts() {
+            error = error.with_fact(name, fact);
+        }
+        error
     }
 }
 

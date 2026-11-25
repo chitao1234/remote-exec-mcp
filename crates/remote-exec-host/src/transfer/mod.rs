@@ -10,10 +10,22 @@ pub(crate) fn transfer_error_from_sandbox_error(
     raw_path: &str,
     err: SandboxError,
 ) -> TransferError {
+    let facts = err.facts();
     match err {
         SandboxError::NotAbsolute { .. } => {
-            TransferError::path_not_absolute(format!("{label} `{raw_path}` is not absolute"))
+            let mut error =
+                TransferError::path_not_absolute(format!("{label} `{raw_path}` is not absolute"));
+            for (name, fact) in facts {
+                error = error.with_fact(name, fact);
+            }
+            error
         }
-        err => TransferError::sandbox_denied(err.to_string()),
+        err => {
+            let mut error = TransferError::sandbox_denied(err.to_string());
+            for (name, fact) in facts {
+                error = error.with_fact(name, fact);
+            }
+            error
+        }
     }
 }

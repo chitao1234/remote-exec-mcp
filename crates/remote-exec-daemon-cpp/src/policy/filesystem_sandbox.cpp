@@ -107,7 +107,11 @@ void authorize_canonical_path(
         if (host_path_is_within(resolved, rules.deny[i])) {
             throw SandboxError(
                 std::string(access_label(access)) + " access to `" + resolved
-                + "` is denied by sandbox rule `" + rules.deny[i] + "`"
+                    + "` is denied by sandbox rule `" + rules.deny[i] + "`",
+                access_label(access),
+                resolved,
+                rules.deny[i],
+                "denied_by_rule"
             );
         }
     }
@@ -121,7 +125,11 @@ void authorize_canonical_path(
     }
     throw SandboxError(
         std::string(access_label(access)) + " access to `" + resolved
-        + "` is outside the configured sandbox"
+            + "` is outside the configured sandbox",
+        access_label(access),
+        resolved,
+        "",
+        "outside_allow"
     );
 }
 
@@ -139,13 +147,24 @@ void authorize_path(
     const std::string& path
 ) {
     if (!path_utils::is_absolute_path(path)) {
-        throw SandboxError(std::string("path `") + path + "` is not absolute");
+        throw SandboxError(
+            std::string("path `") + path + "` is not absolute",
+            access_label(access),
+            path,
+            "",
+            "path_not_absolute"
+        );
     }
 
     if (sandbox_is_unrestricted(sandbox, access)) {
         return;
     }
 
-    const std::string resolved = canonicalize_for_sandbox(path);
+    std::string resolved;
+    try {
+        resolved = canonicalize_for_sandbox(path);
+    } catch (const SandboxError& error) {
+        throw SandboxError(error.what(), access_label(access), path, "", "path_resolution");
+    }
     authorize_canonical_path(sandbox, access, resolved);
 }

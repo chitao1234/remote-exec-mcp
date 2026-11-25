@@ -125,6 +125,35 @@ void test_typed_message_binding() {
         TEST_ASSERT_EQ((unknown.code), ("internal_error"));
         TEST_ASSERT_NE((unknown.message.find("non-standard")), (std::string::npos));
     }
+    try {
+        throw TransferFailure(TransferRpcCode::Internal, "destination write failed")
+            .with_path("/tmp/target.bin")
+            .with_fact("phase", "destination_write")
+            .with_errno(EIO);
+    } catch (...) {
+        const auto structured = rpc_failure(std::current_exception());
+        TEST_ASSERT_EQ((structured.code), ("internal_error"));
+        TEST_ASSERT_EQ((structured.message), ("destination write failed"));
+        TEST_ASSERT(structured.details.get("path") && structured.details.get("phase"));
+        TEST_ASSERT(structured.system.has && structured.system.value.os_code.has);
+        TEST_ASSERT_EQ((structured.system.value.os_code.value), (EIO));
+    }
+    try {
+        throw SandboxError(
+            "read access denied",
+            "read",
+            "/tmp/private.txt",
+            "/tmp/public",
+            "denied_by_rule"
+        );
+    } catch (...) {
+        const auto structured = rpc_failure(std::current_exception());
+        TEST_ASSERT_EQ((structured.code), ("sandbox_denied"));
+        TEST_ASSERT(structured.details.get("path"));
+        TEST_ASSERT(structured.details.get("access"));
+        TEST_ASSERT(structured.details.get("sandbox_rule"));
+        TEST_ASSERT(structured.details.get("reason"));
+    }
 }
 
 void test_message_factories_reject_unsendable_payloads() {

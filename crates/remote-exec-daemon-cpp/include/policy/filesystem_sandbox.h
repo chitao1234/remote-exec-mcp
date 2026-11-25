@@ -24,7 +24,22 @@ enum SandboxAccess {
 
 class SandboxError : public std::runtime_error {
 public:
-    explicit SandboxError(const std::string& message) : std::runtime_error(message) {}
+    explicit SandboxError(const std::string& message)
+        : std::runtime_error(message), access(), path(), rule(), reason() {}
+    SandboxError(
+        const std::string& message,
+        const std::string& access_value,
+        const std::string& path_value,
+        const std::string& rule_value,
+        const std::string& reason_value
+    )
+        : std::runtime_error(message), access(access_value), path(path_value), rule(rule_value),
+          reason(reason_value) {}
+
+    std::string access;
+    std::string path;
+    std::string rule;
+    std::string reason;
 };
 
 struct CompiledSandboxPathList {
