@@ -26,6 +26,11 @@ target. They do not need a running daemon or broker.
 - `sockperf.exe <host> <port> [send-buffer [nodelay]]` sends 4 MiB to a raw TCP
   sink and reports elapsed time. It measures the network path without daemon
   framing or file-transfer work.
+- `wsaerr.exe [attempts]` repeatedly makes nonblocking connects to freshly
+  closed loopback ports, waits for exceptional readiness, then samples
+  `SO_ERROR` immediately and from 10 ms through 15 s afterward. Run it on NT 3.1
+  and NT 3.5 to see whether an initially empty connect error appears with more
+  delay. It defaults to three attempts.
 
 For example, save memory and process snapshots from a command prompt:
 

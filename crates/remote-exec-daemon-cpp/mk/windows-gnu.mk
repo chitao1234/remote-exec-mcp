@@ -340,9 +340,10 @@ WINDOWS_MEMORY_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31mem.exe
 WINDOWS_CONTEXT_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31ctx.exe
 WINDOWS_ENCODING_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31enc.exe
 WINDOWS_SOCKET_SEND_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/sockperf.exe
+WINDOWS_CONNECT_ERROR_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/wsaerr.exe
 DEP_FILES += $(WINDOWS_VARIANT_OBJS:.o=.d)
 DEP_FILES += $(WINDOWS_VARIANT_APPLY_PATCH_OBJS:.o=.d)
-WINDOWS_DIAGNOSTIC_PROBES := $(WINDOWS_MEMORY_PROBE) $(WINDOWS_CONTEXT_PROBE) $(WINDOWS_ENCODING_PROBE) $(WINDOWS_SOCKET_SEND_PROBE)
+WINDOWS_DIAGNOSTIC_PROBES := $(WINDOWS_MEMORY_PROBE) $(WINDOWS_CONTEXT_PROBE) $(WINDOWS_ENCODING_PROBE) $(WINDOWS_SOCKET_SEND_PROBE) $(WINDOWS_CONNECT_ERROR_PROBE)
 
 define run_windows_variant_tests
 $(foreach test,$(WINDOWS_VARIANT_TEST_CASES),$(WINDOWS_TEST_ENV) $(call windows_test_case_bin,$(test)) $(WINDOWS_TEST_CASE_$(test)_ARGS)
@@ -390,6 +391,7 @@ $(eval $(call define_windows_standalone_probe,$(WINDOWS_MEMORY_PROBE),$(MAKEFILE
 $(eval $(call define_windows_standalone_probe,$(WINDOWS_CONTEXT_PROBE),$(MAKEFILE_DIR)tests/probes/nt31ctx.cpp))
 $(eval $(call define_windows_standalone_probe,$(WINDOWS_ENCODING_PROBE),$(MAKEFILE_DIR)tests/probes/nt31encoding.cpp))
 $(eval $(call define_windows_standalone_probe,$(WINDOWS_SOCKET_SEND_PROBE),$(MAKEFILE_DIR)tests/probes/socket_send_probe.cpp))
+$(eval $(call define_windows_standalone_probe,$(WINDOWS_CONNECT_ERROR_PROBE),$(MAKEFILE_DIR)tests/probes/winsock_connect_error_probe.cpp))
 
 diagnostic-probes-windows: $(WINDOWS_DIAGNOSTIC_PROBES)
 	@echo "Windows diagnostic probes: $(WINDOWS_DIAGNOSTIC_PROBES)"
