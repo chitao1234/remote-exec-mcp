@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::rpc::{
     FileEditRequest, FileEditResponse, FileReadRequest, FileReadResponse, FileWriteRequest,
     FileWriteResponse,
@@ -216,6 +217,7 @@ impl FileReadStream {
             "unable to decode file `{}` as text: invalid or incomplete Unicode",
             self.path.display()
         ))
+        .with_fact("path", ExtensionValue::string(self.path.to_string_lossy()))
     }
 
     async fn next_character(&mut self) -> Result<Option<char>, FileError> {
@@ -487,9 +489,10 @@ impl FileWriteStream {
 
     pub async fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), FileError> {
         if bytes.len() as u64 > self.expected.saturating_sub(self.received) {
-            return Err(FileError::invalid_request(
-                "file write exceeds its declared input length",
-            ));
+            return Err(
+                FileError::invalid_request("file write exceeds its declared input length")
+                    .with_fact("reason", ExtensionValue::string("file_write_length")),
+            );
         }
         self.received += bytes.len() as u64;
         for &byte in bytes {
@@ -565,9 +568,10 @@ pub async fn edit_file_local(
         ));
     }
     if req.old_string.is_empty() {
-        return Err(FileError::invalid_request(
-            "edit.old_string must not be empty",
-        ));
+        return Err(
+            FileError::invalid_request("edit.old_string must not be empty")
+                .with_fact("field", ExtensionValue::string("old_string")),
+        );
     }
 
     let authority = PathAuthority::for_state(&state);
@@ -740,11 +744,14 @@ fn count_lines(text: &str) -> u64 {
 }
 
 fn metadata_error(path: &Path, err: std::io::Error) -> FileError {
-    if err.kind() == ErrorKind::NotFound {
+    let failure = if err.kind() == ErrorKind::NotFound {
         FileError::missing(format!("unable to locate file `{}`: {err}", path.display()))
     } else {
         FileError::read_failed(format!("unable to access file `{}`: {err}", path.display()))
-    }
+    };
+    failure
+        .with_io(err)
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 fn enforce_max_bytes(path: &Path, len: u64, max_bytes: u64) -> Result<(), FileError> {
@@ -752,18 +759,26 @@ fn enforce_max_bytes(path: &Path, len: u64, max_bytes: u64) -> Result<(), FileEr
         return Err(FileError::too_large(format!(
             "file `{}` is {len} bytes, exceeding max_read_bytes {max_bytes}",
             path.display()
-        )));
+        ))
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+        .with_fact("actual_bytes", ExtensionValue::uint(len))
+        .with_fact("limit_bytes", ExtensionValue::uint(max_bytes)));
     }
     Ok(())
 }
 
 fn text_read_error(path: &Path, err: TextFileError) -> FileError {
-    match err.kind() {
+    let failure = match err.kind() {
         TextFileErrorKind::TooLarge => {
             FileError::too_large(format!("file `{}`: {err}", path.display()))
         }
         TextFileErrorKind::Io => {
-            FileError::read_failed(format!("unable to read file `{}`: {err}", path.display()))
+            let failure =
+                FileError::read_failed(format!("unable to read file `{}`: {err}", path.display()));
+            match err {
+                TextFileError::Io(error) => failure.with_io(error),
+                _ => failure,
+            }
         }
         TextFileErrorKind::Decode | TextFileErrorKind::Encode | TextFileErrorKind::Binary => {
             FileError::decode_failed(format!(
@@ -771,7 +786,8 @@ fn text_read_error(path: &Path, err: TextFileError) -> FileError {
                 path.display()
             ))
         }
-    }
+    };
+    failure.with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 fn text_write_encoding_error(path: &Path, err: TextFileError) -> FileError {
@@ -785,10 +801,14 @@ fn text_write_encoding_error(path: &Path, err: TextFileError) -> FileError {
         "unable to encode updated text for file `{}`: {err}",
         path.display()
     ))
+    .with_fact("phase", ExtensionValue::string("encode"))
+    .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 fn write_error(path: &Path, err: std::io::Error) -> FileError {
     FileError::write_failed(format!("unable to write file `{}`: {err}", path.display()))
+        .with_io(err)
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 #[cfg(test)]

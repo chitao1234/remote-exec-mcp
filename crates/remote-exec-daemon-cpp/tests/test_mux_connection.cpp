@@ -106,13 +106,17 @@ void test_typed_message_binding() {
         try {
             throw std::runtime_error("native read failed with errno 5");
         } catch (...) {
-            std::throw_with_nested(FileFailure(FileRpcCode::ReadFailed, "reading selected range"));
+            std::throw_with_nested(
+                FileFailure(FileRpcCode::ReadFailed, "reading selected range", "test.txt", EIO)
+            );
         }
     } catch (...) {
         const auto nested = rpc_failure(std::current_exception());
         TEST_ASSERT_EQ((nested.code), ("file_read_failed"));
         TEST_ASSERT_NE((nested.message.find("selected range")), (std::string::npos));
-        TEST_ASSERT_NE((nested.message.find("errno 5")), (std::string::npos));
+        TEST_ASSERT(nested.details.get("path") && nested.details.get("native_error_domain"));
+        TEST_ASSERT(nested.system.has && nested.system.value.os_code.has);
+        TEST_ASSERT_EQ((nested.system.value.os_code.value), (EIO));
     }
     try {
         throw 17;
@@ -2670,7 +2674,7 @@ void test_transfer_roundtrip_over_mux() {
         remote_exec::wire::encode(upstream).dump()
     );
     const Json error = expect_error(id, upstream.code);
-    TEST_ASSERT(error["kind"] == upstream.kind && error["message"] == upstream.message);
+    TEST_ASSERT(error["kind"] == upstream.kind && error["message"] == "");
     TEST_ASSERT_EQ((error["retryable"]), (true));
     TEST_ASSERT_EQ((error["details"]["original"]), ("preserved"));
     TEST_ASSERT_EQ((error["details"]["partial"]["bytes"]), (3U));
@@ -3300,7 +3304,7 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
     TEST_ASSERT_EQ(
         (test_wire_fixture::json(kind, body).value("code", std::string())),
-        ("stdin_closed")
+        ("invalid_non_pty_input")
     );
     {
         std::ofstream released(gate.string().c_str());

@@ -196,7 +196,7 @@ allow = {write_allow}
         )
         .await;
     assert_eq!(read.wire_code(), "sandbox_denied");
-    assert!(read.message.contains("read access"));
+    assert!(read.message.is_empty());
 
     let write = fixture
         .rpc_error(
@@ -209,7 +209,7 @@ allow = {write_allow}
         )
         .await;
     assert_eq!(write.wire_code(), "sandbox_denied");
-    assert!(write.message.contains("write access"));
+    assert!(write.message.is_empty());
 
     let edit = fixture
         .rpc_error(
@@ -224,7 +224,7 @@ allow = {write_allow}
         )
         .await;
     assert_eq!(edit.wire_code(), "sandbox_denied");
-    assert!(edit.message.contains("write access"));
+    assert!(edit.message.is_empty());
 }
 
 #[tokio::test]
@@ -248,7 +248,7 @@ async fn edit_rejects_empty_old_string() {
         .await;
 
     assert_eq!(err.wire_code(), "bad_request");
-    assert!(err.message.contains("old_string"));
+    assert_eq!(err.details.to_json()["field"], "old_string");
 }
 
 #[tokio::test]
@@ -356,7 +356,12 @@ async fn malformed_utf16_is_rejected_in_both_byte_orders() {
             tokio::fs::write(&path, &bytes).await.unwrap();
             let error = fixture.rpc_error("/v1/file/read", &request).await;
             assert_eq!(error.wire_code(), "file_decode_failed");
-            assert!(error.message.contains("malformed.txt"));
+            assert!(
+                error.details.to_json()["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("malformed.txt")
+            );
             assert_eq!(tokio::fs::read(&path).await.unwrap(), bytes);
         }
     }
@@ -451,7 +456,7 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
         )
         .await;
     assert_eq!(write.wire_code(), "file_write_failed");
-    assert!(write.message.contains("unable to encode updated text"));
+    assert_eq!(write.details.to_json()["phase"], "encode");
 
     // Streaming writes may leave an accepted prefix on conversion failure.
     // Seed the independent edit check with a fresh encoded source.
@@ -472,7 +477,7 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
         )
         .await;
     assert_eq!(edit.wire_code(), "file_write_failed");
-    assert!(edit.message.contains("unable to encode updated text"));
+    assert_eq!(edit.details.to_json()["phase"], "encode");
     assert_eq!(
         tokio::fs::read(&path).await.unwrap(),
         encoded_bytes(SHIFT_JIS, "価格\n")

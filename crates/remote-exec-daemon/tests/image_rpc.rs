@@ -168,7 +168,7 @@ async fn image_read_rejects_one_byte_above_image_limit_and_stays_usable() {
         )
         .await;
     assert_eq!(error.wire_code(), "image_limit_exceeded");
-    assert!(error.message.contains("20971520"));
+    assert_eq!(error.details.to_json()["limit_bytes"], 20 * 1024 * 1024);
     tokio::fs::write(&path, blank_png(2, 2)).await.unwrap();
     let response = fixture
         .rpc::<_, ImageReadResponse>(
@@ -230,7 +230,7 @@ async fn image_conversion_has_a_separate_source_byte_budget() {
         )
         .await;
     assert_eq!(error.wire_code(), "image_limit_exceeded");
-    assert!(error.message.contains("16777216"));
+    assert_eq!(error.details.to_json()["limit_bytes"], 16 * 1024 * 1024);
 }
 
 #[tokio::test]
@@ -275,8 +275,8 @@ async fn image_conversion_reports_a_png_that_exceeds_the_output_budget() {
         )
         .await;
     assert_eq!(error.wire_code(), "image_limit_exceeded");
-    assert!(error.message.contains("encoded image"), "{error}");
-    assert!(error.message.contains("20971520"), "{error}");
+    assert_eq!(error.details.to_json()["phase"], "encode");
+    assert_eq!(error.details.to_json()["limit_bytes"], 20 * 1024 * 1024);
 }
 
 #[tokio::test]
@@ -415,8 +415,12 @@ async fn image_read_reports_missing_file_with_path_context() {
         .await;
 
     assert_eq!(err.wire_code(), "image_missing");
-    assert!(err.message.contains("unable to locate image at"));
-    assert!(err.message.contains("missing.png"));
+    assert!(
+        err.details.to_json()["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("missing.png")
+    );
 }
 
 #[cfg(windows)]
@@ -500,8 +504,8 @@ async fn image_read_rejects_directory_paths_with_path_context() {
 
     assert_eq!(err.wire_code(), "image_not_file");
     assert_eq!(
-        err.message,
-        format!("image path `{}` is not a file", dir.display())
+        err.details.to_json()["path"],
+        dir.to_string_lossy().as_ref()
     );
 }
 
@@ -523,8 +527,12 @@ async fn image_read_wraps_invalid_image_failures_with_path_context() {
         .await;
 
     assert_eq!(err.wire_code(), "image_decode_failed");
-    assert!(err.message.contains("unable to process image at"));
-    assert!(err.message.contains("broken.png"));
+    assert!(
+        err.details.to_json()["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("broken.png")
+    );
 }
 
 #[tokio::test]
@@ -619,7 +627,7 @@ allow = {allow}
         .await;
 
     assert_eq!(err.wire_code(), "sandbox_denied");
-    assert!(err.message.contains("read access"));
+    assert!(err.message.is_empty());
 }
 
 #[cfg(unix)]
@@ -655,5 +663,5 @@ async fn image_read_reports_permission_denied_as_internal_error() {
     std::fs::set_permissions(&hidden, restored_perms).unwrap();
 
     assert_eq!(err.wire_code(), "internal_error");
-    assert!(err.message.contains("blocked.png") || err.message.contains("Permission denied"));
+    assert_eq!(err.system.unwrap().kind, "permission_denied");
 }

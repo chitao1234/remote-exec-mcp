@@ -209,7 +209,7 @@ private:
                 throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
             work->run(*this, *result);
         } catch (const TransferFailure& failure) {
-            failed(*result, error_value(failure.code, exception_message(std::current_exception())));
+            failed(*result, rpc_failure(std::current_exception()));
         } catch (const SandboxError& failure) {
             auto error =
                 error_value(TransferRpcCode::Internal, exception_message(std::current_exception()));

@@ -203,7 +203,7 @@ mod tests {
         let failure = output.capture_error().unwrap();
         assert_eq!(failure.code.as_str(), "internal_error");
         assert_eq!(failure.operation.as_deref(), Some("exec_wait"));
-        assert!(failure.message.contains("waitpid"));
+        assert!(failure.message.is_empty());
     }
 
     #[tokio::test]
@@ -223,7 +223,6 @@ mod tests {
         let failure = process.result().unwrap().unwrap_err();
         assert_eq!(failure.operation.as_deref(), Some("exec_wait"));
         assert_eq!(failure.code.as_str(), "internal_error");
-        assert!(failure.message.contains("waitpid"));
         assert!(failure.message.contains("ECHILD") || failure.message.contains("No child"));
         process.stop().await.unwrap(); // Reaping failure revokes signal rights too.
         process.close().await;

@@ -463,6 +463,7 @@ impl DaemonLink {
         })?
         .map_err(|error| match error {
             remote_exec_mux::MuxError::Protocol(_)
+            | remote_exec_mux::MuxError::PeerRejected { .. }
             | remote_exec_mux::MuxError::Frame(_)
             | remote_exec_mux::MuxError::Codec(_) => DaemonClientError::ConnectionRejected(
                 anyhow::Error::new(error)

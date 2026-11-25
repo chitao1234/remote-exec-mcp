@@ -1,6 +1,7 @@
 use std::fmt;
 
 use remote_exec_proto::error::Error;
+use remote_exec_proto::id_tlv::extensions::{ExtensionValue, Extensions};
 use remote_exec_proto::rpc::RpcErrorCode;
 
 #[derive(Debug)]
@@ -66,6 +67,8 @@ macro_rules! define_domain_error {
         pub struct $error {
             kind: $kind,
             message: String,
+            details: Extensions,
+            io: Option<std::io::Error>,
         }
 
         impl $error {
@@ -86,22 +89,39 @@ macro_rules! define_domain_error {
                 self
             }
 
+            pub fn with_fact(mut self, name: &str, value: ExtensionValue) -> Self {
+                self.details.insert(name, value);
+                self
+            }
+
+            pub fn with_io(mut self, error: std::io::Error) -> Self {
+                self.io = Some(error);
+                self
+            }
+
             fn into_host_rpc_error(self) -> HostRpcError {
                 let code = self.code();
                 let message = self.message;
-                if self.kind == $kind::Internal {
+                let mut error = if self.kind == $kind::Internal {
                     tracing::error!(code = code.wire_value(), %message, $internal_log);
                     internal(code, message)
                 } else {
                     tracing::warn!(code = code.wire_value(), %message, "daemon request rejected");
                     HostRpcError::new(code, message)
+                };
+                error.details = self.details;
+                if let Some(cause) = self.io {
+                    error = remote_exec_proto::system_error::with_io(error, None, &cause);
                 }
+                error
             }
 
             fn new(kind: $kind, message: impl Into<String>) -> Self {
                 Self {
                     kind,
                     message: message.into(),
+                    details: Extensions::new(),
+                    io: None,
                 }
             }
         }
@@ -188,6 +208,32 @@ define_domain_error!(
     }
 );
 
+impl PatchError {
+    pub(crate) fn hunk_mismatch(reason: &str, hunk: usize) -> Self {
+        let mut failure = Self::failed("patch hunk did not match the target file");
+        failure
+            .details
+            .insert("reason", ExtensionValue::string(reason));
+        failure
+            .details
+            .insert("hunk", ExtensionValue::uint(hunk as u64));
+        failure
+    }
+
+    pub(crate) fn at_path(mut self, path: &std::path::Path) -> Self {
+        self.details
+            .insert("path", ExtensionValue::string(path.to_string_lossy()));
+        self
+    }
+}
+
+impl TransferError {
+    pub(crate) fn limit(resource: &'static str) -> Self {
+        Self::limit_exceeded(format!("transfer exceeds transfer_limits.{resource}"))
+            .with_fact("limit_resource", ExtensionValue::string(resource))
+    }
+}
+
 impl From<crate::text_file::TextFileError> for PatchError {
     fn from(value: crate::text_file::TextFileError) -> Self {
         Self::failed(value.to_string())
@@ -219,8 +265,8 @@ impl From<std::io::Error> for PatchError {
             | std::io::ErrorKind::NotADirectory
             | std::io::ErrorKind::IsADirectory
             | std::io::ErrorKind::InvalidInput
-            | std::io::ErrorKind::AlreadyExists => Self::failed(value.to_string()),
-            _ => Self::internal(value.to_string()),
+            | std::io::ErrorKind::AlreadyExists => Self::failed(value.to_string()).with_io(value),
+            _ => Self::internal(value.to_string()).with_io(value),
         }
     }
 }

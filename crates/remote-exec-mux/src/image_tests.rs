@@ -16,9 +16,9 @@ async fn image_requires_a_terminal_and_reports_failure_after_data() {
             if failure {
                 crate::write_error(
                     &mut writer,
-                    &Error::new(
-                        RpcErrorCode::Internal,
-                        "image source read failed at offset 7",
+                    &Error::new(RpcErrorCode::Internal, "").with_extension(
+                        "offset",
+                        remote_exec_proto::id_tlv::extensions::ExtensionValue::uint(7),
                     ),
                 )
                 .await
@@ -29,7 +29,7 @@ async fn image_requires_a_terminal_and_reports_failure_after_data() {
         let (_, result) = tokio::join!(peer, read_image_response(&mut reader, 1024));
         if failure {
             assert!(matches!(result, Err(RpcError::Remote(error))
-                if error.message.contains("offset 7")));
+                if error.details.get("offset").and_then(|value| value.as_uint()) == Some(7)));
         } else {
             assert!(matches!(result, Err(RpcError::Transport(_))));
         }

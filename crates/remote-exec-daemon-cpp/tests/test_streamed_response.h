@@ -124,9 +124,10 @@ inline void test_image_path_errors_over_mux() {
         const auto error = test_wire_fixture::json(kind, body);
         if (error.at("code") != code)
             TEST_FAIL_MESSAGE("image " + path.filename().string() + ": " + error.dump());
-        TEST_ASSERT_NE(
-            (error.at("message").get<std::string>().find(path.filename().string())),
-            (std::string::npos)
+        TEST_ASSERT(error.at("message") == "");
+        TEST_ASSERT(
+            error.at("details").at("path").get<std::string>().find(path.filename().string())
+            != std::string::npos
         );
     };
     expect_error(missing, "image_missing");
@@ -333,7 +334,7 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
     std::atomic<bool> sent(false);
     std::size_t queued = 0U;
     unsigned fragments = 0U;
-    std::string failure;
+    remote_exec::wire::Error failure;
     auto image = image_limit_tests::png(1U, 1U);
     image.resize(2U * 64U * 1024U, 0x55U);
     TransferHarness fixture;
@@ -350,7 +351,7 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
                 TEST_ASSERT_EQ((kind), (MessageKind::Error));
                 const auto error = decode_tlv<remote_exec::wire::Error>(body);
                 TEST_ASSERT_EQ((error.code), ("internal_error"));
-                failure = error.message;
+                failure = error;
             }
             ++fragments;
             queued = bytes.size();
@@ -371,8 +372,10 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT_EQ((fragments), (2U));
-        TEST_ASSERT_NE((failure.find("offset")), (std::string::npos));
-        TEST_ASSERT_NE((failure.find("image.png")), (std::string::npos));
+        TEST_ASSERT_EQ((failure.message), (""));
+        TEST_ASSERT(failure.details.get("reason") != nullptr);
+        TEST_ASSERT(failure.details.get("path") != nullptr);
+        TEST_ASSERT(failure.details.get("offset") != nullptr);
         TEST_ASSERT_EQ((fixture.resets.load()), (0U));
     });
 }

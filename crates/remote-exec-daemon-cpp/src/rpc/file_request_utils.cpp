@@ -1,7 +1,13 @@
 #include "rpc/file_request_utils.h"
 
-FileFailure::FileFailure(FileRpcCode code_value, const std::string& message)
-    : std::runtime_error(message), code(code_value) {
+FileFailure::FileFailure(
+    FileRpcCode code_value,
+    const std::string& message,
+    const std::string& path_value,
+    int native_code_value
+)
+    : std::runtime_error(message), code(code_value), path(path_value),
+      native_code(native_code_value) {
 }
 
 namespace {

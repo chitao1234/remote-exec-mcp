@@ -64,7 +64,15 @@ public:
                     cause += ": " + errno_error::message_from_errno(saved_error);
                 else
                     cause += ": source ended before its declared size";
-                throw ImageFailure(ImageRpcCode::Internal, cause);
+                throw ImageFailure(
+                    ImageRpcCode::Internal,
+                    cause,
+                    path_,
+                    std::ferror(source_->file.get()) ? saved_error : 0,
+                    "source_truncated",
+                    source_->length - remaining_ + received,
+                    true
+                );
             }
             remaining_ -= count;
             auto frames = mux_session_detail::EncodedMessage::raw_data(std::move(bytes))
@@ -142,22 +150,23 @@ MuxRpc::Result make_error(
     const char* wire,
     const std::string& message,
     std::uint16_t minor,
-    const std::vector<std::string>& updated_paths = {}
+    const std::vector<std::string>& updated_paths = {},
+    const PatchDiagnostic* patch = nullptr
 ) {
-    remote_exec::wire::Error error;
-    const remote_exec::contract::ErrorSpec* spec = remote_exec::contract::error_spec_by_wire(wire);
-    if (spec == nullptr) {
-        spec = remote_exec::contract::error_spec_by_wire("internal_error");
-    }
-    error.kind = remote_exec::contract::error_kind_name(spec->kind);
-    error.code = spec->wire;
-    error.message = message;
-    error.retryable = spec->retryable;
+    auto error = rpc_failure(wire, message);
     if (!updated_paths.empty()) {
         std::vector<remote_exec::id_tlv::ExtensionValue> paths;
         for (const auto& path : updated_paths)
             paths.push_back(remote_exec::id_tlv::ExtensionValue::string(path));
         error.details.set("updated_paths", remote_exec::id_tlv::ExtensionValue::array(paths));
+    }
+    if (patch) {
+        using remote_exec::id_tlv::ExtensionValue;
+        error.details.set("reason", ExtensionValue::string(patch->reason));
+        if (!patch->path.empty())
+            error.details.set("path", ExtensionValue::string(patch->path));
+        if (patch->hunk)
+            error.details.set("hunk", ExtensionValue::uint(patch->hunk));
     }
     return MuxRpc::Result::failure(error, minor);
 }
@@ -294,16 +303,10 @@ MuxRpc::Result MuxRpc::file_read(
         return Result::produced(
             std::make_shared<TextReadProducer>(open_file_read(paths_, text_decode_, spec), minor)
         );
-    } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", exception_message(std::current_exception()), minor);
-    } catch (const FileFailure& failure) {
-        return make_error(
-            file_error_code_name(failure.code),
-            exception_message(std::current_exception()),
-            minor
-        );
-    } catch (const std::exception& error) {
-        return make_error("internal_error", exception_message(std::current_exception()), minor);
+    } catch (...) {
+        auto error = rpc_failure(std::current_exception());
+        attach_error_path(error, request.path);
+        return Result::failure(error, minor);
     }
 }
 
@@ -342,16 +345,13 @@ MuxRpc::Result MuxRpc::file_edit(
         response.replacements = outcome.replacements;
         response.line_count = outcome.line_count;
         return Result::success<remote_exec::contract::RpcOperation::FileEdit>(response, minor);
-    } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", exception_message(std::current_exception()), minor);
-    } catch (const FileFailure& failure) {
-        return make_error(
-            file_error_code_name(failure.code),
-            exception_message(std::current_exception()),
-            minor
+    } catch (...) {
+        auto error = rpc_failure(std::current_exception());
+        attach_error_path(
+            error,
+            std::string(reinterpret_cast<const char*>(request.path.data), request.path.size)
         );
-    } catch (const std::exception& error) {
-        return make_error("internal_error", exception_message(std::current_exception()), minor);
+        return Result::failure(error, minor);
     }
 }
 
@@ -377,16 +377,10 @@ MuxRpc::Result MuxRpc::image_read(
                 minor
             )
         );
-    } catch (const SandboxError& error) {
-        return make_error("sandbox_denied", exception_message(std::current_exception()), minor);
-    } catch (const ImageFailure& failure) {
-        return make_error(
-            image_error_code_name(failure.code),
-            exception_message(std::current_exception()),
-            minor
-        );
-    } catch (const std::exception& error) {
-        return make_error("internal_error", exception_message(std::current_exception()), minor);
+    } catch (...) {
+        auto error = rpc_failure(std::current_exception());
+        attach_error_path(error, request.path);
+        return Result::failure(error, minor);
     }
 }
 
@@ -395,7 +389,7 @@ MuxRpc::Result MuxRpc::patch_apply(
     std::uint16_t minor
 ) const {
     if (!allow_apply_patch_) {
-        return make_error("patch_disabled", "apply_patch is disabled by daemon config", minor);
+        return make_error("patch_disabled", "", minor);
     }
     try {
         const std::string workdir =
@@ -425,24 +419,19 @@ MuxRpc::Result MuxRpc::patch_apply(
         return Result::success<remote_exec::contract::RpcOperation::PatchApply>(response, minor);
     } catch (const SandboxError& error) {
         return make_error("sandbox_denied", exception_message(std::current_exception()), minor);
+    } catch (const PatchDiagnostic& error) {
+        return make_error("patch_failed", "", minor, error.updated_paths(), &error);
     } catch (const PatchApplyPartialError& error) {
-        std::string message = exception_message(std::current_exception());
-        message += "\nPartial success. Updated the following files:\n";
-        for (const auto& path : error.updated_paths())
-            message += path + "\n";
         return make_error(
             error.limit_exceeded() ? "patch_limit_exceeded" : "patch_failed",
-            message,
+            "",
             minor,
             error.updated_paths()
         );
     } catch (const PatchLimitError& error) {
-        return make_error(
-            "patch_limit_exceeded",
-            exception_message(std::current_exception()),
-            minor
-        );
+        return make_error("patch_limit_exceeded", "", minor);
     } catch (const std::exception& error) {
-        return make_error("patch_failed", exception_message(std::current_exception()), minor);
+        log_message(LOG_DEBUG, "patch_apply", error.what());
+        return make_error("patch_failed", "", minor);
     }
 }

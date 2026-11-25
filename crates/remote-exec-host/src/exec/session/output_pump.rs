@@ -479,11 +479,13 @@ impl SessionOutput {
     }
 
     async fn fail_capture(&self, error: DomainError) {
-        let error = if error.operation.is_none() {
+        let mut error = if error.operation.is_none() {
             error.with_operation("exec_capture")
         } else {
             error
         };
+        tracing::error!(%error, operation = ?error.operation, "exec capture failed");
+        error.message.clear();
         self.request_stop();
         if let Err(stop_error) = self.stop_process().await {
             tracing::error!(error = %format!("{stop_error:#}"), "failed to stop process after capture failure");
@@ -630,9 +632,10 @@ impl SessionOutput {
         match self.append(text).await {
             Ok(()) => true,
             Err(error) => {
-                self.fail_capture(DomainError::internal(
-                    RpcErrorCode::FileWriteFailed,
-                    format!("failed to capture exec output: {error}"),
+                self.fail_capture(remote_exec_proto::system_error::with_io(
+                    DomainError::internal(RpcErrorCode::FileWriteFailed, error.to_string()),
+                    None,
+                    &error,
                 ))
                 .await;
                 false
@@ -870,9 +873,10 @@ async fn run_pump(
         }
         Err(error) => {
             output
-                .fail_capture(DomainError::internal(
-                    RpcErrorCode::FileWriteFailed,
-                    format!("failed to record exec capture completion: {error}"),
+                .fail_capture(remote_exec_proto::system_error::with_io(
+                    DomainError::internal(RpcErrorCode::FileWriteFailed, error.to_string()),
+                    None,
+                    &error,
                 ))
                 .await
         }
@@ -1153,7 +1157,8 @@ mod tests {
             panic!("reader failure was lost");
         };
         assert_eq!(failure.error.code, "file_read_failed");
-        assert!(failure.error.message.contains("device error 1234"));
+        assert_eq!(failure.error.operation.as_deref(), Some("exec_capture"));
+        assert!(failure.error.message.is_empty());
         assert_eq!(failure.process_exit, Some(super::ProcessExit::Code(17)));
     }
 
@@ -1192,7 +1197,7 @@ mod tests {
                     .capture_error()
                     .expect("missing worker result must fail");
                 assert_eq!(failure.code.as_str(), "internal_error");
-                assert!(failure.message.contains("required-reader panic"));
+                assert_eq!(failure.operation.as_deref(), Some("exec_capture"));
             }
         }
     }
@@ -1216,7 +1221,7 @@ mod tests {
             .capture_error()
             .expect("missing pump result must fail");
         assert_eq!(failure.code.as_str(), "internal_error");
-        assert!(failure.message.contains("cancelled"));
+        assert_eq!(failure.operation.as_deref(), Some("exec_capture"));
         assert!(output.exit_status().is_some());
         output.cleanup().await.unwrap();
     }
@@ -1290,7 +1295,7 @@ mod tests {
         output.join_capture().await;
         let error = output.capture_error().expect("failed final capture flush");
         assert_eq!(error.code.as_str(), "file_write_failed");
-        assert!(error.message.contains("completion"));
+        assert_eq!(error.operation.as_deref(), Some("exec_capture"));
         assert_eq!(output.state().exit_code(), None);
         output.cleanup().await.unwrap();
     }

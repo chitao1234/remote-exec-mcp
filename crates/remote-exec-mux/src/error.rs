@@ -14,6 +14,13 @@ pub enum MuxError {
     /// The peer sent an invalid or unexpected control message.
     #[error("mux protocol error: {0}")]
     Protocol(String),
+    /// A peer rejected the handshake or activation.
+    #[error("{operation} rejected: {error}")]
+    PeerRejected {
+        operation: &'static str,
+        #[source]
+        error: Box<DomainError>,
+    },
     /// Underlying I/O failed.
     #[error("mux I/O error: {0}")]
     Io(#[from] std::io::Error),

@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::text_file::{TextEncoding, TextFileError, TextWriter};
 use lines::{LineRange, LineSequence};
 
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::rpc::{PatchApplyRequest, PatchApplyResponse, RpcErrorCode};
 
 use crate::{
@@ -36,18 +37,20 @@ pub async fn apply_patch_local(
 ) -> Result<PatchApplyResponse, HostRpcError> {
     apply_patch_local_detailed(state, req)
         .await
-        .map_err(|failure| {
+        .map_err(|mut failure| {
+            failure.error.message.clear();
             if failure.updated_paths.is_empty() {
                 return failure.error;
             }
-            let mut error = failure
-                .error
-                .with_details(serde_json::json!({"updated_paths": failure.updated_paths}));
-            error
-                .message
-                .push_str("\nPartial success. Updated the following files:\n");
-            error.message.push_str(&failure.updated_paths.join("\n"));
-            error
+            let paths = failure
+                .updated_paths
+                .into_iter()
+                .map(ExtensionValue::string)
+                .collect::<Vec<_>>();
+            failure.error.with_extension(
+                "updated_paths",
+                ExtensionValue::array(&paths).expect("patch paths are valid strings"),
+            )
         })
 }
 
@@ -76,7 +79,10 @@ pub async fn apply_patch_local_detailed(
         "patch_apply received"
     );
     let parsed = parser::parse_patch(&req.patch)
-        .map_err(|err| logged_bad_request(RpcErrorCode::PatchFailed, err.to_string()))
+        .map_err(|err| {
+            logged_bad_request(RpcErrorCode::PatchFailed, err.to_string())
+                .with_extension("reason", ExtensionValue::string(err.reason()))
+        })
         .map_err(PatchApplyFailure::without_updates)?;
     let resolved_cwd = crate::exec::resolve_workdir_for_operation(&state, req.workdir.as_deref())
         .map_err(crate::exec::internal_error)
@@ -251,7 +257,8 @@ async fn update_file(
     let source_path = resolved_source_path.path().to_path_buf();
     let current = read_patch_text(state, &authority, &resolved_source_path).await?;
     let line_ending = detect_line_ending(&current.text);
-    let lines = engine::apply_sequence(&current.text, &hunks)?;
+    let lines =
+        engine::apply_sequence(&current.text, &hunks).map_err(|error| error.at_path(&path))?;
     current
         .encoding
         .validate_new_texts(hunks.iter().flat_map(|hunk| hunk.introduced.iter()))?;

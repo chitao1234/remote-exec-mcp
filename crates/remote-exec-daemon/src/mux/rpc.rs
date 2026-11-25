@@ -39,7 +39,7 @@ pub(crate) async fn handle_frame(
                 RpcErrorCode::BadRequest,
                 format!("unexpected request kind {}", kind.name()),
             );
-            let _ = guard.reject_ref(&mut stream, &error).await;
+            let _ = super::reply::send_error(&mut guard, &mut stream, &error).await;
             return;
         }
     };
@@ -102,7 +102,7 @@ pub(crate) async fn handle_frame(
                 RpcErrorCode::RequestTimeout,
                 format!("{operation:?} request exceeded {timeout:?}"),
             );
-            let _ = guard.reject_ref(&mut stream, &error).await;
+            let _ = super::reply::send_error(&mut guard, &mut stream, &error).await;
         }
     }
 }

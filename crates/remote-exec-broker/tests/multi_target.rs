@@ -132,9 +132,7 @@ async fn patch_and_image_calls_only_touch_the_selected_target() {
             )
             .await;
         assert!(
-            wrong_target.contains("No such file")
-                || wrong_target.contains("os error 2")
-                || wrong_target.contains("internal_error"),
+            wrong_target.contains("image_missing") && wrong_target.contains("builder-b.png"),
             "wrong target error: {wrong_target}"
         );
         cluster.shutdown().await;
@@ -169,9 +167,7 @@ async fn forward_ports_reports_daemon_listen_port_conflicts_cleanly() {
                 .await;
 
             assert!(
-                error.contains("Address already in use")
-                    || (error.contains(&occupied_addr.to_string())
-                        && error.contains("opening tcp listener on `builder-a`")),
+                error.contains("port_in_use") && error.contains(&occupied_addr.to_string()),
                 "expected clean bind failure, got: {error}"
             );
             cluster.shutdown().await;
@@ -1358,7 +1354,7 @@ async fn daemon_instance_change_publishes_lost_without_discarding_the_archive() 
                         )
                         .await;
                     assert!(result.is_error, "{}", result.text_output());
-                    if result.structured_content["error"]["code"] == "stdin_closed" {
+                    if result.structured_content["error"]["code"] == "exec_session_lost" {
                         assert!(result.text_output().contains("poll without input"));
                         true
                     } else {
@@ -2540,7 +2536,7 @@ async fn removed_exec_endpoint_after_restart_returns_lost_with_its_saved_output(
             }),
         ).await;
         assert!(rejected.is_error, "{}", rejected.text_output());
-        assert_eq!(rejected.structured_content["error"]["code"], "stdin_closed", "{}", rejected.text_output());
+        assert_eq!(rejected.structured_content["error"]["code"], "exec_session_lost", "{}", rejected.text_output());
         let lost = cluster
             .broker
             .call_tool(

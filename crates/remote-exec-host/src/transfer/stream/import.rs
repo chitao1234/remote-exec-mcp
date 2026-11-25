@@ -249,18 +249,14 @@ fn prepare_plan(
 ) -> Result<ImportPlan, TransferError> {
     check_cancel(stop)?;
     if request.roots.len() as u64 > context.limits.max_entries {
-        return Err(TransferError::limit_exceeded(
-            "root count exceeds transfer_limits.max_entries",
-        ));
+        return Err(TransferError::limit("max_entries"));
     }
     if request
         .roots
         .iter()
         .any(|root| root.name.len() as u64 > context.limits.max_path_bytes)
     {
-        return Err(TransferError::limit_exceeded(
-            "root name exceeds transfer_limits.max_path_bytes",
-        ));
+        return Err(TransferError::limit("max_path_bytes"));
     }
     if request.roots.is_empty() {
         return Err(TransferError::invalid_sequence(
@@ -774,23 +770,17 @@ impl Writer {
             ));
         }
         if entry.size > self.plan.limits.max_entry_bytes {
-            return Err(TransferError::limit_exceeded(
-                "transfer entry exceeds transfer_limits.max_entry_bytes",
-            ));
+            return Err(TransferError::limit("max_entry_bytes"));
         }
         self.entries_started = self
             .entries_started
             .checked_add(1)
             .ok_or_else(|| TransferError::limit_exceeded("entry count overflow"))?;
         if self.entries_started > self.plan.limits.max_entries {
-            return Err(TransferError::limit_exceeded(
-                "transfer exceeds transfer_limits.max_entries",
-            ));
+            return Err(TransferError::limit("max_entries"));
         }
         if entry.rel_path.len() as u64 > self.plan.limits.max_path_bytes {
-            return Err(TransferError::limit_exceeded(
-                "transfer path exceeds transfer_limits.max_path_bytes",
-            ));
+            return Err(TransferError::limit("max_path_bytes"));
         }
         let rel = safe_relative_path(&entry.rel_path)?;
         let root = self.plan.root_paths[index].clone();
@@ -929,9 +919,7 @@ impl Writer {
                     ));
                 }
                 if first && body_bytes as u64 > total_remaining {
-                    return Err(TransferError::limit_exceeded(
-                        "transfer exceeds transfer_limits.max_archive_bytes",
-                    ));
+                    return Err(TransferError::limit("max_archive_bytes"));
                 }
                 bytes
             }
@@ -959,9 +947,7 @@ impl Writer {
             ));
         }
         if data.len() as u64 > total_remaining {
-            return Err(TransferError::limit_exceeded(
-                "transfer exceeds transfer_limits.max_archive_bytes",
-            ));
+            return Err(TransferError::limit("max_archive_bytes"));
         }
         let mut remaining = data;
         while !remaining.is_empty() {

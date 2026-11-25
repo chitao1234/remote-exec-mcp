@@ -277,16 +277,14 @@ void MuxSession::fail_file_write(std::uint32_t stream_id, const remote_exec::wir
     const auto found = streams_.find(stream_id);
     if (found == streams_.end())
         return;
-    report_rpc_failure(
-        "file_write",
-        stream_id,
-        error,
-        found->second.file_write ? found->second.file_write->request.path : std::string()
-    );
+    auto contextual = error;
+    if (found->second.file_write)
+        attach_error_path(contextual, found->second.file_write->request.path);
+    report_rpc_failure("file_write", stream_id, contextual);
     cancel_file_write(stream_id);
     cancel_rpc_timer(stream_id);
     if (found->second.file_write && found->second.file_write->input.owner())
         found->second.file_write->input.owner()->clear();
-    send_wire_error(stream_id, error);
+    send_wire_error(stream_id, contextual);
     streams_.erase(stream_id);
 }

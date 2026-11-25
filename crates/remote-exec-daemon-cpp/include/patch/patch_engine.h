@@ -41,6 +41,24 @@ private:
     bool limit_exceeded_;
 };
 
+class PatchDiagnostic : public PatchApplyPartialError {
+public:
+    PatchDiagnostic(const char* reason, const char* message)
+        : PatchApplyPartialError(message, {}), reason(reason), hunk(0U) {}
+
+    PatchDiagnostic(
+        const PatchDiagnostic& failure,
+        const std::string& path,
+        const std::vector<std::string>& updated_paths
+    )
+        : PatchApplyPartialError(failure.what(), updated_paths), reason(failure.reason), path(path),
+          hunk(failure.hunk) {}
+
+    const char* reason;
+    std::string path;
+    std::size_t hunk;
+};
+
 // Options that change how patch targets are read and written.
 struct PatchApplyOptions {
     PatchApplyOptions() : allow_encoding_autodetect(false) {}

@@ -662,7 +662,15 @@ async fn tcp_forward_register_reports_bind_conflict() {
     assert_eq!(system.endpoint.as_deref(), Some(endpoint.as_str()));
     assert_eq!(system.kind, "address_in_use");
     assert!(system.os_code.is_some());
-    assert!(error.details.is_empty());
+    assert!(error.message.is_empty());
+    #[cfg(unix)]
+    assert_eq!(
+        error
+            .details
+            .get("native_error_domain")
+            .and_then(|value| value.as_str()),
+        Some("errno")
+    );
 }
 
 #[tokio::test]

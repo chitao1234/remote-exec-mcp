@@ -53,12 +53,12 @@ pub async fn read_welcome(stream: &mut MuxStream) -> Result<Welcome, MuxError> {
     }
 }
 
-pub(crate) fn remote_error(body: &[u8], operation: &str, minor: u16) -> MuxError {
+pub(crate) fn remote_error(body: &[u8], operation: &'static str, minor: u16) -> MuxError {
     match message_codec::decode::<msg::Error>(body, minor) {
-        Ok(error) => MuxError::Protocol(format!(
-            "{operation} failed: {} ({})",
-            error.message, error.code
-        )),
+        Ok(error) => MuxError::PeerRejected {
+            operation,
+            error: Box::new(crate::wire_to_domain(&error)),
+        },
         Err(error) => MuxError::Codec(error),
     }
 }

@@ -40,7 +40,7 @@ pub(super) async fn serve_read(
             }
         }
         Err(error) => {
-            let _ = guard.reject_ref(&mut stream, &error).await;
+            let _ = super::reply::send_error(&mut guard, &mut stream, &error).await;
         }
     }
 }

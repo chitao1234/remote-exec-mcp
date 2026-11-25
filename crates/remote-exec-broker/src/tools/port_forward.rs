@@ -220,9 +220,14 @@ async fn close_forwards(
 
 fn finish_forward_ports(
     action: ForwardPortsAction,
-    forwards: Vec<ForwardPortEntry>,
+    mut forwards: Vec<ForwardPortEntry>,
     structured: bool,
 ) -> anyhow::Result<ToolCallOutput> {
+    for entry in &mut forwards {
+        if let Some(error) = entry.error.take() {
+            entry.error = Some(crate::error_context::render(error));
+        }
+    }
     let result = ForwardPortsResult { action, forwards };
     ToolCallOutput::text_result(format_forward_ports_text(&result), result, structured)
 }

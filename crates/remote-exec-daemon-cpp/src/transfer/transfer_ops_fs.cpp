@@ -133,10 +133,19 @@ std::vector<DirectoryEntry> list_directory_entries(
             if (before_append)
                 before_append(name);
             if (limits != nullptr) {
-                if (count >= limits->max_entries || name.size() > limits->max_path_bytes)
+                if (count >= limits->max_entries)
                     throw TransferFailure(
                         TransferRpcCode::LimitExceeded,
-                        "transfer directory metadata exceeds local limits"
+                        "transfer directory metadata exceeds transfer_limits.max_entries",
+                        "limit_resource",
+                        "max_entries"
+                    );
+                if (name.size() > limits->max_path_bytes)
+                    throw TransferFailure(
+                        TransferRpcCode::LimitExceeded,
+                        "transfer directory name exceeds transfer_limits.max_path_bytes",
+                        "limit_resource",
+                        "max_path_bytes"
                     );
                 ++count;
             }

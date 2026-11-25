@@ -298,7 +298,9 @@ PreparedExport prepare_export(
     if (open.sources.size() > result.limits.max_entries)
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
-            "transfer roots exceed transfer_limits.max_entries"
+            "transfer roots exceed transfer_limits.max_entries",
+            "limit_resource",
+            "max_entries"
         );
     result.source_endpoint_id = source_endpoint_id;
     result.symlink_mode = static_cast<TransferSymlinkMode>(open.symlink_mode);
@@ -500,7 +502,9 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
             if (has_identity && ancestor_inodes_.count(key) != 0U) {
                 throw TransferFailure(
                     TransferRpcCode::SourceUnsupported,
-                    "transfer source contains a symlink cycle at `" + path + "`"
+                    "transfer source contains a symlink cycle at `" + path + "`",
+                    "reason",
+                    "symlink_cycle"
                 );
             }
             check_stop(export_request_.stop);
@@ -514,7 +518,9 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
                         throw TransferFailure(
                             TransferRpcCode::LimitExceeded,
                             "transfer pending directory metadata exceeds "
-                            "transfer_limits.max_entries"
+                            "transfer_limits.max_entries",
+                            "limit_resource",
+                            "max_entries"
                         );
                     }
                     ++pending_entries_;
@@ -542,7 +548,9 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
         if (metadata.size > max_entry_bytes_) {
             throw TransferFailure(
                 TransferRpcCode::LimitExceeded,
-                "transfer entry exceeds transfer_limits.max_entry_bytes"
+                "transfer entry exceeds transfer_limits.max_entry_bytes",
+                "limit_resource",
+                "max_entry_bytes"
             );
         }
         check_stop(export_request_.stop);
@@ -568,7 +576,9 @@ void ExportStream::start_entry(const std::string& relative) {
     if (entries_ >= export_request_.limits.max_entries) {
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
-            "transfer exceeds transfer_limits.max_entries"
+            "transfer exceeds transfer_limits.max_entries",
+            "limit_resource",
+            "max_entries"
         );
     }
     ++entries_;
@@ -604,7 +614,9 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                 if (bytes_ > max_bytes_ || received > max_bytes_ - bytes_) {
                     throw TransferFailure(
                         TransferRpcCode::LimitExceeded,
-                        "transfer exceeds transfer_limits.max_archive_bytes"
+                        "transfer exceeds transfer_limits.max_archive_bytes",
+                        "limit_resource",
+                        "max_archive_bytes"
                     );
                 }
                 bytes_ += static_cast<std::uint64_t>(received);
@@ -667,7 +679,9 @@ PreparedImport prepare_import(
     if (open.roots.size() > config.transfer_limits.max_entries)
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
-            "transfer roots exceed transfer_limits.max_entries"
+            "transfer roots exceed transfer_limits.max_entries",
+            "limit_resource",
+            "max_entries"
         );
     for (const auto& root : open.roots)
         transfer_path_limit(config.transfer_limits, root.name);
@@ -956,12 +970,16 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     if (accepted_entries_ >= plan_.limits.max_entries)
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
-            "transfer exceeds transfer_limits.max_entries"
+            "transfer exceeds transfer_limits.max_entries",
+            "limit_resource",
+            "max_entries"
         );
     if (entry.size > plan_.limits.max_entry_bytes) {
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
-            "transfer entry exceeds transfer_limits.max_entry_bytes"
+            "transfer entry exceeds transfer_limits.max_entry_bytes",
+            "limit_resource",
+            "max_entry_bytes"
         );
     }
     if (transfer_filesystem::is_absolute_path(entry.rel_path)) {
@@ -1112,7 +1130,9 @@ void ImportWriter::validate_data_length(std::uint64_t length) const {
     if (bytes_ > plan_.limits.max_archive_bytes || length > plan_.limits.max_archive_bytes - bytes_)
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
-            "transfer archive byte limit exceeded"
+            "transfer archive byte limit exceeded",
+            "limit_resource",
+            "max_archive_bytes"
         );
 }
 void ImportWriter::data(const OwnedBytes& bytes) {
@@ -1137,7 +1157,9 @@ void ImportWriter::data(ByteView bytes) {
         || bytes.size > plan_.limits.max_archive_bytes - bytes_) {
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
-            "transfer exceeds transfer_limits.max_archive_bytes"
+            "transfer exceeds transfer_limits.max_archive_bytes",
+            "limit_resource",
+            "max_archive_bytes"
         );
     }
     std::size_t offset = 0U;

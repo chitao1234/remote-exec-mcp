@@ -70,8 +70,8 @@ async fn invalid_import_plans_leave_the_destination_untouched() {
     let existing = temp.path().join("existing");
     std::fs::write(&existing, b"keep").unwrap();
     for (case, code, message) in [
-        ("root count", "transfer_limit_exceeded", "root count"),
-        ("name bytes", "transfer_limit_exceeded", "root name"),
+        ("root count", "transfer_limit_exceeded", "max_entries"),
+        ("name bytes", "transfer_limit_exceeded", "max_path_bytes"),
         ("no roots", "bad_request", "no source roots"),
         ("unexpanded", "bad_request", "must be expanded"),
         (
@@ -1269,7 +1269,7 @@ async fn export_checks_root_count_and_each_byte_budget() {
         })
         .collect();
     for (roots, entry, archive, expected_bytes, exceeded) in [
-        (1, 2, 4, 0, Some("source root count")),
+        (1, 2, 4, 0, Some("max_entries")),
         (2, 1, 4, 0, Some("max_entry_bytes")),
         (2, 2, 3, 2, Some("max_archive_bytes")),
         (2, 2, 4, 4, None),
@@ -1290,7 +1290,11 @@ async fn export_checks_root_count_and_each_byte_budget() {
                 panic!("too many roots were prepared");
             };
             assert_eq!(error.code(), RpcErrorCode::TransferLimitExceeded);
-            assert!(error.to_string().contains(exceeded.unwrap()));
+            let error: remote_exec_proto::error::Error = error.into();
+            assert_eq!(
+                error.details.get("limit_resource").and_then(|v| v.as_str()),
+                exceeded
+            );
             continue;
         }
         let prepared = prepared.unwrap();
@@ -1317,7 +1321,11 @@ async fn export_checks_root_count_and_each_byte_budget() {
                 }
                 Err(error) => {
                     assert_eq!(error.code(), RpcErrorCode::TransferLimitExceeded);
-                    assert!(error.to_string().contains(exceeded.unwrap()), "{error}");
+                    let error: remote_exec_proto::error::Error = error.into();
+                    assert_eq!(
+                        error.details.get("limit_resource").and_then(|v| v.as_str()),
+                        exceeded
+                    );
                     break;
                 }
                 Ok(_) => {}

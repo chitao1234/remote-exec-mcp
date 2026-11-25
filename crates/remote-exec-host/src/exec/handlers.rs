@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWarning, RpcErrorCode};
 use remote_exec_proto::wire_contract::ExecStopped;
 use tokio_util::sync::CancellationToken;
@@ -14,10 +15,17 @@ use super::{
 };
 
 const EXEC_WRITE_SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const NON_PTY_INPUT: &str = "Input did not match an interrupt command for this non-PTY session. \
-    Send exactly Ctrl+C, Ctrl-C, ^C, or U+0003.";
-const CONTROL_CLOSED: &str =
-    "The exec session is stopping or has exited and no longer accepts input.";
+
+fn input_control_rejection(output: &session::SessionOutput) -> Option<HostRpcError> {
+    let code = if output.exit_status().is_some() {
+        RpcErrorCode::ExecSessionExited
+    } else if output.control_is_closed() {
+        RpcErrorCode::ExecSessionClosing
+    } else {
+        return None;
+    };
+    Some(HostRpcError::new(code, ""))
+}
 
 pub async fn exec_start_local(
     state: Arc<AppState>,
@@ -107,13 +115,14 @@ fn input_write_error(error: std::io::Error, queued: bool) -> HostRpcError {
         | std::io::ErrorKind::ConnectionReset => RpcErrorCode::StdinClosed,
         _ => RpcErrorCode::Internal,
     };
-    let message = format!("writing exec stdin failed: {:#}", anyhow::Error::new(error));
     if code == RpcErrorCode::Internal {
-        tracing::error!(%message, "native stdin write failed");
-        HostRpcError::internal(code, message).with_operation("exec_write")
-    } else {
-        logged_bad_request(code, message).with_operation("exec_write")
+        tracing::error!(%error, "native stdin write failed");
     }
+    remote_exec_proto::system_error::with_io(
+        HostRpcError::new(code, "").with_operation("exec_write"),
+        None,
+        &error,
+    )
 }
 
 impl ExecInput {
@@ -128,8 +137,10 @@ impl ExecInput {
         if self.request.is_cancelled() {
             return logged_bad_request(RpcErrorCode::RequestTimeout, "session input was cancelled");
         }
-        if (queued || self.pending_input()) && self.output.control_is_closed() {
-            return logged_bad_request(RpcErrorCode::StdinClosed, CONTROL_CLOSED);
+        if queued || self.pending_input() {
+            if let Some(error) = input_control_rejection(&self.output) {
+                return error;
+            }
         }
         logged_bad_request(
             if queued {
@@ -167,7 +178,8 @@ impl ExecInput {
             return Err(logged_bad_request(
                 RpcErrorCode::BadRequest,
                 "stdin exceeds its declared input length",
-            ));
+            )
+            .with_extension("reason", ExtensionValue::string("stdin_length")));
         }
         if let Some(interrupt) = &mut self.interrupt {
             let offset = self.received as usize;
@@ -191,7 +203,8 @@ impl ExecInput {
                 return Err(logged_bad_request(
                     RpcErrorCode::BadRequest,
                     "stdin is not valid UTF-8",
-                ));
+                )
+                .with_extension("reason", ExtensionValue::string("stdin_utf8")));
             }
         };
         self.carry.extend_from_slice(&bytes[valid..]);
@@ -261,11 +274,17 @@ impl ExecInput {
 
     pub async fn finish(self) -> Result<ExecControlResponse, HostRpcError> {
         if self.received != self.expected || !self.carry.is_empty() {
+            let reason = if self.received != self.expected {
+                "stdin_length"
+            } else {
+                "stdin_utf8"
+            };
             self.abort().await;
             return Err(logged_bad_request(
                 RpcErrorCode::BadRequest,
                 "stdin input is truncated or ends in incomplete UTF-8",
-            ));
+            )
+            .with_extension("reason", ExtensionValue::string(reason)));
         }
         if let Err(error) = check_execution(&self.owner, &self.connection) {
             self.abort().await;
@@ -299,13 +318,16 @@ impl ExecInput {
             return Err(error);
         }
         if let Some(interrupt) = self.interrupt {
+            if let Some(error) = input_control_rejection(&self.output) {
+                return Err(error);
+            }
             let bytes = &interrupt[..self.received as usize];
             if bytes != b"\x03"
                 && !bytes.eq_ignore_ascii_case(b"^C")
                 && !bytes.eq_ignore_ascii_case(b"Ctrl+C")
                 && !bytes.eq_ignore_ascii_case(b"Ctrl-C")
             {
-                return Err(logged_bad_request(RpcErrorCode::StdinClosed, NON_PTY_INPUT));
+                return Err(HostRpcError::new(RpcErrorCode::InvalidNonPtyInput, ""));
             }
             self.output.interrupt_process();
         }
@@ -361,6 +383,9 @@ pub async fn prepare_exec_input(
         state.touch_exec_session(id).await;
         return Ok(input);
     }
+    if let Some(error) = input_control_rejection(&input.output) {
+        return Err(error);
+    }
     if !input.output.has_pty() {
         if metadata.pty_size.is_none() && matches!(metadata.content_bytes, 1 | 2 | 6) {
             input.interrupt = Some([0; b"Ctrl+C".len()]);
@@ -368,7 +393,7 @@ pub async fn prepare_exec_input(
             return Ok(input);
         }
         return Err(if metadata.content_bytes > 0 {
-            logged_bad_request(RpcErrorCode::StdinClosed, NON_PTY_INPUT)
+            HostRpcError::new(RpcErrorCode::InvalidNonPtyInput, "")
         } else {
             logged_bad_request(
                 RpcErrorCode::TtyUnsupported,
@@ -499,11 +524,8 @@ async fn prepare_exec_write_session(
         .ok_or_else(|| {
             logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
         })?;
-    if output.control_is_closed() {
-        return Err(logged_bad_request(
-            RpcErrorCode::StdinClosed,
-            CONTROL_CLOSED,
-        ));
+    if let Some(error) = input_control_rejection(&output) {
+        return Err(error);
     }
 
     if let Some(size) = req.pty_size {

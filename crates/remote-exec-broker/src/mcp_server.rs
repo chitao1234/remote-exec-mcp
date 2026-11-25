@@ -107,7 +107,7 @@ impl ToolCallOutput {
 
 pub fn tool_error(error: Error) -> CallToolResult {
     let context = crate::request_context::current();
-    let mut error = error;
+    let mut error = crate::error_context::render(error);
     if let Some(context) = &context {
         error.operation = Some(context.tool().to_string());
         if error.target.is_none() {
@@ -666,14 +666,7 @@ mod tests {
             .context("writing terminal input")
             .context("write_stdin failed");
         let projected = super::extract_error(&wrapped);
-        let message = projected.message.clone();
-        assert_eq!(
-            message,
-            "write_stdin failed: writing terminal input: native leaf cause"
-        );
-        let mut expected = original.clone();
-        expected.message = message;
-        assert_eq!(projected, expected);
+        assert_eq!(projected, original);
         assert_eq!(
             super::extract_error(&anyhow::Error::new(original.clone())),
             original

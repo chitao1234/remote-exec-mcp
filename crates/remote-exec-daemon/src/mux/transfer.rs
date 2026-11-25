@@ -17,6 +17,7 @@ use remote_exec_host::transfer::stream::{
 use remote_exec_mux::{FrameWrite, MuxStream, StreamAbortGuard, read_frame, write_message};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::id_tlv::value::CodecError;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
@@ -73,6 +74,7 @@ pub(crate) async fn serve_export(
                     reject_invalid(
                         &mut guard,
                         &mut stream,
+                        "invalid_transfer_accept",
                         &format!("invalid transfer accept: {error}"),
                     )
                     .await;
@@ -85,6 +87,7 @@ pub(crate) async fn serve_export(
                 reject_invalid(
                     &mut guard,
                     &mut stream,
+                    "invalid_transfer_error",
                     &format!("invalid transfer error: {error}"),
                 )
                 .await;
@@ -97,6 +100,7 @@ pub(crate) async fn serve_export(
             reject_invalid(
                 &mut guard,
                 &mut stream,
+                "expected_transfer_accept",
                 &format!("expected transfer accept, received {}", kind.name()),
             )
             .await;
@@ -183,13 +187,17 @@ async fn send_export_events(
                         {
                             return;
                         }
-                        let reason = match frame {
-                            Ok((kind, _)) => {
-                                format!("unexpected transfer export frame {}", kind.name())
-                            }
-                            Err(error) => format!("invalid transfer export input: {error}"),
+                        let (reason, message) = match frame {
+                            Ok((kind, _)) => (
+                                "unexpected_transfer_export_frame",
+                                format!("unexpected transfer export frame {}", kind.name()),
+                            ),
+                            Err(error) => (
+                                "invalid_transfer_export_input",
+                                format!("invalid transfer export input: {error}"),
+                            ),
                         };
-                        reject_invalid(&mut guard, &mut stream, &reason).await;
+                        reject_invalid(&mut guard, &mut stream, reason, &message).await;
                         return;
                     }
                 }
@@ -415,14 +423,20 @@ async fn reject_transfer(
     stream: &mut MuxStream,
     error: impl Into<DomainError>,
 ) {
-    let _ = guard.reject_ref(stream, &error.into()).await;
+    let _ = super::reply::send_error(guard, stream, &error.into()).await;
 }
 
-async fn reject_invalid(guard: &mut StreamAbortGuard, stream: &mut MuxStream, message: &str) {
+async fn reject_invalid(
+    guard: &mut StreamAbortGuard,
+    stream: &mut MuxStream,
+    reason: &str,
+    message: &str,
+) {
     reject_transfer(
         guard,
         stream,
-        DomainError::new(RpcErrorCode::BadRequest, message),
+        DomainError::new(RpcErrorCode::BadRequest, message)
+            .with_extension("reason", ExtensionValue::string(reason)),
     )
     .await;
 }
@@ -487,7 +501,7 @@ mod export_terminal_tests {
         let error = message_codec::decode::<msg::Error>(&body, peer.protocol_minor()).unwrap();
         let error = remote_exec_mux::wire_to_domain(&error);
         assert_eq!(error.code.as_str(), RpcErrorCode::Internal.wire_value());
-        assert_eq!(error.message, "transfer export stream ended unexpectedly");
+        assert!(error.message.is_empty());
         assert!(matches!(
             read_frame(&mut peer).await,
             Err(remote_exec_mux::FrameError::Eof)

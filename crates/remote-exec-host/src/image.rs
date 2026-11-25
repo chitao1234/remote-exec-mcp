@@ -4,6 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::rpc::{ImageReadRequest, ImageReadResponse};
 
 use crate::AppState;
@@ -41,10 +42,10 @@ pub async fn read_image_local(
         .await
         .map_err(|err| metadata_error(path, err))?;
     if !metadata.is_file() {
-        return Err(ImageError::not_file(format!(
-            "image path `{}` is not a file",
-            path.display()
-        )));
+        return Err(
+            ImageError::not_file(format!("image path `{}` is not a file", path.display()))
+                .with_fact("path", ExtensionValue::string(path.to_string_lossy())),
+        );
     }
 
     check_bytes(path, metadata.len(), MAX_IMAGE_BYTES)?;
@@ -107,6 +108,7 @@ fn process_error(path: &Path, err: impl Display) -> ImageError {
         "unable to process image at `{}`: {err}",
         path.display()
     ))
+    .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 fn decode_error(path: &Path, err: image::ImageError) -> ImageError {
@@ -120,7 +122,7 @@ fn decode_error(path: &Path, err: image::ImageError) -> ImageError {
 }
 
 fn metadata_error(path: &Path, err: std::io::Error) -> ImageError {
-    if err.kind() == ErrorKind::NotFound {
+    let error = if err.kind() == ErrorKind::NotFound {
         ImageError::missing(format!(
             "unable to locate image at `{}`: {err}",
             path.display()
@@ -130,7 +132,10 @@ fn metadata_error(path: &Path, err: std::io::Error) -> ImageError {
             "unable to access image at `{}`: {err}",
             path.display()
         ))
-    }
+    };
+    error
+        .with_io(err)
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 fn read_error(path: &Path, err: std::io::Error) -> ImageError {
@@ -138,6 +143,8 @@ fn read_error(path: &Path, err: std::io::Error) -> ImageError {
         "unable to read image at `{}`: {err}",
         path.display()
     ))
+    .with_io(err)
+    .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
 }
 
 fn check_bytes(path: &Path, bytes: u64, limit: u64) -> Result<(), ImageError> {
@@ -145,7 +152,10 @@ fn check_bytes(path: &Path, bytes: u64, limit: u64) -> Result<(), ImageError> {
         return Err(ImageError::limit_exceeded(format!(
             "image `{}` exceeds its {limit}-byte image limit",
             path.display()
-        )));
+        ))
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+        .with_fact("actual_bytes", ExtensionValue::uint(bytes))
+        .with_fact("limit_bytes", ExtensionValue::uint(limit)));
     }
     Ok(())
 }
@@ -186,7 +196,10 @@ fn encode_processed_image(path: &Path, image: &DynamicImage) -> Result<Vec<u8>, 
         return Err(ImageError::limit_exceeded(format!(
             "encoded image `{}` exceeds {MAX_IMAGE_BYTES} bytes",
             path.display()
-        )));
+        ))
+        .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
+        .with_fact("phase", ExtensionValue::string("encode"))
+        .with_fact("limit_bytes", ExtensionValue::uint(MAX_IMAGE_BYTES)));
     }
     result.map_err(|err| {
         ImageError::internal(format!(

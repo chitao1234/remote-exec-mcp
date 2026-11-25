@@ -488,6 +488,7 @@ impl BrokerState {
         &self,
         session_id: &str,
         requested_target: Option<&str>,
+        wants_control: bool,
     ) -> anyhow::Result<SessionRecord> {
         let record = self.sessions.get(session_id).await.ok_or_else(|| {
             Error::new(
@@ -512,6 +513,9 @@ impl BrokerState {
             );
         }
         if record.intent.is_some() {
+            if wants_control {
+                return Err(Error::new(RpcErrorCode::ExecSessionClosing, "").into());
+            }
             return Err(Error::new(
                 RpcErrorCode::UnknownSession,
                 format!("session `{session_id}` is being retired"),
@@ -1132,18 +1136,10 @@ impl BrokerState {
             .into());
         };
         if record.intent.is_some() {
-            return Err(Error::new(
-                RpcErrorCode::UnknownSession,
-                format!("session `{public_session_id}` is being retired"),
-            )
-            .into());
+            return Err(Error::new(RpcErrorCode::ExecSessionClosing, "").into());
         }
         let Some(target_name) = self.resolve_session_target(&record).await? else {
-            return Err(Error::new(
-                RpcErrorCode::StdinClosed,
-                "execution daemon restarted; poll without input to read the lost session outcome",
-            )
-            .into());
+            return Err(Error::new(RpcErrorCode::ExecSessionLost, "").into());
         };
         record.target = target_name.clone();
         crate::request_context::set_current_target(target_name.as_str());

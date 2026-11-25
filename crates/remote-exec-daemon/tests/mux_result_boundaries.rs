@@ -132,7 +132,12 @@ async fn malformed_file_text_after_streamed_data_returns_a_typed_error() {
     assert!(format!("1: {prefix}").as_bytes().starts_with(&bytes));
     assert_eq!(error.code, "file_decode_failed");
     assert_eq!(error.operation.as_deref(), Some("file_read"));
-    assert!(error.message.contains(path));
+    assert!(
+        error.details.to_json()["path"]
+            .as_str()
+            .unwrap()
+            .ends_with(path)
+    );
 
     request.limit = 1;
     let mut retry = mux

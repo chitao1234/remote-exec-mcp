@@ -27,17 +27,21 @@
 
 namespace {
 
-std::string system_error_detail() {
+std::string system_error_detail(int code) {
     // These operations use CRT stdio/path wrappers, which report errno on
     // Windows too. GetLastError here can describe an unrelated old API call.
-    const int code = errno;
     return code ? errno_error::message_from_errno(code) + " (errno " + std::to_string(code) + ")"
                 : "I/O failure without an errno value";
 }
 
 [[noreturn]] void file_io_failed(FileRpcCode code, const char* operation, const std::string& path) {
-    const auto cause = system_error_detail();
-    throw FileFailure(code, std::string(operation) + " file `" + path + "`: " + cause);
+    const int native_code = errno;
+    throw FileFailure(
+        code,
+        std::string(operation) + " file `" + path + "`: " + system_error_detail(native_code),
+        path,
+        native_code
+    );
 }
 
 void enforce_max_bytes(const std::string& path, std::uint64_t length, std::uint64_t max_bytes);
@@ -49,10 +53,7 @@ std::string read_file_bytes(
 ) {
     ScopedFile input = authority.open_read(path);
     if (!input.valid()) {
-        throw FileFailure(
-            FileRpcCode::ReadFailed,
-            "unable to read file `" + path + "`: " + system_error_detail()
-        );
+        file_io_failed(FileRpcCode::ReadFailed, "open for read", path);
     }
 
     std::string bytes;
@@ -70,10 +71,7 @@ std::string read_file_bytes(
         }
         if (received < wanted) {
             if (std::ferror(input.get()) != 0) {
-                throw FileFailure(
-                    FileRpcCode::ReadFailed,
-                    "unable to read file `" + path + "`: " + system_error_detail()
-                );
+                file_io_failed(FileRpcCode::ReadFailed, "read", path);
             }
             break;
         }
@@ -168,16 +166,10 @@ void write_encoded_pieces(
 ) {
     ScopedFile output = authority.open_write(path, create_parent);
     if (!output.valid())
-        throw FileFailure(
-            FileRpcCode::WriteFailed,
-            "unable to write file `" + path + "`: " + system_error_detail()
-        );
+        file_io_failed(FileRpcCode::WriteFailed, "open for write", path);
     const auto sink = [&](const char* data, std::size_t size) {
         if (size && !stdio_retry::fwrite_all(output.get(), data, size))
-            throw FileFailure(
-                FileRpcCode::WriteFailed,
-                "unable to write file `" + path + "`: " + system_error_detail()
-            );
+            file_io_failed(FileRpcCode::WriteFailed, "write", path);
     };
     try {
         sink(encoding.bom.data(), encoding.bom.size());
@@ -311,12 +303,7 @@ struct FileReadStream::Impl {
             input_at = input_size;
         }
     }
-    void read_failed() const {
-        throw FileFailure(
-            FileRpcCode::ReadFailed,
-            "unable to read file `" + path + "`: " + system_error_detail()
-        );
-    }
+    void read_failed() const { file_io_failed(FileRpcCode::ReadFailed, "open for read", path); }
     void decode_failed(const std::string& cause = "invalid or incomplete Unicode") const {
         throw FileFailure(
             FileRpcCode::DecodeFailed,
@@ -490,7 +477,13 @@ FileReadStream::FileReadStream(std::unique_ptr<Impl> impl) : impl_(std::move(imp
 FileReadStream::~FileReadStream() {
 }
 bool FileReadStream::next(std::string* chunk) {
-    return impl_->next(chunk);
+    try {
+        return impl_->next(chunk);
+    } catch (FileFailure& error) {
+        if (error.path.empty())
+            error.path = impl_->path;
+        throw;
+    }
 }
 const FileReadSummary& FileReadStream::completion() const {
     return impl_->summary;
@@ -570,10 +563,7 @@ struct FileWriteStream::Impl {
     void sink(const char* data, std::size_t size) {
         enforce_max_bytes(path, encoded + size, max_bytes);
         if (size && !stdio_retry::fwrite_all(file.get(), data, size))
-            throw FileFailure(
-                FileRpcCode::WriteFailed,
-                "unable to write file `" + path + "`: " + system_error_detail()
-            );
+            file_io_failed(FileRpcCode::WriteFailed, "write", path);
         encoded += size;
     }
     void write(const char* data, std::size_t size) {
@@ -689,18 +679,12 @@ std::unique_ptr<FileWriteStream> open_file_write(
         // survives opening/truncating the output on Windows or POSIX.
         ScopedFile old = authority.open_read(path);
         if (!old.valid())
-            throw FileFailure(
-                FileRpcCode::ReadFailed,
-                "unable to read file `" + path + "`: " + system_error_detail()
-            );
+            file_io_failed(FileRpcCode::ReadFailed, "open for read", path);
         encoding = probe_encoding(old.get(), settings, path, max_bytes);
     }
     auto file = authority.open_write(path, true);
     if (!file.valid())
-        throw FileFailure(
-            FileRpcCode::WriteFailed,
-            "unable to write file `" + path + "`: " + system_error_detail()
-        );
+        file_io_failed(FileRpcCode::WriteFailed, "open for write", path);
     auto impl = std::unique_ptr<FileWriteStream::Impl>(new FileWriteStream::Impl(
         std::move(file),
         path,

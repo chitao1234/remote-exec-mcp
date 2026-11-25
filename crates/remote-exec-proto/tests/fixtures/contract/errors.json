@@ -151,6 +151,30 @@
       "wire": "stdin_closed"
     },
     {
+      "kind": "invalid_input",
+      "retryable": false,
+      "variant": "InvalidNonPtyInput",
+      "wire": "invalid_non_pty_input"
+    },
+    {
+      "kind": "conflict",
+      "retryable": false,
+      "variant": "ExecSessionExited",
+      "wire": "exec_session_exited"
+    },
+    {
+      "kind": "conflict",
+      "retryable": false,
+      "variant": "ExecSessionClosing",
+      "wire": "exec_session_closing"
+    },
+    {
+      "kind": "conflict",
+      "retryable": false,
+      "variant": "ExecSessionLost",
+      "wire": "exec_session_lost"
+    },
+    {
       "kind": "timeout",
       "retryable": true,
       "variant": "StdinWriteTimeout",

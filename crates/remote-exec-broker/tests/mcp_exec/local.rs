@@ -100,7 +100,10 @@ async fn write_stdin_interrupts_a_local_pipe_session() {
                 serde_json::json!({"session_id":id, "chars":chars}),
             )
             .await;
-        assert_eq!(error.structured_content["error"]["code"], "stdin_closed");
+        assert_eq!(
+            error.structured_content["error"]["code"],
+            "invalid_non_pty_input"
+        );
         assert!(
             error
                 .text_output()
@@ -580,7 +583,7 @@ async fn control_error_after_exit_keeps_unfetched_terminal_output() {
         .await;
     assert_eq!(
         error.structured_content["error"]["code"],
-        "stdin_closed",
+        "exec_session_exited",
         "{}",
         error.text_output()
     );

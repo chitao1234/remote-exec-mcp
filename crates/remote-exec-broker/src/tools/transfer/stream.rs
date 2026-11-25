@@ -10,6 +10,7 @@ use remote_exec_mux::{FrameError, FrameRead, FrameWrite};
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::generated::messages::TlvMessage;
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::public::{TransferDestinationMode, TransferEndpoint};
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::transfer::{TransferCompression, TransferSourceType};
@@ -220,7 +221,7 @@ async fn relay<
             // Dropping the source resets it; no producer continues after abort.
             source.take();
             if !abort_queued && !destination.frame_pending() {
-                let wire = remote_exec_mux::domain_to_wire(error);
+                let wire = error.to_wire_facts();
                 if let Err(cleanup_error) =
                     queue_tlv::<msg::Error, _>(&mut destination, &wire, destination_minor)
                 {
@@ -247,8 +248,16 @@ async fn relay<
         };
         match event {
             Event::Destination(Ok((MessageKind::Error, body))) => {
-                return Err(decode_wire_error(&body, destination_minor)
-                    .unwrap_or_else(|error| unconfirmed(error, None)));
+                let mut result = decode_wire_error(&body, destination_minor)
+                    .unwrap_or_else(|error| unconfirmed(error, None));
+                if abort_queued && result.message.is_empty() {
+                    if let Some(cause) = failure.filter(|cause| {
+                        cause.code == result.code && cause.details == result.details
+                    }) {
+                        result.message = cause.message;
+                    }
+                }
+                return Err(result);
             }
             Event::Destination(Ok((MessageKind::TransferComplete, body))) => {
                 let mut complete: TransferComplete =
@@ -334,9 +343,11 @@ async fn relay<
                                 .map(message_codec::EncodedMessage::into_parts)
                                 .map_err(|error| invalid_input(error.to_string()))
                             }
-                            Err(error) => {
-                                Err(invalid_input(format!("invalid source completion: {error}")))
-                            }
+                            Err(error) => Err(invalid_transfer_frame(
+                                "invalid_source_completion",
+                                kind,
+                                error,
+                            )),
                         }
                     }
                     MessageKind::Error => {
@@ -371,13 +382,25 @@ fn transcode<M: TlvMessage>(
     source_minor: u16,
     destination_minor: u16,
 ) -> Result<(MessageKind, Vec<u8>), DomainError> {
-    let value = message_codec::decode::<M>(body, source_minor)
-        .map_err(|error| invalid_input(format!("invalid transfer source message: {error}")))?;
+    let value = message_codec::decode::<M>(body, source_minor).map_err(|error| {
+        invalid_transfer_frame("invalid_transfer_source_message", M::KIND, error)
+    })?;
     message_codec::encode::<M>(&value, destination_minor)
         .map(message_codec::EncodedMessage::into_parts)
         .map_err(|error| {
             invalid_input(format!("unsupported transfer destination message: {error}"))
         })
+}
+
+fn invalid_transfer_frame(
+    reason: &str,
+    kind: MessageKind,
+    error: remote_exec_proto::id_tlv::value::CodecError,
+) -> DomainError {
+    tracing::debug!(frame = kind.name(), %error, "invalid transfer source frame");
+    DomainError::new(RpcErrorCode::BadRequest, "")
+        .with_extension("reason", ExtensionValue::string(reason))
+        .with_extension("frame", ExtensionValue::string(kind.name()))
 }
 
 fn queue_tlv<M: TlvMessage, W: FrameWrite>(

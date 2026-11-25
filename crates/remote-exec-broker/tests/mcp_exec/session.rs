@@ -24,7 +24,7 @@ async fn restored_stdin_is_never_dispatched_to_a_replacement_daemon() {
     ).await;
     assert_eq!(
         result.structured_content["error"]["code"],
-        "stdin_closed",
+        "exec_session_lost",
         "{}",
         result.text_output()
     );
@@ -358,7 +358,7 @@ async fn write_stdin_keeps_session_after_retryable_daemon_error() {
         &first,
         "write_stdin",
         Some(DEFAULT_TEST_TARGET),
-        "request_timeout (timeout): write_stdin failed: temporary failure",
+        "request_timeout (timeout): temporary failure",
     );
     assert!(first.contains("request_timeout"));
 

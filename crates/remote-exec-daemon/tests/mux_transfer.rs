@@ -441,7 +441,7 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
             remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         assert_eq!(error.code, cause.code.as_str());
         assert_eq!(error.kind, cause.kind.as_str());
-        assert_eq!(error.message, cause.message);
+        assert!(error.message.is_empty());
         assert_eq!(error.retryable, cause.retryable);
         assert_eq!(error.details.to_json()["origin"], "source");
         assert_eq!(error.details.to_json()["retry_context"], 7);
@@ -525,30 +525,30 @@ async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
         compression,
     };
     let invalid_plan = remote_exec_proto::id_tlv::value::encode(&invalid_plan, 0).unwrap();
-    for (kind, body, code, message) in [
+    for (kind, body, code, reason) in [
         (
             MessageKind::RawData,
             b"x".as_slice(),
             "bad_request",
-            "expected transfer accept",
+            "expected_transfer_accept",
         ),
         (
             MessageKind::TransferAccept,
             b"".as_slice(),
             "bad_request",
-            "invalid transfer accept",
+            "invalid_transfer_accept",
         ),
         (
             MessageKind::Error,
             b"".as_slice(),
             "bad_request",
-            "invalid transfer error",
+            "invalid_transfer_error",
         ),
         (
             MessageKind::TransferAccept,
             invalid_plan.as_slice(),
             "internal_error",
-            "root plan does not match",
+            "transfer_root_plan_mismatch",
         ),
     ] {
         let (mut export, _) = open_export(&mux, sources.clone(), compression).await;
@@ -561,7 +561,11 @@ async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
         let error: remote_exec_proto::wire_contract::Error =
             remote_exec_test_support::wire_fixture::decode(&body).unwrap();
         assert_eq!(error.code, code);
-        assert!(error.message.contains(message), "{error:?}");
+        assert!(error.message.is_empty(), "{error:?}");
+        assert_eq!(
+            error.details.get("reason").and_then(|v| v.as_str()),
+            Some(reason)
+        );
     }
 
     let (mut refused, _) = open_export(&mux, sources.clone(), compression).await;
@@ -662,10 +666,7 @@ async fn export_rejects_an_unexpected_frame_after_data_and_keeps_the_link_usable
         };
         let error = remote_exec_mux::wire_to_domain(&error);
         assert_eq!(error.code.as_str(), "bad_request");
-        assert!(
-            error.message.contains("unexpected transfer export frame"),
-            "{error}"
-        );
+        assert!(error.message.is_empty());
         let target = fixture.workdir.join("retry");
         let summary = run_transfer(
             &mux,

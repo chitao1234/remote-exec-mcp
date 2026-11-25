@@ -25,9 +25,16 @@ enum class FileRpcCode {
 
 class FileFailure : public std::runtime_error {
 public:
-    FileFailure(FileRpcCode code, const std::string& message);
+    FileFailure(
+        FileRpcCode code,
+        const std::string& message,
+        const std::string& path = {},
+        int native_code = 0
+    );
 
     FileRpcCode code;
+    std::string path;
+    int native_code;
 };
 
 const char* file_error_code_name(FileRpcCode code);

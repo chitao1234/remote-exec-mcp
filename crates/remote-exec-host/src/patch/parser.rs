@@ -1,6 +1,54 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use super::lines::{LineRange, Selection};
+
+#[derive(Debug, Clone, Copy)]
+pub enum ParseError {
+    Header,
+    Footer,
+    EnvironmentId,
+    Action,
+    AddLine,
+    HunkHeader,
+    HunkLine,
+    HunkNoChanges,
+    EmptyUpdate,
+}
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let message = match self {
+            Self::Header => "invalid patch header",
+            Self::Footer => "invalid patch footer",
+            Self::EnvironmentId => "patch environment ID cannot be empty",
+            Self::Action => "unsupported patch action",
+            Self::AddLine => "add file lines must start with `+`",
+            Self::HunkHeader => "invalid update hunk header",
+            Self::HunkLine => "invalid update hunk line",
+            Self::HunkNoChanges => "update hunk has no changes",
+            Self::EmptyUpdate => "update file hunk is empty",
+        };
+        formatter.write_str(message)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+impl ParseError {
+    pub(super) fn reason(self) -> &'static str {
+        match self {
+            Self::Header => "invalid_header",
+            Self::Footer => "invalid_footer",
+            Self::EnvironmentId => "empty_environment_id",
+            Self::Action => "invalid_action",
+            Self::AddLine => "invalid_add_line",
+            Self::HunkHeader => "invalid_hunk_header",
+            Self::HunkLine => "invalid_hunk_line",
+            Self::HunkNoChanges => "hunk_no_changes",
+            Self::EmptyUpdate => "empty_update",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatchAction<'a> {
@@ -47,7 +95,7 @@ fn is_structural_control_line(line: &str) -> bool {
     trim_patch_whitespace(line).starts_with("*** ")
 }
 
-fn parse_hunk_header(line: &str) -> anyhow::Result<Option<&str>> {
+fn parse_hunk_header(line: &str) -> Result<Option<&str>, ParseError> {
     let line = trim_patch_whitespace(line);
     if line == "@@" {
         return Ok(None);
@@ -55,10 +103,10 @@ fn parse_hunk_header(line: &str) -> anyhow::Result<Option<&str>> {
     if let Some(rest) = line.strip_prefix("@@ ") {
         return Ok(Some(rest));
     }
-    anyhow::bail!("invalid update hunk header `{line}`");
+    Err(ParseError::HunkHeader)
 }
 
-pub fn parse_patch(input: &str) -> anyhow::Result<ParsedPatch<'_>> {
+pub fn parse_patch(input: &str) -> Result<ParsedPatch<'_>, ParseError> {
     PatchParser::new(input)?.parse_actions()
 }
 
@@ -70,16 +118,14 @@ struct PatchParser<'a> {
 }
 
 impl<'a> PatchParser<'a> {
-    fn new(input: &'a str) -> anyhow::Result<Self> {
+    fn new(input: &'a str) -> Result<Self, ParseError> {
         let mut remaining = input.lines();
-        anyhow::ensure!(
-            remaining.next().map(trim_patch_whitespace) == Some("*** Begin Patch"),
-            "invalid patch header"
-        );
-        anyhow::ensure!(
-            input.lines().last().map(trim_patch_whitespace) == Some("*** End Patch"),
-            "invalid patch footer"
-        );
+        if remaining.next().map(trim_patch_whitespace) != Some("*** Begin Patch") {
+            return Err(ParseError::Header);
+        }
+        if input.lines().last().map(trim_patch_whitespace) != Some("*** End Patch") {
+            return Err(ParseError::Footer);
+        }
         let current = remaining.next();
         Ok(Self {
             input,
@@ -89,7 +135,7 @@ impl<'a> PatchParser<'a> {
         })
     }
 
-    fn parse_actions(&mut self) -> anyhow::Result<ParsedPatch<'a>> {
+    fn parse_actions(&mut self) -> Result<ParsedPatch<'a>, ParseError> {
         self.parse_environment_id()?;
         let mut actions = Vec::new();
         while !self.at_body_end() {
@@ -102,7 +148,7 @@ impl<'a> PatchParser<'a> {
         })
     }
 
-    fn parse_environment_id(&mut self) -> anyhow::Result<()> {
+    fn parse_environment_id(&mut self) -> Result<(), ParseError> {
         if self.at_body_end() {
             return Ok(());
         }
@@ -111,16 +157,15 @@ impl<'a> PatchParser<'a> {
         else {
             return Ok(());
         };
-        anyhow::ensure!(
-            !environment_id.is_empty(),
-            "patch environment ID cannot be empty"
-        );
+        if environment_id.is_empty() {
+            return Err(ParseError::EnvironmentId);
+        }
         self.environment_id = Some(environment_id.to_string());
         self.advance();
         Ok(())
     }
 
-    fn parse_action(&mut self) -> anyhow::Result<PatchAction<'a>> {
+    fn parse_action(&mut self) -> Result<PatchAction<'a>, ParseError> {
         let line = self.current();
         if let Some(path) = strip_control_prefix(line, "*** Add File: ") {
             return self.parse_add_file(path.into());
@@ -134,16 +179,15 @@ impl<'a> PatchParser<'a> {
             return self.parse_update_file(path.into());
         }
 
-        anyhow::bail!("unsupported patch line `{}`", trim_patch_whitespace(line));
+        Err(ParseError::Action)
     }
 
-    fn parse_add_file(&mut self, path: PathBuf) -> anyhow::Result<PatchAction<'a>> {
+    fn parse_add_file(&mut self, path: PathBuf) -> Result<PatchAction<'a>, ParseError> {
         self.advance();
         let begin = self.position();
         while !self.at_body_end() && !is_structural_control_line(self.current()) {
             let raw = self.current();
-            raw.strip_prefix('+')
-                .ok_or_else(|| anyhow::anyhow!("add file lines must start with `+`"))?;
+            raw.strip_prefix('+').ok_or(ParseError::AddLine)?;
             self.advance();
         }
 
@@ -156,23 +200,21 @@ impl<'a> PatchParser<'a> {
         PatchAction::Delete { path }
     }
 
-    fn parse_update_file(&mut self, path: PathBuf) -> anyhow::Result<PatchAction<'a>> {
+    fn parse_update_file(&mut self, path: PathBuf) -> Result<PatchAction<'a>, ParseError> {
         self.advance();
         let move_to = self.parse_move_to();
         let mut hunks = Vec::new();
         while !self.at_body_end() && !is_structural_control_line(self.current()) {
-            let chunk = self.parse_update_chunk(&path, hunks.is_empty())?;
+            let chunk = self.parse_update_chunk(hunks.is_empty())?;
             let is_end_of_file = chunk.is_end_of_file;
             hunks.push(chunk);
             if is_end_of_file {
                 self.consume_blank_lines_after_end_of_file();
             }
         }
-        anyhow::ensure!(
-            !hunks.is_empty(),
-            "update file hunk for path `{}` is empty",
-            path.display()
-        );
+        if hunks.is_empty() {
+            return Err(ParseError::EmptyUpdate);
+        }
 
         Ok(PatchAction::Update {
             path,
@@ -192,19 +234,13 @@ impl<'a> PatchParser<'a> {
         Some(destination)
     }
 
-    fn parse_update_chunk(
-        &mut self,
-        path: &Path,
-        is_first_hunk: bool,
-    ) -> anyhow::Result<UpdateChunk<'a>> {
+    fn parse_update_chunk(&mut self, is_first_hunk: bool) -> Result<UpdateChunk<'a>, ParseError> {
         let change_context = self.parse_update_chunk_header(is_first_hunk)?;
         let begin = self.position();
         while self.current_line_is_update_chunk_body() {
-            anyhow::ensure!(
-                self.current().is_empty() || self.current().starts_with([' ', '-', '+']),
-                "invalid update hunk line `{}`",
-                self.current()
-            );
+            if !self.current().is_empty() && !self.current().starts_with([' ', '-', '+']) {
+                return Err(ParseError::HunkLine);
+            }
             self.advance();
         }
 
@@ -213,11 +249,9 @@ impl<'a> PatchParser<'a> {
         let new_lines = LineRange::new(body, Selection::New);
         let introduced = LineRange::new(body, Selection::Added);
         let is_end_of_file = self.consume_end_of_file_marker();
-        anyhow::ensure!(
-            !old_lines.is_empty() || !new_lines.is_empty(),
-            "update hunk for path `{}` has no changes",
-            path.display()
-        );
+        if old_lines.is_empty() && new_lines.is_empty() {
+            return Err(ParseError::HunkNoChanges);
+        }
 
         Ok(UpdateChunk {
             change_context,
@@ -231,7 +265,7 @@ impl<'a> PatchParser<'a> {
     fn parse_update_chunk_header(
         &mut self,
         is_first_hunk: bool,
-    ) -> anyhow::Result<Option<&'a str>> {
+    ) -> Result<Option<&'a str>, ParseError> {
         let line = self.current();
         if trim_patch_whitespace(line).starts_with("@@") {
             let header = parse_hunk_header(line)?;
@@ -243,10 +277,7 @@ impl<'a> PatchParser<'a> {
             return Ok(None);
         }
 
-        anyhow::bail!(
-            "invalid update hunk header `{}`",
-            trim_patch_whitespace(line)
-        );
+        Err(ParseError::HunkHeader)
     }
 
     fn current_line_is_update_chunk_body(&self) -> bool {

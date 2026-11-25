@@ -72,13 +72,7 @@ pub(crate) async fn serve(
     } {
         Ok(opened) => opened,
         Err(error) => {
-            reject(
-                &mut guard,
-                &mut stream,
-                store_error_code(&error),
-                &format!("failed to open transcript: {error}"),
-            )
-            .await;
+            reject_store(&mut guard, &mut stream, "transcript_open", error).await;
             return;
         }
     };
@@ -168,13 +162,7 @@ pub(crate) async fn serve(
                 {
                     Ok(appended) => appended,
                     Err(error) => {
-                        reject(
-                            &mut guard,
-                            &mut stream,
-                            store_error_code(&error),
-                            &format!("failed to append transcript output: {error}"),
-                        )
-                        .await;
+                        reject_store(&mut guard, &mut stream, "transcript_append", error).await;
                         break;
                     }
                 };
@@ -214,13 +202,7 @@ pub(crate) async fn serve(
                 {
                     Ok(opened) => opened,
                     Err(error) => {
-                        reject(
-                            &mut guard,
-                            &mut stream,
-                            store_error_code(&error),
-                            &format!("failed to save transcript gap: {error}"),
-                        )
-                        .await;
+                        reject_store(&mut guard, &mut stream, "transcript_gap", error).await;
                         break;
                     }
                 };
@@ -257,13 +239,7 @@ pub(crate) async fn serve(
                 {
                     Ok(chunk) => chunk,
                     Err(error) => {
-                        reject(
-                            &mut guard,
-                            &mut stream,
-                            store_error_code(&error),
-                            &format!("failed to read transcript: {error}"),
-                        )
-                        .await;
+                        reject_store(&mut guard, &mut stream, "transcript_read", error).await;
                         break;
                     }
                 };
@@ -327,13 +303,7 @@ pub(crate) async fn serve(
                         }
                     }
                     Err(error) => {
-                        reject(
-                            &mut guard,
-                            &mut stream,
-                            store_error_code(&error),
-                            &format!("failed to seal transcript: {error}"),
-                        )
-                        .await;
+                        reject_store(&mut guard, &mut stream, "transcript_seal", error).await;
                     }
                 }
                 break;
@@ -355,6 +325,20 @@ fn store_error_code(error: &std::io::Error) -> RpcErrorCode {
     }
 }
 
+async fn reject_store(
+    guard: &mut StreamAbortGuard,
+    stream: &mut MuxStream,
+    operation: &'static str,
+    cause: std::io::Error,
+) {
+    let error = remote_exec_proto::system_error::with_io(
+        DomainError::new(store_error_code(&cause), cause.to_string()).with_operation(operation),
+        None,
+        &cause,
+    );
+    let _ = super::reply::send_error(guard, stream, &error).await;
+}
+
 async fn check_active(
     ownership: &crate::ownership::Ownership,
     broker_id: &str,
@@ -366,7 +350,7 @@ async fn check_active(
         return false;
     }
     if let Err(error) = ownership.owner_token(broker_id) {
-        let _ = guard.reject_ref(stream, &error).await;
+        let _ = super::reply::send_error(guard, stream, &error).await;
         return false;
     }
     true
@@ -379,8 +363,7 @@ async fn reject(
     message: &str,
 ) {
     let error = DomainError::new(code, message).with_operation("transcript");
-    super::reply::report_failure("transcript", &error);
-    let _ = guard.reject_ref(stream, &error).await;
+    let _ = super::reply::send_error(guard, stream, &error).await;
 }
 
 async fn reject_invalid(guard: &mut StreamAbortGuard, stream: &mut MuxStream, message: &str) {

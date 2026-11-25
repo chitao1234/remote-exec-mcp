@@ -108,7 +108,7 @@ async fn disabled_apply_patch_rejects_before_touching_the_filesystem() {
         .await;
 
     assert_eq!(error.wire_code(), "patch_disabled");
-    assert_eq!(error.message, "apply_patch is disabled by daemon config");
+    assert!(error.message.is_empty());
     assert!(!destination.exists());
 }
 
@@ -1376,7 +1376,7 @@ async fn apply_patch_rejects_writes_outside_sandbox() {
         .await;
 
     assert_eq!(err.wire_code(), "sandbox_denied");
-    assert!(err.message.contains("write access"));
+    assert!(err.message.is_empty());
     assert!(
         tokio::fs::metadata(fixture.workdir.join("blocked/nope.txt"))
             .await

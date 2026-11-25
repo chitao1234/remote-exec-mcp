@@ -199,7 +199,7 @@ pub(crate) async fn serve_stream(
             Err(error) => {
                 let _ = tokio::time::timeout_at(
                     deadline,
-                    control_guard.reject_ref(&mut control, &error),
+                    reply::send_error(&mut control_guard, &mut control, &error),
                 )
                 .await;
                 return Err(error.into());
@@ -339,7 +339,7 @@ pub(crate) async fn serve_stream(
                                                 Ok(())
                                             }).await;
                                         }
-                                        Err(error) => { let _ = guard.reject_ref(&mut stream,
+                                        Err(error) => { let _ = reply::send_error(&mut guard, &mut stream,
                                             &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
                                                 format!("invalid exec open: {error}"))).await; }
                                     }
@@ -354,7 +354,7 @@ pub(crate) async fn serve_stream(
                                                 Ok(())
                                             }).await;
                                         }
-                                        Err(error) => { let _ = guard.reject_ref(&mut stream,
+                                        Err(error) => { let _ = reply::send_error(&mut guard, &mut stream,
                                             &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
                                                 format!("invalid exec release: {error}"))).await; }
                                     }
@@ -369,7 +369,7 @@ pub(crate) async fn serve_stream(
                                                 Ok(())
                                             }).await;
                                         }
-                                        Err(error) => { let _ = guard.reject_ref(&mut stream,
+                                        Err(error) => { let _ = reply::send_error(&mut guard, &mut stream,
                                             &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest,
                                                 format!("invalid exec input: {error}"))).await; }
                                     }
@@ -397,19 +397,19 @@ pub(crate) async fn serve_stream(
                                 Ok((MessageKind::FileReadRequest, body)) => {
                                     match message_codec::decode::<msg::FileReadRequest>(&body, minor) {
                                         Ok(request) => { guard.disarm(); file::serve_read(stream, request, state, cancel, request_timeout).await; }
-                                        Err(error) => { let _ = guard.reject_ref(&mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
+                                        Err(error) => { let _ = reply::send_error(&mut guard, &mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
                                     }
                                 }
                                 Ok((MessageKind::ImageReadRequest, body)) => {
                                     match message_codec::decode::<msg::ImageReadRequest>(&body, minor) {
                                         Ok(request) => { guard.disarm(); image::serve_read(stream, request, state, cancel, request_timeout).await; }
-                                        Err(error) => { let _ = guard.reject_ref(&mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
+                                        Err(error) => { let _ = reply::send_error(&mut guard, &mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
                                     }
                                 }
                                 Ok((MessageKind::FileWriteStart, body)) => {
                                     match message_codec::decode::<msg::FileWriteStart>(&body, minor) {
                                         Ok(request) => { guard.disarm(); file::serve_write(stream, request, state, cancel, request_timeout).await; }
-                                        Err(error) => { let _ = guard.reject_ref(&mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
+                                        Err(error) => { let _ = reply::send_error(&mut guard, &mut stream, &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::BadRequest, error.to_string())).await; }
                                     }
                                 }
                                 Ok((kind, body)) => {
@@ -546,7 +546,7 @@ async fn prepare_forward(
                 &ForwardRegisterAck {
                     forward_id,
                     listen_endpoint,
-                    error: error.as_ref().map(remote_exec_mux::domain_to_wire),
+                    error: error.as_ref().map(|error| error.to_wire_facts()),
                 },
                 minor,
             )?)

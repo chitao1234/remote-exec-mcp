@@ -11,7 +11,7 @@ pub(super) fn apply_sequence<'a>(
 ) -> Result<LineSequence<'a>, PatchError> {
     let mut lines = LineSequence::new(LineRange::new(current, Selection::Source));
     let mut search_start = 0;
-    for hunk in hunks {
+    for (hunk_index, hunk) in hunks.iter().enumerate() {
         let start = match hunk.change_context {
             Some(context) => matcher::seek_lines(
                 lines.iter(),
@@ -21,7 +21,7 @@ pub(super) fn apply_sequence<'a>(
                 search_start,
                 false,
             )
-            .ok_or_else(|| PatchError::failed(format!("context line `{context}` not found")))?,
+            .ok_or_else(|| PatchError::hunk_mismatch("context_not_found", hunk_index + 1))?,
             None => search_start.min(lines.len()),
         };
         let mut old = hunk.old_lines.clone();
@@ -53,12 +53,7 @@ pub(super) fn apply_sequence<'a>(
                 lines.len() - usize::from(lines.has_sentinel())
             }
         } else {
-            found.ok_or_else(|| {
-                PatchError::failed(format!(
-                    "failed to find hunk lines `{}`",
-                    old.iter().collect::<Vec<_>>().join("\n")
-                ))
-            })?
+            found.ok_or_else(|| PatchError::hunk_mismatch("hunk_not_found", hunk_index + 1))?
         };
         let next = index
             + new.len()
@@ -194,7 +189,8 @@ mod tests {
 
         let err = apply_hunks(current, &hunks, "\n").unwrap_err();
 
-        assert!(err.to_string().contains("failed to find hunk lines"));
+        let error: crate::HostRpcError = err.into();
+        assert_eq!(error.details.to_json()["reason"], "hunk_not_found");
     }
 
     #[test]
@@ -248,6 +244,7 @@ mod tests {
 
         let err = apply_hunks(current, &hunks, "\n").unwrap_err();
 
-        assert!(err.to_string().contains("failed to find hunk lines"));
+        let error: crate::HostRpcError = err.into();
+        assert_eq!(error.details.to_json()["reason"], "hunk_not_found");
     }
 }

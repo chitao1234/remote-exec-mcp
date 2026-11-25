@@ -479,7 +479,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
     LineView current;
     bool present = input.next(&current);
     if (!present || !equals(trim_patch_whitespace(current.view()), "*** Begin Patch"))
-        throw std::runtime_error("invalid patch header");
+        throw PatchDiagnostic("invalid_header", "invalid patch header");
     const auto advance = [&]() { present = input.next(&current); };
     const auto position = [&]() { return present ? current.begin : patch_text.size(); };
     advance();
@@ -490,7 +490,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
         parsed.environment_id =
             owned_text(trim_patch_whitespace(suffix(environment, std::strlen(environment_marker))));
         if (parsed.environment_id.empty())
-            throw std::runtime_error("patch environment ID cannot be empty");
+            throw PatchDiagnostic("empty_environment_id", "patch environment ID cannot be empty");
         advance();
     }
     while (present) {
@@ -498,7 +498,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
         if (equals(control, "*** End Patch")) {
             advance();
             if (present)
-                throw std::runtime_error("invalid patch footer");
+                throw PatchDiagnostic("invalid_footer", "invalid patch footer");
             return parsed;
         }
         PatchAction action;
@@ -510,7 +510,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
             const auto begin = position();
             while (present && !is_structural_line(current.view())) {
                 if (!current.size || current.data[0] != '+')
-                    throw std::runtime_error("add file lines must start with +");
+                    throw PatchDiagnostic("invalid_add_line", "add file lines must start with +");
                 advance();
             }
             action.lines = LineRange(patch_text, begin, position(), LineSelection::New);
@@ -536,13 +536,16 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                 if (starts_with(header, "@@")) {
                     if (!equals(header, "@@")) {
                         if (!starts_with(header, "@@ "))
-                            throw std::runtime_error("invalid update hunk header");
+                            throw PatchDiagnostic(
+                                "invalid_hunk_header",
+                                "invalid update hunk header"
+                            );
                         chunk.has_change_context = true;
                         chunk.change_context = owned_text(suffix(header, 3U));
                     }
                     advance();
                 } else if (!action.chunks.empty()) {
-                    throw std::runtime_error("invalid update hunk header");
+                    throw PatchDiagnostic("invalid_hunk_header", "invalid update hunk header");
                 }
                 const auto begin = position();
                 while (present
@@ -558,17 +561,17 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                         advance();
                 }
                 if (!chunk.old_lines.count && !chunk.new_lines.count)
-                    throw std::runtime_error("update hunk with no changes");
+                    throw PatchDiagnostic("hunk_no_changes", "update hunk with no changes");
                 action.chunks.push_back(std::move(chunk));
             }
             if (action.chunks.empty())
-                throw std::runtime_error("update file hunk is empty");
+                throw PatchDiagnostic("empty_update", "update file hunk is empty");
         } else {
-            throw std::runtime_error("unsupported patch line");
+            throw PatchDiagnostic("invalid_action", "unsupported patch line");
         }
         parsed.actions.push_back(std::move(action));
     }
-    throw std::runtime_error("invalid patch footer");
+    throw PatchDiagnostic("invalid_footer", "invalid patch footer");
 }
 
 // Each hunk adds at most two surviving original ranges and one patch range.
@@ -708,12 +711,12 @@ void apply_update_chunk(LineSequence* lines, std::size_t* cursor, const UpdateCh
     if (chunk.has_change_context) {
         search_start = lines->find_context(chunk.change_context, *cursor);
         if (search_start == std::string::npos)
-            throw std::runtime_error("patch context not found");
+            throw PatchDiagnostic("context_not_found", "patch context not found");
     }
     if (chunk.old_lines.count) {
         const auto start = lines->find(chunk.old_lines, search_start, chunk.is_end_of_file);
         if (start == std::string::npos)
-            throw std::runtime_error("patch removal not found");
+            throw PatchDiagnostic("hunk_not_found", "patch removal not found");
         lines->replace(start, chunk.old_lines.count, chunk.new_lines);
         *cursor = start + chunk.new_lines.count;
     } else {
@@ -870,8 +873,14 @@ void execute_action(
         ensure_writable_file_target(authority, destination);
     LineSequence lines(LineRange(current.text(), 0U, current.text().size()));
     std::size_t cursor = 0U;
-    for (const auto& chunk : action.chunks)
-        apply_update_chunk(&lines, &cursor, chunk);
+    for (std::size_t i = 0U; i < action.chunks.size(); ++i) {
+        try {
+            apply_update_chunk(&lines, &cursor, action.chunks[i]);
+        } catch (PatchDiagnostic& error) {
+            error.hunk = i + 1U;
+            throw;
+        }
+    }
     for (const auto& chunk : action.chunks)
         validate_introduced(chunk.new_lines, current.encoding());
     write_sequence(
@@ -947,6 +956,8 @@ PatchApplyResult apply_patch_view_with_options(
                                 : action.kind == PatchKind::Delete ? "D "
                                                                    : "M ";
             summary.push_back(prefix + (action.move_to.empty() ? action.path : action.move_to));
+        } catch (const PatchDiagnostic& error) {
+            throw PatchDiagnostic(error, parsed.actions[i].path, summary);
         } catch (const PatchLimitError& error) {
             if (summary.empty())
                 throw PatchLimitError(action_failure_message(

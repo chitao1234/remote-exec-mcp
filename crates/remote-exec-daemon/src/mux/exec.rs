@@ -10,6 +10,7 @@ use remote_exec_mux::{
 };
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::id_tlv::value::CodecError;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
@@ -108,13 +109,15 @@ pub(crate) async fn serve_write(
                 break Err(DomainError::new(
                     RpcErrorCode::BadRequest,
                     "unexpected stdin data frame",
-                ));
+                )
+                .with_extension("reason", ExtensionValue::string("unexpected_stdin_frame")));
             }
             Err(error) => {
                 break Err(DomainError::new(
                     RpcErrorCode::BadRequest,
                     format!("stdin stream failed: {error}"),
-                ));
+                )
+                .with_extension("reason", ExtensionValue::string("invalid_stdin_stream")));
             }
         }
     };
@@ -189,7 +192,7 @@ pub(crate) async fn serve_release(
     let owner = match ownership.exec_owner(&broker_id) {
         Ok(owner) => owner,
         Err(error) => {
-            let _ = guard.reject_ref(&mut stream, &error).await;
+            let _ = reply::send_error(&mut guard, &mut stream, &error).await;
             return;
         }
     };
@@ -211,7 +214,7 @@ pub(crate) async fn serve_release(
     } {
         Ok(receipt) => receipt,
         Err(error) => {
-            let _ = guard.reject_ref(&mut stream, &error).await;
+            let _ = reply::send_error(&mut guard, &mut stream, &error).await;
             return;
         }
     };
@@ -254,7 +257,7 @@ async fn serve_start(
         _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
         result = tokio::time::timeout_at(deadline, creation) => match result {
             Ok(Ok(response)) => response,
-            Ok(Err(error)) => { let _ = guard.reject_ref(&mut stream, &error).await; return; }
+            Ok(Err(error)) => { let _ = reply::send_error(&mut guard, &mut stream, &error).await; return; }
             Err(_) => { reject(&mut guard, &mut stream, RpcErrorCode::RequestTimeout, "exec start timed out").await; return; }
         }
     };
@@ -345,7 +348,7 @@ async fn serve_resume(
             return;
         }
         Err(error) => {
-            let _ = guard.reject_ref(&mut stream, &error).await;
+            let _ = reply::send_error(&mut guard, &mut stream, &error).await;
             return;
         }
     };
@@ -429,7 +432,7 @@ async fn serve_output(
                         reply::report_failure("exec_output_encode", &error);
                         match message_codec::encode::<msg::ExecReadFailure>(
                             &remote_exec_proto::wire_contract::ExecReadFailure {
-                                error: remote_exec_mux::domain_to_wire(&error),
+                                error: error.to_wire_facts(),
                                 known_terminal: output.state().terminal,
                             }, minor) {
                             Ok(message) => message.into(),
@@ -460,7 +463,7 @@ async fn reject(
     message: &str,
 ) {
     let error = DomainError::new(code, message);
-    let _ = guard.reject_ref(stream, &error).await;
+    let _ = reply::send_error(guard, stream, &error).await;
 }
 
 fn encode_event(

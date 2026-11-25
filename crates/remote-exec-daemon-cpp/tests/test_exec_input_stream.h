@@ -72,12 +72,8 @@ inline void test_finite_exec_input_over_mux() {
         const auto rejected_interrupt = [&](std::uint32_t stream) {
             const auto error =
                 test_wire_fixture::json(MessageKind::Error, response(stream, MessageKind::Error));
-            TEST_ASSERT_EQ((error.at("code")), ("stdin_closed"));
-            TEST_ASSERT_EQ(
-                (error.at("message")),
-                ("Input did not match an interrupt command for this non-PTY session. "
-                 "Send exactly Ctrl+C, Ctrl-C, ^C, or U+0003.")
-            );
+            TEST_ASSERT_EQ((error.at("code")), ("invalid_non_pty_input"));
+            TEST_ASSERT_EQ((error.at("message")), (""));
         };
         remote_exec::wire::ExecStartRequest start;
         start = test_commands::delay_request(30000UL);
@@ -247,7 +243,12 @@ inline void test_finite_exec_input_over_mux() {
             finish(input);
             response(input, MessageKind::ExecWriteResponse);
             const auto late_input = begin(completed.daemon_session_id, 1U);
-            response(late_input, MessageKind::Error);
+            const auto late_error = test_wire_fixture::json(
+                MessageKind::Error,
+                response(late_input, MessageKind::Error)
+            );
+            TEST_ASSERT_EQ((late_error.at("code")), ("exec_session_exited"));
+            TEST_ASSERT_EQ((late_error.at("message")), (""));
             const auto captured = collect_exec(client, peer.get(), completed.daemon_session_id);
             TEST_ASSERT_NE((captured.output.find("DONE:done")), (std::string::npos));
             if (!explicit_stop)

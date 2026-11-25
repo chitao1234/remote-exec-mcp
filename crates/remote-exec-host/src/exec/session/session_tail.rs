@@ -106,11 +106,13 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
                 Ok(read) => read,
                 Err(error) => {
                     drop(slot);
-                    let error = DomainError::internal(
-                        RpcErrorCode::FileReadFailed,
-                        format!("failed to read exec replay output: {error}"),
-                    )
-                    .with_operation("exec_replay");
+                    tracing::error!(%error, offset = next, "reading exec replay output failed");
+                    let error = remote_exec_proto::system_error::with_io(
+                        DomainError::internal(RpcErrorCode::FileReadFailed, "")
+                            .with_operation("exec_replay"),
+                        None,
+                        &error,
+                    );
                     send_read_failure(&sender, &output, error).await;
                     return;
                 }

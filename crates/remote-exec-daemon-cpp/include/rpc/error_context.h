@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cerrno>
+
 #include "core/exception_message.h"
 #include "core/logging.h"
 #include "generated/wire_types.h"
@@ -18,28 +20,62 @@ inline remote_exec::wire::Error rpc_failure(const char* code, const std::string&
     return error;
 }
 
+inline void attach_error_path(remote_exec::wire::Error& error, const std::string& path) {
+    if (!path.empty() && !error.details.get("path"))
+        error.details.set("path", remote_exec::id_tlv::ExtensionValue::string(path));
+}
+
+inline void attach_errno(remote_exec::wire::Error& error, int code) {
+    if (!code)
+        return;
+    error.system.has = true;
+    error.system.value.os_code.has = true;
+    error.system.value.os_code.value = code;
+    error.system.value.kind = code == ENOENT || code == ENOTDIR ? "not_found"
+                              : code == EACCES || code == EPERM ? "permission_denied"
+                              : code == EINTR                   ? "interrupted"
+                              : code == EINVAL                  ? "invalid_input"
+                                                                : "other";
+    error.details.set("native_error_domain", remote_exec::id_tlv::ExtensionValue::string("errno"));
+}
+
 // Only the boundary which owns the result maps exceptions. Preserve domain
 // codes here; formatting an exception must not change its classification.
 inline remote_exec::wire::Error rpc_failure(const std::exception_ptr& failure) {
-    const auto cause = exception_message(failure);
     try {
         if (failure)
             std::rethrow_exception(failure);
     } catch (const FileFailure& error) {
-        return rpc_failure(file_error_code_name(error.code), cause);
+        auto result = rpc_failure(file_error_code_name(error.code), error.what());
+        attach_error_path(result, error.path);
+        attach_errno(result, error.native_code);
+        return result;
     } catch (const ImageFailure& error) {
-        return rpc_failure(image_error_code_name(error.code), cause);
+        auto result = rpc_failure(image_error_code_name(error.code), error.what());
+        attach_error_path(result, error.path);
+        attach_errno(result, error.native_code);
+        if (!error.reason.empty())
+            result.details.set("reason", remote_exec::id_tlv::ExtensionValue::string(error.reason));
+        if (error.has_offset)
+            result.details.set("offset", remote_exec::id_tlv::ExtensionValue::uint(error.offset));
+        return result;
     } catch (const TransferFailure& error) {
-        return rpc_failure(transfer_error_code_name(error.code), cause);
-    } catch (const SandboxError&) {
-        return rpc_failure("sandbox_denied", cause);
+        auto result = rpc_failure(transfer_error_code_name(error.code), error.what());
+        if (error.fact_key)
+            result.details.set(
+                error.fact_key,
+                remote_exec::id_tlv::ExtensionValue::string(error.fact_value)
+            );
+        return result;
+    } catch (const SandboxError& error) {
+        return rpc_failure("sandbox_denied", error.what());
     } catch (const PortForwardError& error) {
-        auto result = rpc_failure(error.code().c_str(), cause);
+        auto result = rpc_failure(error.code().c_str(), error.what());
         result.system = error.system();
         return result;
     } catch (...) {
     }
-    return rpc_failure("internal_error", cause);
+    return rpc_failure("internal_error", exception_message(failure));
 }
 
 inline void report_rpc_failure(

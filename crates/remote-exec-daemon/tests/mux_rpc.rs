@@ -422,28 +422,32 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
     let mut truncated =
         remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"tail").unwrap();
     truncated.pop();
-    for (frame, code, message) in [
+    for (frame, code, detail, value) in [
         (
             remote_exec_proto::envelope::encode_frame(MessageKind::EntryEnd, &[]).unwrap(),
             "bad_request",
-            "unexpected file write frame",
+            "reason",
+            "unexpected_file_frame",
         ),
         (
             remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"too much").unwrap(),
             "bad_request",
-            "exceeds its input limit",
+            "reason",
+            "file_frame_limit",
         ),
         (
             remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"tail!").unwrap(),
             "bad_request",
-            "exceeds its declared input length",
+            "reason",
+            "file_write_length",
         ),
         (
             remote_exec_proto::envelope::encode_frame(MessageKind::RawData, b"\xff").unwrap(),
             "file_write_failed",
-            "unable to encode updated text",
+            "phase",
+            "encode",
         ),
-        (truncated, "file_write_failed", "truncated"),
+        (truncated, "file_write_failed", "phase", "receive"),
     ] {
         let mut stream = mux
             .write_request(
@@ -471,7 +475,7 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
         };
         assert_eq!(error.code.as_str(), code);
         assert_eq!(error.operation.as_deref(), Some("file_write"));
-        assert!(error.message.contains(message), "{error}");
+        assert_eq!(error.details.to_json()[detail], value);
         assert_eq!(std::fs::read(fixture.workdir.join(path)).unwrap(), b"ab");
 
         let mut retry = mux

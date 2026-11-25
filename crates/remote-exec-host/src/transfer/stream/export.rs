@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::transfer::{
     TRANSFER_CHUNK_BYTES, TransferCompression, TransferLimits, TransferSymlinkMode,
 };
@@ -93,9 +94,7 @@ fn prepare_export_sync(
     stop: &CancellationToken,
 ) -> Result<PreparedExport, TransferError> {
     if sources.len() as u64 > context.limits.max_entries {
-        return Err(TransferError::limit_exceeded(
-            "source root count exceeds transfer_limits.max_entries",
-        ));
+        return Err(TransferError::limit("max_entries"));
     }
     let mut prepared = Vec::with_capacity(sources.len());
     let mut roots = Vec::with_capacity(sources.len());
@@ -237,9 +236,12 @@ fn stream_prepared(
     counters: &mut Counters,
 ) -> Result<(), TransferError> {
     if root_plan.len() != export.prepared.len() {
-        return Err(TransferError::internal(
-            "destination root plan does not match source roots",
-        ));
+        return Err(
+            TransferError::internal("destination root plan does not match source roots").with_fact(
+                "reason",
+                ExtensionValue::string("transfer_root_plan_mismatch"),
+            ),
+        );
     }
     let mut compressor = match compression {
         TransferCompression::None => None,
@@ -481,9 +483,7 @@ fn send_file(
 ) -> Result<(), TransferError> {
     let size = metadata.len();
     if size > export.limits.max_entry_bytes {
-        return Err(TransferError::limit_exceeded(
-            "transfer entry exceeds transfer_limits.max_entry_bytes",
-        ));
+        return Err(TransferError::limit("max_entry_bytes"));
     }
     let mut entry = EntryStart {
         root_index,
@@ -539,9 +539,7 @@ fn send_file(
             .checked_add(read as u64)
             .ok_or_else(|| TransferError::limit_exceeded("transfer byte count overflow"))?;
         if counters.bytes > counters.limits.max_archive_bytes {
-            return Err(TransferError::limit_exceeded(
-                "transfer exceeds transfer_limits.max_archive_bytes",
-            ));
+            return Err(TransferError::limit("max_archive_bytes"));
         }
         let chunk = if let Some(compressor) = compressor {
             compressor.compress(&buffer[..read]).map_err(|error| {
@@ -592,15 +590,11 @@ impl Counters {
             .checked_add(1)
             .ok_or_else(|| TransferError::limit_exceeded("transfer entry count overflow"))?;
         if self.entries > self.limits.max_entries {
-            return Err(TransferError::limit_exceeded(
-                "transfer exceeds transfer_limits.max_entries",
-            ));
+            return Err(TransferError::limit("max_entries"));
         }
         check_path_budget(&entry.rel_path, self.limits.max_path_bytes)?;
         if entry.size > self.limits.max_entry_bytes {
-            return Err(TransferError::limit_exceeded(
-                "transfer entry exceeds transfer_limits.max_entry_bytes",
-            ));
+            return Err(TransferError::limit("max_entry_bytes"));
         }
         Ok(())
     }
@@ -608,9 +602,7 @@ impl Counters {
 
 fn check_path_budget(value: &str, limit: u64) -> Result<(), TransferError> {
     if value.len() as u64 > limit {
-        return Err(TransferError::limit_exceeded(
-            "transfer path exceeds transfer_limits.max_path_bytes",
-        ));
+        return Err(TransferError::limit("max_path_bytes"));
     }
     Ok(())
 }
@@ -708,7 +700,11 @@ fn mark_visited(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<PathBuf, 
         return Err(TransferError::source_unsupported(format!(
             "transfer source contains a symlink cycle at `{}`",
             path.display()
-        )));
+        ))
+        .with_fact(
+            "reason",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string("symlink_cycle"),
+        ));
     }
     Ok(canonical)
 }

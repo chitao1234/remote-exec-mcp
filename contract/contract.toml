@@ -188,6 +188,26 @@ wire = "stdin_closed"
 kind = "conflict"
 
 [[error]]
+variant = "InvalidNonPtyInput"
+wire = "invalid_non_pty_input"
+kind = "invalid_input"
+
+[[error]]
+variant = "ExecSessionExited"
+wire = "exec_session_exited"
+kind = "conflict"
+
+[[error]]
+variant = "ExecSessionClosing"
+wire = "exec_session_closing"
+kind = "conflict"
+
+[[error]]
+variant = "ExecSessionLost"
+wire = "exec_session_lost"
+kind = "conflict"
+
+[[error]]
 variant = "StdinWriteTimeout"
 wire = "stdin_write_timeout"
 kind = "timeout"

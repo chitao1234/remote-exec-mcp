@@ -1417,7 +1417,6 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
                 remote_exec::wire::ExecReadFailure failure;
                 failure.error.kind = "internal";
                 failure.error.code = "internal_error";
-                failure.error.message = result->read_failure;
                 failure.error.operation.has = true;
                 failure.error.operation.value = "exec_replay";
                 if (result->snapshot.terminal) {

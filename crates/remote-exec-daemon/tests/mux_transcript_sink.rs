@@ -696,7 +696,7 @@ async fn gap_checkpoint_failure_is_a_storage_error() {
     assert_eq!(kind, MessageKind::Error);
     let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(error.code, "internal_error");
-    assert!(error.message.contains("gap"));
+    assert_eq!(error.operation.as_deref(), Some("transcript_gap"));
     assert_eq!(std::fs::read(&opened.path).unwrap(), b"complete");
     std::fs::remove_dir(&temporary).unwrap();
     let (mut resumed, _) = open_sink(&mux, "gap-storage-error", TranscriptOpenMode::Resume).await;
@@ -728,7 +728,7 @@ async fn seal_storage_failure_is_internal_and_retry_preserves_the_archive() {
     assert_eq!(kind, MessageKind::Error);
     let error: Error = remote_exec_test_support::wire_fixture::decode(&body).unwrap();
     assert_eq!(error.code, "internal_error");
-    assert!(error.message.contains("seal"));
+    assert_eq!(error.operation.as_deref(), Some("transcript_seal"));
     assert_eq!(std::fs::read(&opened.path).unwrap(), b"complete");
     std::fs::remove_dir(&temporary).unwrap();
     let (mut resumed, reopened) =

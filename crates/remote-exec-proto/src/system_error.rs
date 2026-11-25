@@ -10,6 +10,7 @@ use std::io::{Error as IoError, ErrorKind};
 use crate::wire_contract::SystemContext;
 
 use crate::error::Error;
+use crate::id_tlv::extensions::ExtensionValue;
 use crate::rpc::RpcErrorCode;
 
 pub fn kind_name(kind: ErrorKind) -> &'static str {
@@ -37,16 +38,33 @@ pub fn kind_name(kind: ErrorKind) -> &'static str {
     }
 }
 
-fn context(endpoint: Option<&str>, error: &IoError) -> SystemContext {
-    SystemContext {
-        kind: kind_name(error.kind()).into(),
-        os_code: error.raw_os_error(),
+/// Capture native I/O facts while the original error is still available.
+pub fn with_io(error: Error, endpoint: Option<&str>, cause: &IoError) -> Error {
+    let native = std::iter::successors(Some(cause as &dyn std::error::Error), |error| {
+        error.source()
+    })
+    .filter_map(|error| error.downcast_ref::<IoError>())
+    .find_map(IoError::raw_os_error);
+    let error = error.with_system(SystemContext {
+        kind: kind_name(cause.kind()).into(),
+        os_code: native,
         endpoint: endpoint.map(str::to_owned),
+    });
+    if cfg!(unix) && native.is_some() {
+        error.with_extension("native_error_domain", ExtensionValue::string("errno"))
+    } else {
+        error
     }
 }
-fn failure(code: RpcErrorCode, message: String, context: SystemContext) -> Error {
-    Error::new(code, message).with_system(context)
+
+fn failure(code: RpcErrorCode, operation: &str, endpoint: &str, error: &IoError) -> Error {
+    with_io(
+        Error::new(code, "").with_operation(operation),
+        Some(endpoint),
+        error,
+    )
 }
+
 pub fn bind_error(endpoint: &str, error: &IoError) -> Error {
     failure(
         if error.kind() == ErrorKind::AddrInUse {
@@ -54,8 +72,9 @@ pub fn bind_error(endpoint: &str, error: &IoError) -> Error {
         } else {
             RpcErrorCode::PortBindFailed
         },
-        format!("opening listener on `{endpoint}`: {error}"),
-        context(Some(endpoint), error),
+        "bind",
+        endpoint,
+        error,
     )
 }
 
@@ -65,51 +84,32 @@ pub fn resolve_error(endpoint: &str, error: &IoError) -> Error {
     } else {
         RpcErrorCode::UnknownEndpoint
     };
-    failure(
-        code,
-        format!("resolving endpoint `{endpoint}`: {error}"),
-        context(Some(endpoint), error),
-    )
+    failure(code, "resolve", endpoint, error)
 }
 
 pub fn no_addresses_error(endpoint: &str) -> Error {
     failure(
         RpcErrorCode::UnknownEndpoint,
-        format!("endpoint `{endpoint}` did not resolve"),
-        context(Some(endpoint), &IoError::from(ErrorKind::NotFound)),
+        "resolve",
+        endpoint,
+        &IoError::from(ErrorKind::NotFound),
     )
 }
 
 pub fn connect_error(endpoint: &str, error: &IoError) -> Error {
-    failure(
-        RpcErrorCode::PortConnectFailed,
-        format!("connecting to `{endpoint}`: {error}"),
-        context(Some(endpoint), error),
-    )
+    failure(RpcErrorCode::PortConnectFailed, "connect", endpoint, error)
 }
 
 pub fn accept_error(endpoint: &str, error: &IoError) -> Error {
-    failure(
-        RpcErrorCode::PortAcceptFailed,
-        format!("accepting on `{endpoint}`: {error}"),
-        context(Some(endpoint), error),
-    )
+    failure(RpcErrorCode::PortAcceptFailed, "accept", endpoint, error)
 }
 
 pub fn read_error(endpoint: &str, error: &IoError) -> Error {
-    failure(
-        RpcErrorCode::PortReadFailed,
-        format!("reading from `{endpoint}`: {error}"),
-        context(Some(endpoint), error),
-    )
+    failure(RpcErrorCode::PortReadFailed, "read", endpoint, error)
 }
 
 pub fn write_error(endpoint: &str, error: &IoError) -> Error {
-    failure(
-        RpcErrorCode::PortWriteFailed,
-        format!("writing to `{endpoint}`: {error}"),
-        context(Some(endpoint), error),
-    )
+    failure(RpcErrorCode::PortWriteFailed, "write", endpoint, error)
 }
 
 #[cfg(test)]

@@ -294,11 +294,15 @@ trait CaptureDecoder {
 }
 
 fn capture_read_error(error: std::io::Error) -> crate::HostRpcError {
-    crate::HostRpcError::internal(
-        remote_exec_proto::rpc::RpcErrorCode::FileReadFailed,
-        format!("reading native exec output failed: {error}"),
+    remote_exec_proto::system_error::with_io(
+        crate::HostRpcError::internal(
+            remote_exec_proto::rpc::RpcErrorCode::FileReadFailed,
+            error.to_string(),
+        )
+        .with_operation("exec_capture"),
+        None,
+        &error,
     )
-    .with_operation("exec_capture")
 }
 
 fn capture_reader_panic(panic: &(dyn std::any::Any + Send)) -> crate::HostRpcError {

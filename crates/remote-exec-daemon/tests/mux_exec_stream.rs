@@ -100,11 +100,11 @@ async fn stdin_rejects_unexpected_and_truncated_frames_after_admitting_the_write
         };
         assert_eq!(error.code.as_str(), "bad_request");
         let expected = if truncated {
-            "stdin stream failed"
+            "invalid_stdin_stream"
         } else {
-            "unexpected stdin data frame"
+            "unexpected_stdin_frame"
         };
-        assert!(error.message.contains(expected), "{error}");
+        assert_eq!(error.details.to_json()["reason"], expected);
         let (_, exit) = tokio::time::timeout(Duration::from_secs(5), collect_to_exit(&mut output))
             .await
             .unwrap();
@@ -373,7 +373,7 @@ async fn stdin_fragmented_utf8_and_crlf_finish_with_one_control_response() {
             .await
             .unwrap_err();
     assert!(
-        matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "stdin_closed")
+        matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "exec_session_exited")
     );
     release(
         &mux,
@@ -437,7 +437,7 @@ async fn stopped_source_rejects_input_that_still_has_unwritten_bytes() {
         .await
         .unwrap_err();
     assert!(
-        matches!(error, remote_exec_mux::RpcError::Remote(error) if error.code.as_str() == "stdin_closed")
+        matches!(error, remote_exec_mux::RpcError::Remote(error) if matches!(error.code.as_str(), "exec_session_closing" | "exec_session_exited"))
     );
     let (_, exit) = collect_to_exit(&mut output).await;
     release(
@@ -513,9 +513,9 @@ async fn stdin_rejects_excess_bytes_and_invalid_utf8_after_a_written_prefix() {
     let fixture =
         spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, "max_open_sessions = 1\n").await;
     let mux = fixture.connect_mux().await;
-    for (invalid, message) in [
-        (b"yz".as_slice(), "stdin exceeds its declared input length"),
-        (b"\xff".as_slice(), "stdin is not valid UTF-8"),
+    for (invalid, reason) in [
+        (b"yz".as_slice(), "stdin_length"),
+        (b"\xff".as_slice(), "stdin_utf8"),
     ] {
         let (id, mut output) = start_stdin_probe(&mux).await;
         let mut input = mux
@@ -546,7 +546,7 @@ async fn stdin_rejects_excess_bytes_and_invalid_utf8_after_a_written_prefix() {
             panic!("expected a typed stdin rejection, got {error}");
         };
         assert_eq!(error.code.as_str(), "bad_request");
-        assert!(error.message.contains(message), "{error}");
+        assert_eq!(error.details.to_json()["reason"], reason);
         assert_stdin_probe_stopped(&mux, &id, &mut output).await;
     }
     assert_exec_capacity_reusable(&mux).await;
@@ -715,7 +715,7 @@ async fn exec_start_deadline_keeps_eviction_owned_and_does_not_spawn_the_waiter(
     .expect("the start deadline must expire while eviction is pending")
     .unwrap_err();
     assert!(matches!(error, remote_exec_mux::RpcError::Remote(error)
-        if error.code.as_str() == "request_timeout" && error.message == "exec start timed out"));
+        if error.code.as_str() == "request_timeout" && error.message.is_empty()));
     assert!(capture.is_dir());
 
     fault.restore();
@@ -1476,10 +1476,8 @@ async fn native_stdin_deadline_stops_process_and_releases_capacity() {
     };
     assert_eq!(error.code.as_str(), "stdin_write_timeout");
     assert_eq!(error.operation.as_deref(), Some("exec_write"));
-    assert!(
-        error.message.contains("session stdin write timed out"),
-        "{error}"
-    );
+    assert!(error.message.is_empty());
+    assert_eq!(error.system.unwrap().kind, "timed_out");
     assert_stdin_probe_stopped(&mux, &id, &mut output).await;
     assert_exec_capacity_reusable(&mux).await;
 }

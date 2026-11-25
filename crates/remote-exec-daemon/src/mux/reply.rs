@@ -1,11 +1,28 @@
 //! Reply delivery after an operation has determined its result.
 
-use remote_exec_mux::{FrameWrite, MuxStream, StreamAbortGuard, flush_frame, write_message};
+use remote_exec_mux::{
+    FrameWrite, MuxError, MuxStream, StreamAbortGuard, flush_frame, write_message,
+};
 use remote_exec_proto::{
     error::Error,
     generated::{contract::ErrorKind, messages::TlvMessage},
 };
 use tokio_util::sync::CancellationToken;
+
+pub(super) async fn send_error(
+    guard: &mut StreamAbortGuard,
+    stream: &mut MuxStream,
+    error: &Error,
+) -> Result<(), MuxError> {
+    report_failure(error.operation.as_deref().unwrap_or("request"), error);
+    write_message::<remote_exec_proto::generated::messages::message::Error>(
+        stream,
+        &error.to_wire_facts(),
+    )
+    .await?;
+    guard.finish_terminal_ref(stream).await?;
+    Ok(())
+}
 
 pub(super) fn report_failure(operation: &str, error: &Error) {
     if error.kind == ErrorKind::Internal {
@@ -46,14 +63,9 @@ pub(super) async fn reject(
     error: &Error,
     cancel: &CancellationToken,
 ) {
-    report_failure(error.operation.as_deref().unwrap_or("request"), error);
     tokio::select! {
         _ = cancel.cancelled() => {},
-        result = async {
-            remote_exec_mux::write_error(stream, error).await?;
-            finish(guard, stream).await;
-            Ok::<_, remote_exec_mux::MuxError>(())
-        } => {
+        result = send_error(guard, stream, error) => {
             if let Err(error) = result {
                 tracing::debug!(%error, "error reply transport failed");
             }

@@ -2,7 +2,7 @@ use super::*;
 use remote_exec_test_support::wire_fixture::write_json;
 use std::pin::Pin;
 
-use remote_exec_mux::{Framed, read_frame, write_error, write_frame};
+use remote_exec_mux::{FrameWrite, Framed, MuxError, read_frame, write_frame};
 use remote_exec_proto::wire_contract::{Roots, TransferWarning};
 use tokio::io::DuplexStream;
 
@@ -129,6 +129,18 @@ fn unknown_unavailable() -> DomainError {
     error
 }
 
+async fn write_error<W: FrameWrite + ?Sized>(
+    stream: &mut W,
+    error: &DomainError,
+) -> Result<(), MuxError> {
+    let facts = DomainError::from_wire(&error.to_wire_facts());
+    remote_exec_mux::write_error(stream, &facts).await
+}
+
+fn wire_result(error: DomainError) -> DomainError {
+    DomainError::from_wire(&error.to_wire_facts())
+}
+
 #[tokio::test]
 async fn destination_failure_is_read_while_source_accept_is_blocked() {
     for cause in [
@@ -149,7 +161,7 @@ async fn destination_failure_is_read_while_source_accept_is_blocked() {
             .await
         });
         let expected = remote_exec_proto::transfer::with_partial(
-            cause,
+            wire_result(cause),
             &TransferComplete {
                 destination_state: DestinationState::Unchanged,
                 bytes: 0,
@@ -187,7 +199,10 @@ async fn destination_failure_is_read_during_outbound_data_backpressure() {
     write_frame(&mut source_peer, MessageKind::RawData, &[b'x'; 64 * 1024])
         .await
         .unwrap();
-    let expected = DomainError::new(RpcErrorCode::SandboxDenied, "destination denied");
+    let expected = wire_result(DomainError::new(
+        RpcErrorCode::SandboxDenied,
+        "destination denied",
+    ));
     write_error(&mut destination_peer, &expected).await.unwrap();
     assert_eq!(result(task).await.unwrap_err(), expected);
 }
@@ -209,10 +224,13 @@ async fn source_error_receives_one_authoritative_destination_partial() {
     read_frame(&mut source_peer).await.unwrap();
     let cause = DomainError::new(RpcErrorCode::TransferSourceMissing, "source disappeared")
         .with_details(serde_json::json!({"source_detail": "keep"}));
-    write_error(&mut source_peer, &cause).await.unwrap();
+    remote_exec_mux::write_error(&mut source_peer, &cause)
+        .await
+        .unwrap();
     let (kind, body) = read_frame(&mut destination_peer).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    assert_eq!(decode_wire_error(&body, 0).unwrap(), cause);
+    let echoed = decode_wire_error(&body, 0).unwrap();
+    assert_eq!(echoed, DomainError::from_wire(&cause.to_wire_facts()));
     let partial = TransferComplete {
         destination_state: DestinationState::Partial,
         committed_roots: vec![],
@@ -429,10 +447,10 @@ async fn source_fin_failure_still_waits_for_authoritative_destination_success_or
         );
         if partial {
             let expected = remote_exec_proto::transfer::with_partial(
-                DomainError::new(
+                wire_result(DomainError::new(
                     RpcErrorCode::FileWriteFailed,
                     "destination failed after one file",
-                ),
+                )),
                 &TransferComplete {
                     destination_state: DestinationState::Partial,
                     ..complete()
@@ -475,7 +493,11 @@ async fn source_completion_body_is_validated_before_forwarding() {
     let (kind, body) = read_frame(&mut destination_peer).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
     let error = decode_wire_error(&body, 0).unwrap();
-    assert!(error.message.contains("invalid source completion"));
+    assert!(error.message.is_empty());
+    assert_eq!(
+        error.details.get("reason").and_then(|value| value.as_str()),
+        Some("invalid_source_completion")
+    );
     write_error(&mut destination_peer, &error).await.unwrap();
     assert_eq!(result(task).await.unwrap_err(), error);
 }
@@ -512,9 +534,14 @@ async fn malformed_source_entries_abort_the_relay_and_keep_the_destination_snaps
         assert_eq!(reply, MessageKind::Error, "{kind:?}");
         let cause = decode_wire_error(&body, 0).unwrap();
         assert_eq!(cause.code.as_str(), "bad_request");
-        assert!(
-            cause.message.contains("invalid transfer source message"),
-            "{cause}"
+        assert!(cause.message.is_empty());
+        assert_eq!(
+            cause.details.get("reason").and_then(|value| value.as_str()),
+            Some("invalid_transfer_source_message")
+        );
+        assert_eq!(
+            cause.details.get("frame").and_then(|value| value.as_str()),
+            Some(kind.name())
         );
         let snapshot = TransferComplete {
             destination_state: DestinationState::Partial,
@@ -621,7 +648,7 @@ async fn import_setup_timeout_leaves_connection_usable() {
         read_frame(&mut next).await.unwrap().0,
         MessageKind::ImportOpen
     );
-    let expected = unknown_unavailable();
+    let expected = wire_result(unknown_unavailable());
     write_error(&mut next, &expected).await.unwrap();
     match result(task).await {
         Err(DaemonClientError::Rpc { error }) => assert_eq!(error, expected),

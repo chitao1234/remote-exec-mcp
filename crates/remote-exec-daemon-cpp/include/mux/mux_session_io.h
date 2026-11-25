@@ -108,6 +108,22 @@ EncodedMessage encode_message(
     return EncodedMessage::typed<Kind>(value, minor);
 }
 
+template <>
+inline EncodedMessage encode_message<remote_exec::contract::MessageKind::Error>(
+    const remote_exec::wire::Error& value,
+    std::uint16_t minor
+) {
+    auto facts = value;
+    facts.message.clear();
+    if (facts.transfer.has && facts.transfer.value.cleanup_error.has)
+        facts.transfer.value.cleanup_error.value.message.clear();
+    if (facts.forward_cleanup.has) {
+        for (auto& side : facts.forward_cleanup.value.unconfirmed)
+            side.error.message.clear();
+    }
+    return EncodedMessage::typed<remote_exec::contract::MessageKind::Error>(facts, minor);
+}
+
 template <remote_exec::contract::MessageKind Kind>
 bool decode_message(
     const std::vector<std::uint8_t>& body,

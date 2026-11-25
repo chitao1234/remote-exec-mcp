@@ -214,7 +214,7 @@ async fn exec_start_rejects_explicit_login_when_disabled_by_config() {
         .await;
 
     assert_eq!(err.wire_code(), "login_shell_disabled");
-    assert!(err.message.contains("login shells are disabled"));
+    assert!(err.message.is_empty());
 }
 
 #[tokio::test]
@@ -284,7 +284,7 @@ deny = ["/"]
         .await;
 
     assert_eq!(err.wire_code(), "sandbox_denied");
-    assert!(err.message.contains("exec_cwd access"));
+    assert!(err.message.is_empty());
 }
 
 #[tokio::test]
@@ -586,13 +586,8 @@ async fn exec_write_rejects_non_tty_sessions_when_chars_are_present() {
         )
         .await;
 
-    assert_eq!(err.wire_code(), "stdin_closed");
-    assert!(
-        err.message
-            .contains("Input did not match an interrupt command for this non-PTY session"),
-        "{}",
-        err.message
-    );
+    assert_eq!(err.wire_code(), "invalid_non_pty_input");
+    assert!(err.message.is_empty());
 }
 
 #[tokio::test]
@@ -726,7 +721,7 @@ async fn exec_write_rejects_zero_pty_size() {
         .await;
 
     assert_eq!(err.wire_code(), "invalid_pty_size");
-    assert!(err.message.contains("greater than zero"));
+    assert!(err.message.is_empty());
 }
 
 #[tokio::test]

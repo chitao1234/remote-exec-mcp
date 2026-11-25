@@ -494,21 +494,21 @@ async fn handshake_errors_are_read_as_baseline_messages() {
         .await
         .unwrap();
         let mut receiver = incoming.recv().await.unwrap();
-        let message = if expecting_welcome {
+        let error = if expecting_welcome {
             remote_exec_mux::read_welcome(&mut receiver)
                 .await
                 .unwrap_err()
-                .to_string()
         } else {
             remote_exec_mux::read_hello(&mut receiver)
                 .await
                 .unwrap_err()
-                .to_string()
         };
-        assert!(
-            message.contains("bootstrap rejected (bad_request)"),
-            "{message}"
-        );
+        let MuxError::PeerRejected { operation, error } = error else {
+            panic!("expected structured peer rejection");
+        };
+        assert_eq!(operation, "handshake");
+        assert_eq!(error.wire_code(), "bad_request");
+        assert_eq!(error.message, "bootstrap rejected");
     }
 }
 

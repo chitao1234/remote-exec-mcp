@@ -16,10 +16,12 @@
 
 namespace {
 
-ImageFailure missing_image_failure(const std::string& path) {
+ImageFailure missing_image_failure(const std::string& path, int code) {
     return ImageFailure(
         ImageRpcCode::Missing,
-        "unable to locate image at `" + path + "`: No such file or directory"
+        "unable to locate image at `" + path + "`: No such file or directory",
+        path,
+        code
     );
 }
 
@@ -31,17 +33,16 @@ ImageFailure decode_failed_image(const std::string& message) {
     return ImageFailure(ImageRpcCode::DecodeFailed, message);
 }
 
-ImageFailure internal_image_failure(const std::string& message) {
-    return ImageFailure(ImageRpcCode::Internal, message);
-}
-
 [[noreturn]] void image_io_failed(const char* operation, const std::string& path) {
     const int code = errno;
     const auto context = std::string(operation) + " image `" + path + "`";
-    throw internal_image_failure(
+    throw ImageFailure(
+        ImageRpcCode::Internal,
         code
             ? errno_error::operation_failed(context, code) + " (errno " + std::to_string(code) + ")"
-            : context + " failed without an errno value"
+            : context + " failed without an errno value",
+        path,
+        code
     );
 }
 
@@ -98,12 +99,15 @@ std::uint64_t require_regular_image_file(const PathAuthority& authority, const s
 
     const int error_code = errno;
     if (error_code == ENOENT || error_code == ENOTDIR) {
-        throw missing_image_failure(path);
+        throw missing_image_failure(path, error_code);
     }
 
-    throw internal_image_failure(
+    throw ImageFailure(
+        ImageRpcCode::Internal,
         "unable to access image at `" + path + "`: " + errno_error::message_from_errno(error_code)
-        + " (errno " + std::to_string(error_code) + ")"
+            + " (errno " + std::to_string(error_code) + ")",
+        path,
+        error_code
     );
 }
 

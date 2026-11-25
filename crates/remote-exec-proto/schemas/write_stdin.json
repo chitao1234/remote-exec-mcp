@@ -4,6 +4,7 @@
   "type": "object",
   "properties": {
     "chars": {
+      "description": "PTY input text. Without a PTY, an exact Ctrl+C, Ctrl-C, ^C, or U+0003\ninterrupts the command. Text spellings are ASCII case-insensitive.",
       "type": [
         "string",
         "null"

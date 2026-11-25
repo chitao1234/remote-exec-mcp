@@ -1,11 +1,25 @@
 #include "rpc/rpc_failures.h"
 
-TransferFailure::TransferFailure(TransferRpcCode code, const std::string& message)
-    : std::runtime_error(message), code(code) {
+TransferFailure::TransferFailure(
+    TransferRpcCode code,
+    const std::string& message,
+    const char* fact_key,
+    const char* fact_value
+)
+    : std::runtime_error(message), code(code), fact_key(fact_key), fact_value(fact_value) {
 }
 
-ImageFailure::ImageFailure(ImageRpcCode code, const std::string& message)
-    : std::runtime_error(message), code(code) {
+ImageFailure::ImageFailure(
+    ImageRpcCode code,
+    const std::string& message,
+    const std::string& path_value,
+    int native_code_value,
+    const std::string& reason_value,
+    std::uint64_t offset_value,
+    bool has_offset_value
+)
+    : std::runtime_error(message), code(code), path(path_value), native_code(native_code_value),
+      reason(reason_value), offset(offset_value), has_offset(has_offset_value) {
 }
 
 namespace {

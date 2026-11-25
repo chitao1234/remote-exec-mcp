@@ -109,8 +109,11 @@ async fn write_stdin_inner(
     state: &crate::BrokerState,
     input: WriteStdinInput,
 ) -> anyhow::Result<WriteStdinCompletion> {
+    let chars = input.chars.unwrap_or_default();
+    let had_input = !chars.is_empty();
+    let wants_control = had_input || input.pty_size.is_some();
     let record = state
-        .record_exec_use(&input.session_id, input.target.as_deref())
+        .record_exec_use(&input.session_id, input.target.as_deref(), wants_control)
         .await?;
     let view = state.exec_view(&input.session_id).await?.ok_or_else(|| {
         DomainError::new(
@@ -121,24 +124,16 @@ async fn write_stdin_inner(
             ),
         )
     })?;
-    let chars = input.chars.unwrap_or_default();
-    let had_input = !chars.is_empty();
     let mut warnings = Vec::new();
-    if had_input || input.pty_size.is_some() {
+    if wants_control {
         let rejection = match view.status() {
-            ExecViewStatus::Exited => Some(
-                "The process has already exited. Poll without input to read remaining output and the exit status.",
-            ),
-            ExecViewStatus::Lost => Some(
-                "The exec session was lost. Poll without input to read remaining output and the loss reason.",
-            ),
-            ExecViewStatus::Running if view.is_closing() => {
-                Some("The exec session is closing and no longer accepts input.")
-            }
+            ExecViewStatus::Exited => Some(RpcErrorCode::ExecSessionExited),
+            ExecViewStatus::Lost => Some(RpcErrorCode::ExecSessionLost),
+            ExecViewStatus::Running if view.is_closing() => Some(RpcErrorCode::ExecSessionClosing),
             ExecViewStatus::Running => None,
         };
-        if let Some(message) = rejection {
-            return Err(DomainError::new(RpcErrorCode::StdinClosed, message).into());
+        if let Some(code) = rejection {
+            return Err(DomainError::new(code, "").into());
         }
         let written = state
             .write_exec_session(
@@ -208,7 +203,7 @@ fn push_output(
         original_token_count: Some(u32::try_from(fetch.delta_token_count).unwrap_or(u32::MAX)),
         output: fetch.text,
         status: fetch.status.wire_value().to_string(),
-        error: fetch.error,
+        error: fetch.error.map(crate::error_context::render),
         output_path: fetch.output_path,
         next_offset: fetch.to_offset,
         total_bytes: fetch.total_bytes,

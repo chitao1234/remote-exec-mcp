@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -32,16 +33,36 @@ enum class ImageRpcCode {
 
 class TransferFailure : public std::runtime_error {
 public:
-    TransferFailure(TransferRpcCode code, const std::string& message);
+    TransferFailure(
+        TransferRpcCode code,
+        const std::string& message,
+        const char* fact_key = nullptr,
+        const char* fact_value = nullptr
+    );
 
     TransferRpcCode code;
+    const char* fact_key;
+    const char* fact_value;
 };
 
 class ImageFailure : public std::runtime_error {
 public:
-    ImageFailure(ImageRpcCode code, const std::string& message);
+    ImageFailure(
+        ImageRpcCode code,
+        const std::string& message,
+        const std::string& path = {},
+        int native_code = 0,
+        const std::string& reason = {},
+        std::uint64_t offset = 0U,
+        bool has_offset = false
+    );
 
     ImageRpcCode code;
+    std::string path;
+    int native_code;
+    std::string reason;
+    std::uint64_t offset;
+    bool has_offset;
 };
 
 const char* transfer_error_code_name(TransferRpcCode code);

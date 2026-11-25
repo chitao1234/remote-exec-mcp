@@ -9,7 +9,9 @@ void transfer_path_limit(const TransferLimitConfig& limits, const std::string& p
     if (path.size() > limits.max_path_bytes)
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
-            "transfer path exceeds transfer_limits.max_path_bytes"
+            "transfer path exceeds transfer_limits.max_path_bytes",
+            "limit_resource",
+            "max_path_bytes"
         );
 }
 
@@ -17,7 +19,9 @@ void DestinationNames::admit_metadata(const std::string& name) {
     if (metadata_entries >= limits.max_entries)
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
-            "transfer directory metadata exceeds transfer_limits.max_entries"
+            "transfer directory metadata exceeds transfer_limits.max_entries",
+            "limit_resource",
+            "max_entries"
         );
     transfer_path_limit(limits, name);
     ++metadata_entries;

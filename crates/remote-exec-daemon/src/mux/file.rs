@@ -154,12 +154,24 @@ pub(super) async fn serve_write(
                     return Err(Error::new(
                         RpcErrorCode::BadRequest,
                         "unexpected file write frame",
+                    )
+                    .with_extension(
+                        "reason",
+                        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                            "unexpected_file_frame",
+                        ),
                     ));
                 }
                 Err(remote_exec_mux::FrameError::TooLarge) => {
                     return Err(Error::new(
                         RpcErrorCode::BadRequest,
                         "file write frame exceeds its input limit",
+                    )
+                    .with_extension(
+                        "reason",
+                        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                            "file_frame_limit",
+                        ),
                     ));
                 }
                 Err(error) => return Err(io_error(error)),
@@ -225,7 +237,10 @@ fn write_timeout() -> Error {
 }
 
 fn io_error(error: remote_exec_mux::FrameError) -> Error {
-    Error::new(RpcErrorCode::FileWriteFailed, error.to_string())
+    Error::new(RpcErrorCode::FileWriteFailed, error.to_string()).with_extension(
+        "phase",
+        remote_exec_proto::id_tlv::extensions::ExtensionValue::string("receive"),
+    )
 }
 
 #[cfg(test)]

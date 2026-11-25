@@ -157,7 +157,8 @@ int main(int argc, char* argv[]) {
     try {
         return run(argc, argv);
     } catch (const PatchApplyPartialError& error) {
-        print_partial_success(error.updated_paths());
+        if (!error.updated_paths().empty())
+            print_partial_success(error.updated_paths());
         write_stderr(
             std::string("apply_patch: ") + exception_message(std::current_exception()) + "\n"
         );

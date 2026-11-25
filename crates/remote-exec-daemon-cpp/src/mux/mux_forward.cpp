@@ -495,9 +495,21 @@ remote_exec::wire::ForwardRegisterAck registration_ack(
     ack.error.has = true;
     ack.error.value.kind = remote_exec::contract::error_kind_name(fallback->kind);
     ack.error.value.code = fallback->wire;
-    ack.error.value.message = error.empty() ? "forward registration failed" : error;
+    if (!error.empty())
+        log_message(LOG_DEBUG, "forward", error);
     ack.error.value.retryable = fallback->retryable;
     ack.error.value.system = system;
+    if (system.has && system.value.os_code.has) {
+#ifdef _WIN32
+        const char* native_domain = "winsock";
+#else
+        const char* native_domain = "errno";
+#endif
+        ack.error.value.details.set(
+            "native_error_domain",
+            remote_exec::id_tlv::ExtensionValue::string(native_domain)
+        );
+    }
     if (quota) {
         ack.error.value.quota.has = true;
         ack.error.value.quota.value.scope = "broker";
