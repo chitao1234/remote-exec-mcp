@@ -265,9 +265,14 @@ mod tests {
 
     #[test]
     fn successive_hunks_keep_frontier_in_the_surviving_suffix() {
-        let source = (0..200)
-            .map(|index| format!("line-{index}\n"))
-            .collect::<String>();
+        use std::fmt::Write;
+
+        let mut source = String::new();
+        let mut expected = String::new();
+        for index in 0..200 {
+            writeln!(source, "line-{index}").unwrap();
+            writeln!(expected, "new-{index}").unwrap();
+        }
         let chunks = (0..200)
             .map(|index| {
                 chunk(
@@ -278,9 +283,6 @@ mod tests {
                 )
             })
             .collect::<Vec<_>>();
-        let expected = (0..200)
-            .map(|index| format!("new-{index}\n"))
-            .collect::<String>();
         assert_eq!(apply_hunks(&source, &chunks, "\n").unwrap(), expected);
     }
 
