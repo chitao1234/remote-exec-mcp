@@ -93,13 +93,22 @@ async fn write_stdin_interrupts_a_local_pipe_session() {
             .contains("ready")
     );
 
-    let error = fixture
-        .call_tool_error(
-            "write_stdin",
-            serde_json::json!({"session_id":id, "chars":"Ctrl+D"}),
-        )
-        .await;
-    assert!(error.contains("stdin is closed"), "{error}");
+    for chars in ["Ctrl+D", "Ctrl+C\n"] {
+        let error = fixture
+            .call_tool_error_result(
+                "write_stdin",
+                serde_json::json!({"session_id":id, "chars":chars}),
+            )
+            .await;
+        assert_eq!(error.structured_content["error"]["code"], "stdin_closed");
+        assert!(
+            error
+                .text_output()
+                .contains("Input did not match an interrupt command for this non-PTY session"),
+            "{}",
+            error.text_output()
+        );
+    }
     let result = fixture
         .call_tool(
             "write_stdin",
@@ -566,12 +575,19 @@ async fn control_error_after_exit_keeps_unfetched_terminal_output() {
     let error = fixture
         .call_tool_error_result(
             "write_stdin",
-            serde_json::json!({"session_id": id, "chars": "unwritable"}),
+            serde_json::json!({"session_id": id, "chars": "Ctrl+C"}),
         )
         .await;
     assert_eq!(
         error.structured_content["error"]["code"],
         "stdin_closed",
+        "{}",
+        error.text_output()
+    );
+    assert!(
+        error
+            .text_output()
+            .contains("The process has already exited."),
         "{}",
         error.text_output()
     );

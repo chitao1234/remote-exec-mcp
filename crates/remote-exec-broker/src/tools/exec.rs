@@ -125,12 +125,20 @@ async fn write_stdin_inner(
     let had_input = !chars.is_empty();
     let mut warnings = Vec::new();
     if had_input || input.pty_size.is_some() {
-        if view.status() != ExecViewStatus::Running || view.is_closing() {
-            return Err(DomainError::new(
-                RpcErrorCode::StdinClosed,
-                "exec session has finished; poll without input to read remaining output",
-            )
-            .into());
+        let rejection = match view.status() {
+            ExecViewStatus::Exited => Some(
+                "The process has already exited. Poll without input to read remaining output and the exit status.",
+            ),
+            ExecViewStatus::Lost => Some(
+                "The exec session was lost. Poll without input to read remaining output and the loss reason.",
+            ),
+            ExecViewStatus::Running if view.is_closing() => {
+                Some("The exec session is closing and no longer accepts input.")
+            }
+            ExecViewStatus::Running => None,
+        };
+        if let Some(message) = rejection {
+            return Err(DomainError::new(RpcErrorCode::StdinClosed, message).into());
         }
         let written = state
             .write_exec_session(

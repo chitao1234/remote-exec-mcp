@@ -54,7 +54,8 @@ inline void test_finite_exec_input_over_mux() {
             TEST_ASSERT(client.finish_stream(stream));
             pump(client, peer.get());
         };
-        const auto response = [&](std::uint32_t stream, MessageKind expected) {
+        const auto response = [&](std::uint32_t stream,
+                                  MessageKind expected) -> std::vector<std::uint8_t> {
             MessageKind kind;
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), stream, &kind, &body));
@@ -66,6 +67,17 @@ inline void test_finite_exec_input_over_mux() {
                     + "; body=" + test_wire_fixture::json(kind, body).dump()
                 );
             }
+            return body;
+        };
+        const auto rejected_interrupt = [&](std::uint32_t stream) {
+            const auto error =
+                test_wire_fixture::json(MessageKind::Error, response(stream, MessageKind::Error));
+            TEST_ASSERT_EQ((error.at("code")), ("stdin_closed"));
+            TEST_ASSERT_EQ(
+                (error.at("message")),
+                ("Input did not match an interrupt command for this non-PTY session. "
+                 "Send exactly Ctrl+C, Ctrl-C, ^C, or U+0003.")
+            );
         };
         remote_exec::wire::ExecStartRequest start;
         start = test_commands::delay_request(30000UL);
@@ -102,7 +114,7 @@ inline void test_finite_exec_input_over_mux() {
         response(truncated, MessageKind::Error);
         TEST_ASSERT(!exec.find_output(running.daemon_session_id)->terminal());
         const auto rejected = begin(running.daemon_session_id, 1024U * 1024U);
-        response(rejected, MessageKind::Error);
+        rejected_interrupt(rejected);
         TEST_ASSERT(!exec.find_output(running.daemon_session_id)->terminal());
         const auto abandoned_poll = begin(running.daemon_session_id, 0U);
         TEST_ASSERT(client.reset_stream(abandoned_poll));
@@ -146,7 +158,7 @@ inline void test_finite_exec_input_over_mux() {
             const auto invalid = begin(child.daemon_session_id, 6U);
             write_data(invalid, "Ctrl+D");
             finish(invalid);
-            response(invalid, MessageKind::Error);
+            rejected_interrupt(invalid);
             TEST_ASSERT(!child_log->terminal());
             const auto interrupt = begin(child.daemon_session_id, 6U);
             write_data(interrupt, "cTr");

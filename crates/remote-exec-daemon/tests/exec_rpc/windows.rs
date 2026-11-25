@@ -747,7 +747,12 @@ async fn exec_write_rejects_non_tty_sessions_when_chars_are_present_on_windows()
         .await;
 
     assert_eq!(err.wire_code(), "stdin_closed");
-    assert!(err.message.contains("tty=true"));
+    assert!(
+        err.message
+            .contains("Input did not match an interrupt command for this non-PTY session"),
+        "{}",
+        err.message
+    );
 }
 
 #[tokio::test]

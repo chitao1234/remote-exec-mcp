@@ -31,6 +31,8 @@ const unsigned long RETIREMENT_MIN_RETRY_MS = 250UL;
 const unsigned long RETIREMENT_MAX_RETRY_MS = 5000UL;
 const std::size_t CONTROL_QUEUE_LIMIT = 32U;
 const unsigned long INTERRUPT_GRACE_MS = 250UL;
+const char NON_PTY_INPUT[] = "Input did not match an interrupt command for this non-PTY session. "
+                             "Send exactly Ctrl+C, Ctrl-C, ^C, or U+0003.";
 
 std::atomic<unsigned long> g_next_session_id(1UL);
 std::atomic<std::uint64_t> g_next_touch_order(1ULL);
@@ -650,7 +652,7 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
             return;
         }
         if (request.content_bytes && !session->accepts_stdin) {
-            done(catalog_error("stdin_closed", "stdin is closed"));
+            done(catalog_error("stdin_closed", NON_PTY_INPUT));
             return;
         }
         if (session->controls.size() >= CONTROL_QUEUE_LIMIT) {
@@ -805,7 +807,7 @@ void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& wor
                     if (input == "\x03" || input == "^c" || input == "ctrl+c" || input == "ctrl-c")
                         interrupt_session(session);
                     else
-                        result = catalog_error("stdin_closed", "stdin is closed");
+                        result = catalog_error("stdin_closed", NON_PTY_INPUT);
                 }
             }
             auto done = std::move(work->done);

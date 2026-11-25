@@ -14,8 +14,10 @@ use super::{
 };
 
 const EXEC_WRITE_SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const STDIN_CLOSED: &str =
-    "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open";
+const NON_PTY_INPUT: &str = "Input did not match an interrupt command for this non-PTY session. \
+    Send exactly Ctrl+C, Ctrl-C, ^C, or U+0003.";
+const CONTROL_CLOSED: &str =
+    "The exec session is stopping or has exited and no longer accepts input.";
 
 pub async fn exec_start_local(
     state: Arc<AppState>,
@@ -127,7 +129,7 @@ impl ExecInput {
             return logged_bad_request(RpcErrorCode::RequestTimeout, "session input was cancelled");
         }
         if (queued || self.pending_input()) && self.output.control_is_closed() {
-            return logged_bad_request(RpcErrorCode::StdinClosed, "session input is closed");
+            return logged_bad_request(RpcErrorCode::StdinClosed, CONTROL_CLOSED);
         }
         logged_bad_request(
             if queued {
@@ -303,7 +305,7 @@ impl ExecInput {
                 && !bytes.eq_ignore_ascii_case(b"Ctrl+C")
                 && !bytes.eq_ignore_ascii_case(b"Ctrl-C")
             {
-                return Err(logged_bad_request(RpcErrorCode::StdinClosed, STDIN_CLOSED));
+                return Err(logged_bad_request(RpcErrorCode::StdinClosed, NON_PTY_INPUT));
             }
             self.output.interrupt_process();
         }
@@ -366,7 +368,7 @@ pub async fn prepare_exec_input(
             return Ok(input);
         }
         return Err(if metadata.content_bytes > 0 {
-            logged_bad_request(RpcErrorCode::StdinClosed, STDIN_CLOSED)
+            logged_bad_request(RpcErrorCode::StdinClosed, NON_PTY_INPUT)
         } else {
             logged_bad_request(
                 RpcErrorCode::TtyUnsupported,
@@ -500,7 +502,7 @@ async fn prepare_exec_write_session(
     if output.control_is_closed() {
         return Err(logged_bad_request(
             RpcErrorCode::StdinClosed,
-            "session input is closed",
+            CONTROL_CLOSED,
         ));
     }
 
