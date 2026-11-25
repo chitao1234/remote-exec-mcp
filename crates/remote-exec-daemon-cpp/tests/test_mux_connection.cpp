@@ -5391,6 +5391,10 @@ int main(int argc, char** argv) {
         TEST_RUN(test_forward_connection_budget_preserves_udp_datagram());
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--broker-liveness") {
+        TEST_RUN(test_broker_liveness_and_disconnected_owner_deadlines());
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--source-storage") {
         if (test_assert::reduced_mux_profile_enabled()) {
             std::fprintf(
