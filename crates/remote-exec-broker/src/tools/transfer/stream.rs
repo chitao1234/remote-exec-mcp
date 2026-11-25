@@ -71,10 +71,13 @@ pub(super) async fn execute_stream_transfer(
         _ = cancel.cancelled() => return Err(cancelled().into()),
         endpoints = async {
             if source_target == destination_target {
-                let endpoint = endpoint(state, source_target).await?;
+                let endpoint = endpoint(state, source_target, "source").await?;
                 Ok((endpoint.clone(), endpoint))
             } else {
-                tokio::try_join!(endpoint(state, source_target), endpoint(state, destination_target))
+                tokio::try_join!(
+                    endpoint(state, source_target, "source"),
+                    endpoint(state, destination_target, "destination")
+                )
             }
         } => endpoints?,
     };
@@ -100,7 +103,7 @@ pub(super) async fn execute_stream_transfer(
     let (mut source, roots) = tokio::select! {
         _ = cancel.cancelled() => return Err(cancelled().into()),
         result = source_endpoint.link.open_transfer_export(&export_open, source_endpoint.deadline) => {
-            result.map_err(client_error)?
+            result.map_err(|error| client_error(error, "source", "setup"))?
         }
     };
     let source_abort = source.take_abort_guard();
@@ -120,7 +123,7 @@ pub(super) async fn execute_stream_transfer(
         result = destination_endpoint.link.open_transfer_import(&import_open, destination_endpoint.deadline) => {
             result.map_err(|error| {
                 let authoritative = matches!(&error, DaemonClientError::Rpc { .. });
-                let error = client_error(error);
+                let error = client_error(error, "destination", "setup");
                 if authoritative { error } else { unconfirmed(error, None) }
             })?
         }
@@ -240,9 +243,15 @@ async fn relay<
                     None => std::future::pending().await,
                 }
             } => {
-                return Err(unconfirmed(failure.take().unwrap(), Some(DomainError::new(
-                    RpcErrorCode::RequestTimeout, "transfer abort response timed out",
-                ))));
+                return Err(unconfirmed(
+                    failure.take().unwrap(),
+                    Some(transfer_failure(
+                        RpcErrorCode::RequestTimeout,
+                        "destination",
+                        "cleanup",
+                        "timeout",
+                    )),
+                ));
             }
             event = next_event(&mut source, &mut destination) => event,
         };
@@ -264,7 +273,11 @@ async fn relay<
                     message_codec::decode::<msg::TransferComplete>(&body, destination_minor)
                         .map_err(|error| {
                             unconfirmed(
-                                invalid_input(format!("invalid destination completion: {error}")),
+                                invalid_transfer_frame(
+                                    "invalid_destination_completion",
+                                    MessageKind::TransferComplete,
+                                    error,
+                                ),
                                 None,
                             )
                         })?;
@@ -277,7 +290,7 @@ async fn relay<
                     )
                 {
                     return Err(unconfirmed(
-                        invalid_input("unexpected destination completion"),
+                        invalid_transfer_state("unexpected_destination_completion"),
                         None,
                     ));
                 }
@@ -293,22 +306,30 @@ async fn relay<
                 return Ok(complete);
             }
             Event::Destination(Ok((kind, _))) => {
-                let error = invalid_input(format!(
-                    "unexpected transfer destination frame {}",
-                    kind.name()
-                ));
+                let error = invalid_transfer_kind("unexpected_transfer_destination_frame", kind);
                 return Err(unconfirmed(failure.unwrap_or(error), None));
             }
-            Event::Destination(Err(error)) | Event::DestinationFlushed(Err(error)) => {
-                let error = frame_error("destination", error);
+            Event::Destination(Err(error)) => {
+                let error = frame_error("destination", "read", error);
+                return Err(match failure {
+                    Some(cause) => unconfirmed(cause, Some(error)),
+                    None => unconfirmed(error, None),
+                });
+            }
+            Event::DestinationFlushed(Err(error)) => {
+                let error = frame_error("destination", "flush", error);
                 return Err(match failure {
                     Some(cause) => unconfirmed(cause, Some(error)),
                     None => unconfirmed(error, None),
                 });
             }
             Event::DestinationFlushed(Ok(())) | Event::SourceFlushed(Ok(())) => {}
-            Event::SourceFlushed(Err(error)) | Event::Source(Err(error)) => {
-                failure = Some(frame_error("source", error));
+            Event::SourceFlushed(Err(error)) => {
+                failure = Some(frame_error("source", "flush", error));
+                cleanup_deadline = Some(Instant::now() + cleanup_timeout);
+            }
+            Event::Source(Err(error)) => {
+                failure = Some(frame_error("source", "read", error));
                 cleanup_deadline = Some(Instant::now() + cleanup_timeout);
             }
             Event::Source(Ok((kind, body))) => {
@@ -341,7 +362,14 @@ async fn relay<
                                     destination_minor,
                                 )
                                 .map(message_codec::EncodedMessage::into_parts)
-                                .map_err(|error| invalid_input(error.to_string()))
+                                .map_err(|_| {
+                                    transfer_failure(
+                                        RpcErrorCode::Internal,
+                                        "destination",
+                                        "encode",
+                                        "unsupported_destination_message",
+                                    )
+                                })
                             }
                             Err(error) => Err(invalid_transfer_frame(
                                 "invalid_source_completion",
@@ -353,10 +381,10 @@ async fn relay<
                     MessageKind::Error => {
                         Err(decode_wire_error(&body, source_minor).unwrap_or_else(|error| error))
                     }
-                    other => Err(invalid_input(format!(
-                        "unexpected transfer source frame {}",
-                        other.name()
-                    ))),
+                    other => Err(invalid_transfer_kind(
+                        "unexpected_transfer_source_frame",
+                        other,
+                    )),
                 };
                 match validated {
                     Err(error) => {
@@ -368,7 +396,10 @@ async fn relay<
                             kind,
                             &mut remote_exec_proto::message_codec::MessageBody::new(body),
                         ) {
-                            return Err(unconfirmed(frame_error("destination", error), None));
+                            return Err(unconfirmed(
+                                frame_error("destination", "write", error),
+                                None,
+                            ));
                         }
                     }
                 }
@@ -387,8 +418,13 @@ fn transcode<M: TlvMessage>(
     })?;
     message_codec::encode::<M>(&value, destination_minor)
         .map(message_codec::EncodedMessage::into_parts)
-        .map_err(|error| {
-            invalid_input(format!("unsupported transfer destination message: {error}"))
+        .map_err(|_| {
+            transfer_failure(
+                RpcErrorCode::Internal,
+                "destination",
+                "encode",
+                "unsupported_destination_message",
+            )
         })
 }
 
@@ -399,6 +435,7 @@ fn invalid_transfer_frame(
 ) -> DomainError {
     tracing::debug!(frame = kind.name(), %error, "invalid transfer source frame");
     DomainError::new(RpcErrorCode::BadRequest, "")
+        .with_operation("transfer")
         .with_extension("reason", ExtensionValue::string(reason))
         .with_extension("frame", ExtensionValue::string(kind.name()))
 }
@@ -408,44 +445,123 @@ fn queue_tlv<M: TlvMessage, W: FrameWrite>(
     value: &M::Payload,
     minor: u16,
 ) -> Result<(), DomainError> {
-    let message = message_codec::encode::<M>(value, minor)
-        .map_err(|error| DomainError::new(RpcErrorCode::Internal, error.to_string()))?;
+    let message = message_codec::encode::<M>(value, minor).map_err(|_| {
+        transfer_failure(
+            RpcErrorCode::Internal,
+            "outbound",
+            "encode",
+            "message_encoding_failed",
+        )
+    })?;
     writer
         .enqueue_encoded(message)
-        .map_err(|error| frame_error("outbound", error))
+        .map_err(|error| frame_error("outbound", "write", error))
 }
 
-fn client_error(error: DaemonClientError) -> DomainError {
+fn client_error(error: DaemonClientError, side: &str, phase: &str) -> DomainError {
     match error {
         DaemonClientError::Rpc { error } => error,
-        DaemonClientError::RequestTimeout(error) => {
-            DomainError::new(RpcErrorCode::RequestTimeout, format!("{error:#}"))
-        }
-        DaemonClientError::Transport(error) | DaemonClientError::ConnectionRejected(error) => {
-            DomainError::new(RpcErrorCode::DaemonUnavailable, format!("{error:#}"))
-        }
-        DaemonClientError::Decode(error) => {
-            DomainError::new(RpcErrorCode::Internal, format!("{error:#}"))
-        }
+        DaemonClientError::RequestTimeout(error) => crate::error_context::attach_native_io(
+            transfer_failure(RpcErrorCode::RequestTimeout, side, phase, "timeout"),
+            &error,
+        ),
+        DaemonClientError::Transport(error) => crate::error_context::attach_native_io(
+            transfer_failure(RpcErrorCode::DaemonUnavailable, side, phase, "transport"),
+            &error,
+        ),
+        DaemonClientError::ConnectionRejected(error) => crate::error_context::attach_native_io(
+            transfer_failure(
+                RpcErrorCode::DaemonUnavailable,
+                side,
+                phase,
+                "connection_rejected",
+            ),
+            &error,
+        ),
+        DaemonClientError::Decode(error) => crate::error_context::attach_native_io(
+            transfer_failure(RpcErrorCode::Internal, side, phase, "invalid_response"),
+            &error,
+        ),
     }
 }
 
-fn frame_error(side: &str, error: FrameError) -> DomainError {
-    let code = match error {
-        FrameError::Eof | FrameError::Truncated | FrameError::Io(_) | FrameError::Unusable => {
-            RpcErrorCode::DaemonUnavailable
+fn frame_error(side: &str, phase: &str, error: FrameError) -> DomainError {
+    let (code, reason, io_error) = match error {
+        FrameError::Eof => (RpcErrorCode::DaemonUnavailable, "eof", None),
+        FrameError::Truncated => (RpcErrorCode::DaemonUnavailable, "truncated", None),
+        FrameError::Io(error) => (RpcErrorCode::DaemonUnavailable, "io", Some(error)),
+        FrameError::Unusable => (RpcErrorCode::DaemonUnavailable, "unusable", None),
+        FrameError::UnexpectedInput => (RpcErrorCode::BadRequest, "unexpected_input", None),
+        FrameError::TooLarge => (RpcErrorCode::BadRequest, "frame_too_large", None),
+        FrameError::InvalidKind => (RpcErrorCode::BadRequest, "invalid_kind", None),
+        FrameError::InvalidVarint => (RpcErrorCode::BadRequest, "invalid_length", None),
+        FrameError::UnsupportedMinor { .. } => {
+            (RpcErrorCode::BadRequest, "unsupported_message", None)
         }
-        _ => RpcErrorCode::BadRequest,
+        FrameError::Encode(_) => (RpcErrorCode::Internal, "frame_encode", None),
+        FrameError::WritePending => (RpcErrorCode::Internal, "write_pending", None),
     };
-    DomainError::new(code, format!("transfer {side} stream failed: {error}"))
+    let mut result = transfer_failure(code, side, phase, reason);
+    if let Some(error) = io_error {
+        result = remote_exec_proto::system_error::with_io(result, None, &error);
+    }
+    result
+}
+
+fn transfer_failure(code: RpcErrorCode, side: &str, phase: &str, reason: &str) -> DomainError {
+    DomainError::new(code, "")
+        .with_operation("transfer")
+        .with_extension("side", ExtensionValue::string(side))
+        .with_extension("phase", ExtensionValue::string(phase))
+        .with_extension("reason", ExtensionValue::string(reason))
+}
+
+fn invalid_transfer_kind(reason: &str, kind: MessageKind) -> DomainError {
+    DomainError::new(RpcErrorCode::BadRequest, "")
+        .with_operation("transfer")
+        .with_extension("reason", ExtensionValue::string(reason))
+        .with_extension("frame", ExtensionValue::string(kind.name()))
+}
+
+fn invalid_transfer_state(reason: &str) -> DomainError {
+    transfer_failure(RpcErrorCode::BadRequest, "destination", "validate", reason)
 }
 
 fn unconfirmed(error: DomainError, cleanup_error: Option<DomainError>) -> DomainError {
     error.with_transfer_unconfirmed(cleanup_error.as_ref())
 }
 
-async fn endpoint(state: &crate::BrokerState, target: &str) -> anyhow::Result<Endpoint> {
-    let (link, deadline, cleanup_timeout) = state.transfer_endpoint(target).await?;
+async fn endpoint(
+    state: &crate::BrokerState,
+    target: &str,
+    side: &str,
+) -> anyhow::Result<Endpoint> {
+    let (link, deadline, cleanup_timeout) =
+        state.transfer_endpoint(target).await.map_err(|error| {
+            if let Some(domain) = crate::error_context::domain_error(&error) {
+                let code = match RpcErrorCode::from_wire_value(domain.code.as_str()) {
+                    Some(
+                        code @ (RpcErrorCode::RequestTimeout | RpcErrorCode::DaemonUnavailable),
+                    ) => code,
+                    _ => return error,
+                };
+                let reason = if code == RpcErrorCode::RequestTimeout {
+                    "timeout"
+                } else {
+                    "unavailable"
+                };
+                return crate::error_context::attach_native_io(
+                    transfer_failure(code, side, "setup", reason),
+                    &error,
+                )
+                .into();
+            }
+            crate::error_context::attach_native_io(
+                transfer_failure(RpcErrorCode::DaemonUnavailable, side, "setup", "transport"),
+                &error,
+            )
+            .into()
+        })?;
     Ok(Endpoint {
         link,
         deadline,
@@ -476,13 +592,22 @@ fn invalid_input(message: impl Into<String>) -> DomainError {
 }
 
 fn cancelled() -> DomainError {
-    DomainError::new(RpcErrorCode::TransferFailed, "transfer cancelled by caller")
+    transfer_failure(
+        RpcErrorCode::TransferFailed,
+        "broker",
+        "relay",
+        "caller_cancelled",
+    )
 }
 
 fn decode_wire_error(body: &[u8], minor: u16) -> Result<DomainError, DomainError> {
     message_codec::decode::<msg::Error>(body, minor)
         .map(|error| remote_exec_proto::transfer::error_from_wire(&error))
-        .map_err(|error| invalid_input(format!("invalid transfer error: {error}")))
+        .map_err(|_| {
+            DomainError::new(RpcErrorCode::BadRequest, "")
+                .with_operation("transfer")
+                .with_extension("reason", ExtensionValue::string("invalid_transfer_error"))
+        })
 }
 
 #[cfg(test)]

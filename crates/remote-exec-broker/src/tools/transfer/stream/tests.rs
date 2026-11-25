@@ -12,19 +12,94 @@ type TestStream = Framed<DuplexStream>;
 fn endpoint_error_projection_keeps_full_cause_and_remote_partial_fields() {
     let native = anyhow::Error::new(std::io::Error::from_raw_os_error(13))
         .context("opening transfer endpoint");
-    let projected = client_error(DaemonClientError::Transport(native));
+    let projected = client_error(DaemonClientError::Transport(native), "source", "setup");
     assert_eq!(
         projected.code.as_str(),
         RpcErrorCode::DaemonUnavailable.wire_value()
     );
-    assert!(projected.message.contains("opening transfer endpoint"));
-    assert!(projected.message.contains("13"));
+    assert!(projected.message.is_empty());
+    assert_eq!(
+        projected
+            .details
+            .get("side")
+            .and_then(|value| value.as_str()),
+        Some("source")
+    );
+    assert_eq!(
+        projected
+            .details
+            .get("phase")
+            .and_then(|value| value.as_str()),
+        Some("setup")
+    );
+    assert_eq!(
+        projected.system.as_ref().and_then(|system| system.os_code),
+        Some(13)
+    );
     let original = remote_exec_proto::transfer::with_partial(unknown_unavailable(), &complete());
     assert_eq!(
-        client_error(DaemonClientError::Rpc {
-            error: original.clone()
-        }),
+        client_error(
+            DaemonClientError::Rpc {
+                error: original.clone()
+            },
+            "destination",
+            "setup",
+        ),
         original
+    );
+}
+
+#[test]
+fn frame_failures_keep_transfer_side_phase_reason_and_native_io() {
+    let error = frame_error(
+        "destination",
+        "write",
+        FrameError::Io(std::io::Error::from_raw_os_error(32)),
+    );
+    assert_eq!(
+        error.code.as_str(),
+        RpcErrorCode::DaemonUnavailable.wire_value()
+    );
+    assert_eq!(error.message, "");
+    assert_eq!(
+        error.details.get("side").and_then(|value| value.as_str()),
+        Some("destination")
+    );
+    assert_eq!(
+        error.details.get("phase").and_then(|value| value.as_str()),
+        Some("write")
+    );
+    assert_eq!(
+        error.details.get("reason").and_then(|value| value.as_str()),
+        Some("io")
+    );
+    assert_eq!(
+        error.system.as_ref().and_then(|system| system.os_code),
+        Some(32)
+    );
+}
+
+#[test]
+fn transfer_rendering_uses_the_stable_code_and_phase_facts() {
+    let error = transfer_failure(RpcErrorCode::RequestTimeout, "source", "setup", "timeout");
+    let rendered = crate::error_context::render(error);
+    assert_eq!(
+        rendered.message,
+        "The transfer timed out. Transfer side `source`. Transfer phase `setup`."
+    );
+    assert_eq!(rendered.code.as_str(), "request_timeout");
+
+    let cancelled = crate::error_context::render(super::cancelled());
+    assert_eq!(
+        cancelled.message,
+        "The transfer was cancelled. Transfer side `broker`. Transfer phase `relay`."
+    );
+
+    let invalid =
+        crate::error_context::render(frame_error("source", "read", FrameError::InvalidVarint));
+    assert_eq!(
+        invalid.message,
+        "The transfer stream was invalid. Transfer side `source`. Transfer phase `read`."
     );
 }
 

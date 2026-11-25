@@ -3,6 +3,17 @@ use remote_exec_proto::id_tlv::extensions::{ExtensionValue, Extensions};
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{ErrorSummary, SystemContext};
 
+pub(crate) fn attach_native_io(error: Error, cause: &anyhow::Error) -> Error {
+    if let Some(cause) = cause
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+    {
+        remote_exec_proto::system_error::with_io(error, None, cause)
+    } else {
+        error
+    }
+}
+
 /// Extract the error facts. The anyhow chain remains available to local logs.
 pub(crate) fn domain_error(error: &anyhow::Error) -> Option<Error> {
     error
@@ -85,6 +96,10 @@ fn message(
         Some(StdinClosed) => "Input is closed for this session.",
         Some(StdinWriteTimeout) => "Writing to the session input timed out.",
         Some(ExecSessionLockTimeout) => "Waiting for session input access timed out.",
+        Some(RequestTimeout) if operation == Some("transfer") => "The transfer timed out.",
+        Some(RequestTimeout) if operation == Some("transcript_sink") => {
+            "The transcript sink request timed out."
+        }
         Some(RequestTimeout) => "The request timed out.",
         Some(Internal | FileReadFailed) if operation == Some("exec_replay") => {
             "Could not read the saved exec output."
@@ -104,6 +119,58 @@ fn message(
         Some(Internal) if operation == Some("exec_wait") => {
             "Could not determine the process exit status."
         }
+        Some(Internal | FileReadFailed) if operation == Some("exec_archive") => {
+            "Could not read the saved exec output archive."
+        }
+        Some(Internal | FileWriteFailed) if operation == Some("exec_archive") => {
+            "Could not save the exec output archive."
+        }
+        Some(Internal | FileReadFailed)
+            if matches!(operation, Some("transcript_open" | "transcript_read")) =>
+        {
+            "Could not read saved exec output."
+        }
+        Some(Internal | FileWriteFailed)
+            if matches!(
+                operation,
+                Some("transcript_append" | "transcript_gap" | "transcript_seal")
+            ) =>
+        {
+            "Could not save exec output."
+        }
+        Some(Internal | DaemonUnavailable | BadRequest | FileReadFailed | FileWriteFailed)
+            if operation == Some("transcript_sink") =>
+        {
+            match details.get("phase").and_then(ExtensionValue::as_str) {
+                Some("open") => "Could not open the transcript sink.",
+                Some("append") | Some("append_read") | Some("append_write") => {
+                    "Could not append transcript output."
+                }
+                Some("gap") | Some("gap_read") | Some("gap_write") => {
+                    "Could not record the transcript gap."
+                }
+                Some("read") | Some("read_header") | Some("read_payload") => {
+                    "Could not read transcript output."
+                }
+                Some("seal") | Some("seal_read") | Some("seal_write") => {
+                    "Could not seal the transcript."
+                }
+                _ => "The transcript sink operation failed.",
+            }
+        }
+        Some(DaemonUnavailable) if operation == Some("transfer") => {
+            "The transfer endpoint became unavailable."
+        }
+        Some(TransferFailed) if operation == Some("transfer") => match reason {
+            Some("caller_cancelled") => "The transfer was cancelled.",
+            _ => "The transfer failed.",
+        },
+        Some(BadRequest) if operation == Some("transfer") => match reason {
+            Some("invalid_transfer_source_message") | Some("invalid_source_completion") => {
+                "The transfer source sent an invalid frame."
+            }
+            _ => "The transfer stream was invalid.",
+        },
         Some(Internal) if operation == Some("image_read") && reason == Some("source_truncated") => {
             "The image source ended before its declared size."
         }
@@ -217,6 +284,7 @@ fn message(
             }
             _ if operation == Some("transcript_gap") => "The transcript gap is invalid.",
             _ if operation == Some("transcript_seal") => "The transcript seal is invalid.",
+            _ if operation == Some("transfer") => "The transfer stream was invalid.",
             _ => "The request is invalid.",
         },
         Some(PatchFailed) => match reason {
@@ -282,6 +350,17 @@ fn message(
         .and_then(ExtensionValue::as_str)
     {
         message.push_str(&format!(" Limit resource `{resource}`."));
+    }
+    if let Some(side) = details.get("side").and_then(ExtensionValue::as_str) {
+        message.push_str(&format!(" Transfer side `{side}`."));
+    }
+    if let Some(phase) = details.get("phase").and_then(ExtensionValue::as_str) {
+        if operation == Some("transfer") {
+            message.push_str(&format!(" Transfer phase `{phase}`."));
+        }
+    }
+    if let Some(frame) = details.get("frame").and_then(ExtensionValue::as_str) {
+        message.push_str(&format!(" Frame `{frame}`."));
     }
     if let Some(system) = system {
         if let Some(endpoint) = &system.endpoint {
@@ -394,6 +473,34 @@ mod tests {
         assert_eq!(
             render(short_file).message,
             "The file payload length did not match the request."
+        );
+    }
+
+    #[test]
+    fn renders_broker_local_transfer_and_archive_failures_by_operation() {
+        let transfer = Error::new(RpcErrorCode::DaemonUnavailable, "")
+            .with_operation("transfer")
+            .with_extension("side", ExtensionValue::string("source"))
+            .with_extension("phase", ExtensionValue::string("read"));
+        assert_eq!(
+            render(transfer).message,
+            "The transfer endpoint became unavailable. Transfer side `source`. Transfer phase `read`."
+        );
+
+        let sink = Error::new(RpcErrorCode::RequestTimeout, "")
+            .with_operation("transcript_sink")
+            .with_extension("phase", ExtensionValue::string("append_wait"));
+        assert_eq!(
+            render(sink).message,
+            "The transcript sink request timed out."
+        );
+
+        let archive = Error::new(RpcErrorCode::FileWriteFailed, "")
+            .with_operation("exec_archive")
+            .with_extension("phase", ExtensionValue::string("write"));
+        assert_eq!(
+            render(archive).message,
+            "Could not save the exec output archive."
         );
     }
 }

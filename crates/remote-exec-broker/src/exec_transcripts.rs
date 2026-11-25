@@ -50,16 +50,32 @@ fn archive_operation_error(
 ) -> anyhow::Error {
     let domain = match transcript {
         ViewTranscript::Memory => None,
-        ViewTranscript::Local(_) => error.downcast_ref::<std::io::Error>().and_then(|io| {
-            use std::io::ErrorKind;
-            if matches!(
-                io.kind(),
-                ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
-            ) {
-                return None;
-            }
-            Some(DomainError::new(code, io.to_string()))
-        }),
+        ViewTranscript::Local(_) => error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .and_then(|io| {
+                use std::io::ErrorKind;
+                if matches!(
+                    io.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) {
+                    return None;
+                }
+                let phase = match code {
+                    RpcErrorCode::FileReadFailed => "read",
+                    _ => "write",
+                };
+                Some(remote_exec_proto::system_error::with_io(
+                    DomainError::new(code, "")
+                        .with_operation("exec_archive")
+                        .with_extension(
+                            "phase",
+                            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(phase),
+                        ),
+                    None,
+                    io,
+                ))
+            }),
         ViewTranscript::Remote(_) => error
             .downcast_ref::<DomainError>()
             .filter(|domain| !domain.retryable)
@@ -2074,6 +2090,39 @@ mod tests {
             .await
             .unwrap();
         (root, transcripts, view, sessions)
+    }
+
+    #[tokio::test]
+    async fn local_archive_failure_keeps_native_io_and_operation_phase() {
+        let (_root, transcripts, _view, _sessions) = context().await;
+        let store = transcripts.local_store().await.unwrap();
+        let error = archive_operation_error(
+            &ViewTranscript::Local(store),
+            anyhow::Error::new(std::io::Error::from_raw_os_error(13))
+                .context("writing archive payload"),
+            None,
+            RpcErrorCode::FileWriteFailed,
+        );
+        let archive = error.downcast_ref::<ArchiveFailure>().unwrap();
+        assert_eq!(archive.error.code.as_str(), "file_write_failed");
+        assert_eq!(archive.error.message, "");
+        assert_eq!(archive.error.operation.as_deref(), Some("exec_archive"));
+        assert_eq!(
+            archive
+                .error
+                .details
+                .get("phase")
+                .and_then(|value| value.as_str()),
+            Some("write")
+        );
+        assert_eq!(
+            archive
+                .error
+                .system
+                .as_ref()
+                .and_then(|system| system.os_code),
+            Some(13)
+        );
     }
 
     fn event_stream(values: Vec<ExecEvent>) -> ExecStream {

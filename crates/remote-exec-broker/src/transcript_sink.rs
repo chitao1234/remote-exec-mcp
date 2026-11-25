@@ -9,8 +9,10 @@ use std::future::Future;
 use std::task::Poll;
 use std::time::Duration;
 
-use remote_exec_mux::{FrameWrite, MuxStream, read_frame, write_message};
+use remote_exec_mux::{FrameError, FrameWrite, MuxStream, read_frame, write_message};
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
+use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
     GapInfo, TranscriptAppendHeader, TranscriptOpenMode, TranscriptOpenResult, TranscriptRead,
     TranscriptReadResult, TranscriptSeal,
@@ -24,6 +26,80 @@ pub(crate) const SINK_WINDOW_BYTES: usize = 2 * 1024 * 1024;
 
 type SinkReadResult = anyhow::Result<(TranscriptReadResult, Vec<u8>)>;
 type SinkReadReply = oneshot::Sender<SinkReadResult>;
+
+fn sink_failure(code: RpcErrorCode, phase: &str, reason: &str) -> remote_exec_proto::error::Error {
+    remote_exec_proto::error::Error::new(code, "")
+        .with_operation("transcript_sink")
+        .with_extension("side", ExtensionValue::string("local"))
+        .with_extension("phase", ExtensionValue::string(phase))
+        .with_extension("reason", ExtensionValue::string(reason))
+}
+
+fn sink_frame_failure(phase: &str, error: FrameError) -> anyhow::Error {
+    let (code, reason, io_error) = match error {
+        FrameError::Eof => (RpcErrorCode::DaemonUnavailable, "eof", None),
+        FrameError::Truncated => (RpcErrorCode::DaemonUnavailable, "truncated", None),
+        FrameError::Io(error) => (RpcErrorCode::DaemonUnavailable, "io", Some(error)),
+        FrameError::Unusable => (RpcErrorCode::DaemonUnavailable, "unusable", None),
+        FrameError::UnexpectedInput => (RpcErrorCode::BadRequest, "unexpected_input", None),
+        FrameError::TooLarge => (RpcErrorCode::BadRequest, "frame_too_large", None),
+        FrameError::InvalidKind => (RpcErrorCode::BadRequest, "invalid_kind", None),
+        FrameError::InvalidVarint => (RpcErrorCode::BadRequest, "invalid_length", None),
+        FrameError::UnsupportedMinor { .. } => {
+            (RpcErrorCode::BadRequest, "unsupported_message", None)
+        }
+        FrameError::Encode(_) => (RpcErrorCode::Internal, "frame_encode", None),
+        FrameError::WritePending => (RpcErrorCode::Internal, "write_pending", None),
+    };
+    let failure = sink_failure(code, phase, reason);
+    match io_error {
+        Some(error) => {
+            remote_exec_proto::system_error::with_io(failure, Some("local"), &error).into()
+        }
+        None => failure.into(),
+    }
+}
+
+fn sink_client_failure(
+    error: crate::daemon_client::DaemonClientError,
+    phase: &str,
+) -> anyhow::Error {
+    use crate::daemon_client::DaemonClientError;
+
+    match error {
+        DaemonClientError::Rpc { error } => error.into(),
+        DaemonClientError::RequestTimeout(cause) => crate::error_context::attach_native_io(
+            sink_failure(RpcErrorCode::RequestTimeout, phase, "timeout"),
+            &cause,
+        )
+        .into(),
+        DaemonClientError::Transport(cause) => crate::error_context::attach_native_io(
+            sink_failure(RpcErrorCode::DaemonUnavailable, phase, "transport"),
+            &cause,
+        )
+        .into(),
+        DaemonClientError::ConnectionRejected(cause) => crate::error_context::attach_native_io(
+            sink_failure(
+                RpcErrorCode::DaemonUnavailable,
+                phase,
+                "connection_rejected",
+            ),
+            &cause,
+        )
+        .into(),
+        DaemonClientError::Decode(cause) => crate::error_context::attach_native_io(
+            sink_failure(RpcErrorCode::Internal, phase, "invalid_response"),
+            &cause,
+        )
+        .into(),
+    }
+}
+
+fn sink_protocol_failure(phase: &str, reason: &str, kind: MessageKind) -> anyhow::Error {
+    sink_failure(RpcErrorCode::BadRequest, phase, reason)
+        .with_extension("frame", ExtensionValue::string(kind.name()))
+        .into()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct TranscriptLocation {
@@ -49,13 +125,8 @@ impl PendingTranscriptAppend {
     pub(crate) async fn wait(&mut self) -> anyhow::Result<TranscriptLocation> {
         tokio::time::timeout_at(self.deadline, &mut self.response)
             .await
-            .map_err(|_| {
-                remote_exec_proto::error::Error::new(
-                    remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
-                    "transcript sink append timed out",
-                )
-            })?
-            .map_err(|_| anyhow::anyhow!("transcript sink is closed"))?
+            .map_err(|_| sink_failure(RpcErrorCode::RequestTimeout, "append_wait", "timeout"))?
+            .map_err(|_| sink_failure(RpcErrorCode::Internal, "append_wait", "sink_closed"))?
     }
 }
 
@@ -117,18 +188,13 @@ impl RemoteTranscriptSink {
             self.requests
                 .send(make_request(reply))
                 .await
-                .map_err(|_| anyhow::anyhow!("transcript sink is closed"))?;
+                .map_err(|_| sink_failure(RpcErrorCode::Internal, "queue", "sink_closed"))?;
             response
                 .await
-                .map_err(|_| anyhow::anyhow!("transcript sink is closed"))?
+                .map_err(|_| sink_failure(RpcErrorCode::Internal, "response", "sink_closed"))?
         })
         .await
-        .map_err(|_| {
-            remote_exec_proto::error::Error::new(
-                remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
-                "transcript sink request timed out",
-            )
-        })?
+        .map_err(|_| sink_failure(RpcErrorCode::RequestTimeout, "request", "timeout"))?
     }
 
     pub(crate) async fn open(&self) -> anyhow::Result<TranscriptLocation> {
@@ -196,8 +262,8 @@ impl RemoteTranscriptSink {
             }),
         )
         .await
-        .map_err(|_| anyhow::anyhow!("transcript sink queue timed out"))?
-        .map_err(|_| anyhow::anyhow!("transcript sink is closed"))?;
+        .map_err(|_| sink_failure(RpcErrorCode::RequestTimeout, "append_queue", "timeout"))?
+        .map_err(|_| sink_failure(RpcErrorCode::Internal, "append_queue", "sink_closed"))?;
         Ok(PendingTranscriptAppend { response, deadline })
     }
 
@@ -317,18 +383,28 @@ async fn seal_archive(
     open_with_mode(manager, TranscriptOpenMode::Continue, seal.captured_through).await?;
     let stream = manager.stream.as_mut().unwrap();
     let minor = stream.protocol_minor();
-    write_message::<msg::TranscriptSeal>(stream, &seal).await?;
-    let (kind, body) = read_frame(stream).await?;
+    write_message::<msg::TranscriptSeal>(stream, &seal)
+        .await
+        .map_err(|error| sink_frame_failure("seal_write", error))?;
+    let (kind, body) = read_frame(stream)
+        .await
+        .map_err(|error| sink_frame_failure("seal_read", error))?;
     if kind == MessageKind::Error {
         let error: remote_exec_proto::wire_contract::Error =
-            message_codec::decode::<msg::Error>(&body, minor)?;
+            message_codec::decode::<msg::Error>(&body, minor).map_err(|_| {
+                sink_failure(RpcErrorCode::Internal, "seal_read", "invalid_error_frame")
+            })?;
         return Err(remote_exec_mux::wire_to_domain(&error).into());
     }
-    anyhow::ensure!(
-        kind == MessageKind::TranscriptSealed,
-        "unexpected transcript seal response"
-    );
-    let sealed = message_codec::decode::<msg::TranscriptSealed>(&body, minor)?;
+    if kind != MessageKind::TranscriptSealed {
+        return Err(sink_protocol_failure(
+            "seal_read",
+            "unexpected_response",
+            kind,
+        ));
+    }
+    let sealed = message_codec::decode::<msg::TranscriptSealed>(&body, minor)
+        .map_err(|_| sink_failure(RpcErrorCode::Internal, "seal_read", "invalid_response"))?;
     let location = manager.location.as_mut().unwrap();
     location.earliest_offset = sealed.earliest_offset;
     location.seal = Some(seal);
@@ -342,22 +418,36 @@ async fn record_gap(manager: &mut Manager, gap: &GapInfo) -> anyhow::Result<Tran
         .as_mut()
         .ok_or_else(|| anyhow::anyhow!("transcript sink stream is missing"))?;
     let minor = stream.protocol_minor();
-    write_message::<msg::ExecGap>(stream, gap).await?;
-    let (kind, body) = read_frame(stream).await?;
+    write_message::<msg::ExecGap>(stream, gap)
+        .await
+        .map_err(|error| sink_frame_failure("gap_write", error))?;
+    let (kind, body) = read_frame(stream)
+        .await
+        .map_err(|error| sink_frame_failure("gap_read", error))?;
     let ack = match kind {
-        MessageKind::TranscriptAck => message_codec::decode::<msg::TranscriptAck>(&body, minor)?,
+        MessageKind::TranscriptAck => message_codec::decode::<msg::TranscriptAck>(&body, minor)
+            .map_err(|_| sink_failure(RpcErrorCode::Internal, "gap_read", "invalid_ack"))?,
         MessageKind::Error => {
             let error: remote_exec_proto::wire_contract::Error =
-                message_codec::decode::<msg::Error>(&body, minor)?;
+                message_codec::decode::<msg::Error>(&body, minor).map_err(|_| {
+                    sink_failure(RpcErrorCode::Internal, "gap_read", "invalid_error_frame")
+                })?;
             return Err(remote_exec_mux::wire_to_domain(&error).into());
         }
-        other => anyhow::bail!("unexpected transcript gap response {}", other.name()),
+        other => {
+            return Err(sink_protocol_failure(
+                "gap_read",
+                "unexpected_response",
+                other,
+            ));
+        }
     };
     let through = ack.through_offset;
-    anyhow::ensure!(
-        through >= gap.to_offset,
-        "transcript gap acknowledgement is behind its logical end"
-    );
+    if through < gap.to_offset {
+        return Err(
+            sink_failure(RpcErrorCode::BadRequest, "gap_read", "ack_before_gap_end").into(),
+        );
+    }
     let location = manager.location.as_mut().unwrap();
     location.received_offset = through;
     location.earliest_offset = location.earliest_offset.max(ack.earliest_offset);
@@ -399,19 +489,34 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
             max_bytes,
         },
     )
-    .await?;
-    let (kind, body) = read_frame(stream).await?;
+    .await
+    .map_err(|error| sink_frame_failure("read_write", error))?;
+    let (kind, body) = read_frame(stream)
+        .await
+        .map_err(|error| sink_frame_failure("read_header", error))?;
     match kind {
         MessageKind::TranscriptReadResult => {
             let result: TranscriptReadResult =
-                message_codec::decode::<msg::TranscriptReadResult>(&body, minor)?;
-            anyhow::ensure!(
-                result.length <= max_bytes,
-                "transcript read exceeds its requested byte count"
-            );
-            let (kind, bytes) = read_frame(stream).await?;
+                message_codec::decode::<msg::TranscriptReadResult>(&body, minor).map_err(|_| {
+                    sink_failure(RpcErrorCode::Internal, "read_header", "invalid_response")
+                })?;
+            if result.length > max_bytes {
+                return Err(sink_failure(
+                    RpcErrorCode::BadRequest,
+                    "read_header",
+                    "response_over_limit",
+                )
+                .into());
+            }
+            let (kind, bytes) = read_frame(stream)
+                .await
+                .map_err(|error| sink_frame_failure("read_payload", error))?;
             if kind != MessageKind::RawData || bytes.len() as u64 != result.length {
-                anyhow::bail!("invalid transcript read payload");
+                return Err(sink_protocol_failure(
+                    "read_payload",
+                    "invalid_payload",
+                    kind,
+                ));
             }
             let location = manager.location.as_mut().unwrap();
             location.earliest_offset = location.earliest_offset.max(result.earliest_offset);
@@ -421,10 +526,16 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
         }
         MessageKind::Error => {
             let error: remote_exec_proto::wire_contract::Error =
-                message_codec::decode::<msg::Error>(&body, minor)?;
+                message_codec::decode::<msg::Error>(&body, minor).map_err(|_| {
+                    sink_failure(RpcErrorCode::Internal, "read_header", "invalid_error_frame")
+                })?;
             Err(remote_exec_mux::wire_to_domain(&error).into())
         }
-        other => anyhow::bail!("unexpected transcript read frame {}", other.name()),
+        other => Err(sink_protocol_failure(
+            "read_header",
+            "unexpected_response",
+            other,
+        )),
     }
 }
 
@@ -444,8 +555,8 @@ async fn open_with_mode(
         .backend
         .open_transcript_sink(&manager.public_session_id, mode, from_offset)
         .await
-        .map_err(crate::daemon_client::DaemonClientError::into_anyhow)?
-        .ok_or_else(|| anyhow::anyhow!("local endpoint does not support transcript sinks"))?;
+        .map_err(|error| sink_client_failure(error, "open"))?
+        .ok_or_else(|| sink_failure(RpcErrorCode::Internal, "open", "sink_unsupported"))?;
     let (stream, result) = opened;
     let location = location_from(&result);
     manager.abort = Some(stream.abort_guard());
@@ -460,8 +571,27 @@ struct AppendReply {
 }
 
 fn append_failure(error: &anyhow::Error) -> anyhow::Error {
-    crate::error_context::domain_error(error)
-        .map_or_else(|| anyhow::anyhow!(format!("{error:#}")), Into::into)
+    if let Some(error) = crate::error_context::domain_error(error) {
+        return error.into();
+    }
+    let has_native_io = error
+        .chain()
+        .any(|cause| cause.downcast_ref::<std::io::Error>().is_some());
+    let failure = sink_failure(
+        if has_native_io {
+            RpcErrorCode::FileWriteFailed
+        } else {
+            RpcErrorCode::Internal
+        },
+        "append",
+        if has_native_io {
+            "storage_failure"
+        } else {
+            "broker_relay_failed"
+        },
+    );
+    let failure = crate::error_context::attach_native_io(failure, error);
+    failure.into()
 }
 
 // One stream owner polls reads and writes together. Appends already accepted by
@@ -500,10 +630,14 @@ async fn append_pipeline(
                 if reply.is_closed() {
                     anyhow::bail!("transcript append waiter was cancelled");
                 }
-                anyhow::ensure!(
-                    from_offset <= next,
-                    "transcript append starts beyond sent output"
-                );
+                if from_offset > next {
+                    return Err(sink_failure(
+                        RpcErrorCode::BadRequest,
+                        "append",
+                        "append_starts_beyond_sent_output",
+                    )
+                    .into());
+                }
                 let skip = next.saturating_sub(from_offset).min(bytes.len() as u64) as usize;
                 if skip == bytes.len() {
                     let through = from_offset + bytes.len() as u64;
@@ -525,13 +659,21 @@ async fn append_pipeline(
                             length: bytes.len() as u64,
                         },
                         minor,
-                    )?;
+                    )
+                    .map_err(|_| {
+                        sink_failure(RpcErrorCode::Internal, "append_write", "header_encode")
+                    })?;
                     next += bytes.len() as u64;
                     replies.push_back(AppendReply {
                         through: next,
                         reply,
                     });
-                    manager.stream.as_mut().unwrap().enqueue_encoded(header)?;
+                    manager
+                        .stream
+                        .as_mut()
+                        .unwrap()
+                        .enqueue_encoded(header)
+                        .map_err(|error| sink_frame_failure("append_write", error))?;
                     sending = Some((
                         remote_exec_proto::message_codec::MessageBody::new(bytes),
                         false,
@@ -575,37 +717,54 @@ async fn append_pipeline(
                 Event::Request(None) => anyhow::bail!("transcript sink is closed"),
                 Event::Progress(progress) => {
                     if let Some(result) = progress.flushed {
-                        result?;
+                        result.map_err(|error| sink_frame_failure("append_write", error))?;
                         let (mut bytes, payload) = sending.take().unwrap();
                         if !payload {
                             manager
                                 .stream
                                 .as_mut()
                                 .unwrap()
-                                .enqueue_owned_frame(MessageKind::RawData, &mut bytes)?;
+                                .enqueue_owned_frame(MessageKind::RawData, &mut bytes)
+                                .map_err(|error| sink_frame_failure("append_write", error))?;
                             sending = Some((bytes, true));
                         }
                     }
                     let Some(frame) = progress.frame else {
                         continue;
                     };
-                    let (kind, body) = frame?;
+                    let (kind, body) =
+                        frame.map_err(|error| sink_frame_failure("append_read", error))?;
                     if kind == MessageKind::Error {
                         let error: remote_exec_proto::wire_contract::Error =
-                            message_codec::decode::<msg::Error>(&body, minor)?;
+                            message_codec::decode::<msg::Error>(&body, minor).map_err(|_| {
+                                sink_failure(
+                                    RpcErrorCode::Internal,
+                                    "append_read",
+                                    "invalid_error_frame",
+                                )
+                            })?;
                         return Err(remote_exec_mux::wire_to_domain(&error).into());
                     }
-                    anyhow::ensure!(
-                        kind == MessageKind::TranscriptAck,
-                        "unexpected transcript append response"
-                    );
-                    let ack = message_codec::decode::<msg::TranscriptAck>(&body, minor)?;
+                    if kind != MessageKind::TranscriptAck {
+                        return Err(sink_protocol_failure(
+                            "append_read",
+                            "unexpected_response",
+                            kind,
+                        ));
+                    }
+                    let ack = message_codec::decode::<msg::TranscriptAck>(&body, minor).map_err(
+                        |_| sink_failure(RpcErrorCode::Internal, "append_read", "invalid_ack"),
+                    )?;
                     let through = ack.through_offset;
                     let location = manager.location.as_mut().unwrap();
-                    anyhow::ensure!(
-                        through >= location.received_offset && through <= next,
-                        "transcript acknowledgement is outside submitted output"
-                    );
+                    if through < location.received_offset || through > next {
+                        return Err(sink_failure(
+                            RpcErrorCode::BadRequest,
+                            "append_read",
+                            "ack_outside_submitted_output",
+                        )
+                        .into());
+                    }
                     location.received_offset = through;
                     location.earliest_offset = location.earliest_offset.max(ack.earliest_offset);
                     location.total_bytes = location.total_bytes.max(through);
@@ -768,11 +927,13 @@ pub(crate) mod tests {
                 .unwrap();
                 for pending in [&mut first, &mut second] {
                     let error = pending.wait().await.unwrap_err();
-                    assert!(
-                        error
-                            .to_string()
-                            .contains("acknowledgement is outside submitted output"),
-                        "{error}"
+                    let error = error
+                        .downcast_ref::<remote_exec_proto::error::Error>()
+                        .unwrap();
+                    assert_eq!(error.code.as_str(), "bad_request");
+                    assert_eq!(
+                        error.details.get("reason").and_then(|value| value.as_str()),
+                        Some("ack_outside_submitted_output")
                     );
                 }
                 peer.abort_handle().closed().await;
@@ -846,11 +1007,13 @@ pub(crate) mod tests {
                 peer.abort_handle().closed().await;
             }
             let error = first.await.unwrap().unwrap_err();
-            assert!(
-                error
-                    .to_string()
-                    .contains("invalid transcript read payload"),
-                "{error}"
+            let error = error
+                .downcast_ref::<remote_exec_proto::error::Error>()
+                .unwrap();
+            assert_eq!(error.code.as_str(), "bad_request");
+            assert_eq!(
+                error.details.get("reason").and_then(|value| value.as_str()),
+                Some("invalid_payload")
             );
 
             let retry = tokio::spawn({
@@ -924,9 +1087,13 @@ pub(crate) mod tests {
                 let result = recording.await.unwrap();
                 if cursor < gap.to_offset {
                     let error = result.unwrap_err();
-                    assert!(
-                        error.to_string().contains("behind its logical end"),
-                        "{error}"
+                    let error = error
+                        .downcast_ref::<remote_exec_proto::error::Error>()
+                        .unwrap();
+                    assert_eq!(error.code.as_str(), "bad_request");
+                    assert_eq!(
+                        error.details.get("reason").and_then(|value| value.as_str()),
+                        Some("ack_before_gap_end")
                     );
                     peer.abort_handle().closed().await;
                 } else {
@@ -958,11 +1125,59 @@ pub(crate) mod tests {
             .context("writing transcript data")
             .context("archive append failed");
         for _ in 0..3 {
-            let projected = append_failure(&cause).to_string();
-            assert!(projected.contains("archive append failed"));
-            assert!(projected.contains("writing transcript data"));
-            assert!(projected.contains("13"));
+            let projected = append_failure(&cause);
+            let domain = projected
+                .downcast_ref::<remote_exec_proto::error::Error>()
+                .expect("broker-local failures become structured errors");
+            assert_eq!(domain.code.as_str(), "file_write_failed");
+            assert_eq!(domain.operation.as_deref(), Some("transcript_sink"));
+            assert_eq!(
+                domain.details.get("phase").and_then(|value| value.as_str()),
+                Some("append")
+            );
+            assert_eq!(
+                domain.system.as_ref().and_then(|system| system.os_code),
+                Some(13)
+            );
         }
+    }
+
+    #[test]
+    fn sink_failures_keep_machine_readable_phase_and_native_context() {
+        let cause = anyhow::Error::new(std::io::Error::from_raw_os_error(32));
+        let error = crate::error_context::attach_native_io(
+            sink_failure(RpcErrorCode::DaemonUnavailable, "append_write", "transport"),
+            &cause,
+        );
+        assert_eq!(error.message, "");
+        assert_eq!(error.operation.as_deref(), Some("transcript_sink"));
+        assert_eq!(
+            error.details.get("phase").and_then(|value| value.as_str()),
+            Some("append_write")
+        );
+        assert_eq!(
+            error.details.get("side").and_then(|value| value.as_str()),
+            Some("local")
+        );
+        assert_eq!(
+            error.system.as_ref().and_then(|system| system.os_code),
+            Some(32)
+        );
+    }
+
+    #[test]
+    fn append_failure_does_not_mislabel_non_io_relay_errors_as_storage_failures() {
+        let failure = append_failure(&anyhow::anyhow!("transcript append waiter was cancelled"));
+        let error = failure
+            .downcast_ref::<remote_exec_proto::error::Error>()
+            .unwrap();
+        assert_eq!(error.code.as_str(), "internal_error");
+        assert_eq!(error.operation.as_deref(), Some("transcript_sink"));
+        assert_eq!(
+            error.details.get("reason").and_then(|value| value.as_str()),
+            Some("broker_relay_failed")
+        );
+        assert!(error.system.is_none());
     }
 
     #[tokio::test]
