@@ -392,6 +392,43 @@ async fn apply_patch_size_failure_keeps_earlier_updates_and_allows_a_later_delet
 }
 
 #[tokio::test]
+async fn apply_patch_local_add_replaces_binary_and_oversized_old_contents() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let workdir = fixture.local_workdir();
+    std::fs::write(workdir.join("binary.txt"), [0xff, 0xfe, 0x00]).unwrap();
+    std::fs::File::create(workdir.join("large.txt"))
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .unwrap();
+    let result = fixture
+        .raw_tool_result(
+            "apply_patch",
+            serde_json::json!({
+                "target": "local",
+                "input": concat!(
+                    "*** Begin Patch\n",
+                    "*** Add File: binary.txt\n+first\n",
+                    "*** Add File: large.txt\n+second\n",
+                    "*** End Patch\n",
+                ),
+            }),
+        )
+        .await;
+    assert!(!result.is_error, "{}", result.text_output());
+    assert!(result.text_output().contains("A binary.txt"));
+    assert!(result.text_output().contains("A large.txt"));
+    assert_eq!(
+        std::fs::read(workdir.join("binary.txt")).unwrap(),
+        b"first\n"
+    );
+    assert_eq!(
+        std::fs::read(workdir.join("large.txt")).unwrap(),
+        b"second\n"
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn apply_patch_local_target_can_autodetect_existing_target_encoding_when_enabled() {
     let fixture =
         support::spawners::spawn_broker_with_local_target_apply_patch_encoding_autodetect().await;
