@@ -355,16 +355,23 @@ void drain_pool_work(BlockingPool& pool, EventLoop& loop) {
     // Flush owner-loop work first: a queued loop callback may submit its pool
     // job only after the worker fence has already been placed.
     on_loop(loop, []() {});
-    const auto done = std::make_shared<std::promise<void>>();
-    auto ready = done->get_future();
-    // Fence work submitted by the loop callbacks above without racing ordinary
-    // queue capacity. Its completions are posted back to the loop before this
-    // worker task returns, so the final loop fence observes them.
-    TEST_ASSERT(pool.post_cleanup([done]() { done->set_value(); }));
-    TEST_ASSERT_EQ(
-        (ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
-        (std::future_status::ready)
-    );
+    const auto fence = [&pool]() {
+        const auto done = std::make_shared<std::promise<void>>();
+        auto ready = done->get_future();
+        // Cleanup fences bypass ordinary queue capacity, so the test does not
+        // need to reserve a slot just to observe earlier admitted work.
+        TEST_ASSERT(pool.post_cleanup([done]() { done->set_value(); }));
+        TEST_ASSERT_EQ(
+            (ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
+            (std::future_status::ready)
+        );
+    };
+    // Worker completions can make loop callbacks release a final resource
+    // owner, whose destructor queues cleanup after the first fence. Fence the
+    // worker queue again after those loop callbacks have run.
+    fence();
+    on_loop(loop, []() {});
+    fence();
     on_loop(loop, []() {});
 }
 
