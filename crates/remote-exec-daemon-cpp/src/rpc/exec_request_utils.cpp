@@ -35,10 +35,11 @@ ExecPtySizeSpec requested_pty_size(bool has_size, const remote_exec::wire::ExecP
 ExecRequestFailure::ExecRequestFailure(
     remote_exec::contract::ErrorKind kind_value,
     const std::string& code_value,
-    const std::string& message_value
+    const std::string& message_value,
+    const char* reason_value
 )
-    : std::runtime_error(message_value), kind(kind_value), code(code_value),
-      message(message_value) {
+    : std::runtime_error(message_value), kind(kind_value), code(code_value), message(message_value),
+      reason(reason_value ? reason_value : "") {
 }
 
 ExecStartRequestSpec prepare_exec_start_request(

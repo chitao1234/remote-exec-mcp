@@ -131,11 +131,24 @@ void MuxSession::process_incremental_file_write(std::uint32_t stream_id) {
     using Step = remote_exec::mux::FiniteBodyInput::Step;
     if (step == Step::Waiting)
         return;
-    if (step == Step::Invalid) {
-        fail_file_write(
-            stream_id,
-            write_error("bad_request", "invalid or truncated file write content")
+    if (step != Step::Data && step != Step::End) {
+        auto error = write_error(
+            "bad_request",
+            step == Step::LengthMismatch ? "file write input is truncated or has the wrong length"
+            : step == Step::UnexpectedFrame ? "unexpected file write frame"
+            : step == Step::LimitExceeded   ? "file write frame exceeds its input limit"
+                                            : "invalid file write input"
         );
+        error.details.set(
+            "reason",
+            remote_exec::id_tlv::ExtensionValue::string(
+                step == Step::LengthMismatch    ? "file_write_length"
+                : step == Step::UnexpectedFrame ? "unexpected_file_frame"
+                : step == Step::LimitExceeded   ? "file_frame_limit"
+                                                : "invalid_file_stream"
+            )
+        );
+        fail_file_write(stream_id, error);
         return;
     }
     if (step == Step::End)

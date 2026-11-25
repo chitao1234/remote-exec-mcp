@@ -80,8 +80,13 @@ pub async fn apply_patch_local_detailed(
     );
     let parsed = parser::parse_patch(&req.patch)
         .map_err(|err| {
-            logged_bad_request(RpcErrorCode::PatchFailed, err.to_string())
-                .with_extension("reason", ExtensionValue::string(err.reason()))
+            let mut error = logged_bad_request(RpcErrorCode::PatchFailed, err.to_string())
+                .with_extension("reason", ExtensionValue::string(err.reason()));
+            if let Some(path) = err.path() {
+                error =
+                    error.with_extension("path", ExtensionValue::string(path.to_string_lossy()));
+            }
+            error
         })
         .map_err(PatchApplyFailure::without_updates)?;
     let resolved_cwd = crate::exec::resolve_workdir_for_operation(&state, req.workdir.as_deref())

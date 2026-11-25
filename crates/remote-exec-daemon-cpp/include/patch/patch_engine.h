@@ -46,6 +46,9 @@ public:
     PatchDiagnostic(const char* reason, const char* message)
         : PatchApplyPartialError(message, {}), reason(reason), hunk(0U) {}
 
+    PatchDiagnostic(const char* reason, const char* message, const std::string& action_path)
+        : PatchApplyPartialError(message, {}), reason(reason), path(action_path), hunk(0U) {}
+
     PatchDiagnostic(
         const PatchDiagnostic& failure,
         const std::string& path,

@@ -199,7 +199,9 @@ fn message(
             Some("stdin_utf8") => "The stdin payload is invalid or incomplete UTF-8.",
             Some("unexpected_file_frame") => "The file input stream contained an unexpected frame.",
             Some("file_frame_limit") => "A file input frame exceeded its size limit.",
+            Some("invalid_file_stream") => "The file input stream was malformed or truncated.",
             Some("file_write_length") => "The file payload length did not match the request.",
+            Some("stdin_frame_limit") => "A stdin input frame exceeded its size limit.",
             Some("invalid_transfer_accept") => "The transfer acceptance was malformed.",
             Some("invalid_transfer_error") => "The transfer error frame was malformed.",
             Some("expected_transfer_accept") => "The source expected a transfer acceptance.",
@@ -375,6 +377,23 @@ mod tests {
         assert_eq!(
             render(error).message,
             "The image exceeds a size or decoding limit. File `image.png`. Limit 8000. Limit resource `max_dimension`."
+        );
+    }
+
+    #[test]
+    fn renders_finite_input_classification_reasons() {
+        let oversized_stdin = Error::new(RpcErrorCode::BadRequest, "")
+            .with_extension("reason", ExtensionValue::string("stdin_frame_limit"));
+        assert_eq!(
+            render(oversized_stdin).message,
+            "A stdin input frame exceeded its size limit."
+        );
+
+        let short_file = Error::new(RpcErrorCode::BadRequest, "")
+            .with_extension("reason", ExtensionValue::string("file_write_length"));
+        assert_eq!(
+            render(short_file).message,
+            "The file payload length did not match the request."
         );
     }
 }

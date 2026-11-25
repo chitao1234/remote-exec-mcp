@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "core/id_tlv_extensions.h"
 #include "generated/contract.h"
 #include "generated/wire_types.h"
 
@@ -13,12 +14,14 @@ public:
     ExecRequestFailure(
         remote_exec::contract::ErrorKind kind,
         const std::string& code,
-        const std::string& message
+        const std::string& message,
+        const char* reason = nullptr
     );
 
     remote_exec::contract::ErrorKind kind;
     std::string code;
     std::string message;
+    std::string reason;
 };
 
 struct ExecPtySizeSpec {

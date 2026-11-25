@@ -154,6 +154,48 @@ void test_finite_body_checks_every_header_cut_and_fin_without_private_credit_sta
         TEST_ASSERT_EQ((body.next(0U, 37U, &piece)), (FiniteBodyInput::Step::End));
         TEST_ASSERT(received == payload.size() && credited == encoded.size());
     }
+
+    const auto expect_step = [](remote_exec::contract::MessageKind kind,
+                                const std::vector<std::uint8_t>& payload,
+                                std::uint64_t expected,
+                                FiniteBodyInput::Step wanted) {
+        auto input = std::make_shared<ReceiveInput>(4U, ReceiveInput::Consume());
+        FiniteBodyInput body(input, expected);
+        TEST_ASSERT(input->append(OwnedBytes(encode_envelope(kind, payload))));
+        EnvelopePiece piece;
+        TEST_ASSERT_EQ((body.next(0U, 64U, &piece)), (wanted));
+    };
+    expect_step(
+        remote_exec::contract::MessageKind::RawData,
+        std::vector<std::uint8_t>{'x', 'y'},
+        3U,
+        FiniteBodyInput::Step::Data
+    );
+    {
+        auto input = std::make_shared<ReceiveInput>(4U, ReceiveInput::Consume());
+        FiniteBodyInput body(input, 3U);
+        TEST_ASSERT(input->append(OwnedBytes(encode_envelope(
+            remote_exec::contract::MessageKind::RawData,
+            std::vector<std::uint8_t>{'x', 'y'}
+        ))));
+        input->finish_input();
+        EnvelopePiece piece;
+        TEST_ASSERT_EQ((body.next(0U, 64U, &piece)), (FiniteBodyInput::Step::Data));
+        input->complete(piece.wire_bytes);
+        TEST_ASSERT_EQ((body.next(0U, 64U, &piece)), (FiniteBodyInput::Step::LengthMismatch));
+    }
+    expect_step(
+        remote_exec::contract::MessageKind::FileWriteStart,
+        {},
+        0U,
+        FiniteBodyInput::Step::UnexpectedFrame
+    );
+    expect_step(
+        remote_exec::contract::MessageKind::RawData,
+        std::vector<std::uint8_t>{'x', 'y', 'z', 'w'},
+        3U,
+        FiniteBodyInput::Step::LimitExceeded
+    );
 }
 
 void test_full_message_keeps_shared_retention_and_coalesces_tiny_ingress() {

@@ -55,7 +55,7 @@ private:
 // timeout and cleanup stay with the file or exec owner.
 class FiniteBodyInput {
 public:
-    enum class Step { Data, Waiting, End, Invalid };
+    enum class Step { Data, Waiting, End, Invalid, LengthMismatch, UnexpectedFrame, LimitExceeded };
     FiniteBodyInput() = default;
     FiniteBodyInput(std::shared_ptr<ReceiveInput> input, std::uint64_t expected);
     Step next(std::uint16_t minor, std::size_t max_bytes, EnvelopePiece* piece);

@@ -112,6 +112,13 @@ pub(crate) async fn serve_write(
                 )
                 .with_extension("reason", ExtensionValue::string("unexpected_stdin_frame")));
             }
+            Err(remote_exec_mux::FrameError::TooLarge) => {
+                break Err(DomainError::new(
+                    RpcErrorCode::BadRequest,
+                    "stdin data frame exceeds its input limit",
+                )
+                .with_extension("reason", ExtensionValue::string("stdin_frame_limit")));
+            }
             Err(error) => {
                 break Err(DomainError::new(
                     RpcErrorCode::BadRequest,

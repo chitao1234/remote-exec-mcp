@@ -107,7 +107,47 @@ inline void test_finite_exec_input_over_mux() {
             remote_exec::mux::encode_envelope(MessageKind::RawData, std::vector<std::uint8_t>{'x'});
         TEST_ASSERT(client.write_stream(truncated, raw_header.data(), 1U));
         finish(truncated);
-        response(truncated, MessageKind::Error);
+        const auto truncated_error =
+            test_wire_fixture::json(MessageKind::Error, response(truncated, MessageKind::Error));
+        TEST_ASSERT_EQ(
+            (truncated_error.at("details").value("reason", std::string("MISSING"))),
+            ("invalid_stdin_stream")
+        );
+        const auto short_body = begin(running.daemon_session_id, 6U);
+        write_data(short_body, "xxxxx");
+        finish(short_body);
+        const auto short_error =
+            test_wire_fixture::json(MessageKind::Error, response(short_body, MessageKind::Error));
+        if (!short_error.contains("details") || !short_error.at("details").contains("reason"))
+            TEST_FAIL_MESSAGE("short exec input error: " + short_error.dump());
+        TEST_ASSERT_EQ(
+            (short_error.at("details").value("reason", std::string("MISSING"))),
+            ("stdin_length")
+        );
+        const auto oversized_frame = begin(running.daemon_session_id, 0U);
+        write_data(oversized_frame, "x");
+        finish(oversized_frame);
+        const auto oversized_error = test_wire_fixture::json(
+            MessageKind::Error,
+            response(oversized_frame, MessageKind::Error)
+        );
+        TEST_ASSERT_EQ(
+            (oversized_error.at("details").value("reason", std::string("MISSING"))),
+            ("stdin_frame_limit")
+        );
+        const auto unexpected_frame = begin(running.daemon_session_id, 0U);
+        remote_exec::wire::ExecProgress unexpected;
+        unexpected.through_offset = 0U;
+        send_tlv(client, peer.get(), unexpected_frame, MessageKind::ExecProgress, unexpected);
+        finish(unexpected_frame);
+        const auto unexpected_error = test_wire_fixture::json(
+            MessageKind::Error,
+            response(unexpected_frame, MessageKind::Error)
+        );
+        TEST_ASSERT_EQ(
+            (unexpected_error.at("details").value("reason", std::string("MISSING"))),
+            ("unexpected_stdin_frame")
+        );
         TEST_ASSERT(!exec.find_output(running.daemon_session_id)->terminal());
         const auto rejected = begin(running.daemon_session_id, 1024U * 1024U);
         rejected_interrupt(rejected);

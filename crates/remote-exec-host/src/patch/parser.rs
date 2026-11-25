@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use super::lines::{LineRange, Selection};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum ParseError {
     Header,
     Footer,
@@ -13,6 +13,7 @@ pub enum ParseError {
     HunkLine,
     HunkNoChanges,
     EmptyUpdate,
+    ActionAtPath(Box<ParseError>, PathBuf),
 }
 
 impl std::fmt::Display for ParseError {
@@ -27,6 +28,7 @@ impl std::fmt::Display for ParseError {
             Self::HunkLine => "invalid update hunk line",
             Self::HunkNoChanges => "update hunk has no changes",
             Self::EmptyUpdate => "update file hunk is empty",
+            Self::ActionAtPath(error, _) => return std::fmt::Display::fmt(error, formatter),
         };
         formatter.write_str(message)
     }
@@ -35,7 +37,7 @@ impl std::fmt::Display for ParseError {
 impl std::error::Error for ParseError {}
 
 impl ParseError {
-    pub(super) fn reason(self) -> &'static str {
+    pub(super) fn reason(&self) -> &'static str {
         match self {
             Self::Header => "invalid_header",
             Self::Footer => "invalid_footer",
@@ -46,7 +48,19 @@ impl ParseError {
             Self::HunkLine => "invalid_hunk_line",
             Self::HunkNoChanges => "hunk_no_changes",
             Self::EmptyUpdate => "empty_update",
+            Self::ActionAtPath(error, _) => error.reason(),
         }
+    }
+
+    pub(super) fn path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::ActionAtPath(_, path) => Some(path),
+            _ => None,
+        }
+    }
+
+    fn with_path(self, path: PathBuf) -> Self {
+        Self::ActionAtPath(Box::new(self), path)
     }
 }
 
@@ -168,7 +182,10 @@ impl<'a> PatchParser<'a> {
     fn parse_action(&mut self) -> Result<PatchAction<'a>, ParseError> {
         let line = self.current();
         if let Some(path) = strip_control_prefix(line, "*** Add File: ") {
-            return self.parse_add_file(path.into());
+            let path = PathBuf::from(path);
+            return self
+                .parse_add_file(path.clone())
+                .map_err(|error| error.with_path(path));
         }
 
         if let Some(path) = strip_control_prefix(line, "*** Delete File: ") {
@@ -176,7 +193,10 @@ impl<'a> PatchParser<'a> {
         }
 
         if let Some(path) = strip_control_prefix(line, "*** Update File: ") {
-            return self.parse_update_file(path.into());
+            let path = PathBuf::from(path);
+            return self
+                .parse_update_file(path.clone())
+                .map_err(|error| error.with_path(path));
         }
 
         Err(ParseError::Action)
@@ -417,5 +437,27 @@ mod tests {
         ] {
             assert!(parse_patch(input).is_err(), "{input}");
         }
+    }
+
+    #[test]
+    fn parse_errors_keep_the_current_action_path_when_available() {
+        let error = parse_patch(
+            "*** Begin Patch\n*** Add File: generated.txt\nmissing-prefix\n*** End Patch\n",
+        )
+        .unwrap_err();
+        assert_eq!(error.reason(), "invalid_add_line");
+        assert_eq!(
+            error.path().and_then(std::path::Path::to_str),
+            Some("generated.txt")
+        );
+
+        let error =
+            parse_patch("*** Begin Patch\n*** Update File: source.txt\n@@bad\n*** End Patch\n")
+                .unwrap_err();
+        assert_eq!(error.reason(), "invalid_hunk_header");
+        assert_eq!(
+            error.path().and_then(std::path::Path::to_str),
+            Some("source.txt")
+        );
     }
 }

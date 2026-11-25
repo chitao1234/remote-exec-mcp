@@ -116,7 +116,14 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
     } catch (const ProcessPtyResizeUnsupportedError& ex) {
         return catalog_error("tty_unsupported", exception_message(std::current_exception()));
     } catch (const ExecRequestFailure& ex) {
-        return error_outcome(ex.kind, ex.code, exception_message(std::current_exception()));
+        ExecRpcOutcome outcome =
+            error_outcome(ex.kind, ex.code, exception_message(std::current_exception()));
+        if (!ex.reason.empty())
+            outcome.error.details.set(
+                "reason",
+                remote_exec::id_tlv::ExtensionValue::string(ex.reason)
+            );
+        return outcome;
     } catch (...) {
         const auto message = exception_message(std::current_exception());
         log_message(LOG_ERROR, "exec_service", std::string(route) + " failed: " + message);
@@ -696,9 +703,13 @@ void ExecService::write_input_async(
             if (work->phase == ExecControlWork::Phase::Finished || work->interest->cancelled.load())
                 return;
             if (bytes.size() > work->expected - work->received) {
-                work->failure = std::make_shared<ExecRpcOutcome>(
-                    catalog_error("bad_request", "exec input exceeds its declared length")
+                ExecRpcOutcome failure =
+                    catalog_error("bad_request", "exec input exceeds its declared length");
+                failure.error.details.set(
+                    "reason",
+                    remote_exec::id_tlv::ExtensionValue::string("stdin_length")
                 );
+                work->failure = std::make_shared<ExecRpcOutcome>(failure);
                 finish_input_async(work);
                 return;
             }
@@ -724,7 +735,8 @@ void ExecService::write_input_async(
                 throw ExecRequestFailure(
                     remote_exec::contract::ErrorKind::InvalidInput,
                     "bad_request",
-                    "exec input exceeds its declared length"
+                    "exec input exceeds its declared length",
+                    "stdin_length"
                 );
             work->received += bytes.size();
             if (!work->carry.empty()) {
@@ -741,7 +753,8 @@ void ExecService::write_input_async(
                     throw ExecRequestFailure(
                         remote_exec::contract::ErrorKind::InvalidInput,
                         "bad_request",
-                        "exec input is not valid UTF-8"
+                        "exec input is not valid UTF-8",
+                        "stdin_utf8"
                     );
                 for (std::size_t i = 1U; i < width && valid + i < bytes.size(); ++i)
                     if (!utf8_text::is_valid_sequence_byte(
@@ -752,7 +765,8 @@ void ExecService::write_input_async(
                         throw ExecRequestFailure(
                             remote_exec::contract::ErrorKind::InvalidInput,
                             "bad_request",
-                            "exec input is not valid UTF-8"
+                            "exec input is not valid UTF-8",
+                            "stdin_utf8"
                         );
                 if (width > bytes.size() - valid)
                     break;
@@ -807,9 +821,13 @@ void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& wor
             if (!result.has_error && work->kind == ExecControlWork::Kind::InterruptCandidate) {
                 if (work->failure)
                     result = *work->failure;
-                else if (work->received != work->expected)
+                else if (work->received != work->expected) {
                     result = catalog_error("bad_request", "exec input is truncated");
-                else if (session->close || session->process_exit)
+                    result.error.details.set(
+                        "reason",
+                        remote_exec::id_tlv::ExtensionValue::string("stdin_length")
+                    );
+                } else if (session->close || session->process_exit)
                     result = catalog_error(
                         session->process_exit ? "exec_session_exited" : "exec_session_closing",
                         ""
@@ -831,9 +849,15 @@ void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& wor
             return;
         work->input_finished = true;
         if (work->received != work->expected || !work->carry.empty()) {
-            work->failure = std::make_shared<ExecRpcOutcome>(
-                catalog_error("bad_request", "exec input is truncated or ends in incomplete UTF-8")
+            ExecRpcOutcome failure =
+                catalog_error("bad_request", "exec input is truncated or ends in incomplete UTF-8");
+            failure.error.details.set(
+                "reason",
+                remote_exec::id_tlv::ExtensionValue::string(
+                    work->received != work->expected ? "stdin_length" : "stdin_utf8"
+                )
             );
+            work->failure = std::make_shared<ExecRpcOutcome>(failure);
             work->interest->cancelled.store(true);
         }
         pump_controls(session);

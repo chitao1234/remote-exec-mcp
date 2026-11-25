@@ -1693,11 +1693,24 @@ void MuxSession::process_exec_input(std::uint32_t id) {
     using Step = remote_exec::mux::FiniteBodyInput::Step;
     if (step == Step::Waiting)
         return;
-    if (step == Step::Invalid) {
+    if (step != Step::Data && step != Step::End) {
         remote_exec::wire::Error error;
         error.kind = "invalid_input";
         error.code = "bad_request";
-        error.message = "invalid or truncated exec input";
+        error.message = step == Step::LengthMismatch
+                            ? "exec input is truncated or has the wrong length"
+                        : step == Step::UnexpectedFrame ? "unexpected stdin data frame"
+                        : step == Step::LimitExceeded   ? "stdin frame exceeds its input limit"
+                                                        : "invalid stdin stream";
+        error.details.set(
+            "reason",
+            remote_exec::id_tlv::ExtensionValue::string(
+                step == Step::LengthMismatch    ? "stdin_length"
+                : step == Step::UnexpectedFrame ? "unexpected_stdin_frame"
+                : step == Step::LimitExceeded   ? "stdin_frame_limit"
+                                                : "invalid_stdin_stream"
+            )
+        );
         fail_exec_input(id, error);
         return;
     }

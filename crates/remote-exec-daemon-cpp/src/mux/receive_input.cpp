@@ -136,11 +136,14 @@ FiniteBodyInput::Step FiniteBodyInput::next(
     if (status == EnvelopeStatus::Truncated) {
         if (!input_->peer_fin())
             return Step::Waiting;
-        return input_->pending() || received_ != expected_ ? Step::Invalid : Step::End;
+        if (input_->pending())
+            return Step::Invalid;
+        return received_ != expected_ ? Step::LengthMismatch : Step::End;
     }
-    if (piece->kind != contract::MessageKind::RawData
-        || (piece->first && piece->body_length > expected_ - received_))
-        return Step::Invalid;
+    if (piece->kind != contract::MessageKind::RawData)
+        return Step::UnexpectedFrame;
+    if (piece->first && piece->body_length > expected_ - received_)
+        return Step::LimitExceeded;
     received_ += piece->body.size();
     return Step::Data;
 }

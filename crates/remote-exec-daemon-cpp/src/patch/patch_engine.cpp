@@ -510,7 +510,11 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
             const auto begin = position();
             while (present && !is_structural_line(current.view())) {
                 if (!current.size || current.data[0] != '+')
-                    throw PatchDiagnostic("invalid_add_line", "add file lines must start with +");
+                    throw PatchDiagnostic(
+                        "invalid_add_line",
+                        "add file lines must start with +",
+                        action.path
+                    );
                 advance();
             }
             action.lines = LineRange(patch_text, begin, position(), LineSelection::New);
@@ -538,14 +542,19 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                         if (!starts_with(header, "@@ "))
                             throw PatchDiagnostic(
                                 "invalid_hunk_header",
-                                "invalid update hunk header"
+                                "invalid update hunk header",
+                                action.path
                             );
                         chunk.has_change_context = true;
                         chunk.change_context = owned_text(suffix(header, 3U));
                     }
                     advance();
                 } else if (!action.chunks.empty()) {
-                    throw PatchDiagnostic("invalid_hunk_header", "invalid update hunk header");
+                    throw PatchDiagnostic(
+                        "invalid_hunk_header",
+                        "invalid update hunk header",
+                        action.path
+                    );
                 }
                 const auto begin = position();
                 while (present
@@ -561,11 +570,15 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                         advance();
                 }
                 if (!chunk.old_lines.count && !chunk.new_lines.count)
-                    throw PatchDiagnostic("hunk_no_changes", "update hunk with no changes");
+                    throw PatchDiagnostic(
+                        "hunk_no_changes",
+                        "update hunk with no changes",
+                        action.path
+                    );
                 action.chunks.push_back(std::move(chunk));
             }
             if (action.chunks.empty())
-                throw PatchDiagnostic("empty_update", "update file hunk is empty");
+                throw PatchDiagnostic("empty_update", "update file hunk is empty", action.path);
         } else {
             throw PatchDiagnostic("invalid_action", "unsupported patch line");
         }

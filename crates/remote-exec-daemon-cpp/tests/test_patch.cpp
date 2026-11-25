@@ -506,6 +506,18 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
     }
     TEST_ASSERT(!fs::exists(root / "whitespace-after-stars.txt"));
 
+    try {
+        apply_patch(
+            root.string(),
+            "*** Begin Patch\n*** Update File: " + fs::name_string("bad-hunk.txt")
+                + "\n@@bad\n*** End Patch\n"
+        );
+        TEST_FAIL_MESSAGE("invalid hunk header should retain its action path");
+    } catch (const PatchDiagnostic& error) {
+        TEST_ASSERT_EQ((std::string(error.reason)), ("invalid_hunk_header"));
+        TEST_ASSERT_EQ((error.path), (fs::name_string("bad-hunk.txt")));
+    }
+
     // Complete syntax still precedes execution, including after large content.
     expect_patch_failure(
         root,
