@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <utility>
 
 #include "core/utf8_text.h"
 
@@ -24,13 +25,22 @@ inline std::string decode_utf8_stream_chunk(
     const std::string& raw_chunk,
     bool flush
 ) {
-    std::string raw = *carry;
-    raw += raw_chunk;
+    std::string combined;
+    const std::string* raw = &raw_chunk;
+    if (carry == &raw_chunk) {
+        combined = raw_chunk;
+        raw = &combined;
+    } else if (!carry->empty()) {
+        combined = std::move(*carry);
+        combined += raw_chunk;
+        raw = &combined;
+    }
     carry->clear();
 
     std::string output;
-    for (std::size_t index = 0; index < raw.size();) {
-        const unsigned char ch = static_cast<unsigned char>(raw[index]);
+    output.reserve(raw->size());
+    for (std::size_t index = 0; index < raw->size();) {
+        const unsigned char ch = static_cast<unsigned char>((*raw)[index]);
         const std::size_t expected = utf8_text::sequence_length(ch);
         if (expected == 1U) {
             output.push_back(static_cast<char>(ch));
@@ -46,14 +56,14 @@ inline std::string decode_utf8_stream_chunk(
         bool valid = true;
         bool incomplete = false;
         for (std::size_t offset = 1U; offset < expected; ++offset) {
-            if (index + offset >= raw.size()) {
+            if (index + offset >= raw->size()) {
                 incomplete = true;
                 break;
             }
             if (!utf8_text::is_valid_sequence_byte(
                     ch,
                     offset,
-                    static_cast<unsigned char>(raw[index + offset])
+                    static_cast<unsigned char>((*raw)[index + offset])
                 )) {
                 valid = false;
                 break;
@@ -62,7 +72,7 @@ inline std::string decode_utf8_stream_chunk(
 
         if (incomplete) {
             if (!flush) {
-                carry->assign(raw, index, raw.size() - index);
+                carry->assign(*raw, index, raw->size() - index);
                 break;
             }
             output += utf8_text::replacement();
@@ -75,7 +85,7 @@ inline std::string decode_utf8_stream_chunk(
             continue;
         }
 
-        output.append(raw, index, expected);
+        output.append(*raw, index, expected);
         index += expected;
     }
 

@@ -557,6 +557,8 @@ void MuxConnection::wake_senders() {
 void MuxConnection::append_core_output() {
     if (network_bytes_ >= NETWORK_QUEUE_TARGET)
         return; // Retain/coalesce finite control work in core while socket is blocked.
+    if (core_.output_bytes() == 0U)
+        return;
     auto frames = core_.take_output_frames();
     for (auto& frame : frames) {
         network_bytes_ += frame.wire_size();
