@@ -1,3 +1,4 @@
+#include "platform/platform_macro.h"
 #include <cstdio>
 #include <map>
 #include <string>
@@ -54,7 +55,7 @@ int main() {
     TEST_ASSERT(authority.stat(source, &metadata));
     TEST_ASSERT(metadata.is_regular_file);
     TEST_ASSERT_EQ((metadata.size), (5U));
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     TEST_ASSERT(!metadata.has_mode_bits);
     TEST_ASSERT(authority.stat(root.string(), &metadata));
     TEST_ASSERT(metadata.is_directory);
@@ -63,7 +64,7 @@ int main() {
     TEST_ASSERT(authority.stat(root.string(), &metadata));
     TEST_ASSERT(!metadata.has_mode_bits);
     TEST_ASSERT(path_utils::set_path_mode(root.string(), 0666U));
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     TEST_ASSERT(metadata.has_mode_bits);
 #endif
 
@@ -131,7 +132,7 @@ int main() {
     }
     TEST_ASSERT(denied_nul);
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     const fs::path outside = root / "outside";
     fs::create_directories(outside / "child");
     fs::write_file_bytes(outside / "secret", "outside");

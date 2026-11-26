@@ -1,9 +1,10 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <cstdint>
 #include <cstdio>
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <unistd.h>
 #endif
 
@@ -12,7 +13,7 @@
 #include "test_commands.h"
 #include "test_mux_peer.h"
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include "test_exec_background_windows.h"
 #endif
 
@@ -21,9 +22,9 @@ inline void trace_exec_native_phase(
     const char* phase,
     const std::string& detail = std::string()
 ) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     const unsigned long pid = static_cast<unsigned long>(::getpid());
 #endif
     std::fprintf(
@@ -185,7 +186,7 @@ inline void test_exec_native_lifecycle_over_mux() {
         TEST_ASSERT_EQ((output.exit_code), (0));
         TEST_ASSERT(!exec.find_output(opened.daemon_session_id));
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
         if ((GetVersion() & 0x80000000UL) == 0U) {
             for (unsigned variant = 0U; variant < 3U; ++variant) {
                 const bool tty = variant == 1U;

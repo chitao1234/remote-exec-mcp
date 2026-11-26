@@ -1,18 +1,19 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include "remote_exec_cpp_config.h"
 #endif
 
 namespace errno_error {
 namespace detail {
 
-#if !defined(_WIN32) && REMOTE_EXEC_CPP_HAVE_STRERROR_R
+#if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX) && REMOTE_EXEC_CPP_HAVE_STRERROR_R
 // strerror_r has different return types on GNU (char*) vs POSIX XSI (int).
 inline std::string strerror_result(int ret, char* buffer, int errnum) {
     if (ret == 0) {
@@ -36,13 +37,13 @@ inline std::string fallback_message(int errnum) {
 } // namespace detail
 
 inline std::string message_from_errno(int errnum) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const char* message = std::strerror(errnum);
     if (message != nullptr) {
         return std::string(message);
     }
     return detail::fallback_message(errnum);
-#elif REMOTE_EXEC_CPP_HAVE_STRERROR_R
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX) && REMOTE_EXEC_CPP_HAVE_STRERROR_R
     char buffer[256];
     buffer[0] = '\0';
     return detail::strerror_result(strerror_r(errnum, buffer, sizeof(buffer)), buffer, errnum);

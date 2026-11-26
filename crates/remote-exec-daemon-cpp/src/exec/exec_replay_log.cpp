@@ -1,4 +1,5 @@
 #include "exec/exec_replay_log.h"
+#include "platform/platform_macro.h"
 #include <mutex>
 
 #include <algorithm>
@@ -26,7 +27,7 @@ bool seek_file(FILE* file, std::uint64_t offset) {
         errno = EOVERFLOW;
         return false;
     }
-#if !defined(_WIN32) && REMOTE_EXEC_CPP_HAVE_FSEEKO
+#if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX) && REMOTE_EXEC_CPP_HAVE_FSEEKO
     return fseeko(file, static_cast<FileOffset>(offset), SEEK_SET) == 0;
 #else
     return std::fseek(file, static_cast<FileOffset>(offset), SEEK_SET) == 0;

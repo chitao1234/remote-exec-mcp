@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <atomic>
 #include <cctype>
@@ -20,12 +21,12 @@
 #define REMOTE_EXEC_CPP_TEST_DEFAULT_NAME_PROFILE_DOS83 0
 #endif
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include "platform/win32_error.h"
 #include "platform/win32_native_string.h"
 #include <direct.h>
 #include <windows.h>
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 #include <cerrno>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -107,17 +108,17 @@ inline void set_name_profile(name_profile profile) {
 }
 
 inline char test_native_separator() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return '\\';
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return '/';
 #endif
 }
 
 inline bool test_separator(char ch) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return ch == '/' || ch == '\\';
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return ch == '/';
 #endif
 }
@@ -220,9 +221,9 @@ inline short_name_registry& name_registry() {
 }
 
 inline std::string registry_key(const std::string& logical) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return ascii_upper(logical);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return logical;
 #endif
 }
@@ -293,9 +294,9 @@ inline managed_root_registry& managed_roots() {
 }
 
 inline std::string comparable_path(const std::string& value) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return ascii_upper(value);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return value;
 #endif
 }
@@ -498,7 +499,7 @@ inline bool transcript_store_supported() {
 #endif
 }
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 inline remote_exec_win32::NativeString native_from_utf8(const std::string& value) {
     try {
         return remote_exec_win32::native_from_utf8(value, "test filesystem");
@@ -517,7 +518,7 @@ inline std::string utf8_from_native(const remote_exec_win32::NativeString& value
 #endif
 
 inline FILE* open_file(const path& target, const char* mode) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const remote_exec_win32::NativeString native = native_from_utf8(target.string());
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
     return std::fopen(native.c_str(), mode);
@@ -525,7 +526,7 @@ inline FILE* open_file(const path& target, const char* mode) {
     const remote_exec_win32::NativeString native_mode = remote_exec_win32::native_from_ascii(mode);
     return _wfopen(native.c_str(), native_mode.c_str());
 #endif
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return std::fopen(target.c_str(), mode);
 #endif
 }
@@ -594,7 +595,7 @@ private:
     perms mode_;
 };
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 
 inline path temp_directory_path() {
     const char* temp = std::getenv("TEMP");
@@ -741,7 +742,7 @@ inline void remove_all(const path& target) {
     }
 }
 
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 
 inline void throw_errno(const std::string& operation, const path& target, int error) {
     throw std::runtime_error(
@@ -980,7 +981,7 @@ private:
 
 #endif
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 inline std::vector<path> files_with_extension(const path& root, const std::string& extension) {
     std::vector<path> pending(1U, root);
     std::vector<path> found;
@@ -1045,9 +1046,9 @@ private:
 inline path unique_test_root(const std::string& name) {
     static std::atomic<unsigned long> sequence(0UL);
     const path temporary = temp_directory_path();
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const bool short_root = true;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     const bool short_root = current_name_profile() == name_profile::dos83;
 #endif
     if (short_root) {
@@ -1065,7 +1066,7 @@ inline path unique_test_root(const std::string& name) {
             char component[9];
             std::snprintf(component, sizeof(component), "T%07lX", hash & 0x0fffffffUL);
             const path candidate = temporary / component;
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
             const remote_exec_win32::NativeString native = native_from_utf8(candidate.string());
             if (remote_exec_win32::create_directory_native(native.c_str())) {
                 register_managed_root(candidate.string());
@@ -1074,7 +1075,7 @@ inline path unique_test_root(const std::string& name) {
             if (GetLastError() != ERROR_ALREADY_EXISTS) {
                 throw_last_error(remote_exec_win32::native_api_name("CreateDirectory"), candidate);
             }
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
             if (::mkdir(candidate.c_str(), 0700) == 0) {
                 register_managed_root(candidate.string());
                 return candidate;
@@ -1094,7 +1095,7 @@ inline path unique_test_root(const std::string& name) {
         const path candidate =
             temporary
             / (prefix + std::to_string(sequence.fetch_add(1UL, std::memory_order_relaxed)));
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
         const remote_exec_win32::NativeString native = native_from_utf8(candidate.string());
         if (remote_exec_win32::create_directory_native(native.c_str())) {
             register_managed_root(candidate.string());
@@ -1103,7 +1104,7 @@ inline path unique_test_root(const std::string& name) {
         if (GetLastError() != ERROR_ALREADY_EXISTS) {
             throw_last_error(remote_exec_win32::native_api_name("CreateDirectory"), candidate);
         }
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
         if (::mkdir(candidate.c_str(), 0700) == 0) {
             register_managed_root(candidate.string());
             return candidate;

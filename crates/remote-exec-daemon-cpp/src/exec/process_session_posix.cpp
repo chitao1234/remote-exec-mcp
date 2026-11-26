@@ -1,4 +1,5 @@
-#ifndef _WIN32
+#include "platform/platform_macro.h"
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
 #include <cerrno>
 #include <cstddef>
@@ -114,7 +115,7 @@ PosixPtyPair create_posix_pty() {
 
 // illumos PTY slaves need these STREAMS modules before terminal ioctls work.
 const char* configure_pty_slave_terminal_modules(int fd) {
-#ifdef __sun
+#ifdef REMOTE_EXEC_CPP_PLATFORM_SUNOS
     if (posix_fd::push_stream_module(fd, "ptem") != 0) {
         return "ioctl(I_PUSH, ptem on pty slave)";
     }

@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <cerrno>
 #include <cstring>
@@ -6,7 +7,7 @@
 #include "platform/socket.h"
 #include "test_assert.h"
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <netinet/in.h>
 #include <sys/socket.h>
 #endif
@@ -25,21 +26,21 @@ inline unsigned long refused_connect_timeout_ms() {
 }
 
 inline bool is_refused_connect_error(int error) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #if defined(REMOTE_EXEC_CPP_WINDOWS_NT31) || defined(REMOTE_EXEC_CPP_WINDOWS_NT3X)
     if (error == WSAENOTCONN)
         return true;
 #endif
     return error == WSAECONNREFUSED;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return error == ECONNREFUSED;
 #endif
 }
 
 inline bool interrupted(int error) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return error == WSAEINTR;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return error == EINTR;
 #endif
 }
@@ -48,7 +49,7 @@ inline bool interrupted(int error) {
 // AF_UNIX socketpair at the supported API floor, so use a loopback TCP pair.
 // Keep SOCKET throughout: a Windows socket does not fit in an int on Win64.
 inline void connected_pair(SOCKET sockets[2]) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     UniqueSocket listener(create_socket_cloexec(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     TEST_ASSERT(listener.valid());
     sockaddr_in address;
@@ -80,7 +81,7 @@ inline void connected_pair(SOCKET sockets[2]) {
     TEST_ASSERT_EQ((set_socket_nodelay(server.get())), (0));
     sockets[0] = server.release();
     sockets[1] = client.release();
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     TEST_ASSERT_EQ((socketpair(AF_UNIX, SOCK_STREAM, 0, sockets)), (0));
 #endif
 }

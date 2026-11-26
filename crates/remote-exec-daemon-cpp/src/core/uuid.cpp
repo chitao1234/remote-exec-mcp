@@ -1,10 +1,11 @@
 #include "core/uuid.h"
+#include "platform/platform_macro.h"
 
 #include <cstdio>
 
 #include "uuid_random.h"
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 UuidWords uuid_random_words() {
     return standard_uuid_random_words();
 }

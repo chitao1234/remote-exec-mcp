@@ -1,4 +1,5 @@
 #include "platform/path_utils.h"
+#include "platform/platform_macro.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -6,9 +7,9 @@
 namespace path_utils {
 
 char native_separator() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return '\\';
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return '/';
 #endif
 }
@@ -60,14 +61,14 @@ std::string leaf_name(const std::string& path) {
 
 std::string join_path(const std::string& base, const std::string& child) {
     std::string normalized_child = child;
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     std::replace(normalized_child.begin(), normalized_child.end(), '/', '\\');
 #endif
     if (base.empty()) {
         return normalized_child;
     }
     std::string joined = base;
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     std::replace(joined.begin(), joined.end(), '/', '\\');
 #endif
     if (joined[joined.size() - 1] != native_separator()) {

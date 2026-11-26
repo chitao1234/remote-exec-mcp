@@ -7,12 +7,13 @@ if [ "$#" -ne 1 ]; then
 fi
 
 output=$1
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tmp_dir=${TMPDIR:-/tmp}/remote-exec-cpp-config.$$
 tmp_header=$tmp_dir/remote_exec_cpp_config.h
 mkdir -p "$tmp_dir"
 trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
 
-: "${HOST_CXX:=c++}"
+: "${CXX:=c++}"
 : "${PROBE_CPPFLAGS:=}"
 : "${PROBE_CXXFLAGS:=-std=c++11 -O2 -Wall -Wextra -pthread}"
 : "${PROBE_LDFLAGS:=}"
@@ -25,7 +26,7 @@ trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
 # flag support first to keep compilers without this diagnostic working.
 availability_cxxflags=
 printf 'int main() { return 0; }\n' > "$tmp_dir/availability.cpp"
-if $HOST_CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS -Werror=unguarded-availability \
+if $CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS -Werror=unguarded-availability \
     -c -o "$tmp_dir/availability.o" "$tmp_dir/availability.cpp" >/dev/null 2>&1; then
     availability_cxxflags=-Werror=unguarded-availability
 fi
@@ -35,7 +36,7 @@ probe() {
     source=$tmp_dir/probe.cpp
     binary=$tmp_dir/probe
     cat > "$source"
-    if $HOST_CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS $availability_cxxflags \
+    if $CXX -I"$script_dir/../include" $PROBE_CPPFLAGS $PROBE_CXXFLAGS $availability_cxxflags \
         -o "$binary" "$source" \
         $PROBE_LDFLAGS $PROBE_LDLIBS >/dev/null 2>&1; then
         printf '#define %s 1\n' "$name" >> "$tmp_header"
@@ -96,7 +97,8 @@ case "$POSIX_FILE_LOCKS" in
         ;;
     auto|flock|fcntl)
         probe REMOTE_EXEC_CPP_PREFER_FCNTL_LOCKS <<'EOF'
-#if !defined(__sun)
+#include "platform/platform_macro.h"
+#ifndef REMOTE_EXEC_CPP_PLATFORM_SUNOS
 #error This target uses flock when available
 #endif
 int main() { return 0; }

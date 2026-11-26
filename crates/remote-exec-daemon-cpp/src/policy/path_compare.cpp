@@ -1,11 +1,12 @@
 #include "policy/path_compare.h"
+#include "platform/platform_macro.h"
 
 #include <string>
 #include <vector>
 
 #include "platform/path_utils.h"
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 bool windows_path_component_equal(const std::string& left, const std::string& right);
 #endif
 
@@ -47,9 +48,9 @@ ParsedPath parse_host_path(const std::string& path) {
 }
 
 bool component_equal(const std::string& left, const std::string& right) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return windows_path_component_equal(left, right);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return left == right;
 #endif
 }
@@ -95,7 +96,7 @@ bool host_path_has_prefix(const std::string& path, const std::string& prefix) {
 }
 
 bool host_path_is_within(const std::string& path, const std::string& root) {
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     if (root == "/") {
         return !path.empty() && path[0] == '/';
     }

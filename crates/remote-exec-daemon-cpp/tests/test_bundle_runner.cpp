@@ -1,3 +1,4 @@
+#include "platform/platform_macro.h"
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
@@ -5,16 +6,16 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include <windows.h>
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
 
 namespace {
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 class ChildStandardHandles {
 public:
     ChildStandardHandles() : handles_{} {}
@@ -76,7 +77,7 @@ private:
 #endif
 
 int run_test_command(const std::string& command) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     std::vector<char> mutable_command(command.begin(), command.end());
     mutable_command.push_back('\0');
 
@@ -121,7 +122,7 @@ int run_test_command(const std::string& command) {
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     return static_cast<int>(exit_code);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     const int status = std::system(command.c_str());
     if (status == -1) {
         return -1;
@@ -142,7 +143,7 @@ struct TestCase {
 };
 
 bool set_bundle_working_directory(const char* argv0) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     (void)argv0;
     char path[MAX_PATH + 1];
     const DWORD length = GetModuleFileNameA(NULL, path, MAX_PATH);
@@ -158,7 +159,7 @@ bool set_bundle_working_directory(const char* argv0) {
     }
     const std::string directory = executable_path.substr(0, separator);
     return SetCurrentDirectoryA(directory.c_str()) != 0;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     const std::string executable_path(argv0 == NULL ? "" : argv0);
     const std::string::size_type separator = executable_path.find_last_of('/');
     if (separator == std::string::npos) {
@@ -178,9 +179,9 @@ bool configure_test_logging() {
 
     const char* fallback = std::getenv("REMOTE_EXEC_TEST_LOG");
     const char* value = fallback != NULL && fallback[0] != '\0' ? fallback : "off";
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return SetEnvironmentVariableA("REMOTE_EXEC_LOG", value) != 0;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return setenv("REMOTE_EXEC_LOG", value, 1) == 0;
 #endif
 }
@@ -189,9 +190,9 @@ bool configure_bundle_profile() {
     std::ifstream probe("NAMES.TXT");
     if (!probe)
         return true;
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return SetEnvironmentVariableA("REMOTE_EXEC_TEST_BUNDLE83", "1") != 0;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return setenv("REMOTE_EXEC_TEST_BUNDLE83", "1", 1) == 0;
 #endif
 }

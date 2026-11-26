@@ -1,5 +1,6 @@
+#include "platform/platform_macro.h"
 #include <mutex>
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
 #include "core/event_loop.h"
 #include "core/event_loop_timer_queue.h"

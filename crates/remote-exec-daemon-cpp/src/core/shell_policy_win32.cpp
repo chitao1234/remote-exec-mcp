@@ -1,4 +1,5 @@
 #include "platform/platform.h"
+#include "platform/platform_macro.h"
 
 #include <cstdlib>
 #include <windows.h>
@@ -70,7 +71,7 @@ std::string selected_shell(
 }
 
 bool should_set_chere_invoking(const std::string& shell, const std::string& windows_posix_root) {
-#ifdef __CYGWIN__
+#ifdef REMOTE_EXEC_CPP_PLATFORM_CYGWIN
     (void)shell;
     (void)windows_posix_root;
     return true;

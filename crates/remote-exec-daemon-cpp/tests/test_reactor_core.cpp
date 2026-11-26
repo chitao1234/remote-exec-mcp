@@ -1,10 +1,11 @@
+#include "platform/platform_macro.h"
 #include "test_assert.h"
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include "test_console_shutdown_windows.h"
 #include "test_error_mode_windows.h"
 #include "test_exec_output_cancel_windows.h"
 #include "test_exec_output_windows.h"
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 #include "exec/locale.h"
 #include "test_posix_child_reaper.h"
 #endif
@@ -19,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -46,7 +47,7 @@
 
 namespace {
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 void test_locale_environment_plan() {
     using Kind = LocaleStrategyKind;
     const struct {
@@ -88,7 +89,7 @@ void test_locale_environment_plan() {
 
 void test_socket_capacity_and_thread_configuration() {
     NetworkSession network;
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     test_posix_child_reaper();
 #endif
     EventLoop loop;
@@ -139,14 +140,14 @@ void test_socket_capacity_and_thread_configuration() {
 }
 
 void test_native_connect_and_accept_classification() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     TEST_ASSERT(socket_connect_pending_error(WSAEINPROGRESS));
     TEST_ASSERT(socket_connect_pending_error(WSAEWOULDBLOCK));
     TEST_ASSERT(socket_connect_pending_error(WSAEALREADY));
     TEST_ASSERT(!socket_connect_pending_error(WSAECONNREFUSED));
     TEST_ASSERT(accept_connection_aborted_error(WSAECONNABORTED));
     TEST_ASSERT(!accept_connection_aborted_error(WSAECONNRESET));
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     TEST_ASSERT(socket_connect_pending_error(EINPROGRESS));
     TEST_ASSERT(socket_connect_pending_error(EAGAIN));
     TEST_ASSERT(socket_connect_pending_error(EWOULDBLOCK));
@@ -159,9 +160,9 @@ void test_native_connect_and_accept_classification() {
 }
 
 void test_explicit_connect_error_preserves_the_socket_result() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const int refused = WSAECONNREFUSED, timed_out = WSAETIMEDOUT;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     const int refused = ECONNREFUSED, timed_out = ETIMEDOUT;
 #endif
     // SO_ERROR does not become the thread's last socket error. Format the
@@ -248,9 +249,9 @@ void test_exceptional_connect_completion_with_empty_socket_error_fails() {
     exceptional.exceptional = true;
     const SocketConnectResult result = finish_socket_connect(socket.get(), exceptional);
     TEST_ASSERT_EQ((result.status), (SocketConnectStatus::Failed));
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     TEST_ASSERT_EQ((result.native_error), (WSAENOTCONN));
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     TEST_ASSERT_EQ((result.native_error), (ENOTCONN));
 #endif
 }
@@ -737,7 +738,7 @@ void test_event_loop() {
 
 int main(int argc, char** argv) {
     TEST_SUITE("reactor-core");
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const std::string mode = argc == 2                                   ? argv[1]
                              : argc == 3 && std::string(argv[1]) == "/C" ? argv[2]
                                                                          : "";
@@ -813,7 +814,7 @@ int main(int argc, char** argv) {
     test_cached_watchers_follow_interest_and_callback_changes();
     test_event_loop();
     test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary();
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     test_locale_environment_plan();
 #endif
     test_shutdown_waits_for_each_shards_owner_cleanup();
@@ -823,7 +824,7 @@ int main(int argc, char** argv) {
     test_tls_handshake_deadlines();
     tls_timeout_test::client_rejects_a_mismatched_dns_name();
 #endif
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     if (!network_only) {
         error_mode_testing::test_startup();
         test_windows_external_process_output();

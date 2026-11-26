@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 namespace forward_error_test {
 
@@ -7,9 +8,9 @@ inline void send_shutdown_preserves_the_native_result() {
     TEST_ASSERT(unconnected.valid());
     TEST_ASSERT_NE((shutdown_port_forward_send(unconnected.get())), (0));
     const int error = last_socket_error();
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     TEST_ASSERT_EQ((error), (WSAENOTCONN));
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     TEST_ASSERT_EQ((error), (ENOTCONN));
 #endif
     TEST_ASSERT(!socket_error_message("shutdown send", error).empty());
@@ -104,10 +105,10 @@ inline void ipv6_loopback_round_trip() {
                    static_cast<socklen_t>(sizeof(address))
                ) != 0) {
             const int error = last_socket_error();
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
             const bool unavailable = error == WSAEAFNOSUPPORT || error == WSAEPROTONOSUPPORT
                                      || error == WSAEADDRNOTAVAIL;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
             const bool unavailable =
                 error == EAFNOSUPPORT || error == EPROTONOSUPPORT || error == EADDRNOTAVAIL;
 #endif
@@ -337,12 +338,12 @@ inline void bind_failure_keeps_the_management_error() {
     TEST_ASSERT_EQ((registration.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
     const auto ack = registration.get();
     TEST_ASSERT(ack.error.has);
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     // SO_REUSEADDR may let bind succeed and make listen report the conflict.
     TEST_ASSERT(
         ack.error.value.code == "port_in_use" || ack.error.value.code == "port_bind_failed"
     );
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     TEST_ASSERT_EQ((ack.error.value.code), ("port_in_use"));
 #endif
     TEST_ASSERT(ack.error.value.system.has);

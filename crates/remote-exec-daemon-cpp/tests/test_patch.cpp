@@ -1,3 +1,4 @@
+#include "platform/platform_macro.h"
 #include "test_assert.h"
 #include <algorithm>
 #include <chrono>
@@ -7,7 +8,7 @@
 #include <stdexcept>
 #include <string>
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -105,7 +106,7 @@ static void expect_patch_failure(const fs::path& root, const std::string& patch)
     TEST_ASSERT(threw);
 }
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 static void test_encoding_probe_preserves_native_read_failures() {
     int handles[2];
     TEST_ASSERT_EQ((::pipe(handles)), (0));
@@ -529,7 +530,7 @@ static void assert_borrowed_patch_control_lines(const fs::path& root) {
     TEST_ASSERT(!fs::exists(root / "malformed-long-footer.txt"));
 }
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 static void assert_patch_update_preserves_existing_mode(const fs::path& root) {
     const fs::path script = root / "script.sh";
     write_text(script, "#!/bin/sh\nexit 0\n");
@@ -859,7 +860,7 @@ static bool reduced_patch_test_profile_enabled() {
 
 int main() {
     TEST_SUITE("patch");
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     test_encoding_probe_preserves_native_read_failures();
 #endif
 
@@ -897,7 +898,7 @@ int main() {
     TEST_ASSERT_EQ((update_result.updated_paths.size()), (1));
     TEST_ASSERT_EQ((update_result.updated_paths[0]), ("M hello.txt"));
     TEST_ASSERT_EQ((read_text(root / "hello.txt")), ("hello xp\n"));
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     assert_patch_update_preserves_existing_mode(root);
     assert_patch_writes_follow_symlinks(root);
 #endif
@@ -1019,7 +1020,7 @@ int main() {
     TEST_ASSERT_NE((absolute_add_result.output.find("A ")), (std::string::npos));
     TEST_ASSERT_EQ((read_text(absolute_path)), ("absolute file\n"));
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const fs::path windows_posix_root = root / "windows-posix-root";
     const fs::path windows_posix_workdir = windows_posix_root / "work";
     fs::create_directories(windows_posix_workdir);

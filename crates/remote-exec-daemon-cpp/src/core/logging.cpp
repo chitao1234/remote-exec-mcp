@@ -1,3 +1,4 @@
+#include "platform/platform_macro.h"
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
@@ -7,9 +8,9 @@
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include <windows.h>
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 #include <sys/time.h>
 #endif
 
@@ -154,7 +155,7 @@ void log_message(LogLevel level, const std::string& component, const std::string
         return;
     }
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     SYSTEMTIME now;
     GetLocalTime(&now);
     const int year = static_cast<int>(now.wYear);
@@ -164,7 +165,7 @@ void log_message(LogLevel level, const std::string& component, const std::string
     const int minute = static_cast<int>(now.wMinute);
     const int second = static_cast<int>(now.wSecond);
     const int millisecond = static_cast<int>(now.wMilliseconds);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     struct timeval tv;
     gettimeofday(&tv, nullptr);
     struct tm local_time;

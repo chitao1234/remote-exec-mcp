@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <cstdint>
 #include <map>
@@ -21,11 +22,11 @@ struct DestinationNames {
     void remember(const std::string& path);
 
 private:
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     using Identity = std::pair<unsigned long long, unsigned long long>;
 #endif
     struct Directory {
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         bool loaded = false;
         bool indexed = false;
         std::set<std::string> names;
@@ -51,7 +52,7 @@ private:
         const std::string& parent,
         const std::string& name
     );
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     void index_name(Directory& directory, const std::string& parent, const std::string& name);
 #endif
 };

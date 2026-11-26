@@ -1,4 +1,5 @@
 #include "core/exception_message.h"
+#include "platform/platform_macro.h"
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -7,7 +8,7 @@
 
 #include "patch/patch_engine.h"
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include <windows.h>
 
 #include "platform/win32_utf8.h"
@@ -25,7 +26,7 @@ const char* const HELP =
     "      --help-file <PATH>  With --help, print help text from PATH instead\n";
 
 void write_text(std::ostream& stream, const std::string& text, bool stderr_stream) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const HANDLE handle = GetStdHandle(stderr_stream ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
     DWORD console_mode = 0U;
     if (handle != INVALID_HANDLE_VALUE && handle != nullptr

@@ -1,4 +1,5 @@
-#ifdef _WIN32
+#include "platform/platform_macro.h"
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 
 #include "platform/win32_process_tree.h"
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-: "${HOST_CXX:=c++}"
+: "${CXX:=c++}"
 : "${PROBE_CPPFLAGS:=}"
 : "${PROBE_CXXFLAGS:=-std=c++11 -O2 -Wall -Wextra -pthread}"
 : "${PROBE_LDFLAGS:=}"
@@ -28,7 +28,7 @@ int main() {
 EOF
 
 for libs in "" "-lsocket" "-lsocket -lnsl" "-lnsl -lsocket" "-lnetwork"; do
-    if $HOST_CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS \
+    if $CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS \
         -o "$binary" "$source" \
         $PROBE_LDFLAGS $PROBE_LDLIBS $libs >/dev/null 2>&1; then
         printf '%s\n' "$libs"

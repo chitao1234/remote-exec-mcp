@@ -1,4 +1,5 @@
 #include "mux/mux_forward.h"
+#include "platform/platform_macro.h"
 #include <mutex>
 
 #include <algorithm>
@@ -501,9 +502,9 @@ remote_exec::wire::ForwardRegisterAck registration_ack(
     ack.error.value.retryable = fallback->retryable;
     ack.error.value.system = system;
     if (system.has && system.value.os_code.has) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
         const char* native_domain = "winsock";
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
         const char* native_domain = "errno";
 #endif
         ack.error.value.details.set(

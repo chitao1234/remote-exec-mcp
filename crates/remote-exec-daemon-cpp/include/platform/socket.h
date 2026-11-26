@@ -1,17 +1,18 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <cstddef>
 #include <string>
 #include <vector>
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include "platform/win32_socket_compat.h"
 #ifdef REMOTE_EXEC_CPP_WINSOCK1
 #define REMOTE_EXEC_CPP_HAVE_IPV6 0
 #else
 #define REMOTE_EXEC_CPP_HAVE_IPV6 1
 #endif
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 #include <netdb.h>
 #include <sys/socket.h>
 

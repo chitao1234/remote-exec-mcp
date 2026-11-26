@@ -1,3 +1,4 @@
+#include "platform/platform_macro.h"
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -693,7 +694,7 @@ DaemonConfig load_config(const std::string& path) {
     }
     config.test_bound_addr_file = read_optional_string(values, "test_bound_addr_file", "");
     config.windows_posix_root = read_optional_string(values, "windows_posix_root", "");
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     if (!config.windows_posix_root.empty()) {
         std::string root;
         if (!host_path::resolve_absolute_input(config.windows_posix_root, "", &root))

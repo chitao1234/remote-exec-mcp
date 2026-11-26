@@ -1,4 +1,5 @@
 #include "platform/host_path.h"
+#include "platform/platform_macro.h"
 
 #include <algorithm>
 #include <cctype>
@@ -8,7 +9,7 @@
 namespace host_path {
 namespace {
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 std::string windows_drive_alias(const std::string& raw) {
     if (raw.empty() || raw[0] != '/')
         return {};
@@ -42,7 +43,7 @@ std::string windows_drive_alias(const std::string& raw) {
 } // namespace
 
 std::string normalize_input(const std::string& raw) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     std::string path = windows_drive_alias(raw);
     if (path.empty())
         path = raw;
@@ -64,7 +65,7 @@ bool resolve_absolute_input(
         return true;
     }
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     if (!windows_posix_root.empty() && !raw.empty() && raw[0] == '/'
         && (raw.size() == 1U || raw[1] != '/')) {
         *resolved = raw.size() == 1U ? windows_posix_root

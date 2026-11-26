@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include "test_image_limits.h"
 #include "test_transfer_lifecycle.h"
@@ -134,7 +135,7 @@ inline void test_image_path_errors_over_mux() {
     };
     expect_error(missing, "image_missing");
     expect_error(directory, "image_not_file");
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     const auto loop = harness.root / "image-loop.png";
     test_fs::create_symlink(loop.filename(), loop);
     expect_error(loop, "internal_error");

@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <stdexcept>
 #include <string>
@@ -7,9 +8,9 @@
 #include "test_assert.h"
 #include "test_filesystem.h"
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include <direct.h>
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -37,9 +38,9 @@ inline bool case_applies_to_host(const Json& case_json) {
     if (!case_json.contains("platforms")) {
         return true;
     }
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const std::string platform = "windows";
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     const std::string platform = "posix";
 #endif
     const Json& platforms = case_json.at("platforms");
@@ -72,7 +73,7 @@ inline void apply_setup(const test_fs::path& root, const Json& setup) {
         }
     }
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     if (setup.contains("symlinks")) {
         const Json& symlinks = setup.at("symlinks");
         for (Json::const_iterator it = symlinks.begin(); it != symlinks.end(); ++it) {
@@ -98,11 +99,11 @@ inline void apply_setup(const test_fs::path& root, const Json& setup) {
 
 inline test_fs::path current_working_directory() {
     char buffer[4096];
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     if (_getcwd(buffer, static_cast<int>(sizeof(buffer))) == NULL) {
         throw std::runtime_error("unable to determine current working directory");
     }
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     if (getcwd(buffer, sizeof(buffer)) == NULL) {
         throw std::runtime_error("unable to determine current working directory");
     }

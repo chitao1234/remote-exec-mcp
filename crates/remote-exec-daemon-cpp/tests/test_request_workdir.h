@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include "test_image_limits.h"
 #include "test_mux_peer.h"
@@ -226,7 +227,7 @@ inline void exercise_exec_options(Connection& client, SOCKET fd) {
     // abandon it without waiting for an exit or asserting cleanup success.
     abandon_exec_best_effort(client, fd, opened.daemon_session_id);
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     start.cmd = "printf '%s:' \"$0\"; cat marker.txt";
     start.shell.has = true;
     start.shell.value = "/bin/./sh";
@@ -276,9 +277,9 @@ inline void run() {
         sandbox.compiled = compile_filesystem_sandbox(config.sandbox);
         AppMetadata metadata;
         metadata.daemon_instance_id = "request-workdir-instance";
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
         metadata.default_shell = platform::resolve_default_shell("");
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
         metadata.default_shell = "/bin/sh";
 #endif
         metadata.capabilities = detect_daemon_capabilities(config);

@@ -1,6 +1,7 @@
+#include "platform/platform_macro.h"
 #include <condition_variable>
 #include <mutex>
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
 #include "core/exception_message.h"
 #include "exec/posix_child_reaper.h"

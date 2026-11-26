@@ -1,3 +1,4 @@
+#include "platform/platform_macro.h"
 #include "test_assert.h"
 
 #include "core/blocking_pool.h"
@@ -711,7 +712,7 @@ void test_transcript_unknown_major_and_legacy_metadata_are_rejected() {
 void test_transcript_control_characters_survive_metadata_reopen() {
     const auto root = make_root("cpp-transcript-tlv-controls");
     TranscriptStore::Config config;
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     // POSIX permits control bytes in directory names; the path remains native.
     config.dir = (root / "output-\a\f").string();
 #else
@@ -795,7 +796,7 @@ void test_transcript_invalid_utf8_does_not_publish_a_seal() {
         opened.seal
         && remote_exec::id_tlv::encode(*opened.seal, 0U) == remote_exec::id_tlv::encode(valid, 0U)
     );
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     config.dir = (root / "invalid-\xff").string();
     TranscriptStore invalid_path(config);
     // Native directory bytes do not belong in UTF-8 metadata: the path is derived.
@@ -1042,7 +1043,7 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
     TEST_ASSERT(reopened.open_session("test-broker", "blocked", &opened, &error));
     TEST_ASSERT(!opened.seal);
     TEST_ASSERT(reopened.seal("test-broker", "blocked", test_exec::seal(0U), &error));
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     if (test_fs::exists(test_fs::path("/dev/full"))) {
         TEST_ASSERT(reopened.create_session("test-broker", "close-failure", &opened, &error));
         const auto temporary = root / "@746573742d62726f6b6572" / "close-failure.tlv.tmp";
@@ -1061,7 +1062,7 @@ void test_seal_preserves_typed_failure_and_rejects_conflicts() {
 
 #endif
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 void test_failed_replay_write_does_not_publish_or_read_invalid_output() {
     if (!test_fs::exists(test_fs::path("/dev/full")))
         return;
@@ -1243,7 +1244,7 @@ int main() {
         test_rotation_temporary_failure_keeps_original_archive_retryable();
     }
 #endif
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     test_source_io_waits_for_pool_capacity_and_serializes_work();
     test_source_io_delivers_failures_and_continues_serial_work();
     test_replay_read_failure_is_not_empty_output();

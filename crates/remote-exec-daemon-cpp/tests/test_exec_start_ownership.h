@@ -1,10 +1,11 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include "rpc/exec_request_utils.h"
 #include "test_commands.h"
 #include "test_mux_peer.h"
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <cerrno>
 #include <csignal>
 #include <unistd.h>
@@ -68,10 +69,10 @@ inline void test_exec_shutdown_discards_unadopted_start() {
         std::thread owner([&]() { loop->run(); });
         const auto broker = std::make_shared<MuxBrokerOwner>("owner");
         remote_exec::wire::ExecStartRequest request;
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         request.cmd =
             "printf '%s\\n' $$ > " + test_fs::name_string("child.pid") + "; exec sleep 30";
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_WIN32)
         request = test_commands::delay_request(30000U);
 #endif
         bool delivered = false;
@@ -85,7 +86,7 @@ inline void test_exec_shutdown_discards_unadopted_start() {
             (std::future_status::ready)
         );
         TEST_ASSERT(output && test_fs::exists(test_fs::path(output->path())));
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         const auto pid = read_spawned_pid(root / "child.pid");
 #endif
         on_loop(*loop, [&]() { loop->stop(); });
@@ -97,7 +98,7 @@ inline void test_exec_shutdown_discards_unadopted_start() {
         loop.reset(); // Discarding that handoff must release its physical source.
         TEST_ASSERT(!delivered);
         TEST_ASSERT(!test_fs::exists(test_fs::path(output->path())));
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         TEST_ASSERT(::kill(pid, 0) == -1 && errno == ESRCH);
 #endif
     }
@@ -182,10 +183,10 @@ inline void test_exec_start_payload_ownership() {
                 };
             });
             remote_exec::wire::ExecStartRequest request;
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
             request.cmd =
                 "printf '%s\\n' $$ > " + test_fs::name_string("cancel.pid") + "; exec sleep 30";
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_WIN32)
             request.cmd = test_commands::delay_command(30000U);
 #endif
             const auto done = std::make_shared<std::promise<ExecRpcOutcome>>();
@@ -202,7 +203,7 @@ inline void test_exec_start_payload_ownership() {
             const auto output = spawn_ready.get();
             const auto replay = test_fs::path(output->path());
             TEST_ASSERT(test_fs::exists(replay));
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
             const auto pid = read_spawned_pid(root / "cancel.pid");
 #endif
             // The spawn worker is held after creating the process and before
@@ -221,7 +222,7 @@ inline void test_exec_start_payload_ownership() {
             while (test_fs::exists(replay) && platform::monotonic_ms() < deadline)
                 platform::sleep_ms(1U);
             TEST_ASSERT(output->discarded() && !test_fs::exists(replay));
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
             TEST_ASSERT(::kill(pid, 0) == -1 && errno == ESRCH);
 #endif
         }
