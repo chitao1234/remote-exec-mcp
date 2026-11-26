@@ -128,7 +128,7 @@ bool configure_server_groups(SSL_CTX* context) {
 #if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2070000fL
     return SSL_CTX_set_ecdh_auto(context, 1) == 1;
 #elif !defined(OPENSSL_IS_BORINGSSL) && !defined(LIBRESSL_VERSION_NUMBER)                          \
-    && OPENSSL_VERSION_NUMBER >= 0x30000000L
+    && OPENSSL_VERSION_NUMBER >= 0x10101000L
     // Keep the daemon's server groups aligned with rustls' ring provider. The
     // order prefers X25519 while retaining P-256 and P-384 interoperability.
     return SSL_CTX_set1_groups_list(context, "X25519:P-256:P-384") == 1;
