@@ -309,7 +309,7 @@ def collect(args):
             )
         demangle_folded_stacks(raw_stacks, mode_dir / "allocations.folded", rustfilt)
 
-    run_logged(
+    diff = subprocess.run(
         [
             heaptrack_print,
             "--file",
@@ -317,13 +317,33 @@ def collect(args):
             "--diff",
             str(profiles["idle"]),
         ],
-        env,
-        run_dir / "load-vs-idle.txt",
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if diff.returncode:
+        sys.stderr.write(diff.stdout[-2000:])
+        sys.stderr.write(diff.stderr[-2000:])
+        raise subprocess.CalledProcessError(diff.returncode, "heaptrack_print --diff")
+    diff_lines = diff.stdout.splitlines()
+    summary_start = next(
+        (index for index, line in enumerate(diff_lines) if line.startswith("total runtime:")),
+        None,
+    )
+    if summary_start is None:
+        raise RuntimeError("heaptrack_print --diff did not produce its aggregate summary")
+    diff_summary_path = run_dir / "load-vs-idle-summary.txt"
+    diff_summary_path.write_text(
+        "Aggregate diff values only. Allocation stacks are in load/allocations.txt.\n\n"
+        + "\n".join(diff_lines[summary_start:])
+        + "\n",
+        encoding="utf-8",
     )
     measurements = {
         "idle": allocation_summary(run_dir / "idle" / "summary.txt"),
         "load": allocation_summary(run_dir / "load" / "summary.txt"),
-        "load_minus_idle": diff_summary(run_dir / "load-vs-idle.txt"),
+        "load_minus_idle": diff_summary(diff_summary_path),
         "workload": {
             "commands": commands,
             "output_bytes_per_command": output_bytes,
