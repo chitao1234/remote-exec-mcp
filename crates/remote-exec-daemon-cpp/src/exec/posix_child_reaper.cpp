@@ -1,7 +1,9 @@
+#include <condition_variable>
+#include <mutex>
 #ifndef _WIN32
 
-#include "exec/posix_child_reaper.h"
 #include "core/exception_message.h"
+#include "exec/posix_child_reaper.h"
 
 #include <atomic>
 #include <cerrno>
@@ -18,7 +20,6 @@
 #include <unistd.h>
 
 #include "core/logging.h"
-#include "platform/basic_mutex.h"
 #include "platform/platform.h"
 #include "platform/posix_eintr.h"
 #include "platform/posix_fd.h"
@@ -52,8 +53,8 @@ struct PosixChildRecord {
     explicit PosixChildRecord(pid_t native_pid) : pid(native_pid) {}
 
     const pid_t pid;
-    BasicMutex mutex;
-    BasicCondVar changed;
+    std::mutex mutex;
+    std::condition_variable changed;
     std::shared_ptr<const ProcessExitResult> result;
     std::shared_ptr<StopWork> stop;
     std::vector<std::function<void(const ProcessExitResult&)>> observers;
@@ -131,21 +132,21 @@ public:
         for (;;) {
             PosixChild previous;
             {
-                BasicLockGuard lock(mutex_);
+                std::lock_guard<std::mutex> lock(mutex_);
                 const auto inserted = children_.insert(std::make_pair(pid, child));
                 if (inserted.second)
                     break;
                 previous = inserted.first->second;
             }
             {
-                BasicLockGuard lock(previous->mutex);
+                std::lock_guard<std::mutex> lock(previous->mutex);
                 if (!previous->result)
                     throw std::runtime_error("POSIX child is already registered");
             }
             // The kernel can reuse the PID after waitpid, before the completed
             // record is erased from the registry. Replace only that same final
             // record; do not confuse its observers with the new native child.
-            BasicLockGuard lock(mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
             const auto found = children_.find(pid);
             if (found != children_.end() && found->second == previous)
                 children_.erase(found);
@@ -163,7 +164,7 @@ private:
         std::shared_ptr<ExitDelivery> delivery;
         std::shared_ptr<const ProcessExitResult> completed;
         {
-            BasicLockGuard lock(child->mutex);
+            std::lock_guard<std::mutex> lock(child->mutex);
             if (child->result)
                 return -1;
             auto* stop = child->stop.get();
@@ -171,7 +172,7 @@ private:
                 if (signal_owned_group(child->pid, SIGTERM) != 0 && errno != ESRCH) {
                     stop->failure = errno_error::operation_failed("killpg(SIGTERM)", errno);
                     stop->phase = StopWork::Phase::Failed;
-                    child->changed.broadcast();
+                    child->changed.notify_all();
                 } else {
                     stop->deadline = platform::monotonic_ms() + TERMINATE_GRACE_MS;
                     stop->phase = StopWork::Phase::Grace;
@@ -186,7 +187,7 @@ private:
                 if (signal_owned_group(child->pid, SIGKILL) != 0 && errno != ESRCH) {
                     stop->failure = errno_error::operation_failed("killpg(SIGKILL)", errno);
                     stop->phase = StopWork::Phase::Failed;
-                    child->changed.broadcast();
+                    child->changed.notify_all();
                 } else
                     stop->phase = StopWork::Phase::WaitingExit;
             }
@@ -214,12 +215,12 @@ private:
                     delivery->observers.swap(child->observers);
                     child->delivery = delivery;
                 }
-                child->changed.broadcast();
+                child->changed.notify_all();
             }
         }
         if (completed) {
             {
-                BasicLockGuard lock(mutex_);
+                std::lock_guard<std::mutex> lock(mutex_);
                 const auto found = children_.find(child->pid);
                 if (found != children_.end() && found->second == child)
                     children_.erase(found);
@@ -243,10 +244,10 @@ private:
                         );
                     }
                 }
-                BasicLockGuard lock(child->mutex);
+                std::lock_guard<std::mutex> lock(child->mutex);
                 child->delivery_failure = delivery_failure;
                 child->delivery.reset();
-                child->changed.broadcast();
+                child->changed.notify_all();
             }
         }
         return -1;
@@ -256,7 +257,7 @@ private:
         while (!stopping_.load()) {
             std::vector<PosixChild> children;
             {
-                BasicLockGuard lock(mutex_);
+                std::lock_guard<std::mutex> lock(mutex_);
                 for (const auto& item : children_)
                     children.push_back(item.second);
             }
@@ -283,7 +284,7 @@ private:
         }
     }
 
-    BasicMutex mutex_;
+    std::mutex mutex_;
     std::map<pid_t, PosixChild> children_;
     posix_fd::UniqueFd input_;
     posix_fd::UniqueFd output_;
@@ -313,7 +314,7 @@ void prepare_posix_child_reaper() {
 }
 
 bool poll_posix_child_exit(const PosixChild& child, ProcessExitResult* result) {
-    BasicLockGuard lock(child->mutex);
+    std::lock_guard<std::mutex> lock(child->mutex);
     if (!child->result)
         return false;
     *result = *child->result;
@@ -321,9 +322,9 @@ bool poll_posix_child_exit(const PosixChild& child, ProcessExitResult* result) {
 }
 
 ProcessExitResult wait_posix_child_exit(const PosixChild& child) {
-    BasicLockGuard lock(child->mutex);
+    std::unique_lock<std::mutex> lock(child->mutex);
     while (!child->result || child->delivery)
-        child->changed.wait(child->mutex);
+        child->changed.wait(lock);
     if (child->delivery_failure)
         std::rethrow_exception(child->delivery_failure);
     return *child->result;
@@ -335,7 +336,7 @@ void observe_posix_child_exit(
 ) {
     std::shared_ptr<const ProcessExitResult> completed;
     {
-        BasicLockGuard lock(child->mutex);
+        std::lock_guard<std::mutex> lock(child->mutex);
         completed = child->result;
         if (!completed)
             child->observers.push_back(observer);
@@ -345,17 +346,17 @@ void observe_posix_child_exit(
 }
 
 bool interrupt_posix_child(const PosixChild& child) {
-    BasicLockGuard lock(child->mutex);
+    std::lock_guard<std::mutex> lock(child->mutex);
     return child->result || child->stop || signal_owned_group(child->pid, SIGINT) == 0;
 }
 
 void stop_posix_child(const PosixChild& child) {
     std::shared_ptr<StopWork> work;
     {
-        BasicLockGuard lock(child->mutex);
+        std::unique_lock<std::mutex> lock(child->mutex);
         if (child->result) {
             while (child->delivery)
-                child->changed.wait(child->mutex);
+                child->changed.wait(lock);
             require_result(*child->result);
             return;
         }
@@ -364,10 +365,10 @@ void stop_posix_child(const PosixChild& child) {
         work = child->stop;
     }
     reaper().wake();
-    BasicLockGuard lock(child->mutex);
+    std::unique_lock<std::mutex> lock(child->mutex);
     while ((work->phase != StopWork::Phase::Complete && work->phase != StopWork::Phase::Failed)
            || child->delivery)
-        child->changed.wait(child->mutex);
+        child->changed.wait(lock);
     if (work->phase == StopWork::Phase::Failed)
         throw std::runtime_error(work->failure);
 }

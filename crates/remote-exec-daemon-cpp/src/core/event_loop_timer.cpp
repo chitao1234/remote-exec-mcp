@@ -1,4 +1,5 @@
 #include "core/event_loop_timer_queue.h"
+#include <mutex>
 
 EventLoop::Timer::~Timer() {
     cancel();
@@ -36,7 +37,7 @@ bool EventLoop::Timer::consume(TimerKey fired) {
 }
 
 EventLoop::Timer EventLoopTimerQueue::add(std::uint64_t deadline, Callback callback) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (closed_)
         return {};
     const Key key(deadline, next_id_++);
@@ -50,7 +51,7 @@ EventLoop::Timer EventLoopTimerQueue::add(std::uint64_t deadline, Callback callb
 bool EventLoopTimerQueue::cancel(EventLoop::TimerKey key) {
     Callback detached;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         const auto found = pending_.find(Key(key.deadline, key.id));
         if (found == pending_.end())
             return false;
@@ -66,7 +67,7 @@ bool EventLoopTimerQueue::cancel(EventLoop::TimerKey key) {
 
 void EventLoopTimerQueue::collect_due(std::uint64_t now, std::vector<EventLoop::TimerKey>* due) {
     due->clear();
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = pending_.begin();
          it != pending_.end() && it->first.first <= now && due->size() < 64U;
          ++it)
@@ -76,7 +77,7 @@ void EventLoopTimerQueue::collect_due(std::uint64_t now, std::vector<EventLoop::
 EventLoopTimerQueue::Callback EventLoopTimerQueue::claim(EventLoop::TimerKey key) {
     Callback callback;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         const auto found = pending_.find(Key(key.deadline, key.id));
         if (found != pending_.end()) {
             callback.swap(found->second);
@@ -87,7 +88,7 @@ EventLoopTimerQueue::Callback EventLoopTimerQueue::claim(EventLoop::TimerKey key
 }
 
 bool EventLoopTimerQueue::next_deadline(std::uint64_t* deadline) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (pending_.empty())
         return false;
     *deadline = pending_.begin()->first.first;
@@ -95,14 +96,14 @@ bool EventLoopTimerQueue::next_deadline(std::uint64_t* deadline) {
 }
 
 void EventLoopTimerQueue::set_wake(std::function<void()> wake) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     wake_ = std::move(wake);
 }
 
 void EventLoopTimerQueue::close() {
     std::map<Key, Callback> detached;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         closed_ = true;
         wake_ = {};
         detached.swap(pending_);

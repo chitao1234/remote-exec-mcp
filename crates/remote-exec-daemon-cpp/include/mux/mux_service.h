@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -8,7 +10,6 @@
 #include <vector>
 
 #include "mux/mux_session.h"
-#include "platform/basic_mutex.h"
 
 class BlockingPool;
 class EventLoop;
@@ -88,7 +89,7 @@ private:
     std::shared_ptr<MuxOwnership> ownership_;
     std::shared_ptr<MuxForwardRegistry> forward_registry_;
     std::vector<EventLoop*> loops_;
-    BasicMutex mutex_;
+    std::mutex mutex_;
     std::function<void(std::size_t)> on_listener_closed_;
     std::map<std::uint64_t, std::shared_ptr<MuxConnection>> active_;
     std::map<std::uint64_t, std::size_t> listener_connections_;

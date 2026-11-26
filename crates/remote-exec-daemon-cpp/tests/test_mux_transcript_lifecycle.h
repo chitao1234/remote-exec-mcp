@@ -1,5 +1,9 @@
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+
 // Shared by the transcript lifecycle regressions in this integration target.
 // Wire framing, owner-loop rendezvous and pool gates come from its shared helpers.
 class TranscriptHarness {
@@ -20,8 +24,8 @@ public:
     std::shared_ptr<MuxConnectionLease> lease = std::make_shared<MuxConnectionLease>(1U, broker);
     std::shared_ptr<MuxSession> session;
     std::thread owner;
-    BasicMutex mutex;
-    BasicCondVar changed;
+    std::mutex mutex;
+    std::condition_variable changed;
     std::map<std::uint32_t, std::deque<Reply>> replies;
     std::atomic<bool> backpressured{false};
     std::atomic<unsigned> resets{0U};
@@ -67,9 +71,9 @@ public:
                     if (kind == MessageKind::Welcome)
                         candidate = decode_welcome(body).connection_id;
                 } else {
-                    BasicLockGuard lock(mutex);
+                    std::lock_guard<std::mutex> lock(mutex);
                     replies[id].push_back({kind, body, finish});
-                    changed.broadcast();
+                    changed.notify_all();
                 }
                 return MuxSendResult::Accepted;
             };
@@ -123,10 +127,10 @@ public:
             TEST_ASSERT_EQ((reply(stream).kind), (MessageKind::TranscriptOpenResult));
     }
     Reply reply(std::uint32_t stream) {
-        BasicLockGuard lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         const auto deadline = platform::monotonic_ms() + 3000U;
         while (replies[stream].empty() && platform::monotonic_ms() < deadline)
-            changed.timed_wait_ms(mutex, 100U);
+            changed.wait_for(lock, std::chrono::milliseconds(100U));
         TEST_ASSERT(!replies[stream].empty());
         Reply value = replies[stream].front();
         replies[stream].pop_front();

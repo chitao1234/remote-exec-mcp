@@ -1,4 +1,5 @@
 #include "mux/mux_service.h"
+#include <mutex>
 
 #include "core/event_loop.h"
 #include "core/exception_message.h"
@@ -82,7 +83,7 @@ bool MuxService::adopt_internal(
 
     std::shared_ptr<MuxConnection> previous;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         const std::map<std::uint64_t, std::shared_ptr<MuxConnection>>::iterator it =
             active_.find(id);
         if (it != active_.end()) {
@@ -116,7 +117,7 @@ void MuxService::adopt_reverse(
         return;
     }
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         reverse_callbacks_[id] = ReverseCallbacks{on_closed, on_activated};
     }
     if (!adopt_internal(id, 0U, stream, std::string(), false)) {
@@ -128,7 +129,7 @@ void MuxService::adopt_reverse(
 void MuxService::close_shard(std::size_t shard) {
     std::vector<std::shared_ptr<MuxConnection>> connections;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& entry : active_)
             if (entry.second->shard_index() == shard)
                 connections.push_back(entry.second);
@@ -140,7 +141,7 @@ void MuxService::close_shard(std::size_t shard) {
 void MuxService::close_all() {
     std::vector<std::shared_ptr<MuxConnection>> connections;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         connections.reserve(active_.size());
         for (std::map<std::uint64_t, std::shared_ptr<MuxConnection>>::const_iterator it =
                  active_.begin();
@@ -170,7 +171,7 @@ void MuxService::close_all() {
 }
 
 std::shared_ptr<MuxConnectionLease> MuxService::observe(const std::string& principal) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     const auto found = current_.find(principal);
     return found == current_.end() ? std::shared_ptr<MuxConnectionLease>() : found->second.lease;
 }
@@ -183,7 +184,7 @@ std::shared_ptr<MuxConnectionLease> MuxService::activate(
     std::shared_ptr<MuxBrokerOwner> expired;
     std::shared_ptr<MuxConnectionLease> installed;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         const auto admitted = active_.find(id);
         if (admitted == active_.end())
             return {};
@@ -237,7 +238,7 @@ void MuxService::expire_owner(
     EventLoop::TimerKey fired
 ) {
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         const auto found = current_.find(principal);
         if (found == current_.end() || found->second.owner != owner
             || found->second.connection_id != 0U || found->second.deadline_ms == 0U
@@ -262,7 +263,7 @@ void MuxService::expire_detached_forwards_for_testing(std::uint64_t now_ms) {
 void MuxService::expire_owners_for_testing(std::uint64_t now_ms) {
     std::vector<std::pair<std::string, std::shared_ptr<MuxBrokerOwner>>> candidates;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& entry : current_) {
             if (entry.second.connection_id == 0U) {
                 candidates.push_back(std::make_pair(entry.first, entry.second.owner));
@@ -295,7 +296,7 @@ void MuxService::on_closed(std::uint64_t id, const std::string& failure) {
     bool listener_closed = false;
     std::size_t listener_shard = 0U;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         const std::map<std::uint64_t, std::shared_ptr<MuxConnection>>::iterator it =
             active_.find(id);
         if (it != active_.end()) {
@@ -356,7 +357,7 @@ void MuxService::on_closed(std::uint64_t id, const std::string& failure) {
 void MuxService::on_activated(std::uint64_t id) {
     std::function<void()> activated;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         const auto found = reverse_callbacks_.find(id);
         if (found != reverse_callbacks_.end())
             activated = std::move(found->second.activated);

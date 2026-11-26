@@ -1,12 +1,13 @@
 #pragma once
 
+#include <condition_variable>
+#include <mutex>
+
 #include <cstddef>
 #include <deque>
 #include <functional>
 #include <thread>
 #include <vector>
-
-#include "platform/basic_mutex.h"
 
 // Fixed worker pool for short blocking work (filesystem, archive, patch). Tasks
 // must not join other tasks or block on a pool-owned resource.
@@ -32,8 +33,8 @@ public:
 private:
     void worker_loop();
 
-    BasicMutex mutex_;
-    BasicCondVar cond_;
+    std::mutex mutex_;
+    std::condition_variable cond_;
     std::deque<std::function<void()>> tasks_;
     std::vector<std::function<void()>> available_;
     std::vector<std::thread> threads_;

@@ -15,7 +15,7 @@ BUNDLE83_APPLY_PATCH := PATCH
 BUNDLE83_EXEC_HOLD := THOLD
 
 # Program names are explicit: the set is finite and stable.
-BUNDLE83_PROGRAM_test_basic_mutex := TBMUTEX
+BUNDLE83_PROGRAM_test_platform_clock := TPCLOCK
 BUNDLE83_PROGRAM_test_patch := TPATCH
 BUNDLE83_PROGRAM_test_config := TCONFIG
 BUNDLE83_PROGRAM_test_sandbox := TSANDBOX

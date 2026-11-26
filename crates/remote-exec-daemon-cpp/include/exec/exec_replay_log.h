@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -12,7 +14,6 @@
 #include <string>
 
 #include "generated/wire_types.h"
-#include "platform/basic_mutex.h"
 
 class BlockingPool;
 class EventLoop;
@@ -107,13 +108,13 @@ private:
     void dispatch_io(const std::shared_ptr<IoWork>& work);
     bool remove_file(std::string* failure = nullptr);
 
-    mutable BasicMutex mutex_;
+    mutable std::mutex mutex_;
     std::map<std::uint64_t, std::function<void()>> subscribers_;
     std::atomic<std::uint64_t> version_{0U};
     std::uint64_t next_subscription_ = 1U;
     EventLoop* io_owner_ = nullptr;
     BlockingPool* io_pool_ = nullptr;
-    BasicMutex io_mutex_;
+    std::mutex io_mutex_;
     std::deque<std::shared_ptr<IoWork>> io_queue_;
     std::shared_ptr<IoWork> io_active_;
     std::string output_path_;

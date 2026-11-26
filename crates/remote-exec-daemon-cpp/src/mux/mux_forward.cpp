@@ -1,4 +1,5 @@
 #include "mux/mux_forward.h"
+#include <mutex>
 
 #include <algorithm>
 #include <atomic>
@@ -247,7 +248,7 @@ std::shared_ptr<MuxForwardRole> MuxForwardRegistry::acquire(
     const std::function<void(const std::shared_ptr<MuxForwardRole>&, const std::function<void()>&)>&
         remove
 ) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     const Key key(broker, registration.forward_id, registration.role == ForwardRole::Connect);
     const auto found = entries_.find(key);
     if (found != entries_.end()) {
@@ -299,7 +300,7 @@ std::shared_ptr<MuxForwardRole> MuxForwardRegistry::acquire(
     return role;
 }
 void MuxForwardRegistry::detached(const std::shared_ptr<MuxForwardRole>& role) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (role->phase == MuxForwardRole::Phase::Removing) {
         const Key key(role->broker_id, role->forward_id, role->role == ForwardRole::Connect);
         entries_.erase(key);
@@ -314,7 +315,7 @@ void MuxForwardRegistry::detached(const std::shared_ptr<MuxForwardRole>& role) {
     request_sweep();
 }
 void MuxForwardRegistry::erase(const std::shared_ptr<MuxForwardRole>& role) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     const Key key(role->broker_id, role->forward_id, role->role == ForwardRole::Connect);
     const auto it = entries_.find(key);
     if (it != entries_.end() && it->second == role)
@@ -332,7 +333,7 @@ void MuxForwardRegistry::remove(
 ) {
     std::vector<std::function<void(const std::function<void()>&)>> removers;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         for (auto it = entries_.begin(); it != entries_.end();) {
             const auto role = it->second;
             if (role->broker_id != broker || role->forward_id != id) {
@@ -371,7 +372,7 @@ void MuxForwardRegistry::evict_owner(
 ) {
     std::vector<std::string> ids;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& entry : entries_) {
             if (entry.second->broker_id == owner_token) {
                 ids.push_back(entry.second->forward_id);
@@ -397,7 +398,7 @@ void MuxForwardRegistry::evict_owner(
 }
 
 void MuxForwardRegistry::shutdown() {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     stopping_ = true;
     if (loop_ && sweep_timer_)
         loop_->cancel_timer(sweep_timer_);
@@ -414,7 +415,7 @@ void MuxForwardRegistry::shutdown() {
 void MuxForwardRegistry::schedule_sweep() {
     if (!loop_)
         return;
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (stopping_)
         return;
     sweep_timer_.cancel();
@@ -439,7 +440,7 @@ void MuxForwardRegistry::schedule_sweep() {
 }
 void MuxForwardRegistry::sweep_expired(EventLoop::TimerKey fired) {
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         if (!sweep_timer_.consume(fired))
             return;
         expire_detached_locked(platform::monotonic_ms());
@@ -462,7 +463,7 @@ void MuxForwardRegistry::expire_detached_locked(std::uint64_t now_ms) {
 }
 #ifdef REMOTE_EXEC_CPP_TESTING
 void MuxForwardRegistry::expire_detached_for_testing(std::uint64_t now_ms) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     expire_detached_locked(now_ms);
 }
 #endif

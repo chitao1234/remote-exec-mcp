@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <functional>
 #include <map>
 #include <memory>
@@ -7,7 +9,6 @@
 #include <vector>
 
 #include "core/event_loop.h"
-#include "platform/basic_mutex.h"
 
 // Shared only with outstanding handles. Queue membership is the sole pending
 // state; the loop's due list contains keys, never another copy of a callback.
@@ -24,7 +25,7 @@ struct EventLoopTimerQueue : std::enable_shared_from_this<EventLoopTimerQueue> {
     void close();
 
 private:
-    BasicMutex mutex_;
+    std::mutex mutex_;
     std::map<Key, Callback> pending_;
     std::uint64_t next_id_ = 1U;
     bool closed_ = false;

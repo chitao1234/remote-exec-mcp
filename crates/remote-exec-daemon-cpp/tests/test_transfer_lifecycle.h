@@ -1,5 +1,9 @@
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+
 #include "platform/scoped_file.h"
 #include "transfer/transfer_warnings.h"
 
@@ -24,8 +28,8 @@ public:
     std::shared_ptr<MuxConnectionLease> lease = std::make_shared<MuxConnectionLease>(1U, broker);
     std::shared_ptr<MuxSession> session;
     std::thread owner;
-    BasicMutex mutex;
-    BasicCondVar changed;
+    std::mutex mutex;
+    std::condition_variable changed;
     std::map<std::uint32_t, std::deque<Reply>> replies;
     bool block_data = false;
     std::atomic<bool> backpressured{false};
@@ -96,7 +100,7 @@ public:
                 if (block_data && kind == MessageKind::RawData) {
                     ++blocked_attempts;
                     backpressured.store(true);
-                    changed.broadcast();
+                    changed.notify_all();
                     return MuxSendResult::Backpressured;
                 }
                 owned.clear();
@@ -104,9 +108,9 @@ public:
                     if (kind == MessageKind::Welcome)
                         candidate = decode_welcome(body).connection_id;
                 } else {
-                    BasicLockGuard lock(mutex);
+                    std::lock_guard<std::mutex> lock(mutex);
                     replies[id].push_back({kind, body, finish});
-                    changed.broadcast();
+                    changed.notify_all();
                 }
                 return MuxSendResult::Accepted;
             };
@@ -151,10 +155,10 @@ public:
         on_loop(loop, [&]() { session->on_stream_data(id, request_frame(kind, body)); });
     }
     Reply reply(std::uint32_t id) {
-        BasicLockGuard lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         const auto deadline = platform::monotonic_ms() + 3000U;
         while (replies[id].empty() && platform::monotonic_ms() < deadline)
-            changed.timed_wait_ms(mutex, 100U);
+            changed.wait_for(lock, std::chrono::milliseconds(100U));
         TEST_ASSERT(!replies[id].empty());
         const auto result = replies[id].front();
         replies[id].pop_front();

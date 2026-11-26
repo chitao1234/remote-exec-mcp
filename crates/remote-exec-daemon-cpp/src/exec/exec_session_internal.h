@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <deque>
 #include <exception>
 #include <thread>
@@ -52,10 +54,10 @@ struct ExecCleanupWork {
 struct ExecSession {
     std::string id;
     ExecOwner owner;
-    BasicMutex handoff_mutex;
+    std::mutex handoff_mutex;
     std::shared_ptr<ExecRequestInterest> creation;
     bool provisional() {
-        BasicLockGuard lock(handoff_mutex);
+        std::lock_guard<std::mutex> lock(handoff_mutex);
         return creation != nullptr;
     }
     std::unique_ptr<ProcessSession> process;

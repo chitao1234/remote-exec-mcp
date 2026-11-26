@@ -1,4 +1,5 @@
 #include "exec/exec_replay_log.h"
+#include <mutex>
 
 #include <algorithm>
 #include <cerrno>
@@ -115,7 +116,7 @@ bool ExecReplayLog::seek_to(std::uint64_t offset) {
 }
 
 bool ExecReplayLog::append(const std::string& text) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (terminal_ || discard_)
         return false;
     if (!memory_mode_ && !file_.valid())
@@ -124,7 +125,7 @@ bool ExecReplayLog::append(const std::string& text) {
 }
 
 bool ExecReplayLog::append(std::string&& text) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (terminal_ || discard_)
         return false;
     if (!memory_mode_ && !file_.valid())
@@ -230,7 +231,7 @@ bool ExecReplayLog::append_memory_locked(std::string text) {
 }
 
 bool ExecReplayLog::trim_to(std::uint64_t through_offset) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
 #ifdef REMOTE_EXEC_CPP_TESTING
     if (fail_next_trim_for_testing_) {
         fail_next_trim_for_testing_ = false;
@@ -244,7 +245,7 @@ bool ExecReplayLog::trim_to(std::uint64_t through_offset) {
 
 #ifdef REMOTE_EXEC_CPP_TESTING
 void ExecReplayLog::fail_next_trim_for_testing() {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     fail_next_trim_for_testing_ = true;
 }
 #endif
@@ -279,7 +280,7 @@ bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset) {
 }
 
 bool ExecReplayLog::finish_capture() {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     // Publish the terminal only after observing the actual output write result.
     // There is no reader for an on-disk terminal shadow and no replay recovery.
     if (memory_mode_)
@@ -296,7 +297,7 @@ bool ExecReplayLog::finish_capture() {
 }
 
 void ExecReplayLog::publish_terminal(const remote_exec::wire::SourceTerminal& terminal) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     if (terminal_)
         throw std::logic_error("exec terminal is already committed");
     if (terminal.final_offset != total_bytes_.load())
@@ -323,7 +324,7 @@ void ExecReplayLog::enqueue_io(
     const auto job = std::make_shared<IoWork>(work, completed);
     bool dispatch = false;
     {
-        BasicLockGuard lock(io_mutex_);
+        std::lock_guard<std::mutex> lock(io_mutex_);
         if (!io_pool_)
             return; // Runtime shutdown owns cancellation, not a recoverable source failure.
         if (!io_active_) {
@@ -336,7 +337,7 @@ void ExecReplayLog::enqueue_io(
         dispatch_io(job);
 }
 void ExecReplayLog::stop_io() {
-    BasicLockGuard lock(io_mutex_);
+    std::lock_guard<std::mutex> lock(io_mutex_);
     io_pool_ = nullptr;
     io_queue_.clear();
     io_active_.reset();
@@ -344,7 +345,7 @@ void ExecReplayLog::stop_io() {
 void ExecReplayLog::dispatch_io(const std::shared_ptr<IoWork>& job) {
     BlockingPool* pool;
     {
-        BasicLockGuard lock(io_mutex_);
+        std::lock_guard<std::mutex> lock(io_mutex_);
         if (io_active_ != job || !io_pool_)
             return;
         pool = io_pool_;
@@ -360,7 +361,7 @@ void ExecReplayLog::dispatch_io(const std::shared_ptr<IoWork>& job) {
             self->io_owner_->post([self, job, failure]() {
                 std::shared_ptr<IoWork> next;
                 {
-                    BasicLockGuard lock(self->io_mutex_);
+                    std::lock_guard<std::mutex> lock(self->io_mutex_);
                     if (self->io_active_ != job)
                         return;
                     self->io_active_.reset();
@@ -382,19 +383,19 @@ void ExecReplayLog::dispatch_io(const std::shared_ptr<IoWork>& job) {
 }
 
 void ExecReplayLog::set_retention_floor(std::uint64_t offset) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     retention_active_ = true;
     retention_floor_ = std::min(std::max(offset, earliest_offset_), total_bytes_.load());
 }
 
 void ExecReplayLog::clear_retention_floor() {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     retention_active_ = false;
     retention_floor_ = total_bytes_.load();
 }
 
 std::uint64_t ExecReplayLog::earliest_offset() const {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     return earliest_offset_;
 }
 
@@ -403,12 +404,12 @@ std::uint64_t ExecReplayLog::total_bytes() const {
 }
 
 std::shared_ptr<const remote_exec::wire::SourceTerminal> ExecReplayLog::terminal() const {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     return terminal_;
 }
 
 ExecReplayLog::Snapshot ExecReplayLog::snapshot() const {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     Snapshot result;
     result.discarded = discard_;
     result.earliest_offset = earliest_offset_;
@@ -421,7 +422,7 @@ ExecReplayLog::ReadResult ExecReplayLog::read(
     std::uint64_t from_offset,
     std::size_t max_bytes
 ) const {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     ReadResult result;
     const std::uint64_t from = std::max(from_offset, earliest_offset_);
     if (from >= total_bytes_.load() || max_bytes == 0U) {
@@ -559,13 +560,13 @@ bool ExecReplayLog::remove_file(std::string* failure) {
 }
 
 void ExecReplayLog::mark_discard() {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     discard_ = true;
     changed_locked();
 }
 
 bool ExecReplayLog::discard_files(std::string* failure) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     return remove_file(failure);
 }
 
@@ -576,17 +577,17 @@ void ExecReplayLog::changed_locked() {
         subscriber.second();
 }
 std::uint64_t ExecReplayLog::subscribe(const std::function<void()>& changed) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     const auto id = next_subscription_++;
     subscribers_[id] = changed;
     return id;
 }
 void ExecReplayLog::unsubscribe(std::uint64_t id) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     subscribers_.erase(id);
 }
 bool ExecReplayLog::has_subscribers() const {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     return !subscribers_.empty();
 }
 std::uint64_t ExecReplayLog::version() const {
