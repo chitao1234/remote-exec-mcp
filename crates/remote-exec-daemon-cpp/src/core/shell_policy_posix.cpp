@@ -18,8 +18,7 @@ extern char** environ;
 namespace {
 
 bool is_path_like(const std::string& command) {
-    return command.find('/') != std::string::npos || command.find('\\') != std::string::npos
-           || platform::is_absolute_path(command);
+    return command.find('/') != std::string::npos || command.find('\\') != std::string::npos;
 }
 
 bool is_disallowed_unix_shell(const std::string& shell) {

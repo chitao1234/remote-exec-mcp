@@ -69,8 +69,6 @@ std::string hostname();
 std::string platform_name();
 std::string arch_name();
 
-bool is_absolute_path(const std::string& path);
-
 std::string resolve_default_shell(
     const std::string& configured_default_shell,
     const std::string& windows_posix_root = std::string()
