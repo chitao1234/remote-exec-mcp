@@ -7,6 +7,10 @@ BUILD_CONFIG_SCRIPT := $(MAKEFILE_DIR)scripts/check_build_config.sh
 # Preserve literal compiler and linker arguments in the directory configuration.
 quote_shell_arg = '$(subst ','"'"',$(1))'
 
+# GNU make supplies built-in tool names such as CXX=g++ and AR=ar.
+# Only an explicit setting should override the selected target's defaults.
+build_option = $(if $(filter undefined default,$(origin $1)),$2,$($1))
+
 force-build-version:
 
 .PHONY: force-build-version
@@ -58,8 +62,6 @@ endif
 BASE_CXXFLAGS := -std=c++11 $(MODE_CXXFLAGS) -Wall -Wextra
 PROD_CXXFLAGS ?= $(BASE_CXXFLAGS)
 TEST_CXXFLAGS ?= $(BASE_CXXFLAGS)
-HOST_TEST_CXXFLAGS := $(TEST_CXXFLAGS)
-XP_TEST_CXXFLAGS ?= $(BASE_CXXFLAGS)
 DEPFLAGS := -MMD -MP
 DEP_FILES :=
 TEST_LOG_LEVEL := $(if $(REMOTE_EXEC_LOG),$(REMOTE_EXEC_LOG),$(if $(REMOTE_EXEC_TEST_LOG),$(REMOTE_EXEC_TEST_LOG),off))
@@ -69,7 +71,12 @@ include $(MAKEFILE_DIR)mk/sources.mk
 
 cpp_objs = $(patsubst $(MAKEFILE_DIR)%.cpp,$(1)/%.o,$(2))
 
-define run_test
-$1: $2
-	REMOTE_EXEC_LOG=$(TEST_LOG_LEVEL) $2 $3
+define compile_cpp
+mkdir -p $(dir $@)
+$1 $2 $(DEPFLAGS) -c -o $@ $<
+endef
+
+define link_cpp
+mkdir -p $(dir $@)
+$1 $2 -o $@ $3 $4
 endef

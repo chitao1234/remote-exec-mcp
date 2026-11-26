@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-: "${HOST_CXX:=c++}"
+: "${CXX:=c++}"
 : "${PROBE_CPPFLAGS:=}"
 : "${PROBE_CXXFLAGS:=-std=c++11 -O2 -Wall -Wextra -pthread}"
 : "${PROBE_LDFLAGS:=}"
@@ -54,6 +54,6 @@ int main() {
 }
 EOF
 
-$HOST_CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS \
+$CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS \
     -o "$binary" "$source" \
     $PROBE_LDFLAGS $PROBE_LDLIBS >/dev/null 2>&1

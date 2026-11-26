@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-: "${HOST_CXX:=c++}"
+: "${CXX:=c++}"
 : "${PROBE_CPPFLAGS:=}"
 : "${PROBE_CXXFLAGS:=-std=c++11 -O2}"
 : "${PROBE_LDFLAGS:=}"
@@ -38,7 +38,7 @@ link_probe() {
     # Intentional word splitting allows callers to pass the same flag lists
     # used by the real build rules.
     # shellcheck disable=SC2086
-    $HOST_CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS -o "$binary" "$source" \
+    $CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS -o "$binary" "$source" \
         $PROBE_LDFLAGS $PROBE_LDLIBS $extra_libs >/dev/null 2>&1
 }
 

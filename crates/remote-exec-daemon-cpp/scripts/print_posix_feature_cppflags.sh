@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-: "${HOST_CXX:=c++}"
+: "${CXX:=c++}"
 : "${PROBE_CPPFLAGS:=}"
 : "${PROBE_CXXFLAGS:=-std=c++11 -O2 -Wall -Wextra -pthread}"
 : "${PROBE_LDFLAGS:=}"
@@ -27,7 +27,7 @@ EOF
 
 feature_flags=
 for flags in "" "-D_DEFAULT_SOURCE"; do
-    if $HOST_CXX $PROBE_CPPFLAGS $flags $PROBE_CXXFLAGS -c -o "$object" "$source" >/dev/null 2>&1; then
+    if $CXX $PROBE_CPPFLAGS $flags $PROBE_CXXFLAGS -c -o "$object" "$source" >/dev/null 2>&1; then
         feature_flags=$flags
         break
     fi
@@ -38,7 +38,7 @@ done
 probe_abi() {
     abi_source=$1
     shift
-    $HOST_CXX $PROBE_CPPFLAGS $feature_flags "$@" $PROBE_CXXFLAGS \
+    $CXX $PROBE_CPPFLAGS $feature_flags "$@" $PROBE_CXXFLAGS \
         -o "$tmp_dir/probe" "$abi_source" $PROBE_LDFLAGS $PROBE_LDLIBS >/dev/null 2>&1
 }
 

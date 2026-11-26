@@ -13,7 +13,7 @@ export LC_ALL=C
 unset GCOV_PREFIX GCOV_PREFIX_STRIP
 project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd -P)
 output_parent=${1:-"$project_dir/build/coverage-posix"}
-cxx=${HOST_CXX:-g++}
+cxx=${CXX:-g++}
 gcov_tool=${GCOV:-gcov}
 jobs=${COVERAGE_JOBS:-$(getconf _NPROCESSORS_ONLN)}
 
@@ -53,7 +53,7 @@ flags='-std=c++11 -O0 -g --coverage -fprofile-update=atomic -fprofile-dir=%q{CPP
 } >"$reports/build-info.txt"
 
 if ! make -C "$project_dir" -j"$jobs" BUILD_DIR="$build_dir" TEST_BUNDLE_DIR="$bundle_dir" \
-    HOST_CXX="$cxx" TLS=openssl TEXT_ENCODING=on \
+    CXX="$cxx" TLS=openssl TEXT_ENCODING=on \
     PROD_CXXFLAGS="$flags" TEST_CXXFLAGS="$flags" test-bundle-posix \
     >"$reports/build.log" 2>&1; then
     tail -n 40 "$reports/build.log" >&2

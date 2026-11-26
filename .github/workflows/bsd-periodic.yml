@@ -356,10 +356,10 @@ jobs:
           rust_status=0
 
           set +e
-          "$MAKE_CMD" -k -C crates/remote-exec-daemon-cpp BUILD_DIR="$cpp_build_dir" HOST_CXX="$CXX_CMD" TLS="$CPP_TLS" all-posix
+          "$MAKE_CMD" -k -C crates/remote-exec-daemon-cpp BUILD_DIR="$cpp_build_dir" CXX="$CXX_CMD" TLS="$CPP_TLS" all-posix
           cpp_status=$?
           if [ "$cpp_status" -eq 0 ]; then
-            "$MAKE_CMD" -k -C crates/remote-exec-daemon-cpp BUILD_DIR="$cpp_build_dir" HOST_CXX="$CXX_CMD" TLS="$CPP_TLS" check-posix
+            "$MAKE_CMD" -k -C crates/remote-exec-daemon-cpp BUILD_DIR="$cpp_build_dir" CXX="$CXX_CMD" TLS="$CPP_TLS" check-posix
             cpp_status=$?
           fi
 

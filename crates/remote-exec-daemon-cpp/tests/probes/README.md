@@ -11,7 +11,7 @@ make -j4 probes-windows-nt31 TLS=off \
 ```
 
 This uses `i686-w64-mingw32-g++` from `PATH`. For a compiler outside `PATH`,
-set `WINDOWS_CROSS_CXX_X86=/path/to/i686-w64-mingw32-g++`.
+set `CXX=/path/to/i686-w64-mingw32-g++`.
 
 Copy the short-named executables from `build-nt31-probes/probes/nt31-ws1/` to the
 target. They do not need a running daemon or broker.

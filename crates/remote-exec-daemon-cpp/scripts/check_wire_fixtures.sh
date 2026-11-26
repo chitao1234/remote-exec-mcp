@@ -12,7 +12,7 @@ trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
 # Use the same inventory and source lists as local checks and test bundles.
 "$MAKE" -C "$project_root" \
-    BUILD_DIR="$tmp_dir" HOST_CXX="$CXX" \
+    BUILD_DIR="$tmp_dir" CXX="$CXX" \
     PROD_CXXFLAGS="$CXXFLAGS" TEST_CXXFLAGS="$CXXFLAGS" \
     TLS=off TEXT_ENCODING=off \
     test-host-wire-codecs test-host-id-tlv-extensions

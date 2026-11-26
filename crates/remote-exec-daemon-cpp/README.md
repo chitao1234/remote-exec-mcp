@@ -93,7 +93,12 @@ Use a separate `BUILD_DIR` for each toolchain or build configuration, including
 different TLS providers, SDKs, and compiler flags. Each of these commands can
 be repeated incrementally with the same options.
 
+Set `CXX` to select a compiler and `LDFLAGS` to override the default linker
+flags for GNU make or BSD make. `AR` selects the GNU WinPTY archiver when
+needed.
+
 ```sh
+make BUILD_DIR=build-aarch64 CXX=aarch64-linux-gnu-g++ TLS=off test-bundle-posix
 make BUILD_DIR=build-xp all-windows-xp TLS=off
 make BUILD_DIR=build-2k all-windows-2000 TLS=off
 ```
@@ -359,7 +364,9 @@ tests and stages the test bundle. A focused native mux check is:
 make test-host-mux-connection
 ```
 
-GNU cross-tests use `WINDOWS_TEST_RUNNER=wine` by default on non-Windows hosts.
-Bundle-only targets do not run Wine. See [AGENTS.md](../../AGENTS.md) for
+Set `TEST_RUNNER` to prefix test invocations with a runner. GNU Windows tests
+default to Wine on non-Windows hosts. For cross-tests that launch other target
+executables, run the bundle on the target or use an environment that can also
+run those child executables. See [AGENTS.md](../../AGENTS.md) for
 repository-wide checks and cross-crate tests. The Makefiles are the reference
 for available targets; the example config is the reference for daemon settings.

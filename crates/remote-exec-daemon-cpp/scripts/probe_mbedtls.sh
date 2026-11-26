@@ -12,7 +12,7 @@ if [ -n "${PROBE_ROOT:-}" ]; then
         exit 1
     fi
 fi
-: "${HOST_CXX:=c++}"
+: "${CXX:=c++}"
 : "${PROBE_CPPFLAGS:=}"
 : "${PROBE_CXXFLAGS:=-std=c++11 -O2 -Wall -Wextra -pthread}"
 : "${PROBE_LDFLAGS:=}"
@@ -24,7 +24,7 @@ trap 'rm -rf "$tmp_dir"' EXIT HUP INT TERM
 
 # Preserve compiler/linker diagnostics for an explicitly selected provider.
 # Probe by compilation and linking only, including for Windows cross builds.
-if ! $HOST_CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS \
+if ! $CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS \
     -o "$tmp_dir/probe" "$script_dir/probe_mbedtls.cpp" \
     $PROBE_LDFLAGS $PROBE_LDLIBS; then
     echo "$provider TLS capability probe failed; check the selected headers, crypto/threading configuration and libraries" >&2
