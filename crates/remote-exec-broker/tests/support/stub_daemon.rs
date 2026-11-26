@@ -50,6 +50,9 @@ pub(crate) struct StubDaemonState {
     pub(super) exec_attach_blocked: tokio::sync::watch::Sender<bool>,
     pub(super) exec_start_delay: Arc<Mutex<Duration>>,
     pub(super) exec_finished: tokio::sync::watch::Sender<bool>,
+    pub(super) exec_profile_output_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) exec_profile_sessions:
+        Arc<Mutex<std::collections::HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     pub(super) exec_active: Arc<std::sync::atomic::AtomicBool>,
     pub(super) exec_release_calls: Arc<std::sync::atomic::AtomicUsize>,
     pub(super) exec_release_unknown: Arc<std::sync::atomic::AtomicBool>,
@@ -149,6 +152,8 @@ pub(super) fn stub_daemon_state(
         exec_attach_blocked: tokio::sync::watch::channel(false).0,
         exec_start_delay: Arc::new(Mutex::new(Duration::ZERO)),
         exec_finished: tokio::sync::watch::channel(false).0,
+        exec_profile_output_bytes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        exec_profile_sessions: Arc::new(Mutex::new(std::collections::HashMap::new())),
         exec_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         exec_release_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         exec_release_unknown: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -206,6 +211,12 @@ pub(super) fn stub_daemon_state(
         ))),
         background_tasks: Arc::new(Mutex::new(Vec::new())),
     }
+}
+
+pub(crate) fn set_exec_profile_output_bytes(state: &StubDaemonState, bytes: usize) {
+    state
+        .exec_profile_output_bytes
+        .store(bytes, std::sync::atomic::Ordering::Release);
 }
 
 pub(super) fn set_transfer_compression_support(state: &mut StubDaemonState, enabled: bool) {

@@ -1,3 +1,4 @@
+use anyhow::Context;
 use remote_exec_mux::write_message;
 use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
@@ -44,7 +45,10 @@ pub(super) async fn exec_start(
 ) -> ExecControlResponse {
     let mut calls = state.exec_start_calls.lock().await;
     *calls += 1;
-    if *calls > 1 {
+    let profile_output_bytes = state
+        .exec_profile_output_bytes
+        .load(std::sync::atomic::Ordering::Acquire);
+    if profile_output_bytes > 0 || *calls > 1 {
         *state.daemon_session_id.lock().await = remote_exec_host::ids::new_exec_session_id();
     }
     drop(calls);
@@ -56,6 +60,12 @@ pub(super) async fn exec_start(
     let daemon_instance_id = state.daemon_instance_id.lock().await.clone();
     let daemon_session_id = state.daemon_session_id.lock().await.clone();
 
+    if profile_output_bytes > 0 {
+        state.exec_profile_sessions.lock().await.insert(
+            daemon_session_id.clone(),
+            tokio::sync::watch::channel(false).0,
+        );
+    }
     state.exec_finished.send_replace(false);
     ExecControlResponse {
         daemon_session_id: if matches!(behavior, ExecStartBehavior::RunningMissingDaemonSessionId) {
@@ -77,8 +87,25 @@ pub(super) async fn exec_write(
     state: StubDaemonState,
     req: ExecWriteRequest,
 ) -> Result<ExecWriteReply, DomainError> {
-    let expected_daemon_session_id = state.daemon_session_id.lock().await.clone();
-    if req.daemon_session_id != expected_daemon_session_id {
+    let profile_output_bytes = state
+        .exec_profile_output_bytes
+        .load(std::sync::atomic::Ordering::Acquire);
+    let profile_finished = if profile_output_bytes > 0 {
+        state
+            .exec_profile_sessions
+            .lock()
+            .await
+            .get(&req.daemon_session_id)
+            .cloned()
+    } else {
+        None
+    };
+    let known_session = if profile_output_bytes > 0 {
+        profile_finished.is_some()
+    } else {
+        req.daemon_session_id == *state.daemon_session_id.lock().await
+    };
+    if !known_session {
         return Err(DomainError::new(
             RpcErrorCode::UnknownSession,
             "Unknown daemon session",
@@ -124,7 +151,11 @@ pub(super) async fn exec_write(
         writer.field(1, req.daemon_session_id.as_bytes()).unwrap();
         return Ok(ExecWriteReply::Malformed(writer.as_slice().to_vec()));
     }
-    state.exec_finished.send_replace(true);
+    if let Some(finished) = profile_finished {
+        finished.send_replace(true);
+    } else {
+        state.exec_finished.send_replace(true);
+    }
     Ok(ExecWriteReply::Typed(ExecControlResponse {
         daemon_session_id: req.daemon_session_id,
         daemon_instance_id,
@@ -237,7 +268,12 @@ pub(super) async fn serve(
             }
 
             if let ExecReleaseMode::Committed(offset) = release.mode {
-                let expected = if matches!(
+                let profile_output_bytes = state
+                    .exec_profile_output_bytes
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let expected = if profile_output_bytes > 0 {
+                    profile_output_bytes as u64
+                } else if matches!(
                     *state.exec_start_behavior.lock().await,
                     ExecStartBehavior::ReplayGap
                 ) {
@@ -258,6 +294,11 @@ pub(super) async fn serve(
             state
                 .exec_active
                 .store(false, std::sync::atomic::Ordering::Release);
+            state
+                .exec_profile_sessions
+                .lock()
+                .await
+                .remove(&release.daemon_session_id);
             write_message::<msg::ExecReleased>(stream, &ExecReleased {}).await?;
             Ok(())
         }
@@ -378,14 +419,63 @@ async fn output(
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut finished = state.exec_finished.subscribe();
         let initial = *finished.borrow_and_update();
+        let profile_output_bytes = state
+            .exec_profile_output_bytes
+            .load(std::sync::atomic::Ordering::Acquire);
         write_message::<msg::ReplayInfo>(
             stream,
             &ReplayInfo {
                 earliest_offset: 0,
-                total_bytes: if initial { 16 } else { 5 },
+                total_bytes: if profile_output_bytes > 0 {
+                    profile_output_bytes as u64
+                } else if initial {
+                    16
+                } else {
+                    5
+                },
             },
         )
         .await?;
+        if profile_output_bytes > 0 {
+            let mut offset = request.from_offset;
+            while offset < profile_output_bytes as u64 {
+                let length = (profile_output_bytes as u64 - offset).min(16 * 1024) as usize;
+                write_message::<msg::ExecOutputChunk>(
+                    stream,
+                    &ExecOutputChunk {
+                        from_offset: offset,
+                        text: "r".repeat(length),
+                    },
+                )
+                .await?;
+                offset += length as u64;
+            }
+            let finished = state
+                .exec_profile_sessions
+                .lock()
+                .await
+                .get(&request.daemon_session_id)
+                .cloned()
+                .context("profile session missing from stub daemon")?;
+            let mut finished = finished.subscribe();
+            while !*finished.borrow_and_update() {
+                tokio::select! {
+                    changed = finished.changed() => changed?,
+                    frame = read_frame(stream) => { frame?; }
+                }
+            }
+            write_message::<msg::ExecTerminal>(
+                stream,
+                &SourceTerminal {
+                    final_offset: profile_output_bytes as u64,
+                    outcome: SourceOutcome::Exited(ProcessExit::Code(0)),
+                    wall_time_ms: 1,
+                },
+            )
+            .await?;
+            tokio::io::AsyncWriteExt::shutdown(stream).await?;
+            return Ok(());
+        }
         let mut offset = request.from_offset;
         for (index, (start, text)) in [(0, "ready"), (5, "poll output")].into_iter().enumerate() {
             if index == 1 && !initial {

@@ -81,6 +81,10 @@ impl BrokerFixture {
         set_exec_start_behavior(&self.stub_state, ExecStartBehavior::ZeroOutput).await;
     }
 
+    pub fn set_exec_profile_output_bytes(&self, bytes: usize) {
+        super::stub_daemon::set_exec_profile_output_bytes(&self.stub_state, bytes);
+    }
+
     pub fn exec_session_active(&self) -> bool {
         self.stub_state
             .exec_active

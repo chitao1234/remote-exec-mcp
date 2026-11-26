@@ -1,4 +1,6 @@
 .worktrees/
+/__pycache__/
+**/__pycache__/
 /target
 broker*.toml
 daemon*.toml

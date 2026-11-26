@@ -269,8 +269,27 @@ async fn spawn_broker_child_with_env(
     config_path: &Path,
     env: &[(&str, &str)],
 ) -> rmcp::service::RunningService<rmcp::RoleClient, DummyClientHandler> {
-    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec-broker"));
-    command.arg(config_path);
+    let mut command = if let Some(profile_dir) = std::env::var_os("REMOTE_EXEC_MEMORY_PROFILE_DIR")
+    {
+        let profile_mode =
+            std::env::var("REMOTE_EXEC_MEMORY_PROFILE_MODE").unwrap_or_else(|_| "load".to_string());
+        let profile_path = Path::new(&profile_dir).join(format!("broker-{profile_mode}.heaptrack"));
+        let wrapper =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/profile_mcp_stdio.py");
+        let mut command = tokio::process::Command::new("python3");
+        command
+            .arg(wrapper)
+            .arg("--output")
+            .arg(profile_path)
+            .arg("--")
+            .arg(env!("CARGO_BIN_EXE_remote-exec-broker"))
+            .arg(config_path);
+        command
+    } else {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec-broker"));
+        command.arg(config_path);
+        command
+    };
     apply_quiet_test_logging(&mut command, env);
     command.envs(env.iter().copied());
     serve_broker_child_stdio(command).await
