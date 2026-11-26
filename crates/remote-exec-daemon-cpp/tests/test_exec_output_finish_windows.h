@@ -1,9 +1,10 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <condition_variable>
 #include <mutex>
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 
 #include <atomic>
 #include <chrono>

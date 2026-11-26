@@ -1,3 +1,4 @@
+#include "platform/platform_macro.h"
 #include "test_assert.h"
 #include <algorithm>
 #include <cstdio>
@@ -6,7 +7,7 @@
 #include <limits>
 #include <utility>
 #include <vector>
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <unistd.h>
 #endif
 #include <string>
@@ -775,7 +776,7 @@ int main() {
     TEST_ASSERT_EQ((config.yield_time.write_stdin_input.min_ms), (250UL));
     TEST_ASSERT(!config.sandbox_configured);
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const fs::path synthetic_root = root / "synthetic-posix-root";
     const fs::path synthetic_workdir = synthetic_root / "work";
     fs::create_directories(synthetic_workdir);
@@ -1088,7 +1089,7 @@ int main() {
             StateLock reacquired(nested_state_dir.string());
         }
 
-#if defined(_WIN32) && !defined(REMOTE_EXEC_CPP_NO_FILE_LOCKS)
+#if defined(REMOTE_EXEC_CPP_PLATFORM_WIN32) && !defined(REMOTE_EXEC_CPP_NO_FILE_LOCKS)
         const auto config_lock_path = root / "config.lck";
         {
             FileLock config_lock(config_lock_path.string());
@@ -1098,7 +1099,7 @@ int main() {
         TEST_ASSERT(path_utils::remove_path(config_lock_path.string()));
 #endif
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         if (geteuid() != 0) {
             const fs::path read_only_path = root / "read-only.ini";
             write_text(read_only_path, minimal_config_text(default_workdir));

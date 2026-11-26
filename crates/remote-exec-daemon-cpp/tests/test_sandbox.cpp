@@ -1,3 +1,4 @@
+#include "platform/platform_macro.h"
 #include "test_assert.h"
 #include <algorithm>
 #include <set>
@@ -7,7 +8,7 @@
 
 #include "platform/host_path.h"
 #include "platform/path_utils.h"
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -21,7 +22,7 @@
 #include "test_filesystem.h"
 #include "transfer/transfer_stream.h"
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include <windows.h>
 
 #include "platform/win32_utf8.h"
@@ -31,7 +32,7 @@ namespace fs = test_fs;
 
 namespace {
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #ifdef REMOTE_EXEC_CPP_WINDOWS_ANSI_API
 bool ansi_represents_wide(const wchar_t* text) {
     BOOL used_default = FALSE;
@@ -91,7 +92,7 @@ void test_concurrent_first_path_comparison() {
 #endif
 
 void test_native_path_roots() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     TEST_ASSERT_EQ((path_utils::parent_directory("C:\\file")), ("C:\\"));
     TEST_ASSERT_EQ((path_utils::parent_directory("C:/dir/file/")), ("C:/dir"));
     TEST_ASSERT(path_utils::parent_directory("C:\\").empty());
@@ -119,7 +120,7 @@ void test_native_path_roots() {
     TEST_ASSERT_EQ((path_utils::lexical_normalize("C:/a/../../file")), ("C:\\file"));
     TEST_ASSERT(path_utils::parse_absolute_path_prefix("\\\\?\\UNC\\server\\share\\dir", &prefix));
     TEST_ASSERT_EQ((prefix.value), ("\\\\?\\UNC\\server\\share\\"));
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     TEST_ASSERT_EQ((path_utils::parent_directory("/file")), ("/"));
     TEST_ASSERT(path_utils::parent_directory("/").empty());
     TEST_ASSERT_EQ((path_utils::leaf_name("/dir/a\\b")), ("a\\b"));
@@ -127,7 +128,7 @@ void test_native_path_roots() {
 #endif
 }
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 class ScopedCurrentDirectory {
 public:
     explicit ScopedCurrentDirectory(const std::string& path) {
@@ -215,7 +216,7 @@ fs::path make_test_root() {
 }
 
 bool path_text_supported(const std::string& utf8) {
-#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_WINDOWS_ANSI_API)
+#if defined(REMOTE_EXEC_CPP_PLATFORM_WIN32) && defined(REMOTE_EXEC_CPP_WINDOWS_ANSI_API)
     try {
         return ansi_represents_wide(win32_utf8::wide_from_utf8(utf8).c_str());
     } catch (const std::exception&) {
@@ -240,7 +241,7 @@ bool denied(
     }
 }
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 std::string short_path_for_test(const fs::path& path) {
     std::string full = path.string();
     std::replace(full.begin(), full.end(), '/', '\\');
@@ -317,9 +318,9 @@ bool distinct_short_path_for_test(const fs::path& path, std::string* short_path)
 #endif
 
 std::string host_platform_label() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return "windows";
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     return "posix";
 #endif
 }
@@ -556,7 +557,7 @@ void run_shared_sandbox_cases() {
     }
 }
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 void run_windows_short_alias_sandbox_cases() {
     if (fs::current_name_profile() == fs::name_profile::dos83)
         return;
@@ -707,7 +708,7 @@ void run_transfer_destination_boundary_cases() {
     }
     TEST_ASSERT(overlap && !fs::exists(tree / "new-parent"));
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     fs::create_symlink(tree.string(), root / "tree-alias");
     request.destination = (root / "tree-alias" / "copy").string();
     overlap = false;
@@ -794,7 +795,7 @@ void run_transfer_destination_boundary_cases() {
     TEST_ASSERT_EQ((root_alias), (insensitive));
     (void)roots.abort();
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     // Replacing a symlink modifies the link's location, never its referent.
     const fs::path outside = root / "outside.txt";
     fs::write_file_bytes(outside, "outside");
@@ -1027,7 +1028,7 @@ void test_transfer_excludes_export_and_import() {
     fs::remove_all(root);
 }
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 remote_exec::wire::TransferComplete copy_streamed_tree(
     const DaemonConfig& config,
     const PathResolutionContext& paths,
@@ -1223,7 +1224,7 @@ void run_transfer_content_and_completion_cases() {
     DaemonConfig config;
     config.default_workdir = root.string();
     const PathResolutionContext paths(root.string(), "", nullptr);
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const auto destination = root / "unrepresentable";
     auto request = transfer_destination(destination);
     const auto plan = transfer_stream::prepare_import(config, paths, request);
@@ -1253,7 +1254,7 @@ void run_transfer_content_and_completion_cases() {
         root_rejected = failure.code == TransferRpcCode::DestinationUnsupported;
     }
     TEST_ASSERT(root_rejected && !fs::exists(destination));
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     const auto file = root / "full-file";
     const std::string contents = "0123456789abcdefghijklmnopqrstuvwxyz";
     fs::write_file_bytes(file, contents);
@@ -1407,7 +1408,7 @@ void run_transfer_local_limit_cases() {
     config.transfer_limits.max_archive_bytes = 4U;
     config.transfer_limits.max_entry_bytes = 4U;
     const PathResolutionContext paths(root.string(), "", nullptr);
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     // Native spelling lookup may enumerate siblings concurrently removed by
     // another caller. Skip only their no-follow ENOENT, including dangling
     // symlinks as real directory entries rather than following their targets.
@@ -1531,7 +1532,7 @@ void run_transfer_local_limit_cases() {
     transfer_stream::ImportWriter names_writer(names_plan);
     names_writer.begin_root(0U, names_plan.accept.root_plan[0]);
     transfer_entry(names_writer, remote_exec::wire::EntryKind::Directory, "");
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     bool names_limited = false;
     try {
         transfer_entry(names_writer, remote_exec::wire::EntryKind::File, "file0", "new");
@@ -1560,7 +1561,7 @@ void run_transfer_local_limit_cases() {
 int main() {
     TEST_SUITE("sandbox");
     test_native_path_roots();
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     test_concurrent_first_path_comparison();
 #endif
     const fs::path root = make_test_root();
@@ -1577,7 +1578,7 @@ int main() {
     const CompiledFilesystemSandbox compiled = compile_filesystem_sandbox(write_sandbox);
 
     authorize_path(&compiled, SANDBOX_WRITE, (allowed / "new.txt").string());
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const std::string short_allowed = short_path_for_test(allowed);
     if (!short_allowed.empty() && !host_path_equal(short_allowed, allowed.string())) {
         authorize_path(&compiled, SANDBOX_WRITE, short_allowed + "\\new-short-name.txt");
@@ -1607,7 +1608,7 @@ int main() {
     }
     TEST_ASSERT(rejected);
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     std::string resolved_windows_posix_path;
     TEST_ASSERT(
         host_path::resolve_absolute_input(
@@ -1685,7 +1686,7 @@ int main() {
     test_transfer_excludes_export_and_import();
     run_transfer_destination_boundary_cases();
     test_transfer_nul_destination_components();
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     test_transfer_skip_warnings_and_unsupported_roots();
     test_transfer_ambiguous_destination_hardlinks();
 #endif

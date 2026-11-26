@@ -1,6 +1,7 @@
 #pragma once
+#include "platform/platform_macro.h"
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 
 #include <stdexcept>
 #include <string>

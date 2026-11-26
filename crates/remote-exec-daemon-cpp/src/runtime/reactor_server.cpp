@@ -1,4 +1,5 @@
 #include "runtime/reactor_server.h"
+#include "platform/platform_macro.h"
 #include <mutex>
 
 #include <algorithm>
@@ -26,7 +27,7 @@
 #include "runtime/route_context.h"
 #include "tls/tls_connection_transport.h"
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <netinet/in.h>
 #endif
 

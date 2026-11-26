@@ -1,17 +1,18 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <cstdint>
 #include <cstdio>
 #include <limits>
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <sys/types.h>
 
 #include "remote_exec_cpp_config.h"
 #endif
 
 // Match the offset type of the stdio seek API used by the replay log.
-#if !defined(_WIN32) && REMOTE_EXEC_CPP_HAVE_FSEEKO
+#if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX) && REMOTE_EXEC_CPP_HAVE_FSEEKO
 using FileOffset = off_t;
 #else
 using FileOffset = long;

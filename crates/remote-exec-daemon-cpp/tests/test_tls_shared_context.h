@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include "tls/features.h"
 
@@ -11,7 +12,7 @@
 #include <thread>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <sys/socket.h>
 #endif
 

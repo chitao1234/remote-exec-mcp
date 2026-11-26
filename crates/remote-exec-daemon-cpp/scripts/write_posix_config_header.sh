@@ -7,6 +7,7 @@ if [ "$#" -ne 1 ]; then
 fi
 
 output=$1
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 tmp_dir=${TMPDIR:-/tmp}/remote-exec-cpp-config.$$
 tmp_header=$tmp_dir/remote_exec_cpp_config.h
 mkdir -p "$tmp_dir"
@@ -35,7 +36,7 @@ probe() {
     source=$tmp_dir/probe.cpp
     binary=$tmp_dir/probe
     cat > "$source"
-    if $HOST_CXX $PROBE_CPPFLAGS $PROBE_CXXFLAGS $availability_cxxflags \
+    if $HOST_CXX -I"$script_dir/../include" $PROBE_CPPFLAGS $PROBE_CXXFLAGS $availability_cxxflags \
         -o "$binary" "$source" \
         $PROBE_LDFLAGS $PROBE_LDLIBS >/dev/null 2>&1; then
         printf '#define %s 1\n' "$name" >> "$tmp_header"
@@ -96,7 +97,8 @@ case "$POSIX_FILE_LOCKS" in
         ;;
     auto|flock|fcntl)
         probe REMOTE_EXEC_CPP_PREFER_FCNTL_LOCKS <<'EOF'
-#if !defined(__sun)
+#include "platform/platform_macro.h"
+#ifndef REMOTE_EXEC_CPP_PLATFORM_SUNOS
 #error This target uses flock when available
 #endif
 int main() { return 0; }

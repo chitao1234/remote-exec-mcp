@@ -1,4 +1,5 @@
 #include "transfer/transfer_stream.h"
+#include "platform/platform_macro.h"
 #include <mutex>
 
 #include <algorithm>
@@ -1242,7 +1243,7 @@ void ImportWriter::data(ByteView bytes) {
         bytes_ += static_cast<std::uint64_t>(accepted);
         offset += accepted;
         if (std::ferror(current_file_)) {
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
             if (errno == EINTR) {
                 std::clearerr(current_file_);
                 continue;

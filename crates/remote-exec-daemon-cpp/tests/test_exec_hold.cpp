@@ -1,10 +1,11 @@
+#include "platform/platform_macro.h"
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include <windows.h>
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 #include <time.h>
 #endif
 
@@ -23,9 +24,9 @@ bool parse_milliseconds(const char* text, unsigned long* value) {
 }
 
 void wait_milliseconds(unsigned long milliseconds) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     Sleep(milliseconds);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     struct timespec delay;
     delay.tv_sec = static_cast<time_t>(milliseconds / 1000UL);
     delay.tv_nsec = static_cast<long>((milliseconds % 1000UL) * 1000000UL);

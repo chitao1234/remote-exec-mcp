@@ -1,9 +1,10 @@
 #include "platform/platform.h"
+#include "platform/platform_macro.h"
 
 #include <cstdlib>
 #include <stdexcept>
 
-#ifndef __ANDROID__
+#ifndef REMOTE_EXEC_CPP_PLATFORM_ANDROID
 #include <pwd.h>
 #endif
 #include <sys/wait.h>
@@ -92,7 +93,7 @@ std::string validate_unix_shell_candidate(const std::string& shell) {
     return !resolved.empty() && probe_unix_shell(resolved) ? resolved : "";
 }
 
-#ifndef __ANDROID__
+#ifndef REMOTE_EXEC_CPP_PLATFORM_ANDROID
 std::string passwd_shell() {
     struct passwd* entry = getpwuid(geteuid());
     if (entry == nullptr || entry->pw_shell == nullptr || entry->pw_shell[0] == '\0') {
@@ -122,7 +123,7 @@ std::string resolve_default_shell(
     }
 
     const char* env_shell = std::getenv("SHELL");
-#ifdef __ANDROID__
+#ifdef REMOTE_EXEC_CPP_PLATFORM_ANDROID
     const char* candidates[] = {
         env_shell,
         "bash",
@@ -151,7 +152,7 @@ std::string resolve_default_shell(
         }
     }
 
-#ifdef __ANDROID__
+#ifdef REMOTE_EXEC_CPP_PLATFORM_ANDROID
     throw std::runtime_error(
         "no usable default shell found; tried SHELL, bash, sh, and /system/bin/sh"
     );
@@ -175,7 +176,7 @@ std::string selected_shell(
 bool should_set_chere_invoking(const std::string& shell, const std::string& windows_posix_root) {
     (void)shell;
     (void)windows_posix_root;
-#ifdef __CYGWIN__
+#ifdef REMOTE_EXEC_CPP_PLATFORM_CYGWIN
     return true;
 #else
     return false;

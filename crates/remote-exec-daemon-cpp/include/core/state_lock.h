@@ -1,8 +1,9 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <string>
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include "remote_exec_cpp_config.h"
 #endif
 
@@ -28,9 +29,9 @@ private:
 #ifndef REMOTE_EXEC_CPP_NO_FILE_LOCKS
     void acquire(const std::string& state_dir, const std::string& path);
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     void* handle_ = nullptr;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     int fd_ = -1;
 #endif
 #endif
@@ -47,9 +48,9 @@ public:
 
 private:
 #ifndef REMOTE_EXEC_CPP_NO_FILE_LOCKS
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     void* handle_ = nullptr;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     int fd_ = -1;
 #endif
 #endif

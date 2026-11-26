@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <cerrno>
 #include <cstddef>
@@ -26,7 +27,7 @@ inline std::size_t fread_some(FILE* file, char* data, std::size_t size) {
             return offset;
         }
         if (std::ferror(file) != 0) {
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
             if (errno == EINTR) {
                 std::clearerr(file);
                 continue;
@@ -50,7 +51,7 @@ inline bool fwrite_all(FILE* file, const char* data, std::size_t size) {
             return true;
         }
         if (std::ferror(file) != 0) {
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
             if (errno == EINTR) {
                 std::clearerr(file);
                 continue;

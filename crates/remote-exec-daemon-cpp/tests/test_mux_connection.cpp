@@ -1,4 +1,5 @@
 #include "mux/mux_ownership.h"
+#include "platform/platform_macro.h"
 #include "test_assert.h"
 
 #include <atomic>
@@ -17,11 +18,11 @@
 #include <thread>
 #include <vector>
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <signal.h>
-#ifdef __linux__
+#if defined(REMOTE_EXEC_CPP_PLATFORM_LINUX) || defined(REMOTE_EXEC_CPP_PLATFORM_ANDROID)
 #include <sys/prctl.h>
 #endif
 #include <sys/socket.h>
@@ -994,7 +995,7 @@ void test_unique_test_roots_do_not_reuse_existing_files() {
     test_fs::write_file_bytes(existing, "previous test output");
     const auto second = test_fs::unique_test_root("cpp-unique-test-root");
     TEST_ASSERT_NE((first), (second));
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     TEST_ASSERT(first.filename().string().size() <= 8U);
     TEST_ASSERT(second.filename().string().size() <= 8U);
 #endif
@@ -2267,7 +2268,7 @@ void test_transfer_writer_terminal_ownership() {
         TEST_ASSERT(!test_fs::exists(stale_a) && !test_fs::exists(stale_b));
         TEST_ASSERT(!test_fs::exists(destination / "new"));
     }
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     // A delayed buffered-write error is a failed entry, with its accepted
     // bytes retained in the one terminal snapshot.
     auto full_plan = plan_for("/dev/full");
@@ -2301,7 +2302,7 @@ void test_transfer_roundtrip_over_mux() {
     test_fs::write_file_bytes(source / "sub" / "b.txt", "world");
     test_fs::write_file_bytes(source / "empty-file", "");
     test_fs::create_directories(source / "empty-directory");
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     test_fs::create_symlink("a.txt", source / "link");
 #endif
     const test_fs::path destination = root / "destination";
@@ -2402,11 +2403,11 @@ void test_transfer_roundtrip_over_mux() {
             if (kind == MessageKind::EntryStart) {
                 const auto entry = decode_tlv<remote_exec::wire::EntryStart>(body);
                 if (entry.kind != remote_exec::wire::EntryKind::Symlink) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
                     // A Windows-to-Windows roundtrip would hide bogus 0666
                     // directory modes. Check what a POSIX importer receives.
                     TEST_ASSERT(!entry.mode.has);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
                     TEST_ASSERT(entry.mode.has);
 #endif
                 }
@@ -2463,7 +2464,7 @@ void test_transfer_roundtrip_over_mux() {
     TEST_ASSERT_EQ((read_text_file(destination / "source" / "sub" / "b.txt")), ("world"));
     TEST_ASSERT(read_text_file(destination / "source" / "empty-file").empty());
     TEST_ASSERT(test_fs::is_directory(destination / "source" / "empty-directory"));
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     TEST_ASSERT_EQ((test_fs::read_symlink(destination / "source" / "link").string()), ("a.txt"));
 
     const auto fifo = source / "skip-fifo";
@@ -2737,7 +2738,7 @@ void test_transfer_roundtrip_over_mux() {
     test_fs::remove_all(root);
 }
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 void test_exec_rpc_over_mux() {
     const test_fs::path root = test_fs::unique_test_root("cpp-mux-exec");
     test_fs::create_directory_if_missing(root.string());
@@ -3566,7 +3567,7 @@ void test_exec_rpc_over_mux() {
 
 #endif
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 bool relay_streams(
     Connection& client,
     SOCKET fd,
@@ -4144,7 +4145,7 @@ pid_t launch_test_daemon(const std::string& daemon, const std::string& config, i
     const pid_t child = ::fork();
     TEST_ASSERT(child >= 0);
     if (child == 0) {
-#ifdef __linux__
+#if defined(REMOTE_EXEC_CPP_PLATFORM_LINUX) || defined(REMOTE_EXEC_CPP_PLATFORM_ANDROID)
         const pid_t parent = ::getppid();
         if (::prctl(PR_SET_PDEATHSIG, SIGTERM) != 0 || ::getppid() != parent)
             _exit(127);
@@ -4682,7 +4683,7 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     clock.close_all();
 }
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 void test_exec_global_cap_reports_daemon_details() {
     const test_fs::path root = test_fs::unique_test_root("cpp-exec-cap-details");
     test_fs::create_directory_if_missing(root.string());
@@ -5330,13 +5331,13 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 }
 #endif
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include "test_exec_abandon.h"
 #endif
 #include "test_exec_finite_tail.h"
 #include "test_exec_input_stream.h"
 #include "test_exec_start_ownership.h"
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include "test_exec_output_finish_windows.h"
 #endif
 #include "test_file_limits.h"
@@ -5363,7 +5364,7 @@ int main(int argc, char** argv) {
         TEST_RUN(test_typed_message_binding());
         return 0;
     }
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     if (test_commands::run_delay_fixture(argc, argv))
         return 0;
     int fixture_exit = 0;
@@ -5371,7 +5372,7 @@ int main(int argc, char** argv) {
         return fixture_exit;
 #endif
     NetworkSession network;
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     if (argc == 2 && std::string(argv[1]) == "--exec-output-finish") {
         TEST_RUN(test_exec_output_finish_windows::run());
         return 0;
@@ -5460,7 +5461,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 #endif
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     if (argc == 2 && std::string(argv[1]) == "--daemon-lifecycle") {
         TEST_RUN(test_daemon_process_lifecycle(argv[0]));
         return 0;
@@ -5487,7 +5488,7 @@ int main(int argc, char** argv) {
         TEST_RUN(run_file_write_stream_tests());
         return 0;
     }
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     if (run_exec_escape_fixture(argc, argv))
         return 0;
     if ((argc == 4 || argc == 6) && std::string(argv[1]) == "--client") {
@@ -5559,20 +5560,20 @@ int main(int argc, char** argv) {
     TEST_RUN(test_transfer_writer_terminal_ownership());
     TEST_RUN(test_transfer_roundtrip_over_mux());
     TEST_RUN(test_exec_start_payload_ownership());
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     TEST_RUN(test_exec_output_finish_windows::run());
 #endif
     TEST_RUN(test_exec_native_lifecycle_over_mux());
     TEST_RUN(test_finite_exec_input_over_mux());
     TEST_RUN(test_exec_finite_tail::run());
     TEST_RUN(request_workdir_tests::run());
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     TEST_RUN(test_exec_rpc_over_mux());
     TEST_RUN(test_exec_abandon_lifecycle(argv[0]));
 #endif
     TEST_RUN(test_forward_listeners_follow_configured_retention());
     TEST_RUN(test_broker_liveness_and_disconnected_owner_deadlines());
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     TEST_RUN(test_exec_global_cap_reports_daemon_details());
 #endif
     TEST_RUN(test_forward_quota_details_over_mux());
@@ -5580,7 +5581,7 @@ int main(int argc, char** argv) {
     if (test_fs::transcript_store_supported())
         TEST_RUN(test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux());
 #endif
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     TEST_RUN(test_daemon_process_lifecycle(argv[0]));
 #endif
     return 0;

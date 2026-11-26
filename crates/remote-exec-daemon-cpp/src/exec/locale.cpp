@@ -1,4 +1,5 @@
-#ifndef _WIN32
+#include "platform/platform_macro.h"
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
 #include "exec/locale.h"
 

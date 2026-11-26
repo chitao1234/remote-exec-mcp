@@ -1,8 +1,9 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <mutex>
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
 #include <cerrno>
 #include <cstddef>
@@ -151,7 +152,7 @@ inline int dup_to(int source_fd, int target_fd) {
 }
 
 inline int ioctl_retry_no_arg(int fd, unsigned long request) {
-#ifdef __HAIKU__
+#ifdef REMOTE_EXEC_CPP_PLATFORM_HAIKU
     return posix_eintr::retry<int>([&]() {
         return ioctl(fd, request, static_cast<void*>(nullptr));
     });

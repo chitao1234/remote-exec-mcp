@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -19,9 +20,9 @@ inline test_fs::path& executable_path_override() {
 inline void initialize_executable_path(const char* argv0) {
     if (argv0 == nullptr || argv0[0] == '\0')
         return;
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     executable_path_override() = test_fs::path::physical(argv0);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     if (argv0[0] == '/') {
         executable_path_override() = test_fs::path::physical(argv0);
         return;
@@ -35,7 +36,7 @@ inline void initialize_executable_path(const char* argv0) {
 }
 
 inline test_fs::path executable_path() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     remote_exec_win32::NativeChar module[MAX_PATH];
     const DWORD length = remote_exec_win32::get_module_file_name_native(nullptr, module, MAX_PATH);
     if (length == 0U || length >= MAX_PATH)
@@ -46,7 +47,7 @@ inline test_fs::path executable_path() {
             "test executable"
         )
     );
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     if (!executable_path_override().string().empty())
         return executable_path_override();
     return test_fs::path::physical("test_mux_connection");
@@ -54,16 +55,16 @@ inline test_fs::path executable_path() {
 }
 
 inline test_fs::path exec_hold_path() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const std::string name = test_fs::bundle_profile_enabled() ? "THOLD.EXE" : "test_exec_hold.exe";
     return executable_path().parent_path() / name;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     const std::string name = test_fs::bundle_profile_enabled() ? "THOLD" : "test_exec_hold";
     return executable_path().parent_path() / name;
 #endif
 }
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 // Test programs using delay_command dispatch this before their normal suite.
 // System ping implementations do not all wait between loopback requests.
 inline bool run_delay_fixture(int argc, char** argv) {
@@ -96,9 +97,9 @@ inline unsigned long seconds_for_delay(unsigned long milliseconds) {
 }
 
 inline std::string quote_shell_path(const test_fs::path& path) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return "\"" + path.string() + "\"";
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     std::string quoted("'");
     const std::string value = path.string();
     for (std::string::size_type i = 0; i < value.size(); ++i) {
@@ -118,11 +119,11 @@ inline remote_exec::wire::ExecStartRequest exec_hold_request(
     const std::string& file
 ) {
     remote_exec::wire::ExecStartRequest request;
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     request.cmd = quote_shell_path(exec_hold_path()) + " " + std::to_string(milliseconds);
     if (!file.empty())
         request.cmd += " " + quote_shell_path(test_fs::path(file));
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     request.cmd = quote_shell_path(exec_hold_path()) + " " + std::to_string(milliseconds);
     if (!file.empty())
         request.cmd += " " + quote_shell_path(test_fs::path(file));
@@ -134,9 +135,9 @@ inline remote_exec::wire::ExecStartRequest exec_hold_request(
 // A single shell command that waits without producing output. Windows 9x
 // COMMAND.COM does not support `&` or `&&`, so callers must not chain commands.
 inline std::string delay_command(unsigned long milliseconds) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return quote_shell_path(executable_path()) + " --test-delay " + std::to_string(milliseconds);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     std::ostringstream command;
     command << "sleep " << seconds_for_delay(milliseconds);
     return command.str();
@@ -145,13 +146,13 @@ inline std::string delay_command(unsigned long milliseconds) {
 
 inline remote_exec::wire::ExecStartRequest delay_request(unsigned long milliseconds) {
     remote_exec::wire::ExecStartRequest request;
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     // Keep the waiting process as the owned root. NT 3.x cannot enumerate a
     // cmd.exe grandchild with Toolhelp when the test cancels its source.
     request.cmd = "--test-delay " + std::to_string(milliseconds);
     request.shell.has = true;
     request.shell.value = executable_path().string();
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     request.cmd = delay_command(milliseconds);
 #endif
     request.tty = false;
@@ -166,7 +167,7 @@ inline std::string echo_after_delay(
     const std::string& text,
     unsigned long milliseconds
 ) {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     const test_fs::path script = root / "echo_after_delay.bat";
     std::ofstream output(script.string().c_str(), std::ios::binary | std::ios::trunc);
     output << "@echo off\r\n";
@@ -174,7 +175,7 @@ inline std::string echo_after_delay(
     output << "echo " << text << "\r\n";
     output.close();
     return quote_shell_path(script);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     (void)root;
     std::ostringstream command;
     command << delay_command(milliseconds) << "; printf '%s\\n' '" << text << "'";

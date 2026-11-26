@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -13,7 +14,7 @@
 #include "platform/deadline.h"
 #include "test_mux_peer.h"
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include "platform/posix_fd.h"
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -46,7 +47,7 @@ struct Output {
 class Process : public ProcessSession {
 public:
     explicit Process(std::shared_ptr<Output> output) : output_(std::move(output)) {
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         int descriptors[2];
         TEST_ASSERT_EQ((pipe(descriptors)), (0));
         read_.reset(descriptors[0]);
@@ -79,14 +80,14 @@ public:
         output_->remaining = output_->expected.size() - output_->offset;
         output_->finished.set_value();
         output_->changed.notify_all();
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         if (!output_->pre_read)
             readable();
 #endif
     }
     std::string read_output(bool, bool* eof, std::string*) override {
         std::unique_lock<std::mutex> lock(output_->mutex);
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
         platform::MonotonicDeadline deadline(3000U);
         while (!output_->pre_read && !output_->finishing && !output_->abandoned
                && !deadline.expired())
@@ -119,21 +120,21 @@ public:
         cancel_output();
     }
     void close_io() override {
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         read_.reset();
         write_.reset();
 #endif
     }
     int output_fd() const override {
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         return read_.get();
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_WIN32)
         return -1;
 #endif
     }
 
 private:
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     void readable() {
         const char marker = 'r';
         TEST_ASSERT_EQ((write(write_.get(), &marker, 1U)), (1));
@@ -144,7 +145,7 @@ private:
     std::shared_ptr<Output> output_;
 };
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 inline void run_native_posix(const test_fs::path& root) {
     for (const bool tty : {false, true}) {
         if (tty && !process_session_supports_pty())
@@ -285,7 +286,7 @@ inline void run() {
         owner.join();
         exec.cancel_all();
     }
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     run_native_posix(root);
 #endif
     test_fs::remove_all(root);

@@ -1,4 +1,5 @@
 #include "exec/transcript_store.h"
+#include "platform/platform_macro.h"
 #include <cerrno>
 #include <mutex>
 #include <stdexcept>
@@ -7,10 +8,10 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include <io.h>
 #include <windows.h>
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 #include <sys/time.h>
 #include <unistd.h>
 #endif
@@ -33,7 +34,7 @@ const std::string METADATA_SUFFIX(".tlv");
 namespace layout = remote_exec::store_layouts::cpp_transcript;
 
 std::uint64_t wall_time_ms() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     // GetSystemTime is available on the oldest supported Windows versions;
     // avoid a newer clock import through the C++ runtime.
     SYSTEMTIME system;
@@ -45,7 +46,7 @@ std::uint64_t wall_time_ms() {
         (static_cast<std::uint64_t>(file.dwHighDateTime) << 32U) | file.dwLowDateTime;
     const std::uint64_t epoch = 116444736000000000ULL;
     return ticks > epoch ? (ticks - epoch) / 10000U : 0U;
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     struct timeval value;
     if (gettimeofday(&value, nullptr) != 0)
         return 0U;
@@ -338,13 +339,13 @@ bool recover_utf8_tail(
         const int code = errno;
         throw std::runtime_error(file_failure("open transcript tail recovery", path, code));
     }
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     if (complete > static_cast<std::uint64_t>(std::numeric_limits<long>::max())
         || _chsize(_fileno(file.get()), static_cast<long>(complete)) != 0) {
         const int code = errno;
         throw std::runtime_error(file_failure("truncate transcript tail", path, code));
     }
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     if (complete > static_cast<std::uint64_t>(std::numeric_limits<off_t>::max())
         || ftruncate(fileno(file.get()), static_cast<off_t>(complete)) != 0) {
         const int code = errno;

@@ -1,11 +1,12 @@
+#include "platform/platform_macro.h"
 #include <chrono>
 #include <cstdint>
 #include <string>
 #include <thread>
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include <windows.h>
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
 #include <sys/utsname.h>
 #include <unistd.h>
 #endif
@@ -16,7 +17,7 @@
 namespace platform {
 
 void initialize_process_error_mode() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     // Children inherit this unattended policy. SetErrorMode is process-wide;
     // preserve inherited flags once at startup, never toggle it around spawn.
     const UINT required = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
@@ -41,14 +42,14 @@ void sleep_ms(unsigned long ms) {
 }
 
 std::string hostname() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     char buffer[MAX_COMPUTERNAME_LENGTH + 1];
     DWORD size = MAX_COMPUTERNAME_LENGTH + 1;
     if (GetComputerNameA(buffer, &size) == 0) {
         return "windows";
     }
     return std::string(buffer, size);
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     char buffer[256];
     if (gethostname(buffer, sizeof(buffer)) != 0) {
         return "posix";
@@ -59,11 +60,11 @@ std::string hostname() {
 }
 
 std::string platform_name() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     return "windows";
-#elif defined(__APPLE__) && defined(__MACH__)
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_MACOS)
     return "macos";
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     struct utsname uts;
     if (uname(&uts) == 0) {
         std::string sysname = lowercase_ascii(uts.sysname);
@@ -74,7 +75,7 @@ std::string platform_name() {
 }
 
 std::string arch_name() {
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #if defined(_M_X64) || defined(__x86_64__)
     return "x86_64";
 #elif defined(_M_IX86) || defined(__i386__)
@@ -84,9 +85,9 @@ std::string arch_name() {
 #else
     return "unknown";
 #endif
-#elif defined(__APPLE__) && defined(__MACH__) && defined(__aarch64__)
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_MACOS) && defined(__aarch64__)
     return "aarch64";
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     struct utsname uts;
     if (uname(&uts) == 0 && uts.machine[0] != '\0') {
         return uts.machine;

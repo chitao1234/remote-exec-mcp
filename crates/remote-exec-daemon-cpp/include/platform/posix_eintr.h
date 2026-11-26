@@ -1,6 +1,7 @@
 #pragma once
+#include "platform/platform_macro.h"
 
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
 #include <cerrno>
 #include <climits>

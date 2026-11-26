@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include "test_mux_peer.h"
 
@@ -161,7 +162,7 @@ inline void test_finite_exec_input_over_mux() {
                 platform::sleep_ms(1U);
             TEST_ASSERT_NE((output->read(0U, 4096U).bytes.find(text)), (std::string::npos));
         };
-#ifndef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
         const auto stop = [&](const std::string& id) {
             std::uint32_t stream;
             TEST_ASSERT(client.open_stream(&stream));
@@ -321,7 +322,7 @@ inline void test_finite_exec_input_over_mux() {
                 platform::sleep_ms(1U);
             TEST_ASSERT(partial_log->terminal());
         }
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_WIN32)
         start.cmd = "--test-delay-ready 30000";
         const auto interrupt_started = platform::monotonic_ms();
         const auto windows_child = exec_control(client, peer.get(), MessageKind::ExecOpen, start);

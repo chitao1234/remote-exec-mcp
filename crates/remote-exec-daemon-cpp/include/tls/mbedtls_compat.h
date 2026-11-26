@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 // This private adapter follows the native 1.3 versus 2+ API split. No OpenSSL
 // objects or semantics are emulated here.
@@ -55,7 +56,7 @@ namespace tls_native {
 
 // The prepared Windows provider uses a CRITICAL_SECTION ALT type, avoiding a
 // pthread dependency and APIs newer than the daemon's Win32 platform floor.
-#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_TLS_THREADING_ALT_WIN32)
+#if defined(REMOTE_EXEC_CPP_PLATFORM_WIN32) && defined(REMOTE_EXEC_CPP_TLS_THREADING_ALT_WIN32)
 inline int mutex_lock(REMOTE_TLS_NATIVE(threading_mutex_t) * mutex) {
     if (!mutex || !mutex->is_valid)
         return REMOTE_TLS_CONST(ERR_THREADING_BAD_INPUT_DATA);

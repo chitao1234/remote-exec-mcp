@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <cstddef>
 #include <functional>
@@ -89,6 +90,6 @@ protected:
 
 bool process_session_supports_pty();
 
-#if defined(_WIN32) && defined(REMOTE_EXEC_CPP_TESTING)
+#if defined(REMOTE_EXEC_CPP_PLATFORM_WIN32) && defined(REMOTE_EXEC_CPP_TESTING)
 void set_windows_missing_pipe_eof_for_test(bool enabled);
 #endif

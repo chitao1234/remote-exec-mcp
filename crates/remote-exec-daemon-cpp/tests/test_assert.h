@@ -1,4 +1,5 @@
 #pragma once
+#include "platform/platform_macro.h"
 
 #include <atomic>
 #include <cerrno>
@@ -16,7 +17,7 @@
 #include "platform/platform.h"
 #include "platform/socket.h"
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #include "platform/win32_socket_compat.h"
 #include <windows.h>
 #endif
@@ -285,7 +286,7 @@ inline bool equal_values(const Actual& actual, const Expected& expected) {
 struct ErrorSnapshot {
     ErrorSnapshot()
         : errno_value(errno)
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
           ,
           win32_error(GetLastError()), socket_error(WSAGetLastError())
 #endif
@@ -293,13 +294,13 @@ struct ErrorSnapshot {
     }
 
     int errno_value;
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     DWORD win32_error;
     int socket_error;
 #endif
 };
 
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 inline std::string win32_error_message(DWORD error) {
     if (error == ERROR_SUCCESS)
         return "success";
@@ -425,7 +426,7 @@ inline void report_failure(
     std::fprintf(stderr, "  condition: %s\n", expression);
     std::fprintf(stderr, "  condition_result: false\n");
     std::fprintf(stderr, "  elapsed_ms: %llu\n", static_cast<unsigned long long>(elapsed_ms));
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
 #ifdef REMOTE_EXEC_CPP_WINDOWS_NT31
     std::fprintf(stderr, "  build_profile: Windows NT 3.1\n");
 #elif defined(REMOTE_EXEC_CPP_WINDOWS_NT3X)
@@ -443,7 +444,7 @@ inline void report_failure(
 #else
     std::fprintf(stderr, "  arch: x86\n");
 #endif
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     std::fprintf(stderr, "  build_profile: POSIX\n");
     std::fprintf(stderr, "  arch_bits: %u\n", static_cast<unsigned>(sizeof(void*) * 8U));
 #endif
@@ -468,7 +469,7 @@ inline void report_failure(
         errors.errno_value,
         errno_error::message_from_errno(errors.errno_value).c_str()
     );
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     std::fprintf(
         stderr,
         "  winsock_error_snapshot: %d (%s)\n",
@@ -762,7 +763,7 @@ inline void require_socket_readable(
         .field("requested_timeout_ms", requested_timeout_ms)
         .field("effective_timeout_ms", effective_timeout_ms)
         .field("elapsed_ms", monotonic_ms() - started);
-#ifdef _WIN32
+#ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     if (result < 0) {
         context.field("socket_operation", "select/readiness wait failed")
             .field("socket_error", errors.socket_error)
@@ -771,7 +772,7 @@ inline void require_socket_readable(
                 detail::win32_error_message(static_cast<DWORD>(errors.socket_error))
             );
     }
-#else
+#elif defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
     if (result < 0) {
         context.field("socket_operation", "select/readiness wait failed")
             .field("errno", errors.errno_value)
