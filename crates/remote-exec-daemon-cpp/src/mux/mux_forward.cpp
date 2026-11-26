@@ -1392,7 +1392,7 @@ bool MuxForwardManager::Impl::register_udp_listener(
 
     entry->udp_socket.reset(raw);
 
-    std::shared_ptr<UdpRelay> relay(new UdpRelay());
+    std::shared_ptr<UdpRelay> relay = std::make_shared<UdpRelay>();
     relay->entry = entry;
     relay->stream_id = stream_id;
     relay->input = std::make_shared<remote_exec::mux::ReceiveInput>(stream_id, options_.consume);
@@ -1508,7 +1508,7 @@ void MuxForwardManager::Impl::accept_ready(const std::shared_ptr<ForwardEntry>& 
             return;
         }
 
-        std::shared_ptr<TcpRelay> relay(new TcpRelay());
+        std::shared_ptr<TcpRelay> relay = std::make_shared<TcpRelay>();
         relay->entry = entry;
         relay->stream_id = stream_id;
         relay->input =
@@ -1816,14 +1816,14 @@ std::shared_ptr<MuxForwardManager::Impl::TcpRelay> MuxForwardManager::Impl::begi
         return std::shared_ptr<TcpRelay>();
     }
 
-    std::shared_ptr<TcpRelay> relay(new TcpRelay());
+    std::shared_ptr<TcpRelay> relay = std::make_shared<TcpRelay>();
     relay->entry = entry;
     relay->stream_id = stream_id;
     relay->input = std::make_shared<remote_exec::mux::ReceiveInput>(stream_id, options_.consume);
     entry->tcp[stream_id] = relay;
     streams_[stream_id] = relay;
 
-    std::shared_ptr<UniqueSocket> holder(new UniqueSocket());
+    std::shared_ptr<UniqueSocket> holder = std::make_shared<UniqueSocket>();
     const std::string endpoint = entry->connect_endpoint;
     const unsigned long timeout = options_.limits != nullptr
                                       ? options_.limits->connect_timeout_ms
@@ -2269,14 +2269,14 @@ void MuxForwardManager::Impl::begin_udp_connect(
 
         return;
     }
-    std::shared_ptr<UdpRelay> relay(new UdpRelay());
+    std::shared_ptr<UdpRelay> relay = std::make_shared<UdpRelay>();
     relay->entry = entry;
     relay->stream_id = stream_id;
     relay->input = std::make_shared<remote_exec::mux::ReceiveInput>(stream_id, options_.consume);
     entry->udp[stream_id] = relay;
     streams_[stream_id] = relay;
 
-    std::shared_ptr<SocketAddress> destination(new SocketAddress());
+    std::shared_ptr<SocketAddress> destination = std::make_shared<SocketAddress>();
     const std::string endpoint = entry->connect_endpoint;
 
     if (options_.pool == nullptr) {
@@ -2414,7 +2414,7 @@ std::shared_ptr<MuxForwardManager::Impl::UdpPeer> MuxForwardManager::Impl::udp_p
         return std::shared_ptr<UdpPeer>();
     }
 
-    std::shared_ptr<UdpPeer> socket(new UdpPeer());
+    std::shared_ptr<UdpPeer> socket = std::make_shared<UdpPeer>();
     socket->socket.reset(raw);
     socket->last_used = platform::monotonic_ms();
     relay->peers[peer] = socket;

@@ -524,7 +524,8 @@ void write_stdin_to_pipe_with_timeout(
 
     UniqueHandle duplicate =
         duplicate_non_inheritable_handle(stdin_write.get(), "DuplicateHandle(stdin write)");
-    const std::shared_ptr<PipeWriteState> state(new PipeWriteState(std::move(duplicate), chars));
+    const std::shared_ptr<PipeWriteState> state =
+        std::make_shared<PipeWriteState>(std::move(duplicate), chars);
     std::thread writer(run_pipe_write, state);
 
     bool completed = false;

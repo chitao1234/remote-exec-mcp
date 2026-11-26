@@ -185,7 +185,7 @@ void MuxConnection::start_session() {
         }
     };
 
-    session_ = std::shared_ptr<MuxSession>(new MuxSession(options));
+    session_ = std::make_shared<MuxSession>(options);
 
     setup_timer_ =
         loop_->add_timer(platform::monotonic_ms() + 10000U, [weak](EventLoop::TimerKey fired) {

@@ -1,6 +1,8 @@
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <string>
+#include <thread>
 
 #ifdef _WIN32
 #include "platform/tick_clock.h"
@@ -49,15 +51,7 @@ std::uint64_t monotonic_ms() {
 }
 
 void sleep_ms(unsigned long ms) {
-#ifdef _WIN32
-    Sleep(ms);
-#else
-    struct timespec requested;
-    requested.tv_sec = static_cast<time_t>(ms / 1000UL);
-    requested.tv_nsec = static_cast<long>((ms % 1000UL) * 1000000UL);
-    while (nanosleep(&requested, &requested) != 0 && errno == EINTR) {
-    }
-#endif
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
 std::string hostname() {

@@ -1270,7 +1270,7 @@ void MuxSession::dispatch_exec_attach(
         return;
     }
 
-    std::shared_ptr<ExecAttachState> state(new ExecAttachState());
+    std::shared_ptr<ExecAttachState> state = std::make_shared<ExecAttachState>();
     state->stream_id = stream_id;
     state->daemon_session_id = attach.daemon_session_id;
     state->output = output;
@@ -1846,7 +1846,7 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
                 );
                 return;
             }
-            std::shared_ptr<ExecAttachState> state(new ExecAttachState());
+            std::shared_ptr<ExecAttachState> state = std::make_shared<ExecAttachState>();
             state->stream_id = stream_id;
             state->daemon_session_id = held.response.daemon_session_id;
             state->output = output;

@@ -958,7 +958,7 @@ void ReactorServer::schedule_reverse_connect() {
 
 void ReactorServer::start_reverse_connect() {
     reverse_mux_connect_in_progress_ = true;
-    std::shared_ptr<ReverseConn> conn(new ReverseConn(this, next_reverse_id_++));
+    std::shared_ptr<ReverseConn> conn = std::make_shared<ReverseConn>(this, next_reverse_id_++);
     remote_exec::wire::ReverseRegistration registration;
     registration.target = config_.target;
     registration.daemon_instance_id = metadata_.daemon_instance_id;
