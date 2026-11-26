@@ -6,7 +6,9 @@ use remote_exec_proto::generated::store_layouts::broker_sessions::{
 use remote_exec_proto::id_tlv::store::{self, Record};
 #[cfg(test)]
 use remote_exec_proto::id_tlv::value::{self, Binary};
-use remote_exec_proto::wire_contract::{BrokerCompletion, ExecCloseCause};
+use remote_exec_proto::wire_contract::{
+    BrokerCompletion, ExecCloseCause, ExecReleaseMode, SourceOutcome, SourceTerminal,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -61,6 +63,19 @@ pub struct SessionRecord {
 }
 
 impl SessionRecord {
+    pub(crate) fn release_mode(&self) -> ExecReleaseMode {
+        match &self.completion {
+            Some(BrokerCompletion::Captured(SourceTerminal {
+                final_offset,
+                outcome: SourceOutcome::Exited(_),
+                ..
+            })) if *final_offset == self.captured_through => {
+                ExecReleaseMode::Committed(*final_offset)
+            }
+            _ => ExecReleaseMode::Abandon(self.intent.unwrap_or(ExecCloseCause::Abandoned)),
+        }
+    }
+
     fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.delivery.through_offset() <= self.captured_through,
@@ -234,6 +249,46 @@ impl SessionStore {
             .sessions
             .get(id)
             .is_some_and(|record| record.completion.is_none())
+    }
+    pub(crate) fn has_completion(&self, id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(id)
+            .is_some_and(|record| record.completion.is_some())
+    }
+    pub(crate) fn completion(&self, id: &str) -> Option<BrokerCompletion> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(id)
+            .and_then(|record| record.completion.clone())
+    }
+    pub(crate) fn intent(&self, id: &str) -> Option<ExecCloseCause> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(id)
+            .and_then(|record| record.intent)
+    }
+    pub(crate) fn release_mode(&self, id: &str) -> Option<ExecReleaseMode> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(id)
+            .map(SessionRecord::release_mode)
+    }
+    pub(crate) fn removal_status(&self, id: &str) -> Option<bool> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sessions
+            .get(id)
+            .map(|record| record.delivery.terminal_delivered() || record.intent.is_some())
     }
     pub(crate) fn captured_through(&self, id: &str) -> Option<u64> {
         self.inner

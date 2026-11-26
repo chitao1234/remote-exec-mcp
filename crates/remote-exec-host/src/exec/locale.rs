@@ -32,6 +32,7 @@ impl LocaleEnvPlan {
         resolve(environment)
     }
 
+    #[cfg(test)]
     pub(crate) fn as_pairs(&self) -> Vec<(String, String)> {
         match &self.strategy {
             LocaleStrategy::Direct(locale) => vec![
@@ -44,6 +45,21 @@ impl LocaleEnvPlan {
                 ("LC_CTYPE".to_string(), locale.clone()),
             ],
             LocaleStrategy::LangCOnly => vec![("LANG".to_string(), "C".to_string())],
+        }
+    }
+
+    pub(crate) fn for_each_pair(&self, mut visit: impl FnMut(&str, &str)) {
+        match &self.strategy {
+            LocaleStrategy::Direct(locale) => {
+                visit("LANG", locale);
+                visit("LC_CTYPE", locale);
+                visit("LC_ALL", locale);
+            }
+            LocaleStrategy::HybridCType(locale) => {
+                visit("LANG", "C");
+                visit("LC_CTYPE", locale);
+            }
+            LocaleStrategy::LangCOnly => visit("LANG", "C"),
         }
     }
 }

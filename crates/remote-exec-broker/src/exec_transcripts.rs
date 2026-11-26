@@ -293,13 +293,7 @@ impl ExecView {
         self.sessions.is_running(&self.public_session_id)
     }
     pub(crate) fn status(&self) -> ExecViewStatus {
-        projection(
-            self.sessions
-                .snapshot(&self.public_session_id)
-                .and_then(|r| r.completion)
-                .as_ref(),
-        )
-        .0
+        projection(self.sessions.completion(&self.public_session_id).as_ref()).0
     }
     pub(crate) fn cancel(&self) {
         self.cancel.cancel();
@@ -313,9 +307,7 @@ impl ExecView {
         }
     }
     pub(crate) fn is_closing(&self) -> bool {
-        self.sessions
-            .snapshot(&self.public_session_id)
-            .is_some_and(|record| record.intent.is_some())
+        self.sessions.intent(&self.public_session_id).is_some()
     }
     async fn observe_replay(&self, replay: &ReplayInfo) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -439,21 +431,17 @@ impl ExecView {
         Ok(())
     }
     async fn commit_completion(&self, completion: BrokerCompletion) -> anyhow::Result<()> {
-        if let Some(existing) = self
-            .sessions
-            .snapshot(&self.public_session_id)
-            .and_then(|record| record.completion)
-        {
+        if let Some(existing) = self.sessions.completion(&self.public_session_id) {
             anyhow::ensure!(existing == completion, "conflicting broker completion");
             return Ok(());
         }
-        let record = self
+        let captured_through = self
             .sessions
-            .snapshot(&self.public_session_id)
+            .captured_through(&self.public_session_id)
             .context("exec mapping disappeared before completion")?;
         let seal = TranscriptSeal {
             completion: completion.clone(),
-            captured_through: record.captured_through,
+            captured_through,
         };
         let sealed = match &self.transcript {
             ViewTranscript::Memory => Ok(None),
@@ -484,15 +472,11 @@ impl ExecView {
             self.observe_retention(earliest);
         }
         self.sessions
-            .complete(&self.public_session_id, record.captured_through, completion)
+            .complete(&self.public_session_id, captured_through, completion)
             .await
     }
     pub(crate) async fn mark_lost(&self, reason: ExecLossReason) -> anyhow::Result<()> {
-        if self
-            .sessions
-            .snapshot(&self.public_session_id)
-            .is_some_and(|r| r.completion.is_some())
-        {
+        if self.sessions.has_completion(&self.public_session_id) {
             return Ok(());
         }
         self.commit_completion(BrokerCompletion::SourceLost(ExecSourceLost {
@@ -1371,12 +1355,12 @@ async fn preserve_archive_failure(sessions: &SessionStore, id: &str, failure: &A
     let mut cleanup_delay = RELAY_MIN_BACKOFF;
     tracing::error!(session_id=id,error=%failure.error,"exec archive failed; retaining captured prefix and abandoning source capture");
     loop {
-        let Some(record) = sessions.snapshot(id) else {
-            return;
-        };
-        if record.completion.is_some() {
+        if !sessions.is_running(id) {
             return;
         }
+        let Some(captured_through) = sessions.captured_through(id) else {
+            return;
+        };
         let completion = BrokerCompletion::SourceLost(ExecSourceLost {
             reason: ExecLossReason::ArchiveUnavailable,
             error: Some(remote_exec_mux::domain_to_wire(&failure.error)),
@@ -1384,10 +1368,7 @@ async fn preserve_archive_failure(sessions: &SessionStore, id: &str, failure: &A
         });
         // The failed archive cannot certify a seal. Persist that failure in the
         // one broker record instead of retrying the same impossible seal.
-        match sessions
-            .complete(id, record.captured_through, completion)
-            .await
-        {
+        match sessions.complete(id, captured_through, completion).await {
             Ok(()) => return,
             Err(error) => {
                 tracing::warn!(error = %format_args!("{error:#}"),"preserving unavailable exec archive result");
@@ -1415,19 +1396,6 @@ async fn commit_owned_completion(
     }
 }
 
-fn release_mode(record: &SessionRecord) -> ExecReleaseMode {
-    match &record.completion {
-        Some(BrokerCompletion::Captured(SourceTerminal {
-            final_offset,
-            outcome: SourceOutcome::Exited(_),
-            ..
-        })) if *final_offset == record.captured_through => {
-            ExecReleaseMode::Committed(*final_offset)
-        }
-        _ => ExecReleaseMode::Abandon(record.intent.unwrap_or(ExecCloseCause::Abandoned)),
-    }
-}
-
 async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
     let FailedArchiveRecovery {
         record,
@@ -1436,7 +1404,7 @@ async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
         failure,
     } = failed;
     preserve_archive_failure(&sessions, &record.session_id, &failure).await;
-    let Some(current) = sessions.snapshot(&record.session_id) else {
+    let Some(mode) = sessions.release_mode(&record.session_id) else {
         return;
     };
     if let Some(backend) = backend {
@@ -1444,7 +1412,7 @@ async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
             &backend,
             &(record.daemon_id, record.daemon_instance_id),
             &record.daemon_session_id,
-            release_mode(&current),
+            mode,
             &CancellationToken::new(),
         )
         .await
@@ -1455,8 +1423,8 @@ async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
         tracing::warn!(session_id=%record.session_id,"failed exec archive has no configured source endpoint; relinquishing broker recovery without a release receipt; daemon owner TTL remains responsible for source cleanup");
     }
     if sessions
-        .snapshot(&record.session_id)
-        .is_some_and(|current| current.intent.is_some() || current.delivery.terminal_delivered())
+        .removal_status(&record.session_id)
+        .is_some_and(|should_remove| should_remove)
     {
         let mut cleanup_delay = RELAY_MIN_BACKOFF;
         while let Err(error) = sessions.remove(&record.session_id).await {
@@ -1472,10 +1440,7 @@ async fn finish_removed_endpoint(view: &ExecView, daemon_id: &str, sessions: &Se
         daemon_id = %daemon_id,
         "exec endpoint removed; abandoning broker recovery without a source release receipt; daemon owner TTL remains responsible for source cleanup"
     );
-    if sessions
-        .snapshot(&view.public_session_id)
-        .is_some_and(|record| record.completion.is_none())
-    {
+    if sessions.is_running(&view.public_session_id) {
         let completion = BrokerCompletion::SourceLost(ExecSourceLost {
             reason: ExecLossReason::EndpointRemoved,
             error: Some(remote_exec_mux::domain_to_wire(&DomainError::new(
@@ -1519,10 +1484,7 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
         let stop = async {
             let mut changes = sessions.subscribe();
             let cause = loop {
-                if let Some(cause) = sessions
-                    .snapshot(&view.public_session_id)
-                    .and_then(|record| record.intent)
-                {
+                if let Some(cause) = sessions.intent(&view.public_session_id) {
                     break cause;
                 }
                 if changes.changed().await.is_err() {
@@ -1570,10 +1532,7 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
                 std::future::pending::<()>().await;
             }
         };
-        if sessions
-            .snapshot(&view.public_session_id)
-            .is_some_and(|record| record.completion.is_none())
-        {
+        if sessions.is_running(&view.public_session_id) {
             tokio::pin!(stop);
             tokio::select! {
                 _ = &mut capture => {},
@@ -1588,10 +1547,9 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
                 _ = view.cancel.cancelled() => return,
             }
         }
-        let Some(record) = sessions.snapshot(&view.public_session_id) else {
+        let Some(mode) = sessions.release_mode(&view.public_session_id) else {
             return;
         };
-        let mode = release_mode(&record);
         if !release_source(
             backend,
             &daemon_identity,
@@ -1611,10 +1569,10 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
     let mut changes = sessions.subscribe();
     let mut cleanup_delay = RELAY_MIN_BACKOFF;
     loop {
-        let Some(record) = sessions.snapshot(&view.public_session_id) else {
+        let Some(should_remove) = sessions.removal_status(&view.public_session_id) else {
             return;
         };
-        if record.delivery.terminal_delivered() || record.intent.is_some() {
+        if should_remove {
             match sessions.remove(&view.public_session_id).await {
                 Ok(()) => return,
                 Err(error) => {
@@ -1767,11 +1725,7 @@ async fn relay_loop(
         let previous = connections
             .as_mut()
             .and_then(|changes| changes.borrow_and_update().link.clone());
-        if view
-            .sessions
-            .snapshot(&view.public_session_id)
-            .is_some_and(|record| record.completion.is_some())
-        {
+        if view.sessions.has_completion(&view.public_session_id) {
             return;
         }
         if let Some(attached) = stream.take() {

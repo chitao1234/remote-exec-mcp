@@ -12,13 +12,14 @@ const NORMALIZED_ENV: [(&str, &str); 7] = [
     ("CODEX_CI", "1"),
 ];
 
-pub(super) fn normalized_pairs(environment: &ProcessEnvironment) -> Vec<(String, String)> {
-    let mut pairs = NORMALIZED_ENV
-        .iter()
-        .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
-        .collect::<Vec<_>>();
-    pairs.extend(super::super::locale::LocaleEnvPlan::resolved(environment).as_pairs());
-    pairs
+pub(super) fn for_each_normalized_pair(
+    environment: &ProcessEnvironment,
+    mut visit: impl FnMut(&str, &str),
+) {
+    for (key, value) in NORMALIZED_ENV {
+        visit(key, value);
+    }
+    super::super::locale::LocaleEnvPlan::resolved(environment).for_each_pair(visit);
 }
 
 pub(super) fn apply_overlay_builder(
@@ -29,9 +30,7 @@ pub(super) fn apply_overlay_builder(
     builder.env_remove("LANG");
     builder.env_remove("LC_CTYPE");
     builder.env_remove("LC_ALL");
-    for (key, value) in normalized_pairs(environment) {
-        builder.env(&key, &value);
-    }
+    for_each_normalized_pair(environment, |key, value| builder.env(key, value));
 }
 
 pub(super) fn apply_overlay_std_command(
@@ -42,9 +41,9 @@ pub(super) fn apply_overlay_std_command(
     command.env_remove("LANG");
     command.env_remove("LC_CTYPE");
     command.env_remove("LC_ALL");
-    for (key, value) in normalized_pairs(environment) {
-        command.env(&key, &value);
-    }
+    for_each_normalized_pair(environment, |key, value| {
+        command.env(key, value);
+    });
 }
 
 fn apply_base_environment_builder(builder: &mut CommandBuilder, environment: &ProcessEnvironment) {

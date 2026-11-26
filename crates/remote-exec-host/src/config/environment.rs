@@ -1,14 +1,15 @@
 use std::ffi::{OsStr, OsString};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default)]
 pub struct ProcessEnvironment {
-    vars: Vec<(OsString, OsString)>,
+    vars: Arc<Vec<(OsString, OsString)>>,
 }
 
 impl ProcessEnvironment {
     pub fn capture_current() -> Self {
         Self {
-            vars: std::env::vars_os().collect(),
+            vars: Arc::new(std::env::vars_os().collect()),
         }
     }
 
@@ -21,7 +22,7 @@ impl ProcessEnvironment {
     }
 
     pub fn vars(&self) -> &[(OsString, OsString)] {
-        &self.vars
+        self.vars.as_slice()
     }
 
     pub fn var_os(&self, key: &str) -> Option<&OsStr> {
@@ -32,11 +33,11 @@ impl ProcessEnvironment {
     }
 
     pub fn set_var(&mut self, key: &str, value: Option<OsString>) {
-        self.vars
-            .retain(|(existing_key, _)| !env_key_matches(existing_key, key));
+        let vars = Arc::make_mut(&mut self.vars);
+        vars.retain(|(existing_key, _)| !env_key_matches(existing_key, key));
 
         if let Some(value) = value {
-            self.vars.push((OsString::from(key), value));
+            vars.push((OsString::from(key), value));
         }
     }
 }
@@ -74,5 +75,19 @@ mod tests {
 
         assert_eq!(environment.path(), None);
         assert_eq!(environment.comspec(), None);
+    }
+
+    #[test]
+    fn cloning_shares_unchanged_vars_and_mutation_remains_independent() {
+        let mut original = ProcessEnvironment::default();
+        original.set_var("PATH", Some(OsString::from("/base/bin")));
+        let mut session = original.clone();
+
+        session.set_var("CHERE_INVOKING", Some(OsString::from("1")));
+
+        assert_eq!(original.path(), Some(OsStr::new("/base/bin")));
+        assert_eq!(original.var_os("CHERE_INVOKING"), None);
+        assert_eq!(session.path(), Some(OsStr::new("/base/bin")));
+        assert_eq!(session.var_os("CHERE_INVOKING"), Some(OsStr::new("1")));
     }
 }

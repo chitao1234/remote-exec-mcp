@@ -252,9 +252,10 @@ fn winpty_environment_block(environment: &ProcessEnvironment) -> EnvBlock {
         env_map.remove(key);
     }
 
-    for (key, value) in super::environment::normalized_pairs(environment) {
+    super::environment::for_each_normalized_pair(environment, |key, value| {
+        let key = key.to_string();
         env_map.insert(key.to_ascii_uppercase(), (key, OsString::from(value)));
-    }
+    });
 
     EnvBlock::from_pairs(env_map.into_values())
 }
