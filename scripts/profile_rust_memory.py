@@ -121,6 +121,166 @@ def demangle_folded_stacks(raw_path, output_path, rustfilt):
     output_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def project_stack_weights(path):
+    sites = {}
+    total_weight = 0
+    project_weight = 0
+    rust_hash = re.compile(r"::h[0-9a-f]{16}(?= \(|$)")
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stack, separator, cost = line.rpartition(" ")
+        if not separator:
+            continue
+        allocation_count = int(cost)
+        total_weight += allocation_count
+        project_frames = [
+            frame
+            for frame in stack.split(";")
+            if frame.startswith("remote_exec_")
+        ]
+        if not project_frames:
+            continue
+
+        project_weight += allocation_count
+        site = rust_hash.sub("", project_frames[-1])
+        caller = rust_hash.sub("", project_frames[-2]) if len(project_frames) > 1 else ""
+        key = (site, caller)
+        sites[key] = sites.get(key, 0) + allocation_count
+
+    return {
+        "total_weight": total_weight,
+        "project_weight": project_weight,
+        "sites": sites,
+    }
+
+
+def ranked_site_rows(load_sites, idle_sites, *, limit):
+    keys = load_sites.keys() | idle_sites.keys()
+    rows = [
+        {
+            "site": site,
+            "caller": caller,
+            "load_allocations": load_sites.get((site, caller), 0),
+            "idle_allocations": idle_sites.get((site, caller), 0),
+            "load_minus_idle_allocations": load_sites.get((site, caller), 0)
+            - idle_sites.get((site, caller), 0),
+        }
+        for site, caller in keys
+    ]
+    return sorted(
+        rows,
+        key=lambda row: (row["load_minus_idle_allocations"], row["load_allocations"]),
+        reverse=True,
+    )[:limit]
+
+
+def ranked_peak_rows(peak_sites, *, limit):
+    return [
+        {"site": site, "caller": caller, "peak_bytes": int(peak_bytes)}
+        for (site, caller), peak_bytes in sorted(
+            peak_sites.items(), key=lambda item: item[1], reverse=True
+        )[:limit]
+    ]
+
+
+def write_folded_profile(heaptrack_print, profile_path, mode_dir, cost_type, rustfilt, env):
+    raw_stacks = mode_dir / f"{cost_type}.raw.folded"
+    with (mode_dir / f"{cost_type}.flamegraph.log").open("wb") as log:
+        result = subprocess.run(
+            [
+                heaptrack_print,
+                "--file",
+                str(profile_path),
+                "--print-flamegraph",
+                str(raw_stacks),
+                "--flamegraph-cost-type",
+                cost_type,
+            ],
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+        )
+    if result.returncode:
+        raise subprocess.CalledProcessError(
+            result.returncode, f"heaptrack_print --flamegraph-cost-type {cost_type}"
+        )
+    demangle_folded_stacks(raw_stacks, mode_dir / f"{cost_type}.folded", rustfilt)
+
+
+def write_hotspot_reports(run_dir, component, workload):
+    modes = {}
+    for mode in ("idle", "load"):
+        mode_dir = run_dir / mode
+        modes[mode] = {
+            "summary": allocation_summary(mode_dir / "summary.txt"),
+            "allocations": project_stack_weights(mode_dir / "allocations.folded"),
+            "peak": project_stack_weights(mode_dir / "peak.folded"),
+        }
+        if (
+            modes[mode]["allocations"]["total_weight"]
+            != modes[mode]["summary"]["allocation_calls"]
+        ):
+            raise RuntimeError(f"folded allocation count disagrees with {mode} summary")
+
+    allocation_rows = ranked_site_rows(
+        modes["load"]["allocations"]["sites"],
+        modes["idle"]["allocations"]["sites"],
+        limit=15,
+    )
+    peak_rows = ranked_peak_rows(modes["load"]["peak"]["sites"], limit=10)
+    total_delta = (
+        modes["load"]["allocations"]["total_weight"]
+        - modes["idle"]["allocations"]["total_weight"]
+    )
+    heaptrack_delta = diff_summary(run_dir / "load-vs-idle-summary.txt")
+    if total_delta != heaptrack_delta["allocation_calls"]:
+        raise RuntimeError("folded allocation delta disagrees with heaptrack diff summary")
+    project_delta = (
+        modes["load"]["allocations"]["project_weight"]
+        - modes["idle"]["allocations"]["project_weight"]
+    )
+    report = [
+        f"Rust allocation hotspots for {component}",
+        f"Workload {workload['commands']} commands, {workload['total_output_bytes']} output bytes",
+        f"Allocation-call delta {total_delta}, project-attributed delta {project_delta}",
+        f"Load peak heap {modes['load']['summary']['peak_heap_bytes']} bytes",
+        "Callsite counts use the deepest remote-exec frame in each folded stack.",
+        "Peak bytes are live allocations attributed at the observed peak, not cumulative bytes.",
+        "",
+        "Top load-minus-idle allocation sites",
+    ]
+    for row in allocation_rows:
+        delta = row["load_minus_idle_allocations"]
+        share = delta / total_delta * 100 if total_delta > 0 else 0
+        caller = f" called by {row['caller']}" if row["caller"] else ""
+        report.append(
+            f"{delta:>8} ({share:5.1f}%)  {row['site']}{caller}"
+        )
+    report.extend(("", "Top load peak-memory sites"))
+    for row in peak_rows:
+        caller = f" called by {row['caller']}" if row["caller"] else ""
+        report.append(f"{row['peak_bytes']:>10} bytes  {row['site']}{caller}")
+
+    (run_dir / "hotspots.txt").write_text("\n".join(report) + "\n", encoding="utf-8")
+    (run_dir / "hotspots.json").write_text(
+        json.dumps(
+            {
+                "component": component,
+                "workload": workload,
+                "load_minus_idle_allocation_calls": total_delta,
+                "project_load_minus_idle_allocation_calls": project_delta,
+                "load_folded_peak_bytes": modes["load"]["peak"]["total_weight"],
+                "project_load_folded_peak_bytes": modes["load"]["peak"]["project_weight"],
+                "allocation_sites": allocation_rows,
+                "load_peak_sites": peak_rows,
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
 def allocation_summary(path):
     text = path.read_text(encoding="utf-8", errors="replace")
     patterns = {
@@ -286,28 +446,10 @@ def collect(args):
             command = [heaptrack_print, "--file", str(profile_path), *options]
             run_logged(command, env, mode_dir / label)
 
-        raw_stacks = mode_dir / "allocations.raw.folded"
-        with (mode_dir / "flamegraph.log").open("wb") as log:
-            result = subprocess.run(
-                [
-                    heaptrack_print,
-                    "--file",
-                    str(profile_path),
-                    "--print-flamegraph",
-                    str(raw_stacks),
-                    "--flamegraph-cost-type",
-                    "allocations",
-                ],
-                cwd=ROOT,
-                env=env,
-                stdout=subprocess.DEVNULL,
-                stderr=log,
+        for cost_type in ("allocations", "peak"):
+            write_folded_profile(
+                heaptrack_print, profile_path, mode_dir, cost_type, rustfilt, env
             )
-        if result.returncode:
-            raise subprocess.CalledProcessError(
-                result.returncode, "heaptrack_print --print-flamegraph"
-            )
-        demangle_folded_stacks(raw_stacks, mode_dir / "allocations.folded", rustfilt)
 
     diff = subprocess.run(
         [
@@ -354,6 +496,7 @@ def collect(args):
     (run_dir / "measurements.json").write_text(
         json.dumps(measurements, indent=2) + "\n", encoding="utf-8"
     )
+    write_hotspot_reports(run_dir, args.component, measurements["workload"])
     metadata["profile_bytes"] = {
         mode: path.stat().st_size for mode, path in profiles.items()
     }
