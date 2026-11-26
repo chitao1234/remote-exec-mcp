@@ -114,7 +114,7 @@ Select a provider at build time:
 | Selector | Supported libraries | Dependency preparation default |
 | --- | --- | --- |
 | `TLS=openssl` | OpenSSL 1.0.2+, LibreSSL 2.5.0+, or POSIX BoringSSL from commit `e4706906` (2016-09-21) onward | OpenSSL 3.5.7; XP profile uses 1.1.1w. |
-| `TLS=mbedtls` | Mbed TLS 2.28+ | 3.6.8; XP profile uses 2.28.10. |
+| `TLS=mbedtls` | Mbed TLS 2.0.0+ | 3.6.8; XP profile uses 2.28.10. |
 | `TLS=polarssl` | PolarSSL/Mbed TLS 1.3 family, minimum 1.3.6 | PolarSSL 1.3.9. |
 | `TLS=wolfssl` | wolfSSL 3.3.3+ | External installation. |
 | `TLS=off` | Explicit plain transport | No TLS dependency. |
@@ -243,6 +243,11 @@ has the generation command. The prepared PolarSSL 1.3.9 includes the
 [compatibility patch](patches/polarssl-1.3.9-signature-pairs.patch) for the default
 ECDSA keys. Apply that patch and rebuild when using an external 1.3.9 library
 with ECDSA, or use RSA. The upstream fix is present from 1.3.20 onward.
+
+Mbed TLS releases before 2.6 have the same practical ECDSA limitation. Their
+TLS 1.2 signature-algorithm handling is incomplete, so modern peers such as
+rustls can reject an ECDSA identity during the handshake. Use an RSA
+certificate bundle, or Mbed TLS 2.6 or newer, for ECDSA peers.
 
 Generate certificates with `remote-exec-admin certs` to include the required
 owner identities. Externally issued identity certificates use URI SANs

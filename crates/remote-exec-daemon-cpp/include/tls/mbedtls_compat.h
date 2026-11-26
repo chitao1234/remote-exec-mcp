@@ -34,6 +34,14 @@
 #define REMOTE_TLS_CONST(name) POLARSSL_##name
 #else
 #include <mbedtls/version.h>
+// 3.0.0 made X.509 parsing results private before accessor APIs existed;
+// 3.1.0 declared those fields public again. Keep the field names below usable
+// for the one affected release.
+#if MBEDTLS_VERSION_NUMBER >= 0x03000000 && MBEDTLS_VERSION_NUMBER < 0x03010000
+#define MBEDTLS_ALLOW_PRIVATE_ACCESS
+#endif
+// 2.3.0 uses mbedtls_time_t in ssl.h without including its definition.
+#include <mbedtls/platform.h>
 #if MBEDTLS_VERSION_NUMBER < 0x04000000
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
@@ -483,17 +491,28 @@ public:
             );
 #endif
             check(mbedtls_ssl_setup(&ssl_, &config_), "initializing TLS session");
-            if (!server)
+            if (!server) {
+#if MBEDTLS_VERSION_NUMBER >= 0x02070000
+                // Recent releases require an explicit name decision. IPs use
+                // our exact iPAddress SAN check after native chain
+                // verification, so intentionally omit DNS/CN matching.
                 check(
-                    // Recent releases require an explicit name decision. IPs
-                    // use our exact iPAddress SAN check after native chain
-                    // verification, so intentionally omit DNS/CN matching.
                     mbedtls_ssl_set_hostname(
                         &ssl_,
                         expected_ip_.empty() ? expected_dns_name_.c_str() : nullptr
                     ),
                     "setting TLS expected server name"
                 );
+#else
+                // Before 2.7, a null hostname was rejected instead of clearing
+                // native name checking.
+                if (!expected_dns_name_.empty())
+                    check(
+                        mbedtls_ssl_set_hostname(&ssl_, expected_dns_name_.c_str()),
+                        "setting TLS expected server name"
+                    );
+#endif
+            }
 #endif
         } catch (...) {
             free_native();
@@ -537,9 +556,16 @@ public:
 #ifdef REMOTE_EXEC_CPP_HAS_POLARSSL
         return ssl_get_bytes_avail(&ssl_) > 0U;
 #else
+#if MBEDTLS_VERSION_NUMBER >= 0x02090000
         // A record may already be in the native encrypted input buffer even
         // before it has produced plaintext (notably after TLS 1.3 controls).
         return mbedtls_ssl_check_pending(&ssl_) != 0;
+#else
+        // TLS stream sessions here disable renegotiation and, on clients,
+        // session tickets, so buffered application data is the only pending
+        // native message that can require another read.
+        return mbedtls_ssl_get_bytes_avail(&ssl_) > 0U;
+#endif
 #endif
     }
     std::vector<unsigned char> verified_peer_der() const {
@@ -567,7 +593,7 @@ public:
 
 private:
     bool pending_control_read(int result) const {
-#ifndef REMOTE_EXEC_CPP_HAS_POLARSSL
+#if !defined(REMOTE_EXEC_CPP_HAS_POLARSSL) && MBEDTLS_VERSION_NUMBER >= 0x02090000
         // TLS 1.3 ticket recognition first returns WANT_READ while retaining
         // that already-buffered message for the next handshake step. Resume
         // that internal work before waiting for new transport bytes.

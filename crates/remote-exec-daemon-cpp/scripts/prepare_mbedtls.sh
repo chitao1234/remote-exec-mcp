@@ -271,6 +271,18 @@ fi
 "$cmake_command" "$@" $cmake_options
 "$cmake_command" --build "$build_dir" --parallel "$jobs"
 "$cmake_command" --install "$build_dir"
+# 2.0.x installs a misspelled CMake target name and omits libmbedcrypto.
+case "$provider/$version" in
+    mbedtls/2.0.*)
+        mkdir -p "$install_dir/lib"
+        for library in mbedcrypto mbedx509 mbedtls; do
+            if [ ! -f "$install_dir/lib/lib$library.a" ] \
+                && [ -f "$build_dir/library/lib$library.a" ]; then
+                cp "$build_dir/library/lib$library.a" "$install_dir/lib/"
+            fi
+        done
+        ;;
+esac
 mkdir -p "$install_dir/share/licenses/$provider"
 for license in LICENSE LICENSE.txt COPYING; do
     if [ -f "$source_dir/$license" ]; then

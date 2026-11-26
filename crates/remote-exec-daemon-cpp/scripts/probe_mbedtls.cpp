@@ -9,6 +9,7 @@
 #include <mbedtls/config.h>
 #endif
 #include <mbedtls/error.h>
+#include <mbedtls/platform.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
 #include <mbedtls/threading.h>
@@ -20,8 +21,8 @@
 #include <mbedtls/entropy.h>
 #endif
 
-#if MBEDTLS_VERSION_NUMBER < 0x021C0000
-#error mbedTLS 2.28 or newer is required; select TLS=polarssl for the 1.3 API
+#if MBEDTLS_VERSION_NUMBER < 0x02000000
+#error mbedTLS 2.0.0 or newer is required; select TLS=polarssl for the 1.3 API
 #endif
 #if !defined(MBEDTLS_SSL_PROTO_TLS1_2) || !defined(MBEDTLS_SSL_CLI_C) || !defined(MBEDTLS_SSL_SRV_C)
 #error mbedTLS TLS 1.2 client and server support is required
