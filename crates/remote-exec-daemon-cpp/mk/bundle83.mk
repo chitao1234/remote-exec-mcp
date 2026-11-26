@@ -45,13 +45,7 @@ define bundle83_fixture_sources
 	--source "tests/wire-fixtures=$(MAKEFILE_DIR)../remote-exec-proto/tests/fixtures"
 endef
 
-$(BUNDLE83_MAP): $(BUNDLE83_MAP_SCRIPT) force-bundle83-map
-	@mkdir -p $(dir $@)
-	sh $(BUNDLE83_MAP_SCRIPT) --output $@ $(call bundle83_fixture_sources)
-
-.PHONY: force-bundle83-map
-
-force-bundle83-map:
+write_bundle83_map = sh $(BUNDLE83_MAP_SCRIPT) --output $(BUNDLE83_MAP) $(call bundle83_fixture_sources)
 
 check-bundle83-posix: test-bundle-posix
 	sh $(BUNDLE83_CHECK_SCRIPT) $(POSIX_TEST_BUNDLE_DIR)

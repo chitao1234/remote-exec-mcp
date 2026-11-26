@@ -173,7 +173,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: cmd
         env:
-          REMOTE_EXEC_CPP_DAEMON: ${{ github.workspace }}\crates\remote-exec-daemon-cpp\build\msvc-native\remote-exec-daemon-cpp-msvc.exe
+          REMOTE_EXEC_CPP_DAEMON: ${{ github.workspace }}\crates\remote-exec-daemon-cpp\build\remote-exec-daemon-cpp.exe
         run: |
           @echo off
           setlocal EnableExtensions
@@ -363,11 +363,10 @@ jobs:
       - name: Cache C++ build outputs
         uses: actions/cache@v6
         with:
-          path: crates/remote-exec-daemon-cpp/build
-          key: cpp-posix-${{ runner.os }}-${{ hashFiles('crates/remote-exec-daemon-cpp/**', 'winptyrs/**', '.gitmodules') }}
+          path: crates/remote-exec-daemon-cpp/build/ci-posix
+          key: cpp-posix-layout-v1-${{ runner.os }}-${{ hashFiles('crates/remote-exec-daemon-cpp/**', 'winptyrs/**', '.gitmodules') }}
           restore-keys: |
-            cpp-posix-${{ runner.os }}-
-            cpp-${{ runner.os }}-
+            cpp-posix-layout-v1-${{ runner.os }}-
 
       - name: Install and cache Linux C++ dependencies
         if: runner.os == 'Linux'
@@ -412,11 +411,10 @@ jobs:
       - name: Cache C++ build outputs
         uses: actions/cache@v6
         with:
-          path: crates/remote-exec-daemon-cpp/build
-          key: cpp-windows-cross-${{ matrix.make_target }}-${{ runner.os }}-${{ hashFiles('crates/remote-exec-daemon-cpp/**', 'winptyrs/**', '.gitmodules') }}
+          path: crates/remote-exec-daemon-cpp/${{ matrix.build_dir }}
+          key: cpp-windows-cross-layout-v1-${{ matrix.make_target }}-${{ runner.os }}-${{ hashFiles('crates/remote-exec-daemon-cpp/**', 'winptyrs/**', '.gitmodules') }}
           restore-keys: |
-            cpp-windows-cross-${{ matrix.make_target }}-${{ runner.os }}-
-            cpp-${{ runner.os }}-
+            cpp-windows-cross-layout-v1-${{ matrix.make_target }}-${{ runner.os }}-
 
       # The multiarch packages need dpkg maintainer scripts to configure the
       # MinGW alternatives. Cache the .deb files, but always install via apt.
@@ -479,10 +477,9 @@ jobs:
         uses: actions/cache@v6
         with:
           path: crates/remote-exec-daemon-cpp/build
-          key: cpp-msvc-${{ runner.os }}-${{ hashFiles('crates/remote-exec-daemon-cpp/**', 'winptyrs/**', '.gitmodules') }}
+          key: cpp-msvc-layout-v1-${{ runner.os }}-${{ hashFiles('crates/remote-exec-daemon-cpp/**', 'winptyrs/**', '.gitmodules') }}
           restore-keys: |
-            cpp-msvc-${{ runner.os }}-
-            cpp-${{ runner.os }}-
+            cpp-msvc-layout-v1-${{ runner.os }}-
 
       - name: Set up MSVC
         uses: TheMrMilchmann/setup-msvc-dev@v4

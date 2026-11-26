@@ -7,13 +7,14 @@ POSIX_TARGET := $(BUILD_DIR)/remote-exec-daemon-cpp
 POSIX_APPLY_PATCH_TARGET := $(BUILD_DIR)/apply_patch
 POSIX_APPLY_PATCH_TEST_SCRIPT := $(MAKEFILE_DIR)tests/test_apply_patch_cli.sh
 POSIX_TEST_BUNDLE_RUNNER_SRC := $(MAKEFILE_DIR)tests/test_bundle_runner.cpp
-POSIX_CONFIG_HEADER := $(BUILD_DIR)/generated/remote_exec_cpp_config.h
+POSIX_GENERATED_DIR := $(BUILD_DIR)/generated/posix
+POSIX_BUILD_VERSION_HEADER := $(POSIX_GENERATED_DIR)/remote_exec_cpp_build_version.h
+POSIX_CONFIG_HEADER := $(POSIX_GENERATED_DIR)/remote_exec_cpp_config.h
 POSIX_CONFIG_SCRIPT := $(MAKEFILE_DIR)scripts/write_posix_config_header.sh
 POSIX_FEATURE_CPPFLAGS_SCRIPT := $(MAKEFILE_DIR)scripts/print_posix_feature_cppflags.sh
 POSIX_SOCKET_LDLIBS_SCRIPT := $(MAKEFILE_DIR)scripts/print_posix_socket_ldlibs.sh
 POSIX_ATOMIC_LDLIBS_SCRIPT := $(MAKEFILE_DIR)scripts/print_atomic_ldlibs.sh
 POSIX_OPENSSL_PROBE_SCRIPT := $(MAKEFILE_DIR)scripts/probe_openssl.sh
-POSIX_LINK_CONFIG_SCRIPT := $(LINK_CONFIG_SCRIPT)
 
 # POSIX builds use pthread APIs. Use the compiler-driver flag, not -lpthread, so
 # both compilation and linking get the platform's thread-aware settings.
@@ -29,19 +30,15 @@ endif
 ifeq ($(POSIX_TLS),openssl)
 POSIX_TLS_CPPFLAGS := -DREMOTE_EXEC_CPP_HAS_OPENSSL $(OPENSSL_CANDIDATE_CPPFLAGS)
 POSIX_TLS_LDLIBS := $(OPENSSL_CANDIDATE_LDLIBS)
-POSIX_TLS_BUILD_TAG := -$(OPENSSL_BUILD_TAG)
 else ifeq ($(POSIX_TLS),mbedtls)
 POSIX_TLS_CPPFLAGS := -DREMOTE_EXEC_CPP_HAS_MBEDTLS $(MBEDTLS_CANDIDATE_CPPFLAGS)
 POSIX_TLS_LDLIBS := $(MBEDTLS_CANDIDATE_LDLIBS)
-POSIX_TLS_BUILD_TAG := -$(MBEDTLS_BUILD_TAG)
 else ifeq ($(POSIX_TLS),polarssl)
 POSIX_TLS_CPPFLAGS := -DREMOTE_EXEC_CPP_HAS_POLARSSL $(POLARSSL_CANDIDATE_CPPFLAGS)
 POSIX_TLS_LDLIBS := $(POLARSSL_CANDIDATE_LDLIBS)
-POSIX_TLS_BUILD_TAG := -$(POLARSSL_BUILD_TAG)
 else ifeq ($(POSIX_TLS),wolfssl)
 POSIX_TLS_CPPFLAGS := -DREMOTE_EXEC_CPP_HAS_WOLFSSL $(WOLFSSL_CANDIDATE_CPPFLAGS)
 POSIX_TLS_LDLIBS := $(WOLFSSL_CANDIDATE_LDLIBS)
-POSIX_TLS_BUILD_TAG := -wolfssl-$(WOLFSSL_BUILD_TAG)
 else
 POSIX_TLS_CPPFLAGS :=
 POSIX_TLS_LDLIBS :=
@@ -56,12 +53,12 @@ POSIX_TEXT_ENCODING_CPPFLAGS :=
 TEXT_ENCODING_ACTIVE_SRCS :=
 endif
 
-HOST_PROD_OBJ_DIR := $(OBJ_DIR)/host-prod-$(POSIX_TLS)$(POSIX_TLS_BUILD_TAG)$(TEXT_ENCODING_BUILD_TAG)
-HOST_TEST_OBJ_DIR := $(OBJ_DIR)/host-test-$(POSIX_TLS)$(POSIX_TLS_BUILD_TAG)$(TEXT_ENCODING_BUILD_TAG)
+HOST_PROD_OBJ_DIR := $(OBJ_DIR)/posix/prod
+HOST_TEST_OBJ_DIR := $(OBJ_DIR)/posix/test
 POSIX_FEATURE_CPPFLAGS ?= $(shell HOST_CXX="$(HOST_CXX)" PROBE_CPPFLAGS="$(COMMON_CPPFLAGS) $(POSIX_TLS_CPPFLAGS)" PROBE_CXXFLAGS="$(PROD_CXXFLAGS) $(POSIX_PTHREAD_FLAGS)" PROBE_LDFLAGS="$(HOST_PROD_LDFLAGS)" PROBE_LDLIBS="$(POSIX_BASE_LDLIBS)" sh "$(POSIX_FEATURE_CPPFLAGS_SCRIPT)")
-HOST_PROD_CPPFLAGS := $(COMMON_CPPFLAGS) $(POSIX_TLS_CPPFLAGS) $(POSIX_TEXT_ENCODING_CPPFLAGS) $(POSIX_FEATURE_CPPFLAGS)
+HOST_PROD_CPPFLAGS := -I$(POSIX_GENERATED_DIR) $(COMMON_CPPFLAGS) $(POSIX_TLS_CPPFLAGS) $(POSIX_TEXT_ENCODING_CPPFLAGS) $(POSIX_FEATURE_CPPFLAGS)
 HOST_PROD_CXXFLAGS := $(PROD_CXXFLAGS) $(POSIX_PTHREAD_FLAGS)
-HOST_TEST_CPPFLAGS := $(COMMON_CPPFLAGS) $(POSIX_TLS_CPPFLAGS) $(POSIX_TEXT_ENCODING_CPPFLAGS) $(POSIX_FEATURE_CPPFLAGS) -DREMOTE_EXEC_CPP_TESTING
+HOST_TEST_CPPFLAGS := -I$(POSIX_GENERATED_DIR) $(COMMON_CPPFLAGS) $(POSIX_TLS_CPPFLAGS) $(POSIX_TEXT_ENCODING_CPPFLAGS) $(POSIX_FEATURE_CPPFLAGS) -DREMOTE_EXEC_CPP_TESTING
 HOST_TEST_CXXFLAGS := $(TEST_CXXFLAGS) $(POSIX_PTHREAD_FLAGS)
 
 POSIX_SOCKET_LDLIBS ?= $(shell HOST_CXX="$(HOST_CXX)" PROBE_CPPFLAGS="$(COMMON_CPPFLAGS) $(POSIX_TLS_CPPFLAGS) $(POSIX_FEATURE_CPPFLAGS)" PROBE_CXXFLAGS="$(PROD_CXXFLAGS) $(POSIX_PTHREAD_FLAGS)" PROBE_LDFLAGS="$(HOST_PROD_LDFLAGS)" PROBE_LDLIBS="$(POSIX_BASE_LDLIBS) $(POSIX_TLS_LDLIBS)" sh "$(POSIX_SOCKET_LDLIBS_SCRIPT)")
@@ -88,11 +85,14 @@ $(foreach test,$(HOST_POSIX_TESTS),$(eval HOST_$(test) := $(BUILD_DIR)/$(HOST_$(
 
 HOST_TEST_BINS := $(foreach test,$(HOST_POSIX_TESTS),$(HOST_$(test)))
 HOST_TEST_PHONY_TARGETS := $(foreach test,$(HOST_POSIX_TESTS),$(HOST_$(test)_TEST_TARGET))
-POSIX_TEST_BUNDLE_DIR ?= $(if $(TEST_BUNDLE_DIR),$(TEST_BUNDLE_DIR),$(if $(BUNDLE83),$(BUILD_DIR)/test-bundles/83p,$(BUILD_DIR)/test-bundles/posix-$(POSIX_TLS)$(POSIX_TLS_BUILD_TAG)$(TEXT_ENCODING_BUILD_TAG)))
+POSIX_BUILD_RULES := $(MAKEFILE_DIR)GNUmakefile $(MAKEFILE_DIR)mk/common.mk $(MAKEFILE_DIR)mk/bundle83.mk $(MAKEFILE_DIR)mk/posix.mk $(MAKEFILE_DIR)mk/sources.mk $(MAKEFILE_DIR)mk/host-tests.mk
+POSIX_TEST_BUNDLE_DIR ?= $(if $(TEST_BUNDLE_DIR),$(TEST_BUNDLE_DIR),$(if $(BUNDLE83),$(BUILD_DIR)/bundle83,$(BUILD_DIR)/bundle))
+POSIX_BUNDLE_RUNNER := $(BUILD_DIR)/run-tests
 POSIX_TEST_BUNDLE_RUNNER := $(POSIX_TEST_BUNDLE_DIR)/$(if $(BUNDLE83),$(BUNDLE83_RUNNER),run-tests)
 POSIX_TEST_BUNDLE_MANIFEST := $(POSIX_TEST_BUNDLE_DIR)/tests.txt
 POSIX_EXEC_HOLD_SRC := $(SOURCE_PREFIX)tests/test_exec_hold.cpp
 POSIX_EXEC_HOLD := $(BUILD_DIR)/$(HOST_EXEC_HOLD_BIN)
+POSIX_BUILD_CONFIG := $(BUILD_DIR)/build.config
 
 POSIX_OBJS := $(sort $(call cpp_objs,$(HOST_PROD_OBJ_DIR),$(POSIX_SRCS)))
 POSIX_APPLY_PATCH_OBJS := $(sort $(call cpp_objs,$(HOST_PROD_OBJ_DIR),$(APPLY_PATCH_CLI_SRCS)))
@@ -102,13 +102,18 @@ DEP_FILES += $(POSIX_OBJS:.o=.d)
 DEP_FILES += $(POSIX_APPLY_PATCH_OBJS:.o=.d)
 $(foreach test,$(HOST_POSIX_TESTS),$(eval DEP_FILES += $(patsubst %.o,%.d,$(HOST_$(test)_OBJS))))
 
-# Objects are cached per provider, while the public binaries keep stable paths.
-# A content-checked stamp makes A -> B -> cached A relink the public output.
-# Rechecking the same inputs preserves its timestamp and avoids another link.
+$(POSIX_BUILD_CONFIG): force-check-posix-build-dir
+	@sh "$(BUILD_CONFIG_SCRIPT)" "$(BUILD_DIR)" posix-gnu \
+	    $(call quote_shell_arg,CXX=$(HOST_CXX)) $(call quote_shell_arg,TLS=$(POSIX_TLS)) \
+	    $(call quote_shell_arg,FILE_LOCKS=$(POSIX_FILE_LOCKS)) \
+	    $(call quote_shell_arg,PROD_CPPFLAGS=$(HOST_PROD_CPPFLAGS)) $(call quote_shell_arg,PROD_CXXFLAGS=$(HOST_PROD_CXXFLAGS)) \
+	    $(call quote_shell_arg,TEST_CPPFLAGS=$(HOST_TEST_CPPFLAGS)) $(call quote_shell_arg,TEST_CXXFLAGS=$(HOST_TEST_CXXFLAGS)) \
+	    $(call quote_shell_arg,PROD_LDFLAGS=$(HOST_PROD_LDFLAGS)) $(call quote_shell_arg,PROD_LDLIBS=$(HOST_PROD_LDLIBS)) \
+	    $(call quote_shell_arg,TEST_LDFLAGS=$(HOST_TEST_LDFLAGS)) $(call quote_shell_arg,TEST_LDLIBS=$(HOST_TEST_LDLIBS))
+
+# A build-rule edit can add or remove link inputs. Re-link in that case.
 define link_host_test
-$1.link-config: $(POSIX_LINK_CONFIG_SCRIPT) force-posix-link-config
-	sh $$< $$@ $$(call link_config_quote,$1) $$(call link_config_quote,$$(HOST_CXX)) $$(call link_config_quote,$$(HOST_TEST_CXXFLAGS)) $$(call link_config_quote,$$(HOST_TEST_LDFLAGS)) $$(call link_config_quote,$$(HOST_TEST_LDLIBS)) $$(call link_config_quote,$2)
-$1: $2 $1.link-config
+$1: $2 $(POSIX_BUILD_RULES) $(POSIX_BUILD_CONFIG)
 	mkdir -p $$(dir $$@)
 	$$(HOST_CXX) $$(HOST_TEST_CXXFLAGS) $$(HOST_TEST_LDFLAGS) -o $$@ $2 $$(HOST_TEST_LDLIBS)
 endef
@@ -122,29 +127,26 @@ all-posix: $(POSIX_TARGET) $(POSIX_APPLY_PATCH_TARGET)
 
 apply-patch-posix: $(POSIX_APPLY_PATCH_TARGET)
 
-$(POSIX_TARGET).link-config: $(POSIX_LINK_CONFIG_SCRIPT) force-posix-link-config
-	sh $< $@ $(call link_config_quote,$(POSIX_TARGET)) $(call link_config_quote,$(HOST_CXX)) $(call link_config_quote,$(HOST_PROD_CXXFLAGS)) $(call link_config_quote,$(HOST_PROD_LDFLAGS)) $(call link_config_quote,$(HOST_PROD_LDLIBS)) $(call link_config_quote,$(POSIX_OBJS))
-
-$(POSIX_APPLY_PATCH_TARGET).link-config: $(POSIX_LINK_CONFIG_SCRIPT) force-posix-link-config
-	sh $< $@ $(call link_config_quote,$(POSIX_APPLY_PATCH_TARGET)) $(call link_config_quote,$(HOST_CXX)) $(call link_config_quote,$(HOST_PROD_CXXFLAGS)) $(call link_config_quote,$(HOST_PROD_LDFLAGS)) $(call link_config_quote,$(HOST_PROD_LDLIBS)) $(call link_config_quote,$(POSIX_APPLY_PATCH_OBJS))
-
-$(POSIX_TARGET): $(POSIX_OBJS) $(POSIX_TARGET).link-config
+$(POSIX_TARGET): $(POSIX_OBJS) $(POSIX_BUILD_RULES) $(POSIX_BUILD_CONFIG)
 	mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_PROD_CXXFLAGS) $(HOST_PROD_LDFLAGS) -o $@ $(POSIX_OBJS) $(HOST_PROD_LDLIBS)
 
-$(POSIX_APPLY_PATCH_TARGET): $(POSIX_APPLY_PATCH_OBJS) $(POSIX_APPLY_PATCH_TARGET).link-config
+$(POSIX_APPLY_PATCH_TARGET): $(POSIX_APPLY_PATCH_OBJS) $(POSIX_BUILD_RULES) $(POSIX_BUILD_CONFIG)
 	mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_PROD_CXXFLAGS) $(HOST_PROD_LDFLAGS) -o $@ $(POSIX_APPLY_PATCH_OBJS) $(HOST_PROD_LDLIBS)
 
-$(POSIX_TEST_BUNDLE_RUNNER): $(POSIX_TEST_BUNDLE_RUNNER_SRC)
+$(POSIX_BUNDLE_RUNNER): $(POSIX_TEST_BUNDLE_RUNNER_SRC) $(POSIX_BUILD_RULES) $(POSIX_BUILD_CONFIG)
 	mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_TEST_CXXFLAGS) $(HOST_TEST_LDFLAGS) -o $@ $<
 
-$(POSIX_EXEC_HOLD): $(POSIX_EXEC_HOLD_SRC)
+$(POSIX_EXEC_HOLD): $(POSIX_EXEC_HOLD_SRC) $(POSIX_BUILD_RULES) $(POSIX_BUILD_CONFIG)
 	mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_TEST_CXXFLAGS) $(HOST_TEST_LDFLAGS) -o $@ $<
 
-$(POSIX_CONFIG_HEADER): $(POSIX_CONFIG_SCRIPT) force-posix-config
+$(POSIX_BUILD_VERSION_HEADER): $(BUILD_VERSION_SCRIPT) force-build-version $(POSIX_BUILD_CONFIG)
+	sh $< $@
+
+$(POSIX_CONFIG_HEADER): $(POSIX_CONFIG_SCRIPT) force-posix-config $(POSIX_BUILD_CONFIG)
 	mkdir -p $(dir $@)
 	HOST_CXX="$(HOST_CXX)" \
 	    POSIX_FILE_LOCKS="$(POSIX_FILE_LOCKS)" \
@@ -154,11 +156,11 @@ $(POSIX_CONFIG_HEADER): $(POSIX_CONFIG_SCRIPT) force-posix-config
 	    PROBE_LDLIBS="$(HOST_PROD_LDLIBS)" \
 	    sh $< $@
 
-$(HOST_PROD_OBJ_DIR)/%.o: $(MAKEFILE_DIR)%.cpp $(POSIX_CONFIG_HEADER) | $(BUILD_VERSION_HEADER) $(POSIX_TLS_PROBE_TARGET)
+$(HOST_PROD_OBJ_DIR)/%.o: $(MAKEFILE_DIR)%.cpp $(POSIX_CONFIG_HEADER) | $(POSIX_BUILD_CONFIG) $(POSIX_BUILD_VERSION_HEADER) $(POSIX_TLS_PROBE_TARGET)
 	mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_PROD_CPPFLAGS) $(HOST_PROD_CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
 
-$(HOST_TEST_OBJ_DIR)/%.o: $(MAKEFILE_DIR)%.cpp $(POSIX_CONFIG_HEADER) | $(BUILD_VERSION_HEADER) $(POSIX_TLS_PROBE_TARGET)
+$(HOST_TEST_OBJ_DIR)/%.o: $(MAKEFILE_DIR)%.cpp $(POSIX_CONFIG_HEADER) | $(POSIX_BUILD_CONFIG) $(POSIX_BUILD_VERSION_HEADER) $(POSIX_TLS_PROBE_TARGET)
 	mkdir -p $(dir $@)
 	$(HOST_CXX) $(HOST_TEST_CPPFLAGS) $(HOST_TEST_CXXFLAGS) $(DEPFLAGS) -c -o $@ $<
 
@@ -169,19 +171,21 @@ $(foreach test,$(HOST_POSIX_TESTS),$(eval $(call register_host_test,$(test))))
 $(HOST_MUX_CONNECTION_TEST_TARGET): $(POSIX_TARGET) $(POSIX_EXEC_HOLD)
 
 ifeq ($(BUNDLE83),1)
-test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_RUNNER) $(POSIX_EXEC_HOLD) $(BUNDLE83_MAP)
+test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_BUNDLE_RUNNER) $(POSIX_EXEC_HOLD)
 	mkdir -p $(POSIX_TEST_BUNDLE_DIR)
 	cp $(POSIX_TARGET) $(POSIX_TEST_BUNDLE_DIR)/$(BUNDLE83_DAEMON)
 	cp $(POSIX_APPLY_PATCH_TARGET) $(POSIX_TEST_BUNDLE_DIR)/$(BUNDLE83_APPLY_PATCH)
 	cp $(POSIX_EXEC_HOLD) $(POSIX_TEST_BUNDLE_DIR)/$(BUNDLE83_EXEC_HOLD)
 	$(foreach test,$(HOST_POSIX_TESTS),cp $(HOST_$(test)) $(POSIX_TEST_BUNDLE_DIR)/$(call bundle83_program,$(HOST_$(test)_BIN));)
+	$(write_bundle83_map)
 	sh $(BUNDLE83_STAGE_SCRIPT) $(BUNDLE83_MAP) $(POSIX_TEST_BUNDLE_DIR) $(BUNDLE83_FIXTURE_DIR) $(BUNDLE83_NAMES_FILE)
 	{ \
 		$(foreach test,$(HOST_POSIX_TESTS),printf '%s %s\n' '$(HOST_$(test)_NAME)' './$(call bundle83_program,$(HOST_$(test)_BIN)) $(HOST_$(test)_BUNDLE_ARGS)';) \
 	} > $(POSIX_TEST_BUNDLE_MANIFEST)
+	cp $(POSIX_BUNDLE_RUNNER) $(POSIX_TEST_BUNDLE_RUNNER)
 	@echo "C++ POSIX test bundle: $(POSIX_TEST_BUNDLE_DIR)"
 else
-test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_RUNNER) $(POSIX_EXEC_HOLD)
+test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_BUNDLE_RUNNER) $(POSIX_EXEC_HOLD)
 	mkdir -p $(POSIX_TEST_BUNDLE_DIR)/config $(POSIX_TEST_BUNDLE_DIR)/tests/wire-fixtures
 	cp $(POSIX_TARGET) $(POSIX_APPLY_PATCH_TARGET) $(POSIX_EXEC_HOLD) $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_DIR)/
 	cp $(MAKEFILE_DIR)config/daemon-cpp.example.ini $(POSIX_TEST_BUNDLE_DIR)/config/
@@ -193,6 +197,7 @@ test-bundle-posix: all-posix $(HOST_TEST_BINS) $(POSIX_TEST_BUNDLE_RUNNER) $(POS
 		$(foreach test,$(HOST_POSIX_TESTS),printf '%s %s\n' '$(HOST_$(test)_NAME)' './$(HOST_$(test)_BIN) $(HOST_$(test)_BUNDLE_ARGS)';) \
 		printf '%s %s\n' 'apply-patch-cli' 'sh tests/test_apply_patch_cli.sh ./apply_patch'; \
 	} > $(POSIX_TEST_BUNDLE_MANIFEST)
+	cp $(POSIX_BUNDLE_RUNNER) $(POSIX_TEST_BUNDLE_RUNNER)
 	@echo "C++ POSIX test bundle: $(POSIX_TEST_BUNDLE_DIR)"
 endif
 
@@ -207,8 +212,6 @@ test-host-build-version:
 
 force-posix-config:
 
-force-posix-link-config:
-
 stress-posix:
 	@i=1; \
 	while [ $$i -le $(STRESS_RUNS) ]; do \
@@ -217,4 +220,4 @@ stress-posix:
 		i=$$((i + 1)); \
 	done
 
-.PHONY: force-posix-link-config all-posix apply-patch-posix $(HOST_TEST_PHONY_TARGETS) test-host-build-version test-host-apply-patch-cli test-bundle-posix check-posix force-posix-config stress-posix
+.PHONY: force-check-posix-build-dir all-posix apply-patch-posix $(HOST_TEST_PHONY_TARGETS) test-host-build-version test-host-apply-patch-cli test-bundle-posix check-posix force-posix-config stress-posix

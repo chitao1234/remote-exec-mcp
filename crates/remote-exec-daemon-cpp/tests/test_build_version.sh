@@ -59,3 +59,19 @@ EOF
 chmod +x "$test_root/bin/date"
 PATH="$test_root/bin:$PATH" sh "$test_root/repo/scripts/write_build_version_header.sh" "$header"
 assert_metadata "+g$revision.20000101"
+
+config_script=$script_dir/../scripts/check_build_config.sh
+config_dir=$test_root/configured-build
+sh "$config_script" "$config_dir" posix CXX=c++ TLS=off
+sh "$config_script" "$config_dir" posix CXX=c++ TLS=off
+if sh "$config_script" "$config_dir" posix CXX=clang++ TLS=off 2>/dev/null; then
+    echo 'build configuration changes must be rejected in a shared build directory' >&2
+    exit 1
+fi
+
+legacy_dir=$test_root/legacy-build
+mkdir -p "$legacy_dir/obj"
+if sh "$config_script" "$legacy_dir" posix CXX=c++ TLS=off 2>/dev/null; then
+    echo 'legacy build outputs without a configuration stamp must be rejected' >&2
+    exit 1
+fi
