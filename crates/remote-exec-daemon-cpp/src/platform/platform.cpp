@@ -5,14 +5,9 @@
 #include <thread>
 
 #ifdef _WIN32
-#include "platform/tick_clock.h"
 #include <windows.h>
 #else
-#include <cctype>
-#include <errno.h>
-#include <sys/time.h>
 #include <sys/utsname.h>
-#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -32,22 +27,14 @@ void initialize_process_error_mode() {
 }
 
 std::uint64_t monotonic_ms() {
-#ifdef _WIN32
-    static detail::TickClock32 clock;
-    return clock.sample([]() { return static_cast<std::uint32_t>(GetTickCount()); });
-#else
-#ifdef CLOCK_MONOTONIC
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-        return static_cast<std::uint64_t>(ts.tv_sec) * 1000ULL
-               + static_cast<std::uint64_t>(ts.tv_nsec / 1000000L);
-    }
-#endif
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
-    return static_cast<std::uint64_t>(tv.tv_sec) * 1000ULL
-           + static_cast<std::uint64_t>(tv.tv_usec / 1000L);
-#endif
+    // steady_clock's epoch is unspecified. Flip the sign bit to map its signed
+    // millisecond count into unsigned space without changing chronological order.
+    const auto milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch()
+    )
+                                  .count();
+    const auto signed_milliseconds = static_cast<std::int64_t>(milliseconds);
+    return static_cast<std::uint64_t>(signed_milliseconds) ^ (std::uint64_t(1U) << 63U);
 }
 
 void sleep_ms(unsigned long ms) {
