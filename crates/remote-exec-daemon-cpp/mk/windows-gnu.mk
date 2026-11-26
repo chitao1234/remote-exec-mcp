@@ -287,7 +287,7 @@ WINDOWS_TEST_BUNDLE_RUNNER := $(WINDOWS_TEST_BUNDLE_DIR)/$(if $(BUNDLE83),$(BUND
 WINDOWS_TEST_BUNDLE_MANIFEST := $(WINDOWS_TEST_BUNDLE_DIR)/tests.txt
 WINDOWS_EXEC_HOLD_SRC := $(MAKEFILE_DIR)tests/test_exec_hold.cpp
 WINDOWS_EXEC_HOLD_TARGET := $(BUILD_DIR)/$(HOST_EXEC_HOLD_BIN).exe
-WINDOWS_BUILD_CONFIG := $(BUILD_DIR)/build.config
+WINDOWS_BUILD_CONFIG := check-windows-build-config
 WINDOWS_EXEC_PROBE_DIR := $(BUILD_DIR)/probes
 WINDOWS_MEMORY_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31mem.exe
 WINDOWS_CONTEXT_PROBE := $(WINDOWS_EXEC_PROBE_DIR)/nt31ctx.exe
@@ -359,7 +359,7 @@ $(WINPTY_AGENT_OBJ_DIR)/%.o: $(WINPTY_VENDOR_SRC_DIR)/%.cc $(WINPTY_VERSION_HEAD
 
 $(WINPTY_STATIC_LIB): $(WINPTY_LIB_OBJECTS) $(WINDOWS_BUILD_RULES) $(WINDOWS_BUILD_CONFIG)
 	mkdir -p $(dir $@)
-	$(WINDOWS_AR) rcs $@ $^
+	$(WINDOWS_AR) rcs $@ $(WINPTY_LIB_OBJECTS)
 
 $(WINPTY_AGENT_EXE): $(WINPTY_AGENT_OBJECTS) $(WINDOWS_BUILD_RULES) $(WINDOWS_BUILD_CONFIG)
 	mkdir -p $(dir $@)
@@ -415,7 +415,8 @@ test-windows: $(WINDOWS_VARIANT_TEST_BINS) $(WINDOWS_VARIANT_TARGET) $(WINDOWS_E
 check-windows: all-windows test-windows test-bundle-windows
 	$(WINDOWS_TEST_ENV) "$(WINDOWS_TEST_BUNDLE_RUNNER)" --list >/dev/null
 
-$(WINDOWS_BUILD_CONFIG): force-check-windows-build-config
+.PHONY: check-windows-build-config
+check-windows-build-config:
 	@sh "$(BUILD_CONFIG_SCRIPT)" "$(BUILD_DIR)" windows-gnu \
 	    $(call quote_shell_arg,TOOLCHAIN=$(WINDOWS_TOOLCHAIN)) $(call quote_shell_arg,ARCH=$(WINDOWS_ARCH)) \
 	    $(call quote_shell_arg,CXX=$(WINDOWS_CXX)) $(call quote_shell_arg,TLS=$(WINDOWS_TLS)) \
@@ -424,8 +425,6 @@ $(WINDOWS_BUILD_CONFIG): force-check-windows-build-config
 	    $(call quote_shell_arg,LDFLAGS=$(WINDOWS_LDFLAGS)) $(call quote_shell_arg,LDLIBS=$(WINDOWS_VARIANT_LDLIBS)) \
 	    $(call quote_shell_arg,PATCH_LDLIBS=$(WINDOWS_VARIANT_APPLY_PATCH_LDLIBS)) \
 	    $(if $(filter 1,$(WINDOWS_WINPTY_ENABLED)),$(call quote_shell_arg,AR=$(WINDOWS_AR)) $(call quote_shell_arg,WINPTY_CPPFLAGS=$(WINDOWS_WINPTY_COMMON_CPPFLAGS)))
-
-.PHONY: force-check-windows-build-config
 
 windows_variant_make_args = \
 	WINDOWS_TOOLCHAIN=$1 \

@@ -92,7 +92,7 @@ POSIX_TEST_BUNDLE_RUNNER := $(POSIX_TEST_BUNDLE_DIR)/$(if $(BUNDLE83),$(BUNDLE83
 POSIX_TEST_BUNDLE_MANIFEST := $(POSIX_TEST_BUNDLE_DIR)/tests.txt
 POSIX_EXEC_HOLD_SRC := $(SOURCE_PREFIX)tests/test_exec_hold.cpp
 POSIX_EXEC_HOLD := $(BUILD_DIR)/$(HOST_EXEC_HOLD_BIN)
-POSIX_BUILD_CONFIG := $(BUILD_DIR)/build.config
+POSIX_BUILD_CONFIG := check-posix-build-config
 
 POSIX_OBJS := $(sort $(call cpp_objs,$(HOST_PROD_OBJ_DIR),$(POSIX_SRCS)))
 POSIX_APPLY_PATCH_OBJS := $(sort $(call cpp_objs,$(HOST_PROD_OBJ_DIR),$(APPLY_PATCH_CLI_SRCS)))
@@ -102,7 +102,8 @@ DEP_FILES += $(POSIX_OBJS:.o=.d)
 DEP_FILES += $(POSIX_APPLY_PATCH_OBJS:.o=.d)
 $(foreach test,$(HOST_POSIX_TESTS),$(eval DEP_FILES += $(patsubst %.o,%.d,$(HOST_$(test)_OBJS))))
 
-$(POSIX_BUILD_CONFIG): force-check-posix-build-dir
+.PHONY: check-posix-build-config
+check-posix-build-config:
 	@sh "$(BUILD_CONFIG_SCRIPT)" "$(BUILD_DIR)" posix-gnu \
 	    $(call quote_shell_arg,CXX=$(HOST_CXX)) $(call quote_shell_arg,TLS=$(POSIX_TLS)) \
 	    $(call quote_shell_arg,FILE_LOCKS=$(POSIX_FILE_LOCKS)) \
@@ -220,4 +221,4 @@ stress-posix:
 		i=$$((i + 1)); \
 	done
 
-.PHONY: force-check-posix-build-dir all-posix apply-patch-posix $(HOST_TEST_PHONY_TARGETS) test-host-build-version test-host-apply-patch-cli test-bundle-posix check-posix force-posix-config stress-posix
+.PHONY: all-posix apply-patch-posix $(HOST_TEST_PHONY_TARGETS) test-host-build-version test-host-apply-patch-cli test-bundle-posix check-posix force-posix-config stress-posix
