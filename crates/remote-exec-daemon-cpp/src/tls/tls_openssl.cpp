@@ -73,6 +73,9 @@ void configure_context_identity(
     if (!openssl_compat::set_minimum_tls12(context)) {
         throw std::runtime_error(openssl_compat::error_string("setting TLS minimum version"));
     }
+    if (!openssl_compat::configure_server_ecdh(context)) {
+        throw std::runtime_error(openssl_compat::error_string("configuring TLS ECDH"));
+    }
 #ifdef SSL_OP_IGNORE_UNEXPECTED_EOF
     SSL_CTX_set_options(context, SSL_OP_IGNORE_UNEXPECTED_EOF);
 #endif
@@ -141,7 +144,6 @@ std::shared_ptr<TlsContext> make_tls_context(
     const std::string& pinned_cert_pem,
     const std::vector<std::string>& allowed_broker_ids,
     const std::string& expected_broker_id,
-    bool server_context,
     const char* context_label
 ) {
     openssl_compat::initialize();
@@ -153,9 +155,6 @@ std::shared_ptr<TlsContext> make_tls_context(
         throw std::runtime_error(
             openssl_compat::error_string(std::string("creating TLS ") + context_label + " context")
         );
-    }
-    if (server_context && !openssl_compat::configure_server_groups(context.get())) {
-        throw std::runtime_error(openssl_compat::error_string("configuring TLS server groups"));
     }
     configure_context_identity(context.get(), cert_pem, key_pem, ca_pem);
     SSL_CTX_set_verify(context.get(), verify_mode, nullptr);
@@ -179,7 +178,6 @@ std::shared_ptr<TlsContext> make_tls_server_context(const DaemonConfig& config) 
         config.tls_pinned_client_cert_pem,
         config.allowed_brokers,
         "",
-        true,
         "server"
     );
 }
@@ -194,7 +192,6 @@ std::shared_ptr<TlsContext> make_tls_client_context(const DaemonConfig& config) 
         "",
         config.allowed_brokers,
         config.expected_broker_id,
-        false,
         "client"
     );
 }
