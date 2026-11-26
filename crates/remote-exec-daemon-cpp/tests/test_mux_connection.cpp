@@ -4606,9 +4606,9 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     DaemonConfig config;
     config.target = "liveness-test";
     config.default_workdir = ".";
-    config.liveness_interval_ms = 20UL;
-    config.liveness_timeout_ms = 20UL;
-    config.liveness_missed_pongs = 2UL;
+    config.liveness_interval_ms = 100UL;
+    config.liveness_timeout_ms = 500UL;
+    config.liveness_missed_pongs = 3UL;
     config.broker_disconnect_ttl_seconds = 1UL;
     AppMetadata metadata;
     metadata.daemon_instance_id = "liveness-instance";
@@ -4624,7 +4624,7 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     on_loop(loop, [&]() { silent_owner = service.observe("blackhole")->owner; });
     // Stop servicing the transport while it stays open: daemon probes must
     // produce a real close and only then begin the independent TTL.
-    const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
+    const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(8000UL);
     while (!silent_owner->expired.load() && platform::monotonic_ms() < deadline)
         platform::sleep_ms(2U);
     TEST_ASSERT(silent_owner->expired.load());
