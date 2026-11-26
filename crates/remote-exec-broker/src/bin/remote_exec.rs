@@ -40,7 +40,7 @@ const TRANSFER_AFTER_HELP: &str = "\
 Usage with the cp alias: cp [OPTIONS] SOURCE... DESTINATION
 Use a path for local, or <target>:<absolute-path> for a configured target.
 Use local: explicitly to disambiguate paths that begin with a target name.
-Relative local paths require an in-process broker with a local filesystem.
+Relative local paths are resolved against the CLI working directory.
 All sources must be on the same target. Multiple sources require a directory destination.
 ";
 
@@ -850,14 +850,10 @@ async fn run_transfer_files(
     } else {
         BTreeSet::new()
     };
-    let local_cwd = client
-        .local_paths_use_client_cwd()
-        .then(std::env::current_dir)
-        .transpose()
+    let local_cwd = std::env::current_dir()
         .context("resolving the current directory for local transfer paths")
         .map_err(CliError::usage)?;
-    let input =
-        transfer_files_input(args, &targets, local_cwd.as_deref()).map_err(CliError::usage)?;
+    let input = transfer_files_input(args, &targets, Some(&local_cwd)).map_err(CliError::usage)?;
     call_and_emit(client, "transfer_files", &input, json).await
 }
 

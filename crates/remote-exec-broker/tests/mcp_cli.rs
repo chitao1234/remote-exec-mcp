@@ -490,6 +490,10 @@ async fn remote_exec_cli_transfer_help_documents_endpoint_syntax() {
     );
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("<target>:<absolute-path>"));
+    assert!(
+        stdout.contains("Relative local paths are resolved against the CLI working directory.")
+    );
+    assert!(!stdout.contains("require an in-process broker"));
     assert!(stdout.contains("cp [OPTIONS] SOURCE... DESTINATION"));
     for flag in [
         "-x, --exclude",
@@ -558,22 +562,28 @@ async fn remote_exec_cli_cp_copies_multiple_relative_local_sources() {
 }
 
 #[tokio::test]
-async fn remote_exec_cli_cp_copies_a_broker_local_file_over_http() {
+async fn remote_exec_cli_cp_resolves_relative_local_paths_over_http() {
     let fixture = support::spawners::spawn_streamable_http_broker_with_stub_daemon().await;
     let workdir = tempfile::tempdir().unwrap();
-    let source = workdir.path().join("source.txt");
-    let destination = workdir.path().join("destination.txt");
-    std::fs::write(&source, "payload").unwrap();
-    let output = run_cli(&[
-        "--broker-url",
-        &fixture.url,
-        "transfer-files",
-        source.to_str().unwrap(),
-        destination.to_str().unwrap(),
-    ])
-    .await;
+    std::fs::write(workdir.path().join("source.txt"), "payload").unwrap();
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec"))
+        .current_dir(workdir.path())
+        .env_remove(remote_exec_broker::admin::PASSWORD_ENV)
+        .args([
+            "--broker-url",
+            &fixture.url,
+            "transfer-files",
+            "local:source.txt",
+            "destination.txt",
+        ])
+        .output()
+        .await
+        .unwrap();
     assert_exit_code(&output, 0);
-    assert_eq!(std::fs::read_to_string(&destination).unwrap(), "payload");
+    assert_eq!(
+        std::fs::read_to_string(workdir.path().join("destination.txt")).unwrap(),
+        "payload"
+    );
     fixture.shutdown().await;
 }
 

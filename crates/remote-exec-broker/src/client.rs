@@ -107,11 +107,6 @@ impl RemoteExecClient {
         }
     }
 
-    pub fn local_paths_use_client_cwd(&self) -> bool {
-        matches!(&self.transport, ClientTransport::Direct(client)
-            if !matches!(client.state.local_endpoint, crate::state::LocalEndpoint::Relay(_)))
-    }
-
     pub async fn target_names(&self) -> anyhow::Result<BTreeSet<String>> {
         if let ClientTransport::Direct(client) = &self.transport {
             return Ok(client
