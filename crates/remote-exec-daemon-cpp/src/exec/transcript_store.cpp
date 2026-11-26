@@ -1,5 +1,6 @@
 #include "exec/transcript_store.h"
 #include <cerrno>
+#include <mutex>
 #include <stdexcept>
 
 #include <algorithm>
@@ -384,7 +385,7 @@ std::shared_ptr<TranscriptStore::Entry> TranscriptStore::find_entry(
     (void)owner_component(broker_id);
     if (id.empty() || id.size() > 120U || sanitize_component(id) != id)
         throw std::invalid_argument("invalid transcript session ID");
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     const auto key = std::make_pair(broker_id, id);
     const auto found = entries_.find(key);
     if (found != entries_.end())
@@ -407,7 +408,7 @@ std::shared_ptr<TranscriptStore::OwnerStats> TranscriptStore::find_owner_stats(
     const std::string& broker_id,
     bool create
 ) const {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     auto found = owner_stats_.find(broker_id);
     if (found != owner_stats_.end())
         return found->second;
@@ -426,7 +427,7 @@ std::uint64_t TranscriptStore::retained_bytes_for_broker(const std::string& brok
 std::vector<std::shared_ptr<TranscriptStore::Entry>> TranscriptStore::owner_entry_snapshot(
     const std::string& broker_id
 ) const {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::shared_ptr<Entry>> result;
     auto entry = entries_.lower_bound(std::make_pair(broker_id, std::string()));
     for (; entry != entries_.end() && entry->first.first == broker_id; ++entry)
@@ -435,7 +436,7 @@ std::vector<std::shared_ptr<TranscriptStore::Entry>> TranscriptStore::owner_entr
 }
 
 std::vector<std::shared_ptr<TranscriptStore::Entry>> TranscriptStore::entry_snapshot() const {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     std::vector<std::shared_ptr<Entry>> result;
     for (const auto& item : entries_)
         result.push_back(item.second);
@@ -533,7 +534,7 @@ bool TranscriptStore::maintain_owner(const std::string& broker_id, std::string* 
             break;
         bool removed = false;
         {
-            BasicLockGuard operation(entry->mutex);
+            std::lock_guard<std::mutex> operation(entry->mutex);
             if (entry->retired.load() || stats->retained.load() <= target)
                 continue;
             std::string failure;
@@ -556,7 +557,7 @@ bool TranscriptStore::maintain_owner(const std::string& broker_id, std::string* 
             }
         }
         if (removed) {
-            BasicLockGuard catalog(mutex_);
+            std::lock_guard<std::mutex> catalog(mutex_);
             const auto found = entries_.find(std::make_pair(broker_id, entry->id));
             if (found != entries_.end() && found->second == entry) {
                 entries_.erase(found);
@@ -570,7 +571,7 @@ bool TranscriptStore::maintain_owner(const std::string& broker_id, std::string* 
 bool TranscriptStore::maintain(std::string* error) {
     std::vector<std::string> over_quota;
     {
-        BasicLockGuard catalog(mutex_);
+        std::lock_guard<std::mutex> catalog(mutex_);
         for (const auto& owner : owner_stats_)
             if (owner.second->retained.load() > config_.max_transcript_bytes_per_broker)
                 over_quota.push_back(owner.first);
@@ -616,7 +617,7 @@ bool TranscriptStore::maintenance(std::string* error, const std::string& owner_f
             continue;
         bool removed = false;
         {
-            BasicLockGuard operation(entry->mutex);
+            std::lock_guard<std::mutex> operation(entry->mutex);
             if (entry->retired.load())
                 continue;
             const bool still_expired =
@@ -656,7 +657,7 @@ bool TranscriptStore::maintenance(std::string* error, const std::string& owner_f
         // Never nest the catalog and archive locks. A waiter holding this
         // exact retired entry retries against the catalog before doing I/O.
         if (removed) {
-            BasicLockGuard catalog(mutex_);
+            std::lock_guard<std::mutex> catalog(mutex_);
             const auto found = entries_.find(std::make_pair(entry->broker_id, entry->id));
             if (found != entries_.end() && found->second == entry) {
                 entries_.erase(found);
@@ -674,7 +675,7 @@ bool TranscriptStore::maintenance(std::string* error, const std::string& owner_f
     LogLevel level = LOG_DEBUG;
     ReconnectDiagnostics::Recovery recovery{false, 0U, 0U};
     {
-        BasicLockGuard catalog(mutex_);
+        std::lock_guard<std::mutex> catalog(mutex_);
         if (!healthy)
             level = maintenance_diagnostics_.failed(clock, failure, false);
         else
@@ -1432,7 +1433,7 @@ bool TranscriptStore::perform(
         bool cancelled = false;
         bool completed = false;
         {
-            BasicLockGuard lock(entry->mutex);
+            std::lock_guard<std::mutex> lock(entry->mutex);
             retired = entry->retired.load();
             if (!retired) {
                 cancelled = active && !active();
@@ -1459,7 +1460,7 @@ bool TranscriptStore::perform(
             }
         }
         if (retired) {
-            BasicLockGuard catalog(mutex_);
+            std::lock_guard<std::mutex> catalog(mutex_);
             const auto current = entries_.find(std::make_pair(broker_id, id));
             if (current != entries_.end() && current->second == entry) {
                 entries_.erase(current);
@@ -1769,6 +1770,6 @@ bool TranscriptStore::offsets(
             *error = "unknown transcript";
         return false;
     }
-    BasicLockGuard lock(entry->mutex);
+    std::lock_guard<std::mutex> lock(entry->mutex);
     return !entry->retired.load() && offsets_locked(*entry, earliest, total, error);
 }

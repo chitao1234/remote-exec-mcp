@@ -1,4 +1,5 @@
 #include "exec_session_internal.h"
+#include <mutex>
 
 #include "core/blocking_pool.h"
 #include "core/exception_message.h"
@@ -13,10 +14,10 @@ struct ExecReaderWork {
     std::atomic<bool> abandoned_{false};
     bool abandoned() const { return abandoned_.load(); }
     std::thread worker;
-    BasicMutex mutex;
+    std::mutex mutex;
     std::shared_ptr<ExecCaptureAcceptance> waiting;
     bool begin(const std::shared_ptr<ExecCaptureAcceptance>& acceptance) {
-        BasicLockGuard lock(mutex);
+        std::lock_guard<std::mutex> lock(mutex);
         if (abandoned()) {
             acceptance->accept();
             return false;
@@ -25,14 +26,14 @@ struct ExecReaderWork {
         return true;
     }
     void finish(const std::shared_ptr<ExecCaptureAcceptance>& acceptance) {
-        BasicLockGuard lock(mutex);
+        std::lock_guard<std::mutex> lock(mutex);
         if (waiting == acceptance)
             waiting.reset();
     }
     void stop() {
         std::shared_ptr<ExecCaptureAcceptance> acceptance;
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             abandoned_.store(true);
             acceptance.swap(waiting);
         }

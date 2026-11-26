@@ -1,4 +1,5 @@
 #include "mux/mux_session.h"
+#include <mutex>
 
 #include <algorithm>
 #include <cstdint>
@@ -92,7 +93,7 @@ public:
 
     void submit(const std::shared_ptr<TransferWork>& work) {
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             if (active || stop->stopped())
                 return;
             active = work;
@@ -100,11 +101,11 @@ public:
         dispatch(work);
     }
     bool working() const {
-        BasicLockGuard lock(mutex);
+        std::lock_guard<std::mutex> lock(mutex);
         return bool(active);
     }
     bool consume(const std::shared_ptr<TransferWork>& work) {
-        BasicLockGuard lock(mutex);
+        std::lock_guard<std::mutex> lock(mutex);
         if (active != work || work->phase != TransferWork::Phase::Complete)
             return false;
         active.reset();
@@ -113,7 +114,7 @@ public:
     void cancel() {
         stop->cancel();
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             if (active && active->phase == TransferWork::Phase::Accepted)
                 return; // Its worker owns cleanup, even if its loop result disappears.
             active.reset();
@@ -160,7 +161,7 @@ private:
     void finalizer() {
         const auto self = shared_from_this();
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             if (cleanup_work)
                 return;
             cleanup_work = std::make_shared<TransferWork>();
@@ -175,7 +176,7 @@ private:
         const auto self = shared_from_this();
         bool retry = false;
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             if (active != work || work->phase != TransferWork::Phase::WaitingPool)
                 return;
             if (!pool->accepting() || stop->stopped()) {
@@ -232,7 +233,7 @@ private:
         if (must_clean)
             cleanup();
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             // If cancellation raced the last stop check, leave this work
             // Accepted until the worker performs the required final cleanup.
             must_clean = !must_clean && stop->stopped();
@@ -241,7 +242,7 @@ private:
         }
         if (must_clean) {
             cleanup();
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             work->phase = TransferWork::Phase::Complete;
         }
         work->run = {};
@@ -277,7 +278,7 @@ private:
             true
         )));
     }
-    mutable BasicMutex mutex;
+    mutable std::mutex mutex;
     std::shared_ptr<TransferWork> active;
     std::shared_ptr<TransferWork> cleanup_work;
 };

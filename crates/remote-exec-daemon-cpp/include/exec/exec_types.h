@@ -1,10 +1,11 @@
 #pragma once
 
+#include <mutex>
+
 #include <cstdint>
 #include <future>
 #include <memory>
 
-#include "platform/basic_mutex.h"
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -21,7 +22,7 @@ public:
     void accept() {
         std::unique_ptr<std::promise<void>> producer;
         {
-            BasicLockGuard lock(mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
             producer = std::move(producer_);
         }
         if (producer)
@@ -29,7 +30,7 @@ public:
     }
 
 private:
-    BasicMutex mutex_;
+    std::mutex mutex_;
     std::unique_ptr<std::promise<void>> producer_;
     std::shared_future<void> ready_;
 };

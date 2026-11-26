@@ -1,4 +1,5 @@
 #include "core/blocking_pool.h"
+#include <mutex>
 
 #include <exception>
 #include <string>
@@ -34,23 +35,23 @@ BlockingPool::BlockingPool(std::size_t workers, std::size_t max_queue)
     try {
         for (std::size_t i = 0; i < workers; ++i) {
             {
-                BasicLockGuard lock(mutex_);
+                std::lock_guard<std::mutex> lock(mutex_);
                 ++live_workers_;
             }
             try {
                 threads_.push_back(std::thread(&BlockingPool::worker_loop, this));
             } catch (...) {
-                BasicLockGuard lock(mutex_);
+                std::lock_guard<std::mutex> lock(mutex_);
                 --live_workers_;
                 throw;
             }
         }
     } catch (...) {
         {
-            BasicLockGuard lock(mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = true;
         }
-        cond_.broadcast();
+        cond_.notify_all();
         for (std::size_t i = 0; i < threads_.size(); ++i) {
             if (threads_[i].joinable()) {
                 threads_[i].join();
@@ -66,35 +67,35 @@ BlockingPool::~BlockingPool() {
 
 bool BlockingPool::post(const std::function<void()>& task) {
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_ || tasks_.size() >= max_queue_) {
             return false;
         }
         tasks_.push_back(task);
     }
-    cond_.signal();
+    cond_.notify_one();
     return true;
 }
 
 bool BlockingPool::post_cleanup(const std::function<void()>& task) {
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         if (live_workers_ == 0U)
             return false;
         tasks_.push_back(task);
     }
-    cond_.signal();
+    cond_.notify_one();
     return true;
 }
 
 bool BlockingPool::accepting() {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     return !stopping_;
 }
 
 void BlockingPool::when_available(const std::function<void()>& notify) {
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         if (!stopping_ && tasks_.size() >= max_queue_) {
             available_.push_back(notify);
             return;
@@ -106,7 +107,7 @@ void BlockingPool::when_available(const std::function<void()>& notify) {
 void BlockingPool::stop() {
     std::vector<std::function<void()>> available;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_) {
             return;
         }
@@ -114,7 +115,7 @@ void BlockingPool::stop() {
         available.swap(available_);
     }
     notify_available(available);
-    cond_.broadcast();
+    cond_.notify_all();
     for (std::size_t i = 0; i < threads_.size(); ++i) {
         if (threads_[i].joinable()) {
             threads_[i].join();
@@ -128,9 +129,9 @@ void BlockingPool::worker_loop() {
         std::function<void()> task;
         std::vector<std::function<void()>> available;
         {
-            BasicLockGuard lock(mutex_);
+            std::unique_lock<std::mutex> lock(mutex_);
             while (!stopping_ && tasks_.empty()) {
-                cond_.wait(mutex_);
+                cond_.wait(lock);
             }
             if (tasks_.empty()) {
                 --live_workers_;

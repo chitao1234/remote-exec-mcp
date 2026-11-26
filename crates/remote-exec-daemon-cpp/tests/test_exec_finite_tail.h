@@ -1,5 +1,9 @@
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+
 #include <atomic>
 #include <future>
 #include <thread>
@@ -24,8 +28,8 @@ struct Output {
     }
     const bool pre_read;
     std::string expected;
-    BasicMutex mutex;
-    BasicCondVar changed;
+    std::mutex mutex;
+    std::condition_variable changed;
     bool finishing = false;
     bool abandoned = false;
     std::size_t offset = 0U;
@@ -60,33 +64,33 @@ public:
         return true;
     }
     void wait_for_exit(int* code, int* signal) override {
-        BasicLockGuard lock(output_->mutex);
+        std::unique_lock<std::mutex> lock(output_->mutex);
         platform::MonotonicDeadline deadline(3000U);
         while (output_->pre_read && !output_->offset && !deadline.expired())
-            output_->changed.timed_wait_ms(output_->mutex, deadline.remaining_ms());
+            output_->changed.wait_for(lock, std::chrono::milliseconds(deadline.remaining_ms()));
         TEST_ASSERT(!output_->pre_read || output_->offset);
         (void)has_exited(code, signal);
     }
     unsigned long post_exit_drain_ms() const override { return 10U; }
     void finish_output() override {
-        BasicLockGuard lock(output_->mutex);
+        std::lock_guard<std::mutex> lock(output_->mutex);
         TEST_ASSERT(!output_->finishing);
         output_->finishing = true;
         output_->remaining = output_->expected.size() - output_->offset;
         output_->finished.set_value();
-        output_->changed.broadcast();
+        output_->changed.notify_all();
 #ifndef _WIN32
         if (!output_->pre_read)
             readable();
 #endif
     }
     std::string read_output(bool, bool* eof, std::string*) override {
-        BasicLockGuard lock(output_->mutex);
+        std::unique_lock<std::mutex> lock(output_->mutex);
 #ifdef _WIN32
         platform::MonotonicDeadline deadline(3000U);
         while (!output_->pre_read && !output_->finishing && !output_->abandoned
                && !deadline.expired())
-            output_->changed.timed_wait_ms(output_->mutex, deadline.remaining_ms());
+            output_->changed.wait_for(lock, std::chrono::milliseconds(deadline.remaining_ms()));
         TEST_ASSERT(output_->pre_read || output_->finishing || output_->abandoned);
 #endif
         *eof = output_->abandoned;
@@ -98,7 +102,7 @@ public:
         const auto count = std::min<std::size_t>(32768U, available);
         auto bytes = output_->expected.substr(output_->offset, count);
         output_->offset += count;
-        output_->changed.broadcast();
+        output_->changed.notify_all();
         if (output_->finishing) {
             output_->remaining -= count;
             *eof = output_->remaining == 0U;
@@ -106,9 +110,9 @@ public:
         return bytes;
     }
     void cancel_output() override {
-        BasicLockGuard lock(output_->mutex);
+        std::lock_guard<std::mutex> lock(output_->mutex);
         output_->abandoned = true;
-        output_->changed.broadcast();
+        output_->changed.notify_all();
     }
     void terminate() override {
         ++output_->terminations;
@@ -264,7 +268,7 @@ inline void run() {
         // The source must retain ownership while its accepted output is stalled.
         // In the pre-read case no second physical read can run before acceptance.
         {
-            BasicLockGuard lock(output->mutex);
+            std::lock_guard<std::mutex> lock(output->mutex);
             TEST_ASSERT(output->reads <= 1U);
         }
         release->set_value();

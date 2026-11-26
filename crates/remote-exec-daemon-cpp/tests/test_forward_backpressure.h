@@ -1,5 +1,9 @@
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+
 // Exercise relay ownership against the real connection admission budget. The
 // sink transport drains bytes eagerly; exhausted yamux windows retain filler
 // backing until the test explicitly releases those unrelated streams.
@@ -25,8 +29,8 @@ struct ForwardBudgetHarness {
     std::uint64_t fill_elapsed_ms = 0U;
     std::size_t refused = 0U;
     std::size_t resets = 0U;
-    BasicMutex changed_mutex;
-    BasicCondVar changed;
+    std::mutex changed_mutex;
+    std::condition_variable changed;
 
     ForwardBudgetHarness() {
         SOCKET pair[2];
@@ -62,7 +66,7 @@ struct ForwardBudgetHarness {
             const auto pointer = bytes.front().data;
             const auto result = connection->send_stream(id, bytes, finish);
             {
-                BasicLockGuard lock(changed_mutex);
+                std::lock_guard<std::mutex> lock(changed_mutex);
                 if (result == MuxSendResult::Accepted) {
                     TEST_ASSERT(bytes.empty());
                     sent.push_back({id, contents, finish});
@@ -71,7 +75,7 @@ struct ForwardBudgetHarness {
                     TEST_ASSERT(bytes.front().data == pointer && bytes.flatten() == contents);
                     ++refused;
                 }
-                changed.broadcast();
+                changed.notify_all();
             }
             return result;
         };
@@ -196,10 +200,10 @@ struct ForwardBudgetHarness {
                     }
                 }
             });
-            BasicLockGuard lock(changed_mutex);
+            std::unique_lock<std::mutex> lock(changed_mutex);
             ready = sent.size() >= messages && refused >= blocked && awaiting_drain.empty();
             if (!ready)
-                changed.timed_wait_ms(changed_mutex, 10U);
+                changed.wait_for(lock, std::chrono::milliseconds(10U));
         }
         bool connection_closed = false;
         bool hello_complete = false;
@@ -209,7 +213,7 @@ struct ForwardBudgetHarness {
             hello_complete = connection->hello_complete();
             connection_buffered = connection->buffered_for_testing();
         });
-        BasicLockGuard lock(changed_mutex);
+        std::lock_guard<std::mutex> lock(changed_mutex);
         test_assert::DiagnosticContext context;
         context.field("operation", "forward budget admission")
             .field("expected_sent_messages", messages)

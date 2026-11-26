@@ -1,3 +1,4 @@
+#include <mutex>
 #ifndef _WIN32
 
 #include "core/event_loop.h"
@@ -15,7 +16,6 @@
 #include <poll.h>
 
 #include "core/logging.h"
-#include "platform/basic_mutex.h"
 #include "platform/platform.h"
 #include "platform/posix_eintr.h"
 #include "platform/posix_fd.h"
@@ -59,7 +59,7 @@ struct EventLoop::Impl {
     std::atomic<std::size_t> watched{0U};
     std::deque<std::function<void()>> posted;
     std::shared_ptr<EventLoopTimerQueue> timers{new EventLoopTimerQueue()};
-    BasicMutex mutex;
+    std::mutex mutex;
     int wake_read;
     int wake_write;
     enum class State { Open, StopRequested, Closed };
@@ -97,7 +97,7 @@ struct EventLoop::Impl {
     }
 
     void finish_wait(bool wake_ready) {
-        BasicLockGuard lock(mutex);
+        std::lock_guard<std::mutex> lock(mutex);
         wake_armed = false;
         if (!wake_ready)
             return;
@@ -123,7 +123,7 @@ struct EventLoop::Impl {
         int error, deferred;
         bool stop;
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             operation = wake_failure;
             error = wake_failure_error;
             deferred = deferred_wake_error;
@@ -152,7 +152,7 @@ struct EventLoop::Impl {
     }
 
     void finish_run() {
-        BasicLockGuard lock(mutex);
+        std::lock_guard<std::mutex> lock(mutex);
         if (state == State::Open)
             state = State::StopRequested;
         wake_armed = false;
@@ -167,7 +167,7 @@ struct EventLoop::Impl {
         std::map<SOCKET, Entry> detached_fds;
         std::deque<std::function<void()>> detached_posted;
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             state = State::Closed;
             wake_armed = false;
             detached_posted.swap(posted);
@@ -199,7 +199,7 @@ EventLoop::EventLoop(std::size_t capacity) : impl_(new Impl()) {
     impl_->wake_read = fds[0];
     impl_->wake_write = fds[1];
     impl_->timers->set_wake([this]() {
-        BasicLockGuard lock(impl_->mutex);
+        std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->notify_locked();
     });
 }
@@ -235,7 +235,7 @@ bool EventLoop::add(
         return false;
     }
     {
-        BasicLockGuard lock(impl_->mutex);
+        std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->state == Impl::State::Closed)
             return false;
     }
@@ -279,7 +279,7 @@ void EventLoop::remove(SOCKET fd) {
 }
 
 void EventLoop::post(const std::function<void()>& fn) {
-    BasicLockGuard lock(impl_->mutex);
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->state == Impl::State::Closed)
         return;
     impl_->posted.push_back(fn);
@@ -291,7 +291,7 @@ EventLoop::Timer EventLoop::add_timer(std::uint64_t deadline_ms, std::function<v
 }
 
 void EventLoop::stop() {
-    BasicLockGuard lock(impl_->mutex);
+    std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->state != Impl::State::Closed) {
         impl_->state = Impl::State::StopRequested;
         impl_->notify_locked();
@@ -320,7 +320,7 @@ void EventLoop::run() {
         }
 
         {
-            BasicLockGuard lock(impl_->mutex);
+            std::lock_guard<std::mutex> lock(impl_->mutex);
             while (!impl_->posted.empty() && posted.size() < 64U) {
                 posted.push_back(std::move(impl_->posted.front()));
                 impl_->posted.pop_front();
@@ -332,7 +332,7 @@ void EventLoop::run() {
 
         bool have_work;
         {
-            BasicLockGuard lock(impl_->mutex);
+            std::lock_guard<std::mutex> lock(impl_->mutex);
             if (impl_->state != Impl::State::Open)
                 return;
             have_work = !impl_->posted.empty();

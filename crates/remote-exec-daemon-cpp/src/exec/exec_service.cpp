@@ -1,4 +1,5 @@
 #include "exec/exec_service.h"
+#include <mutex>
 
 #include "core/utf8_text.h"
 #include "exec_session_internal.h"
@@ -249,7 +250,7 @@ bool ExecService::supports_pty() const {
     return process_session_supports_pty();
 }
 std::shared_ptr<ExecSession> ExecService::find_session(const std::string& id) const {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     const auto it = sessions_.find(id);
     return it == sessions_.end() ? std::shared_ptr<ExecSession>() : it->second;
 }
@@ -303,7 +304,7 @@ bool ExecService::adopt_session(
     const auto session = find_session(id);
     if (!session)
         return false;
-    BasicLockGuard lock(session->handoff_mutex);
+    std::lock_guard<std::mutex> lock(session->handoff_mutex);
     if (session->owner != owner || session->output->discarded() || !session->creation
         || session->creation->cancelled.load() || (owner && owner->expired.load()))
         return false;
@@ -386,7 +387,7 @@ void ExecService::admit_starts() {
         }
         std::vector<std::shared_ptr<ExecSession>> sessions;
         {
-            BasicLockGuard lock(mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
             for (const auto& entry : sessions_)
                 sessions.push_back(entry.second);
         }
@@ -527,7 +528,7 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
                 session->owner = work->owner;
                 session->creation = work->interest;
                 {
-                    BasicLockGuard lock(mutex_);
+                    std::lock_guard<std::mutex> lock(mutex_);
                     sessions_[session->id] = session;
                 }
                 launch->session.reset(); // The service now owns physical cleanup.
@@ -1007,7 +1008,7 @@ void ExecService::stop_session(
         return;
     }
     {
-        BasicLockGuard lock(session->handoff_mutex);
+        std::lock_guard<std::mutex> lock(session->handoff_mutex);
         if (session->creation)
             session->creation->cancelled.store(true);
     }
@@ -1370,7 +1371,7 @@ void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session)
                         + " cleanup recovered; suppressed=" + std::to_string(recovery.suppressed)
                 );
             {
-                BasicLockGuard lock(mutex_);
+                std::lock_guard<std::mutex> lock(mutex_);
                 sessions_.erase(session->id);
             }
             const auto callbacks = work->done;
@@ -1390,7 +1391,7 @@ void ExecService::evict_owner_async(const ExecOwner& owner, const std::function<
                 work->interest->cancelled.store(true);
         std::vector<std::shared_ptr<ExecSession>> sessions;
         {
-            BasicLockGuard lock(mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
             for (const auto& entry : sessions_)
                 if (entry.second->owner == owner)
                     sessions.push_back(entry.second);
@@ -1408,7 +1409,7 @@ void ExecService::check_owner_evictions() {
             if (work->owner == it->first)
                 alive = true;
         {
-            BasicLockGuard lock(mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
             for (const auto& entry : sessions_)
                 if (entry.second->owner == it->first)
                     alive = true;
@@ -1428,7 +1429,7 @@ void ExecService::cancel_all() {
         return;
     std::vector<std::shared_ptr<ExecSession>> sessions;
     {
-        BasicLockGuard lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         for (const auto& entry : sessions_)
             sessions.push_back(entry.second);
         sessions_.clear();

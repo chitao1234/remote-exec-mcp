@@ -492,7 +492,7 @@ std::shared_ptr<Stream> make_tls_server_stream(
         }
         throw std::runtime_error(openssl_compat::error_string("creating TLS server stream"));
     }
-    return std::shared_ptr<Stream>(new OpenSslStream(std::move(socket), ssl, context, true));
+    return std::make_shared<OpenSslStream>(std::move(socket), ssl, context, true);
 }
 
 std::shared_ptr<Stream> make_tls_client_stream(
@@ -513,14 +513,14 @@ std::shared_ptr<Stream> make_tls_client_stream(
         }
         throw std::runtime_error(openssl_compat::error_string("creating TLS client stream"));
     }
-    return std::shared_ptr<Stream>(new OpenSslStream(
+    return std::make_shared<OpenSslStream>(
         std::move(socket),
         ssl,
         context,
         false,
         std::move(expected_ip),
         std::move(deferred_host)
-    ));
+    );
 }
 
 #endif

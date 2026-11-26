@@ -1,12 +1,13 @@
 #pragma once
 
+#include <mutex>
+
 #include <cstdint>
 #include <memory>
 #include <string>
 
 #include "core/config.h"
 #include "exec/exec_replay_log.h"
-#include "platform/basic_mutex.h"
 
 // Full daemon identities select disjoint directories using 8.3 components.
 // One short directory owns a process run; numbered .bin files belong to the
@@ -29,5 +30,5 @@ private:
     std::string daemon_dir_;
     std::string run_dir_;
     std::uint64_t next_file_;
-    BasicMutex mutex_;
+    std::mutex mutex_;
 };

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -71,7 +73,7 @@ private:
     EventLoop* loop_;
     std::uint64_t detached_retention_ms_;
     std::weak_ptr<MuxForwardRegistry> self_;
-    BasicMutex mutex_;
+    std::mutex mutex_;
     std::map<Key, std::shared_ptr<MuxForwardRole>> entries_;
     EventLoop::Timer sweep_timer_;
     bool stopping_;

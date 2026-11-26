@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include "core/id_tlv_store.h"
 #include "core/owned_bytes.h"
 #include "core/reconnect_diagnostics.h"
@@ -14,7 +16,6 @@
 #include <string>
 #include <vector>
 
-#include "platform/basic_mutex.h"
 #include "platform/scoped_file.h"
 
 struct TranscriptGap {
@@ -246,7 +247,7 @@ private:
         std::vector<TranscriptGap> gaps;
         std::uint16_t schema_minor;
         remote_exec::id_tlv::store::Record persistent_fields;
-        BasicMutex mutex;
+        std::mutex mutex;
         ScopedFile output;
         std::string io_error;
         std::atomic<bool> retired;
@@ -342,7 +343,7 @@ private:
 
     // Declared first so the lifetime lock outlives all open payload files.
     std::unique_ptr<StateLock> root_lock_;
-    mutable BasicMutex mutex_;
+    mutable std::mutex mutex_;
     ReconnectDiagnostics maintenance_diagnostics_;
     Config config_;
     // Catalog lock never nests with Entry::mutex; cached statistics are only

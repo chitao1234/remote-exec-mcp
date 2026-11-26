@@ -1,5 +1,8 @@
 #pragma once
 
+#include <condition_variable>
+#include <mutex>
+
 #ifdef _WIN32
 
 #include <atomic>
@@ -23,8 +26,8 @@ struct Output {
     }
     const Scenario scenario;
     std::string tail;
-    BasicMutex mutex;
-    BasicCondVar changed;
+    std::mutex mutex;
+    std::condition_variable changed;
     enum class Phase { WaitingForFlush, Draining, Cancelled };
     Phase phase = Phase::WaitingForFlush;
     std::size_t offset = 0U;
@@ -52,9 +55,9 @@ public:
         if (output_->scenario == Scenario::FlushFailure)
             throw std::runtime_error("injected final console scrape failure");
         if (output_->scenario == Scenario::InheritedPipe) {
-            BasicLockGuard lock(output_->mutex);
+            std::lock_guard<std::mutex> lock(output_->mutex);
             output_->phase = Output::Phase::Cancelled;
-            output_->changed.broadcast();
+            output_->changed.notify_all();
             return;
         }
         if (output_->scenario == Scenario::AgentWaitFailure) {
@@ -65,17 +68,17 @@ public:
             output_->cleanup_wait_returned.store(true);
         }
         {
-            BasicLockGuard lock(output_->mutex);
+            std::lock_guard<std::mutex> lock(output_->mutex);
             output_->phase = Output::Phase::Draining;
-            output_->changed.broadcast();
+            output_->changed.notify_all();
         }
     }
     std::string read_output(bool, bool* eof, std::string*) override {
         *eof = false;
-        BasicLockGuard lock(output_->mutex);
+        std::unique_lock<std::mutex> lock(output_->mutex);
         platform::MonotonicDeadline deadline(3000U);
         while (output_->phase == Output::Phase::WaitingForFlush && !deadline.expired())
-            output_->changed.timed_wait_ms(output_->mutex, deadline.remaining_ms());
+            output_->changed.wait_for(lock, std::chrono::milliseconds(deadline.remaining_ms()));
         if (output_->phase == Output::Phase::WaitingForFlush)
             throw std::runtime_error("test final flush did not wake its output reader");
         if (output_->phase == Output::Phase::Cancelled) {
@@ -96,9 +99,9 @@ public:
     }
     void cancel_output() override {
         ++output_->cancelled;
-        BasicLockGuard lock(output_->mutex);
+        std::lock_guard<std::mutex> lock(output_->mutex);
         output_->phase = Output::Phase::Cancelled;
-        output_->changed.broadcast();
+        output_->changed.notify_all();
     }
     void close_io() override {}
     void terminate() override { cancel_output(); }

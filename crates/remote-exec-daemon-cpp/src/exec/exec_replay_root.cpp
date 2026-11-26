@@ -1,4 +1,5 @@
 #include "exec/exec_replay_root.h"
+#include <mutex>
 
 #include <cerrno>
 #include <cstdio>
@@ -61,7 +62,7 @@ std::shared_ptr<ExecReplayLog> ExecReplayRoot::open() {
     ExecReplayLog::validate_window(config_.window_bytes);
     if (config_.storage == ExecReplayStorage::Memory)
         return std::make_shared<ExecReplayLog>(config_.window_bytes);
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     prepare();
     while (next_file_ <= std::numeric_limits<std::uint32_t>::max()) {
         const auto path = path_utils::join_path(

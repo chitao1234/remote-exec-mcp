@@ -60,5 +60,5 @@ private:
 } // namespace
 
 std::shared_ptr<Stream> make_socket_stream(UniqueSocket socket) {
-    return std::shared_ptr<Stream>(new SocketStream(std::move(socket)));
+    return std::make_shared<SocketStream>(std::move(socket));
 }

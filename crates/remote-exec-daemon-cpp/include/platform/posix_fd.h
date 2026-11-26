@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #ifndef _WIN32
 
 #include <cerrno>
@@ -15,7 +17,6 @@
 #include <termios.h>
 #include <unistd.h>
 
-#include "platform/basic_mutex.h"
 #include "platform/posix_eintr.h"
 #include "remote_exec_cpp_config.h"
 
@@ -224,8 +225,8 @@ inline bool pty_slave_path(int master_fd, std::string* slave_path) {
 #endif
 
 #if REMOTE_EXEC_CPP_HAVE_PTSNAME
-    static BasicMutex ptsname_mutex;
-    BasicLockGuard ptsname_lock(ptsname_mutex);
+    static std::mutex ptsname_mutex;
+    std::lock_guard<std::mutex> ptsname_lock(ptsname_mutex);
     char* slave_name = ptsname(master_fd);
     if (slave_name == nullptr) {
         return false;

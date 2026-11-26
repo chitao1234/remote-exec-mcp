@@ -1,4 +1,5 @@
 #include "tls/openssl_compat.h"
+#include <mutex>
 
 #include <sstream>
 #include <stdexcept>
@@ -10,8 +11,6 @@
 #include <openssl/obj_mac.h>
 #include <openssl/opensslv.h>
 #include <openssl/x509_vfy.h>
-
-#include "platform/basic_mutex.h"
 
 #if defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2050000fL
 #error LibreSSL 2.5.0 or newer is required
@@ -36,11 +35,11 @@
 
 namespace {
 
-BasicMutex initialization_mutex;
+std::mutex initialization_mutex;
 bool initialized = false;
 
 #ifdef REMOTE_EXEC_CPP_LEGACY_TLS_LOCKS
-BasicMutex* legacy_locks = nullptr;
+std::mutex* legacy_locks = nullptr;
 int legacy_lock_count = 0;
 
 void legacy_locking_callback(int mode, int index, const char*, int) {
@@ -56,7 +55,7 @@ void legacy_locking_callback(int mode, int index, const char*, int) {
 
 void initialize_legacy_locks() {
     legacy_lock_count = CRYPTO_num_locks();
-    legacy_locks = new BasicMutex[static_cast<std::size_t>(legacy_lock_count)];
+    legacy_locks = new std::mutex[static_cast<std::size_t>(legacy_lock_count)];
     CRYPTO_set_locking_callback(legacy_locking_callback);
 }
 #endif
@@ -68,7 +67,7 @@ namespace openssl_compat {
 
 void initialize() {
 #ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
-    BasicLockGuard lock(initialization_mutex);
+    std::lock_guard<std::mutex> lock(initialization_mutex);
     if (initialized) {
         return;
     }

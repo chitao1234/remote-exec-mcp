@@ -1,4 +1,5 @@
 #include "transfer/transfer_stream.h"
+#include <mutex>
 
 #include <algorithm>
 #include <cerrno>
@@ -10,7 +11,6 @@
 #include <utility>
 
 #include "core/stdio_retry.h"
-#include "platform/basic_mutex.h"
 #include "platform/path_utils.h"
 #include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
@@ -25,12 +25,12 @@ namespace transfer_stream {
 
 #ifdef REMOTE_EXEC_CPP_TESTING
 namespace {
-BasicMutex lifecycle_mutex;
+std::mutex lifecycle_mutex;
 std::function<void(bool)> lifecycle_observer;
 void observed_release(bool importing) {
     std::function<void(bool)> observer;
     {
-        BasicLockGuard lock(lifecycle_mutex);
+        std::lock_guard<std::mutex> lock(lifecycle_mutex);
         observer = lifecycle_observer;
     }
     if (observer)
@@ -38,7 +38,7 @@ void observed_release(bool importing) {
 }
 } // namespace
 void set_lifecycle_observer_for_testing(const std::function<void(bool)>& observer) {
-    BasicLockGuard lock(lifecycle_mutex);
+    std::lock_guard<std::mutex> lock(lifecycle_mutex);
     lifecycle_observer = observer;
 }
 #endif

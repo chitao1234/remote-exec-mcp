@@ -1,11 +1,12 @@
 #include "mux/mux_ownership.h"
+#include <mutex>
 
 MuxOwnership::MuxOwnership(unsigned long max_forward_streams_per_broker)
     : max_forward_streams_per_broker_(max_forward_streams_per_broker) {
 }
 
 bool MuxOwnership::reserve_forward(const std::string& broker_id, std::string* error) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     unsigned long& count = forward_counts_[broker_id];
     if (count >= max_forward_streams_per_broker_) {
         *error = "broker forward stream quota is exhausted";
@@ -16,7 +17,7 @@ bool MuxOwnership::reserve_forward(const std::string& broker_id, std::string* er
 }
 
 void MuxOwnership::release_forward(const std::string& broker_id) {
-    BasicLockGuard lock(mutex_);
+    std::lock_guard<std::mutex> lock(mutex_);
     const std::map<std::string, unsigned long>::iterator count = forward_counts_.find(broker_id);
     if (count == forward_counts_.end()) {
         return;

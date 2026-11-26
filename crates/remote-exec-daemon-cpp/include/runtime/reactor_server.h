@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -14,7 +16,6 @@
 #include "core/reconnect_diagnostics.h"
 #include "core/stream.h"
 #include "exec/transcript_store.h"
-#include "platform/basic_mutex.h"
 #include "platform/socket.h"
 #include "runtime/app_state.h"
 
@@ -90,7 +91,7 @@ private:
     std::unique_ptr<MuxRpc> mux_rpc_;
     std::unique_ptr<MuxService> mux_;
     UniqueSocket listener_;
-    BasicMutex connections_mutex_;
+    std::mutex connections_mutex_;
     std::vector<std::size_t> shard_connections_;
     std::size_t next_shard_;
     std::uint64_t next_connection_id_;

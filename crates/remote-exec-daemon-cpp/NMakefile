@@ -359,7 +359,7 @@ TEXT_ENCODING_ACTIVE_SRCS=
 
 MSVC_DAEMON_SRCS=$(WINDOWS_DAEMON_SRCS) $(MSVC_WINPTY_LIB_SRCS)
 MSVC_APPLY_PATCH_SRCS=$(WINDOWS_APPLY_PATCH_CLI_SRCS)
-MSVC_BASIC_MUTEX_TEST_SRCS=$(WINDOWS_BASIC_MUTEX_TEST_SRCS)
+MSVC_PLATFORM_CLOCK_TEST_SRCS=$(WINDOWS_PLATFORM_CLOCK_TEST_SRCS)
 MSVC_CONSOLE_OUTPUT_TEST_SRCS=$(WINDOWS_CONSOLE_OUTPUT_TEST_SRCS)
 MSVC_PATCH_TEST_SRCS=$(WINDOWS_PATCH_TEST_SRCS)
 MSVC_CONFIG_TEST_SRCS=$(WINDOWS_CONFIG_TEST_SRCS)
@@ -428,7 +428,7 @@ MSVC_BUILD_SELECTED_PREFIX=$(CXX) $(MSVC_CXXFLAGS) $(MSVC_SELECTED_CPPFLAGS) /Fd
 MSVC_BUILD_SELECTED_TEST_PREFIX=$(CXX) $(MSVC_CXXFLAGS) $(MSVC_SELECTED_TEST_CPPFLAGS) /Fd$(MSVC_SELECTED_TEST_OBJ_DIR)\vc.pdb /Fo$(MSVC_SELECTED_TEST_OBJ_DIR)\ /Fe"$@"
 MSVC_BUILD_SELECTED_WINPTY_AGENT_PREFIX=$(CXX) $(MSVC_CXXFLAGS) $(MSVC_SELECTED_WINPTY_AGENT_CPPFLAGS) /Fd$(MSVC_SELECTED_WINPTY_OBJ_DIR)\vc.pdb /Fo$(MSVC_SELECTED_WINPTY_OBJ_DIR)\ /Fe"$(MSVC_SELECTED_WINPTY_AGENT)"
 
-MSVC_BASIC_MUTEX_TEST=$(MSVC_SELECTED_BIN_DIR)\$(HOST_BASIC_MUTEX_BIN).exe
+MSVC_PLATFORM_CLOCK_TEST=$(MSVC_SELECTED_BIN_DIR)\$(HOST_PLATFORM_CLOCK_BIN).exe
 MSVC_CONSOLE_OUTPUT_TEST=$(MSVC_SELECTED_BIN_DIR)\$(HOST_CONSOLE_OUTPUT_BIN).exe
 MSVC_PATCH_TEST=$(MSVC_SELECTED_BIN_DIR)\$(HOST_PATCH_BIN).exe
 MSVC_CONFIG_TEST=$(MSVC_SELECTED_BIN_DIR)\$(HOST_CONFIG_BIN).exe
@@ -445,7 +445,7 @@ MSVC_MUX_CONNECTION_TEST=$(MSVC_SELECTED_BIN_DIR)\$(HOST_MUX_CONNECTION_BIN).exe
 MSVC_EXEC_HOLD_SRC=$(DAEMON_CPP_DIR)\tests\test_exec_hold.cpp
 MSVC_EXEC_HOLD=$(MSVC_SELECTED_BIN_DIR)\$(HOST_EXEC_HOLD_BIN).exe
 MSVC_TEST_BINS= \
-    $(MSVC_BASIC_MUTEX_TEST) \
+    $(MSVC_PLATFORM_CLOCK_TEST) \
     $(MSVC_CONSOLE_OUTPUT_TEST) \
     $(MSVC_PATCH_TEST) \
     $(MSVC_CONFIG_TEST) \
@@ -476,7 +476,7 @@ MSVC_BUILD_CONFIG_SCRIPT=$(DAEMON_CPP_DIR)\scripts\check_build_config.ps1
 MSVC_DIRECTORY_CONFIG=$(BUILD_DIR)\build.config
 
 MSVC_TEST_PHONY_TARGETS= \
-    test-msvc-basic-mutex \
+    test-msvc-platform-clock \
     test-msvc-console-output \
     test-msvc-patch \
     test-msvc-config \
@@ -528,7 +528,7 @@ test-bundle-msvc: all-msvc $(MSVC_SELECTED_WINPTY_AGENT) $(MSVC_TEST_BINS) $(MSV
 	@copy /Y "$(MSVC_SELECTED_TARGET)" "$(MSVC_TEST_BUNDLE_DIR)\remote-exec-daemon-cpp.exe" >nul
 	@copy /Y "$(MSVC_SELECTED_APPLY_PATCH_TARGET)" "$(MSVC_TEST_BUNDLE_DIR)\apply_patch.exe" >nul
 	@copy /Y "$(MSVC_SELECTED_WINPTY_AGENT)" "$(MSVC_TEST_BUNDLE_DIR)\winpty-agent.exe" >nul
-	@copy /Y "$(MSVC_BASIC_MUTEX_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_basic_mutex.exe" >nul
+	@copy /Y "$(MSVC_PLATFORM_CLOCK_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_platform_clock.exe" >nul
 	@copy /Y "$(MSVC_CONSOLE_OUTPUT_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_console_output.exe" >nul
 	@copy /Y "$(MSVC_PATCH_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_patch.exe" >nul
 	@copy /Y "$(MSVC_CONFIG_TEST)" "$(MSVC_TEST_BUNDLE_DIR)\test_config.exe" >nul
@@ -547,7 +547,7 @@ test-bundle-msvc: all-msvc $(MSVC_SELECTED_WINPTY_AGENT) $(MSVC_TEST_BINS) $(MSV
 	@xcopy /E /I /Y "$(DAEMON_CPP_DIR)\tests\fixtures" "$(MSVC_TEST_BUNDLE_DIR)\tests\fixtures" >nul
 	@xcopy /E /I /Y "$(DAEMON_CPP_DIR)\..\..\tests\contracts" "$(MSVC_TEST_BUNDLE_DIR)\tests\contracts" >nul
 	@xcopy /E /I /Y "$(DAEMON_CPP_DIR)\..\remote-exec-proto\tests\fixtures" "$(MSVC_TEST_BUNDLE_DIR)\tests\wire-fixtures" >nul
-	@echo basic-mutex test_basic_mutex.exe>"$(MSVC_TEST_BUNDLE_MANIFEST)"
+	@echo platform-clock test_platform_clock.exe>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo console-output test_console_output.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo patch test_patch.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
 	@echo config test_config.exe>>"$(MSVC_TEST_BUNDLE_MANIFEST)"
@@ -565,7 +565,7 @@ test-bundle-msvc: all-msvc $(MSVC_SELECTED_WINPTY_AGENT) $(MSVC_TEST_BINS) $(MSV
 
 test-msvc: $(MSVC_TEST_PHONY_TARGETS)
 
-test-msvc-basic-mutex: $(MSVC_BASIC_MUTEX_TEST)
+test-msvc-platform-clock: $(MSVC_PLATFORM_CLOCK_TEST)
 	$(MSVC_RUN_TEST)
 
 test-msvc-console-output: $(MSVC_CONSOLE_OUTPUT_TEST)
@@ -655,8 +655,8 @@ test-msvc-xp-x64:
 check-msvc-xp-x64:
 	@$(MSVC_REENTER_XP_X64) check-msvc
 
-test-msvc-native-basic-mutex:
-	@$(MSVC_REENTER_NATIVE) test-msvc-basic-mutex
+test-msvc-native-platform-clock:
+	@$(MSVC_REENTER_NATIVE) test-msvc-platform-clock
 
 test-msvc-native-console-output:
 	@$(MSVC_REENTER_NATIVE) test-msvc-console-output
@@ -697,8 +697,8 @@ test-msvc-native-wire-codecs:
 test-msvc-native-id-tlv-extensions:
 	@$(MSVC_REENTER_NATIVE) test-msvc-id-tlv-extensions
 
-test-msvc-xp-basic-mutex:
-	@$(MSVC_REENTER_XP) test-msvc-basic-mutex
+test-msvc-xp-platform-clock:
+	@$(MSVC_REENTER_XP) test-msvc-platform-clock
 
 test-msvc-xp-console-output:
 	@$(MSVC_REENTER_XP) test-msvc-console-output
@@ -782,10 +782,10 @@ $(MSVC_BUNDLE_RUNNER): $(MSVC_TEST_BUNDLE_RUNNER_SRC)
 	@$(MSVC_ENSURE_SELECTED_TEST_OBJ_DIR)
 	$(CXX) $(MSVC_CXXFLAGS) $(MSVC_SELECTED_TEST_CPPFLAGS) /Fd$(MSVC_SELECTED_TEST_OBJ_DIR)\vc-test-bundle-runner.pdb /Fo$(MSVC_SELECTED_TEST_OBJ_DIR)\test_bundle_runner.obj /Fe"$@" "$(MSVC_TEST_BUNDLE_RUNNER_SRC)" $(MSVC_SELECTED_LDFLAGS)
 
-$(MSVC_BASIC_MUTEX_TEST): $(MSVC_BASIC_MUTEX_TEST_SRCS)
+$(MSVC_PLATFORM_CLOCK_TEST): $(MSVC_PLATFORM_CLOCK_TEST_SRCS)
 	@$(MSVC_ENSURE_SELECTED_BIN_DIR)
 	@$(MSVC_ENSURE_SELECTED_TEST_OBJ_DIR)
-	$(MSVC_BUILD_SELECTED_TEST_PREFIX) $(MSVC_BASIC_MUTEX_TEST_SRCS) $(MSVC_SELECTED_LDLIBS) $(MSVC_SELECTED_LDFLAGS)
+	$(MSVC_BUILD_SELECTED_TEST_PREFIX) $(MSVC_PLATFORM_CLOCK_TEST_SRCS) $(MSVC_SELECTED_LDLIBS) $(MSVC_SELECTED_LDFLAGS)
 
 $(MSVC_CONSOLE_OUTPUT_TEST): $(MSVC_CONSOLE_OUTPUT_TEST_SRCS)
 	@$(MSVC_ENSURE_SELECTED_BIN_DIR)
@@ -879,7 +879,7 @@ clean:
     test-msvc \
     $(MSVC_TEST_PHONY_TARGETS) \
     test-msvc-native \
-    test-msvc-native-basic-mutex \
+    test-msvc-native-platform-clock \
     test-msvc-native-console-output \
     test-msvc-native-patch \
     test-msvc-native-config \
@@ -895,7 +895,7 @@ clean:
     test-msvc-native-id-tlv-extensions \
     test-msvc-xp \
     test-msvc-xp-x64 \
-    test-msvc-xp-basic-mutex \
+    test-msvc-xp-platform-clock \
     test-msvc-xp-console-output \
     test-msvc-xp-patch \
     test-msvc-xp-config \

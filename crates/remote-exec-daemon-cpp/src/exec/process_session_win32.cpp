@@ -1,3 +1,5 @@
+#include <condition_variable>
+#include <mutex>
 #ifdef _WIN32
 
 #include <algorithm>
@@ -28,7 +30,6 @@
 #include "exec/process_session.h"
 #include "exec/utf8_stream_decode.h"
 #include "exec/winpty_output_filter.h"
-#include "platform/basic_mutex.h"
 #include "platform/deadline.h"
 #include "platform/platform.h"
 #include "platform/win32_dynamic.h"
@@ -446,8 +447,8 @@ void make_handle_non_inheritable(UniqueHandle* handle, const char* label) {
     handle->reset(duplicate.release());
 }
 
-BasicMutex& inherited_handle_launch_mutex() {
-    static BasicMutex mutex;
+std::mutex& inherited_handle_launch_mutex() {
+    static std::mutex mutex;
     return mutex;
 }
 
@@ -489,8 +490,8 @@ struct PipeWriteState {
 
     UniqueHandle write_handle;
     std::string chars;
-    BasicMutex mutex;
-    BasicCondVar cond;
+    std::mutex mutex;
+    std::condition_variable cond;
     std::exception_ptr error;
     bool completed;
 };
@@ -503,10 +504,10 @@ void run_pipe_write(const std::shared_ptr<PipeWriteState>& state) {
         error = std::current_exception();
     }
 
-    BasicLockGuard lock(state->mutex);
+    std::lock_guard<std::mutex> lock(state->mutex);
     state->error = error;
     state->completed = true;
-    state->cond.broadcast();
+    state->cond.notify_all();
 }
 
 void write_stdin_to_pipe_with_timeout(
@@ -524,15 +525,16 @@ void write_stdin_to_pipe_with_timeout(
 
     UniqueHandle duplicate =
         duplicate_non_inheritable_handle(stdin_write.get(), "DuplicateHandle(stdin write)");
-    const std::shared_ptr<PipeWriteState> state(new PipeWriteState(std::move(duplicate), chars));
+    const std::shared_ptr<PipeWriteState> state =
+        std::make_shared<PipeWriteState>(std::move(duplicate), chars);
     std::thread writer(run_pipe_write, state);
 
     bool completed = false;
     {
         platform::MonotonicDeadline deadline(timeout_ms);
-        BasicLockGuard lock(state->mutex);
+        std::unique_lock<std::mutex> lock(state->mutex);
         while (!state->completed && !deadline.expired()) {
-            state->cond.timed_wait_ms(state->mutex, deadline.remaining_ms());
+            state->cond.wait_for(lock, std::chrono::milliseconds(deadline.remaining_ms()));
         }
         completed = state->completed;
     }
@@ -613,7 +615,7 @@ public:
     void write_stdin(const std::string& chars) override {
         UniqueHandle input;
         {
-            BasicLockGuard lock(stop_mutex_);
+            std::lock_guard<std::mutex> lock(stop_mutex_);
             if (!stdin_write_.valid())
                 throw ProcessStdinClosedError("stdin is closed");
             input = duplicate_non_inheritable_handle(
@@ -693,7 +695,7 @@ public:
     }
 
     void terminate() override {
-        BasicLockGuard lock(stop_mutex_);
+        std::lock_guard<std::mutex> lock(stop_mutex_);
         stdin_write_.reset();
         if (!process_handle_.valid()
             || WaitForSingleObject(process_handle_.get(), 0U) == WAIT_OBJECT_0)
@@ -727,7 +729,7 @@ public:
 private:
     CancellablePipeReader output_reader_;
     CanonicalTextFilter canonical_filter_;
-    BasicMutex stop_mutex_;
+    std::mutex stop_mutex_;
     UniqueHandle process_handle_;
     DWORD process_id_;
     UniqueHandle stdin_write_;
@@ -999,7 +1001,7 @@ public:
     ~WinptyProcessSession() override { close_io(); }
     void finish_output() override {
         {
-            BasicLockGuard lock(stop_mutex_);
+            std::lock_guard<std::mutex> lock(stop_mutex_);
             if (!winpty_.valid()) {
                 output_reader_.cancel();
                 return;
@@ -1026,7 +1028,7 @@ public:
     void write_stdin(const std::string& chars) override {
         UniqueHandle input;
         {
-            BasicLockGuard lock(stop_mutex_);
+            std::lock_guard<std::mutex> lock(stop_mutex_);
             if (!stdin_write_.valid())
                 throw ProcessStdinClosedError("stdin is closed");
             input = duplicate_non_inheritable_handle(
@@ -1040,7 +1042,7 @@ public:
     }
 
     void resize_pty(unsigned short rows, unsigned short cols) override {
-        BasicLockGuard lock(stop_mutex_);
+        std::lock_guard<std::mutex> lock(stop_mutex_);
         if (rows == 0U || cols == 0U) {
             throw ProcessPtyResizeUnsupportedError("PTY rows and cols must be greater than zero");
         }
@@ -1107,7 +1109,7 @@ public:
     }
 
     void terminate() override {
-        BasicLockGuard lock(stop_mutex_);
+        std::lock_guard<std::mutex> lock(stop_mutex_);
         std::exception_ptr failure;
         if (process_handle_.valid()
             && WaitForSingleObject(process_handle_.get(), 0U) != WAIT_OBJECT_0) {
@@ -1161,7 +1163,7 @@ private:
     std::string flush_due_output() { return output_filter_.flush_due(); }
 
     CancellablePipeReader output_reader_;
-    BasicMutex stop_mutex_;
+    std::mutex stop_mutex_;
     UniqueWinpty winpty_;
     UniqueHandle agent_handle_;
     UniqueHandle process_handle_;
@@ -1240,7 +1242,7 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
 #endif
     }
 
-    BasicLockGuard launch_lock(inherited_handle_launch_mutex());
+    std::lock_guard<std::mutex> launch_lock(inherited_handle_launch_mutex());
     PipePair stdout_pipe = create_output_pipe_pair();
     PipePair stdin_pipe = create_pipe_pair("CreatePipe(stdin)");
     make_handle_non_inheritable(&stdout_pipe.read_end, "DuplicateHandle(stdout)");

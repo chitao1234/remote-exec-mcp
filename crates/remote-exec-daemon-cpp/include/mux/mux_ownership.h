@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <atomic>
 #include <memory>
 
@@ -8,7 +10,6 @@
 #include <string>
 
 #include "core/uuid.h"
-#include "platform/basic_mutex.h"
 
 // The lifetime of one principal's retained resources, shared across reconnects.
 // A connection after expiry receives a different owner object.
@@ -45,7 +46,7 @@ public:
     MuxOwnership& operator=(const MuxOwnership&) = delete;
 
 private:
-    mutable BasicMutex mutex_;
+    mutable std::mutex mutex_;
     unsigned long max_forward_streams_per_broker_;
     std::map<std::string, unsigned long> forward_counts_;
 };

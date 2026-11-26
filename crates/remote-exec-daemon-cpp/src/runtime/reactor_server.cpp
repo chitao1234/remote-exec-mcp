@@ -1,4 +1,5 @@
 #include "runtime/reactor_server.h"
+#include <mutex>
 
 #include <algorithm>
 #include <cstdio>
@@ -742,7 +743,7 @@ std::size_t ReactorServer::shard_count() const {
 }
 
 bool ReactorServer::assign_shard(std::size_t* shard) {
-    BasicLockGuard lock(connections_mutex_);
+    std::lock_guard<std::mutex> lock(connections_mutex_);
     const std::size_t count = loops_.size();
     if (count == 0U) {
         return false;
@@ -833,7 +834,7 @@ void ReactorServer::run() {
         } catch (...) {
             const auto cause = std::current_exception();
             {
-                BasicLockGuard lock(connections_mutex_);
+                std::lock_guard<std::mutex> lock(connections_mutex_);
                 if (!failure)
                     failure = cause;
             }
@@ -872,7 +873,7 @@ void ReactorServer::run() {
         // Thread creation can fail after earlier shards have started.
         const auto cause = std::current_exception();
         {
-            BasicLockGuard lock(connections_mutex_);
+            std::lock_guard<std::mutex> lock(connections_mutex_);
             if (!failure)
                 failure = cause;
         }
@@ -898,7 +899,7 @@ void ReactorServer::request_stop() {
     shutting_down_.store(true);
     // Finalization closes this cross-thread entry point before releasing any
     // loop. Keep the lock through submission, never through owner cleanup.
-    BasicLockGuard lock(connections_mutex_);
+    std::lock_guard<std::mutex> lock(connections_mutex_);
     if (finalized_ || loops_.empty()) {
         return;
     }
@@ -958,7 +959,7 @@ void ReactorServer::schedule_reverse_connect() {
 
 void ReactorServer::start_reverse_connect() {
     reverse_mux_connect_in_progress_ = true;
-    std::shared_ptr<ReverseConn> conn(new ReverseConn(this, next_reverse_id_++));
+    std::shared_ptr<ReverseConn> conn = std::make_shared<ReverseConn>(this, next_reverse_id_++);
     remote_exec::wire::ReverseRegistration registration;
     registration.target = config_.target;
     registration.daemon_instance_id = metadata_.daemon_instance_id;
@@ -982,7 +983,7 @@ void ReactorServer::start_reverse_connect() {
     conn->registration.push_back(static_cast<char>(payload_size & 0xffU));
     conn->registration.append(payload.begin(), payload.end());
     {
-        BasicLockGuard lock(connections_mutex_);
+        std::lock_guard<std::mutex> lock(connections_mutex_);
         for (std::vector<std::weak_ptr<ReverseConn>>::iterator it = reverse_connections_.begin();
              it != reverse_connections_.end();) {
             if (it->expired()) {
@@ -1137,7 +1138,7 @@ void ReactorServer::accept_ready() {
 
         const std::uint64_t id = next_connection_id_++;
         {
-            BasicLockGuard lock(connections_mutex_);
+            std::lock_guard<std::mutex> lock(connections_mutex_);
             ++shard_connections_[shard];
         }
         std::shared_ptr<Stream> connection_stream = stream;
@@ -1162,7 +1163,7 @@ void ReactorServer::accept_ready() {
 void ReactorServer::on_mux_conn_closed(std::size_t shard) {
     bool resume = false;
     {
-        BasicLockGuard lock(connections_mutex_);
+        std::lock_guard<std::mutex> lock(connections_mutex_);
         if (shard < shard_connections_.size() && shard_connections_[shard] > 0U) {
             --shard_connections_[shard];
         }
@@ -1178,7 +1179,7 @@ void ReactorServer::on_mux_conn_closed(std::size_t shard) {
 
 void ReactorServer::finalize() {
     {
-        BasicLockGuard lock(connections_mutex_);
+        std::lock_guard<std::mutex> lock(connections_mutex_);
         if (finalized_) {
             return;
         }
@@ -1197,7 +1198,7 @@ void ReactorServer::finalize() {
 
     std::vector<std::shared_ptr<ReverseConn>> reverse_connections;
     {
-        BasicLockGuard lock(connections_mutex_);
+        std::lock_guard<std::mutex> lock(connections_mutex_);
         for (std::vector<std::weak_ptr<ReverseConn>>::const_iterator it =
                  reverse_connections_.begin();
              it != reverse_connections_.end();
@@ -1214,7 +1215,7 @@ void ReactorServer::finalize() {
     }
 
     {
-        BasicLockGuard lock(connections_mutex_);
+        std::lock_guard<std::mutex> lock(connections_mutex_);
         for (std::size_t i = 0; i < shard_connections_.size(); ++i) {
             shard_connections_[i] = 0U;
         }

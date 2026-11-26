@@ -1,5 +1,6 @@
 #include "mux/mux_session.h"
 #include "mux/mux_session_io.h"
+#include <mutex>
 
 #include <algorithm>
 #include <cassert>
@@ -41,13 +42,13 @@ struct ExecStartup {
     ~ExecStartup() { abandon(); }
     void created(const std::string& id) {
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             session_id = id;
         }
         cleanup_if_abandoned();
     }
     bool adopt() {
-        BasicLockGuard lock(mutex);
+        std::lock_guard<std::mutex> lock(mutex);
         if (phase != Phase::Pending || session_id.empty() || (owner && owner->expired.load()))
             return false;
         if (!service->adopt_session(session_id, owner, lease))
@@ -57,7 +58,7 @@ struct ExecStartup {
     }
     void abandon() {
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             if (phase == Phase::Adopted)
                 return;
             phase = Phase::Abandoned;
@@ -67,14 +68,14 @@ struct ExecStartup {
     void cleanup_if_abandoned() {
         std::string id;
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             if (phase != Phase::Abandoned || session_id.empty())
                 return;
             id.swap(session_id);
         }
         service->abandon_async(id, []() {});
     }
-    BasicMutex mutex;
+    std::mutex mutex;
     ExecService* service;
     ExecOwner owner;
     std::shared_ptr<MuxConnectionLease> lease;
@@ -136,17 +137,17 @@ struct RpcResponseRead {
 struct RpcRequestBody {
     explicit RpcRequestBody(OwnedBytes value) : bytes(std::move(value)) {}
     OwnedBytes take() {
-        BasicLockGuard lock(mutex);
+        std::lock_guard<std::mutex> lock(mutex);
         return std::move(bytes);
     }
     void cancel() {
         OwnedBytes discarded;
         {
-            BasicLockGuard lock(mutex);
+            std::lock_guard<std::mutex> lock(mutex);
             discarded = std::move(bytes);
         }
     }
-    BasicMutex mutex;
+    std::mutex mutex;
     OwnedBytes bytes;
 };
 
@@ -1270,7 +1271,7 @@ void MuxSession::dispatch_exec_attach(
         return;
     }
 
-    std::shared_ptr<ExecAttachState> state(new ExecAttachState());
+    std::shared_ptr<ExecAttachState> state = std::make_shared<ExecAttachState>();
     state->stream_id = stream_id;
     state->daemon_session_id = attach.daemon_session_id;
     state->output = output;
@@ -1846,7 +1847,7 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
                 );
                 return;
             }
-            std::shared_ptr<ExecAttachState> state(new ExecAttachState());
+            std::shared_ptr<ExecAttachState> state = std::make_shared<ExecAttachState>();
             state->stream_id = stream_id;
             state->daemon_session_id = held.response.daemon_session_id;
             state->output = output;

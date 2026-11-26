@@ -1,5 +1,7 @@
 #pragma once
 
+#include <mutex>
+
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -14,7 +16,6 @@
 #include "exec/exec_types.h"
 #include "generated/contract.h"
 #include "generated/wire_types.h"
-#include "platform/basic_mutex.h"
 #include "runtime/route_context.h"
 
 class BlockingPool;
@@ -220,7 +221,7 @@ private:
     BlockingPool* pool_;
     ExecReplayRoot replay_root_;
 
-    mutable BasicMutex mutex_;
+    mutable std::mutex mutex_;
     std::map<std::string, std::shared_ptr<ExecSession>> sessions_;
     std::vector<std::shared_ptr<ExecStartWork>> starts_;
     unsigned long owner_capacity_;
