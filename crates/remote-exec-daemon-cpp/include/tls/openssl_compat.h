@@ -19,7 +19,7 @@ void initialize();
 const SSL_METHOD* server_method();
 const SSL_METHOD* client_method();
 bool set_minimum_tls12(SSL_CTX* context);
-bool configure_server_ecdh(SSL_CTX* context);
+bool configure_server_groups(SSL_CTX* context);
 // LibreSSL before 2.7 passes the DNS name back for checking after chain validation.
 bool set_expected_host(SSL* ssl, const std::string& host, std::string& deferred_host);
 X509* peer_certificate(SSL* ssl);
