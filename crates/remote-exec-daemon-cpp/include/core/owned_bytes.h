@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <string>
 #include <utility>
 #include <vector>
@@ -21,47 +22,75 @@ struct ByteView {
 // An owned, immutable byte sequence. A single consumer moves it; slicing is an
 // explicit sharing operation. Headers and payloads can stay separate in memory.
 class OwnedBytes {
+private:
+    struct Part {
+        Part() : owner(), data(nullptr), size(0U), retained(0U) {}
+        Part(
+            std::shared_ptr<const void> owner_value,
+            const std::uint8_t* data_value,
+            std::size_t size_value,
+            std::size_t retained_value
+        )
+            : owner(std::move(owner_value)), data(data_value), size(size_value),
+              retained(retained_value) {}
+
+        std::shared_ptr<const void> owner;
+        const std::uint8_t* data;
+        std::size_t size;
+        std::size_t retained;
+    };
+
+    struct MultiParts {
+        MultiParts() : parts(), total_size(0U) {}
+        MultiParts(MultiParts&& other) noexcept
+            : parts(std::move(other.parts)), total_size(other.total_size) {
+            other.total_size = 0U;
+        }
+
+        std::vector<Part> parts;
+        std::size_t total_size;
+    };
+
+    union Storage {
+        Storage() {}
+        ~Storage() {}
+        Part single;
+        MultiParts multiple;
+    };
+
 public:
-    OwnedBytes() = default;
-    explicit OwnedBytes(std::vector<std::uint8_t>&& bytes) {
+    OwnedBytes() : storage_(), multiple_(false), keep_alive_() { new (&storage_.single) Part(); }
+    explicit OwnedBytes(std::vector<std::uint8_t>&& bytes) : OwnedBytes() {
         if (bytes.empty())
             return;
         const auto storage = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
-        parts_.push_back(Part{storage, storage->data(), storage->size(), storage->capacity()});
-        size_ = storage->size();
+        storage_.single = Part(storage, storage->data(), storage->size(), storage->capacity());
     }
-    explicit OwnedBytes(std::string&& bytes) {
+    explicit OwnedBytes(std::string&& bytes) : OwnedBytes() {
         if (bytes.empty())
             return;
         const auto storage = std::make_shared<const std::string>(std::move(bytes));
-        parts_.push_back(
-            Part{
-                storage,
-                reinterpret_cast<const std::uint8_t*>(storage->data()),
-                storage->size(),
-                storage->capacity()
-            }
+        storage_.single = Part(
+            storage,
+            reinterpret_cast<const std::uint8_t*>(storage->data()),
+            storage->size(),
+            storage->capacity()
         );
-        size_ = storage->size();
     }
-    OwnedBytes(OwnedBytes&& other) noexcept
-        : parts_(std::move(other.parts_)), size_(other.size_),
-          keep_alive_(std::move(other.keep_alive_)) {
-        other.parts_.clear();
-        other.size_ = 0U;
-    }
+    OwnedBytes(OwnedBytes&& other) noexcept : OwnedBytes() { move_from(std::move(other)); }
     OwnedBytes& operator=(OwnedBytes&& other) noexcept {
         if (this != &other) {
-            parts_ = std::move(other.parts_);
-            size_ = other.size_;
-            keep_alive_ = std::move(other.keep_alive_);
-            other.parts_.clear();
-            other.size_ = 0U;
+            destroy_storage();
+            multiple_ = false;
+            new (&storage_.single) Part();
+            keep_alive_.reset();
+            move_from(std::move(other));
         }
         return *this;
     }
     OwnedBytes(const OwnedBytes&) = delete;
     OwnedBytes& operator=(const OwnedBytes&) = delete;
+    ~OwnedBytes() { destroy_storage(); }
 
     static OwnedBytes copy(ByteView bytes) {
         return bytes.size
@@ -77,14 +106,17 @@ public:
         buffer.resize(length);
         return OwnedBytes(std::move(buffer));
     }
-    bool empty() const { return size_ == 0U; }
-    std::size_t size() const { return size_; }
+    bool empty() const { return size() == 0U; }
+    std::size_t size() const {
+        return multiple_ ? storage_.multiple.total_size : storage_.single.size;
+    }
     ByteView front() const {
-        return parts_.empty() ? ByteView() : ByteView(parts_.front().data, parts_.front().size);
+        return !part_count() ? ByteView() : ByteView(part_at(0U).data, part_at(0U).size);
     }
     void copy_to(std::uint8_t* destination, std::size_t length) const {
-        assert(length <= size_);
-        for (const auto& part : parts_) {
+        assert(length <= size());
+        for (std::size_t index = 0U; index < part_count(); ++index) {
+            const auto& part = part_at(index);
             const auto take = std::min(length, part.size);
             std::copy(part.data, part.data + take, destination);
             destination += take;
@@ -94,49 +126,50 @@ public:
         }
     }
     template <typename Visitor> void for_each(Visitor visitor) const {
-        for (const auto& part : parts_)
+        for (std::size_t index = 0U; index < part_count(); ++index) {
+            const auto& part = part_at(index);
             visitor(ByteView(part.data, part.size));
+        }
     }
-    bool contiguous() const { return parts_.size() <= 1U; }
+    bool contiguous() const { return part_count() <= 1U; }
     void make_contiguous() {
         if (!contiguous())
             *this = OwnedBytes(flatten());
     }
     std::size_t retained_size() const {
         std::size_t total = 0U;
-        for (std::size_t i = 0; i < parts_.size(); ++i) {
+        for (std::size_t i = 0U; i < part_count(); ++i) {
             bool seen = false;
             for (std::size_t j = 0; j < i; ++j)
-                if (parts_[i].owner == parts_[j].owner)
+                if (part_at(i).owner == part_at(j).owner)
                     seen = true;
             if (!seen)
-                total += parts_[i].retained;
+                total += part_at(i).retained;
         }
         return total;
     }
     // Apply only at ingress queue handoff. Already retained output has a
     // separate release obligation which slicing/consumption must preserve.
     void compact_ingress() {
-        if (!keep_alive_ && sparse_backing(size_, retained_size()))
+        if (!keep_alive_ && sparse_backing(size(), retained_size()))
             *this = OwnedBytes(flatten());
     }
     OwnedBytes slice(std::size_t offset, std::size_t length) const {
-        assert(offset <= size_ && length <= size_ - offset);
+        assert(offset <= size() && length <= size() - offset);
         OwnedBytes result;
         if (!length)
             return result;
         result.keep_alive_ = keep_alive_;
-        for (const auto& part : parts_) {
+        for (std::size_t index = 0U; index < part_count(); ++index) {
+            const auto& part = part_at(index);
             if (offset >= part.size) {
                 offset -= part.size;
                 continue;
             }
             const auto take = std::min(length, part.size - offset);
-            if (take) {
-                result.parts_.push_back(Part{part.owner, part.data + offset, take, part.retained});
-                result.size_ += take;
-                length -= take;
-            }
+            if (take)
+                result.append_part(Part(part.owner, part.data + offset, take, part.retained));
+            length -= take;
             offset = 0U;
             if (!length)
                 break;
@@ -144,25 +177,29 @@ public:
         return result;
     }
     OwnedBytes take_prefix(std::size_t length) {
-        if (length == size_)
+        if (length == size())
             return std::move(*this);
         auto result = slice(0U, length);
         consume(length);
         return result;
     }
     void consume(std::size_t length) {
-        assert(length <= size_);
-        size_ -= length;
-        while (length && !parts_.empty()) {
-            auto& part = parts_.front();
+        assert(length <= size());
+        while (length && part_count()) {
+            auto& part = part_at(0U);
             const auto take = std::min(length, part.size);
             part.data += take;
             part.size -= take;
             length -= take;
-            if (!part.size)
-                parts_.erase(parts_.begin());
+            if (multiple_) {
+                storage_.multiple.total_size -= take;
+                if (!part.size)
+                    storage_.multiple.parts.erase(storage_.multiple.parts.begin());
+            } else if (!part.size) {
+                part = Part();
+            }
         }
-        if (!size_)
+        if (!size())
             keep_alive_.reset();
     }
     void append(OwnedBytes bytes) {
@@ -172,33 +209,33 @@ public:
             (!bytes.keep_alive_ || bytes.keep_alive_ == keep_alive_)
             && "join independent fragments before attaching queue retention"
         );
-        size_ += bytes.size_;
-        if (!parts_.empty() && !bytes.parts_.empty()
-            && parts_.back().owner == bytes.parts_.front().owner
-            && parts_.back().data + parts_.back().size == bytes.parts_.front().data) {
-            parts_.back().size += bytes.parts_.front().size;
-            bytes.parts_.erase(bytes.parts_.begin());
+        if (bytes.multiple_) {
+            for (auto& part : bytes.storage_.multiple.parts)
+                append_part(std::move(part));
+        } else if (bytes.storage_.single.size) {
+            append_part(std::move(bytes.storage_.single));
         }
-        parts_.insert(
-            parts_.end(),
-            std::make_move_iterator(bytes.parts_.begin()),
-            std::make_move_iterator(bytes.parts_.end())
-        );
         bytes.clear();
     }
     void retain(std::shared_ptr<void> value) { keep_alive_ = std::move(value); }
     void clear() {
-        parts_.clear();
-        size_ = 0U;
+        if (multiple_) {
+            storage_.multiple.parts.clear();
+            storage_.multiple.total_size = 0U;
+        } else {
+            storage_.single = Part();
+        }
         keep_alive_.reset();
     }
     // Contiguous codecs can borrow a single segment. A fragmented message is
     // assembled once, by its reader, rather than copied at every layer.
     std::vector<std::uint8_t> flatten() const {
         std::vector<std::uint8_t> result;
-        result.reserve(size_);
-        for (const auto& part : parts_)
+        result.reserve(size());
+        for (std::size_t index = 0U; index < part_count(); ++index) {
+            const auto& part = part_at(index);
             result.insert(result.end(), part.data, part.data + part.size);
+        }
         return result;
     }
 
@@ -207,14 +244,77 @@ private:
         return retained >= 16U * 1024U && length <= retained / 8U;
     }
 
-    struct Part {
-        std::shared_ptr<const void> owner;
-        const std::uint8_t* data;
-        std::size_t size;
-        std::size_t retained;
-    };
-    std::vector<Part> parts_;
-    std::size_t size_ = 0U;
+    std::size_t part_count() const {
+        if (multiple_)
+            return storage_.multiple.parts.size();
+        return storage_.single.size ? 1U : 0U;
+    }
+    const Part& part_at(std::size_t index) const {
+        assert(index < part_count());
+        return multiple_ ? storage_.multiple.parts[index] : storage_.single;
+    }
+    Part& part_at(std::size_t index) {
+        assert(index < part_count());
+        return multiple_ ? storage_.multiple.parts[index] : storage_.single;
+    }
+    void append_part(Part&& part) {
+        if (!part.size)
+            return;
+        if (!multiple_) {
+            if (!storage_.single.size) {
+                storage_.single = std::move(part);
+                return;
+            }
+            if (storage_.single.owner == part.owner
+                && storage_.single.data + storage_.single.size == part.data) {
+                storage_.single.size += part.size;
+                return;
+            }
+
+            const std::size_t combined_size = storage_.single.size + part.size;
+            MultiParts expanded;
+            expanded.parts.reserve(2U);
+            expanded.parts.push_back(std::move(storage_.single));
+            expanded.parts.push_back(std::move(part));
+            expanded.total_size = combined_size;
+            storage_.single.~Part();
+            new (&storage_.multiple) MultiParts(std::move(expanded));
+            multiple_ = true;
+            return;
+        }
+
+        auto& parts = storage_.multiple.parts;
+        if (!parts.empty() && parts.back().owner == part.owner
+            && parts.back().data + parts.back().size == part.data) {
+            parts.back().size += part.size;
+        } else {
+            parts.push_back(std::move(part));
+        }
+        storage_.multiple.total_size += part.size;
+    }
+    void destroy_storage() {
+        if (multiple_)
+            storage_.multiple.~MultiParts();
+        else
+            storage_.single.~Part();
+    }
+    void move_from(OwnedBytes&& other) noexcept {
+        keep_alive_ = std::move(other.keep_alive_);
+        if (other.multiple_) {
+            storage_.single.~Part();
+            new (&storage_.multiple) MultiParts(std::move(other.storage_.multiple));
+            multiple_ = true;
+            other.storage_.multiple.~MultiParts();
+            new (&other.storage_.single) Part();
+            other.multiple_ = false;
+        } else {
+            storage_.single = std::move(other.storage_.single);
+            other.storage_.single = Part();
+        }
+    }
+
+    Storage storage_;
+    bool multiple_;
     std::shared_ptr<void> keep_alive_;
 };
 

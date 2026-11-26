@@ -842,6 +842,39 @@ void test_owned_frames_keep_payload_storage_until_the_last_slice() {
     TEST_ASSERT(released);
 }
 
+void test_owned_bytes_inline_slice_and_multipart_append() {
+    OwnedBytes source(std::string("abcdef"));
+    const auto source_data = source.front().data;
+    auto first = source.slice(0U, 2U);
+    auto second = source.slice(2U, 2U);
+    TEST_ASSERT(first.contiguous() && second.contiguous());
+    TEST_ASSERT_EQ((first.front().data), (source_data));
+    first.append(std::move(second));
+    TEST_ASSERT(first.contiguous());
+    TEST_ASSERT_EQ((first.flatten()), (std::vector<std::uint8_t>({'a', 'b', 'c', 'd'})));
+
+    OwnedBytes multipart;
+    multipart.append(OwnedBytes(std::string("left")));
+    multipart.append(OwnedBytes(std::string("right")));
+    TEST_ASSERT(!multipart.contiguous());
+    TEST_ASSERT_EQ(
+        (multipart.flatten()),
+        (std::vector<std::uint8_t>({'l', 'e', 'f', 't', 'r', 'i', 'g', 'h', 't'}))
+    );
+    auto middle = multipart.slice(2U, 5U);
+    TEST_ASSERT_EQ((middle.flatten()), (std::vector<std::uint8_t>({'f', 't', 'r', 'i', 'g'})));
+    multipart.consume(4U);
+    TEST_ASSERT_EQ((multipart.flatten()), (std::vector<std::uint8_t>({'r', 'i', 'g', 'h', 't'})));
+    multipart.clear();
+    TEST_ASSERT(multipart.empty());
+    multipart.append(OwnedBytes(std::string("reused")));
+    TEST_ASSERT(multipart.contiguous());
+    TEST_ASSERT_EQ(
+        (multipart.flatten()),
+        (std::vector<std::uint8_t>({'r', 'e', 'u', 's', 'e', 'd'}))
+    );
+}
+
 void test_tiny_reads_use_one_frame_assembly() {
     using remote_exec::contract::MessageKind;
     const std::vector<std::uint8_t> payload(65536U, 0x5aU);
@@ -937,6 +970,7 @@ int main() {
     test_mixed_read_preserves_large_payload_and_detaches_small_tail();
     test_yamux_receive_moves_owned_payload_and_survives_next_input();
     test_owned_frames_keep_payload_storage_until_the_last_slice();
+    test_owned_bytes_inline_slice_and_multipart_append();
     test_tiny_reads_use_one_frame_assembly();
     test_stream_reader_preserves_partial_frames_and_owned_body();
     test_header_round_trip();
