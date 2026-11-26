@@ -21,6 +21,9 @@ target. They do not need a running daemon or broker.
 - `nt31ctx.exe --list` lists processes and available working-set/commit data.
   `nt31ctx.exe --pid <id>` also samples that process's modules and thread
   contexts; it briefly suspends each selected thread while reading its context.
+  `nt31ctx.exe --supervise <interval-ms> <command> [args...]` starts the command
+  itself and samples system memory plus process/thread state while it runs, so
+  the monitor is already active if the child stops making progress.
 - `nt31enc.exe` reports code-page metadata and native `MultiByteToWideChar`
   results for representative single-byte, multibyte, and UTF-8 inputs.
 - `sockperf.exe <host> <port> [send-buffer [nodelay]]` sends 4 MiB to a raw TCP

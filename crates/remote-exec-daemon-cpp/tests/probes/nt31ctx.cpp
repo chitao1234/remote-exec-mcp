@@ -1,7 +1,13 @@
 #define WIN32_LEAN_AND_MEAN
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 #include <windows.h>
 
@@ -334,6 +340,411 @@ static void dump_thread(
             frame[n][2]
         );
 }
+
+// Snapshot system memory and every process/thread count without suspending
+// threads. The watched process gets per-thread wait state and context-switch
+// counts, which makes this safe to call while the supervised test is live.
+static bool snapshot_system(
+    QuerySystemFn query,
+    DWORD watched_pid,
+    unsigned sample,
+    DWORD elapsed
+) {
+    std::printf(
+        "SUPERVISOR_SNAPSHOT_PHASE sample=%u stage=begin elapsed_ms=%lu\n",
+        sample,
+        static_cast<unsigned long>(elapsed)
+    );
+    std::fflush(stdout);
+    std::printf(
+        "SUPERVISOR sample=%u elapsed_ms=%lu watched_pid=%lu\n",
+        sample,
+        static_cast<unsigned long>(elapsed),
+        static_cast<unsigned long>(watched_pid)
+    );
+    typedef void(WINAPI * MemoryFn)(LPMEMORYSTATUS);
+    MemoryFn memory = reinterpret_cast<MemoryFn>(
+        GetProcAddress(GetModuleHandleA("kernel32.dll"), "GlobalMemoryStatus")
+    );
+    if (memory) {
+        MEMORYSTATUS status = {};
+        status.dwLength = sizeof(status);
+        memory(&status);
+        std::printf(
+            "SYSTEM_MEMORY load=%lu physical=%lu free_physical=%lu pagefile=%lu "
+            "free_pagefile=%lu virtual=%lu free_virtual=%lu\n",
+            status.dwMemoryLoad,
+            status.dwTotalPhys,
+            status.dwAvailPhys,
+            status.dwTotalPageFile,
+            status.dwAvailPageFile,
+            status.dwTotalVirtual,
+            status.dwAvailVirtual
+        );
+    } else {
+        std::printf("SYSTEM_MEMORY unavailable error=%lu\n", GetLastError());
+    }
+    std::printf("SUPERVISOR_SNAPSHOT_PHASE sample=%u stage=memory_done\n", sample);
+    std::fflush(stdout);
+
+    std::vector<unsigned char> bytes(65536U);
+    ULONG used = 0U;
+    LONG status;
+    for (;;) {
+        used = 0U;
+        status = query(5U, bytes.data(), static_cast<ULONG>(bytes.size()), &used);
+        if (status >= 0)
+            break;
+        if (static_cast<ULONG>(status) != 0xc0000004UL || bytes.size() >= 32U * 1024U * 1024U) {
+            std::printf(
+                "SYSTEM_PROCESSES error status=%08lx allocated=%lu used=%lu\n",
+                static_cast<unsigned long>(status),
+                static_cast<unsigned long>(bytes.size()),
+                static_cast<unsigned long>(used)
+            );
+            std::fflush(stdout);
+            return false;
+        }
+        bytes.resize(used > bytes.size() ? used + 65536U : bytes.size() * 2U);
+    }
+    std::printf(
+        "SUPERVISOR_SNAPSHOT_PHASE sample=%u stage=process_query_done used=%lu\n",
+        sample,
+        static_cast<unsigned long>(used)
+    );
+    std::fflush(stdout);
+
+    const unsigned length = used && used <= bytes.size() ? used : bytes.size();
+    unsigned process_count = 0U;
+    unsigned long thread_count = 0UL;
+    unsigned long long working_set_total = 0ULL;
+    unsigned long long commit_total = 0ULL;
+    bool watched_found = false;
+    for (unsigned offset = 0U; offset + 80U <= length;) {
+        const unsigned char* record = bytes.data() + offset;
+        const unsigned next = word(record, 0U);
+        const unsigned span = next ? next : length - offset;
+        const unsigned threads = word(record, 4U);
+        const DWORD pid = word(record, 68U);
+        if (span < 80U || span > length - offset) {
+            std::printf(
+                "SYSTEM_PROCESSES invalid_record offset=%u next=%u length=%u\n",
+                offset,
+                next,
+                length
+            );
+            std::fflush(stdout);
+            return false;
+        }
+        ++process_count;
+        thread_count += threads;
+        const unsigned start = thread_layout(record, span, threads, pid);
+        const unsigned long working_set = start >= 136U ? word(record, 104U) : 0UL;
+        const unsigned long pagefile_commit = start >= 136U ? word(record, 124U) : 0UL;
+        working_set_total += working_set;
+        commit_total += pagefile_commit;
+        std::printf(
+            "PROCESS pid=%lu parent=%lu threads=%u ws=%lu pagefile_commit=%lu name=",
+            static_cast<unsigned long>(pid),
+            static_cast<unsigned long>(word(record, 72U)),
+            threads,
+            working_set,
+            pagefile_commit
+        );
+        const unsigned name_bytes = half(record, 56U);
+        const DWORD name_address = word(record, 60U);
+        const DWORD buffer_address = reinterpret_cast<DWORD>(bytes.data());
+        if (name_bytes && name_address >= buffer_address && name_address - buffer_address < length
+            && name_bytes <= length - (name_address - buffer_address)) {
+            print_unicode(reinterpret_cast<const WCHAR*>(name_address), name_bytes / sizeof(WCHAR));
+        } else {
+            std::printf("<none>");
+        }
+        std::putchar('\n');
+        if (watched_pid && pid == watched_pid) {
+            watched_found = true;
+            if (!start) {
+                std::puts("WATCHED_PROCESS thread_layout=unknown");
+            } else {
+                for (unsigned i = 0U; i < threads; ++i) {
+                    const unsigned char* thread = record + start + i * 64U;
+                    std::printf(
+                        "WATCHED_THREAD tid=%lu start=%08lx state=%lu wait_reason=%lu "
+                        "context_switches=%lu\n",
+                        static_cast<unsigned long>(word(thread, 36U)),
+                        static_cast<unsigned long>(word(thread, 28U)),
+                        static_cast<unsigned long>(word(thread, 52U)),
+                        static_cast<unsigned long>(word(thread, 56U)),
+                        static_cast<unsigned long>(word(thread, 48U))
+                    );
+                }
+            }
+        }
+        std::fflush(stdout);
+        if (!next)
+            break;
+        offset += next;
+    }
+    std::printf(
+        "SYSTEM_SUMMARY processes=%u threads=%lu working_set_bytes=%llu "
+        "pagefile_commit_bytes=%llu watched_found=%u\n",
+        process_count,
+        thread_count,
+        working_set_total,
+        commit_total,
+        watched_found ? 1U : 0U
+    );
+    std::fflush(stdout);
+    return true;
+}
+
+struct SupervisorState {
+    SupervisorState(QuerySystemFn query_fn, DWORD child_pid, DWORD start_tick, unsigned period)
+        : query(query_fn), pid(child_pid), started(start_tick), interval(period), sample(0U),
+          snapshot_started(0U), stop(false), in_snapshot(false), done(false) {}
+
+    QuerySystemFn query;
+    DWORD pid;
+    DWORD started;
+    unsigned interval;
+    unsigned sample;
+    DWORD snapshot_started;
+    bool stop;
+    bool in_snapshot;
+    bool done;
+    std::mutex mutex;
+    std::condition_variable condition;
+};
+
+static void sample_until_stopped(const std::shared_ptr<SupervisorState>& state) {
+    for (;;) {
+        unsigned sample = 0U;
+        DWORD elapsed = 0U;
+        {
+            std::unique_lock<std::mutex> lock(state->mutex);
+            if (state->stop)
+                break;
+            state->in_snapshot = true;
+            state->snapshot_started = GetTickCount();
+            sample = ++state->sample;
+            elapsed = state->snapshot_started - state->started;
+        }
+
+        std::printf(
+            "SUPERVISOR_SNAPSHOT_BEGIN sample=%u elapsed_ms=%lu child_pid=%lu\n",
+            sample,
+            static_cast<unsigned long>(elapsed),
+            static_cast<unsigned long>(state->pid)
+        );
+        std::fflush(stdout);
+        const DWORD snapshot_started = GetTickCount();
+        const bool snapshot_ok = snapshot_system(state->query, state->pid, sample, elapsed);
+        std::printf(
+            "SUPERVISOR_SNAPSHOT_END sample=%u duration_ms=%lu ok=%u\n",
+            sample,
+            static_cast<unsigned long>(GetTickCount() - snapshot_started),
+            snapshot_ok ? 1U : 0U
+        );
+        std::fflush(stdout);
+        if (!snapshot_ok) {
+            std::puts("SUPERVISOR snapshot returned failure; child remains running");
+            std::fflush(stdout);
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->in_snapshot = false;
+        }
+        state->condition.notify_all();
+
+        std::unique_lock<std::mutex> lock(state->mutex);
+        if (state->condition.wait_for(lock, std::chrono::milliseconds(state->interval), [state]() {
+                return state->stop;
+            }))
+            break;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->in_snapshot = false;
+        state->done = true;
+    }
+    state->condition.notify_all();
+}
+
+static void stop_sampler(std::thread* sampler, const std::shared_ptr<SupervisorState>& state) {
+    {
+        std::lock_guard<std::mutex> lock(state->mutex);
+        state->stop = true;
+    }
+    state->condition.notify_all();
+
+    std::unique_lock<std::mutex> lock(state->mutex);
+    const bool stopped =
+        state->condition.wait_for(lock, std::chrono::seconds(1), [state]() { return state->done; });
+    lock.unlock();
+
+    if (stopped) {
+        sampler->join();
+    } else {
+        std::puts("SUPERVISOR sampler still inside a blocked snapshot; detaching before exit");
+        std::fflush(stdout);
+        sampler->detach();
+    }
+}
+
+static std::string quote_command_arg(const char* value) {
+    const std::string argument(value ? value : "");
+    bool quote = argument.empty();
+    for (std::string::size_type i = 0U; i < argument.size(); ++i)
+        if (argument[i] == ' ' || argument[i] == '\t' || argument[i] == '"')
+            quote = true;
+    if (!quote)
+        return argument;
+    std::string result(1U, '"');
+    std::size_t slashes = 0U;
+    for (std::string::size_type i = 0U; i < argument.size(); ++i) {
+        const char ch = argument[i];
+        if (ch == '\\') {
+            ++slashes;
+            continue;
+        }
+        if (ch == '"') {
+            result.append(slashes * 2U + 1U, '\\');
+            result.push_back('"');
+            slashes = 0U;
+            continue;
+        }
+        result.append(slashes, '\\');
+        slashes = 0U;
+        result.push_back(ch);
+    }
+    result.append(slashes * 2U, '\\');
+    result.push_back('"');
+    return result;
+}
+
+static int supervise(int argc, char** argv, QuerySystemFn query) {
+    if (argc < 4) {
+        std::puts("usage: CTX.EXE --supervise INTERVAL_MS COMMAND [ARG ...]");
+        return 2;
+    }
+    char* end = 0;
+    const unsigned long interval = std::strtoul(argv[2], &end, 10);
+    if (end == argv[2] || *end || interval < 250UL || interval > 60000UL) {
+        std::puts("supervisor interval must be 250..60000 ms");
+        return 2;
+    }
+    std::string command;
+    for (int i = 3; i < argc; ++i) {
+        if (!command.empty())
+            command.push_back(' ');
+        command += quote_command_arg(argv[i]);
+    }
+    std::vector<char> mutable_command(command.begin(), command.end());
+    mutable_command.push_back('\0');
+    STARTUPINFOA startup = {};
+    startup.cb = sizeof(startup);
+    const HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    const HANDLE error = GetStdHandle(STD_ERROR_HANDLE);
+    if (input && input != INVALID_HANDLE_VALUE && output && output != INVALID_HANDLE_VALUE && error
+        && error != INVALID_HANDLE_VALUE) {
+        startup.dwFlags = STARTF_USESTDHANDLES;
+        startup.hStdInput = input;
+        startup.hStdOutput = output;
+        startup.hStdError = error;
+    }
+    char application[MAX_PATH];
+    char* file_part = 0;
+    const DWORD application_length = GetFullPathNameA(argv[3], MAX_PATH, application, &file_part);
+    if (!application_length || application_length >= MAX_PATH) {
+        std::printf(
+            "SUPERVISOR GetFullPathName failed error=%lu command=%s\n",
+            GetLastError(),
+            command.c_str()
+        );
+        return 3;
+    }
+    PROCESS_INFORMATION process = {};
+    if (!CreateProcessA(
+            application,
+            mutable_command.data(),
+            0,
+            0,
+            TRUE,
+            0,
+            0,
+            0,
+            &startup,
+            &process
+        )) {
+        std::printf(
+            "SUPERVISOR CreateProcess failed error=%lu command=%s\n",
+            GetLastError(),
+            command.c_str()
+        );
+        return 3;
+    }
+    CloseHandle(process.hThread);
+    const DWORD started = GetTickCount();
+    std::printf(
+        "SUPERVISOR_STARTED pid=%lu interval_ms=%lu command=%s\n",
+        static_cast<unsigned long>(process.dwProcessId),
+        interval,
+        command.c_str()
+    );
+    std::fflush(stdout);
+    const std::shared_ptr<SupervisorState> state(
+        new SupervisorState(query, process.dwProcessId, started, static_cast<unsigned>(interval))
+    );
+    std::thread sampler([state]() { sample_until_stopped(state); });
+    std::printf("SUPERVISOR_SAMPLER_STARTED child_pid=%lu\n", process.dwProcessId);
+    std::fflush(stdout);
+    bool sampler_stall_reported = false;
+    for (;;) {
+        const DWORD waited = WaitForSingleObject(process.hProcess, 250UL);
+        if (waited == WAIT_OBJECT_0) {
+            DWORD exit_code = 1U;
+            if (!GetExitCodeProcess(process.hProcess, &exit_code)) {
+                std::printf("SUPERVISOR GetExitCodeProcess failed error=%lu\n", GetLastError());
+                exit_code = 1U;
+            }
+            std::printf("SUPERVISOR_EXIT pid=%lu code=%lu\n", process.dwProcessId, exit_code);
+            std::fflush(stdout);
+            stop_sampler(&sampler, state);
+            CloseHandle(process.hProcess);
+            return static_cast<int>(exit_code);
+        }
+        if (waited != WAIT_TIMEOUT) {
+            std::printf("SUPERVISOR wait failed error=%lu\n", GetLastError());
+            stop_sampler(&sampler, state);
+            CloseHandle(process.hProcess);
+            return 4;
+        }
+        DWORD snapshot_started = 0U;
+        unsigned sample = 0U;
+        bool in_snapshot = false;
+        {
+            std::lock_guard<std::mutex> lock(state->mutex);
+            snapshot_started = state->snapshot_started;
+            sample = state->sample;
+            in_snapshot = state->in_snapshot;
+        }
+        if (in_snapshot && !sampler_stall_reported
+            && GetTickCount() - snapshot_started >= (interval < 2500UL ? 5000UL : interval * 2UL)) {
+            std::printf(
+                "SUPERVISOR_SAMPLER_STALLED sample=%u active_ms=%lu child_pid=%lu\n",
+                sample,
+                static_cast<unsigned long>(GetTickCount() - snapshot_started),
+                static_cast<unsigned long>(process.dwProcessId)
+            );
+            std::fflush(stdout);
+            sampler_stall_reported = true;
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc == 5 && std::strcmp(argv[1], "--read") == 0) {
         const DWORD pid = std::strtoul(argv[2], 0, 0), address = std::strtoul(argv[3], 0, 0),
@@ -362,12 +773,24 @@ int main(int argc, char** argv) {
         CloseHandle(process);
         return ok ? 0 : 1;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--supervise") == 0) {
+        const HMODULE native = GetModuleHandleA("ntdll.dll");
+        const QuerySystemFn query =
+            reinterpret_cast<QuerySystemFn>(GetProcAddress(native, "NtQuerySystemInformation"));
+        if (!query) {
+            std::puts("SUPERVISOR NtQuerySystemInformation unavailable");
+            return 3;
+        }
+        return supervise(argc, argv, query);
+    }
 
     DWORD wanted = 0;
     if (argc == 3 && std::strcmp(argv[1], "--pid") == 0)
         wanted = std::strtoul(argv[2], 0, 0);
     else if (argc != 1 && !(argc == 2 && std::strcmp(argv[1], "--list") == 0)) {
-        std::puts("usage: CTX.EXE [--list | --pid PID]");
+        std::puts(
+            "usage: CTX.EXE [--list | --pid PID | --supervise INTERVAL_MS COMMAND [ARG ...]]"
+        );
         return 2;
     }
     std::printf("CTX NT31 safe context probe version=3 self=%lu\n", GetCurrentProcessId());

@@ -1,5 +1,12 @@
 #pragma once
 
+#include <cstdint>
+#include <cstdio>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
+
 #include "exec/exec_service.h"
 #include "exec/process_session.h"
 #include "test_commands.h"
@@ -9,10 +16,34 @@
 #include "test_exec_background_windows.h"
 #endif
 
+inline void trace_exec_native_phase(
+    std::uint64_t started_ms,
+    const char* phase,
+    const std::string& detail = std::string()
+) {
+#ifdef _WIN32
+    const unsigned long pid = static_cast<unsigned long>(GetCurrentProcessId());
+#else
+    const unsigned long pid = static_cast<unsigned long>(::getpid());
+#endif
+    std::fprintf(
+        stderr,
+        "[ EXEC_NATIVE_TRACE ] pid=%lu elapsed_ms=%llu phase=%s%s%s\n",
+        pid,
+        static_cast<unsigned long long>(platform::monotonic_ms() - started_ms),
+        phase,
+        detail.empty() ? "" : " detail=",
+        detail.c_str()
+    );
+    std::fflush(stderr);
+}
+
 // Exercise the same wire/session lifecycle with each platform's real process
 // backend. Shell/PTY and escaped-child cases remain separate platform tests.
 inline void test_exec_native_lifecycle_over_mux() {
     using namespace test_mux_peer;
+    const auto trace_started = platform::monotonic_ms();
+    trace_exec_native_phase(trace_started, "begin");
     const auto root = test_fs::unique_test_root("cpp-mux-native-exec");
     test_fs::create_directories(root);
     {
@@ -50,8 +81,10 @@ inline void test_exec_native_lifecycle_over_mux() {
         std::thread owner([&]() { loop.run(); });
         Connection client(Mode::Client);
         UniqueSocket peer(connect_mux_service(service, loop, 1U, "native-owner", client));
+        trace_exec_native_phase(trace_started, "connection_active");
 
         {
+            trace_exec_native_phase(trace_started, "queued_start_gate_begin");
             PoolGate gate(pool, 1U);
             remote_exec::wire::ExecStartRequest start;
             start.cmd = "echo queued";
@@ -69,6 +102,7 @@ inline void test_exec_native_lifecycle_over_mux() {
                     remote_exec::wire::ExecOpen::start(start)
                 );
             }
+            trace_exec_native_phase(trace_started, "queued_start_requests_sent", "count=33");
             MessageKind kind;
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), queued.back(), &kind, &body));
@@ -76,13 +110,18 @@ inline void test_exec_native_lifecycle_over_mux() {
             const auto error = decode_tlv<remote_exec::wire::Error>(body);
             TEST_ASSERT_EQ((error.code), ("busy"));
             TEST_ASSERT_EQ((error.retryable), (true));
+            trace_exec_native_phase(trace_started, "queued_start_busy_confirmed");
             queued.pop_back();
             for (const auto stream : queued)
                 TEST_ASSERT(client.reset_stream(stream));
             pump(client, peer.get());
+            trace_exec_native_phase(trace_started, "queued_start_resets_sent", "count=32");
             native_ping(client, peer.get(), 116U);
+            trace_exec_native_phase(trace_started, "queued_start_resets_observed_by_server");
             gate.release();
+            trace_exec_native_phase(trace_started, "queued_start_gate_released");
             drain_pool_work(pool, loop);
+            trace_exec_native_phase(trace_started, "queued_start_pool_drained");
         }
 
         // Interrupt Start before Takeover at every relevant frame boundary.
@@ -91,6 +130,8 @@ inline void test_exec_native_lifecycle_over_mux() {
             request_frame(MessageKind::ExecTakeover, remote_exec::wire::ExecTakeover{});
         const std::size_t cuts[] = {0U, 1U, takeover.size() / 2U, takeover.size() - 1U};
         for (const auto cut : cuts) {
+            const std::string iteration = "takeover_cut_" + std::to_string(cut);
+            trace_exec_native_phase(trace_started, "takeover_start_begin", iteration);
             remote_exec::wire::ExecStartRequest start;
             start = test_commands::delay_request(30000UL);
             start.tty = false;
@@ -109,11 +150,14 @@ inline void test_exec_native_lifecycle_over_mux() {
             TEST_ASSERT_EQ((kind), (MessageKind::ExecOpened));
             const auto opened = decode_tlv<remote_exec::wire::ExecControlResponse>(body);
             TEST_ASSERT(exec.find_output(opened.daemon_session_id));
+            trace_exec_native_phase(trace_started, "takeover_start_opened", iteration);
             if (cut)
                 TEST_ASSERT(client.write_stream(stream, takeover.data(), cut));
             TEST_ASSERT(client.reset_stream(stream));
             pump(client, peer.get());
+            trace_exec_native_phase(trace_started, "takeover_reset_sent", iteration);
             native_ping(client, peer.get(), 117U);
+            trace_exec_native_phase(trace_started, "takeover_reset_observed_by_server", iteration);
             const auto deadline = platform::monotonic_ms() + 5000U;
             while (exec.find_output(opened.daemon_session_id)
                    && platform::monotonic_ms() < deadline)
@@ -126,13 +170,17 @@ inline void test_exec_native_lifecycle_over_mux() {
                     + "; terminal=" + std::to_string(bool(retained->terminal()))
                 );
             }
+            trace_exec_native_phase(trace_started, "takeover_source_released", iteration);
         }
 
         remote_exec::wire::ExecStartRequest start;
         start.cmd = "echo native-mux-output";
         start.tty = false;
+        trace_exec_native_phase(trace_started, "native_echo_open_begin");
         const auto opened = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+        trace_exec_native_phase(trace_started, "native_echo_opened");
         const auto output = collect_exec(client, peer.get(), opened.daemon_session_id);
+        trace_exec_native_phase(trace_started, "native_echo_collected");
         TEST_ASSERT_NE((output.output.find("native-mux-output")), (std::string::npos));
         TEST_ASSERT_EQ((output.exit_code), (0));
         TEST_ASSERT(!exec.find_output(opened.daemon_session_id));
@@ -144,6 +192,11 @@ inline void test_exec_native_lifecycle_over_mux() {
                 if (tty && !process_session_supports_pty())
                     continue;
                 const int code = variant == 2U ? 259 : 17;
+                trace_exec_native_phase(
+                    trace_started,
+                    "background_variant_begin",
+                    "variant=" + std::to_string(variant) + " tty=" + std::to_string(tty)
+                );
                 const auto name =
                     test_fs::name_string("background-" + std::to_string(variant) + ".pids");
                 start.cmd = "--exec-background-root " + name + " " + std::to_string(code);
@@ -158,6 +211,11 @@ inline void test_exec_native_lifecycle_over_mux() {
                 const auto before = platform::monotonic_ms();
                 const auto background =
                     exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+                trace_exec_native_phase(
+                    trace_started,
+                    "background_variant_opened",
+                    "variant=" + std::to_string(variant)
+                );
                 const auto pid_file = root / name;
                 const auto ready_deadline = platform::monotonic_ms() + 2000U;
                 while (!test_fs::exists(pid_file) && platform::monotonic_ms() < ready_deadline)
@@ -175,6 +233,12 @@ inline void test_exec_native_lifecycle_over_mux() {
                 std::istringstream pids(test_fs::read_file_bytes(pid_file));
                 TEST_ASSERT(pids >> root_pid >> child_pid);
                 TEST_ASSERT(root_pid != 0U && child_pid != 0U);
+                trace_exec_native_phase(
+                    trace_started,
+                    "background_variant_pids",
+                    "variant=" + std::to_string(variant) + " root_pid=" + std::to_string(root_pid)
+                        + " child_pid=" + std::to_string(child_pid)
+                );
                 // Pin this exact child before collecting the terminal, so a
                 // broken implementation cannot make a reused PID look alive.
                 test_exec_background_windows::ChildGuard remaining(child_pid);
@@ -200,6 +264,11 @@ inline void test_exec_native_lifecycle_over_mux() {
                 TEST_ASSERT(!exec.find_output(background.daemon_session_id));
                 TEST_ASSERT(remaining.alive());
                 remaining.stop();
+                trace_exec_native_phase(
+                    trace_started,
+                    "background_variant_child_stopped",
+                    "variant=" + std::to_string(variant)
+                );
             }
             start.tty = false;
             start.shell.has = false;
@@ -208,8 +277,10 @@ inline void test_exec_native_lifecycle_over_mux() {
 
         // An explicit abandon releases a running source through the real
         // process/output owners, and its response proves capacity is reusable.
+        trace_exec_native_phase(trace_started, "abandon_start_begin");
         start = test_commands::delay_request(30000UL);
         const auto running = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
+        trace_exec_native_phase(trace_started, "abandon_start_opened");
         std::uint32_t release_stream;
         TEST_ASSERT(client.open_stream(&release_stream));
         remote_exec::wire::ExecRelease release;
@@ -223,10 +294,12 @@ inline void test_exec_native_lifecycle_over_mux() {
         TEST_ASSERT(read_one(client, peer.get(), release_stream, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::ExecReleased));
         TEST_ASSERT(!exec.find_output(running.daemon_session_id));
+        trace_exec_native_phase(trace_started, "abandon_released");
         start = remote_exec::wire::ExecStartRequest();
         start.cmd = "echo after-abandon";
         const auto recovered = exec_control(client, peer.get(), MessageKind::ExecOpen, start);
         const auto recovered_output = collect_exec(client, peer.get(), recovered.daemon_session_id);
+        trace_exec_native_phase(trace_started, "abandon_recovery_collected");
         TEST_ASSERT_NE((recovered_output.output.find("after-abandon")), (std::string::npos));
         TEST_ASSERT_EQ((recovered_output.exit_code), (0));
 
@@ -239,4 +312,5 @@ inline void test_exec_native_lifecycle_over_mux() {
         pool.stop();
     }
     test_fs::remove_all(root);
+    trace_exec_native_phase(trace_started, "complete");
 }

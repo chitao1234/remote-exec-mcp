@@ -5450,6 +5450,10 @@ int main(int argc, char** argv) {
         TEST_RUN(test_exec_native_lifecycle_over_mux());
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--exec-native-lifecycle") {
+        TEST_RUN(test_exec_native_lifecycle_over_mux());
+        return 0;
+    }
 #ifdef REMOTE_EXEC_CPP_HAS_OPENSSL
     if (argc == 2 && std::string(argv[1]) == "--tls-principal") {
         TEST_RUN(tls_mux_principal_test::run());
