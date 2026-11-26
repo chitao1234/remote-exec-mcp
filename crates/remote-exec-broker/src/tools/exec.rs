@@ -68,6 +68,7 @@ pub async fn exec_command(
         fetch,
         started.warnings,
         !state.disable_structured_content,
+        true,
     )?
     .with_exec_handoff(receipt);
     Ok(output)
@@ -170,6 +171,7 @@ async fn write_stdin_inner(
         fetch,
         warnings,
         !state.disable_structured_content,
+        false,
     )?
     .with_exec_handoff(receipt);
     Ok(WriteStdinCompletion {
@@ -185,6 +187,7 @@ fn push_output(
     fetch: ExecFetch,
     warnings: Vec<ExecWarning>,
     structured: bool,
+    include_running_output_path: bool,
 ) -> anyhow::Result<ToolCallOutput> {
     let result = CommandToolResult {
         target,
@@ -205,7 +208,10 @@ fn push_output(
         earliest_offset: fetch.earliest_offset,
         warnings,
     };
-    let text = prepend_warning_text(format_exec_text(&result), &result.warnings);
+    let text = prepend_warning_text(
+        format_exec_text(&result, include_running_output_path),
+        &result.warnings,
+    );
     ToolCallOutput::text_result(text, result, structured)
 }
 

@@ -22,7 +22,10 @@ pub(super) fn prepend_warning_text(text: String, warnings: &[ExecWarning]) -> St
     format!("{warning_text}\n\n{text}")
 }
 
-pub(super) fn format_exec_text(result: &CommandToolResult) -> String {
+pub(super) fn format_exec_text(
+    result: &CommandToolResult,
+    include_running_output_path: bool,
+) -> String {
     let original = result
         .original_token_count
         .map(|count| format!("\nOriginal token count: {count}"))
@@ -41,8 +44,16 @@ pub(super) fn format_exec_text(result: &CommandToolResult) -> String {
             |id| format!("Process running with session ID {id}"),
         ),
     };
+    let output_path = if include_running_output_path && result.status == "running" {
+        result
+            .output_path
+            .as_ref()
+            .map_or_else(String::new, |path| format!("\nOutput file: {path}"))
+    } else {
+        String::new()
+    };
     format!(
-        "Chunk ID: {}\nWall time: {:.3} seconds\n{status}{original}\nOutput:\n{}",
+        "Chunk ID: {}\nWall time: {:.3} seconds\n{status}{output_path}{original}\nOutput:\n{}",
         result.chunk_id.as_deref().unwrap_or("n/a"),
         result.wall_time_seconds,
         result.output
@@ -57,7 +68,7 @@ mod tests {
 
     #[test]
     fn format_exec_text_starts_at_chunk_metadata_and_includes_token_count() {
-        let text = format_exec_text(&completed_response());
+        let text = format_exec_text(&completed_response(), false);
 
         assert!(text.starts_with("Chunk ID: abc123\n"));
         assert!(text.contains("Original token count: 6"));
@@ -67,7 +78,7 @@ mod tests {
     fn format_exec_text_preserves_program_output_verbatim() {
         let mut result = completed_response();
         result.output = "Command: printed by the program\nnext line\n".into();
-        assert!(format_exec_text(&result).ends_with(&format!("Output:\n{}", result.output)));
+        assert!(format_exec_text(&result, false).ends_with(&format!("Output:\n{}", result.output)));
     }
 
     #[test]
@@ -90,9 +101,41 @@ mod tests {
     fn terminal_status_does_not_infer_liveness_from_a_missing_exit_code() {
         let mut result = completed_response();
         result.exit_code = None;
-        assert!(format_exec_text(&result).contains("Process exited\n"));
+        assert!(format_exec_text(&result, true).contains("Process exited\n"));
         result.status = "lost".to_string();
-        assert!(format_exec_text(&result).contains("Process lost:"));
+        assert!(format_exec_text(&result, true).contains("Process lost:"));
+    }
+
+    #[test]
+    fn initial_running_response_includes_available_output_path() {
+        let mut result = completed_response();
+        result.status = "running".to_string();
+        result.session_id = Some("sess_example".to_string());
+        result.output_path = Some("/tmp/exec-output.log".to_string());
+
+        let text = format_exec_text(&result, true);
+
+        assert!(text.contains("Process running with session ID sess_example\n"));
+        assert!(text.contains("Output file: /tmp/exec-output.log\n"));
+    }
+
+    #[test]
+    fn output_path_is_omitted_for_stdin_and_terminal_responses() {
+        let mut result = completed_response();
+        result.status = "running".to_string();
+        result.output_path = Some("/tmp/exec-output.log".to_string());
+        assert!(!format_exec_text(&result, false).contains("Output file:"));
+
+        result.status = "exited".to_string();
+        assert!(!format_exec_text(&result, true).contains("Output file:"));
+    }
+
+    #[test]
+    fn initial_running_response_omits_missing_output_path() {
+        let mut result = completed_response();
+        result.status = "running".to_string();
+
+        assert!(!format_exec_text(&result, true).contains("Output file:"));
     }
 
     fn completed_response() -> CommandToolResult {
