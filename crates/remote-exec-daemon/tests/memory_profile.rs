@@ -2,6 +2,9 @@
 
 mod support;
 
+#[path = "support/cpp_memory_profile.rs"]
+mod cpp;
+
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
