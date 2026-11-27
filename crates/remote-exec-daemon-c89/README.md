@@ -118,7 +118,9 @@ run-tests.cmd
 
 The bundle contains the daemon, the C unit tests, the generic peer, and
 `run-tests.cmd`. Nothing is compiled on OS/2; no Rust, cargo, make, or
-compiler is needed. The peer reads the daemon path from its own location and
+compiler is needed. The batch file prints a summary and returns to the
+prompt without calling `EXIT`, so its output stays visible; use
+`cmd /c run-tests.cmd` for a non-interactive child shell. The peer reads the daemon path from its own location and
 writes its temporary daemon config under `TMP`, so the bundle does not need a
 writable installation directory. Report the command's exit code and output
 when a test fails.

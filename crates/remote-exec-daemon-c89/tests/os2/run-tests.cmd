@@ -10,7 +10,7 @@ c89-peer.exe
 if errorlevel 1 set FAILED=1
 if "%FAILED%"=="1" goto failed
 echo ALL OS/2 TESTS PASSED
-exit 0
+goto done
 :failed
 echo OS/2 TESTS FAILED
-exit 1
+:done

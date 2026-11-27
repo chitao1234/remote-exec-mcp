@@ -7,8 +7,10 @@ Run from this directory in an OS/2 command prompt:
 
     run-tests.cmd
 
-The batch file runs the prebuilt unit tests and the native reverse-protocol
-peer. It returns exit code 0 only when every test passes.
+The batch file runs the prebuilt unit tests and the reverse-protocol peer.
+It prints a PASSED/FAILED summary and returns to the command prompt; it does
+not call EXIT, so the output stays visible. For non-interactive runs use
+`cmd /c run-tests.cmd`.
 
 Files:
 
