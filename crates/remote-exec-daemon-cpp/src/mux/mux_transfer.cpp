@@ -86,8 +86,9 @@ public:
         std::uint16_t protocol_minor,
         std::uint32_t stream_id
     )
-        : pool(value), loop(owner), lease(identity), importing(receiving), minor(protocol_minor),
-          stream_id(stream_id), stop(new transfer_stream::StopSignal([identity]() {
+        : pool(value), loop(owner), lease(identity), importing(receiving),
+          protocol_minor(protocol_minor), stream_id(stream_id),
+          stop(new transfer_stream::StopSignal([identity]() {
               return !identity || !identity->valid.load() || identity->owner->expired.load();
           })) {}
 
@@ -126,7 +127,7 @@ public:
     EventLoop* loop;
     const std::shared_ptr<MuxConnectionLease> lease;
     const bool importing;
-    const std::uint16_t minor;
+    const std::uint16_t protocol_minor;
     const std::uint32_t stream_id;
     const std::shared_ptr<transfer_stream::StopSignal> stop;
     // The following fields are touched only by an accepted worker/finalizer.
@@ -273,8 +274,8 @@ private:
         report_rpc_failure("transfer", stream_id, error);
         result.kind = TransferResult::Kind::Failed;
         result.output.reset(new TransferFrame(frame(
-            encode_message<remote_exec::contract::MessageKind::Error>(error, minor),
-            minor,
+            encode_message<remote_exec::contract::MessageKind::Error>(error, protocol_minor),
+            protocol_minor,
             true
         )));
     }
@@ -355,8 +356,11 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
         roots.compression = remote_exec::wire::TransferCompression::None;
         result.kind = TransferResult::Kind::Ready;
         result.output.reset(new TransferFrame(frame(
-            encode_message<remote_exec::contract::MessageKind::Roots>(roots, backend.minor),
-            backend.minor,
+            encode_message<remote_exec::contract::MessageKind::Roots>(
+                roots,
+                backend.protocol_minor
+            ),
+            backend.protocol_minor,
             false
         )));
     };
@@ -431,9 +435,9 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
         result.output.reset(new TransferFrame(frame(
             encode_message<remote_exec::contract::MessageKind::TransferAccept>(
                 plan.accept,
-                backend.minor
+                backend.protocol_minor
             ),
-            backend.minor,
+            backend.protocol_minor,
             false
         )));
     };
@@ -544,9 +548,9 @@ void MuxSession::pump_export(std::uint32_t id) {
             result.output.reset(new TransferFrame(frame(
                 encode_message<remote_exec::contract::MessageKind::RootStart>(
                     step.root_start,
-                    backend.minor
+                    backend.protocol_minor
                 ),
-                backend.minor,
+                backend.protocol_minor,
                 false
             )));
             break;
@@ -554,24 +558,24 @@ void MuxSession::pump_export(std::uint32_t id) {
             result.output.reset(new TransferFrame(frame(
                 encode_message<remote_exec::contract::MessageKind::EntryStart>(
                     step.entry_start,
-                    backend.minor
+                    backend.protocol_minor
                 ),
-                backend.minor,
+                backend.protocol_minor,
                 false
             )));
             break;
         case transfer_stream::ExportStep::Data:
             result.output.reset(new TransferFrame(
-                frame(EncodedMessage::raw_data(std::move(step.data)), backend.minor, false)
+                frame(EncodedMessage::raw_data(std::move(step.data)), backend.protocol_minor, false)
             ));
             break;
         case transfer_stream::ExportStep::EntryEnd:
             result.output.reset(new TransferFrame(frame(
                 encode_message<remote_exec::contract::MessageKind::EntryEnd>(
                     remote_exec::wire::EntryEnd(),
-                    backend.minor
+                    backend.protocol_minor
                 ),
-                backend.minor,
+                backend.protocol_minor,
                 false
             )));
             break;
@@ -580,9 +584,9 @@ void MuxSession::pump_export(std::uint32_t id) {
             result.output.reset(new TransferFrame(frame(
                 encode_message<remote_exec::contract::MessageKind::TransferComplete>(
                     step.complete,
-                    backend.minor
+                    backend.protocol_minor
                 ),
-                backend.minor,
+                backend.protocol_minor,
                 true
             )));
             break;
@@ -628,47 +632,48 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
     const bool incomplete = eof && !state->input->empty();
     const bool awaiting = state->phase == TransferExportState::Phase::AwaitAccept;
     const auto work = std::make_shared<TransferWork>();
-    work->run = [batch,
-                 awaiting,
-                 malformed,
-                 incomplete](TransferBackend& backend, TransferResult& result) {
-        bool needs_accept = awaiting;
-        for (const auto& message : *batch) {
-            if (backend.stop->stopped())
-                throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
-            const auto kind = message.kind;
-            const auto& body = message.body;
-            if (kind == remote_exec::contract::MessageKind::Error) {
-                (void)decode_body<remote_exec::contract::MessageKind::Error>(body, backend.minor);
-                result.kind = TransferResult::Kind::PeerError;
-                return;
+    work->run =
+        [batch, awaiting, malformed, incomplete](TransferBackend& backend, TransferResult& result) {
+            bool needs_accept = awaiting;
+            for (const auto& message : *batch) {
+                if (backend.stop->stopped())
+                    throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
+                const auto kind = message.kind;
+                const auto& body = message.body;
+                if (kind == remote_exec::contract::MessageKind::Error) {
+                    (void)decode_body<remote_exec::contract::MessageKind::Error>(
+                        body,
+                        backend.protocol_minor
+                    );
+                    result.kind = TransferResult::Kind::PeerError;
+                    return;
+                }
+                if (kind != remote_exec::contract::MessageKind::TransferAccept || !needs_accept)
+                    throw TransferFailure(
+                        TransferRpcCode::BadRequest,
+                        "unexpected transfer export message"
+                    );
+                const auto accept = decode_body<remote_exec::contract::MessageKind::TransferAccept>(
+                    body,
+                    backend.protocol_minor
+                );
+                if (accept.compression != remote_exec::wire::TransferCompression::None)
+                    throw TransferFailure(
+                        TransferRpcCode::CompressionUnsupported,
+                        "this daemon does not support transfer compression"
+                    );
+                backend.exporter.reset(
+                    new transfer_stream::ExportStream(backend.prepared, accept.root_plan, {})
+                );
+                needs_accept = false;
+                result.kind = TransferResult::Kind::Accepted;
             }
-            if (kind != remote_exec::contract::MessageKind::TransferAccept || !needs_accept)
+            if (malformed || incomplete)
                 throw TransferFailure(
                     TransferRpcCode::BadRequest,
-                    "unexpected transfer export message"
+                    "invalid or truncated transfer envelope"
                 );
-            const auto accept = decode_body<remote_exec::contract::MessageKind::TransferAccept>(
-                body,
-                backend.minor
-            );
-            if (accept.compression != remote_exec::wire::TransferCompression::None)
-                throw TransferFailure(
-                    TransferRpcCode::CompressionUnsupported,
-                    "this daemon does not support transfer compression"
-                );
-            backend.exporter.reset(
-                new transfer_stream::ExportStream(backend.prepared, accept.root_plan, {})
-            );
-            needs_accept = false;
-            result.kind = TransferResult::Kind::Accepted;
-        }
-        if (malformed || incomplete)
-            throw TransferFailure(
-                TransferRpcCode::BadRequest,
-                "invalid or truncated transfer envelope"
-            );
-    };
+        };
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::weak_ptr<TransferExportState> weak_state = state;
     work->done = [weak, weak_state, id, input_bytes](
@@ -739,77 +744,86 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
     const bool trailing = !state->input->empty();
     const bool incomplete = eof && status == remote_exec::mux::EnvelopeStatus::Truncated;
     const auto work = std::make_shared<TransferWork>();
-    work->run = [batch,
-                 malformed,
-                 incomplete,
-                 trailing](TransferBackend& backend, TransferResult& result) {
-        for (std::size_t index = 0U; index < batch->size(); ++index) {
-            if (backend.stop->stopped())
-                throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
-            const auto& message = (*batch)[index];
-            const auto kind = message.kind;
-            const auto& body = message.body;
-            if (kind == remote_exec::contract::MessageKind::RootStart) {
-                const auto root =
-                    decode_body<remote_exec::contract::MessageKind::RootStart>(body, backend.minor);
-                backend.writer->begin_root(root.root_index, root.name);
-            } else if (kind == remote_exec::contract::MessageKind::EntryStart)
-                backend.writer->begin_entry(
-                    decode_body<remote_exec::contract::MessageKind::EntryStart>(body, backend.minor)
-                );
-            else if (kind == remote_exec::contract::MessageKind::RawData) {
-                if (message.first)
-                    backend.writer->validate_data_length(message.body_length);
-                backend.writer->data(body);
-            } else if (kind == remote_exec::contract::MessageKind::EntryEnd) {
-                (
-                    void
-                )decode_body<remote_exec::contract::MessageKind::EntryEnd>(body, backend.minor);
-                backend.writer->end_entry();
-            } else if (kind == remote_exec::contract::MessageKind::TransferComplete) {
-                (void)decode_body<remote_exec::contract::MessageKind::TransferComplete>(
-                    body,
-                    backend.minor
-                );
-                if (index + 1U != batch->size() || trailing)
+    work->run =
+        [batch, malformed, incomplete, trailing](TransferBackend& backend, TransferResult& result) {
+            for (std::size_t index = 0U; index < batch->size(); ++index) {
+                if (backend.stop->stopped())
+                    throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
+                const auto& message = (*batch)[index];
+                const auto kind = message.kind;
+                const auto& body = message.body;
+                if (kind == remote_exec::contract::MessageKind::RootStart) {
+                    const auto root = decode_body<remote_exec::contract::MessageKind::RootStart>(
+                        body,
+                        backend.protocol_minor
+                    );
+                    backend.writer->begin_root(root.root_index, root.name);
+                } else if (kind == remote_exec::contract::MessageKind::EntryStart)
+                    backend.writer->begin_entry(
+                        decode_body<remote_exec::contract::MessageKind::EntryStart>(
+                            body,
+                            backend.protocol_minor
+                        )
+                    );
+                else if (kind == remote_exec::contract::MessageKind::RawData) {
+                    if (message.first)
+                        backend.writer->validate_data_length(message.body_length);
+                    backend.writer->data(body);
+                } else if (kind == remote_exec::contract::MessageKind::EntryEnd) {
+                    (void)decode_body<remote_exec::contract::MessageKind::EntryEnd>(
+                        body,
+                        backend.protocol_minor
+                    );
+                    backend.writer->end_entry();
+                } else if (kind == remote_exec::contract::MessageKind::TransferComplete) {
+                    (void)decode_body<remote_exec::contract::MessageKind::TransferComplete>(
+                        body,
+                        backend.protocol_minor
+                    );
+                    if (index + 1U != batch->size() || trailing)
+                        throw TransferFailure(
+                            TransferRpcCode::BadRequest,
+                            "transfer data follows completion"
+                        );
+                    const auto complete = backend.writer->finish();
+                    result.kind = TransferResult::Kind::Terminal;
+                    result.output.reset(new TransferFrame(frame(
+                        encode_message<remote_exec::contract::MessageKind::TransferComplete>(
+                            complete,
+                            backend.protocol_minor
+                        ),
+                        backend.protocol_minor,
+                        true
+                    )));
+                    return;
+                } else if (kind == remote_exec::contract::MessageKind::Error) {
+                    auto error = decode_body<remote_exec::contract::MessageKind::Error>(
+                        body,
+                        backend.protocol_minor
+                    );
+                    add_partial(error, backend.writer->abort());
+                    result.kind = TransferResult::Kind::Failed;
+                    result.output.reset(new TransferFrame(frame(
+                        encode_message<remote_exec::contract::MessageKind::Error>(
+                            error,
+                            backend.protocol_minor
+                        ),
+                        backend.protocol_minor,
+                        true
+                    )));
+                    return;
+                } else
                     throw TransferFailure(
                         TransferRpcCode::BadRequest,
-                        "transfer data follows completion"
+                        "unexpected transfer import message"
                     );
-                const auto complete = backend.writer->finish();
-                result.kind = TransferResult::Kind::Terminal;
-                result.output.reset(new TransferFrame(frame(
-                    encode_message<remote_exec::contract::MessageKind::TransferComplete>(
-                        complete,
-                        backend.minor
-                    ),
-                    backend.minor,
-                    true
-                )));
-                return;
-            } else if (kind == remote_exec::contract::MessageKind::Error) {
-                auto error =
-                    decode_body<remote_exec::contract::MessageKind::Error>(body, backend.minor);
-                add_partial(error, backend.writer->abort());
-                result.kind = TransferResult::Kind::Failed;
-                result.output.reset(new TransferFrame(frame(
-                    encode_message<remote_exec::contract::MessageKind::Error>(error, backend.minor),
-                    backend.minor,
-                    true
-                )));
-                return;
-            } else
+            }
+            if (malformed || incomplete)
                 throw TransferFailure(
                     TransferRpcCode::BadRequest,
-                    "unexpected transfer import message"
+                    "transfer import stream ended during a frame or before completion"
                 );
-        }
-        if (malformed || incomplete)
-            throw TransferFailure(
-                TransferRpcCode::BadRequest,
-                "transfer import stream ended during a frame or before completion"
-            );
-    };
+        };
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::weak_ptr<TransferImportState> weak_state = state;
     work->done = [weak, weak_state, id, input_bytes](
