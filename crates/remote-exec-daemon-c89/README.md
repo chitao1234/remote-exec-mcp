@@ -94,7 +94,10 @@ make TARGET=os2 WATCOM=/opt/openwatcom-v2
 ```
 
 The Makefile exports `WATCOM` and a `LIB` path containing
-`lib386` and `lib386/os2`, and links with `system os2v2` + `lib os2386`.
+`lib386` and `lib386/os2`. It links with `system os2v2`, the classic
+`SO32DLL`/`TCP32DLL` import libraries generated during the build, and
+`os2386`. `TCP_NODEFLIB` suppresses the OpenWatcom socket headers' automatic
+`tcpip32.lib` import so the binaries target the older OS/2 TCP/IP stack.
 
 On OS/2, run the self-test:
 

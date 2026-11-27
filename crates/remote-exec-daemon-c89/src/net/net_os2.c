@@ -1,3 +1,7 @@
+/* Target the classic OS/2 stack (SO32DLL/TCP32DLL); the OpenWatcom socket
+   headers otherwise import the newer TCPIP32.DLL automatically. */
+#define TCP_NODEFLIB
+
 #include <errno.h>
 #include <nerrno.h>
 #include <stdio.h>

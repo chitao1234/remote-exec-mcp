@@ -5,6 +5,7 @@ CC ?= cc
 WATCOM ?= /opt/openwatcom-v2
 WCC ?= $(WATCOM)/binl64/wcc386
 WLINK ?= $(WATCOM)/binl64/wlink
+WLIB ?= $(WATCOM)/binl64/wlib
 
 export WATCOM
 export PATH := $(WATCOM)/binl64:$(WATCOM)/binl:$(PATH)
@@ -93,6 +94,9 @@ YAMUX_PEER_BIN = $(BUILD_DIR)/test-yamux-peer
 OS2_CFLAGS = -bt=OS2 -q -w4 -ox -i=include -i=$(WATCOM)/h -i=$(WATCOM)/h/os2
 OS2_OBJS = $(patsubst %.c,$(BUILD_DIR)/os2/%.o,$(COMMON_SRCS) $(OS2_BACKEND_SRCS))
 OS2_BIN = $(BUILD_DIR)/remote-exec-daemon-c89.exe
+OS2_SO32DLL_LIB = $(BUILD_DIR)/os2/so32dll.lib
+OS2_TCP32DLL_LIB = $(BUILD_DIR)/os2/tcp32dll.lib
+OS2_NET_LIBS = $(OS2_SO32DLL_LIB) $(OS2_TCP32DLL_LIB)
 
 OS2_TEST_CFLAGS = $(OS2_CFLAGS)
 OS2_TEST_OBJ_DIR = $(BUILD_DIR)/os2-tests/obj
@@ -172,12 +176,27 @@ $(BUILD_DIR)/fake/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(FAKE_CFLAGS) -c -o $@ $<
 
-$(OS2_BIN): $(OS2_OBJS)
+# Classic OS/2 TCP/IP stack: generate the import libraries used by the
+# daemon and peer instead of linking the newer tcpip32.lib.
+$(OS2_SO32DLL_LIB):
+	@mkdir -p $(dir $@)
+	$(WLIB) -b -n -q $@ \
+		++socket.SO32DLL ++bind.SO32DLL ++listen.SO32DLL ++accept.SO32DLL \
+		++connect.SO32DLL ++send.SO32DLL ++recv.SO32DLL ++select.SO32DLL \
+		++setsockopt.SO32DLL ++getsockname.SO32DLL ++ioctl.SO32DLL
+
+$(OS2_TCP32DLL_LIB):
+	@mkdir -p $(dir $@)
+	$(WLIB) -b -n -q $@ ++inet_addr.TCP32DLL \
+		++htonl.TCP32DLL ++htons.TCP32DLL ++ntohl.TCP32DLL ++ntohs.TCP32DLL
+
+$(OS2_BIN): $(OS2_OBJS) $(OS2_NET_LIBS)
 	@mkdir -p $(BUILD_DIR)/os2
 	@printf 'system os2v2\nname %s\n' '$@' > $(BUILD_DIR)/os2/link.lnk
 	@for f in $(OS2_OBJS); do printf 'file %s\n' "$$f" >> $(BUILD_DIR)/os2/link.lnk; done
+	@printf 'lib %s\n' '$(OS2_SO32DLL_LIB)' >> $(BUILD_DIR)/os2/link.lnk
+	@printf 'lib %s\n' '$(OS2_TCP32DLL_LIB)' >> $(BUILD_DIR)/os2/link.lnk
 	@printf 'lib os2386\n' >> $(BUILD_DIR)/os2/link.lnk
-	@printf 'lib tcpip32\n' >> $(BUILD_DIR)/os2/link.lnk
 	$(WLINK) @$(BUILD_DIR)/os2/link.lnk
 
 $(BUILD_DIR)/os2/%.o: %.c
@@ -209,12 +228,13 @@ $(OS2_TEST_YAMUX_BIN): $(OS2_TEST_YAMUX_OBJS)
 	@printf 'lib os2386\n' >> $@.lnk
 	$(WLINK) @$@.lnk
 
-$(OS2_PEER_BIN): $(OS2_PEER_OBJS)
+$(OS2_PEER_BIN): $(OS2_PEER_OBJS) $(OS2_NET_LIBS)
 	@mkdir -p $(dir $@)
 	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
 	@for f in $(OS2_PEER_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib %s\n' '$(OS2_SO32DLL_LIB)' >> $@.lnk
+	@printf 'lib %s\n' '$(OS2_TCP32DLL_LIB)' >> $@.lnk
 	@printf 'lib os2386\n' >> $@.lnk
-	@printf 'lib tcpip32\n' >> $@.lnk
 	$(WLINK) @$@.lnk
 
 $(POSIX_PEER_BIN): $(POSIX_PEER_OBJS)
