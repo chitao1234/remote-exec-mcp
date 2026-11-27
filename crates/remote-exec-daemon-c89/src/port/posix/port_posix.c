@@ -412,7 +412,7 @@ static void proc_stop(rex_proc *proc)
     proc->stdin_closed = REX_TRUE;
     pthread_cond_broadcast(&proc->cond);
     pthread_mutex_unlock(&proc->mutex);
-    if (proc->pid > 0)
+    if (proc->pid > 0 && kill(-proc->pid, SIGKILL) != 0)
         (void)kill(proc->pid, SIGKILL);
 }
 
@@ -463,6 +463,7 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
         return REX_ERR_IO;
     }
     if (pid == 0) {
+        (void)setpgid(0, 0);
         if (dup2(stdin_pipe[0], STDIN_FILENO) < 0
             || dup2(output_pipe[1], STDOUT_FILENO) < 0
             || dup2(output_pipe[1], STDERR_FILENO) < 0) {
@@ -479,6 +480,7 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
         execvp(shell, argv);
         _exit(127);
     }
+    (void)setpgid(pid, pid);
     close(stdin_pipe[0]);
     close(output_pipe[1]);
     proc = (rex_proc *)calloc(1U, sizeof(*proc));
