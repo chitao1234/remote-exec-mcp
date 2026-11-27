@@ -8,11 +8,12 @@ Implemented today:
 - Generated contract, message-kind, and ID-TLV headers/codecs.
 - Wire runtime and envelope codec.
 - Sans-I/O yamux state machine.
+- Reverse-mode registration, Hello/Welcome, and Activate/Activated.
 - POSIX, fake, and OS/2 port implementations.
 
-Broker handshake and exec are not implemented yet. `rex_spawn` and
-`rex_stdin_submit` return `unsupported`; the self-test exercises initialization,
-the wire codecs, and yamux.
+Exec is not implemented yet. `rex_spawn` and `rex_stdin_submit` return
+`unsupported`; the self-test exercises initialization, the wire codecs, and
+yamux.
 
 ## Layout
 
@@ -22,6 +23,8 @@ include/rex/generated/  generated contract, message, and wire-type headers
 src/core/               buffers, blocks, config, errors, logging, core loop
 src/wire/               wire runtime and envelope
 src/mux/                sans-I/O yamux state machine
+src/net/                POSIX/OS2 TCP transport
+src/runtime/            reverse-mode registration and handshake loop
 src/generated/          generated message table and ID-TLV codecs
 src/main.c              entry point
 src/port/posix/         POSIX backend (development/CI)
@@ -42,6 +45,18 @@ make TARGET=posix
 ./build/remote-exec-daemon-c89 --self-test config/daemon-c89.example.ini
 make test-wire
 make test-yamux
+```
+
+Run the daemon against a broker's reverse listener:
+
+```sh
+./build/remote-exec-daemon-c89 --run config/daemon-c89.example.ini
+```
+
+The reverse health check is an ignored broker test:
+
+```sh
+cargo test -p remote-exec-broker --test mcp_c89_daemon_reverse -- --ignored
 ```
 
 The yamux wire format is also checked against the Rust `remote-exec-mux`
@@ -78,7 +93,7 @@ remote-exec-daemon-c89.exe --self-test config\daemon-c89.example.ini
 
 ## Current limitations
 
-- No broker handshake/exec yet; spawn and stdin return `unsupported`.
+- Exec is not implemented yet; spawn and stdin return `unsupported`.
 - No TLS, replay/transcript, file/patch/image/transfer/forwarding, PTY, or
   text-encoding detection.
 

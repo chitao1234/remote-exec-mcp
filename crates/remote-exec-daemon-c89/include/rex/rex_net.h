@@ -1,0 +1,28 @@
+#ifndef REX_NET_H
+#define REX_NET_H
+
+#include "rex/rex_types.h"
+#include "rex/rex_error.h"
+
+typedef struct rex_net rex_net;
+
+rex_result rex_net_connect(
+    const char *host,
+    rex_u16 port,
+    rex_u32 timeout_ms,
+    rex_net **out,
+    rex_error *err
+);
+rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err);
+/* Returns REX_ERR_TIMEOUT when no bytes arrive in time; *got == 0 means EOF. */
+rex_result rex_net_recv(
+    rex_net *net,
+    void *data,
+    rex_size capacity,
+    rex_size *got,
+    rex_u32 timeout_ms,
+    rex_error *err
+);
+void rex_net_close(rex_net *net);
+
+#endif

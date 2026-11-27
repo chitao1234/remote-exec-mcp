@@ -1,0 +1,179 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "rex/rex_net.h"
+
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+struct rex_net {
+    int fd;
+};
+
+static rex_bool wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_error *err)
+{
+    fd_set set;
+    struct timeval timeout;
+    int result;
+
+    FD_ZERO(&set);
+    FD_SET(fd, &set);
+    timeout.tv_sec = (long)(timeout_ms / 1000U);
+    timeout.tv_usec = (long)((timeout_ms % 1000U) * 1000U);
+    if (writable)
+        result = select(fd + 1, NULL, &set, NULL, &timeout);
+    else
+        result = select(fd + 1, &set, NULL, NULL, &timeout);
+    if (result > 0)
+        return REX_TRUE;
+    if (result == 0)
+        return REX_FALSE;
+    if (errno == EINTR)
+        return wait_fd(fd, writable, timeout_ms, err);
+    rex_error_set(err, REX_ERR_IO, "socket select failed");
+    return REX_FALSE;
+}
+
+rex_result rex_net_connect(
+    const char *host,
+    rex_u16 port,
+    rex_u32 timeout_ms,
+    rex_net **out,
+    rex_error *err
+)
+{
+    rex_net *net;
+    struct sockaddr_in address;
+    int fd;
+    int flags;
+    int error = 0;
+    socklen_t length = (socklen_t)sizeof(error);
+
+    if (out == NULL || host == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net connect");
+        return REX_ERR_INVALID;
+    }
+    signal(SIGPIPE, SIG_IGN);
+    net = (rex_net *)calloc(1U, sizeof(*net));
+    if (net == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        free(net);
+        rex_error_set(err, REX_ERR_IO, "socket creation failed");
+        return REX_ERR_IO;
+    }
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &address.sin_addr) != 1) {
+        close(fd);
+        free(net);
+        rex_error_set(err, REX_ERR_INVALID, "reverse host must be an IPv4 address");
+        return REX_ERR_INVALID;
+    }
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0)
+        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        if (errno != EINPROGRESS) {
+            close(fd);
+            free(net);
+            rex_error_set(err, REX_ERR_IO, "socket connect failed");
+            return REX_ERR_IO;
+        }
+        if (!wait_fd(fd, 1, timeout_ms, err)) {
+            close(fd);
+            free(net);
+            rex_error_set(err, REX_ERR_TIMEOUT, "socket connect timed out");
+            return REX_ERR_TIMEOUT;
+        }
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error != 0) {
+            close(fd);
+            free(net);
+            rex_error_set(err, REX_ERR_IO, "socket connect failed");
+            return REX_ERR_IO;
+        }
+    }
+    flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0)
+        (void)fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    net->fd = fd;
+    *out = net;
+    return REX_OK;
+}
+
+rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err)
+{
+    const rex_u8 *bytes = (const rex_u8 *)data;
+    rex_size offset = 0U;
+
+    if (net == NULL || (data == NULL && len != 0U)) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net send");
+        return REX_ERR_INVALID;
+    }
+    while (offset < len) {
+        ssize_t written = send(net->fd, bytes + offset, len - offset, 0);
+        if (written < 0) {
+            if (errno == EINTR)
+                continue;
+            rex_error_set(err, REX_ERR_IO, "socket send failed");
+            return REX_ERR_IO;
+        }
+        if (written == 0) {
+            rex_error_set(err, REX_ERR_IO, "socket send closed");
+            return REX_ERR_IO;
+        }
+        offset += (rex_size)written;
+    }
+    return REX_OK;
+}
+
+rex_result rex_net_recv(
+    rex_net *net,
+    void *data,
+    rex_size capacity,
+    rex_size *got,
+    rex_u32 timeout_ms,
+    rex_error *err
+)
+{
+    ssize_t count;
+
+    if (got != NULL)
+        *got = 0U;
+    if (net == NULL || data == NULL || got == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net recv");
+        return REX_ERR_INVALID;
+    }
+    if (!wait_fd(net->fd, 0, timeout_ms, err))
+        return REX_ERR_TIMEOUT;
+    count = recv(net->fd, data, capacity, 0);
+    if (count < 0) {
+        if (errno == EINTR)
+            return rex_net_recv(net, data, capacity, got, timeout_ms, err);
+        rex_error_set(err, REX_ERR_IO, "socket recv failed");
+        return REX_ERR_IO;
+    }
+    *got = (rex_size)count;
+    return REX_OK;
+}
+
+void rex_net_close(rex_net *net)
+{
+    if (net == NULL)
+        return;
+    if (net->fd >= 0)
+        close(net->fd);
+    free(net);
+}

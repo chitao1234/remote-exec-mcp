@@ -27,11 +27,14 @@ WIRE_SRCS = \
 	src/generated/wire_tlv.c
 
 MUX_SRCS = src/mux/yamux.c
+RUNTIME_SRCS = src/runtime/reverse.c
+NET_POSIX_SRCS = src/net/net_posix.c
+NET_OS2_SRCS = src/net/net_os2.c
 
-COMMON_SRCS = src/main.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS)
-POSIX_BACKEND_SRCS = src/port/posix/port_posix.c
-FAKE_BACKEND_SRCS = src/port/fake/port_fake.c
-OS2_BACKEND_SRCS = src/port/os2/port_os2.c
+COMMON_SRCS = src/main.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) $(RUNTIME_SRCS)
+POSIX_BACKEND_SRCS = src/port/posix/port_posix.c $(NET_POSIX_SRCS)
+FAKE_BACKEND_SRCS = src/port/fake/port_fake.c $(NET_POSIX_SRCS)
+OS2_BACKEND_SRCS = src/port/os2/port_os2.c $(NET_OS2_SRCS)
 
 POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread
 POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(COMMON_SRCS) $(POSIX_BACKEND_SRCS))
@@ -114,6 +117,7 @@ $(OS2_BIN): $(OS2_OBJS)
 	@printf 'system os2v2\nname %s\n' '$@' > $(BUILD_DIR)/os2/link.lnk
 	@for f in $(OS2_OBJS); do printf 'file %s\n' "$$f" >> $(BUILD_DIR)/os2/link.lnk; done
 	@printf 'lib os2386\n' >> $(BUILD_DIR)/os2/link.lnk
+	@printf 'lib tcpip32\n' >> $(BUILD_DIR)/os2/link.lnk
 	$(WLINK) @$(BUILD_DIR)/os2/link.lnk
 
 $(BUILD_DIR)/os2/%.o: %.c

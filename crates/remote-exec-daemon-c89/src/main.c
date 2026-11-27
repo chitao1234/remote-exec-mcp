@@ -5,6 +5,7 @@
 #include "rex/rex_core.h"
 #include "rex/rex_log.h"
 #include "rex/rex_port.h"
+#include "rex/rex_reverse.h"
 
 static void usage(const char *program)
 {
@@ -70,16 +71,11 @@ int main(int argc, char **argv)
 
     rex_log(port, REX_LOG_INFO, "c89 daemon starting");
 
-    if (run && strcmp(rex_port_name(port), "fake") == 0) {
-        fprintf(stderr, "fake port has no event source; running self-test instead\n");
-        run = REX_FALSE;
-        self_test = REX_TRUE;
-    }
     if (!run)
         self_test = REX_TRUE;
 
     if (run) {
-        result = rex_core_run(&core, &err);
+        result = rex_reverse_run(&core, &err);
         if (result != REX_OK)
             fprintf(stderr, "run: %s\n", err.message);
     }
