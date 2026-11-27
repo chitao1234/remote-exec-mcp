@@ -32,31 +32,6 @@ presence = "required"
 id = 4
 presence = "required"
 
-[struct.FileReadResponse]
-[struct.FileReadResponse.fields.output]
-id = 1
-presence = "required"
-[struct.FileReadResponse.fields.lines_returned]
-id = 2
-presence = "required"
-[struct.FileReadResponse.fields.total_lines]
-id = 3
-presence = "optional"
-[struct.FileReadResponse.fields.eof]
-id = 4
-presence = "required"
-
-[struct.FileWriteRequest]
-[struct.FileWriteRequest.fields.path]
-id = 1
-presence = "required"
-[struct.FileWriteRequest.fields.content]
-id = 2
-presence = "required"
-[struct.FileWriteRequest.fields.max_bytes]
-id = 3
-presence = "required"
-
 [struct.FileWriteResponse]
 [struct.FileWriteResponse.fields.created]
 id = 1
@@ -99,18 +74,6 @@ id = 2
 presence = "optional"
 [struct.ImageReadRequest.fields.detail]
 id = 3
-presence = "optional"
-
-[struct.ImageReadResponse]
-# Field 1 held the removed internal data URL; it is not reused.
-[struct.ImageReadResponse.fields.mime_type]
-id = 3
-presence = "required"
-[struct.ImageReadResponse.fields.bytes]
-id = 4
-presence = "required"
-[struct.ImageReadResponse.fields.detail]
-id = 2
 presence = "optional"
 
 [struct.PatchApplyRequest]

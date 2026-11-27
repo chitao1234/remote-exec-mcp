@@ -155,10 +155,13 @@ inline std::vector<std::uint8_t> large_image() {
     return image;
 }
 
-inline remote_exec::wire::ImageReadResponse decode_completed_image(
-    const std::vector<std::uint8_t>& frames
-) {
-    remote_exec::wire::ImageReadResponse result;
+struct CompletedImage {
+    std::vector<std::uint8_t> bytes;
+    remote_exec::wire::ImageReadComplete metadata;
+};
+
+inline CompletedImage decode_completed_image(const std::vector<std::uint8_t>& frames) {
+    CompletedImage result;
     std::size_t offset = 0U;
     bool complete = false;
     while (offset < frames.size()) {
@@ -173,9 +176,7 @@ inline remote_exec::wire::ImageReadResponse decode_completed_image(
             result.bytes.insert(result.bytes.end(), body.begin(), body.end());
         } else {
             TEST_ASSERT_EQ((kind), (MessageKind::ImageReadComplete));
-            const auto metadata = decode_tlv<remote_exec::wire::ImageReadComplete>(body);
-            result.mime_type = metadata.mime_type;
-            result.detail = metadata.detail;
+            result.metadata = decode_tlv<remote_exec::wire::ImageReadComplete>(body);
             complete = true;
         }
     }
@@ -328,8 +329,8 @@ void test_image_response_uses_small_independent_fragments_and_waits_for_drain() 
     on_loop(fixture.loop, [&]() {
         const auto decoded = streamed_response_tests::decode_completed_image(received);
         TEST_ASSERT_EQ((decoded.bytes), (image));
-        TEST_ASSERT_EQ((decoded.mime_type), ("image/png"));
-        TEST_ASSERT(decoded.detail.has && decoded.detail.value == "original");
+        TEST_ASSERT_EQ((decoded.metadata.mime_type), ("image/png"));
+        TEST_ASSERT(decoded.metadata.detail.has && decoded.metadata.detail.value == "original");
         TEST_ASSERT(fragments >= 4U); // Last data and terminal share one producer result.
         TEST_ASSERT_EQ((fixture.resets.load()), (0U));
     });

@@ -1,4 +1,4 @@
-use remote_exec_proto::generated::wire_tlv::{ExecOutputChunkView, ImageReadResponseView};
+use remote_exec_proto::generated::wire_tlv::ExecOutputChunkView;
 use remote_exec_proto::id_tlv;
 use remote_exec_proto::id_tlv::value::{CodecError, Value, decode, encode};
 use remote_exec_proto::message_codec::{self, OwnedPayload};
@@ -11,7 +11,7 @@ mod generated_minor_tlv;
 mod minor_fixture;
 
 #[test]
-fn owned_hot_payloads_retain_the_original_allocation_and_wire_bytes() {
+fn owned_exec_output_retains_the_original_allocation_and_wire_bytes() {
     let text = "output data ".repeat(8192);
     let original_text = text.as_ptr();
     let output = ExecOutputChunk {
@@ -26,28 +26,10 @@ fn owned_hot_payloads_retain_the_original_allocation_and_wire_bytes() {
         .flat_map(|part| part.iter().copied())
         .collect();
     assert_eq!(encoded, expected);
-
-    let bytes = vec![0xff; 128 * 1024];
-    let original_bytes = bytes.as_ptr();
-    let image = remote_exec_proto::rpc::ImageReadResponse {
-        mime_type: "image/x".into(),
-        bytes: id_tlv::value::Binary(bytes),
-        detail: Some("original".into()),
-    };
-    let expected = encode(&image, 0).unwrap();
-    let chunks = image.into_message_body(0).unwrap().into_chunks();
-    assert!(chunks.iter().any(|part| part.as_ptr() == original_bytes));
-    assert_eq!(
-        chunks
-            .iter()
-            .flat_map(|part| part.iter().copied())
-            .collect::<Vec<_>>(),
-        expected
-    );
 }
 
 #[test]
-fn hot_views_borrow_payloads_and_keep_optional_presence() {
+fn exec_output_view_borrows_text_from_the_message() {
     let output = bytes::Bytes::from(vector_bytes(
         include_str!("fixtures/typed_tlv_vectors.txt"),
         "output_chunk",
@@ -62,18 +44,6 @@ fn hot_views_borrow_payloads_and_keep_optional_presence() {
     };
     drop(output);
     assert_eq!(text, b"END"[..]);
-    let image = vector_bytes(
-        include_str!("fixtures/borrowed_tlv_vectors.txt"),
-        "image_optional_empty",
-    );
-    let view = ImageReadResponseView::decode(&image, 0).unwrap();
-    assert_eq!(view.mime_type, "image/x");
-    assert_eq!(view.detail, Some(""));
-    assert_eq!(view.bytes, &[0, 255, b'"', b'\\']);
-    assert!(view.bytes.as_ptr() >= image.as_ptr());
-    assert!(view.bytes.as_ptr_range().end <= image.as_ptr_range().end);
-    let owned = decode::<remote_exec_proto::rpc::ImageReadResponse>(&image, 0).unwrap();
-    assert_eq!(encode(&owned, 0).unwrap(), image);
 }
 
 #[test]
@@ -88,17 +58,6 @@ fn borrowed_readers_match_owned_validation_and_unknown_field_rules() {
         let bytes = vector_bytes(vectors, name);
         let owned = decode::<ExecOutputChunk>(&bytes, 0).map(|_| ());
         let borrowed = ExecOutputChunkView::decode(&bytes, 0).map(|_| ());
-        assert!(owned.is_err(), "{name}");
-        assert_eq!(owned, borrowed, "{name}");
-    }
-    for name in [
-        "image_missing_bytes",
-        "image_duplicate_bytes",
-        "image_invalid_mime",
-    ] {
-        let bytes = vector_bytes(vectors, name);
-        let owned = decode::<remote_exec_proto::rpc::ImageReadResponse>(&bytes, 0).map(|_| ());
-        let borrowed = ImageReadResponseView::decode(&bytes, 0).map(|_| ());
         assert!(owned.is_err(), "{name}");
         assert_eq!(owned, borrowed, "{name}");
     }
@@ -177,7 +136,7 @@ fn shared_typed_vectors() {
         };
     }
     sample!(Hello, "hello");
-    sample!(remote_exec_proto::rpc::ImageReadResponse, "image_read");
+    sample!(ImageReadComplete, "image_read_complete");
     sample!(Welcome, "welcome");
     sample!(Activate, "activate");
     sample!(Activated, "activated");

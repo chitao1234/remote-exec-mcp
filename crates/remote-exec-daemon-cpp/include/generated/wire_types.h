@@ -581,19 +581,6 @@ struct FileReadRequest {
     std::uint64_t max_bytes{};
 };
 
-struct FileReadResponse {
-    std::string output{};
-    std::uint64_t lines_returned{};
-    Optional<std::uint64_t> total_lines{};
-    bool eof{};
-};
-
-struct FileWriteRequest {
-    std::string path{};
-    std::string content{};
-    std::uint64_t max_bytes{};
-};
-
 struct FileWriteResponse {
     bool created{};
     std::uint64_t line_count{};
@@ -709,12 +696,6 @@ struct ImageReadComplete {
 struct ImageReadRequest {
     std::string path{};
     Optional<std::string> workdir{};
-    Optional<std::string> detail{};
-};
-
-struct ImageReadResponse {
-    std::string mime_type{};
-    std::vector<std::uint8_t> bytes{};
     Optional<std::string> detail{};
 };
 

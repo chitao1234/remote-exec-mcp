@@ -485,24 +485,6 @@ bool check_hot_codec(
     return remote_exec::id_tlv::encode_owned(std::move(owned), 0U).flatten() == bytes;
 }
 
-bool check_hot_codec(
-    const remote_exec::wire::ImageReadResponse& value,
-    const std::vector<std::uint8_t>& bytes
-) {
-    remote_exec::id_tlv::ImageReadResponseView view;
-    std::string error;
-    if (!remote_exec::id_tlv::decode_view(ByteView(bytes.data(), bytes.size()), &view, 0U, &error)
-        || !matches(view.mime_type, value.mime_type) || view.detail.has != value.detail.has
-        || (view.detail.has && !matches(view.detail.value, value.detail.value))
-        || view.bytes.size != value.bytes.size()
-        || !std::equal(view.bytes.data, view.bytes.data + view.bytes.size, value.bytes.begin())
-        || view.bytes.data < bytes.data()
-        || view.bytes.data + view.bytes.size > bytes.data() + bytes.size())
-        return false;
-    auto owned = value;
-    return remote_exec::id_tlv::encode_owned(std::move(owned), 0U).flatten() == bytes;
-}
-
 template <typename T>
 bool check_typed(
     const std::string& dir,
@@ -551,15 +533,6 @@ bool check_borrowed_vectors(const std::string& dir) {
             if (expected
                 && (owned.from_offset != view.from_offset || !matches(view.text, owned.text)))
                 return false;
-        } else if (name.compare(0U, 6U, "image_") == 0) {
-            wire::ImageReadResponse owned;
-            id_tlv::ImageReadResponseView view;
-            const bool expected = name == "image_optional_empty";
-            if (id_tlv::decode(bytes, &owned, 0U, &error) != expected
-                || id_tlv::decode_view(body, &view, 0U, &error) != expected)
-                return false;
-            if (expected && !check_hot_codec(owned, bytes))
-                return false;
         } else if (name.compare(0U, 7U, "borrow_") == 0) {
             for (std::uint16_t minor = 0U; minor <= 1U; ++minor) {
                 wire::BorrowRecord owned;
@@ -590,14 +563,7 @@ bool check_borrowed_vectors(const std::string& dir) {
     auto encoded_output = id_tlv::encode_owned(std::move(output), 0U);
     bool retained_text = false;
     encoded_output.for_each([&](ByteView part) { retained_text |= part.data == original_text; });
-    wire::ImageReadResponse image;
-    image.mime_type = "image/x";
-    image.bytes.assign(128U * 1024U, 255U);
-    const auto original_bytes = image.bytes.data();
-    auto encoded_image = id_tlv::encode_owned(std::move(image), 0U);
-    bool retained_bytes = false;
-    encoded_image.for_each([&](ByteView part) { retained_bytes |= part.data == original_bytes; });
-    return retained_text && retained_bytes;
+    return retained_text;
 }
 
 template <typename T> bool rejects_old_minor_encoding(const T& value) {
@@ -733,12 +699,12 @@ bool check_typed_vectors(const std::string& dir) {
         continue;                                                                                  \
     }
         CHECK_TYPED(Hello, "hello")
-        CHECK_TYPED(ImageReadResponse, "image_read")
         CHECK_TYPED(Welcome, "welcome")
         CHECK_TYPED(Activate, "activate")
         CHECK_TYPED(Activated, "activated")
         CHECK_TYPED(FileReadComplete, "file_read_complete")
         CHECK_TYPED(FileWriteStart, "file_write_start")
+        CHECK_TYPED(ImageReadComplete, "image_read_complete")
         CHECK_TYPED(ExecWriteStart, "exec_write_start")
         CHECK_TYPED(ExecOutputChunk, "output_chunk")
         CHECK_TYPED(ExecOpen, "exec_open_start")
