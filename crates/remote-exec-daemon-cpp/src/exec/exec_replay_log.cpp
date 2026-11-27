@@ -304,6 +304,7 @@ void ExecReplayLog::publish_terminal(const remote_exec::wire::SourceTerminal& te
     if (terminal.final_offset != total_bytes_.load())
         throw std::logic_error("exec terminal does not match captured output");
     terminal_ = std::make_shared<const remote_exec::wire::SourceTerminal>(terminal);
+    terminal_published_.store(true);
     changed_locked();
 }
 

@@ -94,10 +94,6 @@ struct ExecPumpResult {
     std::deque<ExecPendingFrame> frames;
     std::string read_failure;
 };
-struct ExecObservedSnapshot {
-    std::uint64_t version;
-    ExecReplayLog::Snapshot snapshot;
-};
 struct ExecProgressWork {
     explicit ExecProgressWork(std::uint64_t value) : requested(value) {}
     std::atomic<std::uint64_t> requested;
@@ -112,7 +108,7 @@ struct ExecAttachState {
     std::shared_ptr<ExecPumpResult> pump;
     std::shared_ptr<ExecProgressWork> progress;
     ReconnectDiagnostics trim_diagnostics;
-    std::shared_ptr<ExecObservedSnapshot> observed;
+    bool replay_prepared = false;
     std::shared_ptr<remote_exec::mux::ReceiveInput> input;
     std::deque<ExecPendingFrame> pending;
     std::shared_ptr<ExecStartup> startup;
@@ -151,13 +147,13 @@ struct RpcRequestBody {
     OwnedBytes bytes;
 };
 
-ExecPumpResult compute_exec_pump(
+void compute_exec_pump(
+    ExecPumpResult& result,
     const std::shared_ptr<ExecReplayLog>& output,
     std::uint64_t from_offset,
     bool include_replay,
     std::uint16_t minor
 ) {
-    ExecPumpResult result;
     result.snapshot = output->snapshot();
     auto cursor = from_offset;
     auto frame = [&](EncodedMessage message, std::uint64_t offset) {
@@ -205,7 +201,6 @@ ExecPumpResult compute_exec_pump(
             ),
             cursor
         );
-    return result;
 }
 
 namespace {
@@ -1378,22 +1373,23 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
             options_.reset(stream_id);
         return;
     }
-    const auto version = state->output->version();
-    if (state->observed && state->observed->version == version
-        && state->next_offset >= state->observed->snapshot.total_bytes
-        && !state->observed->snapshot.terminal)
+    // Once caught up, a trim alone cannot expose data or a gap: the replay
+    // floor is at or before the committed end. A subsequent append or terminal
+    // publication still notifies the attachment on its loop.
+    if (state->replay_prepared && state->next_offset >= state->output->total_bytes()
+        && !state->output->terminal_published())
         return;
     const auto result = std::make_shared<ExecPumpResult>();
     state->pump = result;
     const auto cursor = state->next_offset;
-    const bool include_replay = !state->observed;
+    const bool include_replay = !state->replay_prepared;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::uint16_t minor = protocol_minor_;
     state->output->enqueue_io(
         [state, result, cursor, include_replay, minor]() {
-            *result = compute_exec_pump(state->output, cursor, include_replay, minor);
+            compute_exec_pump(*result, state->output, cursor, include_replay, minor);
         },
-        [weak, state, result, stream_id, version](std::exception_ptr read_failure) {
+        [weak, state, result, stream_id](std::exception_ptr read_failure) {
             if (read_failure) {
                 result->snapshot = state->output->snapshot();
                 result->read_failure = exception_message(read_failure);
@@ -1405,9 +1401,7 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
             if (found == self->exec_attaches_.end() || found->second != state)
                 return;
             state->pump.reset();
-            state->observed = std::make_shared<ExecObservedSnapshot>();
-            state->observed->version = version;
-            state->observed->snapshot = result->snapshot;
+            state->replay_prepared = true;
             if (!result->read_failure.empty()) {
                 log_message(
                     LOG_ERROR,

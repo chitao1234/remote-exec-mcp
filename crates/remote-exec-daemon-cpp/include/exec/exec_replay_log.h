@@ -58,6 +58,7 @@ public:
 
     std::uint64_t earliest_offset() const;
     std::uint64_t total_bytes() const;
+    bool terminal_published() const { return terminal_published_.load(); }
     std::shared_ptr<const remote_exec::wire::SourceTerminal> terminal() const;
     std::uint64_t subscribe(const std::function<void()>& changed);
     void unsubscribe(std::uint64_t subscription);
@@ -129,6 +130,7 @@ private:
     std::uint64_t earliest_offset_;
     std::atomic<std::uint64_t> total_bytes_;
     std::shared_ptr<const remote_exec::wire::SourceTerminal> terminal_;
+    std::atomic<bool> terminal_published_{false};
     bool retention_active_;
     std::uint64_t retention_floor_;
     std::atomic<bool> discard_;
