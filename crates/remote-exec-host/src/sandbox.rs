@@ -93,7 +93,10 @@ impl SandboxError {
                 path, access, rule, ..
             } => {
                 if let Some(path) = path {
-                    facts.push(("path", ExtensionValue::string(path.to_string_lossy())));
+                    facts.push((
+                        "path",
+                        ExtensionValue::string(host_path::display_path(path)),
+                    ));
                 }
                 if let Some(access) = access {
                     facts.push(("access", ExtensionValue::string(access.label())));
@@ -101,13 +104,16 @@ impl SandboxError {
                 if let Some(rule) = rule {
                     facts.push((
                         "sandbox_rule",
-                        ExtensionValue::string(rule.to_string_lossy()),
+                        ExtensionValue::string(host_path::display_path(rule)),
                     ));
                 }
             }
             Self::NotAbsolute { path, access } => {
                 facts.push(("reason", ExtensionValue::string("path_not_absolute")));
-                facts.push(("path", ExtensionValue::string(path.to_string_lossy())));
+                facts.push((
+                    "path",
+                    ExtensionValue::string(host_path::display_path(path)),
+                ));
                 if let Some(access) = access {
                     facts.push(("access", ExtensionValue::string(access.label())));
                 }

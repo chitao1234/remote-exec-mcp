@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "core/stdio_retry.h"
+#include "core/utf8_text.h"
 #include "platform/path_utils.h"
 #include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
@@ -47,6 +48,17 @@ void set_lifecycle_observer_for_testing(const std::function<void(bool)>& observe
 namespace {
 
 const std::size_t EXPORT_CHUNK_BYTES = 256U * 1024U;
+
+void require_wire_path(const std::string& path, TransferRpcCode code) {
+    if (!utf8_text::valid(reinterpret_cast<const std::uint8_t*>(path.data()), path.size()))
+        throw TransferFailure(
+            code,
+            "transfer path or symlink target is not valid UTF-8",
+            "reason",
+            "non_utf8_path"
+        )
+            .with_path(path);
+}
 
 TransferFailure transfer_io_failure(
     TransferRpcCode code,
@@ -132,7 +144,7 @@ void warn(
     if (warnings != nullptr) {
         TransferWarning warning;
         warning.code = code;
-        warning.message = message;
+        warning.message = utf8_text::diagnostic(message);
         append_transfer_warning(*warnings, warning);
     }
 }
@@ -353,6 +365,8 @@ PreparedExport prepare_export(
         root.source_path.value = kind == remote_exec::wire::RootKind::Symlink
                                      ? entry_location(source)
                                      : actual_components(canonicalize_for_sandbox(source));
+        require_wire_path(root.name, TransferRpcCode::SourceUnsupported);
+        require_wire_path(root.source_path.value, TransferRpcCode::SourceUnsupported);
         result.roots.push_back(root);
         ExportRoot prepared;
         prepared.path = source;
@@ -466,6 +480,7 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
             path = path_utils::join_path(parent->path, child.name);
             relative = normalize_relative(parent->rel, child.name);
             depth = parent->depth + 1U;
+            require_wire_path(relative, TransferRpcCode::SourceUnsupported);
             if ((child.is_directory && matcher_->is_excluded_directory(relative))
                 || (!child.is_directory && matcher_->is_excluded_path(relative)))
                 continue;
@@ -501,6 +516,7 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
                         native_code
                     );
                 }
+                require_wire_path(target, TransferRpcCode::SourceUnsupported);
                 step->kind = ExportStep::EntryStart;
                 step->entry_start = remote_exec::wire::EntryStart();
                 step->entry_start.root_index = static_cast<std::uint32_t>(root_index_);
@@ -815,6 +831,7 @@ PreparedImport prepare_import(
     for (std::size_t i = 0U; i < plan.root_paths.size(); ++i) {
         check_stop(stop);
         const std::string position = entry_location(plan.root_paths[i]);
+        require_wire_path(position, TransferRpcCode::DestinationUnsupported);
         for (const auto& previous : positions) {
             if (paths_overlap(position, previous)) {
                 throw TransferFailure(

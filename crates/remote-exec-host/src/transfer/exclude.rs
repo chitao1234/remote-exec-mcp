@@ -44,7 +44,7 @@ impl ExcludeMatcher {
     }
 }
 
-pub(crate) fn normalize_relative_path(path: &Path) -> String {
+pub(crate) fn normalize_relative_path(path: &Path) -> Result<String, crate::error::TransferError> {
     let mut normalized = String::new();
     for component in path.components() {
         match component {
@@ -52,7 +52,7 @@ pub(crate) fn normalize_relative_path(path: &Path) -> String {
                 if !normalized.is_empty() {
                     normalized.push('/');
                 }
-                normalized.push_str(&part.to_string_lossy());
+                normalized.push_str(super::path::source_path_text(Path::new(part))?);
             }
             Component::CurDir => {}
             Component::ParentDir => {
@@ -64,7 +64,7 @@ pub(crate) fn normalize_relative_path(path: &Path) -> String {
             Component::RootDir | Component::Prefix(_) => {}
         }
     }
-    normalized
+    Ok(normalized)
 }
 
 #[cfg(test)]

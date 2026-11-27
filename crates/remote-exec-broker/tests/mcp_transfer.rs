@@ -130,6 +130,42 @@ async fn transfer_files_defaults_to_merge_overwrite() {
     fixture.shutdown().await;
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn transfer_files_replace_distinguishes_native_names_from_replacement_characters() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let source = local_dir(&fixture).join("source");
+    let destination = local_dir(&fixture).join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    let name = "\u{fffd}.txt";
+    let stale = destination.join(OsString::from_vec(b"\xff.txt".to_vec()));
+    std::fs::write(source.join(name), b"new").unwrap();
+    std::fs::write(&stale, b"stale").unwrap();
+
+    let result = fixture
+        .call_tool(
+            "transfer_files",
+            serde_json::json!({
+                "source": {"target": "local", "path": authorized_path(&source)},
+                "destination": {"target": "local", "path": authorized_path(&destination)},
+                "destination_mode": "exact",
+                "overwrite": "replace",
+                "create_parent": false
+            }),
+        )
+        .await;
+
+    assert_eq!(result.structured_content["destination_state"], "replaced");
+    assert_eq!(std::fs::read(destination.join(name)).unwrap(), b"new");
+    assert!(!stale.exists());
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
+    fixture.shutdown().await;
+}
+
 #[tokio::test]
 async fn transfer_files_into_directory_resolves_single_source_basename() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;

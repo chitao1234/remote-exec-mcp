@@ -181,6 +181,39 @@ void test_typed_message_binding() {
         TEST_ASSERT(structured.details.get("sandbox_rule"));
         TEST_ASSERT(structured.details.get("reason"));
     }
+    // Error context contains native bytes even though protocol strings are
+    // UTF-8. Keep errno and the domain code while escaping only display text.
+    const std::string native_path = std::string("/tmp/raw-") + char(0xff);
+    try {
+        throw TransferFailure(TransferRpcCode::SourceMissing, "missing `" + native_path + "`")
+            .with_path(native_path)
+            .with_errno(ENOENT);
+    } catch (...) {
+        const auto structured = rpc_failure(std::current_exception());
+        TEST_ASSERT_EQ((structured.code), ("transfer_source_missing"));
+        TEST_ASSERT_EQ((structured.message), ("missing `/tmp/raw-\\xFF`"));
+        TEST_ASSERT_EQ((structured.system.value.os_code.value), (ENOENT));
+        std::string path;
+        TEST_ASSERT(
+            structured.details.get("path")->get(remote_exec::id_tlv::ExtensionKind::String, &path)
+        );
+        TEST_ASSERT_EQ((path), ("/tmp/raw-\\xFF"));
+        const auto encoded = remote_exec::id_tlv::encode(structured, 0U);
+        TEST_ASSERT(!encoded.empty());
+    }
+    try {
+        throw SandboxError(
+            "denied " + native_path,
+            "read",
+            native_path,
+            native_path,
+            "denied_by_rule"
+        );
+    } catch (...) {
+        const auto structured = rpc_failure(std::current_exception());
+        TEST_ASSERT_EQ((structured.code), ("sandbox_denied"));
+        TEST_ASSERT(!remote_exec::id_tlv::encode(structured, 0U).empty());
+    }
 }
 
 void test_message_factories_reject_unsendable_payloads() {

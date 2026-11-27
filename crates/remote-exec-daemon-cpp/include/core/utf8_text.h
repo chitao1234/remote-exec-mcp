@@ -75,6 +75,35 @@ inline bool valid(const std::uint8_t* bytes, std::size_t size) {
     return true;
 }
 
+// Native POSIX names and exception text can contain arbitrary bytes. This is
+// display text only: never feed the escaped result back into a filesystem call.
+inline std::string diagnostic(const std::string& bytes) {
+    std::string text;
+    text.reserve(bytes.size());
+    const char hex[] = "0123456789ABCDEF";
+    for (std::size_t offset = 0U; offset < bytes.size();) {
+        const auto lead = static_cast<unsigned char>(bytes[offset]);
+        const auto length = sequence_length(lead);
+        bool complete = length != 0U && length <= bytes.size() - offset;
+        for (std::size_t index = 1U; complete && index < length; ++index)
+            complete = is_valid_sequence_byte(
+                lead,
+                index,
+                static_cast<unsigned char>(bytes[offset + index])
+            );
+        if (complete) {
+            text.append(bytes, offset, length);
+            offset += length;
+        } else {
+            text += "\\x";
+            text.push_back(hex[lead >> 4U]);
+            text.push_back(hex[lead & 0x0FU]);
+            ++offset;
+        }
+    }
+    return text;
+}
+
 inline unsigned int decode_codepoint(const std::string& utf8) {
     if (utf8.empty()) {
         return 0U;

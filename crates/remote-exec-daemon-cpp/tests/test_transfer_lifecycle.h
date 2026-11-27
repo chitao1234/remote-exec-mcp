@@ -41,12 +41,25 @@ public:
     std::function<std::size_t(std::uint32_t)> queued_bytes;
     std::function<void(std::uint32_t, std::size_t)> consumed;
 
-    explicit TransferHarness(std::size_t queue = 8U, bool with_exec = false) : pool(1U, queue) {
+    explicit TransferHarness(
+        std::size_t queue = 8U,
+        bool with_exec = false,
+        bool with_sandbox = false
+    )
+        : pool(1U, queue) {
         test_fs::create_directories(root);
         config.default_workdir = root.string();
         config.target = "transfer-owner";
         config.daemon_id = config.target;
         metadata.daemon_instance_id = "transfer-instance";
+        if (with_sandbox) {
+            FilesystemSandbox policy;
+            policy.read.allow_present = true;
+            policy.read.allow.push_back(root.string());
+            policy.read.deny.push_back((root / "private").string());
+            sandbox.compiled = compile_filesystem_sandbox(policy);
+            sandbox.enabled = true;
+        }
         if (with_exec) {
             config.exec_replay.dir = (root / "replay").string();
             metadata.default_shell = platform::resolve_default_shell("");
@@ -473,6 +486,135 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
     TEST_ASSERT_EQ((fixture.resets.load()), (0U));
 }
 
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
+    for (const bool symlink_target : {false, true}) {
+        TransferHarness fixture;
+        const auto source = fixture.root / "source";
+        const auto native_name = std::string("raw-") + char(0xff);
+        if (symlink_target) {
+            test_fs::create_symlink(test_fs::path::physical(native_name), source);
+        } else {
+            test_fs::create_directories(source);
+            test_fs::write_file_bytes(
+                test_fs::path::physical(source.string() + "/" + native_name),
+                "native contents"
+            );
+        }
+        const auto released = std::make_shared<std::atomic<unsigned>>(0U);
+        transfer_stream::set_lifecycle_observer_for_testing([released](bool importing) {
+            if (!importing)
+                released->fetch_add(1U);
+        });
+        remote_exec::wire::ExportOpen open;
+        open.transfer_id = "non-utf8-source";
+        open.sources.push_back(source.string());
+        open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
+        on_loop(fixture.loop, [&]() {
+            fixture.session->on_stream_opened(3U);
+            fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
+        });
+        TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
+        remote_exec::wire::TransferAccept accept;
+        accept.compression = remote_exec::wire::TransferCompression::None;
+        accept.root_plan.push_back("source");
+        fixture.feed(3U, MessageKind::TransferAccept, accept);
+        for (;;) {
+            const auto reply = fixture.reply(3U);
+            TEST_ASSERT(
+                reply.kind != MessageKind::RawData && reply.kind != MessageKind::TransferComplete
+            );
+            if (reply.kind != MessageKind::Error)
+                continue;
+            const auto failure = decode_tlv<remote_exec::wire::Error>(reply.body);
+            TEST_ASSERT(reply.finish);
+            TEST_ASSERT_EQ((failure.code), ("transfer_source_unsupported"));
+            std::string path;
+            TEST_ASSERT(
+                failure.details.get("path")->get(remote_exec::id_tlv::ExtensionKind::String, &path)
+            );
+            TEST_ASSERT_NE((path.find("\\xFF")), (std::string::npos));
+            TEST_ASSERT_EQ((released->load()), (1U));
+            break;
+        }
+        transfer_stream::set_lifecycle_observer_for_testing({});
+        fixture.import(5U);
+        TEST_ASSERT_EQ((fixture.resets.load()), (0U));
+        if (!symlink_target)
+            TEST_ASSERT_EQ((::unlink((source.string() + "/" + native_name).c_str())), (0));
+    }
+
+    // A valid wire spelling can resolve through an ASCII symlink to native
+    // bytes. A denied canonical path must still produce one usable response.
+    TransferHarness fixture(8U, false, true);
+    test_fs::create_directories(fixture.root / "private");
+    const auto native_directory =
+        test_fs::path::physical((fixture.root / "private").string() + "/raw-" + char(0xff));
+    TEST_ASSERT_EQ((::mkdir(native_directory.c_str(), 0700)), (0));
+    test_fs::create_symlink(native_directory, fixture.root / "alias");
+    remote_exec::wire::ExportOpen open;
+    open.transfer_id = "denied-native-path";
+    open.sources.push_back((fixture.root / "alias").string());
+    open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Follow;
+    on_loop(fixture.loop, [&]() {
+        fixture.session->on_stream_opened(3U);
+        fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
+    });
+    const auto reply = fixture.reply(3U);
+    TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
+    const auto failure = decode_tlv<remote_exec::wire::Error>(reply.body);
+    TEST_ASSERT_EQ((failure.code), ("sandbox_denied"));
+    TEST_ASSERT_NE((extension_string(failure.details, "path").find("\\xFF")), (std::string::npos));
+    fixture.import(5U);
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
+    TEST_ASSERT_EQ((::rmdir(native_directory.c_str())), (0));
+
+    TransferHarness canonical;
+    const auto native_root =
+        test_fs::path::physical(canonical.root.string() + "/raw-" + char(0xff));
+    TEST_ASSERT_EQ((::mkdir(native_root.c_str(), 0700)), (0));
+    test_fs::create_symlink(native_root, canonical.root / "alias");
+    open.sources.assign(1U, (canonical.root / "alias").string());
+    on_loop(canonical.loop, [&]() {
+        canonical.session->on_stream_opened(3U);
+        canonical.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
+    });
+    const auto source_error = canonical.reply(3U);
+    TEST_ASSERT_EQ((source_error.kind), (MessageKind::Error));
+    TEST_ASSERT_EQ(
+        (decode_tlv<remote_exec::wire::Error>(source_error.body).code),
+        ("transfer_source_unsupported")
+    );
+    remote_exec::wire::ImportOpen destination;
+    destination.transfer_id = "non-utf8-destination";
+    destination.destination = (canonical.root / "alias" / "new").string();
+    destination.mode = remote_exec::wire::TransferMode::Exact;
+    destination.overwrite = remote_exec::wire::TransferOverwrite::Merge;
+    destination.create_parent = true;
+    remote_exec::wire::Root root;
+    root.name = "source";
+    root.kind = remote_exec::wire::RootKind::File;
+    destination.roots.push_back(root);
+    on_loop(canonical.loop, [&]() {
+        canonical.session->on_stream_opened(5U);
+        canonical.session->on_stream_data(5U, request_frame(MessageKind::ImportOpen, destination));
+    });
+    const auto destination_error = canonical.reply(5U);
+    TEST_ASSERT_EQ((destination_error.kind), (MessageKind::Error));
+    const auto rejected = decode_tlv<remote_exec::wire::Error>(destination_error.body);
+    TEST_ASSERT_EQ((rejected.code), ("transfer_destination_unsupported"));
+    TEST_ASSERT(rejected.transfer.has);
+    TEST_ASSERT_EQ(
+        (rejected.transfer.value.outcome.as_snapshot()->destination_state),
+        (remote_exec::wire::DestinationState::Unchanged)
+    );
+    TEST_ASSERT(!test_fs::exists(test_fs::path::physical(native_root.string() + "/new")));
+    canonical.import(7U);
+    TEST_ASSERT_EQ((canonical.resets.load()), (0U));
+    TEST_ASSERT_EQ((::rmdir(native_root.c_str())), (0));
+}
+#endif
+
 void run_transfer_lifecycle_tests() {
     {
         std::vector<remote_exec::wire::TransferWarning> warnings;
@@ -491,4 +633,7 @@ void run_transfer_lifecycle_tests() {
     test_transfer_export_backpressure_waits_for_writable_without_timer();
     test_transfer_fin_and_late_events_follow_the_installed_handler();
     test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap();
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+    test_transfer_non_utf8_paths_return_errors_and_release_the_backend();
+#endif
 }

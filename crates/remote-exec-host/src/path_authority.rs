@@ -99,10 +99,21 @@ impl<'a> PathAuthority<'a> {
     ) -> Result<ResolvedHostPath, SandboxError> {
         let resolved =
             host_path::resolve_input_path_for_operation(base, raw, self.windows_posix_root);
-        let path = resolved.path();
+        self.authorize_cached(cache, resolved.path(), access, leaf_is_symlink)?;
+        Ok(resolved)
+    }
 
+    /// Authorize a native path discovered by traversal without converting its
+    /// bytes into a different path. The caller uses this same path for I/O.
+    pub(crate) fn authorize_cached(
+        &self,
+        cache: &mut PathAuthorizationCache,
+        path: &Path,
+        access: SandboxAccess,
+        leaf_is_symlink: Option<bool>,
+    ) -> Result<(), SandboxError> {
         let Some(sandbox) = self.sandbox else {
-            return Ok(resolved);
+            return Ok(());
         };
         if !path.is_absolute() {
             return Err(SandboxError::NotAbsolute {
@@ -111,12 +122,12 @@ impl<'a> PathAuthority<'a> {
             });
         }
         if sandbox.is_unrestricted(access) {
-            return Ok(resolved);
+            return Ok(());
         }
 
         let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
             authorize_path(Some(sandbox), access, path)?;
-            return Ok(resolved);
+            return Ok(());
         };
 
         let canonical_parent = match cache.dirs.get(parent).cloned() {
@@ -130,7 +141,7 @@ impl<'a> PathAuthority<'a> {
                     // A file-specific allow rule can authorize the leaf while
                     // its parent directory is not itself in the allow list.
                     authorize_path(Some(sandbox), access, path)?;
-                    return Ok(resolved);
+                    return Ok(());
                 }
             },
         };
@@ -142,18 +153,18 @@ impl<'a> PathAuthority<'a> {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                 Err(_) => {
                     authorize_path(Some(sandbox), access, path)?;
-                    return Ok(resolved);
+                    return Ok(());
                 }
             },
         };
         if is_symlink {
             authorize_path(Some(sandbox), access, path)?;
-            return Ok(resolved);
+            return Ok(());
         }
 
         let canonical = canonical_parent.join(leaf);
         authorize_canonical_path(Some(sandbox), access, &canonical)?;
-        Ok(resolved)
+        Ok(())
     }
 
     /// Authorize replacing/unlinking an entry without following its leaf link.
@@ -278,6 +289,52 @@ mod tests {
     use crate::sandbox::{SandboxAccess, SandboxError};
     use crate::state::build_runtime_state;
     use remote_exec_proto::sandbox::{FilesystemSandbox, SandboxPathList};
+
+    #[cfg(unix)]
+    #[test]
+    fn native_cached_authorization_checks_the_actual_non_utf8_symlink() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let allowed = temp.path().join("allowed");
+        std::fs::create_dir(&allowed).unwrap();
+        let secret = temp.path().join("secret");
+        std::fs::write(&secret, b"secret").unwrap();
+        let link = allowed.join(OsString::from_vec(vec![0xff]));
+        symlink(&secret, &link).unwrap();
+        let sandbox = crate::sandbox::compile_filesystem_sandbox(&FilesystemSandbox {
+            read: SandboxPathList {
+                allow: Some(vec![allowed.to_str().unwrap().into()]),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let authority = PathAuthority::for_sandbox(Some(&sandbox));
+        let mut cache = PathAuthorizationCache::default();
+        let error = authority
+            .authorize_cached(&mut cache, &link, SandboxAccess::Read, Some(true))
+            .unwrap_err();
+        assert!(matches!(error, SandboxError::Denied { .. }));
+        let expected = format!("\"{}/\\xFF\"", allowed.display());
+        let diagnostic =
+            SandboxError::denied("native path rejected").with_context(&link, SandboxAccess::Read);
+        let path = diagnostic
+            .facts()
+            .into_iter()
+            .find(|(key, _)| *key == "path")
+            .unwrap()
+            .1;
+        assert_eq!(path.as_str(), Some(expected.as_str()));
+        // An ordinary native filename stays usable inside the sandbox.
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"allowed").unwrap();
+        authority
+            .authorize_cached(&mut cache, &link, SandboxAccess::Read, Some(false))
+            .unwrap();
+    }
 
     fn test_state(
         workdir: &std::path::Path,

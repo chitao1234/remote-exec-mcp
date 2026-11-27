@@ -23,7 +23,7 @@ use crate::{
 use super::TransferContext;
 
 use crate::transfer::exclude::{ExcludeMatcher, normalize_relative_path};
-use crate::transfer::path::host_path;
+use crate::transfer::path::{host_path, source_path_text};
 use crate::transfer::transfer_error_from_sandbox_error;
 
 const EXPORT_CHUNK_BYTES: usize = TRANSFER_CHUNK_BYTES;
@@ -114,16 +114,17 @@ fn prepare_export_sync(
         let metadata =
             std::fs::symlink_metadata(&path).map_err(|err| map_source_error(&path, err))?;
         let kind = root_kind(&path, &metadata, &symlink_mode)?;
-        let name = root_name(&path);
+        let name = root_name(&path)?;
         check_path_budget(&name, context.limits.max_path_bytes)?;
         roots.push(Root {
             name: name.clone(),
             kind,
             source_path: Some(
-                super::destination_path::root_location(&path, kind != RootKind::Symlink)
-                    .map_err(|error| map_source_error(&path, error))?
-                    .to_string_lossy()
-                    .into_owned(),
+                source_path_text(
+                    &super::destination_path::root_location(&path, kind != RootKind::Symlink)
+                        .map_err(|error| map_source_error(&path, error))?,
+                )?
+                .to_owned(),
             ),
         });
         prepared.push(PreparedExportRoot { path, name, kind });
@@ -294,7 +295,7 @@ fn stream_entry(
     check_receiver(sender)?;
     let metadata = std::fs::symlink_metadata(current_path)
         .map_err(|err| map_source_error(current_path, err))?;
-    let rel_text = normalize_relative_path(rel_path);
+    let rel_text = normalize_relative_path(rel_path)?;
     if !rel_path.as_os_str().is_empty() && export.exclude.is_excluded_path(&rel_text) {
         return Ok(());
     }
@@ -359,7 +360,7 @@ fn stream_entry(
                     kind: EntryKind::Symlink,
                     size: 0,
                     mode: mode_bits(&metadata),
-                    symlink_target: Some(target.to_string_lossy().into_owned()),
+                    symlink_target: Some(source_path_text(&target)?.to_owned()),
                 };
                 counters.start_entry(&mut entry)?;
                 send(sender, ExportEvent::EntryStart(entry))?;
@@ -413,18 +414,11 @@ fn authorize_export_path(
     leaf_is_symlink: Option<bool>,
 ) -> Result<(), TransferError> {
     authority
-        .resolve_cached_from_known_leaf(
-            cache,
-            Path::new(""),
-            &path.to_string_lossy(),
-            SandboxAccess::Read,
-            leaf_is_symlink,
-        )
-        .map(|_| ())
+        .authorize_cached(cache, path, SandboxAccess::Read, leaf_is_symlink)
         .map_err(|err| {
             transfer_error_from_sandbox_error(
                 "transfer source path",
-                &path.display().to_string(),
+                &crate::host_path::display_path(path),
                 err,
             )
         })
@@ -452,7 +446,7 @@ fn stream_directory(
         let child_rel = path
             .strip_prefix(root_path)
             .map_err(|_| TransferError::internal("source path escaped its root"))?;
-        let rel_text = normalize_relative_path(child_rel);
+        let rel_text = normalize_relative_path(child_rel)?;
         let metadata =
             std::fs::symlink_metadata(&path).map_err(|err| map_source_error(&path, err))?;
         if metadata.is_dir() {
@@ -632,7 +626,7 @@ fn skipped_unsupported_warning(root_path: &Path, path: &Path) -> TransferWarning
         code: "transfer_skipped_unsupported_entry".to_string(),
         message: format!(
             "Skipped unsupported transfer source entry `{}`.",
-            display.display()
+            crate::host_path::display_path(display)
         ),
     }
 }
@@ -643,7 +637,7 @@ fn skipped_symlink_warning(root_path: &Path, path: &Path) -> TransferWarning {
         code: "transfer_skipped_symlink".to_string(),
         message: format!(
             "Skipped symlink transfer source entry `{}`.",
-            display.display()
+            crate::host_path::display_path(display)
         ),
     }
 }
@@ -661,7 +655,10 @@ fn root_kind(
                     "reason",
                     ExtensionValue::string("symlink_skipped_by_policy"),
                 )
-                .with_fact("path", ExtensionValue::string(path.to_string_lossy()))),
+                .with_fact(
+                    "path",
+                    ExtensionValue::string(crate::host_path::display_path(path)),
+                )),
             TransferSymlinkMode::Follow => {
                 let target = std::fs::metadata(path).map_err(|err| map_source_error(path, err))?;
                 if target.is_dir() {
@@ -674,7 +671,10 @@ fn root_kind(
                             "reason",
                             ExtensionValue::string("unsupported_symlink_target"),
                         )
-                        .with_fact("path", ExtensionValue::string(path.to_string_lossy())))
+                        .with_fact(
+                            "path",
+                            ExtensionValue::string(crate::host_path::display_path(path)),
+                        ))
                 }
             }
         }
@@ -685,16 +685,16 @@ fn root_kind(
     } else {
         Err(TransferError::source_unsupported("")
             .with_fact("reason", ExtensionValue::string("unsupported_source_type"))
-            .with_fact("path", ExtensionValue::string(path.to_string_lossy())))
+            .with_fact(
+                "path",
+                ExtensionValue::string(crate::host_path::display_path(path)),
+            ))
     }
 }
 
-fn root_name(path: &Path) -> String {
-    path.file_name()
-        .and_then(|value| value.to_str())
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
+fn root_name(path: &Path) -> Result<String, TransferError> {
+    let name = path.file_name().map(Path::new).unwrap_or(path);
+    Ok(source_path_text(name)?.to_owned())
 }
 
 fn mark_visited(path: &Path, visited: &mut HashSet<PathBuf>) -> Result<PathBuf, TransferError> {
@@ -737,7 +737,9 @@ fn map_source_error(path: &Path, error: std::io::Error) -> TransferError {
         )
         .with_fact(
             "path",
-            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(path.to_string_lossy()),
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                crate::host_path::display_path(path),
+            ),
         )
 }
 

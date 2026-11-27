@@ -1771,3 +1771,149 @@ async fn raw_pieces_validate_plain_length_before_write_and_wait_for_compressed_e
     );
     assert_eq!(std::fs::metadata(destination).unwrap().len(), 0);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn export_rejects_non_utf8_names_and_link_targets_without_replacing_them() {
+    use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    for link_target in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let tree = temp.path().join("tree");
+        std::fs::create_dir(&tree).unwrap();
+        let native = OsString::from_vec(b"bad-\xff".to_vec());
+        if link_target {
+            symlink(&native, tree.join("link")).unwrap();
+        } else {
+            std::fs::write(
+                tree.join(&native),
+                b"must not be exported under another name",
+            )
+            .unwrap();
+        }
+        let prepared = prepare_export(
+            &context(),
+            vec![tree.to_str().unwrap().into()],
+            TransferSymlinkMode::Preserve,
+            Vec::new(),
+        )
+        .await
+        .unwrap();
+        let mut stream = stream_export(prepared, vec!["tree".into()], TransferCompression::None);
+        let error = loop {
+            match stream
+                .recv()
+                .await
+                .expect("export must publish a terminal error")
+            {
+                Err(error) => break error,
+                Ok(ExportEvent::RootStart { .. } | ExportEvent::EntryEnd) => {}
+                Ok(ExportEvent::EntryStart(entry)) => assert_eq!(entry.kind, EntryKind::Directory),
+                Ok(_) => panic!("unsupported native name must not publish data or success"),
+            }
+        };
+        assert_eq!(error.code(), RpcErrorCode::TransferSourceUnsupported);
+        let error: remote_exec_proto::error::Error = error.into();
+        assert_eq!(
+            error.details.get("reason").unwrap().as_str(),
+            Some("non_utf8_path")
+        );
+        let path = error.details.get("path").unwrap().as_str().unwrap();
+        assert!(
+            path.contains("\\xFF"),
+            "native bytes must remain observable: {path}"
+        );
+        assert!(!path.contains('\u{fffd}'));
+        assert!(stream.recv().await.is_none());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn canonical_non_utf8_root_locations_fail_before_import_changes_anything() {
+    use remote_exec_host::transfer::stream::prepare_export;
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferSymlinkMode;
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let native = temp.path().join(OsString::from_vec(b"dir-\xff".to_vec()));
+    std::fs::create_dir(&native).unwrap();
+    std::fs::write(native.join("file"), b"keep").unwrap();
+    let alias = temp.path().join("alias");
+    symlink(&native, &alias).unwrap();
+    let Err(error) = prepare_export(
+        &context(),
+        vec![alias.join("file").to_str().unwrap().into()],
+        TransferSymlinkMode::Preserve,
+        Vec::new(),
+    )
+    .await
+    else {
+        panic!("a lossy source root location was accepted")
+    };
+    assert_eq!(error.code(), RpcErrorCode::TransferSourceUnsupported);
+    let Err(error) = prepare_import(&context(), request(&alias.join("new-file"), 1)).await else {
+        panic!("a lossy destination root location was accepted")
+    };
+    assert_eq!(error.code.as_str(), "transfer_destination_unsupported");
+    assert_eq!(
+        partial(&error).destination_state,
+        DestinationState::Unchanged
+    );
+    assert!(!native.join("new-file").exists());
+    assert_eq!(std::fs::read(native.join("file")).unwrap(), b"keep");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replace_removes_native_names_that_only_match_lossy_written_names() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("tree");
+    std::fs::create_dir(&destination).unwrap();
+    let stale = destination.join(OsString::from_vec(b"\xff.txt".to_vec()));
+    std::fs::write(&stale, b"stale").unwrap();
+    let mut open = request(&destination, 1);
+    open.roots[0].kind = RootKind::Directory;
+    open.overwrite = TransferOverwrite::Replace;
+    let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer
+        .begin_entry(EntryStart {
+            kind: EntryKind::Directory,
+            ..file(0)
+        })
+        .await
+        .unwrap();
+    writer.end_entry().await.unwrap();
+    writer
+        .begin_entry(EntryStart {
+            rel_path: "\u{fffd}.txt".into(),
+            ..file(3)
+        })
+        .await
+        .unwrap();
+    writer.write_data(b"new".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    let result = writer.finish().await.unwrap();
+    assert_eq!(result.destination_state, DestinationState::Replaced);
+    assert!(!stale.exists());
+    assert_eq!(
+        std::fs::read(destination.join("\u{fffd}.txt")).unwrap(),
+        b"new"
+    );
+    assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 1);
+}

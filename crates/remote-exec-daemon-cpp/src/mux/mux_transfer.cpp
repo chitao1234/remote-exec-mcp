@@ -43,7 +43,7 @@ remote_exec::wire::Error error_value(TransferRpcCode code, const std::string& me
     remote_exec::wire::Error error;
     error.kind = remote_exec::contract::error_kind_name(transfer_error_kind(code));
     error.code = transfer_error_code_name(code);
-    error.message = message;
+    error.message = utf8_text::diagnostic(message);
     return error;
 }
 
@@ -210,20 +210,18 @@ private:
             if (stop->stopped())
                 throw TransferFailure(TransferRpcCode::TransferFailed, "transfer cancelled");
             work->run(*this, *result);
-        } catch (const TransferFailure& failure) {
-            failed(*result, rpc_failure(std::current_exception()));
-        } catch (const SandboxError& failure) {
-            failed(*result, rpc_failure(std::current_exception()));
-        } catch (const std::exception& failure) {
-            failed(
-                *result,
-                error_value(TransferRpcCode::Internal, exception_message(std::current_exception()))
-            );
         } catch (...) {
-            failed(
-                *result,
-                error_value(TransferRpcCode::Internal, exception_message(std::current_exception()))
-            );
+            const auto failure = std::current_exception();
+            remote_exec::wire::Error error;
+            try {
+                error = rpc_failure(failure);
+            } catch (...) {
+                // Diagnostic construction cannot strand accepted work before
+                // its cleanup and owner-loop completion handoff.
+                error =
+                    error_value(TransferRpcCode::Internal, "unable to describe transfer failure");
+            }
+            failed(*result, std::move(error));
         }
         // Publish completion only after the actual backend is gone on terminal
         // or cancelled work. No owner-loop callback is needed for this cleanup.
@@ -273,11 +271,31 @@ private:
         error.operation.value = importing ? "transfer_import" : "transfer_export";
         report_rpc_failure("transfer", stream_id, error);
         result.kind = TransferResult::Kind::Failed;
-        result.output.reset(new TransferFrame(frame(
-            encode_message<remote_exec::contract::MessageKind::Error>(error, protocol_minor),
-            protocol_minor,
-            true
-        )));
+        try {
+            result.output.reset(new TransferFrame(frame(
+                encode_message<remote_exec::contract::MessageKind::Error>(error, protocol_minor),
+                protocol_minor,
+                true
+            )));
+        } catch (...) {
+            // Keep the operation outcome and native failure classification if
+            // its full diagnostic cannot be encoded. Do not retry backend work.
+            error.message = "unable to encode transfer failure diagnostic";
+            error.details = remote_exec::id_tlv::Extensions();
+            if (error.transfer.has
+                && error.transfer.value.outcome.kind()
+                       == remote_exec::wire::TransferOutcome::Kind::Snapshot) {
+                auto partial = *error.transfer.value.outcome.as_snapshot();
+                partial.committed_roots.clear();
+                partial.warnings.clear();
+                add_partial(error, partial);
+            }
+            result.output.reset(new TransferFrame(frame(
+                encode_message<remote_exec::contract::MessageKind::Error>(error, protocol_minor),
+                protocol_minor,
+                true
+            )));
+        }
     }
     mutable std::mutex mutex;
     std::shared_ptr<TransferWork> active;

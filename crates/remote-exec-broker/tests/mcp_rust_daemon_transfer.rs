@@ -120,6 +120,72 @@ async fn transfer_files_streams_directory_between_rust_daemons() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn transfer_files_rejects_non_utf8_remote_names_and_keeps_the_target_usable() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use support::shared::transfer::exact_transfer;
+
+    let cluster = spawn_mux_cluster().await;
+    let source = cluster.daemon_a.workdir.join("source");
+    let destination = cluster.daemon_b.workdir.join("destination");
+    std::fs::create_dir(&source).unwrap();
+    let native_name = OsString::from_vec(b"bad-\xff.txt".to_vec());
+    std::fs::write(source.join(&native_name), b"must retain its name").unwrap();
+
+    let result = cluster
+        .broker
+        .raw_call_tool(
+            "transfer_files",
+            exact_transfer(
+                &cluster.daemon_a.target,
+                &source,
+                &cluster.daemon_b.target,
+                &destination,
+                "merge",
+                false,
+            ),
+        )
+        .await;
+    assert!(result.is_error, "{}", result.text_output());
+    assert_eq!(
+        result.structured_content["error"]["code"], "transfer_source_unsupported",
+        "{}",
+        result.structured_content
+    );
+    assert_eq!(
+        result.structured_content["error"]["details"]["reason"],
+        "non_utf8_path"
+    );
+    assert!(!destination.join("bad-\u{fffd}.txt").exists());
+    assert_eq!(
+        std::fs::read(source.join(&native_name)).unwrap(),
+        b"must retain its name"
+    );
+
+    let ordinary = cluster.daemon_a.workdir.join("ordinary.txt");
+    let copied = cluster.daemon_b.workdir.join("copied.txt");
+    std::fs::write(&ordinary, b"still usable").unwrap();
+    let recovered = cluster
+        .broker
+        .call_tool(
+            "transfer_files",
+            exact_transfer(
+                &cluster.daemon_a.target,
+                &ordinary,
+                &cluster.daemon_b.target,
+                &copied,
+                "fail",
+                false,
+            ),
+        )
+        .await;
+    assert_eq!(recovered.structured_content["files_copied"], 1);
+    assert_eq!(std::fs::read(&copied).unwrap(), b"still usable");
+    cluster.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn transfer_files_applies_rust_daemon_root_symlink_modes_and_reports_skipped_children() {
     use std::io::ErrorKind;
     use std::os::unix::fs::symlink;

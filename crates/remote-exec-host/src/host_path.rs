@@ -1,5 +1,13 @@
 use std::path::{Component, Path, PathBuf};
 
+/// Diagnostic text only; escaped native bytes must never be used for I/O.
+pub(crate) fn display_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    match path.to_str() {
+        Some(text) => std::borrow::Cow::Borrowed(text),
+        None => std::borrow::Cow::Owned(format!("{path:?}")),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedHostPath {
     path: PathBuf,

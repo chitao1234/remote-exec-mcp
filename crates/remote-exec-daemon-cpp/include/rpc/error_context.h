@@ -4,6 +4,7 @@
 
 #include "core/exception_message.h"
 #include "core/logging.h"
+#include "core/utf8_text.h"
 #include "generated/wire_types.h"
 #include "policy/filesystem_sandbox.h"
 #include "port_forward/port_forward_error.h"
@@ -16,13 +17,16 @@ inline remote_exec::wire::Error rpc_failure(const char* code, const std::string&
     error.kind = remote_exec::contract::error_kind_name(spec->kind);
     error.code = spec->wire;
     error.retryable = spec->retryable;
-    error.message = cause;
+    error.message = utf8_text::diagnostic(cause);
     return error;
 }
 
 inline void attach_error_path(remote_exec::wire::Error& error, const std::string& path) {
     if (!path.empty() && !error.details.get("path"))
-        error.details.set("path", remote_exec::id_tlv::ExtensionValue::string(path));
+        error.details.set(
+            "path",
+            remote_exec::id_tlv::ExtensionValue::string(utf8_text::diagnostic(path))
+        );
 }
 
 inline void attach_errno(remote_exec::wire::Error& error, int code) {
@@ -65,7 +69,10 @@ inline remote_exec::wire::Error rpc_failure(const std::exception_ptr& failure) {
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
         if (!error.reason.empty())
-            result.details.set("reason", remote_exec::id_tlv::ExtensionValue::string(error.reason));
+            result.details.set(
+                "reason",
+                remote_exec::id_tlv::ExtensionValue::string(utf8_text::diagnostic(error.reason))
+            );
         if (error.has_offset)
             result.details.set("offset", remote_exec::id_tlv::ExtensionValue::uint(error.offset));
         if (!result.details.get("phase")) {
@@ -86,14 +93,20 @@ inline remote_exec::wire::Error rpc_failure(const std::exception_ptr& failure) {
         auto result = rpc_failure("sandbox_denied", error.what());
         attach_error_path(result, error.path);
         if (!error.access.empty())
-            result.details.set("access", remote_exec::id_tlv::ExtensionValue::string(error.access));
+            result.details.set(
+                "access",
+                remote_exec::id_tlv::ExtensionValue::string(utf8_text::diagnostic(error.access))
+            );
         if (!error.rule.empty())
             result.details.set(
                 "sandbox_rule",
-                remote_exec::id_tlv::ExtensionValue::string(error.rule)
+                remote_exec::id_tlv::ExtensionValue::string(utf8_text::diagnostic(error.rule))
             );
         if (!error.reason.empty())
-            result.details.set("reason", remote_exec::id_tlv::ExtensionValue::string(error.reason));
+            result.details.set(
+                "reason",
+                remote_exec::id_tlv::ExtensionValue::string(utf8_text::diagnostic(error.reason))
+            );
         return result;
     } catch (const PortForwardError& error) {
         auto result = rpc_failure(error.code().c_str(), error.what());

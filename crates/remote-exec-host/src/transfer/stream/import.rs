@@ -23,7 +23,7 @@ use super::TransferContext;
 use super::destination_path::{DestinationPaths, overlap, root_location};
 
 use crate::path_authority::{PathAuthority, PathAuthorizationCache};
-use crate::transfer::path::host_path;
+use crate::transfer::path::{destination_path_text, host_path};
 use crate::transfer::transfer_error_from_sandbox_error;
 
 const WRITER_COMMAND_DEPTH: usize = 4;
@@ -315,9 +315,12 @@ fn prepare_plan(
     let mut locations = Vec::with_capacity(root_paths.len());
     for path in &root_paths {
         check_cancel(stop)?;
-        locations.push(
-            root_location(path, false).map_err(|error| destination_path_error_at(path, error))?,
-        );
+        let location =
+            root_location(path, false).map_err(|error| destination_path_error_at(path, error))?;
+        // These locations are also sent back to the source and used for
+        // overlap checks. Never report a different, lossy path.
+        destination_path_text(&location)?;
+        locations.push(location);
     }
     for (index, path) in locations.iter().enumerate() {
         for other in &locations[..index] {
@@ -357,11 +360,11 @@ fn prepare_plan(
     prepare_destination(&destination, request.create_parent, stop)?;
 
     let root_paths = locations;
-    let root_plan = root_plan(&root_paths);
+    let root_plan = root_plan(&root_paths)?;
     let resolved_destination = if root_paths.len() == 1 {
-        root_paths[0].to_string_lossy().into_owned()
+        destination_path_text(&root_paths[0])?.to_owned()
     } else {
-        destination.to_string_lossy().into_owned()
+        destination_path_text(&destination)?.to_owned()
     };
     let accept = TransferAccept {
         destination_mode,
@@ -449,14 +452,12 @@ fn prepare_destination(
     Ok(())
 }
 
-fn root_plan(root_paths: &[PathBuf]) -> Vec<String> {
+fn root_plan(root_paths: &[PathBuf]) -> Result<Vec<String>, TransferError> {
     root_paths
         .iter()
         .map(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .map(str::to_string)
-                .unwrap_or_else(|| path.to_string_lossy().into_owned())
+            destination_path_text(path.file_name().map(Path::new).unwrap_or(path))
+                .map(str::to_owned)
         })
         .collect()
 }
@@ -496,7 +497,7 @@ fn directory_root_paths(destination: &Path, roots: &[Root]) -> Result<Vec<PathBu
 struct Writer {
     plan: ImportPlan,
     current: Option<CurrentEntry>,
-    written: Vec<BTreeSet<String>>,
+    written: Vec<BTreeSet<PathBuf>>,
     // Root locations are refreshed at their own start, then retained for later
     // overlap checks. External changes to earlier roots are not re-resolved.
     started_locations: Vec<Option<PathBuf>>,
@@ -890,7 +891,7 @@ impl Writer {
             .map_err(|error| {
                 transfer_error_from_sandbox_error(
                     "transfer destination path",
-                    &path.to_string_lossy(),
+                    &crate::host_path::display_path(path),
                     error,
                 )
             })
@@ -1038,7 +1039,7 @@ impl Writer {
                 )?;
                 self.finalize_directories(index)?;
                 self.committed_roots
-                    .push(self.plan.root_paths[index].to_string_lossy().into_owned());
+                    .push(destination_path_text(&self.plan.root_paths[index])?.to_owned());
             }
             self.current_root = None;
         } else {
@@ -1080,7 +1081,7 @@ impl Writer {
             self.finalize_directories(index)?;
             self.current_root = None;
             self.committed_roots
-                .push(self.plan.root_paths[index].to_string_lossy().into_owned());
+                .push(destination_path_text(&self.plan.root_paths[index])?.to_owned());
         }
         Ok(())
     }
@@ -1127,14 +1128,13 @@ impl Writer {
     }
 }
 
-fn path_key(path: &Path) -> String {
+fn path_key(path: &Path) -> PathBuf {
     path.components()
         .filter_map(|component| match component {
-            Component::Normal(value) => Some(value.to_string_lossy().into_owned()),
+            Component::Normal(value) => Some(value),
             _ => None,
         })
-        .collect::<Vec<_>>()
-        .join("/")
+        .collect()
 }
 
 fn safe_relative_path(value: &str) -> Result<PathBuf, TransferError> {
@@ -1209,7 +1209,9 @@ fn destination_path_error(error: std::io::Error) -> TransferError {
 fn destination_path_error_at(path: &Path, error: std::io::Error) -> TransferError {
     destination_path_error(error).with_fact(
         "path",
-        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(path.to_string_lossy()),
+        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+            crate::host_path::display_path(path),
+        ),
     )
 }
 
@@ -1230,7 +1232,7 @@ fn remove_existing(
             .map_err(|error| {
                 transfer_error_from_sandbox_error(
                     "transfer deletion",
-                    &path.to_string_lossy(),
+                    &crate::host_path::display_path(path),
                     error,
                 )
             })?;
@@ -1258,7 +1260,7 @@ fn remove_existing(
 
 fn remove_unwritten(
     root: &Path,
-    written: &BTreeSet<String>,
+    written: &BTreeSet<PathBuf>,
     stop: &CancellationToken,
     changed: &mut bool,
     sandbox: Option<&crate::sandbox::CompiledFilesystemSandbox>,
@@ -1278,7 +1280,7 @@ fn remove_unwritten(
 fn remove_unwritten_children(
     root: &Path,
     directory: &Path,
-    written: &BTreeSet<String>,
+    written: &BTreeSet<PathBuf>,
     stop: &CancellationToken,
     changed: &mut bool,
     sandbox: Option<&crate::sandbox::CompiledFilesystemSandbox>,
