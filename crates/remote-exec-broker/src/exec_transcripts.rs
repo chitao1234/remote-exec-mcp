@@ -876,6 +876,8 @@ impl Inner {
             }
         }
         let shutdown = self.shutdown.clone();
+        // Keep the work out of the select wrapper's inline coroutine state.
+        let work = Box::pin(work);
         tasks.spawn(async move {
             tokio::select! { biased; _ = shutdown.cancelled() => {}, _ = work => {} }
         });
@@ -912,7 +914,7 @@ pub(crate) struct ExecRuntimeStart {
 // second result record, and ExecView does not retain a permanent failure flag.
 pub(crate) struct ExecInitializationFailure {
     error: DomainError,
-    cleanup: Option<FailedArchiveRecovery>,
+    cleanup: Option<Box<FailedArchiveRecovery>>,
 }
 
 struct FailedArchiveRecovery {
@@ -939,12 +941,12 @@ impl ExecInitializationFailure {
         match error.downcast::<ArchiveFailure>() {
             Ok(failure) => Self {
                 error: failure.error.clone(),
-                cleanup: Some(FailedArchiveRecovery {
+                cleanup: Some(Box::new(FailedArchiveRecovery {
                     record,
                     sessions,
                     backend,
                     failure,
-                }),
+                })),
             },
             Err(error) => Self {
                 error: crate::error_context::domain_error(&error).unwrap_or_else(|| {
@@ -1261,17 +1263,18 @@ impl ExecTranscripts {
             let identity = ready.clone();
             let inner = Arc::downgrade(&self.inner);
             let session_id = public_session_id.to_string();
+            let initialize = Box::pin(initialize);
             if !self.inner.spawn_work(async move {
                 let initialized = std::panic::AssertUnwindSafe(initialize)
                     .catch_unwind()
                     .await;
                 if let Ok(Ok(mut runtime)) = initialized {
                     if runtime.backend.is_none() {
-                        finish_removed_endpoint(
+                        Box::pin(finish_removed_endpoint(
                             &runtime.view,
                             &runtime.daemon_identity.0,
                             &runtime.sessions,
-                        )
+                        ))
                         .await;
                     }
                     publish.send_replace(Some(Ok(runtime.view.clone())));
@@ -1303,7 +1306,7 @@ impl ExecTranscripts {
                 } else if let Ok(Err(failed)) = initialized {
                     publish.send_replace(Some(Err(failed.error)));
                     if let Some(cleanup) = failed.cleanup {
-                        finish_failed_archive_recovery(cleanup).await;
+                        Box::pin(finish_failed_archive_recovery(*cleanup)).await;
                     }
                 } else if let Err(payload) = initialized {
                     tracing::error!(
@@ -1458,6 +1461,38 @@ async fn finish_removed_endpoint(view: &ExecView, daemon_id: &str, sessions: &Se
 }
 
 async fn run_runtime(runtime: ExecRuntimeStart) {
+    let view = runtime.view.clone();
+    let sessions = runtime.sessions.clone();
+    // Source capture and release can finish well before the caller takes the
+    // result. Keep their future out of the resident delivery waiter.
+    if !Box::pin(capture_and_release(runtime)).await {
+        return;
+    }
+    // A configured endpoint gets here only after an actual release receipt or
+    // verified instance loss. Removing its configuration explicitly relinquishes
+    // broker recovery instead; it does not prove that daemon resources are gone.
+    // In either case, preserve the archived result until caller delivery.
+    let mut changes = sessions.subscribe();
+    let mut cleanup_delay = RELAY_MIN_BACKOFF;
+    loop {
+        let Some(should_remove) = sessions.removal_status(&view.public_session_id) else {
+            return;
+        };
+        if should_remove {
+            match sessions.remove(&view.public_session_id).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(error = %format_args!("{error:#}"),"removing delivered exec mapping");
+                    wait_cleanup_retry(&mut cleanup_delay).await;
+                    continue;
+                }
+            }
+        }
+        tokio::select! {_=view.cancel.cancelled()=>return,result=changes.changed()=>if result.is_err(){return;}}
+    }
+}
+
+async fn capture_and_release(runtime: ExecRuntimeStart) -> bool {
     let ExecRuntimeStart {
         view,
         backend,
@@ -1468,7 +1503,12 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
         sessions,
     } = runtime;
     if backend.is_none() {
-        finish_removed_endpoint(&view, &daemon_identity.0, &sessions).await;
+        Box::pin(finish_removed_endpoint(
+            &view,
+            &daemon_identity.0,
+            &sessions,
+        ))
+        .await;
     }
     if let Some(backend) = &backend {
         let abandon_capture = CancellationToken::new();
@@ -1544,46 +1584,22 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
                     abandon_capture.cancel();
                     capture.await;
                 },
-                _ = view.cancel.cancelled() => return,
+                _ = view.cancel.cancelled() => return false,
             }
         }
         let Some(mode) = sessions.release_mode(&view.public_session_id) else {
-            return;
+            return false;
         };
-        if !release_source(
+        return release_source(
             backend,
             &daemon_identity,
             &daemon_session_id,
             mode,
             &view.cancel,
         )
-        .await
-        {
-            return;
-        }
+        .await;
     }
-    // A configured endpoint gets here only after an actual release receipt or
-    // verified instance loss. Removing its configuration explicitly relinquishes
-    // broker recovery instead; it does not prove that daemon resources are gone.
-    // In either case, preserve the archived result until caller delivery.
-    let mut changes = sessions.subscribe();
-    let mut cleanup_delay = RELAY_MIN_BACKOFF;
-    loop {
-        let Some(should_remove) = sessions.removal_status(&view.public_session_id) else {
-            return;
-        };
-        if should_remove {
-            match sessions.remove(&view.public_session_id).await {
-                Ok(()) => return,
-                Err(error) => {
-                    tracing::warn!(error = %format_args!("{error:#}"),"removing delivered exec mapping");
-                    wait_cleanup_retry(&mut cleanup_delay).await;
-                    continue;
-                }
-            }
-        }
-        tokio::select! {_=view.cancel.cancelled()=>return,result=changes.changed()=>if result.is_err(){return;}}
-    }
+    true
 }
 
 pub(crate) fn bound_exec_link(
@@ -1852,9 +1868,7 @@ async fn relay_stream(
                 }
                 _ = abandon.cancelled(), if !draining => { draining = true; continue; },
                 event = stream.recv(), if !draining && barrier.is_none()
-                    && pending.len() < crate::transcript_sink::SINK_QUEUE
-                    && pending.iter().map(|saved| saved.text.len()).sum::<usize>()
-                        < crate::transcript_sink::SINK_WINDOW_BYTES => event,
+                    && pending.len() < crate::transcript_sink::SINK_QUEUE => event,
             }
         };
         let Some(event) = event else {
@@ -1910,6 +1924,7 @@ async fn relay_stream(
                 stream.saved(submitted);
             }
             ExecEvent::Terminal(terminal) => {
+                let terminal = SourceTerminal::from(terminal);
                 if matches!(terminal.outcome, SourceOutcome::Exited(_)) {
                     anyhow::ensure!(
                         terminal.final_offset == view.received(),
@@ -1931,7 +1946,7 @@ async fn relay_stream(
                 .await?;
                 return Ok(false);
             }
-            ExecEvent::Interrupted(error) => return Err(error.into_anyhow()),
+            ExecEvent::Interrupted(error) => return Err((*error).into_anyhow()),
         }
     }
 }
@@ -2104,7 +2119,7 @@ mod tests {
                 from_offset: 0,
                 text: bytes::Bytes::from_static(b"abc"),
             },
-            ExecEvent::Interrupted(DaemonClientError::Decode(
+            ExecEvent::interrupted(DaemonClientError::Decode(
                 anyhow::anyhow!("missing required field 2").context("decoding exec output event"),
             )),
         ]);
@@ -2137,7 +2152,7 @@ mod tests {
                 from_offset: 3,
                 text: bytes::Bytes::from_static(b"def"),
             },
-            ExecEvent::Terminal(terminal.clone()),
+            ExecEvent::Terminal(terminal.clone().into()),
         ]);
         assert!(
             !relay_stream(&view, resumed, &CancellationToken::new())
@@ -2185,7 +2200,7 @@ mod tests {
                 "missing an explicit gap",
             ),
             (
-                event_stream(vec![ExecEvent::Terminal(terminal.clone())]),
+                event_stream(vec![ExecEvent::Terminal(terminal.clone().into())]),
                 "does not match saved logical cursor",
             ),
         ] {
@@ -2213,7 +2228,7 @@ mod tests {
         assert!(
             !relay_stream(
                 &view,
-                event_stream(vec![ExecEvent::ReadFailure(failure)]),
+                event_stream(vec![ExecEvent::ReadFailure(Box::new(failure))]),
                 &abandon
             )
             .await
@@ -2649,7 +2664,7 @@ mod tests {
                     from_offset: 3,
                     text: bytes::Bytes::from_static(b"def"),
                 },
-                ExecEvent::Interrupted(DaemonClientError::Transport(anyhow::anyhow!(
+                ExecEvent::interrupted(DaemonClientError::Transport(anyhow::anyhow!(
                     "end of test"
                 ))),
             ];

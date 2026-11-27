@@ -127,7 +127,7 @@ where
             Ok(Err(error)) => capture_read_error(error),
             Err(panic) => capture_reader_panic(panic.as_ref()),
         };
-        let _ = sender.blocking_send(Err(error));
+        let _ = sender.blocking_send(Err(Box::new(error)));
     })
 }
 

@@ -4,7 +4,9 @@ use remote_exec_proto::generated::messages::message as msg;
 use remote_exec_proto::message_codec;
 use std::sync::Arc;
 
-use remote_exec_host::exec::session::{SessionCreationInterest, SessionEvent};
+use remote_exec_host::exec::session::{
+    SessionAttachment, SessionCreationInterest, SessionEvent, SessionOutput,
+};
 use remote_exec_mux::{
     FrameRead, MuxError, MuxStream, StreamAbortGuard, flush_frame, read_frame, write_message,
 };
@@ -147,6 +149,15 @@ pub(crate) async fn serve_write(
     }
 }
 
+struct OpenedOutput {
+    stream: MuxStream,
+    attach: ExecResume,
+    output: SessionOutput,
+    attachment: SessionAttachment,
+    cancel: CancellationToken,
+    guard: StreamAbortGuard,
+}
+
 pub(crate) async fn serve_open(
     stream: MuxStream,
     open: ExecOpen,
@@ -156,24 +167,35 @@ pub(crate) async fn serve_open(
     broker_id: String,
     request_timeout: std::time::Duration,
 ) {
-    match open {
+    // The registered task keeps ownership across takeover. Free the handshake
+    // future before entering the output loop, which can outlive it by hours.
+    let opened = match open {
         ExecOpen::Start(request) => {
-            let creation =
-                super::rpc::start_session(&state, request, &ownership, &broker_id, &cancel);
-            serve_start(
-                stream,
-                &state,
-                &cancel,
-                &ownership,
-                &broker_id,
-                request_timeout,
-                creation,
-            )
+            Box::pin(async move {
+                let creation =
+                    super::rpc::start_session(&state, request, &ownership, &broker_id, &cancel);
+                prepare_start(
+                    stream,
+                    &state,
+                    &cancel,
+                    &ownership,
+                    &broker_id,
+                    request_timeout,
+                    creation,
+                )
+                .await
+            })
             .await
         }
         ExecOpen::Resume(resume) => {
-            serve_resume(stream, resume, state, cancel, ownership, broker_id).await
+            Box::pin(prepare_resume(
+                stream, resume, state, cancel, ownership, broker_id,
+            ))
+            .await
         }
+    };
+    if let Some(opened) = opened {
+        serve_output(opened).await;
     }
 }
 
@@ -244,7 +266,7 @@ pub(crate) async fn serve_release(
 
 /// This task is registered with the host runtime before creating a process, so
 /// dropping the connection dispatcher cannot interrupt provisional cleanup.
-async fn serve_start(
+async fn prepare_start(
     mut stream: MuxStream,
     state: &AppState,
     cancel: &CancellationToken,
@@ -254,18 +276,18 @@ async fn serve_start(
     creation: impl std::future::Future<
         Output = Result<(ExecControlResponse, SessionCreationInterest), DomainError>,
     >,
-) {
+) -> Option<OpenedOutput> {
     let minor = stream.protocol_minor();
     let mut guard = stream.abort_guard();
     let deadline = tokio::time::Instant::now() + request_timeout;
     let (response, creation_interest) = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return,
-        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        _ = cancel.cancelled() => return None,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return None,
         result = tokio::time::timeout_at(deadline, creation) => match result {
             Ok(Ok(response)) => response,
-            Ok(Err(error)) => { let _ = reply::send_error(&mut guard, &mut stream, &error).await; return; }
-            Err(_) => { reject(&mut guard, &mut stream, RpcErrorCode::RequestTimeout, "exec start timed out").await; return; }
+            Ok(Err(error)) => { let _ = reply::send_error(&mut guard, &mut stream, &error).await; return None; }
+            Err(_) => { reject(&mut guard, &mut stream, RpcErrorCode::RequestTimeout, "exec start timed out").await; return None; }
         }
     };
     let session_id = response.daemon_session_id.clone();
@@ -273,15 +295,13 @@ async fn serve_start(
     // creator still owns its late physical result and must not publish it.
     if cancel.is_cancelled() || ownership.owner_token(broker_id).is_err() {
         state.abandon_exec_session(&session_id).await;
-        return;
+        return None;
     }
 
-    let Some(output) = state.session_output(&session_id).await else {
-        return;
-    };
+    let output = state.session_output(&session_id).await?;
     let Some(attachment) = output.attach() else {
         state.abandon_exec_session(&session_id).await;
-        return;
+        return None;
     };
     let handoff = async {
         write_message::<msg::ExecOpened>(&mut stream, &response).await?;
@@ -309,37 +329,36 @@ async fn serve_start(
     if !accepted {
         drop(attachment);
         state.abandon_exec_session(&session_id).await;
-        return;
+        return None;
     }
     drop(creation_interest);
-    serve_output(
+    Some(OpenedOutput {
         stream,
-        ExecResume {
+        attach: ExecResume {
             daemon_session_id: session_id,
             from_offset: 0,
         },
         output,
         attachment,
-        cancel.clone(),
+        cancel: cancel.clone(),
         guard,
-    )
-    .await;
+    })
 }
 
 /// Resume an output stream: replay window state, then live output.
-async fn serve_resume(
+async fn prepare_resume(
     mut stream: MuxStream,
     attach: ExecResume,
     state: Arc<AppState>,
     cancel: CancellationToken,
     ownership: crate::ownership::Ownership,
     broker_id: String,
-) {
+) -> Option<OpenedOutput> {
     let mut guard = stream.abort_guard();
     let authorized = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return,
-        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
+        _ = cancel.cancelled() => return None,
+        _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return None,
         result = authorize_source(&state, &ownership, &broker_id, &attach.daemon_session_id) => result,
     };
     let output = match authorized {
@@ -352,15 +371,15 @@ async fn serve_resume(
                 "Unknown daemon session",
             )
             .await;
-            return;
+            return None;
         }
         Err(error) => {
             let _ = reply::send_error(&mut guard, &mut stream, &error).await;
-            return;
+            return None;
         }
     };
     if cancel.is_cancelled() || stream.get_ref().get_ref().is_closed() {
-        return;
+        return None;
     }
     let Some(attachment) = output.attach() else {
         reject(
@@ -370,7 +389,7 @@ async fn serve_resume(
             "session source cleanup is still in progress",
         )
         .await;
-        return;
+        return None;
     };
 
     let response = ExecControlResponse {
@@ -382,20 +401,28 @@ async fn serve_resume(
         .await
         .is_err()
     {
-        return;
+        return None;
     }
-    serve_output(stream, attach, output, attachment, cancel, guard).await;
+    Some(OpenedOutput {
+        stream,
+        attach,
+        output,
+        attachment,
+        cancel,
+        guard,
+    })
 }
 
-async fn serve_output(
-    stream: MuxStream,
-    attach: ExecResume,
-    output: remote_exec_host::exec::session::SessionOutput,
-    attachment: remote_exec_host::exec::session::SessionAttachment,
-    cancel: CancellationToken,
-    mut guard: StreamAbortGuard,
-) {
+async fn serve_output(opened: OpenedOutput) {
     use remote_exec_mux::FrameWrite;
+    let OpenedOutput {
+        stream,
+        attach,
+        output,
+        attachment,
+        cancel,
+        mut guard,
+    } = opened;
     let minor = stream.protocol_minor();
     let (mut reader, mut writer) = stream.into_split();
     let mut tail = output.tail(attachment, attach.from_offset);
@@ -503,7 +530,7 @@ fn encode_event(
             minor,
         ),
         SessionEvent::Terminal(terminal) => {
-            message_codec::encode::<msg::ExecTerminal>(&terminal, minor)
+            message_codec::encode::<msg::ExecTerminal>(&terminal.into(), minor)
         }
         SessionEvent::ReadFailure(failure) => {
             message_codec::encode::<msg::ExecReadFailure>(&failure, minor)
@@ -585,14 +612,15 @@ mod tests {
             Ok(result)
         };
         let deadline = Duration::from_secs(5);
-        tokio::time::timeout(
+        let opened = tokio::time::timeout(
             deadline,
-            serve_start(
+            prepare_start(
                 stream, &state, &cancel, &ownership, "broker", deadline, creation,
             ),
         )
         .await
         .expect("unpublished process cleanup must complete");
+        assert!(opened.is_none());
         let (id, output) = spawned.expect("a real process must have started");
         assert!(state.session_output(&id).await.is_none());
         assert!(

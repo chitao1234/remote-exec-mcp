@@ -1,6 +1,9 @@
 //! Output subscription and independently meaningful replay progress.
-use remote_exec_proto::wire_contract::{ExecReadFailure, GapInfo, ReplayInfo, SourceTerminal};
+use remote_exec_host::exec::session::SessionTerminal;
+use remote_exec_proto::wire_contract::{ExecReadFailure, GapInfo, ReplayInfo};
 use tokio::sync::{mpsc, watch};
+
+use crate::daemon_client::DaemonClientError;
 
 #[derive(Debug)]
 pub(crate) enum ExecEvent {
@@ -10,10 +13,15 @@ pub(crate) enum ExecEvent {
         text: bytes::Bytes,
     },
     Gap(GapInfo),
-    Terminal(SourceTerminal),
-    ReadFailure(ExecReadFailure),
+    Terminal(SessionTerminal),
+    ReadFailure(Box<ExecReadFailure>),
     // Failure of this attachment, not a terminal result of the source process.
-    Interrupted(crate::daemon_client::DaemonClientError),
+    Interrupted(Box<DaemonClientError>),
+}
+impl ExecEvent {
+    pub(crate) fn interrupted(error: DaemonClientError) -> Self {
+        Self::Interrupted(Box::new(error))
+    }
 }
 #[derive(Clone)]
 pub(crate) struct ExecProgressSender {
@@ -63,6 +71,11 @@ impl Drop for ExecStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_queue_slots_remain_compact() {
+        assert!(std::mem::size_of::<ExecEvent>() <= 64);
+    }
 
     #[tokio::test]
     async fn saved_progress_keeps_the_maximum_while_a_previous_update_is_in_flight() {
