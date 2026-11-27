@@ -2,6 +2,7 @@
 #define REX_BLOCK_H
 
 #include "rex/rex_error.h"
+#include "rex/rex_mutex.h"
 
 typedef struct rex_block rex_block;
 
@@ -17,6 +18,7 @@ typedef struct {
     rex_size stride;
     rex_u32 count;
     rex_block *free_list;
+    rex_mutex *mutex;
 } rex_block_pool;
 
 rex_result rex_block_pool_init(

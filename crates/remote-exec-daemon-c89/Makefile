@@ -32,9 +32,9 @@ NET_POSIX_SRCS = src/net/net_posix.c
 NET_OS2_SRCS = src/net/net_os2.c
 
 COMMON_SRCS = src/main.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) $(RUNTIME_SRCS)
-POSIX_BACKEND_SRCS = src/port/posix/port_posix.c $(NET_POSIX_SRCS)
-FAKE_BACKEND_SRCS = src/port/fake/port_fake.c $(NET_POSIX_SRCS)
-OS2_BACKEND_SRCS = src/port/os2/port_os2.c $(NET_OS2_SRCS)
+POSIX_BACKEND_SRCS = src/port/posix/port_posix.c src/core/mutex_posix.c $(NET_POSIX_SRCS)
+FAKE_BACKEND_SRCS = src/port/fake/port_fake.c src/core/mutex_fake.c $(NET_POSIX_SRCS)
+OS2_BACKEND_SRCS = src/port/os2/port_os2.c src/core/mutex_os2.c $(NET_OS2_SRCS)
 
 POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread
 POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(COMMON_SRCS) $(POSIX_BACKEND_SRCS))
@@ -64,6 +64,7 @@ CORE_TEST_SRCS = \
 	src/core/error.c \
 	src/core/buf.c \
 	src/core/block.c \
+	src/core/mutex_fake.c \
 	src/core/log.c \
 	src/wire/wire.c \
 	src/port/fake/port_fake.c
@@ -73,6 +74,7 @@ POSIX_PORT_TEST_SRCS = \
 	src/core/error.c \
 	src/core/buf.c \
 	src/core/block.c \
+	src/core/mutex_posix.c \
 	src/core/log.c \
 	src/port/posix/port_posix.c
 

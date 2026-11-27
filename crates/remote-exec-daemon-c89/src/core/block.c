@@ -40,8 +40,17 @@ rex_result rex_block_pool_init(
         return REX_ERR_NOMEM;
     }
     total = stride * (rex_size)count;
+    {
+        rex_result result = rex_mutex_init(&pool->mutex, err);
+        if (result != REX_OK) {
+            memset(pool, 0, sizeof(*pool));
+            return result;
+        }
+    }
     pool->memory = (rex_u8 *)malloc(total);
     if (pool->memory == NULL) {
+        rex_mutex_destroy(pool->mutex);
+        memset(pool, 0, sizeof(*pool));
         rex_error_set(err, REX_ERR_NOMEM, "block pool allocation failed");
         return REX_ERR_NOMEM;
     }
@@ -62,6 +71,8 @@ void rex_block_pool_free(rex_block_pool *pool)
     if (pool == NULL)
         return;
     free(pool->memory);
+    if (pool->mutex != NULL)
+        rex_mutex_destroy(pool->mutex);
     memset(pool, 0, sizeof(*pool));
 }
 
@@ -69,12 +80,16 @@ rex_block *rex_block_acquire(rex_block_pool *pool)
 {
     rex_block *block;
 
-    if (pool == NULL || pool->free_list == NULL)
+    if (pool == NULL)
         return NULL;
+    rex_mutex_lock(pool->mutex);
     block = pool->free_list;
-    pool->free_list = block->next;
-    block->next = NULL;
-    block->len = 0U;
+    if (block != NULL) {
+        pool->free_list = block->next;
+        block->next = NULL;
+        block->len = 0U;
+    }
+    rex_mutex_unlock(pool->mutex);
     return block;
 }
 
@@ -82,9 +97,11 @@ void rex_block_release(rex_block_pool *pool, rex_block *block)
 {
     if (pool == NULL || block == NULL)
         return;
+    rex_mutex_lock(pool->mutex);
     block->len = 0U;
     block->next = pool->free_list;
     pool->free_list = block;
+    rex_mutex_unlock(pool->mutex);
 }
 
 rex_u8 *rex_block_data(rex_block *block)

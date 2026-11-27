@@ -944,6 +944,7 @@ void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused)
 static void reader_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
+    rex_bool eof_reported = REX_FALSE;
 
     for (;;) {
         rex_block *block = NULL;
@@ -975,15 +976,19 @@ static void reader_main(void *argument)
         rex_block_release(proc->port->blocks, block);
         if (rc == NO_ERROR && got == 0U) {
             post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
+            eof_reported = REX_TRUE;
             break;
         }
         if (rc == ERROR_BROKEN_PIPE) {
             post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
+            eof_reported = REX_TRUE;
             break;
         }
         post_proc_event(proc, REX_EVENT_ERROR, NULL, 0U, 0, 0, REX_ERR_IO);
         break;
     }
+    if (!eof_reported)
+        post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
     close_handle(&proc->output_read);
     _endthread();
 }

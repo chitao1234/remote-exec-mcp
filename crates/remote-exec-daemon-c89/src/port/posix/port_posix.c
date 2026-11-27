@@ -311,6 +311,7 @@ static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
 static void *reader_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
+    rex_bool eof_reported = REX_FALSE;
 
     for (;;) {
         rex_block *block = NULL;
@@ -377,6 +378,8 @@ static void *reader_main(void *argument)
         post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
         break;
     }
+    if (!eof_reported)
+        post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
     if (proc->output_fd >= 0) {
         close(proc->output_fd);
         proc->output_fd = -1;
