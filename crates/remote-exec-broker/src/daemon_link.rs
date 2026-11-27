@@ -972,8 +972,8 @@ impl DaemonLink {
                     frame = read_frame(&mut reader), if event.is_none() => {
                         event = Some(match frame {
                             Ok((kind, body)) => decode_exec_event(kind, body, minor)
-                                .unwrap_or_else(ExecEvent::Interrupted),
-                            Err(error) => ExecEvent::Interrupted(DaemonClientError::Transport(
+                                .unwrap_or_else(ExecEvent::interrupted),
+                            Err(error) => ExecEvent::interrupted(DaemonClientError::Transport(
                                 anyhow::Error::new(error).context("reading exec output event")
                             )),
                         });
@@ -990,7 +990,7 @@ impl DaemonLink {
                                 }
                                 if interrupted { break; }
                             }
-                            let _ = events.send(ExecEvent::Interrupted(DaemonClientError::Transport(
+                            let _ = events.send(ExecEvent::interrupted(DaemonClientError::Transport(
                                 anyhow::Error::new(error).context("sending exec saved progress")
                             ))).await;
                             break;
@@ -1016,7 +1016,7 @@ impl DaemonLink {
                                 }
                                 if interrupted { break; }
                             }
-                            let _ = events.send(ExecEvent::Interrupted(DaemonClientError::Decode(
+                            let _ = events.send(ExecEvent::interrupted(DaemonClientError::Decode(
                                 error.context("preparing exec saved progress")
                             ))).await;
                             break;
@@ -1366,10 +1366,10 @@ fn decode_exec_event(
             .map(ExecEvent::Gap)
             .map_err(malformed),
         MessageKind::ExecTerminal => message_codec::decode::<msg::ExecTerminal>(&body, minor)
-            .map(ExecEvent::Terminal)
+            .map(|terminal| ExecEvent::Terminal(terminal.into()))
             .map_err(malformed),
         MessageKind::ExecReadFailure => message_codec::decode::<msg::ExecReadFailure>(&body, minor)
-            .map(ExecEvent::ReadFailure)
+            .map(|failure| ExecEvent::ReadFailure(Box::new(failure)))
             .map_err(malformed),
         MessageKind::Error => Err(remote_wire_error(&body, minor)),
         _ => Err(DaemonClientError::Decode(anyhow::anyhow!(
@@ -2790,10 +2790,13 @@ mod error_delivery_tests {
                 assert!(matches!(events.recv().await, Some(ExecEvent::Replay(_))));
                 match events.recv().await {
                     Some(ExecEvent::Terminal(received)) if !read_failure => {
-                        assert_eq!(received, terminal)
+                        assert_eq!(
+                            remote_exec_proto::wire_contract::SourceTerminal::from(received),
+                            terminal
+                        )
                     }
                     Some(ExecEvent::ReadFailure(received)) if read_failure => {
-                        assert_eq!(received, failure)
+                        assert_eq!(*received, failure)
                     }
                     event => {
                         panic!("saved-progress failure displaced the source result: {event:?}")
@@ -2954,6 +2957,7 @@ mod error_delivery_tests {
             let Some(ExecEvent::Interrupted(error)) = events.recv().await else {
                 panic!("attachment failure was hidden as EOF");
             };
+            let error = *error;
             match failure {
                 0 => {
                     assert!(matches!(error, DaemonClientError::Decode(_)));

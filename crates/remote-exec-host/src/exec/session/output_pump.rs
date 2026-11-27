@@ -1309,9 +1309,15 @@ mod tests {
             tail.recv().await,
             Some(SessionEvent::ReplayInfo(_))
         ));
-        assert!(
-            matches!(tail.recv().await, Some(SessionEvent::Terminal(terminal)) if matches!(terminal.outcome, super::SourceOutcome::CaptureFailed(ref failure) if failure.error.code == error.code.as_str()))
-        );
+        let Some(SessionEvent::Terminal(terminal)) = tail.recv().await else {
+            panic!("expected a terminal event");
+        };
+        let super::SourceOutcome::CaptureFailed(failure) =
+            super::SourceTerminal::from(terminal).outcome
+        else {
+            panic!("expected a capture failure");
+        };
+        assert_eq!(failure.error.code, error.code.as_str());
         assert!(tail.recv().await.is_none());
     }
 

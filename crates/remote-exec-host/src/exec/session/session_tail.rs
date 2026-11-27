@@ -6,7 +6,9 @@
 
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::rpc::RpcErrorCode;
-use remote_exec_proto::wire_contract::{ExecReadFailure, SourceTerminal};
+use remote_exec_proto::wire_contract::{
+    CaptureFailure, ExecReadFailure, ProcessExit, SourceOutcome, SourceTerminal,
+};
 use tokio::sync::mpsc;
 
 use super::output_pump::{ReplaySnapshot, SessionAttachment, SessionOutput};
@@ -25,9 +27,54 @@ pub enum SessionEvent {
     /// Bytes that are no longer retained.
     Gap { from_offset: u64, to_offset: u64 },
     /// Terminal event. No event follows it.
-    Terminal(SourceTerminal),
+    Terminal(SessionTerminal),
     /// Current replay is unavailable; previously committed terminal is retained.
-    ReadFailure(ExecReadFailure),
+    ReadFailure(Box<ExecReadFailure>),
+}
+
+/// Keep normal exits inline in output queues. The structured failure is much
+/// larger than an output event and is allocated only on capture failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionTerminal {
+    final_offset: u64,
+    wall_time_ms: u64,
+    outcome: SessionOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionOutcome {
+    Exited(ProcessExit),
+    CaptureFailed(Box<CaptureFailure>),
+}
+
+impl From<SourceTerminal> for SessionTerminal {
+    fn from(terminal: SourceTerminal) -> Self {
+        let outcome = match terminal.outcome {
+            SourceOutcome::Exited(exit) => SessionOutcome::Exited(exit),
+            SourceOutcome::CaptureFailed(failure) => {
+                SessionOutcome::CaptureFailed(Box::new(failure))
+            }
+        };
+        Self {
+            final_offset: terminal.final_offset,
+            wall_time_ms: terminal.wall_time_ms,
+            outcome,
+        }
+    }
+}
+
+impl From<SessionTerminal> for SourceTerminal {
+    fn from(terminal: SessionTerminal) -> Self {
+        let outcome = match terminal.outcome {
+            SessionOutcome::Exited(exit) => SourceOutcome::Exited(exit),
+            SessionOutcome::CaptureFailed(failure) => SourceOutcome::CaptureFailed(*failure),
+        };
+        Self {
+            final_offset: terminal.final_offset,
+            wall_time_ms: terminal.wall_time_ms,
+            outcome,
+        }
+    }
 }
 
 pub struct SessionTail {
@@ -143,7 +190,7 @@ async fn run_tail(sender: mpsc::Sender<SessionEvent>, output: SessionOutput, fro
             continue;
         }
         if let Some(terminal) = state.terminal {
-            let _ = sender.send(SessionEvent::Terminal(terminal)).await;
+            let _ = sender.send(SessionEvent::Terminal(terminal.into())).await;
             return;
         }
         tokio::select! {
@@ -163,10 +210,10 @@ async fn send_read_failure(
     error: DomainError,
 ) {
     let _ = sender
-        .send(SessionEvent::ReadFailure(ExecReadFailure {
+        .send(SessionEvent::ReadFailure(Box::new(ExecReadFailure {
             error: error.into(),
             known_terminal: output.state().terminal,
-        }))
+        })))
         .await;
 }
 
@@ -190,7 +237,12 @@ mod tests {
     use crate::exec::replay_log::ReplayLog;
     use crate::exec::session::output_pump::{SessionWriter, start_output_pump};
 
-    use super::SessionEvent;
+    use super::{SessionEvent, SourceTerminal};
+
+    #[test]
+    fn output_queue_slots_remain_compact() {
+        assert!(std::mem::size_of::<SessionEvent>() <= 64);
+    }
 
     #[tokio::test]
     async fn truncated_replay_only_fails_its_attachment_while_capture_continues() {
@@ -287,7 +339,7 @@ mod tests {
             loop {
                 match tail.recv().await.expect("tail event") {
                     SessionEvent::Output { text: chunk, .. } => text.push_str(&chunk),
-                    SessionEvent::Terminal(terminal) => return terminal,
+                    SessionEvent::Terminal(terminal) => return SourceTerminal::from(terminal),
                     SessionEvent::ReplayInfo(_) | SessionEvent::Gap { .. } => {}
                     SessionEvent::ReadFailure(failure) => {
                         panic!("unexpected replay failure: {failure:?}")
@@ -358,7 +410,7 @@ mod tests {
                     }
                     SessionEvent::Terminal(terminal) => {
                         assert_eq!(
-                            terminal.outcome,
+                            SourceTerminal::from(terminal).outcome,
                             remote_exec_proto::wire_contract::SourceOutcome::Exited(
                                 remote_exec_proto::wire_contract::ProcessExit::Code(0)
                             )

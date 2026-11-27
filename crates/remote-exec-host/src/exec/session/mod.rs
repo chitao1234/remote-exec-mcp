@@ -33,7 +33,7 @@ pub use output_pump::{
     OutputState, ReplaySnapshot, SessionAttachment, SessionCreationInterest, SessionExit,
     SessionOutput,
 };
-pub use session_tail::{SessionEvent, SessionTail};
+pub use session_tail::{SessionEvent, SessionTail, SessionTerminal};
 
 #[cfg(windows)]
 use capability::portable_pty_probe;

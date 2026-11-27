@@ -1910,6 +1910,7 @@ async fn relay_stream(
                 stream.saved(submitted);
             }
             ExecEvent::Terminal(terminal) => {
+                let terminal = SourceTerminal::from(terminal);
                 if matches!(terminal.outcome, SourceOutcome::Exited(_)) {
                     anyhow::ensure!(
                         terminal.final_offset == view.received(),
@@ -1931,7 +1932,7 @@ async fn relay_stream(
                 .await?;
                 return Ok(false);
             }
-            ExecEvent::Interrupted(error) => return Err(error.into_anyhow()),
+            ExecEvent::Interrupted(error) => return Err((*error).into_anyhow()),
         }
     }
 }
@@ -2104,7 +2105,7 @@ mod tests {
                 from_offset: 0,
                 text: bytes::Bytes::from_static(b"abc"),
             },
-            ExecEvent::Interrupted(DaemonClientError::Decode(
+            ExecEvent::interrupted(DaemonClientError::Decode(
                 anyhow::anyhow!("missing required field 2").context("decoding exec output event"),
             )),
         ]);
@@ -2137,7 +2138,7 @@ mod tests {
                 from_offset: 3,
                 text: bytes::Bytes::from_static(b"def"),
             },
-            ExecEvent::Terminal(terminal.clone()),
+            ExecEvent::Terminal(terminal.clone().into()),
         ]);
         assert!(
             !relay_stream(&view, resumed, &CancellationToken::new())
@@ -2185,7 +2186,7 @@ mod tests {
                 "missing an explicit gap",
             ),
             (
-                event_stream(vec![ExecEvent::Terminal(terminal.clone())]),
+                event_stream(vec![ExecEvent::Terminal(terminal.clone().into())]),
                 "does not match saved logical cursor",
             ),
         ] {
@@ -2213,7 +2214,7 @@ mod tests {
         assert!(
             !relay_stream(
                 &view,
-                event_stream(vec![ExecEvent::ReadFailure(failure)]),
+                event_stream(vec![ExecEvent::ReadFailure(Box::new(failure))]),
                 &abandon
             )
             .await
@@ -2649,7 +2650,7 @@ mod tests {
                     from_offset: 3,
                     text: bytes::Bytes::from_static(b"def"),
                 },
-                ExecEvent::Interrupted(DaemonClientError::Transport(anyhow::anyhow!(
+                ExecEvent::interrupted(DaemonClientError::Transport(anyhow::anyhow!(
                     "end of test"
                 ))),
             ];

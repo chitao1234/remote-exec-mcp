@@ -503,7 +503,7 @@ fn encode_event(
             minor,
         ),
         SessionEvent::Terminal(terminal) => {
-            message_codec::encode::<msg::ExecTerminal>(&terminal, minor)
+            message_codec::encode::<msg::ExecTerminal>(&terminal.into(), minor)
         }
         SessionEvent::ReadFailure(failure) => {
             message_codec::encode::<msg::ExecReadFailure>(&failure, minor)
