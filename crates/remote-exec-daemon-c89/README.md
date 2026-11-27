@@ -4,9 +4,11 @@ A third, independent daemon implementation in **C89 with extensions**, targeting
 OpenWatcom v2 on **OS/2 32-bit**. The existing Rust and C++ daemons are not
 modified.
 
-Status: **M0 scaffold**. There is no protocol implementation yet. `spawn` and
-stdin return `unsupported`; the fake port exists so the core can be exercised on
-Linux.
+Status: **M1 complete**. The wire layer (types, ID-TLV codecs, message kinds,
+envelope) is generated from `contract/` by `xtask`; wire tests cover round-trips
+and malformed input. Spawn/stdin still return `unsupported`; the POSIX backend
+lets the core and wire layer run on Linux, and the fake backend is a unit-test
+double.
 
 The implementation plan is
 [`docs-untracked/c89-os2-mini-daemon-plan-2026-11-27.md`](../../docs-untracked/c89-os2-mini-daemon-plan-2026-11-27.md)
@@ -24,22 +26,35 @@ The implementation plan is
 
 ```
 include/rex/        public headers; no OS types
+include/rex/generated/  generated contract, message, and wire-type headers
 src/core/           buffers, blocks, config, errors, logging, core loop
+src/wire/           wire runtime and envelope
+src/generated/      generated message table and ID-TLV codecs
 src/main.c          entry point
-src/port/fake/      in-memory port for Linux tests
-src/port/os2/       OS/2 port (M5: pipes, helper, threads, sockets)
+src/port/posix/     explicit POSIX backend (development/CI)
+src/port/fake/      in-memory unit-test double
+src/port/os2/       OS/2 backend (M5: pipes, helper, threads, sockets)
+tests/              wire tests
 config/             example configuration
 ```
 
 ## Build and run
 
-Linux test build (fake port):
+Linux build and tests (POSIX backend + wire tests):
 
 ```sh
 make test
 # or
-make
+make TARGET=posix
 ./build/remote-exec-daemon-c89 --self-test config/daemon-c89.example.ini
+make test-wire
+```
+
+The fake backend is available as a deterministic unit-test double:
+
+```sh
+make TARGET=fake
+./build/remote-exec-daemon-c89-fake --self-test config/daemon-c89.example.ini
 ```
 
 OS/2 32-bit build with the Linux-hosted OpenWatcom v2:
@@ -64,6 +79,9 @@ remote-exec-daemon-c89.exe --self-test config\daemon-c89.example.ini
 - C89 source style; `unsigned __int64`/`long long`, `snprintf`, and `//` are
   allowed where the target compiler accepts them.
 - `FD_SETSIZE` is 64 on OS/2, which is one reason v1 is reverse-only.
-- The OS/2 port uses one helper process per spawn (`EXEC_OVERLAY`) so the
+- The OS/2 backend uses one helper process per spawn (`EXEC_OVERLAY`) so the
   daemon's process-wide stdio is never modified.
+- `include/rex/generated/` and `src/generated/` are produced by
+  `cargo run -p xtask -- gen`; do not edit them by hand. `gen --check` guards
+  drift.
 - Build output goes to `BUILD_DIR` (default `build/`).

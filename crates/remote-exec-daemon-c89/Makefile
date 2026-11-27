@@ -1,4 +1,4 @@
-TARGET ?= posix-test
+TARGET ?= posix
 BUILD_DIR ?= build
 CC ?= cc
 
@@ -19,23 +19,40 @@ CORE_SRCS = \
 	src/core/config.c \
 	src/core/core.c
 
-COMMON_SRCS = src/main.c $(CORE_SRCS)
-POSIX_SRCS = $(COMMON_SRCS) src/port/fake/port_fake.c
-OS2_SRCS = $(COMMON_SRCS) src/port/os2/port_os2.c
+WIRE_SRCS = \
+	src/wire/wire.c \
+	src/wire/envelope.c \
+	src/generated/messages.c \
+	src/generated/wire_tlv.c
 
-POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude
-POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(POSIX_SRCS))
+COMMON_SRCS = src/main.c $(CORE_SRCS) $(WIRE_SRCS)
+POSIX_BACKEND_SRCS = src/port/posix/port_posix.c
+FAKE_BACKEND_SRCS = src/port/fake/port_fake.c
+OS2_BACKEND_SRCS = src/port/os2/port_os2.c
+
+POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L
+POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(COMMON_SRCS) $(POSIX_BACKEND_SRCS))
 POSIX_BIN = $(BUILD_DIR)/remote-exec-daemon-c89
 
+FAKE_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude
+FAKE_OBJS = $(patsubst %.c,$(BUILD_DIR)/fake/%.o,$(COMMON_SRCS) $(FAKE_BACKEND_SRCS))
+FAKE_BIN = $(BUILD_DIR)/remote-exec-daemon-c89-fake
+
+WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude
+WIRE_TEST_SRCS = tests/test_wire.c src/core/error.c src/core/buf.c $(WIRE_SRCS)
+WIRE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(WIRE_TEST_SRCS))
+WIRE_TEST_BIN = $(BUILD_DIR)/test-wire
+
 OS2_CFLAGS = -bt=OS2 -q -w4 -ox -i=include -i=$(WATCOM)/h -i=$(WATCOM)/h/os2
-OS2_OBJS = $(patsubst %.c,$(BUILD_DIR)/os2/%.o,$(OS2_SRCS))
+OS2_OBJS = $(patsubst %.c,$(BUILD_DIR)/os2/%.o,$(COMMON_SRCS) $(OS2_BACKEND_SRCS))
 OS2_BIN = $(BUILD_DIR)/remote-exec-daemon-c89.exe
 
-.PHONY: all posix-test os2 test clean
+.PHONY: all posix fake os2 test test-wire test-fake clean
 
 all: $(TARGET)
 
-posix-test: $(POSIX_BIN)
+posix: $(POSIX_BIN)
+fake: $(FAKE_BIN)
 os2: $(OS2_BIN)
 
 $(POSIX_BIN): $(POSIX_OBJS)
@@ -44,6 +61,13 @@ $(POSIX_BIN): $(POSIX_OBJS)
 $(BUILD_DIR)/posix/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
+
+$(FAKE_BIN): $(FAKE_OBJS)
+	$(CC) $(FAKE_CFLAGS) -o $@ $(FAKE_OBJS)
+
+$(BUILD_DIR)/fake/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(FAKE_CFLAGS) -c -o $@ $<
 
 $(OS2_BIN): $(OS2_OBJS)
 	@mkdir -p $(BUILD_DIR)/os2
@@ -56,8 +80,21 @@ $(BUILD_DIR)/os2/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_CFLAGS) -fo=$@ $<
 
-test: posix-test
+test: posix test-wire
 	./$(POSIX_BIN) --self-test config/daemon-c89.example.ini
+
+test-wire: $(WIRE_TEST_BIN)
+	./$(WIRE_TEST_BIN)
+
+$(WIRE_TEST_BIN): $(WIRE_TEST_OBJS)
+	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(WIRE_TEST_OBJS)
+
+$(BUILD_DIR)/test/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(WIRE_TEST_CFLAGS) -c -o $@ $<
+
+test-fake: fake
+	./$(FAKE_BIN) --self-test config/daemon-c89.example.ini
 
 clean:
 	rm -rf $(BUILD_DIR)

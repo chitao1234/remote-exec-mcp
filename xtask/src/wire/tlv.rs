@@ -7,6 +7,7 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+mod c;
 mod typed;
 
 #[derive(Debug, Deserialize)]
@@ -185,8 +186,16 @@ fn validate(schema: &Schema, model: &Model, max_minor: u16) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn generate(root: &Path, model: &Model, schema: &Schema, check: bool) -> Result<bool> {
-    typed::generate(root, model, schema, check)
+pub(super) fn generate(
+    root: &Path,
+    contract: &crate::Contract,
+    model: &Model,
+    schema: &Schema,
+    check: bool,
+) -> Result<bool> {
+    let typed_ok = typed::generate(root, model, schema, check)?;
+    let c_ok = c::generate(root, contract, model, schema, check)?;
+    Ok(typed_ok && c_ok)
 }
 
 /// Exercise nonzero evolution through the production renderers without changing

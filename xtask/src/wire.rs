@@ -121,7 +121,7 @@ pub fn generate(root: &Path, contract: &crate::Contract, check: bool) -> Result<
     ok &= crate::emit(root, TYPES_OUT, &types, check)?;
     ok &= crate::emit(root, CODECS_H_OUT, &codecs_h, check)?;
     ok &= crate::emit(root, CODECS_CPP_OUT, &codecs_cpp, check)?;
-    ok &= tlv::generate(root, &model, &tlv_schema, check)?;
+    ok &= tlv::generate(root, contract, &model, &tlv_schema, check)?;
     ok &= tlv::generate_minor_fixture(root, check)?;
     ok &= messages::generate(root, contract, &tlv_schema, check)?;
     Ok(ok)
