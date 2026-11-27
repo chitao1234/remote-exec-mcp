@@ -680,13 +680,15 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
     metadata_.capabilities = reactor_capabilities(config_);
     sandbox_.enabled = config_.sandbox_configured;
     if (sandbox_.enabled) {
-        sandbox_.compiled = compile_filesystem_sandbox(config_.sandbox);
+        sandbox_.compiled =
+            compile_filesystem_sandbox(config_.sandbox, config_.posix_filename_encoding);
     }
 
     const PathResolutionContext paths(
         config_.default_workdir,
         config_.windows_posix_root,
-        sandbox_.active()
+        sandbox_.active(),
+        config_.posix_filename_encoding
     );
     const ExecRequestContext exec_request(
         paths,

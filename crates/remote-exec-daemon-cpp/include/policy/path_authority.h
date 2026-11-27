@@ -14,6 +14,8 @@ class PathAuthority {
 public:
     explicit PathAuthority(const PathResolutionContext& context);
 
+    // Resolve UTF-8 inputs against a native base and return native paths.
+    // Other operations below accept already-native paths.
     std::string resolve(const std::string& raw, SandboxAccess access) const;
     std::string resolve_from(
         const std::string& base,
@@ -23,6 +25,12 @@ public:
     std::string resolve_cached_from(
         const std::string& base,
         const std::string& raw,
+        SandboxAccess access,
+        std::map<std::string, std::string>* cache
+    ) const;
+    // Authorize an already-native path from traversal, without re-encoding it.
+    void authorize_cached(
+        const std::string& native,
         SandboxAccess access,
         std::map<std::string, std::string>* cache
     ) const;

@@ -162,6 +162,8 @@ struct DaemonConfig {
     // Decode and re-encode file tool and patch targets using a detected
     // encoding instead of requiring UTF-8. Off by default.
     bool experimental_apply_patch_target_encoding_autodetect = false;
+    // Resolved once at config load; internal paths use this native codeset.
+    std::string posix_filename_encoding = "UTF-8";
 };
 
 unsigned long resolve_yield_time_ms(

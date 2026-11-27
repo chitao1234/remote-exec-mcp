@@ -3,6 +3,7 @@
 #include <string>
 
 #include "platform/host_path.h"
+#include "platform/path_encoding.h"
 
 namespace {
 
@@ -11,7 +12,11 @@ std::string resolve_path_from_base(
     const std::string& base,
     const std::string& raw
 ) {
-    return host_path::resolve_input(base, raw, context.windows_posix_root);
+    return host_path::resolve_input(
+        base,
+        path_encoding::to_native_path(raw, context.filename_encoding),
+        context.windows_posix_root
+    );
 }
 
 } // namespace

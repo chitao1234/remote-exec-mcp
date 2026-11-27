@@ -61,6 +61,15 @@ text encoding, timeouts, and resource limits. Path rules narrow filesystem
 operations and command starting directories; they do not confine arbitrary
 commands or restrict forwarding networks.
 
+On POSIX, filename encoding follows the daemon's startup locale when system
+iconv is available; C/POSIX locales keep UTF-8 paths. Set
+`posix_filename_encoding` when the service locale does not describe the stored
+filenames. Configuration and MCP paths use UTF-8. File contents and shell
+command text have separate encoding semantics. Filenames that cannot be
+converted without loss return an error. If locale detection or system conversion
+is unavailable, automatic selection keeps UTF-8; explicitly selecting an
+unsupported encoding fails at startup.
+
 ## Build paths
 
 GNU make defaults to native POSIX. BSD make supports POSIX; NMAKE supports
