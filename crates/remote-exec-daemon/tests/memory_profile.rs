@@ -179,8 +179,13 @@ async fn start_profile_command(
     let chunk_size = 16 * 1024;
     let full_chunks = output_bytes / chunk_size;
     let remainder = output_bytes % chunk_size;
+    let inter_chunk_delay = if std::env::var_os("REMOTE_EXEC_MEMORY_PROFILE_BURST").is_some() {
+        ""
+    } else {
+        "system(\"sleep 0.01\");"
+    };
     let command = format!(
-        "while [ ! -e '{}' ]; do sleep 0.01; done; env -u LD_PRELOAD awk -v chunk_size={chunk_size} -v full_chunks={full_chunks} -v remainder={remainder} 'BEGIN {{ chunk = sprintf(\"%\" chunk_size \"s\", \"x\"); for (i = 0; i < full_chunks; i++) {{ printf \"%s\", chunk; fflush(); system(\"sleep 0.01\") }} if (remainder > 0) printf \"%s\", substr(chunk, 1, remainder) }}'",
+        "while [ ! -e '{}' ]; do sleep 0.01; done; env -u LD_PRELOAD awk -v chunk_size={chunk_size} -v full_chunks={full_chunks} -v remainder={remainder} 'BEGIN {{ chunk = sprintf(\"%\" chunk_size \"s\", \"x\"); for (i = 0; i < full_chunks; i++) {{ printf \"%s\", chunk; fflush(); {inter_chunk_delay} }} if (remainder > 0) printf \"%s\", substr(chunk, 1, remainder) }}'",
         start_marker.display(),
     );
     let mut stream = mux

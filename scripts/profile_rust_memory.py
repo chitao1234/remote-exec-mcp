@@ -26,6 +26,7 @@ def parse_args():
         description=__doc__,
         epilog=(
             "Install heaptrack first. Rust symbol names are demangled when rustfilt is available. "
+            "Set REMOTE_EXEC_MEMORY_PROFILE_BURST=1 for burst output in daemon profiles. "
             "Examples: "
             "python3 scripts/profile_rust_memory.py broker; "
             "python3 scripts/profile_rust_memory.py daemon."
@@ -386,7 +387,11 @@ def collect(args):
         "load_pattern": (
             "exec_command against a mux stub, retain all sessions, then finish them concurrently"
             if args.component == "broker"
-            else "start all daemon commands behind a shared gate, then emit 16 KiB ASCII chunks every 10 ms"
+            else (
+                "start all daemon commands behind a shared gate, then emit 16 KiB ASCII chunks in one burst"
+                if os.environ.get("REMOTE_EXEC_MEMORY_PROFILE_BURST") is not None
+                else "start all daemon commands behind a shared gate, then emit 16 KiB ASCII chunks every 10 ms"
+            )
         ),
         "collected_at_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
