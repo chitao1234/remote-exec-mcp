@@ -54,7 +54,8 @@ typedef struct {
     int os2;
     const char *shell;
     const char *long_command;
-    char self_path[PEER_PATH_BYTES];
+    char self_command[PEER_PATH_BYTES];
+    char daemon_command[PEER_PATH_BYTES];
 } peer_environment;
 
 typedef struct {
@@ -942,8 +943,8 @@ static void test_exec_nonzero_exit(peer *self)
         int length = snprintf(
             command,
             sizeof(command),
-            "\"%s\" --exit 7",
-            self->environment.self_path
+            "%s --exit 7",
+            self->environment.self_command
         );
         if (length <= 0 || (rex_size)length >= sizeof(command)) {
             fail(self, "the exit helper command is too long");
@@ -1219,6 +1220,18 @@ static const char *executable_name(const char *argv0)
     return name;
 }
 
+static int local_command_name(
+    const char *name,
+    int os2,
+    char *out,
+    rex_size capacity
+)
+{
+    int length = snprintf(out, capacity, os2 ? "%s" : "./%s", name);
+
+    return length > 0 && (rex_size)length < capacity;
+}
+
 static int build_path(
     const char *directory,
     const char *name,
@@ -1300,7 +1313,7 @@ static int write_config(
     return 1;
 }
 
-static int start_daemon(peer *self, const char *executable, const char *config)
+static int start_daemon(peer *self, const char *workdir, const char *config)
 {
     rex_spawn_req request;
     char command[PEER_PATH_BYTES * 2U];
@@ -1309,8 +1322,8 @@ static int start_daemon(peer *self, const char *executable, const char *config)
     length = snprintf(
         command,
         sizeof(command),
-        "\"%s\" --run \"%s\"",
-        executable,
+        "%s --run \"%s\"",
+        self->environment.daemon_command,
         config
     );
     if (length <= 0 || (rex_size)length >= sizeof(command)) {
@@ -1320,6 +1333,7 @@ static int start_daemon(peer *self, const char *executable, const char *config)
     memset(&request, 0, sizeof(request));
     request.shell = self->environment.shell;
     request.command = command;
+    request.workdir = (workdir != NULL && workdir[0] != '\0') ? workdir : NULL;
     request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = PEER_SPAWN_TIMEOUT_MS;
     if (rex_spawn(self->port, &request, 1U, &self->daemon, NULL) != REX_OK) {
@@ -1641,7 +1655,6 @@ int main(int argc, char **argv)
     char directory[PEER_PATH_BYTES];
     char temp[PEER_PATH_BYTES];
     char daemon_name[64];
-    char daemon_path[PEER_PATH_BYTES];
     char config_path[PEER_PATH_BYTES];
     char connection_id[PEER_MAX_ID];
     rex_u32 control_id = 0U;
@@ -1673,12 +1686,11 @@ int main(int argc, char **argv)
     rex_port_set_block_pool(self.port, &self.blocks);
 
     if (!executable_directory(argv[0], directory, sizeof(directory))
-        || !build_path(
-            directory,
+        || !local_command_name(
             executable_name(argv[0]),
-            separator,
-            self.environment.self_path,
-            sizeof(self.environment.self_path)
+            self.environment.os2,
+            self.environment.self_command,
+            sizeof(self.environment.self_command)
         )) {
         note("the peer executable path is too long");
         close_peer(&self, NULL);
@@ -1690,12 +1702,11 @@ int main(int argc, char **argv)
         self.environment.os2 ? "%s.exe" : "%s",
         PEER_DAEMON_NAME
     );
-    if (!build_path(
-            directory,
+    if (!local_command_name(
             daemon_name,
-            separator,
-            daemon_path,
-            sizeof(daemon_path)
+            self.environment.os2,
+            self.environment.daemon_command,
+            sizeof(self.environment.daemon_command)
         )
         || !temp_directory(temp, sizeof(temp), separator)
         || !build_path(
@@ -1723,7 +1734,7 @@ int main(int argc, char **argv)
         return 1;
     }
     if (!write_config(&self, config_path, port)
-        || !start_daemon(&self, daemon_path, config_path)
+        || !start_daemon(&self, directory, config_path)
         || !accept_daemon(&self)
         || !receive_registration(&self)
         || !send_registration_ack(&self)) {
