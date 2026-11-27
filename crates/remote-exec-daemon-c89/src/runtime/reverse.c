@@ -795,6 +795,7 @@ static rex_result handle_exec_open(
     rex_wire_ExecStartRequest *request;
     rex_spawn_req spawn;
     exec_session *session;
+    rex_proc *proc = NULL;
     rex_result result;
 
     rex_arena_reset(&state->arena);
@@ -851,7 +852,7 @@ static rex_result handle_exec_open(
     spawn.shell = request->has_shell ? request->shell.data : NULL;
     spawn.login = request->has_login && request->login;
     spawn.workdir = request->has_workdir ? request->workdir.data : NULL;
-    result = rex_spawn(core->port, &spawn, session->token, err);
+    result = rex_spawn(core->port, &spawn, session->token, &proc, err);
     rex_arena_reset(&state->arena);
     if (result != REX_OK) {
         int invalid = (result == REX_ERR_INVALID);
@@ -865,6 +866,7 @@ static rex_result handle_exec_open(
             err
         );
     }
+    session->proc = proc;
     stream->role = REVERSE_STREAM_EXEC;
     stream->session = session;
     result = send_exec_opened(state, session, err);
@@ -1432,7 +1434,6 @@ static rex_result handle_port_event(
     }
     switch (event->type) {
     case REX_EVENT_SPAWNED:
-        session->proc = event->proc;
         break;
     case REX_EVENT_OUTPUT:
         if (session->discarded) {

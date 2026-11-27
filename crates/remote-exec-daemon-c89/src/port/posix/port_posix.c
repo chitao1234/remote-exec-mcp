@@ -519,7 +519,13 @@ static int read_exec_error(int fd, int *child_error)
     return offset == sizeof(*child_error);
 }
 
-rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err)
+rex_result rex_spawn(
+    rex_port *port,
+    const rex_spawn_req *req,
+    rex_u64 token,
+    rex_proc **out,
+    rex_error *err
+)
 {
     int stdin_pipe[2] = { -1, -1 };
     int output_pipe[2] = { -1, -1 };
@@ -532,7 +538,9 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
     rex_proc *proc;
     int child_error = 0;
 
-    if (port == NULL || req == NULL || req->command == NULL) {
+    if (out != NULL)
+        *out = NULL;
+    if (port == NULL || req == NULL || req->command == NULL || out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
         return REX_ERR_INVALID;
     }
@@ -658,6 +666,7 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
         return REX_ERR_IO;
     }
     proc->waiter_started = REX_TRUE;
+    *out = proc;
     post_proc_event(proc, REX_EVENT_SPAWNED, NULL, 0U, 0, 0, REX_OK);
     return REX_OK;
 }

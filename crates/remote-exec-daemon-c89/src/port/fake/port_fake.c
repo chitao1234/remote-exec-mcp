@@ -118,11 +118,19 @@ int rex_spawn_helper(int argc, char **argv)
     return 1;
 }
 
-rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err)
+rex_result rex_spawn(
+    rex_port *port,
+    const rex_spawn_req *req,
+    rex_u64 token,
+    rex_proc **out,
+    rex_error *err
+)
 {
     REX_UNUSED(port);
     REX_UNUSED(req);
     REX_UNUSED(token);
+    if (out != NULL)
+        *out = NULL;
     rex_error_set(err, REX_ERR_UNSUPPORTED, "fake port cannot spawn");
     return REX_ERR_UNSUPPORTED;
 }

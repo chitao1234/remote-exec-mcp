@@ -21,7 +21,8 @@ struct rex_net {
     int fd;
 };
 
-static rex_bool wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_error *err)
+/* 1 = ready, 0 = timeout, -1 = error. */
+static int wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_error *err)
 {
     fd_set set;
     struct timeval timeout;
@@ -36,13 +37,13 @@ static rex_bool wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_error *err
     else
         result = select(fd + 1, &set, NULL, NULL, &timeout);
     if (result > 0)
-        return REX_TRUE;
+        return 1;
     if (result == 0)
-        return REX_FALSE;
+        return 0;
     if (errno == EINTR)
         return wait_fd(fd, writable, timeout_ms, err);
     rex_error_set(err, REX_ERR_IO, "socket select failed");
-    return REX_FALSE;
+    return -1;
 }
 
 rex_result rex_net_connect(
@@ -146,8 +147,15 @@ rex_result rex_net_recv(
         rex_error_set(err, REX_ERR_INVALID, "invalid net recv");
         return REX_ERR_INVALID;
     }
-    if (!wait_fd(net->fd, 0, timeout_ms, err))
-        return REX_ERR_TIMEOUT;
+    {
+        int ready = wait_fd(net->fd, 0, timeout_ms, err);
+        if (ready == 0) {
+            rex_error_set(err, REX_ERR_TIMEOUT, "socket receive timed out");
+            return REX_ERR_TIMEOUT;
+        }
+        if (ready < 0)
+            return REX_ERR_IO;
+    }
     count = recv(net->fd, (char *)data, (int)capacity, 0);
     if (count < 0) {
         if (errno == EINTR)

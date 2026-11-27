@@ -1,4 +1,3 @@
-#include <errno.h>
 #include <io.h>
 #include <process.h>
 #include <stdio.h>
@@ -75,6 +74,8 @@ static void set_handle_state(HFILE handle, ULONG extra, ULONG clear)
     if (DosQueryFHState(handle, &state) == NO_ERROR) {
         state = (state | extra) & ~clear;
         (void)DosSetFHState(handle, state);
+    } else if (extra != 0UL) {
+        (void)DosSetFHState(handle, extra);
     }
 }
 
@@ -94,6 +95,17 @@ static void close_handle(HFILE *handle)
         (void)DosClose(*handle);
         *handle = REX_OS2_NO_HANDLE;
     }
+}
+
+static void reap_pid(PID pid)
+{
+    RESULTCODES result_codes;
+    PID waited = 0U;
+
+    if (pid == 0U)
+        return;
+    memset(&result_codes, 0, sizeof(result_codes));
+    (void)DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, pid);
 }
 
 static void post_proc_event(
@@ -190,7 +202,9 @@ static rex_bool shell_is_cmd(const char *shell)
         if (*cursor == '\\' || *cursor == '/' || *cursor == ':')
             base = cursor + 1;
     }
-    return text_equal_ci(base, "cmd") || text_equal_ci(base, "cmd.exe");
+    return text_equal_ci(base, "cmd") || text_equal_ci(base, "cmd.exe")
+        || text_equal_ci(base, "cmd32") || text_equal_ci(base, "cmd32.exe")
+        || text_equal_ci(base, "4os2") || text_equal_ci(base, "4os2.exe");
 }
 
 static void helper_failure(HFILE status, const char *message)
@@ -207,6 +221,118 @@ static void helper_failure(HFILE status, const char *message)
     (void)DosWrite(status, buffer, (ULONG)length, &written);
 }
 
+/* OS/2 CRT argument quoting: double quotes group, \" is a literal quote. */
+static size_t quoted_argument_size(const char *text)
+{
+    size_t size = 2U;
+    size_t backslashes = 0U;
+
+    for (; *text != '\0'; ++text) {
+        if (*text == '\\') {
+            ++backslashes;
+            continue;
+        }
+        if (*text == '"')
+            size += backslashes * 2U + 2U;
+        else
+            size += backslashes + 1U;
+        backslashes = 0U;
+    }
+    return size + backslashes * 2U;
+}
+
+static char *write_quoted_argument(char *out, const char *text)
+{
+    size_t backslashes = 0U;
+
+    *out++ = '"';
+    for (; *text != '\0'; ++text) {
+        if (*text == '\\') {
+            ++backslashes;
+            continue;
+        }
+        if (*text == '"') {
+            while (backslashes > 0U) {
+                *out++ = '\\';
+                *out++ = '\\';
+                --backslashes;
+            }
+            *out++ = '\\';
+            *out++ = '"';
+        } else {
+            while (backslashes > 0U) {
+                *out++ = '\\';
+                --backslashes;
+            }
+            *out++ = *text;
+        }
+    }
+    while (backslashes > 0U) {
+        *out++ = '\\';
+        *out++ = '\\';
+        --backslashes;
+    }
+    *out++ = '"';
+    return out;
+}
+
+static char *build_child_command(
+    const char *shell,
+    int cmd_shell,
+    int login,
+    const char *command
+)
+{
+    const char *prefix[2];
+    int prefix_count = 0;
+    int index;
+    size_t shell_len = strlen(shell);
+    size_t command_size;
+    size_t length;
+    char *buffer;
+    char *cursor;
+
+    if (cmd_shell) {
+        prefix[prefix_count++] = "/c";
+        command_size = strlen(command);
+    } else {
+        if (login)
+            prefix[prefix_count++] = "-l";
+        prefix[prefix_count++] = "-c";
+        /* sh -c receives exactly one argument, so quote the command. */
+        command_size = quoted_argument_size(command);
+    }
+
+    length = shell_len + 1U + 2U + 1U + command_size;
+    for (index = 0; index < prefix_count; ++index) {
+        length += strlen(prefix[index]);
+        if (index != 0)
+            ++length;
+    }
+    buffer = (char *)malloc(length);
+    if (buffer == NULL)
+        return NULL;
+    memcpy(buffer, shell, shell_len + 1U);
+    cursor = buffer + shell_len + 1U;
+    for (index = 0; index < prefix_count; ++index) {
+        size_t part = strlen(prefix[index]);
+        if (index != 0)
+            *cursor++ = ' ';
+        memcpy(cursor, prefix[index], part);
+        cursor += part;
+    }
+    *cursor++ = ' ';
+    if (cmd_shell) {
+        memcpy(cursor, command, command_size);
+        cursor += command_size;
+    } else {
+        cursor = write_quoted_argument(cursor, command);
+    }
+    *cursor++ = '\0';
+    *cursor = '\0';
+    return buffer;
+}
+
 int rex_spawn_helper(int argc, char **argv)
 {
     rex_helper_request request;
@@ -218,11 +344,11 @@ int rex_spawn_helper(int argc, char **argv)
     char *workdir;
     char *shell;
     char *command;
-    char *exec_args[5];
-    int exec_count = 0;
+    char *child_command = NULL;
     int child_pid = -1;
     int child_status = 0;
     int exit_code = 1;
+    RESULTCODES child_codes;
     APIRET rc;
 
     if (argc != 6)
@@ -282,6 +408,9 @@ int rex_spawn_helper(int argc, char **argv)
         close_handle(&stdin_read);
     if (output_write != REX_OS2_NO_HANDLE && output_write > 2)
         close_handle(&output_write);
+    set_inheritable(0);
+    set_inheritable(1);
+    set_inheritable(2);
 
     if (workdir[0] != '\0') {
         rc = DosSetCurrentDir(workdir);
@@ -293,33 +422,63 @@ int rex_spawn_helper(int argc, char **argv)
     if (shell[0] == '\0')
         shell = (char *)"cmd.exe";
 
-    exec_args[exec_count++] = shell;
-    if (shell_is_cmd(shell)) {
-        exec_args[exec_count++] = (char *)"/c";
-    } else {
-        if ((request.flags & REX_HELPER_LOGIN) != 0U)
-            exec_args[exec_count++] = (char *)"-l";
-        exec_args[exec_count++] = (char *)"-c";
+    child_command = build_child_command(
+        shell,
+        shell_is_cmd(shell),
+        (request.flags & REX_HELPER_LOGIN) != 0U,
+        command
+    );
+    if (child_command == NULL) {
+        free(payload);
+        helper_failure(status_write, "child command allocation failed");
+        return 127;
     }
-    exec_args[exec_count++] = command;
-    exec_args[exec_count] = NULL;
 
     /*
      * OpenWatcom implements exec* on OS/2 as spawn + exit, which would
      * orphan the shell from the daemon. Keep the helper as the shell's
      * parent instead: signal readiness, wait, and forward its exit code.
+     * Call DosExecPgm directly so the shell definitely inherits the pipe
+     * handles rather than opening a new session.
      */
     set_noinherit(status_write);
-    child_pid = _spawnvpe(P_NOWAIT, shell, (const char * const *)exec_args, NULL);
-    if (child_pid < 0) {
-        helper_failure(status_write, strerror(errno));
+    memset(&child_codes, 0, sizeof(child_codes));
+    rc = DosExecPgm(
+        NULL,
+        0,
+        EXEC_ASYNCRESULT,
+        child_command,
+        NULL,
+        &child_codes,
+        shell
+    );
+    free(child_command);
+    free(payload);
+    payload = NULL;
+    if (rc != NO_ERROR) {
+        char message[128];
+        snprintf(message, sizeof(message), "cannot start shell (error %lu)", (unsigned long)rc);
+        helper_failure(status_write, message);
+        return 127;
+    }
+    child_pid = (int)child_codes.codeTerminate;
+    if (child_pid <= 0) {
+        helper_failure(status_write, "shell start returned no process");
         return 127;
     }
     {
         ULONG written = 0U;
-        (void)DosWrite(status_write, "K", 1U, &written);
+        APIRET write_rc = DosWrite(status_write, "K", 1U, &written);
+        if (write_rc != NO_ERROR || written != 1U) {
+            (void)DosKillProcess(DKP_PROCESSTREE, (PID)child_pid);
+            (void)cwait(&child_status, child_pid, WAIT_CHILD);
+            return 127;
+        }
     }
     close_handle(&status_write);
+    (void)close(0);
+    (void)close(1);
+    (void)close(2);
     if (cwait(&child_status, child_pid, WAIT_CHILD) < 0)
         child_status = 1 << 8;
     exit_code = (child_status & 0xFF) == 0 ? ((child_status >> 8) & 0xFF) : 1;
@@ -466,6 +625,7 @@ static rex_result spawn_helper(
             && !write_exact(request_write, command, request.command_len))) {
         rex_error_set(err, REX_ERR_IO, "cannot send the OS/2 spawn request");
         (void)DosKillProcess(DKP_PROCESSTREE, *pid_out);
+        reap_pid(*pid_out);
         goto done;
     }
     close_handle(&request_write);
@@ -473,6 +633,7 @@ static rex_result spawn_helper(
     if (DosRead(status_read, status, 1U, &got) != NO_ERROR || got == 0U) {
         rex_error_set(err, REX_ERR_INVALID, "spawn helper exited before starting the shell");
         (void)DosKillProcess(DKP_PROCESSTREE, *pid_out);
+        reap_pid(*pid_out);
         goto done;
     }
     status_len = 1U;
@@ -500,6 +661,7 @@ static rex_result spawn_helper(
             status[0] == 'E' ? status + 1 : status
         );
         (void)DosKillProcess(DKP_PROCESSTREE, *pid_out);
+        reap_pid(*pid_out);
         goto done;
     }
     close_handle(&status_read);
@@ -783,7 +945,13 @@ static rex_bool start_thread(int *tid, void (*entry)(void *), rex_proc *proc)
     return *tid != -1;
 }
 
-rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err)
+rex_result rex_spawn(
+    rex_port *port,
+    const rex_spawn_req *req,
+    rex_u64 token,
+    rex_proc **out,
+    rex_error *err
+)
 {
     rex_proc *proc;
     PID pid = 0U;
@@ -792,7 +960,9 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
     rex_result result;
     APIRET rc;
 
-    if (port == NULL || req == NULL || req->command == NULL) {
+    if (out != NULL)
+        *out = NULL;
+    if (port == NULL || req == NULL || req->command == NULL || out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
         return REX_ERR_INVALID;
     }
@@ -824,6 +994,7 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
     rc = DosCreateMutexSem(NULL, &proc->mutex, 0UL, FALSE);
     if (rc != NO_ERROR) {
         (void)DosKillProcess(DKP_PROCESSTREE, pid);
+        reap_pid(pid);
         close_handle(&proc->stdin_write);
         close_handle(&proc->output_read);
         free(proc);
@@ -834,6 +1005,7 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
     if (rc != NO_ERROR) {
         DosCloseMutexSem(proc->mutex);
         (void)DosKillProcess(DKP_PROCESSTREE, pid);
+        reap_pid(pid);
         close_handle(&proc->stdin_write);
         close_handle(&proc->output_read);
         free(proc);
@@ -859,6 +1031,7 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
         return REX_ERR_IO;
     }
     proc->waiter_started = REX_TRUE;
+    *out = proc;
     post_proc_event(proc, REX_EVENT_SPAWNED, NULL, 0U, 0, 0, REX_OK);
     return REX_OK;
 }
