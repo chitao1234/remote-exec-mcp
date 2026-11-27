@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if !defined(__WATCOMC__)
+#include <unistd.h>
+#endif
+
 #include "rex/rex_block.h"
 #include "rex/rex_envelope.h"
 #include "rex/rex_net.h"
@@ -38,6 +42,9 @@ typedef struct {
     rex_buf input;
     rex_u64 content_bytes;
     rex_u64 received;
+    char interrupt_data[8];
+    rex_size interrupt_len;
+    int input_rejected;
     exec_session *session;
 } exec_stream;
 
@@ -57,6 +64,7 @@ struct exec_session {
     int exited;
     int terminal_sent;
     int discarded;
+    int abandoned;
     int exit_code;
     int exit_signal;
     rex_block *pending_head;
@@ -73,6 +81,7 @@ typedef struct {
     rex_arena arena;
     char instance[17];
     char connection[17];
+    char hostname[64];
     rex_wire_InstanceId instance_id;
     exec_stream streams[REVERSE_MAX_STREAMS];
     exec_session *sessions;
@@ -107,6 +116,38 @@ static const char *host_arch(void)
     return "i386";
 #else
     return (sizeof(void *) == 8U) ? "x86_64" : "i386";
+#endif
+}
+
+static const char *host_platform(void)
+{
+#if defined(__WATCOMC__)
+    return "os2";
+#elif defined(__linux__)
+    return "linux";
+#elif defined(__APPLE__)
+    return "macos";
+#elif defined(__FreeBSD__)
+    return "freebsd";
+#else
+    return "posix";
+#endif
+}
+
+static void fill_hostname(reverse_state *state)
+{
+#if defined(__WATCOMC__)
+    const char *name = getenv("HOSTNAME");
+    if (name != NULL && name[0] != '\0')
+        snprintf(state->hostname, sizeof(state->hostname), "%s", name);
+    else
+        snprintf(state->hostname, sizeof(state->hostname), "os2");
+#else
+    if (gethostname(state->hostname, sizeof(state->hostname) - 1U) != 0)
+        state->hostname[0] = '\0';
+    state->hostname[sizeof(state->hostname) - 1U] = '\0';
+    if (state->hostname[0] == '\0')
+        snprintf(state->hostname, sizeof(state->hostname), "%s", host_platform());
 #endif
 }
 
@@ -166,6 +207,8 @@ static void clear_stream(exec_stream *stream)
     stream->role = REVERSE_STREAM_FREE;
     stream->content_bytes = 0U;
     stream->received = 0U;
+    stream->interrupt_len = 0U;
+    stream->input_rejected = 0;
     stream->session = NULL;
 }
 
@@ -239,6 +282,19 @@ static void remove_session(reverse_state *state, exec_session *session)
     free(session);
 }
 
+static rex_bool evict_abandoned(reverse_state *state)
+{
+    exec_session *session;
+
+    for (session = state->sessions; session != NULL; session = session->next) {
+        if (session->abandoned) {
+            remove_session(state, session);
+            return REX_TRUE;
+        }
+    }
+    return REX_FALSE;
+}
+
 static exec_session *create_session(
     rex_core *core,
     reverse_state *state,
@@ -250,9 +306,11 @@ static exec_session *create_session(
     exec_session *session;
     rex_u64 now;
 
-    if (session_count(state) >= core->config.max_open_sessions) {
-        rex_error_set(err, REX_ERR_CLOSED, "exec session limit reached");
-        return NULL;
+    while (session_count(state) >= core->config.max_open_sessions) {
+        if (!evict_abandoned(state)) {
+            rex_error_set(err, REX_ERR_CLOSED, "exec session limit reached");
+            return NULL;
+        }
     }
     session = (exec_session *)calloc(1U, sizeof(*session));
     if (session == NULL) {
@@ -347,6 +405,26 @@ static rex_result send_wire_error(
     return result;
 }
 
+static rex_result finish_stream_error(
+    reverse_state *state,
+    exec_stream *stream,
+    const char *kind,
+    const char *code,
+    const char *message,
+    rex_error *err
+)
+{
+    rex_result result;
+
+    result = send_wire_error(state, stream->id, kind, code, message, err);
+    if (result == REX_OK)
+        result = rex_yamux_finish_stream(state->mux, stream->id, err);
+    if (result == REX_ERR_INVALID || result == REX_ERR_AGAIN)
+        result = REX_OK;
+    clear_stream(stream);
+    return result;
+}
+
 static rex_result build_welcome(
     rex_core *core,
     reverse_state *state,
@@ -379,8 +457,8 @@ static rex_result build_welcome(
     welcome.metadata.daemon_instance_id.data = state->instance;
     welcome.metadata.daemon_instance_id.len = 16U;
     welcome.metadata.identity.daemon_version = str_of("c89-mini");
-    welcome.metadata.identity.hostname = str_of(rex_port_name(core->port));
-    welcome.metadata.identity.platform = str_of(rex_port_name(core->port));
+    welcome.metadata.identity.hostname = str_of(state->hostname);
+    welcome.metadata.identity.platform = str_of(host_platform());
     welcome.metadata.identity.arch = str_of(host_arch());
     welcome.metadata.capabilities.supports_exec = REX_TRUE;
     welcome.metadata.capabilities.supports_apply_patch = REX_FALSE;
@@ -724,57 +802,49 @@ static rex_result handle_exec_open(
     result = rex_wire_ExecOpen_decode(body, &open, &state->arena, 0U, err);
     if (result != REX_OK) {
         rex_arena_reset(&state->arena);
-        (void)send_wire_error(
+        return finish_stream_error(
             state,
-            stream->id,
+            stream,
             "invalid_input",
             "bad_request",
             "invalid ExecOpen body",
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     if (open.kind != REX_WIRE_EXEC_OPEN_KIND_START) {
         rex_arena_reset(&state->arena);
-        (void)send_wire_error(
+        return finish_stream_error(
             state,
-            stream->id,
-            "unavailable",
-            "unavailable",
+            stream,
+            "not_found",
+            "unknown_session",
             "exec resume is not supported",
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     request = &open.value.as_start;
     if (request->tty) {
         rex_arena_reset(&state->arena);
-        (void)send_wire_error(
+        return finish_stream_error(
             state,
-            stream->id,
-            "invalid_input",
+            stream,
+            "unsupported",
             "tty_unsupported",
             "PTY sessions are not supported",
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     session = create_session(core, state, stream->id, err);
     if (session == NULL) {
         rex_arena_reset(&state->arena);
-        (void)send_wire_error(
+        return finish_stream_error(
             state,
-            stream->id,
-            "busy",
+            stream,
+            "resource_exhausted",
             "exec_session_limit_exceeded",
             "exec session limit reached",
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     memset(&spawn, 0, sizeof(spawn));
     spawn.command = request->cmd.data;
@@ -784,21 +854,22 @@ static rex_result handle_exec_open(
     result = rex_spawn(core->port, &spawn, session->token, err);
     rex_arena_reset(&state->arena);
     if (result != REX_OK) {
+        int invalid = (result == REX_ERR_INVALID);
         remove_session(state, session);
-        (void)send_wire_error(
+        return finish_stream_error(
             state,
-            stream->id,
-            "internal",
-            "internal_error",
+            stream,
+            invalid ? "invalid_input" : "internal",
+            invalid ? "bad_request" : "internal_error",
             err->message,
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     stream->role = REVERSE_STREAM_EXEC;
     stream->session = session;
     result = send_exec_opened(state, session, err);
+    if (result == REX_ERR_AGAIN)
+        return REX_OK;
     if (result != REX_OK) {
         remove_session(state, session);
         fail_stream(state, stream);
@@ -842,30 +913,26 @@ static rex_result handle_exec_control(
     }
     if (result != REX_OK) {
         rex_arena_reset(&state->arena);
-        (void)send_wire_error(
+        return finish_stream_error(
             state,
-            stream->id,
+            stream,
             "invalid_input",
             "bad_request",
             "invalid exec control body",
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     session = find_session_by_id(state, session_id);
     if (session == NULL) {
         rex_arena_reset(&state->arena);
-        (void)send_wire_error(
+        return finish_stream_error(
             state,
-            stream->id,
+            stream,
             "not_found",
             "unknown_session",
             "Unknown daemon session",
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     stream->role = REVERSE_STREAM_REQUEST;
     if (releasing) {
@@ -905,73 +972,80 @@ static rex_result handle_exec_write_start(
     result = rex_wire_ExecWriteStart_decode(body, &start, &state->arena, 0U, err);
     if (result != REX_OK) {
         rex_arena_reset(&state->arena);
-        (void)send_wire_error(
+        return finish_stream_error(
             state,
-            stream->id,
+            stream,
             "invalid_input",
             "bad_request",
             "invalid ExecWriteStart body",
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     session = find_session_by_id(state, start.daemon_session_id);
-    if (session == NULL || session->exited) {
+    if (session == NULL || session->exited || session->abandoned
+        || session->proc == NULL) {
         rex_arena_reset(&state->arena);
-        (void)send_wire_error(
+        if (session != NULL && session->exited)
+            return finish_stream_error(
+                state,
+                stream,
+                "conflict",
+                "exec_session_exited",
+                "exec session has exited",
+                err
+            );
+        return finish_stream_error(
             state,
-            stream->id,
+            stream,
             "not_found",
-            session == NULL ? "unknown_session" : "exec_session_exited",
-            session == NULL ? "Unknown daemon session" : "exec session has exited",
+            "unknown_session",
+            "Unknown daemon session",
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     if (start.has_pty_size) {
         rex_arena_reset(&state->arena);
-        (void)send_wire_error(
+        return finish_stream_error(
             state,
-            stream->id,
-            "invalid_input",
+            stream,
+            "unsupported",
             "tty_unsupported",
             "PTY resize requires a tty session",
             err
         );
-        fail_stream(state, stream);
-        return REX_OK;
     }
     stream->role = REVERSE_STREAM_INPUT;
     stream->session = session;
     stream->content_bytes = start.content_bytes;
     stream->received = 0U;
+    stream->interrupt_len = 0U;
+    stream->input_rejected = 0;
+    if (start.content_bytes != 0U && start.content_bytes != 1U
+        && start.content_bytes != 2U && start.content_bytes != 6U) {
+        stream->input_rejected = 1;
+    }
     rex_arena_reset(&state->arena);
     return REX_OK;
 }
 
-static rex_result submit_stdin(
-    exec_stream *stream,
-    const rex_u8 *data,
-    rex_size len,
-    rex_error *err
-)
+static rex_bool interrupt_matches(const char *data, rex_size len)
 {
-    rex_result result;
+    char lower[8];
+    rex_size index;
 
-    if (stream->session == NULL || stream->session->proc == NULL) {
-        rex_error_set(err, REX_ERR_CLOSED, "exec session is gone");
-        return REX_ERR_CLOSED;
+    if (len == 1U && data[0] == '\x03')
+        return REX_TRUE;
+    if (len == 0U || len >= sizeof(lower))
+        return REX_FALSE;
+    for (index = 0U; index < len; ++index) {
+        char value = data[index];
+        if (value >= 'A' && value <= 'Z')
+            value = (char)(value - 'A' + 'a');
+        lower[index] = value;
     }
-    if (stream->received + (rex_u64)len > stream->content_bytes) {
-        rex_error_set(err, REX_ERR_INVALID, "exec input exceeds its declared length");
-        return REX_ERR_INVALID;
-    }
-    result = rex_stdin_submit(stream->session->proc, data, len, err);
-    if (result == REX_OK)
-        stream->received += (rex_u64)len;
-    return result;
+    lower[len] = '\0';
+    return strcmp(lower, "^c") == 0 || strcmp(lower, "ctrl+c") == 0
+        || strcmp(lower, "ctrl-c") == 0;
 }
 
 static rex_result process_stream_input(
@@ -1003,33 +1077,30 @@ static rex_result process_stream_input(
             if (status == REX_ENVELOPE_TRUNCATED)
                 return REX_OK;
             if (status != REX_ENVELOPE_OK || kind != REX_MSG_RAW_DATA) {
-                (void)send_wire_error(
+                return finish_stream_error(
                     state,
-                    stream->id,
+                    stream,
                     "invalid_input",
                     "bad_request",
                     "unexpected exec input frame",
                     err
                 );
-                fail_stream(state, stream);
-                return REX_OK;
             }
-            result = submit_stdin(stream, body.data, body.len, err);
-            if (result != REX_OK) {
-                (void)send_wire_error(
-                    state,
-                    stream->id,
-                    "invalid_input",
-                    "bad_request",
-                    err->message,
-                    err
-                );
-                fail_stream(state, stream);
-            } else {
-                rex_buf_consume(&stream->input, consumed);
-                continue;
+            if (!stream->input_rejected) {
+                if (stream->interrupt_len + body.len > sizeof(stream->interrupt_data)) {
+                    stream->input_rejected = 1;
+                } else {
+                    memcpy(
+                        stream->interrupt_data + stream->interrupt_len,
+                        body.data,
+                        body.len
+                    );
+                    stream->interrupt_len += body.len;
+                }
             }
-            return REX_OK;
+            stream->received += (rex_u64)body.len;
+            rex_buf_consume(&stream->input, consumed);
+            continue;
         }
         if (stream->role == REVERSE_STREAM_REQUEST)
             return REX_OK;
@@ -1051,8 +1122,14 @@ static rex_result process_stream_input(
             if (status == REX_ENVELOPE_TRUNCATED)
                 return REX_OK;
             if (status != REX_ENVELOPE_OK) {
-                fail_stream(state, stream);
-                return REX_OK;
+                return finish_stream_error(
+                    state,
+                    stream,
+                    "invalid_input",
+                    "bad_request",
+                    "invalid exec stream envelope",
+                    err
+                );
             }
             if (stream->role == REVERSE_STREAM_UNKNOWN) {
                 if (kind == REX_MSG_EXEC_OPEN) {
@@ -1068,23 +1145,28 @@ static rex_result process_stream_input(
                     if (result != REX_OK)
                         return result;
                 } else {
-                    (void)send_wire_error(
+                    return finish_stream_error(
                         state,
-                        stream->id,
+                        stream,
                         "invalid_input",
                         "bad_request",
                         "unexpected exec stream message",
                         err
                     );
-                    fail_stream(state, stream);
                 }
             } else if (stream->role == REVERSE_STREAM_EXEC) {
                 if (kind == REX_MSG_EXEC_TAKEOVER) {
                     if (stream->session != NULL)
                         stream->session->takeover = 1;
                 } else if (kind != REX_MSG_EXEC_PROGRESS) {
-                    fail_stream(state, stream);
-                    return REX_OK;
+                    return finish_stream_error(
+                        state,
+                        stream,
+                        "invalid_input",
+                        "bad_request",
+                        "unexpected exec output message",
+                        err
+                    );
                 }
             }
             if (stream->id == 0U)
@@ -1103,22 +1185,55 @@ static rex_result finish_input_stream(
 )
 {
     rex_result result;
+    exec_session *session = stream->session;
 
-    if (stream->received != stream->content_bytes) {
-        (void)send_wire_error(
+    if (session == NULL || session->abandoned || session->proc == NULL) {
+        return finish_stream_error(
             state,
-            stream->id,
+            stream,
+            "not_found",
+            "unknown_session",
+            "Unknown daemon session",
+            err
+        );
+    }
+    if (stream->received != stream->content_bytes) {
+        return finish_stream_error(
+            state,
+            stream,
             "invalid_input",
             "bad_request",
             "exec input length does not match content_bytes",
             err
         );
-    } else if (stream->session != NULL) {
-        result = send_exec_response(state, stream->id, stream->session->id, err);
-        if (result != REX_OK) {
-            clear_stream(stream);
-            return result;
+    }
+    if (stream->input_rejected) {
+        return finish_stream_error(
+            state,
+            stream,
+            "invalid_input",
+            "invalid_non_pty_input",
+            "non-PTY stdin only accepts an interrupt command",
+            err
+        );
+    }
+    if (stream->content_bytes != 0U) {
+        if (!interrupt_matches(stream->interrupt_data, stream->interrupt_len)) {
+            return finish_stream_error(
+                state,
+                stream,
+                "invalid_input",
+                "invalid_non_pty_input",
+                "non-PTY stdin only accepts an interrupt command",
+                err
+            );
         }
+        rex_proc_interrupt(session->proc);
+    }
+    result = send_exec_response(state, stream->id, session->id, err);
+    if (result != REX_OK) {
+        clear_stream(stream);
+        return result;
     }
     result = rex_yamux_finish_stream(state->mux, stream->id, err);
     clear_stream(stream);
@@ -1191,12 +1306,22 @@ static rex_result send_session_output(reverse_state *state, exec_session *sessio
 {
     rex_result result = REX_OK;
 
-    if (!session->opened || !session->takeover || session->terminal_sent)
+    if (session->terminal_sent)
         return REX_OK;
     if (session->discarded) {
         release_pending_blocks(state, session);
         return REX_OK;
     }
+    if (!session->opened) {
+        result = send_exec_opened(state, session, err);
+        if (result == REX_ERR_AGAIN)
+            return REX_OK;
+        if (result != REX_OK)
+            return result;
+        session->opened = 1;
+    }
+    if (!session->takeover)
+        return REX_OK;
     if (!session->replay_sent) {
         rex_wire_ReplayInfo replay;
         rex_buf body;
@@ -1419,8 +1544,12 @@ static rex_result handle_stream_event(
         if (stream != NULL) {
             if (event->type == REX_YAMUX_EV_STREAM_RESET) {
                 if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL) {
-                    if (stream->session->proc != NULL)
+                    if (stream->session->proc != NULL) {
                         rex_proc_kill(stream->session->proc);
+                        rex_proc_release(stream->session->proc);
+                        stream->session->proc = NULL;
+                    }
+                    stream->session->abandoned = 1;
                     stream->session->discarded = 1;
                     stream->session->terminal_sent = 1;
                     release_pending_blocks(state, stream->session);
@@ -1500,6 +1629,7 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
     }
     memset(&state, 0, sizeof(state));
     state.core = core;
+    fill_hostname(&state);
     make_identity(core, &state);
     rex_buf_init(&state.control_input);
     rex_arena_init(&state.arena);

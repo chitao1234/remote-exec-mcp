@@ -921,6 +921,12 @@ static void proc_stop(rex_proc *proc)
         (void)DosKillProcess(DKP_PROCESSTREE, pid);
 }
 
+void rex_proc_interrupt(rex_proc *proc)
+{
+    /* OS/2 has no SIGINT; terminate the process tree instead. */
+    proc_stop(proc);
+}
+
 void rex_proc_kill(rex_proc *proc)
 {
     proc_stop(proc);
@@ -944,6 +950,11 @@ void rex_proc_release(rex_proc *proc)
     if (proc->waiter_started) {
         tid = (TID)proc->waiter_tid;
         (void)DosWaitThread(&tid, DCWW_WAIT);
+    } else if (proc->pid != 0U) {
+        RESULTCODES result_codes;
+        PID waited = 0U;
+        memset(&result_codes, 0, sizeof(result_codes));
+        (void)DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, proc->pid);
     }
     close_handle(&proc->stdin_write);
     close_handle(&proc->output_read);

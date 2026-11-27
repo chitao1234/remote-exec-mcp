@@ -16,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
+extern char **environ;
+
 struct rex_port {
     rex_log_level level;
     rex_block_pool *blocks;
@@ -34,6 +36,13 @@ static void set_nonblocking(int fd)
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0)
         (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+}
+
+static void set_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0)
+        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
 }
 
 static void wake_byte(rex_port *port)
@@ -93,6 +102,8 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
     port->wake_write = pipe_fds[1];
     set_nonblocking(port->wake_read);
     set_nonblocking(port->wake_write);
+    set_cloexec(port->wake_read);
+    set_cloexec(port->wake_write);
     if (pthread_mutex_init(&port->mutex, NULL) != 0) {
         close(port->wake_read);
         close(port->wake_write);
@@ -388,6 +399,7 @@ static void *waiter_main(void *argument)
     }
     pthread_mutex_lock(&proc->mutex);
     proc->exit_reported = REX_TRUE;
+    proc->pid = 0;
     proc->exit_code = code;
     proc->exit_signal = signal_number;
     pthread_mutex_unlock(&proc->mutex);
@@ -405,15 +417,18 @@ static void *waiter_main(void *argument)
 
 static void proc_stop(rex_proc *proc)
 {
+    pid_t pid;
+
     if (proc == NULL)
         return;
     pthread_mutex_lock(&proc->mutex);
     proc->stopping = REX_TRUE;
     proc->stdin_closed = REX_TRUE;
+    pid = proc->pid;
     pthread_cond_broadcast(&proc->cond);
     pthread_mutex_unlock(&proc->mutex);
-    if (proc->pid > 0 && kill(-proc->pid, SIGKILL) != 0)
-        (void)kill(proc->pid, SIGKILL);
+    if (pid > 0 && kill(-pid, SIGKILL) != 0)
+        (void)kill(pid, SIGKILL);
 }
 
 int rex_spawn_helper(int argc, char **argv)
@@ -424,15 +439,98 @@ int rex_spawn_helper(int argc, char **argv)
     return 1;
 }
 
+static int resolve_shell(const char *shell, char *out, rex_size capacity, rex_error *err)
+{
+    const char *path;
+    const char *cursor;
+
+    if (strchr(shell, '/') != NULL) {
+        if (access(shell, X_OK) == 0) {
+            snprintf(out, capacity, "%s", shell);
+            return 1;
+        }
+        rex_error_set(err, REX_ERR_INVALID, "shell is not executable");
+        return 0;
+    }
+    path = getenv("PATH");
+    if (path == NULL)
+        path = "/bin:/usr/bin";
+    cursor = path;
+    for (;;) {
+        const char *end = strchr(cursor, ':');
+        rex_size length = (end != NULL) ? (rex_size)(end - cursor) : strlen(cursor);
+        char candidate[4096];
+
+        if (length == 0U) {
+            snprintf(candidate, sizeof(candidate), "./%s", shell);
+        } else {
+            snprintf(
+                candidate,
+                sizeof(candidate),
+                "%.*s/%s",
+                (int)length,
+                cursor,
+                shell
+            );
+        }
+        if (access(candidate, X_OK) == 0) {
+            snprintf(out, capacity, "%s", candidate);
+            return 1;
+        }
+        if (end == NULL)
+            break;
+        cursor = end + 1;
+    }
+    rex_error_set(err, REX_ERR_INVALID, "shell was not found on PATH");
+    return 0;
+}
+
+static void child_fail(int error_fd, int code)
+{
+    int error = errno;
+    ssize_t ignored = write(error_fd, &error, sizeof(error));
+    (void)ignored;
+    _exit(code);
+}
+
+static void close_fd(int *fd)
+{
+    if (*fd >= 0) {
+        close(*fd);
+        *fd = -1;
+    }
+}
+
+static int read_exec_error(int fd, int *child_error)
+{
+    char *bytes = (char *)child_error;
+    size_t offset = 0U;
+
+    while (offset < sizeof(*child_error)) {
+        ssize_t count = read(fd, bytes + offset, sizeof(*child_error) - offset);
+        if (count > 0) {
+            offset += (size_t)count;
+            continue;
+        }
+        if (count < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    return offset == sizeof(*child_error);
+}
+
 rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err)
 {
-    int stdin_pipe[2];
-    int output_pipe[2];
+    int stdin_pipe[2] = { -1, -1 };
+    int output_pipe[2] = { -1, -1 };
+    int error_pipe[2] = { -1, -1 };
     const char *shell;
+    char shell_path[4096];
     char *argv[5];
     int argc = 0;
     pid_t pid;
     rex_proc *proc;
+    int child_error = 0;
 
     if (port == NULL || req == NULL || req->command == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
@@ -444,7 +542,9 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
     }
     signal(SIGPIPE, SIG_IGN);
     shell = (req->shell != NULL && req->shell[0] != '\0') ? req->shell : "/bin/sh";
-    argv[argc++] = (char *)shell;
+    if (!resolve_shell(shell, shell_path, sizeof(shell_path), err))
+        return REX_ERR_INVALID;
+    argv[argc++] = shell_path;
     if (req->login)
         argv[argc++] = (char *)"-l";
     argv[argc++] = (char *)"-c";
@@ -456,26 +556,45 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
         return REX_ERR_IO;
     }
     if (pipe(output_pipe) != 0) {
-        close(stdin_pipe[0]);
-        close(stdin_pipe[1]);
+        close_fd(&stdin_pipe[0]);
+        close_fd(&stdin_pipe[1]);
         rex_error_set(err, REX_ERR_IO, "output pipe creation failed");
         return REX_ERR_IO;
     }
+    if (pipe(error_pipe) != 0) {
+        close_fd(&stdin_pipe[0]);
+        close_fd(&stdin_pipe[1]);
+        close_fd(&output_pipe[0]);
+        close_fd(&output_pipe[1]);
+        rex_error_set(err, REX_ERR_IO, "exec status pipe creation failed");
+        return REX_ERR_IO;
+    }
+    set_cloexec(stdin_pipe[0]);
+    set_cloexec(stdin_pipe[1]);
+    set_cloexec(output_pipe[0]);
+    set_cloexec(output_pipe[1]);
+    set_cloexec(error_pipe[0]);
+    set_cloexec(error_pipe[1]);
+
     pid = fork();
     if (pid < 0) {
-        close(stdin_pipe[0]);
-        close(stdin_pipe[1]);
-        close(output_pipe[0]);
-        close(output_pipe[1]);
+        close_fd(&stdin_pipe[0]);
+        close_fd(&stdin_pipe[1]);
+        close_fd(&output_pipe[0]);
+        close_fd(&output_pipe[1]);
+        close_fd(&error_pipe[0]);
+        close_fd(&error_pipe[1]);
         rex_error_set(err, REX_ERR_IO, "process fork failed");
         return REX_ERR_IO;
     }
     if (pid == 0) {
+        close(error_pipe[0]);
+        (void)signal(SIGPIPE, SIG_DFL);
         (void)setpgid(0, 0);
         if (dup2(stdin_pipe[0], STDIN_FILENO) < 0
             || dup2(output_pipe[1], STDOUT_FILENO) < 0
             || dup2(output_pipe[1], STDERR_FILENO) < 0) {
-            _exit(126);
+            child_fail(error_pipe[1], 126);
         }
         close(stdin_pipe[0]);
         close(stdin_pipe[1]);
@@ -483,18 +602,31 @@ rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, re
         close(output_pipe[1]);
         if (req->workdir != NULL && req->workdir[0] != '\0') {
             if (chdir(req->workdir) != 0)
-                _exit(126);
+                child_fail(error_pipe[1], 126);
         }
-        execvp(shell, argv);
-        _exit(127);
+        execve(shell_path, argv, environ);
+        child_fail(error_pipe[1], 127);
     }
     (void)setpgid(pid, pid);
-    close(stdin_pipe[0]);
-    close(output_pipe[1]);
+    close_fd(&stdin_pipe[0]);
+    close_fd(&output_pipe[1]);
+    close_fd(&error_pipe[1]);
+    if (read_exec_error(error_pipe[0], &child_error)) {
+        int status = 0;
+        close_fd(&error_pipe[0]);
+        close_fd(&stdin_pipe[1]);
+        close_fd(&output_pipe[0]);
+        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+        }
+        rex_error_set(err, REX_ERR_INVALID, strerror(child_error));
+        return REX_ERR_INVALID;
+    }
+    close_fd(&error_pipe[0]);
     proc = (rex_proc *)calloc(1U, sizeof(*proc));
     if (proc == NULL) {
-        close(stdin_pipe[1]);
-        close(output_pipe[0]);
+        close_fd(&stdin_pipe[1]);
+        close_fd(&output_pipe[0]);
+        (void)kill(-pid, SIGKILL);
         (void)kill(pid, SIGKILL);
         rex_error_set(err, REX_ERR_NOMEM, "process allocation failed");
         return REX_ERR_NOMEM;
@@ -561,6 +693,21 @@ void rex_stdin_close(rex_proc *proc)
     pthread_mutex_unlock(&proc->mutex);
 }
 
+void rex_proc_interrupt(rex_proc *proc)
+{
+    pid_t pid;
+
+    if (proc == NULL)
+        return;
+    pthread_mutex_lock(&proc->mutex);
+    pid = proc->pid;
+    pthread_mutex_unlock(&proc->mutex);
+    if (pid <= 0)
+        return;
+    if (kill(-pid, SIGINT) != 0)
+        (void)kill(pid, SIGINT);
+}
+
 void rex_proc_kill(rex_proc *proc)
 {
     if (proc == NULL)
@@ -577,8 +724,13 @@ void rex_proc_release(rex_proc *proc)
         pthread_join(proc->writer, NULL);
     if (proc->reader_started)
         pthread_join(proc->reader, NULL);
-    if (proc->waiter_started)
+    if (proc->waiter_started) {
         pthread_join(proc->waiter, NULL);
+    } else if (proc->pid > 0) {
+        int status = 0;
+        while (waitpid(proc->pid, &status, 0) < 0 && errno == EINTR) {
+        }
+    }
     if (proc->stdin_fd >= 0)
         close(proc->stdin_fd);
     if (proc->output_fd >= 0)

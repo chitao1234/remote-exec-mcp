@@ -181,37 +181,69 @@ async fn c89_exec_reports_nonzero_exit_and_large_output() {
 
 #[tokio::test]
 #[ignore = "requires the built C89 POSIX daemon"]
-async fn c89_exec_large_stdin_keeps_the_stream_window_open() {
+async fn c89_exec_reports_spawn_failures() {
     let deployment = Deployment::spawn().await;
-    let started = deployment.exec("head -c 300000 | wc -c", 250).await;
-    assert_eq!(started["status"], "running", "{started}");
-    let session_id = started["session_id"]
-        .as_str()
-        .expect("session id")
-        .to_owned();
-
-    let chars = "x".repeat(300_000);
-    let result = deployment
+    let missing_shell = deployment
         .broker
         .call_tool(
-            "write_stdin",
-            &json!({"session_id": session_id, "chars": chars, "yield_time_ms": 10_000}),
+            "exec_command",
+            &json!({
+                "target": TARGET,
+                "cmd": "true",
+                "shell": "/nonexistent/c89-shell",
+                "login": false,
+                "tty": false,
+                "yield_time_ms": 1_000
+            }),
         )
         .await
-        .expect("write_stdin");
-    assert!(!result.is_error, "{}", result.text_output());
-    let result = result.structured_content;
-    assert_eq!(result["status"], "exited", "{result}");
-    assert_eq!(result["exit_code"], 0, "{result}");
-    assert_eq!(result["output"], "300000\n", "{result}");
+        .expect("exec_command");
+    assert!(missing_shell.is_error, "{}", missing_shell.text_output());
+    assert_eq!(
+        missing_shell.structured_content["error"]["code"],
+        "bad_request",
+        "{}",
+        missing_shell.text_output()
+    );
+
+    let missing_workdir = deployment
+        .broker
+        .call_tool(
+            "exec_command",
+            &json!({
+                "target": TARGET,
+                "cmd": "true",
+                "shell": "/bin/sh",
+                "login": false,
+                "tty": false,
+                "workdir": "/nonexistent/c89-workdir",
+                "yield_time_ms": 1_000
+            }),
+        )
+        .await
+        .expect("exec_command");
+    assert!(
+        missing_workdir.is_error,
+        "{}",
+        missing_workdir.text_output()
+    );
+    assert_eq!(
+        missing_workdir.structured_content["error"]["code"],
+        "bad_request",
+        "{}",
+        missing_workdir.text_output()
+    );
 }
 
 #[tokio::test]
 #[ignore = "requires the built C89 POSIX daemon"]
-async fn c89_exec_write_stdin_reaches_the_process() {
+async fn c89_exec_interrupts_a_non_pty_session() {
     let deployment = Deployment::spawn().await;
     let started = deployment
-        .exec("read line; printf 'got:%s' \"$line\"", 250)
+        .exec(
+            "trap 'printf interrupted; exit 7' INT; printf ready; while :; do sleep 1; done",
+            250,
+        )
         .await;
     assert_eq!(started["status"], "running", "{started}");
     let session_id = started["session_id"]
@@ -234,12 +266,47 @@ async fn c89_exec_write_stdin_reaches_the_process() {
         .broker
         .call_tool(
             "write_stdin",
-            &json!({"session_id": session_id, "chars": "ping\n", "yield_time_ms": 2_000}),
+            &json!({"session_id": session_id, "chars": "^C", "yield_time_ms": 3_000}),
         )
         .await
-        .expect("write_stdin");
+        .expect("write_stdin interrupt");
     assert!(!result.is_error, "{}", result.text_output());
     let result = result.structured_content;
     assert_eq!(result["status"], "exited", "{result}");
-    assert_eq!(result["output"], "got:ping", "{result}");
+    assert_eq!(result["exit_code"], 7, "{result}");
+    assert!(
+        result["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("interrupted"),
+        "{result}"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_exec_rejects_non_pty_data_input() {
+    let deployment = Deployment::spawn().await;
+    let started = deployment.exec("read line; printf done", 250).await;
+    assert_eq!(started["status"], "running", "{started}");
+    let session_id = started["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let result = deployment
+        .broker
+        .call_tool(
+            "write_stdin",
+            &json!({"session_id": session_id, "chars": "ping\n", "yield_time_ms": 1_000}),
+        )
+        .await
+        .expect("write_stdin data");
+    assert!(result.is_error, "{}", result.text_output());
+    assert_eq!(
+        result.structured_content["error"]["code"],
+        "invalid_non_pty_input",
+        "{}",
+        result.text_output()
+    );
 }

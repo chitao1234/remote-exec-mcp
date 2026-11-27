@@ -141,6 +141,11 @@ void rex_stdin_close(rex_proc *proc)
     REX_UNUSED(proc);
 }
 
+void rex_proc_interrupt(rex_proc *proc)
+{
+    REX_UNUSED(proc);
+}
+
 void rex_proc_kill(rex_proc *proc)
 {
     REX_UNUSED(proc);

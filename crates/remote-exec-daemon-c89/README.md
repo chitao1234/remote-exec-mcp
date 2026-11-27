@@ -9,8 +9,8 @@ Implemented today:
 - Wire runtime and envelope codec.
 - Sans-I/O yamux state machine.
 - Reverse-mode registration, Hello/Welcome, and Activate/Activated.
-- Exec start, output streaming, exit status, stdin writes, stop, and release
-  over the reverse connection (POSIX and OS/2 backends).
+- Exec start, output streaming, exit status, non-PTY stdin polls/interrupts,
+  stop, and release over the reverse connection (POSIX and OS/2 backends).
 - POSIX, fake, and OS/2 port implementations.
 
 The POSIX backend forks a shell per exec with dedicated reader, writer, and
@@ -98,7 +98,8 @@ remote-exec-daemon-c89.exe --self-test config\daemon-c89.example.ini
 
 - No TLS, replay/transcript, file/patch/image/transfer/forwarding, PTY, or
   text-encoding detection. Exec output is sent as text, so non-UTF-8 output is
-  not supported.
+  not supported. Without PTY support, `write_stdin` accepts only empty polls
+  and interrupt command spellings, matching the other daemon backends.
 
 ## Notes
 
