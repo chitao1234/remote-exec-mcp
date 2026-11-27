@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-//! Reverse-mode health check for the C89 daemon.
+//! Reverse-mode integration checks for the C89 daemon.
 //!
 //! ```sh
 //! make -C crates/remote-exec-daemon-c89 posix
@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
-use serde_json::json;
+use serde_json::{Value, json};
+
+use support::broker_process::BrokerProcess;
 
 const TARGET: &str = "c89-target";
 const DAEMON_ID: &str = "00000000-0000-4000-8000-0000000000c1";
@@ -38,72 +40,206 @@ fn daemon_binary() -> PathBuf {
     path
 }
 
+struct Deployment {
+    _tempdir: tempfile::TempDir,
+    broker: BrokerProcess,
+    daemon: tokio::process::Child,
+}
+
+impl Deployment {
+    async fn spawn() -> Self {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let broker_config = tempdir.path().join("broker.toml");
+        let broker_state = tempdir.path().join("broker-state");
+        std::fs::write(
+            &broker_config,
+            format!(
+                "state_dir = \"{}\"\n\n[targets.\"{TARGET}\"]\nbase_url = \"reverse://\"\nexpected_daemon_name = \"{TARGET}\"\n\n[reverse]\nlisten = \"127.0.0.1:0\"\ntransport = \"http\"\nallow_insecure_http = true\n",
+                broker_state.display()
+            ),
+        )
+        .expect("write broker config");
+
+        let broker = BrokerProcess::spawn(&broker_config, &tempdir.path().join("broker.log")).await;
+        let reverse_addr = broker.reverse_addr();
+
+        let daemon_config = tempdir.path().join("daemon-c89.ini");
+        std::fs::write(
+            &daemon_config,
+            format!(
+                "target = {TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\ndaemon_id = {DAEMON_ID}\nlog_level = info\n",
+                reverse_addr.port()
+            ),
+        )
+        .expect("write daemon config");
+
+        let mut command = tokio::process::Command::new(daemon_binary());
+        command
+            .arg("--run")
+            .arg(&daemon_config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        support::apply_quiet_test_logging(&mut command);
+        let daemon = command.spawn().expect("spawn C89 daemon");
+
+        let deployment = Self {
+            _tempdir: tempdir,
+            broker,
+            daemon,
+        };
+        deployment.wait_healthy().await;
+        deployment
+    }
+
+    async fn wait_healthy(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let result = self
+                .broker
+                .call_tool("list_targets", &json!({}))
+                .await
+                .expect("list_targets");
+            assert!(!result.is_error, "{}", result.text_output());
+            let healthy = result.structured_content["targets"]
+                .as_array()
+                .expect("targets array")
+                .iter()
+                .any(|target| target["name"] == TARGET && target["healthy"] == true);
+            if healthy {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "C89 reverse target did not become healthy:\n{}",
+                self.broker.logs()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn exec(&self, cmd: &str, yield_time_ms: u64) -> Value {
+        let result = self
+            .broker
+            .call_tool(
+                "exec_command",
+                &json!({
+                    "target": TARGET,
+                    "cmd": cmd,
+                    "shell": "/bin/sh",
+                    "login": false,
+                    "tty": false,
+                    "yield_time_ms": yield_time_ms
+                }),
+            )
+            .await
+            .expect("exec_command");
+        assert!(!result.is_error, "{}", result.text_output());
+        result.structured_content
+    }
+}
+
+impl Drop for Deployment {
+    fn drop(&mut self) {
+        let _ = self.daemon.start_kill();
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires the built C89 POSIX daemon"]
 async fn c89_reverse_target_becomes_healthy() {
-    let tempdir = tempfile::tempdir().expect("tempdir");
-    let broker_config = tempdir.path().join("broker.toml");
-    let broker_state = tempdir.path().join("broker-state");
-    std::fs::write(
-        &broker_config,
-        format!(
-            "state_dir = \"{}\"\n\n[targets.\"{TARGET}\"]\nbase_url = \"reverse://\"\nexpected_daemon_name = \"{TARGET}\"\n\n[reverse]\nlisten = \"127.0.0.1:0\"\ntransport = \"http\"\nallow_insecure_http = true\n",
-            broker_state.display()
-        ),
-    )
-    .expect("write broker config");
+    let deployment = Deployment::spawn().await;
+    drop(deployment);
+}
 
-    let broker = support::broker_process::BrokerProcess::spawn(
-        &broker_config,
-        &tempdir.path().join("broker.log"),
-    )
-    .await;
-    let reverse_addr = broker.reverse_addr();
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_exec_runs_command_and_reports_output() {
+    let deployment = Deployment::spawn().await;
+    let result = deployment.exec("printf 'exec-ok'", 2_000).await;
+    assert_eq!(result["status"], "exited", "{result}");
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert_eq!(result["output"], "exec-ok", "{result}");
+}
 
-    let daemon_config = tempdir.path().join("daemon-c89.ini");
-    std::fs::write(
-        &daemon_config,
-        format!(
-            "target = {TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\ndaemon_id = {DAEMON_ID}\nlog_level = info\n",
-            reverse_addr.port()
-        ),
-    )
-    .expect("write daemon config");
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_exec_reports_nonzero_exit_and_large_output() {
+    let deployment = Deployment::spawn().await;
+    let exit = deployment.exec("exit 7", 2_000).await;
+    assert_eq!(exit["status"], "exited", "{exit}");
+    assert_eq!(exit["exit_code"], 7, "{exit}");
 
-    let mut command = tokio::process::Command::new(daemon_binary());
-    command
-        .arg("--run")
-        .arg(&daemon_config)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    support::apply_quiet_test_logging(&mut command);
-    let mut daemon = command.spawn().expect("spawn C89 daemon");
+    let large = deployment
+        .exec("head -c 300000 /dev/zero | tr '\\0' 'a'", 10_000)
+        .await;
+    assert_eq!(large["status"], "exited", "{large}");
+    assert_eq!(large["exit_code"], 0, "{large}");
+    assert!(large["total_bytes"].as_u64().unwrap() >= 300_000, "{large}");
+}
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        let result = broker
-            .call_tool("list_targets", &json!({}))
-            .await
-            .expect("list_targets");
-        assert!(!result.is_error, "{}", result.text_output());
-        let healthy = result.structured_content["targets"]
-            .as_array()
-            .expect("targets array")
-            .iter()
-            .any(|target| target["name"] == TARGET && target["healthy"] == true);
-        if healthy {
-            break;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "C89 reverse target did not become healthy:\n{}",
-            broker.logs()
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_exec_large_stdin_keeps_the_stream_window_open() {
+    let deployment = Deployment::spawn().await;
+    let started = deployment.exec("head -c 300000 | wc -c", 250).await;
+    assert_eq!(started["status"], "running", "{started}");
+    let session_id = started["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
 
-    let _ = daemon.start_kill();
-    let _ = daemon.wait().await;
+    let chars = "x".repeat(300_000);
+    let result = deployment
+        .broker
+        .call_tool(
+            "write_stdin",
+            &json!({"session_id": session_id, "chars": chars, "yield_time_ms": 10_000}),
+        )
+        .await
+        .expect("write_stdin");
+    assert!(!result.is_error, "{}", result.text_output());
+    let result = result.structured_content;
+    assert_eq!(result["status"], "exited", "{result}");
+    assert_eq!(result["exit_code"], 0, "{result}");
+    assert_eq!(result["output"], "300000\n", "{result}");
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_exec_write_stdin_reaches_the_process() {
+    let deployment = Deployment::spawn().await;
+    let started = deployment
+        .exec("read line; printf 'got:%s' \"$line\"", 250)
+        .await;
+    assert_eq!(started["status"], "running", "{started}");
+    let session_id = started["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    let polled = deployment
+        .broker
+        .call_tool(
+            "write_stdin",
+            &json!({"session_id": session_id, "yield_time_ms": 100}),
+        )
+        .await
+        .expect("write_stdin poll");
+    assert!(!polled.is_error, "{}", polled.text_output());
+    assert_eq!(polled.structured_content["status"], "running");
+
+    let result = deployment
+        .broker
+        .call_tool(
+            "write_stdin",
+            &json!({"session_id": session_id, "chars": "ping\n", "yield_time_ms": 2_000}),
+        )
+        .await
+        .expect("write_stdin");
+    assert!(!result.is_error, "{}", result.text_output());
+    let result = result.structured_content;
+    assert_eq!(result["status"], "exited", "{result}");
+    assert_eq!(result["output"], "got:ping", "{result}");
 }

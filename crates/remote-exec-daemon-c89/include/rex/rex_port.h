@@ -38,6 +38,7 @@ typedef struct {
     rex_block *block;
     rex_size len;
     int code;
+    int signal;
     rex_result result;
 } rex_event;
 

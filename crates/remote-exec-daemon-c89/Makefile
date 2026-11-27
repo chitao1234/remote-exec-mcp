@@ -71,6 +71,8 @@ CORE_TEST_SRCS = \
 POSIX_PORT_TEST_SRCS = \
 	tests/test_posix_port.c \
 	src/core/error.c \
+	src/core/buf.c \
+	src/core/block.c \
 	src/core/log.c \
 	src/port/posix/port_posix.c
 
