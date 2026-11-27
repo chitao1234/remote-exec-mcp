@@ -118,6 +118,6 @@ where
             Ok(Err(error)) => capture_read_error(error),
             Err(panic) => capture_reader_panic(panic.as_ref()),
         };
-        let _ = sender.send(Err(error)).await;
+        let _ = sender.send(Err(Box::new(error))).await;
     }))
 }

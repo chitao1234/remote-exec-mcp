@@ -30,7 +30,9 @@ use super::reader::ReadInterest;
 mod writer;
 pub(crate) use writer::SessionWriter;
 
-pub(crate) type CaptureResult = Result<String, DomainError>;
+// A reader error ends capture. Move its details out of the queue slots used
+// for normal text chunks.
+pub(crate) type CaptureResult = Result<String, Box<DomainError>>;
 pub(super) type ExitResult = Result<SessionExit, DomainError>;
 
 pub(crate) const CAPTURE_QUEUE_CHUNKS: usize = 16;
@@ -819,7 +821,7 @@ async fn run_pump(
                 if changed.is_err() { break; }
             }
             chunk = receiver.recv() => match chunk {
-                Some(Err(error)) => { output.fail_capture(error).await; return; },
+                Some(Err(error)) => { output.fail_capture(*error).await; return; },
                 Some(Ok(chunk)) => {
                     // Drain only data already available. Interactive output never
                     // waits for a timer or for the batch to fill. One last reader
@@ -827,7 +829,7 @@ async fn run_pump(
                     let (chunk, failure) = ready_capture_batch(chunk, &mut receiver, &mut ready_chunks);
                     let text = filter_chunk(&mut terminal, &mut sanitizer, &writer, &output, chunk).await;
                     if !output.capture_text(text).await { return; }
-                    if let Some(error) = failure { output.fail_capture(error).await; return; }
+                    if let Some(error) = failure { output.fail_capture(*error).await; return; }
                 }
                 None => break,
             },
@@ -922,7 +924,7 @@ fn ready_capture_batch(
     mut first: String,
     receiver: &mut Receiver<CaptureResult>,
     ready: &mut Vec<String>,
-) -> (String, Option<DomainError>) {
+) -> (String, Option<Box<DomainError>>) {
     let mut size = first.len();
     let mut failure = None;
     while size < CAPTURE_BATCH_BYTES {
@@ -988,6 +990,11 @@ mod tests {
     use crate::exec::session::SessionEvent;
 
     use super::{SessionWriter, start_output_pump};
+
+    #[test]
+    fn reader_queue_slots_remain_compact() {
+        assert!(std::mem::size_of::<super::CaptureResult>() <= 64);
+    }
 
     #[tokio::test]
     async fn an_immediate_eof_cannot_publish_terminal_before_its_installed_reader_joins() {
@@ -1176,14 +1183,12 @@ mod tests {
         );
         output.report_exit(super::SessionExit::Exited(17));
         sender.send(Ok("accepted prefix".into())).await.unwrap();
-        sender
-            .send(Err(remote_exec_proto::error::Error::internal(
-                remote_exec_proto::rpc::RpcErrorCode::FileReadFailed,
-                "ReadFile failed: device error 1234",
-            )
-            .with_operation("exec_capture")))
-            .await
-            .unwrap();
+        let read_error = remote_exec_proto::error::Error::internal(
+            remote_exec_proto::rpc::RpcErrorCode::FileReadFailed,
+            "ReadFile failed: device error 1234",
+        )
+        .with_operation("exec_capture");
+        sender.send(Err(Box::new(read_error))).await.unwrap();
         drop(sender);
         output.join_capture().await;
         assert_eq!(output.read(0, 1024).await.unwrap().text, "accepted prefix");
