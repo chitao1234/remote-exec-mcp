@@ -92,4 +92,18 @@ inline std::string decode_utf8_stream_chunk(
     return output;
 }
 
+inline std::string decode_utf8_stream_chunk(
+    std::string* carry,
+    std::string&& raw_chunk,
+    bool flush
+) {
+    if (carry != &raw_chunk && carry->empty()
+        && utf8_text::valid(
+            reinterpret_cast<const std::uint8_t*>(raw_chunk.data()),
+            raw_chunk.size()
+        ))
+        return std::move(raw_chunk);
+    return decode_utf8_stream_chunk(carry, raw_chunk, flush);
+}
+
 } // namespace utf8_stream_decode

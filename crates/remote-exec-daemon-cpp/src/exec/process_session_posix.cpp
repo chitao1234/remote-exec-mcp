@@ -471,23 +471,25 @@ public:
             }
             throw std::runtime_error(errno_error::operation_failed("read(stdout)", errno));
         }
-        const std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, raw, false);
         if (!tty_) {
-            return canonical_filter_.push(decoded);
+            return canonical_filter_.push(
+                utf8_stream_decode::decode_utf8_stream_chunk(carry, std::move(raw), false)
+            );
         }
+        const std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, raw, false);
         const ControlSequenceResult filtered = terminal_filter_.filter_chunk(decoded);
         queue_terminal_response(filtered.response);
         return filtered.output;
     }
 
     std::string flush_carry(std::string* carry) override {
-        const std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, "", true);
+        std::string decoded = utf8_stream_decode::decode_utf8_stream_chunk(carry, "", true);
         if (tty_) {
             const ControlSequenceResult filtered = terminal_filter_.filter_chunk(decoded);
             queue_terminal_response(filtered.response);
             return filtered.output + terminal_filter_.drain_pending();
         }
-        std::string output = canonical_filter_.push(decoded);
+        std::string output = canonical_filter_.push(std::move(decoded));
         output += canonical_filter_.finish();
         return output;
     }

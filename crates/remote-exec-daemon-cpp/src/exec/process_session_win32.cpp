@@ -662,7 +662,7 @@ public:
 #endif
         if (block && output.empty() && !*eof)
             WaitForSingleObject(output_reader_.cancellation_event(), WINDOWS_PIPE_READ_POLL_MS);
-        return canonical_filter_.push(output);
+        return canonical_filter_.push(std::move(output));
     }
     void cancel_output() override { output_reader_.cancel(); }
 

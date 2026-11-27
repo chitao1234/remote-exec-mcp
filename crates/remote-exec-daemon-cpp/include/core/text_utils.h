@@ -11,6 +11,7 @@ public:
     CanonicalTextFilter();
 
     std::string push(const std::string& chunk);
+    std::string push(std::string&& chunk);
     std::string finish();
 
 private:
@@ -22,9 +23,9 @@ private:
         OscEscape,
     };
 
-    void push_byte(unsigned char byte, std::string& output);
-    void flush_pending_cr(std::string& output);
-    void emit_codepoint(std::string& output);
+    template <class Output> void push_byte(unsigned char byte, Output& output);
+    template <class Output> void flush_pending_cr(Output& output);
+    template <class Output> void emit_codepoint(Output& output);
 
     State state_;
     bool pending_cr_;

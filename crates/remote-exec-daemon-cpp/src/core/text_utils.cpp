@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cctype>
 #include <string>
+#include <utility>
 
 #include "core/ansi_text.h"
 #include "core/text_utils.h"
@@ -26,6 +27,23 @@ CanonicalTextFilter::CanonicalTextFilter()
     : state_(State::Ground), pending_cr_(false), utf8_pending_() {
 }
 
+namespace {
+
+struct InPlaceText {
+    explicit InPlaceText(std::string& text) : text(text), written(0U) {}
+
+    void push_back(char byte) { text[written++] = byte; }
+    void append(const std::string& bytes) {
+        for (const char byte : bytes)
+            push_back(byte);
+    }
+
+    std::string& text;
+    std::size_t written;
+};
+
+} // namespace
+
 std::string CanonicalTextFilter::push(const std::string& chunk) {
     std::string output;
     output.reserve(chunk.size());
@@ -33,6 +51,18 @@ std::string CanonicalTextFilter::push(const std::string& chunk) {
         push_byte(static_cast<unsigned char>(*it), output);
     }
     return output;
+}
+
+std::string CanonicalTextFilter::push(std::string&& chunk) {
+    // Bytes carried from an earlier call can make the output lead the input.
+    // Without that prefix, every emitted byte has already been consumed.
+    if (pending_cr_ || !utf8_pending_.empty())
+        return push(chunk);
+    InPlaceText output(chunk);
+    for (const char byte : chunk)
+        push_byte(static_cast<unsigned char>(byte), output);
+    chunk.resize(output.written);
+    return std::move(chunk);
 }
 
 std::string CanonicalTextFilter::finish() {
@@ -43,14 +73,14 @@ std::string CanonicalTextFilter::finish() {
     return output;
 }
 
-void CanonicalTextFilter::flush_pending_cr(std::string& output) {
+template <class Output> void CanonicalTextFilter::flush_pending_cr(Output& output) {
     if (pending_cr_) {
         output.push_back('\n');
         pending_cr_ = false;
     }
 }
 
-void CanonicalTextFilter::emit_codepoint(std::string& output) {
+template <class Output> void CanonicalTextFilter::emit_codepoint(Output& output) {
     if (utf8_pending_.size() == 2U && static_cast<unsigned char>(utf8_pending_[0]) == 0xC2U
         && static_cast<unsigned char>(utf8_pending_[1]) >= 0x80U
         && static_cast<unsigned char>(utf8_pending_[1]) <= 0x9FU) {
@@ -61,7 +91,7 @@ void CanonicalTextFilter::emit_codepoint(std::string& output) {
     utf8_pending_.clear();
 }
 
-void CanonicalTextFilter::push_byte(unsigned char byte, std::string& output) {
+template <class Output> void CanonicalTextFilter::push_byte(unsigned char byte, Output& output) {
     if (state_ == State::Ground) {
         if (!utf8_pending_.empty()) {
             utf8_pending_.push_back(static_cast<char>(byte));

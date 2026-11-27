@@ -50,11 +50,27 @@ void test_utf8_stream_decode_at_every_chunk_boundary() {
     TEST_ASSERT(aliased.empty());
 }
 
+void test_owned_canonical_text_at_every_split() {
+    const Json& cases = test_contract::canonicalization_cases().at("cases");
+    for (const auto& test : cases) {
+        const auto input = test.at("input").get<std::string>();
+        const auto expected = test.at("expected").get<std::string>();
+        for (std::size_t split = 0U; split <= input.size(); ++split) {
+            CanonicalTextFilter filter;
+            std::string actual = filter.push(input.substr(0U, split));
+            actual += filter.push(input.substr(split));
+            actual += filter.finish();
+            TEST_ASSERT_EQ(actual, expected);
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     TEST_SUITE("canonical-text");
     test_utf8_stream_decode_at_every_chunk_boundary();
+    test_owned_canonical_text_at_every_split();
     winpty_filter_test::run();
     const Json& cases = test_contract::canonicalization_cases().at("cases");
     for (Json::const_iterator it = cases.begin(); it != cases.end(); ++it) {
