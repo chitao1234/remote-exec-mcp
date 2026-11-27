@@ -9,6 +9,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -85,6 +86,8 @@ public:
     // Ends at a UTF-8 boundary. A limit smaller than the first character
     // returns that character so a reader can always advance.
     ReadResult read(std::uint64_t from_offset, std::size_t max_bytes) const;
+    // A caught-up reader can take the next committed file append directly.
+    void expect_file_append(std::uint64_t offset);
 
     const std::string& path() const { return output_path_; }
     void mark_discard();
@@ -125,6 +128,9 @@ private:
     };
     bool memory_mode_;
     std::deque<MemoryBlock> memory_;
+    std::atomic<std::uint64_t> expected_file_append_{std::numeric_limits<std::uint64_t>::max()};
+    std::uint64_t file_append_offset_ = 0U;
+    mutable std::string file_append_;
     std::uint64_t window_bytes_;
     std::uint64_t capacity_;
     std::uint64_t earliest_offset_;

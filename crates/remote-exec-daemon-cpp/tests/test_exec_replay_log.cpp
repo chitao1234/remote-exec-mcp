@@ -141,6 +141,53 @@ void test_large_appends_keep_a_small_private_file() {
     TEST_ASSERT(test_fs::read_file_bytes(root / "00000000.bin").size() <= 11U);
 }
 
+void test_live_file_append_preserves_replay_and_utf8_boundaries() {
+    const auto root = make_root("cpp-replay-live");
+    ExecReplayLog log((root / "00000000.bin").string(), 64U);
+    const auto subscription = log.subscribe([]() {});
+    const std::string text = "\xc3\xa9" + std::string(24U, 'x');
+    std::string captured = text;
+    log.expect_file_append(0U);
+    TEST_ASSERT(log.append(std::move(captured)));
+    TEST_ASSERT(captured.empty());
+    TEST_ASSERT_EQ((log.read(0U, text.size()).bytes), (text));
+    TEST_ASSERT_EQ((log.read(0U, text.size()).bytes), (text));
+
+    const auto offset = log.total_bytes();
+    captured = text;
+    log.expect_file_append(offset);
+    TEST_ASSERT(log.append(std::move(captured)));
+    TEST_ASSERT(captured.empty());
+    const auto partial = log.read(offset, 1U);
+    TEST_ASSERT_EQ((partial.from_offset), (offset));
+    TEST_ASSERT_EQ((partial.bytes), ("\xc3\xa9"));
+    TEST_ASSERT(log.trim_to(offset + 2U));
+    const auto remaining = log.read(offset, text.size());
+    TEST_ASSERT_EQ((remaining.from_offset), (offset + 2U));
+    TEST_ASSERT_EQ((remaining.bytes), (text.substr(2U)));
+
+    const auto unrequested_offset = log.total_bytes();
+    captured = text;
+    TEST_ASSERT(log.append(std::move(captured)));
+    TEST_ASSERT_EQ((captured), (text));
+    TEST_ASSERT_EQ((log.read(unrequested_offset, text.size()).bytes), (text));
+
+    const auto pending_offset = log.total_bytes();
+    log.expect_file_append(pending_offset);
+    captured = text;
+    TEST_ASSERT(log.append(std::move(captured)));
+    TEST_ASSERT(captured.empty());
+    TEST_ASSERT(log.discard_files());
+    bool read_failed = false;
+    try {
+        (void)log.read(pending_offset, text.size());
+    } catch (const std::runtime_error&) {
+        read_failed = true;
+    }
+    TEST_ASSERT(read_failed);
+    log.unsubscribe(subscription);
+}
+
 void test_memory_replay_is_bounded_and_notified_without_creating_a_file() {
     ExecReplayLog log(8U);
     std::atomic<unsigned> notifications(0U);
@@ -1266,6 +1313,7 @@ int main() {
     test_ack_trim_moves_the_earliest_offset();
     test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting();
     test_large_appends_keep_a_small_private_file();
+    TEST_RUN(test_live_file_append_preserves_replay_and_utf8_boundaries());
     test_memory_replay_is_bounded_and_notified_without_creating_a_file();
     test_memory_replay_root_does_not_create_its_configured_directory();
     test_tiny_replay_windows_keep_complete_unicode_characters();

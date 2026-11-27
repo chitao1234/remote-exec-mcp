@@ -1376,9 +1376,16 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
     // Once caught up, a trim alone cannot expose data or a gap: the replay
     // floor is at or before the committed end. A subsequent append or terminal
     // publication still notifies the attachment on its loop.
-    if (state->replay_prepared && state->next_offset >= state->output->total_bytes()
-        && !state->output->terminal_published())
-        return;
+    const auto captured = state->output->total_bytes();
+    if (state->replay_prepared && state->next_offset >= captured
+        && !state->output->terminal_published()) {
+        if (state->next_offset == captured)
+            state->output->expect_file_append(captured);
+        // Capture or terminal publication may have raced the hint.
+        if (state->next_offset >= state->output->total_bytes()
+            && !state->output->terminal_published())
+            return;
+    }
     const auto result = std::make_shared<ExecPumpResult>();
     state->pump = result;
     const auto cursor = state->next_offset;
