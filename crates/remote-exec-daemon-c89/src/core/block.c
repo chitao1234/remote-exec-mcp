@@ -1,0 +1,88 @@
+#include "rex/rex_block.h"
+
+#include <stdlib.h>
+#include <string.h>
+
+rex_result rex_block_pool_init(
+    rex_block_pool *pool,
+    rex_size block_size,
+    rex_u32 count,
+    rex_error *err
+)
+{
+    rex_size stride;
+    rex_size total;
+    rex_u32 i;
+
+    if (pool == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "block pool is null");
+        return REX_ERR_INVALID;
+    }
+    memset(pool, 0, sizeof(*pool));
+    if (block_size == 0U || count == 0U) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid block pool size");
+        return REX_ERR_INVALID;
+    }
+    stride = sizeof(rex_block) + block_size - 1U;
+    if (stride < block_size) {
+        rex_error_set(err, REX_ERR_NOMEM, "block stride overflow");
+        return REX_ERR_NOMEM;
+    }
+    if ((rex_size)count > REX_SIZE_MAX / stride) {
+        rex_error_set(err, REX_ERR_NOMEM, "block pool size overflow");
+        return REX_ERR_NOMEM;
+    }
+    total = stride * (rex_size)count;
+    pool->memory = (rex_u8 *)malloc(total);
+    if (pool->memory == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "block pool allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    pool->stride = stride;
+    pool->count = count;
+    for (i = 0U; i < count; ++i) {
+        rex_block *block = (rex_block *)(void *)(pool->memory + (rex_size)i * stride);
+        block->next = pool->free_list;
+        block->len = 0U;
+        block->cap = block_size;
+        pool->free_list = block;
+    }
+    return REX_OK;
+}
+
+void rex_block_pool_free(rex_block_pool *pool)
+{
+    if (pool == NULL)
+        return;
+    free(pool->memory);
+    memset(pool, 0, sizeof(*pool));
+}
+
+rex_block *rex_block_acquire(rex_block_pool *pool)
+{
+    rex_block *block;
+
+    if (pool == NULL || pool->free_list == NULL)
+        return NULL;
+    block = pool->free_list;
+    pool->free_list = block->next;
+    block->next = NULL;
+    block->len = 0U;
+    return block;
+}
+
+void rex_block_release(rex_block_pool *pool, rex_block *block)
+{
+    if (pool == NULL || block == NULL)
+        return;
+    block->len = 0U;
+    block->next = pool->free_list;
+    pool->free_list = block;
+}
+
+rex_u8 *rex_block_data(rex_block *block)
+{
+    if (block == NULL)
+        return NULL;
+    return block->data;
+}

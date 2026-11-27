@@ -1,0 +1,34 @@
+#ifndef REX_CONFIG_H
+#define REX_CONFIG_H
+
+#include "rex/rex_types.h"
+#include "rex/rex_error.h"
+#include "rex/rex_log.h"
+
+typedef enum {
+    REX_CONNECTION_REVERSE = 0
+} rex_connection_mode;
+
+typedef enum {
+    REX_TRANSPORT_HTTP = 0
+} rex_transport_mode;
+
+typedef struct {
+    char target[64];
+    char daemon_id[64];
+    char default_shell[256];
+    char reverse_broker_host[128];
+    rex_u16 reverse_broker_port;
+    rex_connection_mode connection_mode;
+    rex_transport_mode reverse_transport;
+    rex_bool reverse_allow_insecure_http;
+    rex_u32 max_open_sessions;
+    rex_u32 request_timeout_ms;
+    rex_u32 max_envelope_bytes;
+    rex_log_level log_level;
+} rex_config;
+
+void rex_config_defaults(rex_config *config);
+rex_result rex_config_load(rex_config *config, const char *path, rex_error *err);
+
+#endif

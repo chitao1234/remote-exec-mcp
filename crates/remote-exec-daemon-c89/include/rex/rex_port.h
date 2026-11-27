@@ -1,0 +1,60 @@
+#ifndef REX_PORT_H
+#define REX_PORT_H
+
+#include "rex/rex_types.h"
+#include "rex/rex_error.h"
+#include "rex/rex_block.h"
+#include "rex/rex_log.h"
+
+struct rex_port;
+typedef struct rex_port rex_port;
+
+struct rex_proc;
+typedef struct rex_proc rex_proc;
+
+typedef struct {
+    const char *shell;
+    const char *command;
+    int login;
+    const char *workdir;
+    const char *const *env;
+    rex_u32 stdin_timeout_ms;
+} rex_spawn_req;
+
+typedef enum {
+    REX_EVENT_NONE = 0,
+    REX_EVENT_SPAWNED,
+    REX_EVENT_OUTPUT,
+    REX_EVENT_OUTPUT_EOF,
+    REX_EVENT_STDIN_DONE,
+    REX_EVENT_EXIT,
+    REX_EVENT_ERROR
+} rex_event_type;
+
+typedef struct {
+    rex_event_type type;
+    rex_u64 token;
+    rex_proc *proc;
+    rex_block *block;
+    rex_size len;
+    int code;
+    rex_result result;
+} rex_event;
+
+rex_result rex_port_open(rex_port **out, rex_error *err);
+void rex_port_close(rex_port *port);
+const char *rex_port_name(const rex_port *port);
+rex_u64 rex_port_now_ms(rex_port *port);
+void rex_port_set_log_level(rex_port *port, rex_log_level level);
+
+rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err);
+rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err);
+void rex_stdin_close(rex_proc *proc);
+void rex_proc_kill(rex_proc *proc);
+void rex_proc_release(rex_proc *proc);
+
+int rex_port_poll_event(rex_port *port, rex_event *event);
+int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms);
+void rex_port_log(rex_port *port, rex_log_level level, const char *message);
+
+#endif

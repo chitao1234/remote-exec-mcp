@@ -1,0 +1,234 @@
+#include "rex/rex_config.h"
+#include "rex/rex_buf.h"
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static char *rex_trim(char *text)
+{
+    char *start;
+    char *end;
+
+    start = text;
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n')
+        ++start;
+    end = start + strlen(start);
+    while (end > start) {
+        char ch = end[-1];
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+            break;
+        --end;
+    }
+    *end = '\0';
+    return start;
+}
+
+static void rex_strip_quotes(char *text)
+{
+    rex_size len;
+
+    len = strlen(text);
+    if (len < 2U)
+        return;
+    if ((text[0] == '"' && text[len - 1U] == '"')
+        || (text[0] == '\'' && text[len - 1U] == '\'')) {
+        memmove(text, text + 1, len - 2U);
+        text[len - 2U] = '\0';
+    }
+}
+
+static rex_bool rex_parse_u32(const char *text, rex_u32 *out)
+{
+    char *end;
+    unsigned long value;
+
+    if (text == NULL || out == NULL || *text == '\0')
+        return REX_FALSE;
+    if (*text == '-' || *text == '+')
+        return REX_FALSE;
+    value = strtoul(text, &end, 10);
+    if (*end != '\0')
+        return REX_FALSE;
+#if ULONG_MAX > 0xFFFFFFFFUL
+    if (value > 0xFFFFFFFFUL)
+        return REX_FALSE;
+#endif
+    *out = (rex_u32)value;
+    return REX_TRUE;
+}
+
+static rex_bool rex_parse_bool(const char *text, rex_bool *out)
+{
+    if (strcmp(text, "true") == 0 || strcmp(text, "1") == 0) {
+        *out = REX_TRUE;
+        return REX_TRUE;
+    }
+    if (strcmp(text, "false") == 0 || strcmp(text, "0") == 0) {
+        *out = REX_FALSE;
+        return REX_TRUE;
+    }
+    return REX_FALSE;
+}
+
+static rex_bool rex_copy_string(char *dst, rex_size cap, const char *value)
+{
+    if (strlen(value) >= cap)
+        return REX_FALSE;
+    rex_strlcpy(dst, value, cap);
+    return REX_TRUE;
+}
+
+void rex_config_defaults(rex_config *config)
+{
+    if (config == NULL)
+        return;
+    memset(config, 0, sizeof(*config));
+    rex_strlcpy(config->target, "c89-daemon", sizeof(config->target));
+    rex_strlcpy(config->default_shell, "cmd.exe", sizeof(config->default_shell));
+    rex_strlcpy(
+        config->reverse_broker_host,
+        "127.0.0.1",
+        sizeof(config->reverse_broker_host)
+    );
+    config->reverse_broker_port = 0U;
+    config->connection_mode = REX_CONNECTION_REVERSE;
+    config->reverse_transport = REX_TRANSPORT_HTTP;
+    config->reverse_allow_insecure_http = REX_FALSE;
+    config->max_open_sessions = 8U;
+    config->request_timeout_ms = 300000U;
+    config->max_envelope_bytes = 1048576U;
+    config->log_level = REX_LOG_OFF;
+}
+
+rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
+{
+    FILE *file;
+    char line[512];
+    char *eq;
+    char *key;
+    char *value;
+    rex_result result;
+    rex_u32 number;
+
+    if (config == NULL || path == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid config arguments");
+        return REX_ERR_INVALID;
+    }
+    rex_error_clear(err);
+    file = fopen(path, "r");
+    if (file == NULL) {
+        rex_error_set(err, REX_ERR_IO, "cannot open config file");
+        return REX_ERR_IO;
+    }
+    result = REX_OK;
+    while (fgets(line, (int)sizeof(line), file) != NULL) {
+        eq = strchr(line, '=');
+        if (eq == NULL)
+            continue;
+        *eq = '\0';
+        key = rex_trim(line);
+        value = rex_trim(eq + 1);
+        if (*key == '\0' || *key == '#' || *key == ';')
+            continue;
+        rex_strip_quotes(value);
+
+        if (strcmp(key, "target") == 0) {
+            if (!rex_copy_string(config->target, sizeof(config->target), value)) {
+                rex_error_set(err, REX_ERR_INVALID, "target is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+        } else if (strcmp(key, "daemon_id") == 0) {
+            if (!rex_copy_string(config->daemon_id, sizeof(config->daemon_id), value)) {
+                rex_error_set(err, REX_ERR_INVALID, "daemon_id is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+        } else if (strcmp(key, "default_shell") == 0) {
+            if (!rex_copy_string(
+                    config->default_shell,
+                    sizeof(config->default_shell),
+                    value
+                )) {
+                rex_error_set(err, REX_ERR_INVALID, "default_shell is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+        } else if (strcmp(key, "reverse_broker_host") == 0) {
+            if (!rex_copy_string(
+                    config->reverse_broker_host,
+                    sizeof(config->reverse_broker_host),
+                    value
+                )) {
+                rex_error_set(err, REX_ERR_INVALID, "reverse_broker_host is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+        } else if (strcmp(key, "reverse_broker_port") == 0) {
+            if (!rex_parse_u32(value, &number) || number == 0U || number > 65535U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid reverse_broker_port");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->reverse_broker_port = (rex_u16)number;
+        } else if (strcmp(key, "connection_mode") == 0) {
+            if (strcmp(value, "reverse") != 0) {
+                rex_error_set(err, REX_ERR_UNSUPPORTED, "only reverse mode is supported");
+                result = REX_ERR_UNSUPPORTED;
+                break;
+            }
+            config->connection_mode = REX_CONNECTION_REVERSE;
+        } else if (strcmp(key, "reverse_transport") == 0) {
+            if (strcmp(value, "http") != 0) {
+                rex_error_set(err, REX_ERR_UNSUPPORTED, "only http reverse transport is supported");
+                result = REX_ERR_UNSUPPORTED;
+                break;
+            }
+            config->reverse_transport = REX_TRANSPORT_HTTP;
+        } else if (strcmp(key, "reverse_allow_insecure_http") == 0) {
+            if (!rex_parse_bool(value, &config->reverse_allow_insecure_http)) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid reverse_allow_insecure_http");
+                result = REX_ERR_INVALID;
+                break;
+            }
+        } else if (strcmp(key, "max_open_sessions") == 0) {
+            if (!rex_parse_u32(value, &number) || number == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid max_open_sessions");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->max_open_sessions = number;
+        } else if (strcmp(key, "request_timeout_ms") == 0) {
+            if (!rex_parse_u32(value, &number) || number == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid request_timeout_ms");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->request_timeout_ms = number;
+        } else if (strcmp(key, "max_envelope_bytes") == 0) {
+            if (!rex_parse_u32(value, &number) || number < 4096U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid max_envelope_bytes");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->max_envelope_bytes = number;
+        } else if (strcmp(key, "log_level") == 0) {
+            if (!rex_log_level_parse(value, &config->log_level)) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid log_level");
+                result = REX_ERR_INVALID;
+                break;
+            }
+        }
+    }
+    fclose(file);
+    if (result != REX_OK)
+        return result;
+    if (config->max_open_sessions == 0U || config->request_timeout_ms == 0U
+        || config->max_envelope_bytes < 4096U) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid config limits");
+        return REX_ERR_INVALID;
+    }
+    return REX_OK;
+}
