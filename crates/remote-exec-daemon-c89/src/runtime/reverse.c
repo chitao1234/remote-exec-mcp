@@ -468,10 +468,14 @@ static rex_result finish_stream_error(
     rex_result result;
 
     result = send_wire_error(state, stream->id, kind, code, message, err);
-    if (result == REX_OK)
-        result = rex_yamux_finish_stream(state->mux, stream->id, err);
-    if (result == REX_ERR_INVALID || result == REX_ERR_AGAIN)
+    if (result == REX_ERR_AGAIN) {
+        (void)rex_yamux_reset_stream(state->mux, stream->id, NULL);
         result = REX_OK;
+    } else if (result == REX_OK) {
+        result = rex_yamux_finish_stream(state->mux, stream->id, err);
+        if (result == REX_ERR_INVALID || result == REX_ERR_AGAIN)
+            result = REX_OK;
+    }
     clear_stream(stream);
     return result;
 }
@@ -1006,8 +1010,14 @@ static rex_result handle_exec_control(
         err
     );
     rex_buf_free(&reply);
-    if (result == REX_OK)
+    if (result == REX_ERR_AGAIN) {
+        (void)rex_yamux_reset_stream(state->mux, stream->id, NULL);
+        result = REX_OK;
+    } else if (result == REX_OK) {
         result = rex_yamux_finish_stream(state->mux, stream->id, err);
+        if (result == REX_ERR_AGAIN)
+            result = REX_OK;
+    }
     clear_stream(stream);
     return result;
 }
@@ -1290,13 +1300,18 @@ static rex_result finish_input_stream(
         rex_proc_interrupt(session->proc);
     }
     result = send_exec_response(state, stream->id, session->id, err);
+    if (result == REX_ERR_AGAIN) {
+        (void)rex_yamux_reset_stream(state->mux, stream->id, NULL);
+        clear_stream(stream);
+        return REX_OK;
+    }
     if (result != REX_OK) {
         clear_stream(stream);
         return result;
     }
     result = rex_yamux_finish_stream(state->mux, stream->id, err);
     clear_stream(stream);
-    return (result == REX_ERR_INVALID) ? REX_OK : result;
+    return (result == REX_ERR_INVALID || result == REX_ERR_AGAIN) ? REX_OK : result;
 }
 
 static rex_result process_stream_closed(
