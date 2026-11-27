@@ -10,6 +10,7 @@ typedef enum {
     REX_ERR_IO,
     REX_ERR_TIMEOUT,
     REX_ERR_CLOSED,
+    REX_ERR_AGAIN,
     REX_ERR_UNSUPPORTED,
     REX_ERR_INTERNAL
 } rex_result;

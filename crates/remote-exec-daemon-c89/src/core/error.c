@@ -31,6 +31,8 @@ const char *rex_result_name(rex_result code)
         return "timeout";
     case REX_ERR_CLOSED:
         return "closed";
+    case REX_ERR_AGAIN:
+        return "again";
     case REX_ERR_UNSUPPORTED:
         return "unsupported";
     case REX_ERR_INTERNAL:

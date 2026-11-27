@@ -1,0 +1,344 @@
+#include <stdio.h>
+#include <string.h>
+
+#include "rex/rex_yamux.h"
+
+static int failures;
+
+#define CHECK(cond)                                                                  \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
+            ++failures;                                                              \
+        }                                                                            \
+    } while (0)
+
+static void make_header(
+    rex_u8 out[REX_YAMUX_HEADER_LEN],
+    rex_u8 type,
+    rex_u16 flags,
+    rex_u32 stream_id,
+    rex_u32 length
+)
+{
+    rex_yamux_header header;
+    header.version = REX_YAMUX_VERSION;
+    header.type = type;
+    header.flags = flags;
+    header.stream_id = stream_id;
+    header.length = length;
+    rex_yamux_encode_header(out, &header);
+}
+
+static void pump(rex_yamux *from, rex_yamux *to)
+{
+    rex_buf out;
+    rex_result result;
+
+    rex_buf_init(&out);
+    result = rex_yamux_take_output(from, &out, NULL);
+    CHECK(result == REX_OK);
+    if (out.len != 0U) {
+        result = rex_yamux_input(to, out.data, out.len, NULL);
+        CHECK(result == REX_OK);
+    }
+    rex_buf_free(&out);
+}
+
+static void test_header(void)
+{
+    rex_u8 encoded[REX_YAMUX_HEADER_LEN];
+    static const rex_u8 expected[REX_YAMUX_HEADER_LEN] = {
+        0x00U, 0x00U, 0x00U, 0x0FU, 0x01U, 0x02U,
+        0x03U, 0x04U, 0x00U, 0x00U, 0x12U, 0x34U
+    };
+    rex_yamux_header header;
+    rex_yamux_header decoded;
+
+    header.version = REX_YAMUX_VERSION;
+    header.type = REX_YAMUX_DATA;
+    header.flags = REX_YAMUX_FLAG_SYN | REX_YAMUX_FLAG_ACK | REX_YAMUX_FLAG_FIN
+                   | REX_YAMUX_FLAG_RST;
+    header.stream_id = 0x01020304U;
+    header.length = 0x00001234U;
+    rex_yamux_encode_header(encoded, &header);
+    CHECK(memcmp(encoded, expected, sizeof(expected)) == 0);
+    CHECK(rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
+          == REX_YAMUX_HEADER_OK);
+    CHECK(decoded.version == REX_YAMUX_VERSION);
+    CHECK(decoded.type == REX_YAMUX_DATA);
+    CHECK(decoded.flags == header.flags);
+    CHECK(decoded.stream_id == header.stream_id);
+    CHECK(decoded.length == header.length);
+
+    encoded[0] = 1U;
+    CHECK(rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
+          == REX_YAMUX_HEADER_BAD_VERSION);
+    encoded[0] = REX_YAMUX_VERSION;
+    encoded[1] = 4U;
+    CHECK(rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
+          == REX_YAMUX_HEADER_BAD_TYPE);
+    encoded[1] = REX_YAMUX_DATA;
+    encoded[8] = 0x00U;
+    encoded[9] = 0x00U;
+    encoded[10] = 0x40U;
+    encoded[11] = 0x01U;
+    CHECK(rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
+          == REX_YAMUX_HEADER_DATA_TOO_LARGE);
+    CHECK(rex_yamux_decode_header(encoded, 11U, 16384U, &decoded)
+          == REX_YAMUX_HEADER_TRUNCATED);
+}
+
+static rex_yamux *make_peer(rex_yamux_mode mode, const rex_yamux_config *config)
+{
+    rex_yamux *peer = rex_yamux_create(mode, config, NULL);
+    CHECK(peer != NULL);
+    return peer;
+}
+
+static void test_establish_stream(void)
+{
+    rex_yamux *client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    rex_yamux *server = make_peer(REX_YAMUX_MODE_SERVER, NULL);
+    rex_u32 stream_id = 0U;
+    rex_buf syn;
+    rex_buf ack;
+    rex_yamux_event event;
+    rex_yamux_header header;
+
+    CHECK(rex_yamux_open_stream(client, &stream_id, NULL) == REX_OK);
+    CHECK(stream_id == 1U);
+    CHECK(rex_yamux_has_stream(client, stream_id));
+
+    rex_buf_init(&syn);
+    CHECK(rex_yamux_take_output(client, &syn, NULL) == REX_OK);
+    CHECK(syn.len == REX_YAMUX_HEADER_LEN);
+    CHECK(rex_yamux_decode_header(syn.data, syn.len, 16384U, &header)
+          == REX_YAMUX_HEADER_OK);
+    CHECK(header.type == REX_YAMUX_DATA);
+    CHECK(header.flags == REX_YAMUX_FLAG_SYN);
+    CHECK(header.stream_id == stream_id);
+    CHECK(rex_yamux_input(server, syn.data, syn.len, NULL) == REX_OK);
+    rex_buf_free(&syn);
+
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_OPENED);
+    CHECK(event.stream_id == stream_id);
+    rex_yamux_event_release(&event);
+    CHECK(rex_yamux_has_stream(server, stream_id));
+
+    rex_buf_init(&ack);
+    CHECK(rex_yamux_take_output(server, &ack, NULL) == REX_OK);
+    CHECK(ack.len == REX_YAMUX_HEADER_LEN);
+    CHECK(rex_yamux_decode_header(ack.data, ack.len, 16384U, &header)
+          == REX_YAMUX_HEADER_OK);
+    CHECK(header.type == REX_YAMUX_WINDOW_UPDATE);
+    CHECK(header.flags == REX_YAMUX_FLAG_ACK);
+    CHECK(header.stream_id == stream_id);
+    CHECK(rex_yamux_input(client, ack.data, ack.len, NULL) == REX_OK);
+    rex_buf_free(&ack);
+    CHECK(rex_yamux_next_event(client, &event) == 0);
+
+    rex_yamux_destroy(client);
+    rex_yamux_destroy(server);
+}
+
+static void test_data_and_fin(void)
+{
+    rex_yamux *client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    rex_yamux *server = make_peer(REX_YAMUX_MODE_SERVER, NULL);
+    rex_u32 stream_id = 0U;
+    rex_size accepted = 0U;
+    rex_yamux_event event;
+
+    CHECK(rex_yamux_open_stream(client, &stream_id, NULL) == REX_OK);
+    pump(client, server);
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_OPENED);
+    rex_yamux_event_release(&event);
+    pump(server, client);
+
+    CHECK(rex_yamux_write_stream(
+              client,
+              stream_id,
+              (const rex_u8 *)"hello",
+              5U,
+              &accepted,
+              NULL
+          )
+          == REX_OK);
+    CHECK(accepted == 5U);
+    CHECK(rex_yamux_send_window(client, stream_id) == REX_YAMUX_INITIAL_WINDOW - 5U);
+    pump(client, server);
+
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_DATA);
+    CHECK(event.stream_id == stream_id);
+    CHECK(event.len == 5U);
+    CHECK(memcmp(event.data, "hello", 5U) == 0);
+    rex_yamux_event_release(&event);
+    CHECK(rex_yamux_recv_window(server, stream_id) == REX_YAMUX_INITIAL_WINDOW - 5U);
+    CHECK(rex_yamux_consume_stream(server, stream_id, 5U, NULL) == REX_OK);
+
+    CHECK(rex_yamux_finish_stream(client, stream_id, NULL) == REX_OK);
+    pump(client, server);
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_CLOSED);
+    rex_yamux_event_release(&event);
+    CHECK(rex_yamux_finish_stream(server, stream_id, NULL) == REX_OK);
+    pump(server, client);
+    CHECK(rex_yamux_next_event(client, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_CLOSED);
+    rex_yamux_event_release(&event);
+    CHECK(!rex_yamux_has_stream(client, stream_id));
+    CHECK(!rex_yamux_has_stream(server, stream_id));
+
+    rex_yamux_destroy(client);
+    rex_yamux_destroy(server);
+}
+
+static void test_window_update(void)
+{
+    rex_yamux_config config;
+    rex_yamux *client;
+    rex_yamux *server;
+    rex_u32 stream_id = 0U;
+    rex_size accepted = 0U;
+    rex_yamux_event event;
+    rex_u8 data[4096];
+
+    rex_yamux_default_config(&config);
+    config.initial_window = 8192U;
+    config.max_frame_data = 1024U;
+    config.max_output_bytes = 65536U;
+    client = make_peer(REX_YAMUX_MODE_CLIENT, &config);
+    server = make_peer(REX_YAMUX_MODE_SERVER, &config);
+    CHECK(rex_yamux_open_stream(client, &stream_id, NULL) == REX_OK);
+    pump(client, server);
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    rex_yamux_event_release(&event);
+    pump(server, client);
+
+    memset(data, 0x5A, sizeof(data));
+    CHECK(rex_yamux_write_stream(client, stream_id, data, sizeof(data), &accepted, NULL)
+          == REX_OK);
+    CHECK(accepted == sizeof(data));
+    CHECK(rex_yamux_send_window(client, stream_id) == 4096U);
+    pump(client, server);
+    {
+        rex_size received = 0U;
+        while (received < sizeof(data)) {
+            CHECK(rex_yamux_next_event(server, &event) == 1);
+            CHECK(event.type == REX_YAMUX_EV_STREAM_DATA);
+            CHECK(event.len == 1024U);
+            received += event.len;
+            rex_yamux_event_release(&event);
+        }
+        CHECK(received == sizeof(data));
+    }
+    CHECK(rex_yamux_consume_stream(server, stream_id, sizeof(data), NULL) == REX_OK);
+    CHECK(rex_yamux_recv_window(server, stream_id) == 8192U);
+    pump(server, client);
+    CHECK(rex_yamux_send_window(client, stream_id) == 8192U);
+
+    rex_yamux_destroy(client);
+    rex_yamux_destroy(server);
+}
+
+static void test_reset_and_ping(void)
+{
+    rex_yamux *client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    rex_yamux *server = make_peer(REX_YAMUX_MODE_SERVER, NULL);
+    rex_u32 stream_id = 0U;
+    rex_yamux_event event;
+
+    CHECK(rex_yamux_open_stream(client, &stream_id, NULL) == REX_OK);
+    pump(client, server);
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    rex_yamux_event_release(&event);
+    pump(server, client);
+
+    CHECK(rex_yamux_ping(client, 42U, NULL) == REX_OK);
+    pump(client, server);
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_PING);
+    CHECK(event.ping_value == 42U);
+    rex_yamux_event_release(&event);
+    pump(server, client);
+    CHECK(rex_yamux_next_event(client, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_PING_ACK);
+    CHECK(event.ping_value == 42U);
+    rex_yamux_event_release(&event);
+
+    CHECK(rex_yamux_reset_stream(client, stream_id, NULL) == REX_OK);
+    CHECK(!rex_yamux_has_stream(client, stream_id));
+    pump(client, server);
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_RESET);
+    rex_yamux_event_release(&event);
+    CHECK(!rex_yamux_has_stream(server, stream_id));
+
+    rex_yamux_destroy(client);
+    rex_yamux_destroy(server);
+}
+
+static void test_go_away_and_failure(void)
+{
+    rex_yamux *client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    rex_u8 frame[REX_YAMUX_HEADER_LEN];
+    rex_yamux_event event;
+
+    make_header(frame, REX_YAMUX_GO_AWAY, 0U, 0U, 0U);
+    CHECK(rex_yamux_input(client, frame, sizeof(frame), NULL) == REX_OK);
+    CHECK(rex_yamux_closed(client));
+    CHECK(rex_yamux_next_event(client, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_CONNECTION_CLOSED);
+    rex_yamux_event_release(&event);
+    rex_yamux_destroy(client);
+
+    client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    make_header(frame, REX_YAMUX_DATA, REX_YAMUX_FLAG_SYN, 0U, 0U);
+    CHECK(rex_yamux_input(client, frame, sizeof(frame), NULL) == REX_ERR_INVALID);
+    CHECK(rex_yamux_failed(client));
+    CHECK(rex_yamux_next_event(client, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_ERROR);
+    rex_yamux_event_release(&event);
+    rex_yamux_destroy(client);
+}
+
+static void test_server_initiated_stream(void)
+{
+    rex_yamux *client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    rex_yamux *server = make_peer(REX_YAMUX_MODE_SERVER, NULL);
+    rex_u32 stream_id = 0U;
+    rex_yamux_event event;
+
+    CHECK(rex_yamux_open_stream(server, &stream_id, NULL) == REX_OK);
+    CHECK(stream_id == 2U);
+    pump(server, client);
+    CHECK(rex_yamux_next_event(client, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_OPENED);
+    CHECK(event.stream_id == stream_id);
+    rex_yamux_event_release(&event);
+    pump(client, server);
+
+    rex_yamux_destroy(client);
+    rex_yamux_destroy(server);
+}
+
+int main(void)
+{
+    test_header();
+    test_establish_stream();
+    test_data_and_fin();
+    test_window_update();
+    test_reset_and_ping();
+    test_go_away_and_failure();
+    test_server_initiated_stream();
+    if (failures != 0) {
+        fprintf(stderr, "%d yamux test failure(s)\n", failures);
+        return 1;
+    }
+    printf("yamux tests passed\n");
+    return 0;
+}
