@@ -876,6 +876,8 @@ impl Inner {
             }
         }
         let shutdown = self.shutdown.clone();
+        // Keep the work out of the select wrapper's inline coroutine state.
+        let work = Box::pin(work);
         tasks.spawn(async move {
             tokio::select! { biased; _ = shutdown.cancelled() => {}, _ = work => {} }
         });

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use futures_util::FutureExt;
 use remote_exec_proto::rpc::{DaemonIdentity, TargetCapabilities, TargetInfoResponse};
 use tokio::sync::{Mutex, OnceCell};
 use tokio::task::JoinSet;
@@ -23,11 +24,11 @@ impl BackgroundTasks {
                 tracing::warn!(%error, "background task join failed");
             }
         }
-        tasks.spawn(async move {
-            if let Err(err) = task.await {
+        tasks.spawn(task.map(move |result| {
+            if let Err(err) = result {
                 tracing::warn!(task = name, ?err, "background task failed");
             }
-        });
+        }));
     }
 
     pub(crate) async fn join_all(&self) {
