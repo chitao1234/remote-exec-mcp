@@ -914,7 +914,7 @@ pub(crate) struct ExecRuntimeStart {
 // second result record, and ExecView does not retain a permanent failure flag.
 pub(crate) struct ExecInitializationFailure {
     error: DomainError,
-    cleanup: Option<FailedArchiveRecovery>,
+    cleanup: Option<Box<FailedArchiveRecovery>>,
 }
 
 struct FailedArchiveRecovery {
@@ -941,12 +941,12 @@ impl ExecInitializationFailure {
         match error.downcast::<ArchiveFailure>() {
             Ok(failure) => Self {
                 error: failure.error.clone(),
-                cleanup: Some(FailedArchiveRecovery {
+                cleanup: Some(Box::new(FailedArchiveRecovery {
                     record,
                     sessions,
                     backend,
                     failure,
-                }),
+                })),
             },
             Err(error) => Self {
                 error: crate::error_context::domain_error(&error).unwrap_or_else(|| {
@@ -1263,17 +1263,18 @@ impl ExecTranscripts {
             let identity = ready.clone();
             let inner = Arc::downgrade(&self.inner);
             let session_id = public_session_id.to_string();
+            let initialize = Box::pin(initialize);
             if !self.inner.spawn_work(async move {
                 let initialized = std::panic::AssertUnwindSafe(initialize)
                     .catch_unwind()
                     .await;
                 if let Ok(Ok(mut runtime)) = initialized {
                     if runtime.backend.is_none() {
-                        finish_removed_endpoint(
+                        Box::pin(finish_removed_endpoint(
                             &runtime.view,
                             &runtime.daemon_identity.0,
                             &runtime.sessions,
-                        )
+                        ))
                         .await;
                     }
                     publish.send_replace(Some(Ok(runtime.view.clone())));
@@ -1305,7 +1306,7 @@ impl ExecTranscripts {
                 } else if let Ok(Err(failed)) = initialized {
                     publish.send_replace(Some(Err(failed.error)));
                     if let Some(cleanup) = failed.cleanup {
-                        finish_failed_archive_recovery(cleanup).await;
+                        Box::pin(finish_failed_archive_recovery(*cleanup)).await;
                     }
                 } else if let Err(payload) = initialized {
                     tracing::error!(
@@ -1460,6 +1461,38 @@ async fn finish_removed_endpoint(view: &ExecView, daemon_id: &str, sessions: &Se
 }
 
 async fn run_runtime(runtime: ExecRuntimeStart) {
+    let view = runtime.view.clone();
+    let sessions = runtime.sessions.clone();
+    // Source capture and release can finish well before the caller takes the
+    // result. Keep their future out of the resident delivery waiter.
+    if !Box::pin(capture_and_release(runtime)).await {
+        return;
+    }
+    // A configured endpoint gets here only after an actual release receipt or
+    // verified instance loss. Removing its configuration explicitly relinquishes
+    // broker recovery instead; it does not prove that daemon resources are gone.
+    // In either case, preserve the archived result until caller delivery.
+    let mut changes = sessions.subscribe();
+    let mut cleanup_delay = RELAY_MIN_BACKOFF;
+    loop {
+        let Some(should_remove) = sessions.removal_status(&view.public_session_id) else {
+            return;
+        };
+        if should_remove {
+            match sessions.remove(&view.public_session_id).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(error = %format_args!("{error:#}"),"removing delivered exec mapping");
+                    wait_cleanup_retry(&mut cleanup_delay).await;
+                    continue;
+                }
+            }
+        }
+        tokio::select! {_=view.cancel.cancelled()=>return,result=changes.changed()=>if result.is_err(){return;}}
+    }
+}
+
+async fn capture_and_release(runtime: ExecRuntimeStart) -> bool {
     let ExecRuntimeStart {
         view,
         backend,
@@ -1470,7 +1503,12 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
         sessions,
     } = runtime;
     if backend.is_none() {
-        finish_removed_endpoint(&view, &daemon_identity.0, &sessions).await;
+        Box::pin(finish_removed_endpoint(
+            &view,
+            &daemon_identity.0,
+            &sessions,
+        ))
+        .await;
     }
     if let Some(backend) = &backend {
         let abandon_capture = CancellationToken::new();
@@ -1546,46 +1584,22 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
                     abandon_capture.cancel();
                     capture.await;
                 },
-                _ = view.cancel.cancelled() => return,
+                _ = view.cancel.cancelled() => return false,
             }
         }
         let Some(mode) = sessions.release_mode(&view.public_session_id) else {
-            return;
+            return false;
         };
-        if !release_source(
+        return release_source(
             backend,
             &daemon_identity,
             &daemon_session_id,
             mode,
             &view.cancel,
         )
-        .await
-        {
-            return;
-        }
+        .await;
     }
-    // A configured endpoint gets here only after an actual release receipt or
-    // verified instance loss. Removing its configuration explicitly relinquishes
-    // broker recovery instead; it does not prove that daemon resources are gone.
-    // In either case, preserve the archived result until caller delivery.
-    let mut changes = sessions.subscribe();
-    let mut cleanup_delay = RELAY_MIN_BACKOFF;
-    loop {
-        let Some(should_remove) = sessions.removal_status(&view.public_session_id) else {
-            return;
-        };
-        if should_remove {
-            match sessions.remove(&view.public_session_id).await {
-                Ok(()) => return,
-                Err(error) => {
-                    tracing::warn!(error = %format_args!("{error:#}"),"removing delivered exec mapping");
-                    wait_cleanup_retry(&mut cleanup_delay).await;
-                    continue;
-                }
-            }
-        }
-        tokio::select! {_=view.cancel.cancelled()=>return,result=changes.changed()=>if result.is_err(){return;}}
-    }
+    true
 }
 
 pub(crate) fn bound_exec_link(
