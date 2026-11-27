@@ -29,6 +29,9 @@ int main(int argc, char **argv)
     self_test = REX_FALSE;
     port = NULL;
 
+    if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
+        return rex_spawn_helper(argc, argv);
+
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--self-test") == 0) {
             self_test = REX_TRUE;

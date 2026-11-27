@@ -74,6 +74,13 @@ rex_result rex_net_connect(
         rex_error_set(err, REX_ERR_IO, "socket creation failed");
         return REX_ERR_IO;
     }
+    /* A spawned helper must not inherit the daemon's network socket. */
+    {
+        ULONG state = 0U;
+        if (DosQueryFHState(fd, &state) != NO_ERROR)
+            state = 0U;
+        (void)DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
+    }
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
     address.sin_port = htons(port);

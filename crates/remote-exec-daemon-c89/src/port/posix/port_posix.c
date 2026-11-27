@@ -416,6 +416,14 @@ static void proc_stop(rex_proc *proc)
         (void)kill(proc->pid, SIGKILL);
 }
 
+int rex_spawn_helper(int argc, char **argv)
+{
+    REX_UNUSED(argc);
+    REX_UNUSED(argv);
+    fprintf(stderr, "the spawn helper is only used on OS/2\n");
+    return 1;
+}
+
 rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err)
 {
     int stdin_pipe[2];

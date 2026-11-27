@@ -1,3 +1,6 @@
+#include <errno.h>
+#include <io.h>
+#include <process.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,14 +9,35 @@
 #define INCL_DOSERRORS
 #include <os2.h>
 
+#include "rex/rex_buf.h"
 #include "rex/rex_port.h"
+
+#define REX_OS2_THREAD_STACK 32768U
+#define REX_OS2_PIPE_BYTES 4096U
+#define REX_OS2_OUTPUT_BYTES 16384U
+#define REX_OS2_WAIT_SLICE 100U
+#define REX_OS2_MAX_REQUEST (1024U * 1024U)
+#define REX_OS2_NO_HANDLE ((HFILE)0xFFFFFFFFUL)
+
+typedef struct {
+    ULONG workdir_len;
+    ULONG shell_len;
+    ULONG command_len;
+    ULONG flags;
+} rex_helper_request;
+
+enum {
+    REX_HELPER_LOGIN = 1U
+};
 
 struct rex_port {
     rex_log_level level;
     rex_block_pool *blocks;
     HMTX mutex;
+    HMTX spawn_mutex;
     HEV wake;
     rex_bool handles_valid;
+    rex_bool spawn_handle_valid;
     rex_event *events;
     rex_size head;
     rex_size count;
@@ -21,8 +45,483 @@ struct rex_port {
 };
 
 struct rex_proc {
-    int unused;
+    rex_port *port;
+    rex_u64 token;
+    PID pid;
+    HFILE stdin_write;
+    HFILE output_read;
+    int reader_tid;
+    int writer_tid;
+    int waiter_tid;
+    rex_bool reader_started;
+    rex_bool writer_started;
+    rex_bool waiter_started;
+    rex_bool handles_valid;
+    HMTX mutex;
+    HEV stdin_event;
+    rex_buf stdin_queue;
+    rex_bool stdin_closed;
+    rex_bool stopping;
+    int exit_code;
+    int exit_signal;
 };
+
+static void set_handle_state(HFILE handle, ULONG extra, ULONG clear)
+{
+    ULONG state = 0U;
+
+    if (handle == REX_OS2_NO_HANDLE)
+        return;
+    if (DosQueryFHState(handle, &state) == NO_ERROR) {
+        state = (state | extra) & ~clear;
+        (void)DosSetFHState(handle, state);
+    }
+}
+
+static void set_noinherit(HFILE handle)
+{
+    set_handle_state(handle, OPEN_FLAGS_NOINHERIT, 0UL);
+}
+
+static void set_inheritable(HFILE handle)
+{
+    set_handle_state(handle, 0UL, OPEN_FLAGS_NOINHERIT);
+}
+
+static void close_handle(HFILE *handle)
+{
+    if (*handle != REX_OS2_NO_HANDLE) {
+        (void)DosClose(*handle);
+        *handle = REX_OS2_NO_HANDLE;
+    }
+}
+
+static void post_proc_event(
+    rex_proc *proc,
+    rex_event_type type,
+    rex_block *block,
+    rex_size len,
+    int code,
+    int signal_number,
+    rex_result result
+)
+{
+    rex_event event;
+
+    memset(&event, 0, sizeof(event));
+    event.type = type;
+    event.token = proc->token;
+    event.proc = proc;
+    event.block = block;
+    event.len = len;
+    event.code = code;
+    event.signal = signal_number;
+    event.result = result;
+    if (rex_port_post_event(proc->port, &event, NULL) != REX_OK && block != NULL)
+        rex_block_release(proc->port->blocks, block);
+}
+
+static rex_bool proc_stopping(rex_proc *proc)
+{
+    rex_bool stopping = REX_FALSE;
+    APIRET rc;
+
+    rc = DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT);
+    if (rc != NO_ERROR)
+        return REX_TRUE;
+    stopping = proc->stopping;
+    DosReleaseMutexSem(proc->mutex);
+    return stopping;
+}
+
+static rex_bool read_exact(HFILE handle, void *data, ULONG len)
+{
+    char *bytes = (char *)data;
+    ULONG offset = 0U;
+
+    while (offset < len) {
+        ULONG got = 0U;
+        APIRET rc = DosRead(handle, bytes + offset, len - offset, &got);
+        if (rc != NO_ERROR || got == 0U)
+            return REX_FALSE;
+        offset += got;
+    }
+    return REX_TRUE;
+}
+
+static rex_bool write_exact(HFILE handle, const void *data, ULONG len)
+{
+    const char *bytes = (const char *)data;
+    ULONG offset = 0U;
+
+    while (offset < len) {
+        ULONG written = 0U;
+        APIRET rc = DosWrite(handle, (void *)(bytes + offset), len - offset, &written);
+        if (rc != NO_ERROR || written == 0U)
+            return REX_FALSE;
+        offset += written;
+    }
+    return REX_TRUE;
+}
+
+static rex_bool text_equal_ci(const char *left, const char *right)
+{
+    while (*left != '\0' && *right != '\0') {
+        char a = *left;
+        char b = *right;
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b - 'A' + 'a');
+        if (a != b)
+            return REX_FALSE;
+        ++left;
+        ++right;
+    }
+    return *left == '\0' && *right == '\0';
+}
+
+static rex_bool shell_is_cmd(const char *shell)
+{
+    const char *base = shell;
+    const char *cursor;
+
+    for (cursor = shell; *cursor != '\0'; ++cursor) {
+        if (*cursor == '\\' || *cursor == '/' || *cursor == ':')
+            base = cursor + 1;
+    }
+    return text_equal_ci(base, "cmd") || text_equal_ci(base, "cmd.exe");
+}
+
+static void helper_failure(HFILE status, const char *message)
+{
+    char buffer[256];
+    ULONG written = 0U;
+    int length;
+
+    length = snprintf(buffer, sizeof(buffer), "E%s", message);
+    if (length < 0)
+        length = 0;
+    if (length >= (int)sizeof(buffer))
+        length = (int)sizeof(buffer) - 1;
+    (void)DosWrite(status, buffer, (ULONG)length, &written);
+}
+
+int rex_spawn_helper(int argc, char **argv)
+{
+    rex_helper_request request;
+    HFILE request_read = REX_OS2_NO_HANDLE;
+    HFILE stdin_read = REX_OS2_NO_HANDLE;
+    HFILE output_write = REX_OS2_NO_HANDLE;
+    HFILE status_write = REX_OS2_NO_HANDLE;
+    char *payload = NULL;
+    char *workdir;
+    char *shell;
+    char *command;
+    char *exec_args[5];
+    int exec_count = 0;
+    int child_pid = -1;
+    int child_status = 0;
+    int exit_code = 1;
+    APIRET rc;
+
+    if (argc != 6)
+        return 1;
+    request_read = (HFILE)atoi(argv[2]);
+    stdin_read = (HFILE)atoi(argv[3]);
+    output_write = (HFILE)atoi(argv[4]);
+    status_write = (HFILE)atoi(argv[5]);
+    if (!read_exact(request_read, &request, (ULONG)sizeof(request))) {
+        helper_failure(status_write, "cannot read spawn request");
+        return 127;
+    }
+    if (request.workdir_len > REX_OS2_MAX_REQUEST
+        || request.shell_len > REX_OS2_MAX_REQUEST
+        || request.command_len > REX_OS2_MAX_REQUEST
+        || request.workdir_len + request.shell_len + request.command_len
+            > REX_OS2_MAX_REQUEST) {
+        helper_failure(status_write, "spawn request is too large");
+        return 127;
+    }
+    payload = (char *)malloc(
+        (rex_size)(request.workdir_len + request.shell_len + request.command_len + 3U)
+    );
+    if (payload == NULL) {
+        helper_failure(status_write, "spawn request allocation failed");
+        return 127;
+    }
+    if (request.workdir_len != 0U
+        && !read_exact(request_read, payload, request.workdir_len)) {
+        helper_failure(status_write, "cannot read workdir");
+        return 127;
+    }
+    workdir = payload;
+    workdir[request.workdir_len] = '\0';
+    shell = payload + request.workdir_len + 1U;
+    if (request.shell_len != 0U
+        && !read_exact(request_read, shell, request.shell_len)) {
+        helper_failure(status_write, "cannot read shell");
+        return 127;
+    }
+    shell[request.shell_len] = '\0';
+    command = shell + request.shell_len + 1U;
+    if (request.command_len != 0U
+        && !read_exact(request_read, command, request.command_len)) {
+        helper_failure(status_write, "cannot read command");
+        return 127;
+    }
+    command[request.command_len] = '\0';
+    close_handle(&request_read);
+
+    if (dup2(stdin_read, 0) < 0 || dup2(output_write, 1) < 0
+        || dup2(output_write, 2) < 0) {
+        helper_failure(status_write, "cannot redirect standard handles");
+        return 127;
+    }
+    if (stdin_read != REX_OS2_NO_HANDLE && stdin_read > 2)
+        close_handle(&stdin_read);
+    if (output_write != REX_OS2_NO_HANDLE && output_write > 2)
+        close_handle(&output_write);
+
+    if (workdir[0] != '\0') {
+        rc = DosSetCurrentDir(workdir);
+        if (rc != NO_ERROR) {
+            helper_failure(status_write, "cannot change working directory");
+            return 126;
+        }
+    }
+    if (shell[0] == '\0')
+        shell = (char *)"cmd.exe";
+
+    exec_args[exec_count++] = shell;
+    if (shell_is_cmd(shell)) {
+        exec_args[exec_count++] = (char *)"/c";
+    } else {
+        if ((request.flags & REX_HELPER_LOGIN) != 0U)
+            exec_args[exec_count++] = (char *)"-l";
+        exec_args[exec_count++] = (char *)"-c";
+    }
+    exec_args[exec_count++] = command;
+    exec_args[exec_count] = NULL;
+
+    /*
+     * OpenWatcom implements exec* on OS/2 as spawn + exit, which would
+     * orphan the shell from the daemon. Keep the helper as the shell's
+     * parent instead: signal readiness, wait, and forward its exit code.
+     */
+    set_noinherit(status_write);
+    child_pid = _spawnvpe(P_NOWAIT, shell, (const char * const *)exec_args, NULL);
+    if (child_pid < 0) {
+        helper_failure(status_write, strerror(errno));
+        return 127;
+    }
+    {
+        ULONG written = 0U;
+        (void)DosWrite(status_write, "K", 1U, &written);
+    }
+    close_handle(&status_write);
+    if (cwait(&child_status, child_pid, WAIT_CHILD) < 0)
+        child_status = 1 << 8;
+    exit_code = (child_status & 0xFF) == 0 ? ((child_status >> 8) & 0xFF) : 1;
+    DosExit(EXIT_PROCESS, (ULONG)exit_code);
+    return exit_code;
+}
+
+static rex_bool own_module_path(char *path, rex_size capacity, rex_error *err)
+{
+    PTIB tib;
+    PPIB pib;
+    APIRET rc;
+
+    rc = DosGetInfoBlocks(&tib, &pib);
+    if (rc != NO_ERROR) {
+        rex_error_set(err, REX_ERR_IO, "cannot query the daemon module");
+        return REX_FALSE;
+    }
+    rc = DosQueryModuleName((HMODULE)pib->pib_hmte, (ULONG)capacity, path);
+    if (rc != NO_ERROR) {
+        rex_error_set(err, REX_ERR_IO, "cannot query the daemon executable path");
+        return REX_FALSE;
+    }
+    return REX_TRUE;
+}
+
+static rex_result spawn_helper(
+    rex_port *port,
+    const rex_spawn_req *req,
+    PID *pid_out,
+    HFILE *stdin_write_out,
+    HFILE *output_read_out,
+    rex_error *err
+)
+{
+    HFILE request_read = REX_OS2_NO_HANDLE;
+    HFILE request_write = REX_OS2_NO_HANDLE;
+    HFILE stdin_read = REX_OS2_NO_HANDLE;
+    HFILE stdin_write = REX_OS2_NO_HANDLE;
+    HFILE output_read = REX_OS2_NO_HANDLE;
+    HFILE output_write = REX_OS2_NO_HANDLE;
+    HFILE status_read = REX_OS2_NO_HANDLE;
+    HFILE status_write = REX_OS2_NO_HANDLE;
+    rex_helper_request request;
+    char module[CCHMAXPATH];
+    char object[CCHMAXPATH];
+    char arguments[CCHMAXPATH + 128];
+    char status[256];
+    const char *shell;
+    const char *workdir;
+    const char *command;
+    RESULTCODES result_codes;
+    PTIB tib;
+    PPIB pib;
+    APIRET rc;
+    ULONG got = 0U;
+    ULONG status_len = 0U;
+    rex_bool locked = REX_FALSE;
+    rex_result result = REX_ERR_IO;
+
+    shell = (req->shell != NULL && req->shell[0] != '\0') ? req->shell : getenv("COMSPEC");
+    if (shell == NULL || shell[0] == '\0')
+        shell = "cmd.exe";
+    workdir = (req->workdir != NULL) ? req->workdir : "";
+    command = (req->command != NULL) ? req->command : "";
+
+    rc = DosRequestMutexSem(port->spawn_mutex, SEM_INDEFINITE_WAIT);
+    if (rc != NO_ERROR) {
+        rex_error_set(err, REX_ERR_IO, "cannot lock the spawn gate");
+        return REX_ERR_IO;
+    }
+    locked = REX_TRUE;
+    if (!own_module_path(module, sizeof(module), err))
+        goto done;
+    if (DosCreatePipe(&request_read, &request_write, REX_OS2_PIPE_BYTES) != NO_ERROR
+        || DosCreatePipe(&stdin_read, &stdin_write, REX_OS2_PIPE_BYTES) != NO_ERROR
+        || DosCreatePipe(&output_read, &output_write, REX_OS2_OUTPUT_BYTES) != NO_ERROR
+        || DosCreatePipe(&status_read, &status_write, REX_OS2_PIPE_BYTES) != NO_ERROR) {
+        rex_error_set(err, REX_ERR_IO, "cannot create OS/2 process pipes");
+        goto done;
+    }
+    set_inheritable(request_read);
+    set_inheritable(stdin_read);
+    set_inheritable(output_write);
+    set_inheritable(status_write);
+    set_noinherit(request_write);
+    set_noinherit(stdin_write);
+    set_noinherit(output_read);
+    set_noinherit(status_read);
+
+    memset(arguments, 0, sizeof(arguments));
+    if (strlen(module) + 1U >= sizeof(arguments)) {
+        rex_error_set(err, REX_ERR_INVALID, "daemon executable path is too long");
+        goto done;
+    }
+    memcpy(arguments, module, strlen(module) + 1U);
+    snprintf(
+        arguments + strlen(module) + 1U,
+        sizeof(arguments) - strlen(module) - 1U,
+        "--spawn-helper %d %d %d %d",
+        (int)request_read,
+        (int)stdin_read,
+        (int)output_write,
+        (int)status_write
+    );
+    memset(object, 0, sizeof(object));
+    memset(&result_codes, 0, sizeof(result_codes));
+    rc = DosGetInfoBlocks(&tib, &pib);
+    if (rc != NO_ERROR) {
+        rex_error_set(err, REX_ERR_IO, "cannot query the daemon environment");
+        goto done;
+    }
+    rc = DosExecPgm(
+        object,
+        (LONG)sizeof(object),
+        EXEC_ASYNCRESULT,
+        arguments,
+        pib->pib_pchenv,
+        &result_codes,
+        module
+    );
+    if (rc != NO_ERROR) {
+        rex_error_set(err, REX_ERR_IO, "cannot start the OS/2 spawn helper");
+        goto done;
+    }
+    *pid_out = (PID)result_codes.codeTerminate;
+    close_handle(&request_read);
+    close_handle(&stdin_read);
+    close_handle(&output_write);
+    close_handle(&status_write);
+    DosReleaseMutexSem(port->spawn_mutex);
+    locked = REX_FALSE;
+
+    memset(&request, 0, sizeof(request));
+    request.workdir_len = (ULONG)strlen(workdir);
+    request.shell_len = (ULONG)strlen(shell);
+    request.command_len = (ULONG)strlen(command);
+    request.flags = req->login ? REX_HELPER_LOGIN : 0U;
+    if (!write_exact(request_write, &request, (ULONG)sizeof(request))
+        || (request.workdir_len != 0U
+            && !write_exact(request_write, workdir, request.workdir_len))
+        || (request.shell_len != 0U && !write_exact(request_write, shell, request.shell_len))
+        || (request.command_len != 0U
+            && !write_exact(request_write, command, request.command_len))) {
+        rex_error_set(err, REX_ERR_IO, "cannot send the OS/2 spawn request");
+        (void)DosKillProcess(DKP_PROCESSTREE, *pid_out);
+        goto done;
+    }
+    close_handle(&request_write);
+
+    if (DosRead(status_read, status, 1U, &got) != NO_ERROR || got == 0U) {
+        rex_error_set(err, REX_ERR_INVALID, "spawn helper exited before starting the shell");
+        (void)DosKillProcess(DKP_PROCESSTREE, *pid_out);
+        goto done;
+    }
+    status_len = 1U;
+    if (status[0] != 'K') {
+        for (;;) {
+            if (status_len >= sizeof(status))
+                break;
+            if (DosRead(
+                    status_read,
+                    status + status_len,
+                    (ULONG)(sizeof(status) - status_len),
+                    &got
+                )
+                != NO_ERROR
+                || got == 0U)
+                break;
+            status_len += got;
+        }
+        status[(status_len < (ULONG)sizeof(status))
+            ? status_len
+            : (ULONG)sizeof(status) - 1U] = '\0';
+        rex_error_set(
+            err,
+            REX_ERR_INVALID,
+            status[0] == 'E' ? status + 1 : status
+        );
+        (void)DosKillProcess(DKP_PROCESSTREE, *pid_out);
+        goto done;
+    }
+    close_handle(&status_read);
+    *stdin_write_out = stdin_write;
+    *output_read_out = output_read;
+    stdin_write = REX_OS2_NO_HANDLE;
+    output_read = REX_OS2_NO_HANDLE;
+    result = REX_OK;
+
+done:
+    close_handle(&request_read);
+    close_handle(&request_write);
+    close_handle(&stdin_read);
+    close_handle(&stdin_write);
+    close_handle(&output_read);
+    close_handle(&output_write);
+    close_handle(&status_read);
+    close_handle(&status_write);
+    if (locked)
+        DosReleaseMutexSem(port->spawn_mutex);
+    return result;
+}
 
 static rex_bool ensure_events(rex_port *port, rex_error *err)
 {
@@ -66,8 +565,17 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         rex_error_set(err, REX_ERR_IO, "cannot create OS/2 port mutex");
         return REX_ERR_IO;
     }
+    rc = DosCreateMutexSem(NULL, &port->spawn_mutex, 0UL, FALSE);
+    if (rc != NO_ERROR) {
+        DosCloseMutexSem(port->mutex);
+        free(port);
+        rex_error_set(err, REX_ERR_IO, "cannot create OS/2 spawn mutex");
+        return REX_ERR_IO;
+    }
+    port->spawn_handle_valid = REX_TRUE;
     rc = DosCreateEventSem(NULL, &port->wake, 0UL, FALSE);
     if (rc != NO_ERROR) {
+        DosCloseMutexSem(port->spawn_mutex);
         DosCloseMutexSem(port->mutex);
         free(port);
         rex_error_set(err, REX_ERR_IO, "cannot create OS/2 port event");
@@ -83,10 +591,12 @@ void rex_port_close(rex_port *port)
 {
     if (port == NULL)
         return;
-    if (port->handles_valid) {
+    if (port->handles_valid)
         DosCloseEventSem(port->wake);
+    if (port->spawn_handle_valid)
+        DosCloseMutexSem(port->spawn_mutex);
+    if (port->handles_valid)
         DosCloseMutexSem(port->mutex);
-    }
     free(port->events);
     free(port);
 }
@@ -149,37 +659,300 @@ void rex_port_wake(rex_port *port)
         DosPostEventSem(port->wake);
 }
 
+static void reader_main(void *argument)
+{
+    rex_proc *proc = (rex_proc *)argument;
+
+    for (;;) {
+        rex_block *block = NULL;
+        ULONG got = 0U;
+        APIRET rc;
+
+        while (block == NULL && !proc_stopping(proc)) {
+            block = rex_block_acquire(proc->port->blocks);
+            if (block == NULL)
+                DosSleep(1);
+        }
+        if (block == NULL)
+            break;
+        rc = DosRead(proc->output_read, block->data, (ULONG)block->cap, &got);
+        if (rc == NO_ERROR && got != 0U) {
+            block->len = (rex_size)got;
+            post_proc_event(proc, REX_EVENT_OUTPUT, block, block->len, 0, 0, REX_OK);
+            continue;
+        }
+        rex_block_release(proc->port->blocks, block);
+        if (rc == NO_ERROR && got == 0U) {
+            post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
+            break;
+        }
+        if (rc == ERROR_BROKEN_PIPE) {
+            post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
+            break;
+        }
+        post_proc_event(proc, REX_EVENT_ERROR, NULL, 0U, 0, 0, REX_ERR_IO);
+        break;
+    }
+    close_handle(&proc->output_read);
+    _endthread();
+}
+
+static void writer_main(void *argument)
+{
+    rex_proc *proc = (rex_proc *)argument;
+
+    for (;;) {
+        rex_buf batch;
+        rex_size batch_len;
+        rex_bool closed;
+        ULONG posted;
+        APIRET rc;
+
+        rc = DosWaitEventSem(proc->stdin_event, REX_OS2_WAIT_SLICE);
+        if (rc == NO_ERROR)
+            DosResetEventSem(proc->stdin_event, &posted);
+        rex_buf_init(&batch);
+        rc = DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT);
+        if (rc != NO_ERROR)
+            break;
+        if (proc->stdin_queue.len != 0U) {
+            batch = proc->stdin_queue;
+            rex_buf_init(&proc->stdin_queue);
+        }
+        batch_len = batch.len;
+        closed = proc->stdin_closed;
+        DosReleaseMutexSem(proc->mutex);
+
+        if (batch_len != 0U) {
+            rex_bool ok = write_exact(proc->stdin_write, batch.data, (ULONG)batch.len);
+            rex_buf_free(&batch);
+            post_proc_event(
+                proc,
+                REX_EVENT_STDIN_DONE,
+                NULL,
+                0U,
+                0,
+                0,
+                ok ? REX_OK : REX_ERR_IO
+            );
+            if (!ok)
+                closed = REX_TRUE;
+        }
+        if (proc_stopping(proc) || (closed && batch_len == 0U)) {
+            close_handle(&proc->stdin_write);
+            post_proc_event(proc, REX_EVENT_STDIN_DONE, NULL, 0U, 0, 0, REX_OK);
+            break;
+        }
+    }
+    _endthread();
+}
+
+static void waiter_main(void *argument)
+{
+    rex_proc *proc = (rex_proc *)argument;
+    RESULTCODES result_codes;
+    PID waited = 0U;
+    APIRET rc;
+    int code = 0;
+    int signal_number = 0;
+
+    memset(&result_codes, 0, sizeof(result_codes));
+    rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, proc->pid);
+    if (rc != NO_ERROR) {
+        code = 1;
+    } else if (result_codes.codeTerminate == TC_EXIT) {
+        code = (int)result_codes.codeResult;
+    } else if (result_codes.codeTerminate == TC_KILLPROCESS) {
+        signal_number = 9;
+    } else {
+        code = 1;
+    }
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        proc->pid = 0U;
+        proc->exit_code = code;
+        proc->exit_signal = signal_number;
+        DosReleaseMutexSem(proc->mutex);
+    }
+    post_proc_event(proc, REX_EVENT_EXIT, NULL, 0U, code, signal_number, REX_OK);
+    _endthread();
+}
+
+static rex_bool start_thread(int *tid, void (*entry)(void *), rex_proc *proc)
+{
+    *tid = _beginthread(entry, NULL, REX_OS2_THREAD_STACK, proc);
+    return *tid != -1;
+}
+
 rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err)
 {
-    REX_UNUSED(port);
-    REX_UNUSED(req);
-    REX_UNUSED(token);
-    rex_error_set(err, REX_ERR_UNSUPPORTED, "OS/2 spawn lands in M5");
-    return REX_ERR_UNSUPPORTED;
+    rex_proc *proc;
+    PID pid = 0U;
+    HFILE stdin_write = REX_OS2_NO_HANDLE;
+    HFILE output_read = REX_OS2_NO_HANDLE;
+    rex_result result;
+    APIRET rc;
+
+    if (port == NULL || req == NULL || req->command == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
+        return REX_ERR_INVALID;
+    }
+    if (port->blocks == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "spawn requires the core block pool");
+        return REX_ERR_INVALID;
+    }
+    proc = (rex_proc *)calloc(1U, sizeof(*proc));
+    if (proc == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "process allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    proc->port = port;
+    proc->token = token;
+    proc->stdin_write = REX_OS2_NO_HANDLE;
+    proc->output_read = REX_OS2_NO_HANDLE;
+    proc->reader_tid = -1;
+    proc->writer_tid = -1;
+    proc->waiter_tid = -1;
+    result = spawn_helper(port, req, &pid, &stdin_write, &output_read, err);
+    if (result != REX_OK) {
+        free(proc);
+        return result;
+    }
+    proc->pid = pid;
+    proc->stdin_write = stdin_write;
+    proc->output_read = output_read;
+    rex_buf_init(&proc->stdin_queue);
+    rc = DosCreateMutexSem(NULL, &proc->mutex, 0UL, FALSE);
+    if (rc != NO_ERROR) {
+        (void)DosKillProcess(DKP_PROCESSTREE, pid);
+        close_handle(&proc->stdin_write);
+        close_handle(&proc->output_read);
+        free(proc);
+        rex_error_set(err, REX_ERR_IO, "cannot create the process mutex");
+        return REX_ERR_IO;
+    }
+    rc = DosCreateEventSem(NULL, &proc->stdin_event, 0UL, FALSE);
+    if (rc != NO_ERROR) {
+        DosCloseMutexSem(proc->mutex);
+        (void)DosKillProcess(DKP_PROCESSTREE, pid);
+        close_handle(&proc->stdin_write);
+        close_handle(&proc->output_read);
+        free(proc);
+        rex_error_set(err, REX_ERR_IO, "cannot create the stdin event");
+        return REX_ERR_IO;
+    }
+    proc->handles_valid = REX_TRUE;
+    if (!start_thread(&proc->reader_tid, reader_main, proc)) {
+        rex_error_set(err, REX_ERR_IO, "cannot start the output thread");
+        rex_proc_release(proc);
+        return REX_ERR_IO;
+    }
+    proc->reader_started = REX_TRUE;
+    if (!start_thread(&proc->writer_tid, writer_main, proc)) {
+        rex_error_set(err, REX_ERR_IO, "cannot start the stdin thread");
+        rex_proc_release(proc);
+        return REX_ERR_IO;
+    }
+    proc->writer_started = REX_TRUE;
+    if (!start_thread(&proc->waiter_tid, waiter_main, proc)) {
+        rex_error_set(err, REX_ERR_IO, "cannot start the wait thread");
+        rex_proc_release(proc);
+        return REX_ERR_IO;
+    }
+    proc->waiter_started = REX_TRUE;
+    post_proc_event(proc, REX_EVENT_SPAWNED, NULL, 0U, 0, 0, REX_OK);
+    return REX_OK;
 }
 
 rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err)
 {
-    REX_UNUSED(proc);
-    REX_UNUSED(data);
-    REX_UNUSED(len);
-    rex_error_set(err, REX_ERR_UNSUPPORTED, "OS/2 stdin lands in M5");
-    return REX_ERR_UNSUPPORTED;
+    rex_result result;
+    APIRET rc;
+
+    if (proc == NULL || (data == NULL && len != 0U)) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid stdin submit");
+        return REX_ERR_INVALID;
+    }
+    rc = DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT);
+    if (rc != NO_ERROR) {
+        rex_error_set(err, REX_ERR_IO, "cannot lock the process mutex");
+        return REX_ERR_IO;
+    }
+    if (proc->stdin_closed) {
+        DosReleaseMutexSem(proc->mutex);
+        rex_error_set(err, REX_ERR_CLOSED, "stdin is closed");
+        return REX_ERR_CLOSED;
+    }
+    result = rex_buf_append(&proc->stdin_queue, data, len, err);
+    DosReleaseMutexSem(proc->mutex);
+    if (result == REX_OK)
+        DosPostEventSem(proc->stdin_event);
+    return result;
 }
 
 void rex_stdin_close(rex_proc *proc)
 {
-    REX_UNUSED(proc);
+    if (proc == NULL)
+        return;
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        proc->stdin_closed = REX_TRUE;
+        DosReleaseMutexSem(proc->mutex);
+    }
+    DosPostEventSem(proc->stdin_event);
+}
+
+static void proc_stop(rex_proc *proc)
+{
+    PID pid = 0U;
+    APIRET rc;
+
+    if (proc == NULL)
+        return;
+    rc = DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT);
+    if (rc == NO_ERROR) {
+        proc->stopping = REX_TRUE;
+        proc->stdin_closed = REX_TRUE;
+        pid = proc->pid;
+        DosReleaseMutexSem(proc->mutex);
+    } else {
+        pid = proc->pid;
+    }
+    DosPostEventSem(proc->stdin_event);
+    if (pid != 0U)
+        (void)DosKillProcess(DKP_PROCESSTREE, pid);
 }
 
 void rex_proc_kill(rex_proc *proc)
 {
-    REX_UNUSED(proc);
+    proc_stop(proc);
 }
 
 void rex_proc_release(rex_proc *proc)
 {
-    REX_UNUSED(proc);
+    TID tid;
+
+    if (proc == NULL)
+        return;
+    proc_stop(proc);
+    if (proc->reader_started) {
+        tid = (TID)proc->reader_tid;
+        (void)DosWaitThread(&tid, DCWW_WAIT);
+    }
+    if (proc->writer_started) {
+        tid = (TID)proc->writer_tid;
+        (void)DosWaitThread(&tid, DCWW_WAIT);
+    }
+    if (proc->waiter_started) {
+        tid = (TID)proc->waiter_tid;
+        (void)DosWaitThread(&tid, DCWW_WAIT);
+    }
+    close_handle(&proc->stdin_write);
+    close_handle(&proc->output_read);
+    rex_buf_free(&proc->stdin_queue);
+    if (proc->handles_valid) {
+        DosCloseEventSem(proc->stdin_event);
+        DosCloseMutexSem(proc->mutex);
+    }
+    free(proc);
 }
 
 int rex_port_poll_event(rex_port *port, rex_event *event)

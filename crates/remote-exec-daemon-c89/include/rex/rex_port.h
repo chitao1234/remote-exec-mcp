@@ -55,6 +55,9 @@ rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error
 /* Wake rex_port_wait_event() without queuing an event. */
 void rex_port_wake(rex_port *port);
 
+/* Internal same-binary mode used by the OS/2 A1 spawn helper. */
+int rex_spawn_helper(int argc, char **argv);
+
 rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err);
 rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err);
 void rex_stdin_close(rex_proc *proc);

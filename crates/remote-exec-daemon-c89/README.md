@@ -10,12 +10,13 @@ Implemented today:
 - Sans-I/O yamux state machine.
 - Reverse-mode registration, Hello/Welcome, and Activate/Activated.
 - Exec start, output streaming, exit status, stdin writes, stop, and release
-  over the reverse connection (POSIX backend).
+  over the reverse connection (POSIX and OS/2 backends).
 - POSIX, fake, and OS/2 port implementations.
 
 The POSIX backend forks a shell per exec with dedicated reader, writer, and
-waiter threads. The OS/2 backend still returns `unsupported` for spawn and
-stdin; the self-test exercises initialization, the wire codecs, and yamux.
+waiter threads. The OS/2 backend starts the same binary in a private
+`--spawn-helper` mode; the helper owns anonymous pipes, starts the shell, and
+forwards its exit status. This avoids changing the daemon's standard handles.
 
 ## Layout
 
@@ -95,8 +96,6 @@ remote-exec-daemon-c89.exe --self-test config\daemon-c89.example.ini
 
 ## Current limitations
 
-- Exec is implemented only on the POSIX backend. OS/2 spawn and stdin return
-  `unsupported` until the A1 helper lands.
 - No TLS, replay/transcript, file/patch/image/transfer/forwarding, PTY, or
   text-encoding detection. Exec output is sent as text, so non-UTF-8 output is
   not supported.
