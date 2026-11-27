@@ -13,10 +13,10 @@ use tokio::sync::mpsc;
 
 use super::output_pump::{ReplaySnapshot, SessionAttachment, SessionOutput};
 
-// Replay owns the backlog. Reserve this one prefetch slot before reading so a
-// blocked consumer never also leaves a producer holding another payload.
-const TAIL_QUEUE: usize = 1;
-const TAIL_CHUNK_BYTES: usize = 256 * 1024;
+// Reserve a prefetch slot before reading so a full queue cannot also leave the
+// producer holding another payload.
+const TAIL_QUEUE: usize = 64;
+const TAIL_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {

@@ -1868,9 +1868,7 @@ async fn relay_stream(
                 }
                 _ = abandon.cancelled(), if !draining => { draining = true; continue; },
                 event = stream.recv(), if !draining && barrier.is_none()
-                    && pending.len() < crate::transcript_sink::SINK_QUEUE
-                    && pending.iter().map(|saved| saved.text.len()).sum::<usize>()
-                        < crate::transcript_sink::SINK_WINDOW_BYTES => event,
+                    && pending.len() < crate::transcript_sink::SINK_QUEUE => event,
             }
         };
         let Some(event) = event else {

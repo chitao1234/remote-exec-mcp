@@ -31,7 +31,7 @@ type CaptureReader = super::reader::OutputReader;
 #[cfg(not(any(unix, windows)))]
 type CaptureReader = Box<dyn Read + Send>;
 
-const PIPE_OUTPUT_READ_BUFFER_SIZE: usize = 32 * 1024;
+const PIPE_OUTPUT_READ_BUFFER_SIZE: usize = 8 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpawnCommand {

@@ -947,9 +947,7 @@ impl DaemonLink {
         }
         let first = decode_exec_event(kind, body, minor)?;
         let (mut reader, mut writer) = stream.into_split();
-        // The archive owner supplies the pipeline window; this channel only
-        // hands off the next event without building another replay backlog.
-        let (events, event_rx) = mpsc::channel(1);
+        let (events, event_rx) = mpsc::channel(64);
         let (progress, mut updates) = tokio::sync::watch::channel(0u64);
         let task = tokio::spawn(async move {
             use crate::exec_stream::ExecEvent;

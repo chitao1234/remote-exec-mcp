@@ -35,7 +35,7 @@ pub(crate) use writer::SessionWriter;
 pub(crate) type CaptureResult = Result<String, Box<DomainError>>;
 pub(super) type ExitResult = Result<SessionExit, DomainError>;
 
-pub(crate) const CAPTURE_QUEUE_CHUNKS: usize = 16;
+pub(crate) const CAPTURE_QUEUE_CHUNKS: usize = 64;
 pub(super) const READ_CHUNK_BYTES: usize = 256 * 1024;
 const CAPTURE_BATCH_BYTES: usize = 256 * 1024;
 

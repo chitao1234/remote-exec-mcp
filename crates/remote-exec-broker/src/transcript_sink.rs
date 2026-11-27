@@ -19,8 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::target::TargetBackend;
 
-pub(crate) const SINK_QUEUE: usize = 8;
-pub(crate) const SINK_WINDOW_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const SINK_QUEUE: usize = 32;
 
 type SinkReadResult = anyhow::Result<(TranscriptReadResult, Vec<u8>)>;
 type SinkReadReply = oneshot::Sender<SinkReadResult>;
