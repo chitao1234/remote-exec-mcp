@@ -110,6 +110,18 @@ void rex_port_wake(rex_port *port)
     REX_UNUSED(port);
 }
 
+int rex_port_stop_requested(const rex_port *port)
+{
+    REX_UNUSED(port);
+    return 0;
+}
+
+void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused)
+{
+    REX_UNUSED(proc);
+    REX_UNUSED(paused);
+}
+
 int rex_spawn_helper(int argc, char **argv)
 {
     REX_UNUSED(argc);

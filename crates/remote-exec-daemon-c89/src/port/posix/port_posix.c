@@ -18,6 +18,14 @@
 
 extern char **environ;
 
+static volatile sig_atomic_t rex_stop_flag;
+
+static void stop_handler(int signal_number)
+{
+    (void)signal_number;
+    rex_stop_flag = 1;
+}
+
 struct rex_port {
     rex_log_level level;
     rex_block_pool *blocks;
@@ -113,6 +121,9 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
     }
     port->wake_valid = REX_TRUE;
     port->level = REX_LOG_INFO;
+    rex_stop_flag = 0;
+    (void)signal(SIGTERM, stop_handler);
+    (void)signal(SIGINT, stop_handler);
     *out = port;
     return REX_OK;
 }
@@ -181,6 +192,12 @@ void rex_port_wake(rex_port *port)
     wake_byte(port);
 }
 
+int rex_port_stop_requested(const rex_port *port)
+{
+    REX_UNUSED(port);
+    return rex_stop_flag != 0;
+}
+
 struct rex_proc {
     rex_port *port;
     rex_u64 token;
@@ -198,10 +215,31 @@ struct rex_proc {
     rex_buf stdin_queue;
     rex_bool stdin_closed;
     rex_bool stopping;
+    rex_bool output_paused;
     rex_bool exit_reported;
     int exit_code;
     int exit_signal;
 };
+
+static rex_bool proc_output_paused(rex_proc *proc)
+{
+    rex_bool paused;
+
+    pthread_mutex_lock(&proc->mutex);
+    paused = proc->output_paused;
+    pthread_mutex_unlock(&proc->mutex);
+    return paused;
+}
+
+void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused)
+{
+    if (proc == NULL)
+        return;
+    pthread_mutex_lock(&proc->mutex);
+    proc->output_paused = paused;
+    pthread_mutex_unlock(&proc->mutex);
+}
+
 
 static void post_proc_event(
     rex_proc *proc,
@@ -281,6 +319,13 @@ static void *reader_main(void *argument)
         int ready;
 
         while (block == NULL && !proc_is_stopping(proc)) {
+            struct timespec delay;
+            if (proc_output_paused(proc)) {
+                delay.tv_sec = 0;
+                delay.tv_nsec = 1000000L;
+                nanosleep(&delay, NULL);
+                continue;
+            }
             block = rex_block_acquire(proc->port->blocks);
             if (block == NULL) {
                 pfd.fd = proc->output_fd;
@@ -291,6 +336,16 @@ static void *reader_main(void *argument)
         }
         if (block == NULL)
             break;
+        if (proc_output_paused(proc)) {
+            rex_block_release(proc->port->blocks, block);
+            {
+                struct timespec delay;
+                delay.tv_sec = 0;
+                delay.tv_nsec = 1000000L;
+                nanosleep(&delay, NULL);
+            }
+            continue;
+        }
         pfd.fd = proc->output_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
@@ -501,11 +556,32 @@ static void close_fd(int *fd)
     }
 }
 
-static int read_exec_error(int fd, int *child_error)
+static int read_exec_error(
+    int fd,
+    int *child_error,
+    rex_u32 timeout_ms,
+    rex_bool *timed_out
+)
 {
     char *bytes = (char *)child_error;
     size_t offset = 0U;
+    struct pollfd pfd;
 
+    *timed_out = REX_FALSE;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    for (;;) {
+        int ready = poll(&pfd, 1, (timeout_ms == 0U) ? 5000 : (int)timeout_ms);
+        if (ready > 0)
+            break;
+        if (ready == 0) {
+            *timed_out = REX_TRUE;
+            return 0;
+        }
+        if (errno != EINTR)
+            return -1;
+    }
     while (offset < sizeof(*child_error)) {
         ssize_t count = read(fd, bytes + offset, sizeof(*child_error) - offset);
         if (count > 0) {
@@ -514,9 +590,11 @@ static int read_exec_error(int fd, int *child_error)
         }
         if (count < 0 && errno == EINTR)
             continue;
+        if (count < 0)
+            return -1;
         break;
     }
-    return offset == sizeof(*child_error);
+    return (offset == sizeof(*child_error)) ? 1 : 0;
 }
 
 rex_result rex_spawn(
@@ -619,15 +697,34 @@ rex_result rex_spawn(
     close_fd(&stdin_pipe[0]);
     close_fd(&output_pipe[1]);
     close_fd(&error_pipe[1]);
-    if (read_exec_error(error_pipe[0], &child_error)) {
-        int status = 0;
-        close_fd(&error_pipe[0]);
-        close_fd(&stdin_pipe[1]);
-        close_fd(&output_pipe[0]);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    {
+        rex_bool timed_out = REX_FALSE;
+        int has_error = read_exec_error(
+            error_pipe[0],
+            &child_error,
+            req->spawn_timeout_ms,
+            &timed_out
+        );
+        if (has_error != 0 || timed_out) {
+            int status = 0;
+            close_fd(&error_pipe[0]);
+            close_fd(&stdin_pipe[1]);
+            close_fd(&output_pipe[0]);
+            (void)kill(-pid, SIGKILL);
+            (void)kill(pid, SIGKILL);
+            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            if (has_error < 0) {
+                rex_error_set(err, REX_ERR_IO, "exec status read failed");
+                return REX_ERR_IO;
+            }
+            if (timed_out) {
+                rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
+                return REX_ERR_TIMEOUT;
+            }
+            rex_error_set(err, REX_ERR_INVALID, strerror(child_error));
+            return REX_ERR_INVALID;
         }
-        rex_error_set(err, REX_ERR_INVALID, strerror(child_error));
-        return REX_ERR_INVALID;
     }
     close_fd(&error_pipe[0]);
     proc = (rex_proc *)calloc(1U, sizeof(*proc));

@@ -119,6 +119,60 @@ rex_result rex_net_connect(
     return REX_OK;
 }
 
+rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
+{
+    int flags;
+
+    if (net == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net socket");
+        return REX_ERR_INVALID;
+    }
+    flags = fcntl(net->fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(net->fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
+        return REX_ERR_IO;
+    }
+    return REX_OK;
+}
+
+rex_result rex_net_send_partial(
+    rex_net *net,
+    const void *data,
+    rex_size len,
+    rex_size *sent,
+    rex_error *err
+)
+{
+    ssize_t written;
+
+    if (sent != NULL)
+        *sent = 0U;
+    if (net == NULL || sent == NULL || (data == NULL && len != 0U)) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net send");
+        return REX_ERR_INVALID;
+    }
+    if (len == 0U)
+        return REX_OK;
+    for (;;) {
+        written = send(net->fd, data, len, 0);
+        if (written < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    if (written < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return REX_ERR_AGAIN;
+        rex_error_set(err, REX_ERR_IO, "socket send failed");
+        return REX_ERR_IO;
+    }
+    if (written == 0) {
+        rex_error_set(err, REX_ERR_CLOSED, "socket send closed");
+        return REX_ERR_CLOSED;
+    }
+    *sent = (rex_size)written;
+    return REX_OK;
+}
+
 rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err)
 {
     const rex_u8 *bytes = (const rex_u8 *)data;
@@ -175,6 +229,8 @@ rex_result rex_net_recv(
     if (count < 0) {
         if (errno == EINTR)
             return rex_net_recv(net, data, capacity, got, timeout_ms, err);
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return REX_ERR_TIMEOUT;
         rex_error_set(err, REX_ERR_IO, "socket recv failed");
         return REX_ERR_IO;
     }

@@ -1,5 +1,6 @@
 #include <io.h>
 #include <process.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,6 +29,34 @@ typedef struct {
 enum {
     REX_HELPER_LOGIN = 1U
 };
+
+typedef struct {
+    PID pid;
+    HEV done;
+    ULONG timeout_ms;
+    volatile int finished;
+    volatile int timed_out;
+} spawn_watch;
+
+static void spawn_watchdog(void *argument)
+{
+    spawn_watch *watch = (spawn_watch *)argument;
+    APIRET rc = DosWaitEventSem(watch->done, watch->timeout_ms);
+
+    if (rc == ERROR_TIMEOUT && !watch->finished) {
+        watch->timed_out = 1;
+        (void)DosKillProcess(DKP_PROCESSTREE, watch->pid);
+    }
+    _endthread();
+}
+
+static volatile sig_atomic_t rex_stop_flag;
+
+static void stop_handler(int signal_number)
+{
+    (void)signal_number;
+    rex_stop_flag = 1;
+}
 
 struct rex_port {
     rex_log_level level;
@@ -61,6 +90,7 @@ struct rex_proc {
     rex_buf stdin_queue;
     rex_bool stdin_closed;
     rex_bool stopping;
+    rex_bool output_paused;
     int exit_code;
     int exit_signal;
 };
@@ -505,6 +535,42 @@ static rex_bool own_module_path(char *path, rex_size capacity, rex_error *err)
     return REX_TRUE;
 }
 
+static int start_spawn_watch(spawn_watch *watch, PID pid, HEV *done, int *tid, ULONG timeout_ms)
+{
+    APIRET rc;
+
+    if (timeout_ms == 0U)
+        return 0;
+    rc = DosCreateEventSem(NULL, done, 0UL, FALSE);
+    if (rc != NO_ERROR)
+        return 0;
+    watch->pid = pid;
+    watch->done = *done;
+    watch->timeout_ms = timeout_ms;
+    watch->finished = 0;
+    watch->timed_out = 0;
+    *tid = _beginthread(spawn_watchdog, NULL, REX_OS2_THREAD_STACK, watch);
+    if (*tid == -1) {
+        DosCloseEventSem(*done);
+        *done = 0;
+        return 0;
+    }
+    return 1;
+}
+
+static void stop_spawn_watch(spawn_watch *watch, HEV done, int tid, int started)
+{
+    TID thread;
+
+    if (!started)
+        return;
+    watch->finished = 1;
+    DosPostEventSem(done);
+    thread = (TID)tid;
+    (void)DosWaitThread(&thread, DCWW_WAIT);
+    DosCloseEventSem(done);
+}
+
 static rex_result spawn_helper(
     rex_port *port,
     const rex_spawn_req *req,
@@ -537,6 +603,10 @@ static rex_result spawn_helper(
     ULONG got = 0U;
     ULONG status_len = 0U;
     rex_bool locked = REX_FALSE;
+    spawn_watch watch;
+    HEV watch_done = 0U;
+    int watch_tid = -1;
+    int watch_started = 0;
     rex_result result = REX_ERR_IO;
 
     shell = (req->shell != NULL && req->shell[0] != '\0') ? req->shell : getenv("COMSPEC");
@@ -551,6 +621,7 @@ static rex_result spawn_helper(
         return REX_ERR_IO;
     }
     locked = REX_TRUE;
+    memset(&watch, 0, sizeof(watch));
     if (!own_module_path(module, sizeof(module), err))
         goto done;
     if (DosCreatePipe(&request_read, &request_write, REX_OS2_PIPE_BYTES) != NO_ERROR
@@ -611,6 +682,13 @@ static rex_result spawn_helper(
     close_handle(&status_write);
     DosReleaseMutexSem(port->spawn_mutex);
     locked = REX_FALSE;
+    watch_started = start_spawn_watch(
+        &watch,
+        *pid_out,
+        &watch_done,
+        &watch_tid,
+        req->spawn_timeout_ms
+    );
 
     memset(&request, 0, sizeof(request));
     request.workdir_len = (ULONG)strlen(workdir);
@@ -631,7 +709,12 @@ static rex_result spawn_helper(
     close_handle(&request_write);
 
     if (DosRead(status_read, status, 1U, &got) != NO_ERROR || got == 0U) {
-        rex_error_set(err, REX_ERR_INVALID, "spawn helper exited before starting the shell");
+        if (watch.timed_out) {
+            rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
+            result = REX_ERR_TIMEOUT;
+        } else {
+            rex_error_set(err, REX_ERR_INVALID, "spawn helper exited before starting the shell");
+        }
         (void)DosKillProcess(DKP_PROCESSTREE, *pid_out);
         reap_pid(*pid_out);
         goto done;
@@ -665,6 +748,12 @@ static rex_result spawn_helper(
         goto done;
     }
     close_handle(&status_read);
+    if (watch.timed_out) {
+        rex_error_set(err, REX_ERR_TIMEOUT, "shell start timed out");
+        (void)DosKillProcess(DKP_PROCESSTREE, *pid_out);
+        reap_pid(*pid_out);
+        goto done;
+    }
     *stdin_write_out = stdin_write;
     *output_read_out = output_read;
     stdin_write = REX_OS2_NO_HANDLE;
@@ -672,6 +761,7 @@ static rex_result spawn_helper(
     result = REX_OK;
 
 done:
+    stop_spawn_watch(&watch, watch_done, watch_tid, watch_started);
     close_handle(&request_read);
     close_handle(&request_write);
     close_handle(&stdin_read);
@@ -745,6 +835,9 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
     }
     port->handles_valid = REX_TRUE;
     port->level = REX_LOG_INFO;
+    rex_stop_flag = 0;
+    (void)signal(SIGTERM, stop_handler);
+    (void)signal(SIGINT, stop_handler);
     *out = port;
     return REX_OK;
 }
@@ -821,6 +914,33 @@ void rex_port_wake(rex_port *port)
         DosPostEventSem(port->wake);
 }
 
+int rex_port_stop_requested(const rex_port *port)
+{
+    REX_UNUSED(port);
+    return rex_stop_flag != 0;
+}
+
+static rex_bool proc_output_paused(rex_proc *proc)
+{
+    rex_bool paused = REX_FALSE;
+
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        paused = proc->output_paused;
+        DosReleaseMutexSem(proc->mutex);
+    }
+    return paused;
+}
+
+void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused)
+{
+    if (proc == NULL)
+        return;
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        proc->output_paused = paused;
+        DosReleaseMutexSem(proc->mutex);
+    }
+}
+
 static void reader_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
@@ -831,12 +951,21 @@ static void reader_main(void *argument)
         APIRET rc;
 
         while (block == NULL && !proc_stopping(proc)) {
+            if (proc_output_paused(proc)) {
+                DosSleep(1);
+                continue;
+            }
             block = rex_block_acquire(proc->port->blocks);
             if (block == NULL)
                 DosSleep(1);
         }
         if (block == NULL)
             break;
+        if (proc_output_paused(proc)) {
+            rex_block_release(proc->port->blocks, block);
+            DosSleep(1);
+            continue;
+        }
         rc = DosRead(proc->output_read, block->data, (ULONG)block->cap, &got);
         if (rc == NO_ERROR && got != 0U) {
             block->len = (rex_size)got;

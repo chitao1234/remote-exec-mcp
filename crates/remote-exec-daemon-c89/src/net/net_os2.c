@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <nerrno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +11,7 @@
 #include <sys/time.h>
 #include <sys/socket.h>
 #include <sys/select.h>
+#include <sys/ioctl.h>
 #include <tcpustd.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -104,6 +106,61 @@ rex_result rex_net_connect(
     return REX_OK;
 }
 
+rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
+{
+    int enabled = 1;
+
+    if (net == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net socket");
+        return REX_ERR_INVALID;
+    }
+    if (ioctl(net->fd, FIONBIO, &enabled) < 0) {
+        rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
+        return REX_ERR_IO;
+    }
+    return REX_OK;
+}
+
+rex_result rex_net_send_partial(
+    rex_net *net,
+    const void *data,
+    rex_size len,
+    rex_size *sent,
+    rex_error *err
+)
+{
+    int written;
+
+    if (sent != NULL)
+        *sent = 0U;
+    if (net == NULL || sent == NULL || (data == NULL && len != 0U)) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net send");
+        return REX_ERR_INVALID;
+    }
+    if (len == 0U)
+        return REX_OK;
+    if (len > 0x7FFFFFFFU)
+        len = 0x7FFFFFFFU;
+    for (;;) {
+        written = send(net->fd, (const char *)data, (int)len, 0);
+        if (written < 0 && errno == EINTR)
+            continue;
+        break;
+    }
+    if (written < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return REX_ERR_AGAIN;
+        rex_error_set(err, REX_ERR_IO, "socket send failed");
+        return REX_ERR_IO;
+    }
+    if (written == 0) {
+        rex_error_set(err, REX_ERR_CLOSED, "socket send closed");
+        return REX_ERR_CLOSED;
+    }
+    *sent = (rex_size)written;
+    return REX_OK;
+}
+
 rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err)
 {
     const rex_u8 *bytes = (const rex_u8 *)data;
@@ -160,6 +217,8 @@ rex_result rex_net_recv(
     if (count < 0) {
         if (errno == EINTR)
             return rex_net_recv(net, data, capacity, got, timeout_ms, err);
+        if (errno == EAGAIN || errno == EWOULDBLOCK)
+            return REX_ERR_TIMEOUT;
         rex_error_set(err, REX_ERR_IO, "socket recv failed");
         return REX_ERR_IO;
     }

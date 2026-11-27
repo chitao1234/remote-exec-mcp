@@ -33,6 +33,17 @@ enum {
 
 #define REVERSE_MAX_STREAMS 32
 #define REVERSE_OUTPUT_WINDOW_MARGIN 64U
+#define REVERSE_TX_LIMIT (4U * 1024U * 1024U)
+#define REVERSE_INPUT_BUDGET 65536U
+#define REVERSE_EVENT_BUDGET 256U
+#define REVERSE_WAIT_ACTIVE 5U
+#define REVERSE_WAIT_BUSY 1U
+#define REVERSE_WAIT_IDLE 10U
+#define REVERSE_PORT_BUDGET 64U
+#define REVERSE_OUTPUT_HIGH (512U * 1024U)
+#define REVERSE_OUTPUT_LOW (128U * 1024U)
+#define REVERSE_OUTPUT_QUANTUM (64U * 1024U)
+#define REVERSE_HANDSHAKE_TIMEOUT_MS 10000U
 
 typedef struct exec_session exec_session;
 
@@ -45,6 +56,7 @@ typedef struct {
     char interrupt_data[8];
     rex_size interrupt_len;
     int input_rejected;
+    rex_u64 deadline_ms;
     exec_session *session;
 } exec_stream;
 
@@ -67,6 +79,8 @@ struct exec_session {
     int abandoned;
     int exit_code;
     int exit_signal;
+    rex_u64 queued_bytes;
+    int output_paused;
     rex_block *pending_head;
     rex_block *pending_tail;
 };
@@ -83,8 +97,12 @@ typedef struct {
     char connection[17];
     char hostname[64];
     rex_wire_InstanceId instance_id;
+    rex_buf tx;
+    rex_size tx_offset;
+    rex_u64 handshake_deadline_ms;
     exec_stream streams[REVERSE_MAX_STREAMS];
     exec_session *sessions;
+    exec_session *flush_cursor;
 } reverse_state;
 
 static rex_view view_of(const void *data, rex_size len)
@@ -209,6 +227,7 @@ static void clear_stream(exec_stream *stream)
     stream->received = 0U;
     stream->interrupt_len = 0U;
     stream->input_rejected = 0;
+    stream->deadline_ms = 0U;
     stream->session = NULL;
 }
 
@@ -255,6 +274,7 @@ static void release_pending_blocks(reverse_state *state, exec_session *session)
     }
     session->pending_head = NULL;
     session->pending_tail = NULL;
+    session->queued_bytes = 0U;
 }
 
 static void remove_session(reverse_state *state, exec_session *session)
@@ -276,10 +296,41 @@ static void remove_session(reverse_state *state, exec_session *session)
             clear_stream(stream);
         }
     }
+    if (state->flush_cursor == session)
+        state->flush_cursor = session->next;
     release_pending_blocks(state, session);
     if (session->proc != NULL)
         rex_proc_release(session->proc);
     free(session);
+}
+
+static void abandon_session(reverse_state *state, exec_session *session)
+{
+    if (session == NULL)
+        return;
+    if (session->proc != NULL) {
+        rex_proc_kill(session->proc);
+        rex_proc_release(session->proc);
+        session->proc = NULL;
+    }
+    session->abandoned = 1;
+    session->discarded = 1;
+    session->terminal_sent = 1;
+    session->output_paused = 0;
+    release_pending_blocks(state, session);
+}
+
+static void update_backpressure(exec_session *session)
+{
+    if (session->proc == NULL || session->abandoned || session->discarded)
+        return;
+    if (!session->output_paused && session->queued_bytes >= REVERSE_OUTPUT_HIGH) {
+        session->output_paused = 1;
+        rex_proc_set_output_paused(session->proc, REX_TRUE);
+    } else if (session->output_paused && session->queued_bytes <= REVERSE_OUTPUT_LOW) {
+        session->output_paused = 0;
+        rex_proc_set_output_paused(session->proc, REX_FALSE);
+    }
 }
 
 static rex_bool evict_abandoned(reverse_state *state)
@@ -852,21 +903,24 @@ static rex_result handle_exec_open(
     spawn.shell = request->has_shell ? request->shell.data : NULL;
     spawn.login = request->has_login && request->login;
     spawn.workdir = request->has_workdir ? request->workdir.data : NULL;
+    spawn.spawn_timeout_ms = core->config.request_timeout_ms;
     result = rex_spawn(core->port, &spawn, session->token, &proc, err);
     rex_arena_reset(&state->arena);
     if (result != REX_OK) {
         int invalid = (result == REX_ERR_INVALID);
+        int timed_out = (result == REX_ERR_TIMEOUT);
         remove_session(state, session);
         return finish_stream_error(
             state,
             stream,
-            invalid ? "invalid_input" : "internal",
-            invalid ? "bad_request" : "internal_error",
+            invalid ? "invalid_input" : (timed_out ? "timeout" : "internal"),
+            invalid ? "bad_request" : (timed_out ? "request_timeout" : "internal_error"),
             err->message,
             err
         );
     }
     session->proc = proc;
+    stream->deadline_ms = rex_port_now_ms(core->port) + core->config.request_timeout_ms;
     stream->role = REVERSE_STREAM_EXEC;
     stream->session = session;
     result = send_exec_opened(state, session, err);
@@ -1018,6 +1072,8 @@ static rex_result handle_exec_write_start(
     }
     stream->role = REVERSE_STREAM_INPUT;
     stream->session = session;
+    stream->deadline_ms = rex_port_now_ms(state->core->port)
+        + state->core->config.request_timeout_ms;
     stream->content_bytes = start.content_bytes;
     stream->received = 0U;
     stream->interrupt_len = 0U;
@@ -1158,6 +1214,7 @@ static rex_result process_stream_input(
                 }
             } else if (stream->role == REVERSE_STREAM_EXEC) {
                 if (kind == REX_MSG_EXEC_TAKEOVER) {
+                    stream->deadline_ms = 0U;
                     if (stream->session != NULL)
                         stream->session->takeover = 1;
                 } else if (kind != REX_MSG_EXEC_PROGRESS) {
@@ -1304,10 +1361,17 @@ static rex_result send_terminal(reverse_state *state, exec_session *session, rex
     return result;
 }
 
-static rex_result send_session_output(reverse_state *state, exec_session *session, rex_error *err)
+static rex_result send_session_output(
+    reverse_state *state,
+    exec_session *session,
+    rex_bool *made_progress,
+    rex_error *err
+)
 {
     rex_result result = REX_OK;
+    rex_size budget = REVERSE_OUTPUT_QUANTUM;
 
+    *made_progress = REX_FALSE;
     if (session->terminal_sent)
         return REX_OK;
     if (session->discarded) {
@@ -1321,6 +1385,7 @@ static rex_result send_session_output(reverse_state *state, exec_session *sessio
         if (result != REX_OK)
             return result;
         session->opened = 1;
+        *made_progress = REX_TRUE;
     }
     if (!session->takeover)
         return REX_OK;
@@ -1341,8 +1406,9 @@ static rex_result send_session_output(reverse_state *state, exec_session *sessio
         if (result != REX_OK)
             return result;
         session->replay_sent = 1;
+        *made_progress = REX_TRUE;
     }
-    while (session->pending_head != NULL) {
+    while (session->pending_head != NULL && budget != 0U) {
         rex_block *block = session->pending_head;
         rex_size remaining;
         rex_size chunk;
@@ -1351,10 +1417,7 @@ static rex_result send_session_output(reverse_state *state, exec_session *sessio
         rex_buf body;
 
         if (!rex_yamux_has_stream(state->mux, session->stream_id)) {
-            release_pending_blocks(state, session);
-            session->output_eof = 1;
-            session->exited = 1;
-            session->terminal_sent = 1;
+            abandon_session(state, session);
             break;
         }
         window = rex_yamux_send_window(state->mux, session->stream_id);
@@ -1364,6 +1427,8 @@ static rex_result send_session_output(reverse_state *state, exec_session *sessio
         chunk = window - REVERSE_OUTPUT_WINDOW_MARGIN;
         if (chunk > remaining)
             chunk = remaining;
+        if (chunk > budget)
+            chunk = budget;
         if (chunk == 0U)
             break;
         memset(&text, 0, sizeof(text));
@@ -1389,6 +1454,13 @@ static rex_result send_session_output(reverse_state *state, exec_session *sessio
             return result;
         session->offset += chunk;
         block->len -= chunk;
+        budget -= chunk;
+        if (session->queued_bytes >= (rex_u64)chunk)
+            session->queued_bytes -= (rex_u64)chunk;
+        else
+            session->queued_bytes = 0U;
+        update_backpressure(session);
+        *made_progress = REX_TRUE;
         if (block->len == 0U) {
             session->pending_head = block->next;
             if (session->pending_head == NULL)
@@ -1398,21 +1470,41 @@ static rex_result send_session_output(reverse_state *state, exec_session *sessio
             memmove(block->data, block->data + chunk, block->len);
         }
     }
-    if (session->pending_head == NULL)
-        return send_terminal(state, session, err);
+    if (session->pending_head == NULL && !session->terminal_sent) {
+        result = send_terminal(state, session, err);
+        if (result != REX_OK)
+            return result;
+        if (session->terminal_sent)
+            *made_progress = REX_TRUE;
+    }
     return result;
 }
 
-static rex_result flush_sessions(reverse_state *state, rex_error *err)
+static rex_result flush_sessions(
+    reverse_state *state,
+    rex_bool *made_progress,
+    rex_error *err
+)
 {
+    exec_session *start;
     exec_session *session;
     rex_result result;
 
-    for (session = state->sessions; session != NULL; session = session->next) {
-        result = send_session_output(state, session, err);
+    *made_progress = REX_FALSE;
+    start = (state->flush_cursor != NULL) ? state->flush_cursor : state->sessions;
+    if (start == NULL)
+        return REX_OK;
+    session = start;
+    do {
+        rex_bool one = REX_FALSE;
+        result = send_session_output(state, session, &one, err);
         if (result != REX_OK)
             return result;
-    }
+        if (one)
+            *made_progress = REX_TRUE;
+        session = (session->next != NULL) ? session->next : state->sessions;
+    } while (session != NULL && session != start);
+    state->flush_cursor = (start->next != NULL) ? start->next : state->sessions;
     return REX_OK;
 }
 
@@ -1446,6 +1538,8 @@ static rex_result handle_port_event(
         else
             session->pending_head = event->block;
         session->pending_tail = event->block;
+        session->queued_bytes += (rex_u64)event->block->len;
+        update_backpressure(session);
         break;
     case REX_EVENT_OUTPUT_EOF:
         session->output_eof = 1;
@@ -1469,11 +1563,62 @@ static rex_result handle_port_event(
 static rex_result process_port_events(rex_core *core, reverse_state *state, rex_error *err)
 {
     rex_event event;
+    unsigned count = 0U;
 
     memset(&event, 0, sizeof(event));
-    while (rex_port_poll_event(core->port, &event)) {
+    while (count < REVERSE_PORT_BUDGET && rex_port_poll_event(core->port, &event)) {
         rex_result result = handle_port_event(core, state, &event, err);
         memset(&event, 0, sizeof(event));
+        ++count;
+        if (result != REX_OK)
+            return result;
+    }
+    return REX_OK;
+}
+
+static rex_result expire_timers(
+    reverse_state *state,
+    rex_u64 now,
+    rex_error *err
+)
+{
+    unsigned index;
+
+    if (state->state != REVERSE_DONE && state->handshake_deadline_ms != 0U
+        && now >= state->handshake_deadline_ms) {
+        rex_error_set(err, REX_ERR_TIMEOUT, "reverse handshake timed out");
+        return REX_ERR_TIMEOUT;
+    }
+    for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
+        exec_stream *stream = &state->streams[index];
+        rex_result result;
+
+        if (stream->id == 0U || stream->deadline_ms == 0U || now < stream->deadline_ms)
+            continue;
+        if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL
+            && !stream->session->takeover) {
+            abandon_session(state, stream->session);
+            result = finish_stream_error(
+                state,
+                stream,
+                "timeout",
+                "request_timeout",
+                "exec takeover timed out",
+                err
+            );
+        } else if (stream->role == REVERSE_STREAM_INPUT) {
+            result = finish_stream_error(
+                state,
+                stream,
+                "timeout",
+                "request_timeout",
+                "exec input timed out",
+                err
+            );
+        } else {
+            stream->deadline_ms = 0U;
+            result = REX_OK;
+        }
         if (result != REX_OK)
             return result;
     }
@@ -1544,17 +1689,8 @@ static rex_result handle_stream_event(
         stream = find_stream(state, event->stream_id);
         if (stream != NULL) {
             if (event->type == REX_YAMUX_EV_STREAM_RESET) {
-                if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL) {
-                    if (stream->session->proc != NULL) {
-                        rex_proc_kill(stream->session->proc);
-                        rex_proc_release(stream->session->proc);
-                        stream->session->proc = NULL;
-                    }
-                    stream->session->abandoned = 1;
-                    stream->session->discarded = 1;
-                    stream->session->terminal_sent = 1;
-                    release_pending_blocks(state, stream->session);
-                }
+                if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL)
+                    abandon_session(state, stream->session);
                 clear_stream(stream);
                 return REX_OK;
             }
@@ -1573,24 +1709,155 @@ static rex_result handle_stream_event(
     return REX_OK;
 }
 
-static rex_result flush_frames(reverse_state *state, rex_error *err)
+static rex_result process_yamux_events(
+    rex_core *core,
+    reverse_state *state,
+    unsigned *processed,
+    rex_error *err
+)
+{
+    rex_yamux_event event;
+    unsigned count = 0U;
+
+    while (count < REVERSE_EVENT_BUDGET && rex_yamux_next_event(state->mux, &event)) {
+        rex_result result = handle_stream_event(core, state, &event, err);
+        rex_yamux_event_release(&event);
+        if (result != REX_OK) {
+            *processed = count;
+            return result;
+        }
+        ++count;
+    }
+    *processed = count;
+    return REX_OK;
+}
+
+static rex_result flush_tx(reverse_state *state, rex_error *err)
+{
+    while (state->tx_offset < state->tx.len) {
+        rex_size sent = 0U;
+        rex_result result = rex_net_send_partial(
+            state->net,
+            state->tx.data + state->tx_offset,
+            state->tx.len - state->tx_offset,
+            &sent,
+            err
+        );
+        if (result == REX_ERR_AGAIN)
+            return REX_OK;
+        if (result != REX_OK)
+            return result;
+        state->tx_offset += sent;
+    }
+    if (state->tx_offset == state->tx.len) {
+        rex_buf_clear(&state->tx);
+        state->tx_offset = 0U;
+    }
+    return REX_OK;
+}
+
+static rex_result fill_tx(reverse_state *state, rex_error *err)
 {
     rex_yamux_frame frame;
 
-    while (rex_yamux_next_frame(state->mux, &frame)) {
-        rex_result result = rex_net_send_all(
-            state->net,
+    while (state->tx.len - state->tx_offset < REVERSE_TX_LIMIT
+           && rex_yamux_next_frame(state->mux, &frame)) {
+        rex_result result = rex_buf_append(
+            &state->tx,
             frame.header,
             REX_YAMUX_HEADER_LEN,
             err
         );
         if (result == REX_OK)
-            result = rex_net_send_all(state->net, frame.body, frame.body_len, err);
+            result = rex_buf_append(&state->tx, frame.body, frame.body_len, err);
         rex_yamux_frame_release(&frame);
         if (result != REX_OK)
             return result;
     }
     return REX_OK;
+}
+
+static rex_result pump_transport(reverse_state *state, rex_error *err)
+{
+    rex_result result = flush_tx(state, err);
+
+    if (result != REX_OK)
+        return result;
+    result = fill_tx(state, err);
+    if (result != REX_OK)
+        return result;
+    return flush_tx(state, err);
+}
+
+static rex_result poll_net(
+    reverse_state *state,
+    rex_bool *got_input,
+    rex_bool *peer_closed,
+    rex_error *err
+)
+{
+    rex_u8 buffer[16384];
+    rex_size total = 0U;
+
+    *got_input = REX_FALSE;
+    *peer_closed = REX_FALSE;
+    while (total < REVERSE_INPUT_BUDGET) {
+        rex_size got = 0U;
+        rex_result result = rex_net_recv(
+            state->net,
+            buffer,
+            sizeof(buffer),
+            &got,
+            0U,
+            err
+        );
+        if (result == REX_ERR_TIMEOUT)
+            break;
+        if (result != REX_OK)
+            return result;
+        if (got == 0U) {
+            *peer_closed = REX_TRUE;
+            break;
+        }
+        result = rex_yamux_input(state->mux, buffer, got, err);
+        if (result != REX_OK)
+            return result;
+        *got_input = REX_TRUE;
+        total += got;
+        if (got < sizeof(buffer))
+            break;
+    }
+    return REX_OK;
+}
+
+static rex_u32 wait_timeout_ms(reverse_state *state)
+{
+    if (state->tx.len > state->tx_offset)
+        return REVERSE_WAIT_BUSY;
+    if (state->state != REVERSE_DONE)
+        return REVERSE_WAIT_ACTIVE;
+    if (state->sessions != NULL)
+        return REVERSE_WAIT_ACTIVE;
+    return REVERSE_WAIT_IDLE;
+}
+
+static void drain_transport(reverse_state *state, rex_u32 timeout_ms)
+{
+    rex_u64 deadline = rex_port_now_ms(state->core->port) + timeout_ms;
+    rex_error drain_error;
+
+    rex_error_clear(&drain_error);
+    while (rex_port_now_ms(state->core->port) < deadline) {
+        rex_event event;
+        rex_result result = pump_transport(state, &drain_error);
+        if (result != REX_OK)
+            break;
+        if (state->tx.len == state->tx_offset)
+            break;
+        memset(&event, 0, sizeof(event));
+        if (rex_port_wait_event(state->core->port, &event, 1U) && event.block != NULL)
+            rex_block_release(&state->core->blocks, event.block);
+    }
 }
 
 static void shutdown_sessions(reverse_state *state)
@@ -1633,6 +1900,7 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
     fill_hostname(&state);
     make_identity(core, &state);
     rex_buf_init(&state.control_input);
+    rex_buf_init(&state.tx);
     rex_arena_init(&state.arena);
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
         rex_buf_init(&state.streams[index].input);
@@ -1653,6 +1921,11 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
     result = recv_registration_ack(&state, err);
     if (result != REX_OK)
         goto done;
+    state.handshake_deadline_ms = rex_port_now_ms(core->port)
+        + REVERSE_HANDSHAKE_TIMEOUT_MS;
+    result = rex_net_set_nonblocking(state.net, err);
+    if (result != REX_OK)
+        goto done;
     state.mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
     if (state.mux == NULL) {
         result = REX_ERR_NOMEM;
@@ -1661,54 +1934,64 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
 
     running = REX_TRUE;
     while (running) {
-        rex_u8 buffer[4096];
-        rex_size got = 0U;
-        rex_yamux_event event;
+        rex_bool got_input = REX_FALSE;
+        rex_bool peer_closed = REX_FALSE;
+        rex_bool made_progress = REX_FALSE;
+        unsigned processed = 0U;
+        rex_event event;
 
+        if (core->stopping || rex_port_stop_requested(core->port))
+            break;
         result = process_port_events(core, &state, err);
         if (result != REX_OK)
             break;
-        result = flush_sessions(&state, err);
+        result = expire_timers(&state, rex_port_now_ms(core->port), err);
         if (result != REX_OK)
             break;
-        result = flush_frames(&state, err);
+        result = flush_sessions(&state, &made_progress, err);
         if (result != REX_OK)
             break;
-
-        result = rex_net_recv(state.net, buffer, sizeof(buffer), &got, 50U, err);
-        if (result == REX_ERR_TIMEOUT) {
+        result = pump_transport(&state, err);
+        if (result != REX_OK)
+            break;
+        result = process_yamux_events(core, &state, &processed, err);
+        if (result != REX_OK)
+            break;
+        if (processed == REVERSE_EVENT_BUDGET)
+            continue;
+        result = poll_net(&state, &got_input, &peer_closed, err);
+        if (result != REX_OK)
+            break;
+        if (peer_closed) {
             result = REX_OK;
+            break;
+        }
+        if (got_input)
+            continue;
+        result = pump_transport(&state, err);
+        if (result != REX_OK)
+            break;
+        if (made_progress)
+            continue;
+        memset(&event, 0, sizeof(event));
+        if (rex_port_wait_event(core->port, &event, wait_timeout_ms(&state))) {
+            result = handle_port_event(core, &state, &event, err);
+            if (result != REX_OK)
+                break;
             continue;
         }
-        if (result != REX_OK)
-            break;
-        if (got == 0U) {
-            result = REX_OK;
-            break;
-        }
-        result = rex_yamux_input(state.mux, buffer, got, err);
-        if (result != REX_OK)
-            break;
-        while (rex_yamux_next_event(state.mux, &event)) {
-            result = handle_stream_event(core, &state, &event, err);
-            rex_yamux_event_release(&event);
-            if (result != REX_OK) {
-                running = REX_FALSE;
-                break;
-            }
-        }
-        if (!running)
-            break;
     }
 
 done:
     shutdown_sessions(&state);
+    drain_transport(&state, 200U);
     if (state.mux != NULL)
         rex_yamux_destroy(state.mux);
     if (state.net != NULL)
         rex_net_close(state.net);
     rex_arena_reset(&state.arena);
     rex_buf_free(&state.control_input);
+    rex_buf_free(&state.tx);
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index)
         rex_buf_free(&state.streams[index].input);
     return result;

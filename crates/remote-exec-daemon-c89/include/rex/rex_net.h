@@ -14,6 +14,15 @@ rex_result rex_net_connect(
     rex_error *err
 );
 rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err);
+rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err);
+/* Returns REX_ERR_AGAIN when the socket would block; *sent may still be > 0. */
+rex_result rex_net_send_partial(
+    rex_net *net,
+    const void *data,
+    rex_size len,
+    rex_size *sent,
+    rex_error *err
+);
 /* Returns REX_ERR_TIMEOUT when no bytes arrive in time; *got == 0 means EOF. */
 rex_result rex_net_recv(
     rex_net *net,

@@ -10,11 +10,15 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 use support::broker_process::BrokerProcess;
 
@@ -40,6 +44,91 @@ fn daemon_binary() -> PathBuf {
     path
 }
 
+struct PauseProxy {
+    addr: SocketAddr,
+    paused: watch::Sender<bool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl PauseProxy {
+    async fn spawn(target: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("proxy listener");
+        let addr = listener.local_addr().expect("proxy address");
+        let (paused, paused_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            let Ok((upstream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(downstream) = TcpStream::connect(target).await else {
+                return;
+            };
+            let (mut upstream_read, mut upstream_write) = upstream.into_split();
+            let (mut downstream_read, mut downstream_write) = downstream.into_split();
+            let mut paused_rx = paused_rx;
+            let upstream_copy = async {
+                let mut buffer = [0u8; 16384];
+                loop {
+                    while *paused_rx.borrow() {
+                        if paused_rx.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                    tokio::select! {
+                        changed = paused_rx.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
+                        read = upstream_read.read(&mut buffer) => {
+                            let Ok(read) = read else { return; };
+                            if read == 0 {
+                                let _ = downstream_write.shutdown().await;
+                                return;
+                            }
+                            if downstream_write.write_all(&buffer[..read]).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+            let downstream_copy = async {
+                let mut buffer = [0u8; 16384];
+                loop {
+                    let read = match downstream_read.read(&mut buffer).await {
+                        Ok(read) => read,
+                        Err(_) => return,
+                    };
+                    if read == 0 {
+                        let _ = upstream_write.shutdown().await;
+                        return;
+                    }
+                    if upstream_write.write_all(&buffer[..read]).await.is_err() {
+                        return;
+                    }
+                }
+            };
+            tokio::select! {
+                _ = upstream_copy => {}
+                _ = downstream_copy => {}
+            }
+        });
+        Self { addr, paused, task }
+    }
+
+    fn pause(&self) {
+        let _ = self.paused.send(true);
+    }
+}
+
+impl Drop for PauseProxy {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct Deployment {
     _tempdir: tempfile::TempDir,
     broker: BrokerProcess,
@@ -48,6 +137,15 @@ struct Deployment {
 
 impl Deployment {
     async fn spawn() -> Self {
+        Self::spawn_inner(false).await.0
+    }
+
+    async fn spawn_with_proxy() -> (Self, PauseProxy) {
+        let (deployment, proxy) = Self::spawn_inner(true).await;
+        (deployment, proxy.expect("proxy"))
+    }
+
+    async fn spawn_inner(use_proxy: bool) -> (Self, Option<PauseProxy>) {
         let tempdir = tempfile::tempdir().expect("tempdir");
         let broker_config = tempdir.path().join("broker.toml");
         let broker_state = tempdir.path().join("broker-state");
@@ -61,14 +159,23 @@ impl Deployment {
         .expect("write broker config");
 
         let broker = BrokerProcess::spawn(&broker_config, &tempdir.path().join("broker.log")).await;
-        let reverse_addr = broker.reverse_addr();
+        let broker_reverse = broker.reverse_addr();
+        let proxy = if use_proxy {
+            Some(PauseProxy::spawn(broker_reverse).await)
+        } else {
+            None
+        };
+        let reverse_port = proxy
+            .as_ref()
+            .map(|proxy| proxy.addr.port())
+            .unwrap_or_else(|| broker_reverse.port());
 
         let daemon_config = tempdir.path().join("daemon-c89.ini");
         std::fs::write(
             &daemon_config,
             format!(
                 "target = {TARGET}\nconnection_mode = reverse\nreverse_broker_host = 127.0.0.1\nreverse_broker_port = {}\nreverse_transport = http\nreverse_allow_insecure_http = true\ndaemon_id = {DAEMON_ID}\nlog_level = info\n",
-                reverse_addr.port()
+                reverse_port
             ),
         )
         .expect("write daemon config");
@@ -90,7 +197,7 @@ impl Deployment {
             daemon,
         };
         deployment.wait_healthy().await;
-        deployment
+        (deployment, proxy)
     }
 
     async fn wait_healthy(&self) {
@@ -117,6 +224,20 @@ impl Deployment {
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+    }
+
+    async fn terminate_daemon(&mut self) {
+        let pid = self.daemon.id().expect("daemon pid");
+        let status = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .status()
+            .expect("send SIGTERM");
+        assert!(status.success(), "kill -TERM failed");
+        tokio::time::timeout(Duration::from_secs(5), self.daemon.wait())
+            .await
+            .expect("C89 daemon did not exit after SIGTERM")
+            .expect("wait for C89 daemon");
     }
 
     async fn exec(&self, cmd: &str, yield_time_ms: u64) -> Value {
@@ -151,6 +272,29 @@ impl Drop for Deployment {
 async fn c89_reverse_target_becomes_healthy() {
     let deployment = Deployment::spawn().await;
     drop(deployment);
+}
+
+#[cfg(target_os = "linux")]
+fn daemon_cpu_ticks(pid: u32) -> u64 {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).expect("read daemon stat");
+    let fields: Vec<&str> = stat.split_whitespace().collect();
+    fields[13].parse::<u64>().unwrap() + fields[14].parse::<u64>().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_idle_loop_is_not_busy() {
+    let deployment = Deployment::spawn().await;
+    let pid = deployment.daemon.id().expect("daemon pid");
+    let before = daemon_cpu_ticks(pid);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = daemon_cpu_ticks(pid);
+    assert!(
+        after.saturating_sub(before) < 20,
+        "idle daemon burned {} ticks in one second",
+        after.saturating_sub(before)
+    );
 }
 
 #[tokio::test]
@@ -233,6 +377,92 @@ async fn c89_exec_reports_spawn_failures() {
         "{}",
         missing_workdir.text_output()
     );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_exits_while_the_broker_is_not_reading() {
+    let (mut deployment, proxy) = Deployment::spawn_with_proxy().await;
+    let started = deployment.exec("yes a | head -c 67108864", 250).await;
+    assert_eq!(started["status"], "running", "{started}");
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    proxy.pause();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    // A blocking send would keep the daemon inside write(2) until the proxy
+    // resumes; the non-blocking loop must still observe SIGTERM.
+    deployment.terminate_daemon().await;
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_large_output_does_not_starve_another_session() {
+    let deployment = Deployment::spawn().await;
+    let big = deployment.exec("yes a | head -c 67108864", 250).await;
+    assert_eq!(big["status"], "running", "{big}");
+
+    let small = deployment.exec("printf 'small'", 2_000).await;
+    assert_eq!(small["status"], "exited", "{small}");
+    assert_eq!(small["output"], "small", "{small}");
+
+    let session_id = big["session_id"]
+        .as_str()
+        .expect("big session id")
+        .to_owned();
+    let stopped = deployment
+        .broker
+        .call_tool(
+            "write_stdin",
+            &json!({"session_id": session_id, "chars": "^C", "yield_time_ms": 3_000}),
+        )
+        .await
+        .expect("stop big session");
+    assert!(!stopped.is_error, "{}", stopped.text_output());
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_shutdown_releases_a_running_session() {
+    let mut deployment = Deployment::spawn().await;
+    let pidfile = deployment._tempdir.path().join("shell.pid");
+    let cmd = format!("echo $$ > {}; sleep 30", pidfile.display());
+    let started = deployment.exec(&cmd, 250).await;
+    assert_eq!(started["status"], "running", "{started}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !pidfile.is_file() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "shell pid file was not created"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let shell_pid = std::fs::read_to_string(&pidfile)
+        .expect("read shell pid")
+        .trim()
+        .to_owned();
+
+    deployment.terminate_daemon().await;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive = std::process::Command::new("kill")
+            .arg("-0")
+            .arg(&shell_pid)
+            .stderr(Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !alive {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "shell {shell_pid} survived daemon shutdown"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test]

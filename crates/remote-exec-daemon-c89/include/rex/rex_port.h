@@ -19,6 +19,7 @@ typedef struct {
     const char *workdir;
     const char *const *env;
     rex_u32 stdin_timeout_ms;
+    rex_u32 spawn_timeout_ms;
 } rex_spawn_req;
 
 typedef enum {
@@ -54,6 +55,10 @@ void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool);
 rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error *err);
 /* Wake rex_port_wait_event() without queuing an event. */
 void rex_port_wake(rex_port *port);
+/* Non-zero after SIGTERM/SIGINT; the runtime stops gracefully. */
+int rex_port_stop_requested(const rex_port *port);
+/* Pause or resume the port reader for one process (output backpressure). */
+void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused);
 
 /* Internal same-binary mode used by the OS/2 A1 spawn helper. */
 int rex_spawn_helper(int argc, char **argv);
