@@ -1,7 +1,3 @@
-/* Target the classic OS/2 stack (SO32DLL/TCP32DLL); the OpenWatcom socket
-   headers otherwise import the newer TCPIP32.DLL automatically. */
-#define TCP_NODEFLIB
-
 #include <errno.h>
 #include <nerrno.h>
 #include <stdio.h>
@@ -16,9 +12,7 @@
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <sys/ioctl.h>
-#include <tcpustd.h>
 #include <netinet/in.h>
-#include <arpa/inet.h>
 #include <io.h>
 
 #include "rex/rex_net.h"
@@ -30,6 +24,21 @@
 struct rex_net {
     int fd;
 };
+
+/* The classic stack libraries do not export htonl/htons/ntohl/ntohs.
+   OS/2 32-bit is little-endian, so byte swapping is sufficient. */
+static rex_u16 net_swap16(rex_u16 value)
+{
+    return (rex_u16)((rex_u16)(value << 8U) | (rex_u16)(value >> 8U));
+}
+
+static rex_u32 net_swap32(rex_u32 value)
+{
+    return ((value & 0x000000FFU) << 24U)
+         | ((value & 0x0000FF00U) << 8U)
+         | ((value & 0x00FF0000U) >> 8U)
+         | ((value & 0xFF000000U) >> 24U);
+}
 
 /* 1 = ready, 0 = timeout, -1 = error. */
 static int wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_error *err)
@@ -94,8 +103,8 @@ rex_result rex_net_connect(
     }
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
-    address.sin_port = htons(port);
-    parsed = inet_addr(host);
+    address.sin_port = net_swap16(port);
+    parsed = inet_addr((char *)host);
     if (parsed == INADDR_NONE) {
         close(fd);
         free(net);
@@ -150,14 +159,20 @@ rex_result rex_net_listen(
             state = 0U;
         (void)DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
     }
-    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option));
+    (void)setsockopt(
+        fd,
+        SOL_SOCKET,
+        SO_REUSEADDR,
+        (char *)&option,
+        (int)sizeof(option)
+    );
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
-    address.sin_port = htons(port);
+    address.sin_port = net_swap16(port);
     if (host == NULL || host[0] == '\0') {
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_addr.s_addr = net_swap32(INADDR_LOOPBACK);
     } else {
-        parsed = inet_addr(host);
+        parsed = inet_addr((char *)host);
         if (parsed == INADDR_NONE) {
             close(fd);
             free(net);
@@ -176,7 +191,7 @@ rex_result rex_net_listen(
         return REX_ERR_IO;
     }
     net->fd = fd;
-    *port_out = ntohs(address.sin_port);
+    *port_out = net_swap16(address.sin_port);
     *out = net;
     return REX_OK;
 }
@@ -238,7 +253,7 @@ rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
         rex_error_set(err, REX_ERR_INVALID, "invalid net socket");
         return REX_ERR_INVALID;
     }
-    if (ioctl(net->fd, FIONBIO, &enabled) < 0) {
+    if (ioctl(net->fd, FIONBIO, (char *)&enabled, (int)sizeof(enabled)) < 0) {
         rex_error_set(err, REX_ERR_IO, "cannot set the socket non-blocking");
         return REX_ERR_IO;
     }
@@ -266,7 +281,7 @@ rex_result rex_net_send_partial(
     if (len > 0x7FFFFFFFU)
         len = 0x7FFFFFFFU;
     for (;;) {
-        written = send(net->fd, (const char *)data, (int)len, 0);
+        written = send(net->fd, (char *)data, (int)len, 0);
         if (written < 0 && errno == EINTR)
             continue;
         break;
@@ -295,7 +310,12 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
         return REX_ERR_INVALID;
     }
     while (offset < len) {
-        int written = send(net->fd, (const char *)bytes + offset, (int)(len - offset), 0);
+        int written = send(
+            net->fd,
+            (char *)bytes + offset,
+            (int)(len - offset),
+            0
+        );
         if (written < 0) {
             if (errno == EINTR)
                 continue;

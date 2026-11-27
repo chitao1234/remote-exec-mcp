@@ -89,15 +89,24 @@ OS/2 32-bit build with the Linux-hosted OpenWatcom v2:
 
 ```sh
 make TARGET=os2
-# with a non-default installation
-make TARGET=os2 WATCOM=/opt/openwatcom-v2
+# with non-default installations
+make TARGET=os2 WATCOM=/opt/openwatcom-v2 OS2TK=/opt/os2tk45
 ```
 
-The Makefile exports `WATCOM` and a `LIB` path containing
-`lib386` and `lib386/os2`. It links with `system os2v2`, the classic
-`SO32DLL`/`TCP32DLL` import libraries generated during the build, and
-`os2386`. `TCP_NODEFLIB` suppresses the OpenWatcom socket headers' automatic
-`tcpip32.lib` import so the binaries target the older OS/2 TCP/IP stack.
+The OS/2 build uses the OS/2 Toolkit 4.5 headers and classic TCP/IP import
+libraries:
+
+- `OS2TK` defaults to `/opt/os2tk45`.
+- Headers come from `$(OS2TK)/h` with `TCPV40HDRS`, `BSD_SELECT`, and
+  `INCL_NOPMAPI`. They are staged under `build/os2tk-h` with include
+  separators normalized for the Linux-hosted compiler.
+- Link libraries are `$(OS2TK)/lib/so32dll.lib` and
+  `$(OS2TK)/lib/tcp32dll.lib`.
+- The C runtime remains OpenWatcom's `os2386`; the C library is not taken
+  from the toolkit.
+
+This selects the old socket entry points, the old `sockaddr_in` layout, the
+old `fd_set`, and the old `bsdselect` ABI.
 
 On OS/2, run the self-test:
 
