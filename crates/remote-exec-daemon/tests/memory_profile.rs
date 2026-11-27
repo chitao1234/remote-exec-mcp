@@ -219,7 +219,7 @@ async fn collect_profile_command(
     .expect("profile command output timed out");
     assert_eq!(output.len(), output_bytes);
     support::exec::release(
-        &mux,
+        mux,
         &daemon_session_id,
         ExecReleaseMode::Committed(exit.final_offset),
     )
