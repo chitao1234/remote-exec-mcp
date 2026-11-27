@@ -294,6 +294,8 @@ void test_socket_stream_preserves_its_first_native_failure() {
     TEST_ASSERT_EQ((healthy->read(&byte, 1U).status), (IoStatus::WouldBlock));
     TEST_ASSERT(healthy->failure().empty());
     close_socket(pair[1]);
+    // A TCP peer's close can return before its FIN reaches this socket.
+    TEST_ASSERT_SOCKET_READABLE((healthy->native_fd()), (3000UL));
     TEST_ASSERT_EQ((healthy->read(&byte, 1U).status), (IoStatus::Eof));
     TEST_ASSERT(healthy->failure().empty());
 }
