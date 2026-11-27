@@ -46,10 +46,7 @@ public:
     void stop_io();
     // The completion runs on owner even when the worker throws. Accepted work
     // must not leave its capture/read/finalize owner waiting for a callback.
-    void enqueue_io(
-        const std::function<void()>& work,
-        const std::function<void(std::exception_ptr)>& completed
-    );
+    void enqueue_io(std::function<void()> work, std::function<void(std::exception_ptr)> completed);
     bool finish_capture();
     void publish_terminal(const remote_exec::wire::SourceTerminal& terminal);
 

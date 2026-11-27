@@ -79,7 +79,7 @@ public:
     // Deferred FIFO dispatch, never inline. Stop ends dispatch; late handoffs
     // remain owned until teardown. Teardown closes admission before releasing
     // captures. Producers must be joined before destroying the loop itself.
-    void post(const std::function<void()>& fn);
+    void post(std::function<void()> fn);
     Timer add_timer(std::uint64_t deadline_ms, std::function<void(TimerKey)> fn);
     bool cancel_timer(Timer& timer) { return timer.cancel(); }
     void run(); // One-shot; stop is a request, not a cleanup/join barrier.

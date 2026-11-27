@@ -308,8 +308,8 @@ void ExecReplayLog::publish_terminal(const remote_exec::wire::SourceTerminal& te
 }
 
 struct ExecReplayLog::IoWork {
-    IoWork(const std::function<void()>& value, const std::function<void(std::exception_ptr)>& done)
-        : run(value), completed(done) {}
+    IoWork(std::function<void()> value, std::function<void(std::exception_ptr)> done)
+        : run(std::move(value)), completed(std::move(done)) {}
     std::function<void()> run;
     std::function<void(std::exception_ptr)> completed;
 };
@@ -319,10 +319,10 @@ void ExecReplayLog::configure_io(EventLoop* owner, BlockingPool* pool) {
     io_pool_ = pool;
 }
 void ExecReplayLog::enqueue_io(
-    const std::function<void()>& work,
-    const std::function<void(std::exception_ptr)>& completed
+    std::function<void()> work,
+    std::function<void(std::exception_ptr)> completed
 ) {
-    const auto job = std::make_shared<IoWork>(work, completed);
+    const auto job = std::make_shared<IoWork>(std::move(work), std::move(completed));
     bool dispatch = false;
     {
         std::lock_guard<std::mutex> lock(io_mutex_);

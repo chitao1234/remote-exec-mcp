@@ -279,11 +279,11 @@ void EventLoop::remove(SOCKET fd) {
     impl_->watchers_dirty = true;
 }
 
-void EventLoop::post(const std::function<void()>& fn) {
+void EventLoop::post(std::function<void()> fn) {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->state == Impl::State::Closed)
         return;
-    impl_->posted.push_back(fn);
+    impl_->posted.push_back(std::move(fn));
     impl_->notify_locked();
 }
 

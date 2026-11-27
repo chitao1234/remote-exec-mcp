@@ -16,7 +16,7 @@ public:
     BlockingPool(std::size_t workers, std::size_t max_queue);
     ~BlockingPool();
 
-    bool post(const std::function<void()>& task);
+    bool post(std::function<void()> task);
     // Final release of an already admitted resource, once per resource owner.
     // Bypasses new-work capacity and stays open while any worker remains.
     // False means all workers have exited; only quiescent shutdown cleanup may

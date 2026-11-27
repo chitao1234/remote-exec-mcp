@@ -65,13 +65,13 @@ BlockingPool::~BlockingPool() {
     stop();
 }
 
-bool BlockingPool::post(const std::function<void()>& task) {
+bool BlockingPool::post(std::function<void()> task) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (stopping_ || tasks_.size() >= max_queue_) {
             return false;
         }
-        tasks_.push_back(task);
+        tasks_.push_back(std::move(task));
     }
     cond_.notify_one();
     return true;
@@ -137,7 +137,7 @@ void BlockingPool::worker_loop() {
                 --live_workers_;
                 return;
             }
-            task = tasks_.front();
+            task = std::move(tasks_.front());
             tasks_.pop_front();
             available.swap(available_);
         }
