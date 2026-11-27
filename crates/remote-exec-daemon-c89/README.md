@@ -33,7 +33,7 @@ src/main.c              entry point
 src/port/posix/         POSIX backend (development/CI)
 src/port/fake/          in-memory unit-test double
 src/port/os2/           OS/2 backend
-tests/                  wire and yamux tests
+tests/                  unit tests and the generic reverse-broker peer
 config/                 example configuration
 ```
 
@@ -46,9 +46,16 @@ make test
 # or
 make TARGET=posix
 ./build/remote-exec-daemon-c89 --self-test config/daemon-c89.example.ini
+make test-core
 make test-wire
 make test-yamux
+make test-peer
 ```
+
+`make test` also runs `test-peer`, a generic reverse-broker peer that uses the
+platform port and net layers. It starts the daemon on loopback and checks exec
+output/exit, non-PTY input handling, interrupt, stop, release, and request
+timeouts without needing Rust.
 
 Run the daemon against a broker's reverse listener:
 
@@ -63,7 +70,8 @@ cargo test -p remote-exec-broker --test mcp_c89_daemon_reverse -- --ignored
 ```
 
 The yamux wire format is also checked against the Rust `remote-exec-mux`
-wrapper in both directions. Build the C peer, then run the ignored Rust test:
+wrapper in both directions. Build the C yamux peer, then run the ignored Rust
+test:
 
 ```sh
 make test-yamux-peer
@@ -93,6 +101,27 @@ On OS/2, run the self-test:
 ```bat
 remote-exec-daemon-c89.exe --self-test config\daemon-c89.example.ini
 ```
+
+### OS/2 test bundle
+
+Build the complete self-contained bundle on Linux (OpenWatcom v2 required):
+
+```sh
+make dist-os2-tests
+```
+
+Copy `build/os2-tests/` to the OS/2 machine and run it there:
+
+```bat
+run-tests.cmd
+```
+
+The bundle contains the daemon, the C unit tests, the generic peer, and
+`run-tests.cmd`. Nothing is compiled on OS/2; no Rust, cargo, make, or
+compiler is needed. The peer reads the daemon path from its own location and
+writes its temporary daemon config under `TMP`, so the bundle does not need a
+writable installation directory. Report the command's exit code and output
+when a test fails.
 
 ## Current limitations
 

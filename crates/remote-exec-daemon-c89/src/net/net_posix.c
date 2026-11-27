@@ -119,6 +119,103 @@ rex_result rex_net_connect(
     return REX_OK;
 }
 
+rex_result rex_net_listen(
+    const char *host,
+    rex_u16 port,
+    rex_net **out,
+    rex_u16 *port_out,
+    rex_error *err
+)
+{
+    rex_net *net;
+    struct sockaddr_in address;
+    int option = 1;
+    int fd;
+    socklen_t length = (socklen_t)sizeof(address);
+
+    if (out == NULL || port_out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net listen");
+        return REX_ERR_INVALID;
+    }
+    net = (rex_net *)calloc(1U, sizeof(*net));
+    if (net == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        free(net);
+        rex_error_set(err, REX_ERR_IO, "socket creation failed");
+        return REX_ERR_IO;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &option, sizeof(option));
+    memset(&address, 0, sizeof(address));
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    if (host == NULL || host[0] == '\0') {
+        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    } else if (inet_pton(AF_INET, host, &address.sin_addr) != 1) {
+        close(fd);
+        free(net);
+        rex_error_set(err, REX_ERR_INVALID, "listen host must be an IPv4 address");
+        return REX_ERR_INVALID;
+    }
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0
+        || listen(fd, 4) != 0
+        || getsockname(fd, (struct sockaddr *)&address, &length) != 0) {
+        close(fd);
+        free(net);
+        rex_error_set(err, REX_ERR_IO, "socket bind or listen failed");
+        return REX_ERR_IO;
+    }
+    net->fd = fd;
+    *port_out = ntohs(address.sin_port);
+    *out = net;
+    return REX_OK;
+}
+
+rex_result rex_net_accept(
+    rex_net *listener,
+    rex_u32 timeout_ms,
+    rex_net **out,
+    rex_error *err
+)
+{
+    rex_net *net;
+    int fd;
+    int ready;
+
+    if (listener == NULL || out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net accept");
+        return REX_ERR_INVALID;
+    }
+    ready = wait_fd(listener->fd, 0, timeout_ms, err);
+    if (ready == 0) {
+        rex_error_set(err, REX_ERR_TIMEOUT, "socket accept timed out");
+        return REX_ERR_TIMEOUT;
+    }
+    if (ready < 0)
+        return REX_ERR_IO;
+    do {
+        fd = accept(listener->fd, NULL, NULL);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        rex_error_set(err, REX_ERR_IO, "socket accept failed");
+        return REX_ERR_IO;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    net = (rex_net *)calloc(1U, sizeof(*net));
+    if (net == NULL) {
+        close(fd);
+        rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    net->fd = fd;
+    *out = net;
+    return REX_OK;
+}
+
 rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
 {
     int flags;

@@ -94,13 +94,69 @@ OS2_CFLAGS = -bt=OS2 -q -w4 -ox -i=include -i=$(WATCOM)/h -i=$(WATCOM)/h/os2
 OS2_OBJS = $(patsubst %.c,$(BUILD_DIR)/os2/%.o,$(COMMON_SRCS) $(OS2_BACKEND_SRCS))
 OS2_BIN = $(BUILD_DIR)/remote-exec-daemon-c89.exe
 
-.PHONY: all posix fake os2 test test-core test-posix-port test-wire test-yamux test-yamux-peer test-fake clean
+OS2_TEST_CFLAGS = $(OS2_CFLAGS)
+OS2_TEST_OBJ_DIR = $(BUILD_DIR)/os2-tests/obj
+OS2_TEST_BIN_DIR = $(BUILD_DIR)/os2-tests
+OS2_TEST_CORE_SRCS = \
+	tests/test_core.c \
+	src/core/error.c \
+	src/core/buf.c \
+	src/core/block.c \
+	src/core/mutex_fake.c \
+	src/core/log.c \
+	src/wire/wire.c \
+	src/port/fake/port_fake.c
+OS2_TEST_WIRE_SRCS = \
+	tests/test_wire.c \
+	src/core/error.c \
+	src/core/buf.c \
+	$(WIRE_SRCS)
+OS2_TEST_YAMUX_SRCS = \
+	tests/test_yamux.c \
+	src/core/error.c \
+	src/core/buf.c \
+	$(MUX_SRCS)
+PEER_COMMON_SRCS = \
+	tests/peer.c \
+	src/core/error.c \
+	src/core/buf.c \
+	src/core/block.c \
+	src/core/log.c \
+	$(WIRE_SRCS) \
+	$(MUX_SRCS)
+POSIX_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_posix.c src/port/posix/port_posix.c $(NET_POSIX_SRCS)
+POSIX_PEER_OBJS = $(patsubst %.c,$(BUILD_DIR)/peer/%.o,$(POSIX_PEER_SRCS))
+POSIX_PEER_BIN = $(BUILD_DIR)/test-peer
+OS2_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_os2.c src/port/os2/port_os2.c $(NET_OS2_SRCS)
+OS2_TEST_CORE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_CORE_SRCS))
+OS2_TEST_WIRE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_WIRE_SRCS))
+OS2_TEST_YAMUX_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_YAMUX_SRCS))
+OS2_PEER_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_PEER_SRCS))
+OS2_TEST_CORE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-core.exe
+OS2_TEST_WIRE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-wire.exe
+OS2_TEST_YAMUX_BIN = $(OS2_TEST_BIN_DIR)/c89-test-yamux.exe
+OS2_PEER_BIN = $(OS2_TEST_BIN_DIR)/c89-peer.exe
+OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN)
+
+.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean
 
 all: $(TARGET)
 
 posix: $(POSIX_BIN)
 fake: $(FAKE_BIN)
 os2: $(OS2_BIN)
+
+os2-tests: $(OS2_TEST_BINS)
+
+dist-os2-tests: os2 os2-tests
+	@mkdir -p $(OS2_TEST_BIN_DIR)
+	@rm -f $(OS2_TEST_BIN_DIR)/*.lnk
+	@rm -rf $(OS2_TEST_BIN_DIR)/obj
+	@cp $(OS2_BIN) $(OS2_TEST_BIN_DIR)/remote-exec-daemon-c89.exe
+	@sed 's/$$/\r/' tests/os2/run-tests.cmd > $(OS2_TEST_BIN_DIR)/run-tests.cmd
+	@cp tests/os2/README.txt $(OS2_TEST_BIN_DIR)/README.txt
+	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
+
 
 $(POSIX_BIN): $(POSIX_OBJS)
 	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_OBJS)
@@ -128,7 +184,47 @@ $(BUILD_DIR)/os2/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_CFLAGS) -fo=$@ $<
 
-test: posix test-core test-posix-port test-wire test-yamux
+$(OS2_TEST_OBJ_DIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(WCC) $(OS2_TEST_CFLAGS) -fo=$@ $<
+
+$(OS2_TEST_CORE_BIN): $(OS2_TEST_CORE_OBJS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(OS2_TEST_CORE_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(OS2_TEST_WIRE_BIN): $(OS2_TEST_WIRE_OBJS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(OS2_TEST_WIRE_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(OS2_TEST_YAMUX_BIN): $(OS2_TEST_YAMUX_OBJS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(OS2_TEST_YAMUX_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(OS2_PEER_BIN): $(OS2_PEER_OBJS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(OS2_PEER_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	@printf 'lib tcpip32\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(POSIX_PEER_BIN): $(POSIX_PEER_OBJS)
+	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_PEER_OBJS)
+
+$(BUILD_DIR)/peer/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
+
+test: posix test-core test-posix-port test-wire test-yamux test-peer
 	./$(POSIX_BIN) --self-test config/daemon-c89.example.ini
 
 test-core: $(CORE_TEST_BIN)
@@ -148,6 +244,9 @@ test-wire: $(WIRE_TEST_BIN)
 
 test-yamux: $(YAMUX_TEST_BIN)
 	./$(YAMUX_TEST_BIN)
+
+test-peer: posix $(POSIX_PEER_BIN)
+	./$(POSIX_PEER_BIN)
 
 test-yamux-peer: $(YAMUX_PEER_BIN)
 
