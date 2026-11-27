@@ -1,49 +1,39 @@
 # remote-exec-daemon-c89
 
-A third, independent daemon implementation in **C89 with extensions**, targeting
-OpenWatcom v2 on **OS/2 32-bit**. The existing Rust and C++ daemons are not
-modified.
+A C89-with-extensions daemon implementation targeting OpenWatcom v2 on
+**OS/2 32-bit**.
 
-Status: **M2 complete**. The wire layer (types, ID-TLV codecs, message kinds,
-envelope) is generated from `contract/` by `xtask`. The sans-I/O yamux state
-machine covers stream open/close, flow control, ping, reset, and malformed
-input. A POSIX C peer exchanges envelope-framed streams with the Rust
-`remote-exec-mux` wrapper in both directions. Spawn/stdin still return
-`unsupported`; the POSIX backend lets the core run on Linux, and the fake
-backend is a unit-test double.
+Implemented today:
 
-The implementation plan is
-[`docs-untracked/c89-os2-mini-daemon-plan-2026-11-27.md`](../../docs-untracked/c89-os2-mini-daemon-plan-2026-11-27.md)
-(untracked by design).
+- Generated contract, message-kind, and ID-TLV headers/codecs.
+- Wire runtime and envelope codec.
+- Sans-I/O yamux state machine.
+- POSIX, fake, and OS/2 port implementations.
 
-## Scope (v1)
-
-- Reverse connection to the broker, plain TCP, exec-only.
-- Stream merged stdout/stderr, accept stdin, report exit status, stop/release.
-- Advertise `supports_exec=true`; every other capability is false.
-- No TLS, replay/transcript, file/patch/image/transfer/forward, PTY, or encoding
-  detection.
+Broker handshake and exec are not implemented yet. `rex_spawn` and
+`rex_stdin_submit` return `unsupported`; the self-test exercises initialization,
+the wire codecs, and yamux.
 
 ## Layout
 
 ```
-include/rex/        public headers; no OS types
+include/rex/            public headers; no OS types
 include/rex/generated/  generated contract, message, and wire-type headers
-src/core/           buffers, blocks, config, errors, logging, core loop
-src/wire/           wire runtime and envelope
-src/mux/            sans-I/O yamux state machine
-src/generated/      generated message table and ID-TLV codecs
-src/main.c          entry point
-src/port/posix/     explicit POSIX backend (development/CI)
-src/port/fake/      in-memory unit-test double
-src/port/os2/       OS/2 backend (M5: pipes, helper, threads, sockets)
-tests/              wire tests
-config/             example configuration
+src/core/               buffers, blocks, config, errors, logging, core loop
+src/wire/               wire runtime and envelope
+src/mux/                sans-I/O yamux state machine
+src/generated/          generated message table and ID-TLV codecs
+src/main.c              entry point
+src/port/posix/         POSIX backend (development/CI)
+src/port/fake/          in-memory unit-test double
+src/port/os2/           OS/2 backend
+tests/                  wire and yamux tests
+config/                 example configuration
 ```
 
 ## Build and run
 
-Linux build and tests (POSIX backend + wire tests):
+Linux build and tests:
 
 ```sh
 make test
@@ -86,15 +76,19 @@ On OS/2, run the self-test:
 remote-exec-daemon-c89.exe --self-test config\daemon-c89.example.ini
 ```
 
+## Current limitations
+
+- No broker handshake/exec yet; spawn and stdin return `unsupported`.
+- No TLS, replay/transcript, file/patch/image/transfer/forwarding, PTY, or
+  text-encoding detection.
+
 ## Notes
 
 - C89 source style; `unsigned __int64`/`long long`, `snprintf`, and `//` are
   allowed where the target compiler accepts them.
-- `FD_SETSIZE` is 64 on OS/2, which is one reason v1 is reverse-only.
+- `FD_SETSIZE` is 64 on OS/2 32-bit.
 - The core owns yamux state; socket I/O and framing live in the port/session
   layers, so the state machine is testable without a network.
-- The OS/2 backend uses one helper process per spawn (`EXEC_OVERLAY`) so the
-  daemon's process-wide stdio is never modified.
 - `include/rex/generated/` and `src/generated/` are produced by
   `cargo run -p xtask -- gen`; do not edit them by hand. `gen --check` guards
   drift.
