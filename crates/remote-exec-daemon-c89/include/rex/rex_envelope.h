@@ -28,4 +28,15 @@ rex_envelope_status rex_envelope_decode(
     rex_error *err
 );
 
+/* max_envelope_bytes == 0 disables the local limit; the protocol and per-kind
+   limits still apply. */
+rex_envelope_status rex_envelope_decode_limited(
+    rex_view input,
+    rex_u64 max_envelope_bytes,
+    rex_message_kind *kind,
+    rex_view *body,
+    rex_size *consumed,
+    rex_error *err
+);
+
 #endif

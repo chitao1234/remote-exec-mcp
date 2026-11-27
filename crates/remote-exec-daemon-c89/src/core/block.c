@@ -10,6 +10,7 @@ rex_result rex_block_pool_init(
     rex_error *err
 )
 {
+    rex_size align;
     rex_size stride;
     rex_size total;
     rex_u32 i;
@@ -23,11 +24,17 @@ rex_result rex_block_pool_init(
         rex_error_set(err, REX_ERR_INVALID, "invalid block pool size");
         return REX_ERR_INVALID;
     }
+    align = 8U;
     stride = sizeof(rex_block) + block_size - 1U;
     if (stride < block_size) {
         rex_error_set(err, REX_ERR_NOMEM, "block stride overflow");
         return REX_ERR_NOMEM;
     }
+    if (stride > REX_SIZE_MAX - (align - 1U)) {
+        rex_error_set(err, REX_ERR_NOMEM, "block stride overflow");
+        return REX_ERR_NOMEM;
+    }
+    stride = (stride + align - 1U) & ~(align - 1U);
     if ((rex_size)count > REX_SIZE_MAX / stride) {
         rex_error_set(err, REX_ERR_NOMEM, "block pool size overflow");
         return REX_ERR_NOMEM;

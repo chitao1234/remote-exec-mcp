@@ -12,10 +12,6 @@ rex_result rex_envelope_encode(
     rex_size length;
     rex_result result;
 
-    if (body.len == 0U && body.data != NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid envelope body");
-        return REX_ERR_INVALID;
-    }
     if (body.len > REX_SIZE_MAX - 1U) {
         rex_error_set(err, REX_ERR_INVALID, "envelope body is too large");
         return REX_ERR_INVALID;
@@ -38,8 +34,9 @@ rex_result rex_envelope_encode(
     return rex_buf_append(out, body.data, body.len, err);
 }
 
-rex_envelope_status rex_envelope_decode(
+rex_envelope_status rex_envelope_decode_limited(
     rex_view input,
+    rex_u64 max_envelope_bytes,
     rex_message_kind *kind,
     rex_view *body,
     rex_size *consumed,
@@ -63,6 +60,10 @@ rex_envelope_status rex_envelope_decode(
         rex_error_set(err, REX_ERR_INVALID, "envelope exceeds the message limit");
         return REX_ENVELOPE_INVALID;
     }
+    if (max_envelope_bytes != 0U && length > max_envelope_bytes) {
+        rex_error_set(err, REX_ERR_INVALID, "envelope exceeds the local limit");
+        return REX_ENVELOPE_INVALID;
+    }
     if (length > (rex_u64)(input.len - offset)) {
         return REX_ENVELOPE_TRUNCATED;
     }
@@ -79,4 +80,22 @@ rex_envelope_status rex_envelope_decode(
     body->len = (rex_size)length - 1U;
     *consumed = offset + (rex_size)length;
     return REX_ENVELOPE_OK;
+}
+
+rex_envelope_status rex_envelope_decode(
+    rex_view input,
+    rex_message_kind *kind,
+    rex_view *body,
+    rex_size *consumed,
+    rex_error *err
+)
+{
+    return rex_envelope_decode_limited(
+        input,
+        REX_MAX_MESSAGE_BYTES,
+        kind,
+        body,
+        consumed,
+        err
+    );
 }

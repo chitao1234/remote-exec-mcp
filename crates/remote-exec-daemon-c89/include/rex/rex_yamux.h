@@ -118,8 +118,12 @@ rex_result rex_yamux_consume_stream(
 );
 rex_result rex_yamux_ping(rex_yamux *connection, rex_u32 value, rex_error *err);
 
+/* On success, event->data is owned by the caller; release it with
+   rex_yamux_event_release(). */
 int rex_yamux_next_event(rex_yamux *connection, rex_yamux_event *event);
 void rex_yamux_event_release(rex_yamux_event *event);
+/* On success, frame->body is owned by the caller; release it with
+   rex_yamux_frame_release(). */
 int rex_yamux_next_frame(rex_yamux *connection, rex_yamux_frame *frame);
 void rex_yamux_frame_release(rex_yamux_frame *frame);
 rex_result rex_yamux_take_output(rex_yamux *connection, rex_buf *out, rex_error *err);

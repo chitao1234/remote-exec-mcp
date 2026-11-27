@@ -33,6 +33,7 @@ rex_result rex_core_init(
         memset(core, 0, sizeof(*core));
         return result;
     }
+    rex_port_set_block_pool(port, &core->blocks);
     core->started_ms = rex_port_now_ms(port);
     return REX_OK;
 }

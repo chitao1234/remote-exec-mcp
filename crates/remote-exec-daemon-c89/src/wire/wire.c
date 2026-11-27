@@ -46,6 +46,7 @@ void *rex_arena_alloc(rex_arena *arena, rex_size size, rex_size align, rex_error
     rex_arena_block *block;
     rex_size start;
     rex_size header;
+    rex_size block_align;
 
     if (arena == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "arena is null");
@@ -59,7 +60,12 @@ void *rex_arena_alloc(rex_arena *arena, rex_size size, rex_size align, rex_error
         rex_error_set(err, REX_ERR_INVALID, "arena alignment is not a power of two");
         return NULL;
     }
-    if (size > REX_SIZE_MAX - align) {
+    if (align > 8U) {
+        rex_error_set(err, REX_ERR_INVALID, "arena alignment above 8 is unsupported");
+        return NULL;
+    }
+    block_align = 8U;
+    if (size > REX_SIZE_MAX - block_align) {
         rex_error_set(err, REX_ERR_NOMEM, "arena allocation overflow");
         return NULL;
     }
@@ -79,7 +85,7 @@ void *rex_arena_alloc(rex_arena *arena, rex_size size, rex_size align, rex_error
         rex_error_set(err, REX_ERR_NOMEM, "arena block allocation failed");
         return NULL;
     }
-    block->raw = (rex_u8 *)malloc(header + align);
+    block->raw = (rex_u8 *)malloc(header + block_align);
     if (block->raw == NULL) {
         free(block);
         rex_error_set(err, REX_ERR_NOMEM, "arena data allocation failed");
@@ -89,9 +95,9 @@ void *rex_arena_alloc(rex_arena *arena, rex_size size, rex_size align, rex_error
         rex_u8 *aligned = block->raw;
         rex_size address = (rex_size)(void *)aligned;
         rex_size adjustment = 0U;
-        rex_size remainder = address & (align - 1U);
+        rex_size remainder = address & (block_align - 1U);
         if (remainder != 0U)
-            adjustment = align - remainder;
+            adjustment = block_align - remainder;
         aligned += adjustment;
         block->data = aligned;
     }

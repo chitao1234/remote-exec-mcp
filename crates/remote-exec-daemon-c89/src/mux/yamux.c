@@ -715,8 +715,11 @@ static void process_input(rex_yamux *connection)
                 connection->input.data + REX_YAMUX_HEADER_LEN,
                 payload_len,
                 NULL
-            ))
+            )) {
+            if (!connection->failed)
+                connection_fail(connection, "yamux frame handling failed");
             return;
+        }
         rex_buf_consume(&connection->input, frame_len);
     }
 }

@@ -1,0 +1,91 @@
+#include <stdio.h>
+#include <string.h>
+
+#include "rex/rex_block.h"
+#include "rex/rex_port.h"
+#include "rex/rex_wire.h"
+
+static int failures;
+
+#define CHECK(cond)                                                                  \
+    do {                                                                             \
+        if (!(cond)) {                                                               \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
+            ++failures;                                                              \
+        }                                                                            \
+    } while (0)
+
+static void test_block_pool(void)
+{
+    rex_block_pool pool;
+    rex_block *blocks[4];
+    unsigned index;
+
+    CHECK(rex_block_pool_init(&pool, 100U, 4U, NULL) == REX_OK);
+    for (index = 0U; index < 4U; ++index) {
+        blocks[index] = rex_block_acquire(&pool);
+        CHECK(blocks[index] != NULL);
+        CHECK(blocks[index] != NULL && ((rex_size)(void *)blocks[index] % 8U) == 0U);
+        CHECK(blocks[index] != NULL && blocks[index]->cap == 100U);
+        CHECK(blocks[index] != NULL && blocks[index]->len == 0U);
+    }
+    CHECK(rex_block_acquire(&pool) == NULL);
+    for (index = 0U; index < 4U; ++index)
+        rex_block_release(&pool, blocks[index]);
+    rex_block_pool_free(&pool);
+}
+
+static void test_arena(void)
+{
+    rex_arena arena;
+    void *first;
+    void *second;
+
+    rex_arena_init(&arena);
+    first = rex_arena_alloc(&arena, 1U, 1U, NULL);
+    second = rex_arena_alloc(&arena, 32U, 8U, NULL);
+    CHECK(first != NULL);
+    CHECK(second != NULL);
+    CHECK(second != NULL && ((rex_size)(void *)second % 8U) == 0U);
+    rex_arena_reset(&arena);
+}
+
+static void test_fake_events(void)
+{
+    rex_port *port;
+    rex_event event;
+    rex_error err;
+
+    CHECK(rex_port_open(&port, &err) == REX_OK);
+    memset(&event, 0, sizeof(event));
+    event.type = REX_EVENT_SPAWNED;
+    event.token = 7U;
+    CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
+    memset(&event, 0, sizeof(event));
+    CHECK(rex_port_poll_event(port, &event) == 1);
+    CHECK(event.type == REX_EVENT_SPAWNED);
+    CHECK(event.token == 7U);
+
+    memset(&event, 0, sizeof(event));
+    event.type = REX_EVENT_EXIT;
+    event.token = 9U;
+    CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
+    memset(&event, 0, sizeof(event));
+    CHECK(rex_port_wait_event(port, &event, 0U) == 1);
+    CHECK(event.type == REX_EVENT_EXIT);
+    CHECK(event.token == 9U);
+    rex_port_close(port);
+}
+
+int main(void)
+{
+    test_block_pool();
+    test_arena();
+    test_fake_events();
+    if (failures != 0) {
+        fprintf(stderr, "%d core test failure(s)\n", failures);
+        return 1;
+    }
+    printf("core tests passed\n");
+    return 0;
+}

@@ -46,6 +46,13 @@ void rex_port_close(rex_port *port);
 const char *rex_port_name(const rex_port *port);
 rex_u64 rex_port_now_ms(rex_port *port);
 void rex_port_set_log_level(rex_port *port, rex_log_level level);
+/* Port workers allocate event blocks from this core-owned pool. */
+void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool);
+/* Thread-safe from port workers. The event is copied; event->block ownership
+   moves to the loop. Producers must be stopped before rex_port_close(). */
+rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error *err);
+/* Wake rex_port_wait_event() without queuing an event. */
+void rex_port_wake(rex_port *port);
 
 rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err);
 rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err);

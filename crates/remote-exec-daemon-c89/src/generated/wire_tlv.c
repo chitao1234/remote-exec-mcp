@@ -801,6 +801,10 @@ rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferCom
                         result = rex_wire_string_decode(elem, &(((rex_str *)(out->committed_roots).items)[i]), arena, err);
                         if (result != REX_OK) return result;
                     }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
+                    }
                 }
             }
             break;
@@ -837,6 +841,10 @@ rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferCom
                         if (result != REX_OK) return result;
                         result = rex_wire_TransferWarning_decode(elem, &(((rex_wire_TransferWarning *)(out->warnings).items)[i]), arena, minor, err);
                         if (result != REX_OK) return result;
+                    }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
                     }
                 }
             }
@@ -1804,6 +1812,10 @@ rex_result rex_wire_ForwardUnconfirmed_decode(rex_view bytes, rex_wire_ForwardUn
                         result = rex_wire_ForwardRole_decode(elem, &(((rex_wire_ForwardRole *)(out->roles).items)[i]), arena, minor, err);
                         if (result != REX_OK) return result;
                     }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
+                    }
                 }
             }
             break;
@@ -2013,6 +2025,10 @@ rex_result rex_wire_ForwardCleanupContext_decode(rex_view bytes, rex_wire_Forwar
                         if (result != REX_OK) return result;
                         result = rex_wire_ForwardUnconfirmed_decode(elem, &(((rex_wire_ForwardUnconfirmed *)(out->unconfirmed).items)[i]), arena, minor, err);
                         if (result != REX_OK) return result;
+                    }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
                     }
                 }
             }
@@ -4042,6 +4058,10 @@ rex_result rex_wire_ExecControlResponse_decode(rex_view bytes, rex_wire_ExecCont
                         result = rex_wire_ExecWarning_decode(elem, &(((rex_wire_ExecWarning *)(out->warnings).items)[i]), arena, minor, err);
                         if (result != REX_OK) return result;
                     }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
+                    }
                 }
             }
             break;
@@ -5894,6 +5914,10 @@ rex_result rex_wire_ExportOpen_decode(rex_view bytes, rex_wire_ExportOpen *out, 
                         result = rex_wire_string_decode(elem, &(((rex_str *)(out->sources).items)[i]), arena, err);
                         if (result != REX_OK) return result;
                     }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
+                    }
                 }
             }
             break;
@@ -5945,6 +5969,10 @@ rex_result rex_wire_ExportOpen_decode(rex_view bytes, rex_wire_ExportOpen *out, 
                         if (result != REX_OK) return result;
                         result = rex_wire_string_decode(elem, &(((rex_str *)(out->exclude).items)[i]), arena, err);
                         if (result != REX_OK) return result;
+                    }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
                     }
                 }
             }
@@ -9231,6 +9259,10 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                         result = rex_wire_Root_decode(elem, &(((rex_wire_Root *)(out->roots).items)[i]), arena, minor, err);
                         if (result != REX_OK) return result;
                     }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
+                    }
                 }
             }
             break;
@@ -9679,6 +9711,10 @@ rex_result rex_wire_PatchApplyResponse_decode(rex_view bytes, rex_wire_PatchAppl
                         if (result != REX_OK) return result;
                         result = rex_wire_string_decode(elem, &(((rex_str *)(out->updated_paths).items)[i]), arena, err);
                         if (result != REX_OK) return result;
+                    }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
                     }
                 }
             }
@@ -10324,6 +10360,10 @@ rex_result rex_wire_Roots_decode(rex_view bytes, rex_wire_Roots *out, rex_arena 
                         if (result != REX_OK) return result;
                         result = rex_wire_Root_decode(elem, &(((rex_wire_Root *)(out->roots).items)[i]), arena, minor, err);
                         if (result != REX_OK) return result;
+                    }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
                     }
                 }
             }
@@ -12164,6 +12204,10 @@ rex_result rex_wire_TransferAccept_decode(rex_view bytes, rex_wire_TransferAccep
                         if (result != REX_OK) return result;
                         result = rex_wire_string_decode(elem, &(((rex_str *)(out->root_plan).items)[i]), arena, err);
                         if (result != REX_OK) return result;
+                    }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
                     }
                 }
             }

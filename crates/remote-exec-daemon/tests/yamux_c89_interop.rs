@@ -97,9 +97,9 @@ async fn rust_server_accepts_c89_client() {
         .await
         .expect("flush timed out")
         .expect("flush world");
-    handle.close();
 
     wait_peer(child).await;
+    handle.close();
 }
 
 #[tokio::test]

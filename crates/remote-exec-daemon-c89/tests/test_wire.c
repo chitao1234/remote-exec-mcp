@@ -3,6 +3,7 @@
 
 #include "rex/rex_envelope.h"
 #include "rex/rex_wire.h"
+#include "rex/generated/messages.h"
 #include "rex/generated/wire_types.h"
 
 static int failures;
@@ -262,6 +263,125 @@ static void test_instance_id_codec(void)
     rex_buf_free(&out);
 }
 
+static void test_contract_tables(void)
+{
+    const rex_error_spec *spec;
+
+    CHECK(rex_message_payload_for(REX_MSG_HELLO) == REX_PAYLOAD_HELLO);
+    CHECK(rex_message_payload_for(REX_MSG_RAW_DATA) == REX_PAYLOAD_NONE);
+    CHECK(rex_message_payload_for(REX_MSG_EXEC_TERMINAL) == REX_PAYLOAD_SOURCE_TERMINAL);
+    CHECK(rex_message_encoding_for(REX_MSG_HELLO) == REX_MESSAGE_ENCODING_BOOTSTRAP);
+    CHECK(rex_message_encoding_for(REX_MSG_RAW_DATA) == REX_MESSAGE_ENCODING_RAW);
+    CHECK(rex_message_encoding_for(REX_MSG_EXEC_OUTPUT_CHUNK) == REX_MESSAGE_ENCODING_TLV);
+
+    spec = rex_error_spec_by_wire("bad_request");
+    CHECK(spec != NULL);
+    CHECK(spec != NULL && spec->kind == REX_ERROR_KIND_INVALID_INPUT);
+    CHECK(spec != NULL && !spec->retryable);
+    CHECK(strcmp(rex_error_kind_name(REX_ERROR_KIND_INVALID_INPUT), "invalid_input") == 0);
+}
+
+static void test_empty_envelope(void)
+{
+    rex_buf out;
+    rex_message_kind kind;
+    rex_view decoded;
+    rex_size consumed;
+    rex_u8 marker = 0U;
+    rex_u8 two[2] = { 0x01U, 0x02U };
+    rex_view body;
+
+    body.data = &marker;
+    body.len = 0U;
+    rex_buf_init(&out);
+    CHECK(rex_envelope_encode(&out, REX_MSG_EXEC_STOPPED, body, NULL) == REX_OK);
+    CHECK(out.len == 2U);
+    CHECK(rex_envelope_decode(
+              view_of(out.data, out.len),
+              &kind,
+              &decoded,
+              &consumed,
+              NULL
+          )
+          == REX_ENVELOPE_OK);
+    CHECK(kind == REX_MSG_EXEC_STOPPED);
+    CHECK(decoded.len == 0U);
+    CHECK(rex_envelope_decode_limited(
+              view_of(out.data, out.len),
+              1U,
+              &kind,
+              &decoded,
+              &consumed,
+              NULL
+          )
+          == REX_ENVELOPE_OK);
+    CHECK(rex_envelope_decode_limited(
+              view_of(out.data, out.len),
+              0U,
+              &kind,
+              &decoded,
+              &consumed,
+              NULL
+          )
+          == REX_ENVELOPE_OK);
+    rex_buf_free(&out);
+
+    body.data = two;
+    body.len = 2U;
+    rex_buf_init(&out);
+    CHECK(rex_envelope_encode(&out, REX_MSG_ACTIVATE, body, NULL) == REX_OK);
+    CHECK(out.len == 4U);
+    CHECK(rex_envelope_decode_limited(
+              view_of(out.data, out.len),
+              2U,
+              &kind,
+              &decoded,
+              &consumed,
+              NULL
+          )
+          == REX_ENVELOPE_INVALID);
+    rex_buf_free(&out);
+}
+
+static void test_vector_trailing_bytes(void)
+{
+    static const rex_u8 valid[] = {
+        0x01U, 0x01U, 's',
+        0x02U, 0x01U, 'i',
+        0x03U, 0x08U, 0x01U, 0x06U, 0x01U, 0x01U, 'c', 0x02U, 0x01U, 'm'
+    };
+    static const rex_u8 trailing[] = {
+        0x01U, 0x01U, 's',
+        0x02U, 0x01U, 'i',
+        0x03U, 0x09U, 0x01U, 0x06U, 0x01U, 0x01U, 'c', 0x02U, 0x01U, 'm', 0x00U
+    };
+    rex_wire_ExecControlResponse value;
+    rex_arena arena;
+    rex_error err;
+
+    rex_arena_init(&arena);
+    rex_error_clear(&err);
+    CHECK(rex_wire_ExecControlResponse_decode(
+              view_of(valid, sizeof(valid)),
+              &value,
+              &arena,
+              0U,
+              &err
+          )
+          == REX_OK);
+    CHECK(value.warnings.count == 1U);
+    rex_arena_reset(&arena);
+    CHECK(rex_wire_ExecControlResponse_decode(
+              view_of(trailing, sizeof(trailing)),
+              &value,
+              &arena,
+              0U,
+              &err
+          )
+          == REX_ERR_INVALID);
+    rex_arena_reset(&arena);
+}
+
 int main(void)
 {
     test_varint();
@@ -270,6 +390,9 @@ int main(void)
     test_hello_codec();
     test_exec_output_codec();
     test_instance_id_codec();
+    test_contract_tables();
+    test_empty_envelope();
+    test_vector_trailing_bytes();
     if (failures != 0) {
         fprintf(stderr, "%d wire test failure(s)\n", failures);
         return 1;

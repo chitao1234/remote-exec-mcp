@@ -2,10 +2,16 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 struct rex_port {
     rex_u64 now_ms;
     rex_log_level level;
+    rex_block_pool *blocks;
+    rex_event *events;
+    rex_size head;
+    rex_size count;
+    rex_size capacity;
 };
 
 struct rex_proc {
@@ -32,6 +38,9 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
 
 void rex_port_close(rex_port *port)
 {
+    if (port == NULL)
+        return;
+    free(port->events);
     free(port);
 }
 
@@ -53,6 +62,52 @@ void rex_port_set_log_level(rex_port *port, rex_log_level level)
 {
     if (port != NULL)
         port->level = level;
+}
+
+void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool)
+{
+    if (port != NULL)
+        port->blocks = pool;
+}
+
+static rex_bool ensure_events(rex_port *port, rex_error *err)
+{
+    rex_size capacity;
+    rex_event *events;
+
+    if (port->head == port->count) {
+        port->head = 0U;
+        port->count = 0U;
+    }
+    if (port->count < port->capacity)
+        return REX_TRUE;
+    capacity = (port->capacity == 0U) ? 8U : port->capacity * 2U;
+    events = (rex_event *)realloc(port->events, capacity * sizeof(*events));
+    if (events == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "fake event allocation failed");
+        return REX_FALSE;
+    }
+    port->events = events;
+    port->capacity = capacity;
+    return REX_TRUE;
+}
+
+rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error *err)
+{
+    if (port == NULL || event == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid event post");
+        return REX_ERR_INVALID;
+    }
+    if (!ensure_events(port, err))
+        return REX_ERR_NOMEM;
+    port->events[port->count] = *event;
+    ++port->count;
+    return REX_OK;
+}
+
+void rex_port_wake(rex_port *port)
+{
+    REX_UNUSED(port);
 }
 
 rex_result rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_error *err)
@@ -90,17 +145,22 @@ void rex_proc_release(rex_proc *proc)
 
 int rex_port_poll_event(rex_port *port, rex_event *event)
 {
-    REX_UNUSED(port);
-    REX_UNUSED(event);
-    return 0;
+    if (port == NULL || event == NULL || port->head == port->count)
+        return 0;
+    *event = port->events[port->head];
+    port->events[port->head].block = NULL;
+    ++port->head;
+    if (port->head == port->count) {
+        port->head = 0U;
+        port->count = 0U;
+    }
+    return 1;
 }
 
 int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
 {
-    REX_UNUSED(port);
-    REX_UNUSED(event);
     REX_UNUSED(timeout_ms);
-    return 0;
+    return rex_port_poll_event(port, event);
 }
 
 void rex_port_log(rex_port *port, rex_log_level level, const char *message)

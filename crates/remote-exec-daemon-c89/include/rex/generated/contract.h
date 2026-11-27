@@ -2,6 +2,8 @@
 #ifndef REX_GENERATED_CONTRACT_H
 #define REX_GENERATED_CONTRACT_H
 
+#include "rex/rex_types.h"
+
 #define REX_PROTOCOL_MAGIC "REXIDTLV"
 #define REX_PROTOCOL_MAJOR 7U
 #define REX_PROTOCOL_MIN_MINOR 0U
@@ -11,5 +13,28 @@
 #define REX_LIMIT_MAX_ENVELOPE_BYTES 8388608ULL
 #define REX_LIMIT_MAX_PREVIEW_TOKENS 250000ULL
 #define REX_LIMIT_MAX_REVERSE_REGISTRATION_BYTES 16384ULL
+
+#define REX_ERROR_KIND_COUNT 9U
+
+typedef enum {
+    REX_ERROR_KIND_INVALID_INPUT = 0,
+    REX_ERROR_KIND_NOT_FOUND = 1,
+    REX_ERROR_KIND_PERMISSION_DENIED = 2,
+    REX_ERROR_KIND_CONFLICT = 3,
+    REX_ERROR_KIND_UNAVAILABLE = 4,
+    REX_ERROR_KIND_TIMEOUT = 5,
+    REX_ERROR_KIND_RESOURCE_EXHAUSTED = 6,
+    REX_ERROR_KIND_UNSUPPORTED = 7,
+    REX_ERROR_KIND_INTERNAL = 8,
+} rex_error_kind;
+
+typedef struct {
+    const char *wire;
+    rex_error_kind kind;
+    rex_bool retryable;
+} rex_error_spec;
+
+const char *rex_error_kind_name(rex_error_kind kind);
+const rex_error_spec *rex_error_spec_by_wire(const char *wire);
 
 #endif

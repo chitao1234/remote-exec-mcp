@@ -22,6 +22,7 @@ CORE_SRCS = \
 WIRE_SRCS = \
 	src/wire/wire.c \
 	src/wire/envelope.c \
+	src/generated/contract.c \
 	src/generated/messages.c \
 	src/generated/wire_tlv.c
 
@@ -32,7 +33,7 @@ POSIX_BACKEND_SRCS = src/port/posix/port_posix.c
 FAKE_BACKEND_SRCS = src/port/fake/port_fake.c
 OS2_BACKEND_SRCS = src/port/os2/port_os2.c
 
-POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L
+POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread
 POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(COMMON_SRCS) $(POSIX_BACKEND_SRCS))
 POSIX_BIN = $(BUILD_DIR)/remote-exec-daemon-c89
 
@@ -40,7 +41,7 @@ FAKE_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude
 FAKE_OBJS = $(patsubst %.c,$(BUILD_DIR)/fake/%.o,$(COMMON_SRCS) $(FAKE_BACKEND_SRCS))
 FAKE_BIN = $(BUILD_DIR)/remote-exec-daemon-c89-fake
 
-WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L
+WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread
 WIRE_TEST_SRCS = tests/test_wire.c src/core/error.c src/core/buf.c $(WIRE_SRCS)
 WIRE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(WIRE_TEST_SRCS))
 WIRE_TEST_BIN = $(BUILD_DIR)/test-wire
@@ -49,6 +50,27 @@ YAMUX_TEST_SRCS = tests/test_yamux.c src/core/error.c src/core/buf.c $(MUX_SRCS)
 YAMUX_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(YAMUX_TEST_SRCS))
 YAMUX_TEST_BIN = $(BUILD_DIR)/test-yamux
 
+CORE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(CORE_TEST_SRCS))
+CORE_TEST_BIN = $(BUILD_DIR)/test-core
+
+POSIX_PORT_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(POSIX_PORT_TEST_SRCS))
+POSIX_PORT_TEST_BIN = $(BUILD_DIR)/test-posix-port
+
+CORE_TEST_SRCS = \
+	tests/test_core.c \
+	src/core/error.c \
+	src/core/buf.c \
+	src/core/block.c \
+	src/core/log.c \
+	src/wire/wire.c \
+	src/port/fake/port_fake.c
+
+POSIX_PORT_TEST_SRCS = \
+	tests/test_posix_port.c \
+	src/core/error.c \
+	src/core/log.c \
+	src/port/posix/port_posix.c
+
 YAMUX_PEER_SRCS = \
 	tests/yamux_peer.c \
 	src/core/error.c \
@@ -56,6 +78,7 @@ YAMUX_PEER_SRCS = \
 	$(MUX_SRCS) \
 	src/wire/wire.c \
 	src/wire/envelope.c \
+	src/generated/contract.c \
 	src/generated/messages.c
 YAMUX_PEER_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(YAMUX_PEER_SRCS))
 YAMUX_PEER_BIN = $(BUILD_DIR)/test-yamux-peer
@@ -64,7 +87,7 @@ OS2_CFLAGS = -bt=OS2 -q -w4 -ox -i=include -i=$(WATCOM)/h -i=$(WATCOM)/h/os2
 OS2_OBJS = $(patsubst %.c,$(BUILD_DIR)/os2/%.o,$(COMMON_SRCS) $(OS2_BACKEND_SRCS))
 OS2_BIN = $(BUILD_DIR)/remote-exec-daemon-c89.exe
 
-.PHONY: all posix fake os2 test test-wire test-yamux test-yamux-peer test-fake clean
+.PHONY: all posix fake os2 test test-core test-posix-port test-wire test-yamux test-yamux-peer test-fake clean
 
 all: $(TARGET)
 
@@ -97,8 +120,20 @@ $(BUILD_DIR)/os2/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_CFLAGS) -fo=$@ $<
 
-test: posix test-wire test-yamux
+test: posix test-core test-posix-port test-wire test-yamux
 	./$(POSIX_BIN) --self-test config/daemon-c89.example.ini
+
+test-core: $(CORE_TEST_BIN)
+	./$(CORE_TEST_BIN)
+
+test-posix-port: $(POSIX_PORT_TEST_BIN)
+	./$(POSIX_PORT_TEST_BIN)
+
+$(CORE_TEST_BIN): $(CORE_TEST_OBJS)
+	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(CORE_TEST_OBJS)
+
+$(POSIX_PORT_TEST_BIN): $(POSIX_PORT_TEST_OBJS)
+	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(POSIX_PORT_TEST_OBJS)
 
 test-wire: $(WIRE_TEST_BIN)
 	./$(WIRE_TEST_BIN)
