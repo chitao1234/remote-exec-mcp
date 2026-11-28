@@ -204,14 +204,11 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
     return rex_port_poll_event(port, event);
 }
 
-void rex_port_log(rex_port *port, rex_log_level level, const char *message)
+
+void rex_port_log_line(rex_port *port, rex_log_level level, const char *line)
 {
     if (port == NULL || level == REX_LOG_OFF || level > port->level)
         return;
-    fprintf(
-        stderr,
-        "[fake][%s] %s\n",
-        rex_log_level_name(level),
-        (message != NULL) ? message : ""
-    );
+    fprintf(stderr, "%s\n", (line != NULL) ? line : "");
+    fflush(stderr);
 }

@@ -23,6 +23,7 @@ rex_result rex_core_init(
     core->port = port;
     core->config = *config;
     core->stopping = REX_FALSE;
+    core->stop_reason = "none";
 
     if (config->max_open_sessions >= 64U)
         block_count = 256U;
@@ -89,7 +90,13 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     }
     port_name = rex_port_name(core->port);
     if (strcmp(port_name, "fake") == 0) {
-        rex_log(core->port, REX_LOG_INFO, "self-test skipped on the fake port");
+        core->stop_reason = "self_test_skipped";
+        {
+            rex_log_line line;
+            rex_log_begin(&line, REX_LOG_INFO, "self_test", "skipped");
+            rex_log_str(&line, "reason", "fake port has no spawn");
+            rex_log_flush(core->port, &line);
+        }
         return REX_OK;
     }
     shell = (strcmp(port_name, "os2") == 0) ? "cmd.exe" : "/bin/sh";
@@ -158,8 +165,12 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
             result = REX_ERR_INVALID;
         }
     }
-    if (result != REX_OK)
+    if (result != REX_OK) {
+        core->stop_reason = "self_test_failed";
         rex_proc_kill(proc);
+    } else {
+        core->stop_reason = "self_test_ok";
+    }
     rex_proc_release(proc);
     rex_buf_free(&output);
     return result;

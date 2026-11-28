@@ -82,6 +82,6 @@ void rex_proc_release(rex_proc *proc);
 
 int rex_port_poll_event(rex_port *port, rex_event *event);
 int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms);
-void rex_port_log(rex_port *port, rex_log_level level, const char *message);
+void rex_port_log_line(rex_port *port, rex_log_level level, const char *line);
 
 #endif

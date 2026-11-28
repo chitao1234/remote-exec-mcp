@@ -67,28 +67,62 @@ int main(int argc, char **argv)
 
     result = rex_core_init(&core, port, &config, &err);
     if (result != REX_OK) {
-        fprintf(stderr, "core: %s\n", err.message);
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_ERROR, "daemon", "core init failed");
+        rex_log_result(&line, result);
+        rex_log_str(&line, "message", err.message);
+        rex_log_flush(port, &line);
         rex_port_close(port);
         return 1;
     }
 
-    rex_log(port, REX_LOG_INFO, "c89 daemon starting");
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_INFO, "daemon", "starting");
+        rex_log_str(&line, "target", config.target);
+        rex_log_flush(port, &line);
+    }
 
     if (!run)
         self_test = REX_TRUE;
 
     if (run) {
         result = rex_reverse_run(&core, &err);
-        if (result != REX_OK)
-            fprintf(stderr, "run: %s\n", err.message);
+        if (result != REX_OK && core.stop_reason[0] == 'n') {
+            rex_log_line line;
+            rex_log_begin(&line, REX_LOG_ERROR, "reverse", "run failed");
+            rex_log_result(&line, result);
+            rex_log_str(&line, "message", err.message);
+            rex_log_flush(port, &line);
+            core.stop_reason = "error";
+        }
     }
     if (self_test) {
         result = rex_core_self_test(&core, &err);
-        if (result != REX_OK)
-            fprintf(stderr, "self-test: %s\n", err.message);
+        if (result != REX_OK) {
+            rex_log_line line;
+            rex_log_begin(&line, REX_LOG_ERROR, "self_test", "failed");
+            rex_log_result(&line, result);
+            rex_log_str(&line, "message", err.message);
+            rex_log_flush(port, &line);
+        }
     }
 
-    rex_log(port, REX_LOG_INFO, "c89 daemon stopping");
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_INFO, "daemon", "stopping");
+        rex_log_str(
+            &line,
+            "reason",
+            (core.stop_reason != NULL) ? core.stop_reason : "unknown"
+        );
+        rex_log_uint(
+            &line,
+            "uptime_ms",
+            (unsigned long)(rex_port_now_ms(port) - core.started_ms)
+        );
+        rex_log_flush(port, &line);
+    }
     rex_core_shutdown(&core);
     rex_port_close(port);
     return (result == REX_OK) ? 0 : 1;

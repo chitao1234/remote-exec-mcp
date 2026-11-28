@@ -1,7 +1,17 @@
 #include "rex/rex_log.h"
 #include "rex/rex_port.h"
 
+#include <stdio.h>
 #include <string.h>
+#include <time.h>
+
+#if defined(__WATCOMC__)
+#define INCL_DOS
+#define INCL_DOSERRORS
+#include <os2.h>
+#else
+#include <sys/time.h>
+#endif
 
 const char *rex_log_level_name(rex_log_level level)
 {
@@ -16,6 +26,8 @@ const char *rex_log_level_name(rex_log_level level)
         return "info";
     case REX_LOG_DEBUG:
         return "debug";
+    case REX_LOG_TRACE:
+        return "trace";
     }
     return "unknown";
 }
@@ -44,12 +56,183 @@ rex_bool rex_log_level_parse(const char *name, rex_log_level *out)
         *out = REX_LOG_DEBUG;
         return REX_TRUE;
     }
+    if (strcmp(name, "trace") == 0) {
+        *out = REX_LOG_TRACE;
+        return REX_TRUE;
+    }
     return REX_FALSE;
 }
 
-void rex_log(struct rex_port *port, rex_log_level level, const char *message)
+static void log_append(rex_log_line *line, const char *text, rex_size length)
 {
-    if (port == NULL)
+    if (line == NULL || text == NULL || line->failed)
         return;
-    rex_port_log(port, level, message);
+    if (length >= sizeof(line->data) - line->len) {
+        line->failed = 1;
+        return;
+    }
+    memcpy(line->data + line->len, text, length);
+    line->len += length;
+    line->data[line->len] = '\0';
 }
+
+static void log_field_prefix(rex_log_line *line, const char *name)
+{
+    log_append(line, " ", 1U);
+    log_append(line, name, strlen(name));
+    log_append(line, "=", 1U);
+}
+
+void rex_log_begin(
+    rex_log_line *line,
+    rex_log_level level,
+    const char *component,
+    const char *message
+)
+{
+    if (line == NULL)
+        return;
+    memset(line, 0, sizeof(*line));
+    line->level = level;
+    line->component = component;
+    line->message = message;
+}
+
+void rex_log_str(rex_log_line *line, const char *name, const char *value)
+{
+    if (line == NULL || name == NULL || value == NULL)
+        return;
+    log_field_prefix(line, name);
+    log_append(line, "`", 1U);
+    log_append(line, value, strlen(value));
+    log_append(line, "`", 1U);
+}
+
+void rex_log_uint(rex_log_line *line, const char *name, unsigned long value)
+{
+    char text[32];
+    int length;
+
+    if (line == NULL || name == NULL)
+        return;
+    length = snprintf(text, sizeof(text), "%lu", value);
+    if (length < 0)
+        return;
+    log_field_prefix(line, name);
+    log_append(line, text, (rex_size)length);
+}
+
+void rex_log_int(rex_log_line *line, const char *name, long value)
+{
+    char text[32];
+    int length;
+
+    if (line == NULL || name == NULL)
+        return;
+    length = snprintf(text, sizeof(text), "%ld", value);
+    if (length < 0)
+        return;
+    log_field_prefix(line, name);
+    log_append(line, text, (rex_size)length);
+}
+
+void rex_log_result(rex_log_line *line, rex_result result)
+{
+    rex_log_str(line, "result", rex_result_name(result));
+}
+
+void rex_log_errno(rex_log_line *line, int error)
+{
+    rex_log_int(line, "errno", (long)error);
+}
+
+void rex_log_apiret(rex_log_line *line, unsigned long rc)
+{
+    rex_log_uint(line, "apiret", rc);
+}
+
+static void log_timestamp(char *out, rex_size capacity)
+{
+#if defined(__WATCOMC__)
+    DATETIME now;
+    memset(&now, 0, sizeof(now));
+    if (DosGetDateTime(&now) != NO_ERROR) {
+        snprintf(out, capacity, "0000-00-00 00:00:00.000");
+        return;
+    }
+    snprintf(
+        out,
+        capacity,
+        "%04u-%02u-%02u %02u:%02u:%02u.%03u",
+        (unsigned)now.year,
+        (unsigned)now.month,
+        (unsigned)now.day,
+        (unsigned)now.hours,
+        (unsigned)now.minutes,
+        (unsigned)now.seconds,
+        (unsigned)now.hundredths * 10U
+    );
+#else
+    struct timeval tv;
+    struct tm value;
+    memset(&tv, 0, sizeof(tv));
+    memset(&value, 0, sizeof(value));
+    if (gettimeofday(&tv, NULL) != 0
+        || localtime_r(&tv.tv_sec, &value) == NULL) {
+        snprintf(out, capacity, "0000-00-00 00:00:00.000");
+        return;
+    }
+    snprintf(
+        out,
+        capacity,
+        "%04d-%02d-%02d %02d:%02d:%02d.%03d",
+        value.tm_year + 1900,
+        value.tm_mon + 1,
+        value.tm_mday,
+        value.tm_hour,
+        value.tm_min,
+        value.tm_sec,
+        (int)(tv.tv_usec / 1000)
+    );
+#endif
+}
+
+void rex_log_flush(struct rex_port *port, rex_log_line *line)
+{
+    char timestamp[40];
+    char level[8];
+    char output[1200];
+    const char *component;
+    const char *message;
+    const char *fields;
+    int length;
+
+    if (port == NULL || line == NULL || line->level == REX_LOG_OFF)
+        return;
+    component = (line->component != NULL) ? line->component : "daemon";
+    message = (line->message != NULL) ? line->message : "";
+    fields = (line->len != 0U) ? line->data : "";
+    log_timestamp(timestamp, sizeof(timestamp));
+    length = snprintf(level, sizeof(level), "%s", rex_log_level_name(line->level));
+    if (length < 0)
+        level[0] = '\0';
+    else {
+        int index;
+        for (index = 0; index < length; ++index) {
+            if (level[index] >= 'a' && level[index] <= 'z')
+                level[index] = (char)(level[index] - 'a' + 'A');
+        }
+    }
+    snprintf(
+        output,
+        sizeof(output),
+        "%s %-5s %s %s%s",
+        timestamp,
+        level,
+        component,
+        message,
+        fields
+    );
+    rex_port_log_line(port, line->level, output);
+}
+

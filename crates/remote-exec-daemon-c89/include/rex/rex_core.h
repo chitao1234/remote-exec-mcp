@@ -10,6 +10,7 @@ typedef struct {
     rex_config config;
     rex_block_pool blocks;
     rex_bool stopping;
+    const char *stop_reason;
     rex_u64 started_ms;
 } rex_core;
 

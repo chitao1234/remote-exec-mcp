@@ -1263,11 +1263,12 @@ static void log_encoding_fallback(rex_proc *proc)
     if (proc->fallback_logged)
         return;
     proc->fallback_logged = REX_TRUE;
-    rex_log(
-        proc->port,
-        REX_LOG_DEBUG,
-        "exec output encoding fell back to UTF-8"
-    );
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_DEBUG, "encoding", "output fallback");
+        rex_log_str(&line, "to", "utf-8");
+        rex_log_flush(proc->port, &line);
+    }
 }
 
 static void reader_main(void *argument)
@@ -1787,14 +1788,11 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
     return rex_port_poll_event(port, event);
 }
 
-void rex_port_log(rex_port *port, rex_log_level level, const char *message)
+
+void rex_port_log_line(rex_port *port, rex_log_level level, const char *line)
 {
     if (port == NULL || level == REX_LOG_OFF || level > port->level)
         return;
-    fprintf(
-        stderr,
-        "[os2][%s] %s\n",
-        rex_log_level_name(level),
-        (message != NULL) ? message : ""
-    );
+    fprintf(stderr, "%s\n", (line != NULL) ? line : "");
+    fflush(stderr);
 }
