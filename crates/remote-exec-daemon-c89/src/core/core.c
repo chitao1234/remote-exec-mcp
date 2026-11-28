@@ -70,8 +70,8 @@ rex_result rex_core_poll(rex_core *core, rex_u32 timeout_ms, rex_error *err)
     if (got == 0)
         return REX_OK;
 
-    /* The protocol state machine lands in M3/M4. Until then, own the block
-       and release it so no event source can leak the pool. */
+    /* The reverse runtime owns the protocol state machine.  This poll is only
+       used by the self-test, so drain the event and return its block. */
     if (event.block != NULL)
         rex_block_release(&core->blocks, event.block);
     return REX_OK;
