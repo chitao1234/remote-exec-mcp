@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "rex/rex_port.h"
 
@@ -91,6 +92,70 @@ static void test_eof_once(void)
     rex_block_pool_free(&pool);
 }
 
+static void sleep_ms(long ms)
+{
+    struct timespec delay;
+
+    delay.tv_sec = ms / 1000L;
+    delay.tv_nsec = (ms % 1000L) * 1000000L;
+    nanosleep(&delay, NULL);
+}
+
+static void test_detached_stdin_release(void)
+{
+    rex_error error;
+    rex_port *port = NULL;
+    rex_block_pool pool;
+    rex_spawn_req request;
+    rex_proc *proc = NULL;
+    static unsigned char chunk[4096];
+    rex_u32 offset;
+    rex_u64 start;
+    rex_u64 elapsed;
+
+    if (access("/usr/bin/setsid", X_OK) != 0
+        && access("/bin/setsid", X_OK) != 0)
+        return;
+    rex_error_clear(&error);
+    if (rex_block_pool_init(&pool, 4096U, 8U, &error) != REX_OK) {
+        CHECK(0);
+        return;
+    }
+    if (rex_port_open(&port, &error) != REX_OK) {
+        CHECK(0);
+        rex_block_pool_free(&pool);
+        return;
+    }
+    rex_port_set_block_pool(port, &pool);
+    memset(&request, 0, sizeof(request));
+    request.shell = "/bin/sh";
+    request.command = "setsid sh -c 'sleep 2'";
+    request.workdir = "/tmp";
+    if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
+        CHECK(0);
+        rex_port_close(port);
+        rex_block_pool_free(&pool);
+        return;
+    }
+    sleep_ms(200);
+    memset(chunk, 'x', sizeof(chunk));
+    offset = 0U;
+    while (offset < 1048576U) {
+        rex_u32 part = 1048576U - offset;
+        if (part > sizeof(chunk))
+            part = (rex_u32)sizeof(chunk);
+        if (rex_stdin_submit(proc, chunk, part, &error) != REX_OK)
+            break;
+        offset += part;
+    }
+    start = rex_port_now_ms(port);
+    rex_proc_release(proc);
+    elapsed = rex_port_now_ms(port) - start;
+    CHECK(elapsed < 1000U);
+    rex_port_close(port);
+    rex_block_pool_free(&pool);
+}
+
 int main(void)
 {
     rex_port *port;
@@ -109,6 +174,7 @@ int main(void)
     pthread_join(thread, NULL);
     rex_port_close(port);
     test_eof_once();
+    test_detached_stdin_release();
     if (failures != 0) {
         fprintf(stderr, "%d posix port test failure(s)\n", failures);
         return 1;
