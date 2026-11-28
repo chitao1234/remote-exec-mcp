@@ -18,7 +18,8 @@ CORE_SRCS = \
 	src/core/block.c \
 	src/core/log.c \
 	src/core/config.c \
-	src/core/core.c
+	src/core/core.c \
+	src/core/crash.c
 
 WIRE_SRCS = \
 	src/wire/wire.c \
@@ -93,7 +94,7 @@ YAMUX_PEER_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(YAMUX_PEER_SRCS))
 YAMUX_PEER_BIN = $(BUILD_DIR)/test-yamux-peer
 
 OS2TK_INCLUDE = $(BUILD_DIR)/os2tk-h
-OS2_CFLAGS = -bt=OS2 -q -w4 -ox \
+OS2_CFLAGS = -bt=OS2 -q -w4 -ox -of+ \
 	-i=include -i=$(OS2TK_INCLUDE) -i=$(WATCOM)/h -i=$(WATCOM)/h/os2 \
 	-DTCPV40HDRS -DBSD_SELECT -DINCL_NOPMAPI
 OS2_OBJS = $(patsubst %.c,$(BUILD_DIR)/os2/%.o,$(COMMON_SRCS) $(OS2_BACKEND_SRCS))
@@ -129,6 +130,7 @@ PEER_COMMON_SRCS = \
 	src/core/buf.c \
 	src/core/block.c \
 	src/core/log.c \
+	src/core/crash.c \
 	$(WIRE_SRCS) \
 	$(MUX_SRCS)
 POSIX_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_posix.c src/port/posix/port_posix.c $(NET_POSIX_SRCS)
@@ -150,7 +152,8 @@ RUNNER_SRCS = \
 	src/core/error.c \
 	src/core/buf.c \
 	src/core/block.c \
-	src/core/log.c
+	src/core/log.c \
+	src/core/crash.c
 POSIX_RUNNER_SRCS = $(RUNNER_SRCS) src/core/mutex_posix.c src/port/posix/port_posix.c $(NET_POSIX_SRCS)
 POSIX_RUNNER_OBJS = $(patsubst %.c,$(BUILD_DIR)/runner/%.o,$(POSIX_RUNNER_SRCS))
 POSIX_RUNNER_BIN = $(BUILD_DIR)/run-tests

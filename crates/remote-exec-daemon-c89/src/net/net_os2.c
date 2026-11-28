@@ -438,7 +438,8 @@ void rex_net_close(rex_net *net)
 {
     if (net == NULL)
         return;
+    /* SO32DLL sockets are independent of the Watcom CRT file handles. */
     if (net->fd >= 0)
-        close(net->fd);
+        net_close_fd(net->fd);
     free(net);
 }

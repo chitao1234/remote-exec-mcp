@@ -32,6 +32,7 @@
 
 #include "rex/rex_block.h"
 #include "rex/rex_buf.h"
+#include "rex/rex_crash.h"
 #include "rex/rex_encoding.h"
 #include "rex/rex_envelope.h"
 #include "rex/rex_error.h"
@@ -237,8 +238,8 @@ static void peer_dump(peer *self)
     }
     if (self->daemon_log.len != 0U) {
         shown = self->daemon_log.len;
-        if (shown > 2048U)
-            shown = 2048U;
+        if (shown > 4096U)
+            shown = 4096U;
         fprintf(stderr, "  daemon log (last %lu bytes):\n", (unsigned long)shown);
         (void)fwrite(
             self->daemon_log.data + self->daemon_log.len - shown,
@@ -2045,6 +2046,54 @@ static void test_encoding_api(peer *self)
                         == 0;
             }
             (void)CHECK_INT(self, "encoding roundtrip", 1, roundtrip_ok);
+            {
+                char junk[128];
+                rex_size index2;
+                unsigned pass;
+
+                for (index2 = 0U; index2 < (rex_size)sizeof(junk); ++index2)
+                    junk[index2] = (char)(0x80U + index2);
+                rex_buf_clear(&carry);
+                rex_buf_clear(&output);
+                for (pass = 0U; pass < 4U; ++pass) {
+                    result = rex_encoding_output(
+                        encoding,
+                        junk,
+                        (rex_size)sizeof(junk),
+                        &carry,
+                        &output,
+                        REX_FALSE,
+                        NULL,
+                        &error
+                    );
+                    (void)CHECK_INT(self, "raw output result", REX_OK, result);
+                    (void)CHECK_INT(
+                        self,
+                        "raw carry bounded",
+                        1,
+                        carry.len <= 16U
+                    );
+                    if (result != REX_OK)
+                        break;
+                }
+                result = rex_encoding_output(
+                    encoding,
+                    junk,
+                    0U,
+                    &carry,
+                    &output,
+                    REX_TRUE,
+                    NULL,
+                    &error
+                );
+                (void)CHECK_INT(self, "raw flush result", REX_OK, result);
+                (void)CHECK_INT(
+                    self,
+                    "raw output valid utf8",
+                    1,
+                    utf8_valid(&output)
+                );
+            }
             rex_buf_free(&output);
             rex_buf_free(&carry);
             rex_encoding_destroy(encoding);
@@ -2756,7 +2805,7 @@ static int write_config(
     fprintf(file, "max_open_sessions = 8\n");
     fprintf(file, "request_timeout_ms = %u\n", PEER_REQUEST_TIMEOUT_MS);
     fprintf(file, "max_envelope_bytes = 1048576\n");
-    fprintf(file, "log_level = debug\n");
+    fprintf(file, "log_level = info\n");
     if (fclose(file) != 0) {
         NOTE("cannot write the peer daemon config");
         return 0;
@@ -3334,6 +3383,8 @@ static void test_peer_close(peer *self)
     deadline = now_ms(self) + 10000U;
     while (now_ms(self) < deadline) {
         if (rex_port_wait_event(self->port, &event, 100U) > 0) {
+            if (event.type == REX_EVENT_OUTPUT && event.block != NULL)
+                append_log(self, event.block->data, event.block->len);
             if (event.block != NULL)
                 rex_block_release(&self->blocks, event.block);
             if (event.type == REX_EVENT_EXIT && event.proc == self->daemon) {
@@ -3423,7 +3474,7 @@ static const peer_case peer_cases[] = {
     { "peer close", test_peer_close }
 };
 
-int main(int argc, char **argv)
+static int program_main(int argc, char **argv)
 {
     peer self;
     char directory[PEER_PATH_BYTES];
@@ -3644,4 +3695,19 @@ int main(int argc, char **argv)
     }
     printf("peer tests passed (%u checks)\n", self.checks);
     return 0;
+}
+
+int main(int argc, char **argv)
+{
+    int result;
+#if defined(__WATCOMC__)
+    /* --exit/--bytes helpers also return through CRT process teardown. */
+    EXCEPTIONREGISTRATIONRECORD record;
+    rex_crash_install(&record);
+#endif
+    result = program_main(argc, argv);
+#if defined(__WATCOMC__)
+    DosUnsetExceptionHandler(&record);
+#endif
+    return result;
 }

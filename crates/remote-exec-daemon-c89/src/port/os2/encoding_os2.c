@@ -387,6 +387,12 @@ typedef enum {
     REX_CONVERT_FAILED
 } rex_convert_status;
 
+/* UCONV allocates conversion state on the caller stack; keep a single
+   conversion well below the observed overflow point.  A partial sequence
+   stuck at the end of a block is at most a few bytes, not a whole block. */
+#define REX_CONVERT_MAX_INPUT (64U * 1024U)
+#define REX_CONVERT_MAX_CARRY 16U
+
 static rex_convert_status convert_with_object(
     UconvObject object,
     const rex_u8 *data,
@@ -406,6 +412,8 @@ static rex_convert_status convert_with_object(
     int rc;
 
     *consumed = 0U;
+    if (len > REX_CONVERT_MAX_INPUT)
+        return REX_CONVERT_FAILED;
     capacity = len + 1U;
     ucs = (UniChar *)malloc(capacity * sizeof(UniChar));
     if (ucs == NULL)
@@ -434,11 +442,21 @@ static rex_convert_status convert_with_object(
             return REX_CONVERT_OK;
         }
         if (rc == UCONV_EINVAL && allow_partial) {
+            /* UCONV reports the number of unconsumed input bytes in
+               inbytes, not the number consumed. */
+            size_t tail = (inbytes <= len) ? inbytes : len;
+
+            /* No progress, or a tail larger than a real partial sequence,
+               must not enter the carry: retry through the sanitizer. */
+            if (tail == 0U || tail > REX_CONVERT_MAX_CARRY) {
+                free(ucs);
+                return REX_CONVERT_FAILED;
+            }
             if (append_ucs(out, ucs, written) != REX_OK) {
                 free(ucs);
                 return REX_CONVERT_FAILED;
             }
-            *consumed = (inbytes <= len) ? (len - inbytes) : 0U;
+            *consumed = len - tail;
             free(ucs);
             return REX_CONVERT_INCOMPLETE;
         }
@@ -669,16 +687,31 @@ rex_result rex_encoding_output(
         if (status == REX_CONVERT_INCOMPLETE) {
             if (flush) {
                 result = append_utf8_codepoint(out, 0xFFFDU);
-            } else if (consumed <= raw.len) {
-                result = rex_buf_append(
-                    carry,
-                    raw.data + consumed,
-                    raw.len - consumed,
-                    err
-                );
-            } else {
-                result = REX_OK;
+                rex_buf_free(&raw);
+                return result;
             }
+            if (consumed > raw.len
+                || raw.len - consumed > REX_CONVERT_MAX_CARRY) {
+                /* Never let a stuck conversion turn the carry into an
+                   unbounded copy of the input. */
+                result = fallback_utf8(
+                    encoding,
+                    raw.data,
+                    raw.len,
+                    carry,
+                    out,
+                    flush,
+                    used_fallback
+                );
+                rex_buf_free(&raw);
+                return result;
+            }
+            result = rex_buf_append(
+                carry,
+                raw.data + consumed,
+                raw.len - consumed,
+                err
+            );
             rex_buf_free(&raw);
             return result;
         }

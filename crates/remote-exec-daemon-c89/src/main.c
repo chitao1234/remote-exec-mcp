@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "rex/rex_config.h"
+#include "rex/rex_crash.h"
 #include "rex/rex_core.h"
 #include "rex/rex_log.h"
 #include "rex/rex_port.h"
@@ -18,7 +19,7 @@ static void usage(const char *program)
     );
 }
 
-int main(int argc, char **argv)
+static int program_main(int argc, char **argv)
 {
     rex_config config;
     rex_error err;
@@ -135,4 +136,19 @@ int main(int argc, char **argv)
     rex_core_shutdown(&core);
     rex_port_close(port);
     return (result == REX_OK) ? 0 : 1;
+}
+
+int main(int argc, char **argv)
+{
+    int result;
+#if defined(__WATCOMC__)
+    /* Unregister before this frame returns to CRT process teardown. */
+    EXCEPTIONREGISTRATIONRECORD record;
+    rex_crash_install(&record);
+#endif
+    result = program_main(argc, argv);
+#if defined(__WATCOMC__)
+    DosUnsetExceptionHandler(&record);
+#endif
+    return result;
 }

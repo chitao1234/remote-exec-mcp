@@ -1795,7 +1795,19 @@ static rex_result flush_tx(reverse_state *state, rex_error *err)
 {
     while (state->tx_offset < state->tx.len) {
         rex_size sent = 0U;
-        rex_result result = rex_net_send_partial(
+        rex_result result;
+
+        if (state->tx.data == NULL) {
+            rex_log_line line;
+            rex_log_begin(&line, REX_LOG_ERROR, "reverse", "tx buffer is null");
+            rex_log_uint(&line, "len", state->tx.len);
+            rex_log_uint(&line, "offset", state->tx_offset);
+            rex_log_flush(state->core->port, &line);
+            state->tx_offset = 0U;
+            rex_buf_clear(&state->tx);
+            return REX_ERR_INTERNAL;
+        }
+        result = rex_net_send_partial(
             state->net,
             state->tx.data + state->tx_offset,
             state->tx.len - state->tx_offset,
@@ -1804,8 +1816,16 @@ static rex_result flush_tx(reverse_state *state, rex_error *err)
         );
         if (result == REX_ERR_AGAIN)
             return REX_OK;
-        if (result != REX_OK)
+        if (result != REX_OK) {
+            rex_log_line line;
+            rex_log_begin(&line, REX_LOG_ERROR, "reverse", "tx send failed");
+            rex_log_uint(&line, "len", state->tx.len);
+            rex_log_uint(&line, "offset", state->tx_offset);
+            rex_log_uint(&line, "cap", state->tx.cap);
+            rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+            rex_log_flush(state->core->port, &line);
             return result;
+        }
         state->tx_offset += sent;
     }
     if (state->tx_offset == state->tx.len) {
@@ -1923,11 +1943,18 @@ static void shutdown_sessions(reverse_state *state)
 {
     exec_session *session = state->sessions;
 
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_INFO, "reverse", "shutdown sessions start");
+        rex_log_flush(state->core->port, &line);
+    }
     while (session != NULL) {
         exec_session *next = session->next;
+        log_session_event(state, REX_LOG_DEBUG, "shutdown release start", session);
         release_pending_blocks(state, session);
         if (session->proc != NULL)
             rex_proc_release(session->proc);
+        log_session_event(state, REX_LOG_DEBUG, "shutdown release done", session);
         free(session);
         session = next;
     }

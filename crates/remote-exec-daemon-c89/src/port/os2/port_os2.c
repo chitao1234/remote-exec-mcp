@@ -7,13 +7,15 @@
 
 #define INCL_DOS
 #define INCL_DOSERRORS
+#define INCL_DOSEXCEPTIONS
 #include <os2.h>
 
 #include "rex/rex_buf.h"
+#include "rex/rex_crash.h"
 #include "rex/rex_encoding.h"
 #include "rex/rex_port.h"
 
-#define REX_OS2_THREAD_STACK 32768U
+#define REX_OS2_THREAD_STACK (4U * 1024U * 1024U)
 #define REX_OS2_PIPE_BYTES 4096U
 #define REX_OS2_OUTPUT_BYTES 16384U
 #define REX_OS2_WAIT_SLICE 100U
@@ -41,16 +43,33 @@ typedef struct {
 
 static void kill_process_tree(PID pid);
 static void wait_thread(TID *tid);
+static void port_log(rex_port *port, rex_log_level level, const char *message);
+static void port_log_pid(
+    rex_port *port,
+    rex_log_level level,
+    const char *message,
+    unsigned long pid
+);
 
 static void spawn_watchdog(void *argument)
 {
+#if defined(__WATCOMC__)
+    EXCEPTIONREGISTRATIONRECORD crash_record;
+#endif
     spawn_watch *watch = (spawn_watch *)argument;
     APIRET rc = DosWaitEventSem(watch->done, watch->timeout_ms);
+
+#if defined(__WATCOMC__)
+    rex_crash_install(&crash_record);
+#endif
 
     if (rc == ERROR_TIMEOUT && !watch->finished) {
         watch->timed_out = 1;
         kill_process_tree(watch->pid);
     }
+#if defined(__WATCOMC__)
+    DosUnsetExceptionHandler(&crash_record);
+#endif
     _endthread();
 }
 
@@ -1276,8 +1295,15 @@ static void log_encoding_fallback(rex_proc *proc)
 
 static void reader_main(void *argument)
 {
+#if defined(__WATCOMC__)
+    EXCEPTIONREGISTRATIONRECORD crash_record;
+#endif
     rex_proc *proc = (rex_proc *)argument;
     rex_bool eof_reported = REX_FALSE;
+
+#if defined(__WATCOMC__)
+    rex_crash_install(&crash_record);
+#endif
 
     for (;;) {
         rex_block *block = NULL;
@@ -1377,12 +1403,22 @@ static void reader_main(void *argument)
     if (!eof_reported)
         post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
     close_handle(&proc->output_read);
+#if defined(__WATCOMC__)
+    DosUnsetExceptionHandler(&crash_record);
+#endif
     _endthread();
 }
 
 static void writer_main(void *argument)
 {
+#if defined(__WATCOMC__)
+    EXCEPTIONREGISTRATIONRECORD crash_record;
+#endif
     rex_proc *proc = (rex_proc *)argument;
+
+#if defined(__WATCOMC__)
+    rex_crash_install(&crash_record);
+#endif
 
     for (;;) {
         rex_buf batch;
@@ -1427,17 +1463,27 @@ static void writer_main(void *argument)
             break;
         }
     }
+#if defined(__WATCOMC__)
+    DosUnsetExceptionHandler(&crash_record);
+#endif
     _endthread();
 }
 
 static void waiter_main(void *argument)
 {
+#if defined(__WATCOMC__)
+    EXCEPTIONREGISTRATIONRECORD crash_record;
+#endif
     rex_proc *proc = (rex_proc *)argument;
     RESULTCODES result_codes;
     PID waited = 0U;
     APIRET rc;
     int code = 0;
     int signal_number = 0;
+
+#if defined(__WATCOMC__)
+    rex_crash_install(&crash_record);
+#endif
 
     memset(&result_codes, 0, sizeof(result_codes));
     rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, proc->pid);
@@ -1457,6 +1503,9 @@ static void waiter_main(void *argument)
         release_mutex(proc->mutex);
     }
     post_proc_event(proc, REX_EVENT_EXIT, NULL, 0U, code, signal_number, REX_OK);
+#if defined(__WATCOMC__)
+    DosUnsetExceptionHandler(&crash_record);
+#endif
     _endthread();
 }
 
@@ -1578,6 +1627,7 @@ rex_result rex_spawn(
         return result;
     }
     proc->pid = pid;
+    port_log_pid(port, REX_LOG_DEBUG, "proc spawned", (unsigned long)pid);
     proc->stdin_write = stdin_write;
     proc->output_read = output_read;
     rex_buf_init(&proc->stdin_queue);
@@ -1686,8 +1736,11 @@ static void proc_stop(rex_proc *proc)
         pid = proc->pid;
     }
     post_event(proc->stdin_event);
-    if (pid != 0U)
+    if (pid != 0U) {
+        port_log_pid(proc->port, REX_LOG_DEBUG, "proc kill tree", (unsigned long)pid);
         kill_process_tree(pid);
+        port_log_pid(proc->port, REX_LOG_DEBUG, "proc kill tree done", (unsigned long)pid);
+    }
 }
 
 void rex_proc_interrupt(rex_proc *proc)
@@ -1701,24 +1754,50 @@ void rex_proc_kill(rex_proc *proc)
     proc_stop(proc);
 }
 
+static void port_log(rex_port *port, rex_log_level level, const char *message)
+{
+    rex_log_line line;
+
+    rex_log_begin(&line, level, "port", message);
+    rex_log_flush(port, &line);
+}
+
+static void port_log_pid(
+    rex_port *port,
+    rex_log_level level,
+    const char *message,
+    unsigned long pid
+)
+{
+    rex_log_line line;
+
+    rex_log_begin(&line, level, "port", message);
+    rex_log_uint(&line, "pid", pid);
+    rex_log_flush(port, &line);
+}
+
 void rex_proc_release(rex_proc *proc)
 {
     TID tid;
 
     if (proc == NULL)
         return;
+    port_log(proc->port, REX_LOG_DEBUG, "proc release start");
     proc_stop(proc);
     if (proc->reader_started) {
         tid = (TID)proc->reader_tid;
         wait_thread(&tid);
+        port_log(proc->port, REX_LOG_DEBUG, "proc reader joined");
     }
     if (proc->writer_started) {
         tid = (TID)proc->writer_tid;
         wait_thread(&tid);
+        port_log(proc->port, REX_LOG_DEBUG, "proc writer joined");
     }
     if (proc->waiter_started) {
         tid = (TID)proc->waiter_tid;
         wait_thread(&tid);
+        port_log(proc->port, REX_LOG_DEBUG, "proc waiter joined");
     } else if (proc->pid != 0U) {
         RESULTCODES result_codes;
         PID waited = 0U;
@@ -1743,6 +1822,7 @@ void rex_proc_release(rex_proc *proc)
         close_event(proc->stdin_event);
         close_mutex(proc->mutex);
     }
+    port_log(proc->port, REX_LOG_DEBUG, "proc release done");
     free(proc);
 }
 
