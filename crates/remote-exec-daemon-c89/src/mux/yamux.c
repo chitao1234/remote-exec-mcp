@@ -47,6 +47,26 @@ struct rex_yamux {
     rex_size pending_cap;
 };
 
+#if defined(REX_YAMUX_TEST)
+static int yamux_test_fail_events;
+static int yamux_test_fail_data;
+
+void rex_yamux_test_fail_events(int enabled)
+{
+    yamux_test_fail_events = enabled;
+}
+
+void rex_yamux_test_fail_data(int enabled)
+{
+    yamux_test_fail_data = enabled;
+}
+
+rex_size rex_yamux_test_event_count(const rex_yamux *connection)
+{
+    return connection != NULL ? connection->event_count : 0U;
+}
+#endif
+
 static rex_u16 read_be16(const rex_u8 *data)
 {
     return (rex_u16)(((rex_u16)data[0] << 8) | (rex_u16)data[1]);
@@ -187,6 +207,12 @@ static rex_bool ensure_events(rex_yamux *connection, rex_error *err)
     }
     if (connection->event_count < connection->event_cap)
         return REX_TRUE;
+#if defined(REX_YAMUX_TEST)
+    if (yamux_test_fail_events) {
+        rex_error_set(err, REX_ERR_NOMEM, "yamux event allocation failed");
+        return REX_FALSE;
+    }
+#endif
     capacity = (connection->event_cap == 0U) ? 8U : connection->event_cap * 2U;
     events = (rex_yamux_event *)realloc(
         connection->events,
@@ -251,20 +277,25 @@ static rex_bool ensure_pending(rex_yamux *connection, rex_error *err)
     return REX_TRUE;
 }
 
-static void emit_event(rex_yamux *connection, rex_yamux_event_type type, rex_u32 stream_id)
+static rex_bool emit_event(
+    rex_yamux *connection,
+    rex_yamux_event_type type,
+    rex_u32 stream_id
+)
 {
     rex_yamux_event *event;
 
     if (!ensure_events(connection, NULL))
-        return;
+        return REX_FALSE;
     event = &connection->events[connection->event_count];
     memset(event, 0, sizeof(*event));
     event->type = type;
     event->stream_id = stream_id;
     ++connection->event_count;
+    return REX_TRUE;
 }
 
-static void emit_data(
+static rex_bool emit_data(
     rex_yamux *connection,
     rex_u32 stream_id,
     const rex_u8 *data,
@@ -272,37 +303,46 @@ static void emit_data(
 )
 {
     rex_yamux_event *event;
+    rex_u8 *copy = NULL;
 
     if (!ensure_events(connection, NULL))
-        return;
+        return REX_FALSE;
+    if (len != 0U) {
+#if defined(REX_YAMUX_TEST)
+        if (yamux_test_fail_data)
+            return REX_FALSE;
+#endif
+        copy = (rex_u8 *)malloc(len);
+        if (copy == NULL)
+            return REX_FALSE;
+        memcpy(copy, data, len);
+    }
     event = &connection->events[connection->event_count];
     memset(event, 0, sizeof(*event));
     event->type = REX_YAMUX_EV_STREAM_DATA;
     event->stream_id = stream_id;
     event->len = len;
-    if (len != 0U) {
-        event->data = (rex_u8 *)malloc(len);
-        if (event->data == NULL) {
-            --connection->event_count;
-            connection_fail(connection, "event data allocation failed");
-            return;
-        }
-        memcpy(event->data, data, len);
-    }
+    event->data = copy;
     ++connection->event_count;
+    return REX_TRUE;
 }
 
-static void emit_ping(rex_yamux *connection, rex_yamux_event_type type, rex_u32 value)
+static rex_bool emit_ping(
+    rex_yamux *connection,
+    rex_yamux_event_type type,
+    rex_u32 value
+)
 {
     rex_yamux_event *event;
 
     if (!ensure_events(connection, NULL))
-        return;
+        return REX_FALSE;
     event = &connection->events[connection->event_count];
     memset(event, 0, sizeof(*event));
     event->type = type;
     event->ping_value = value;
     ++connection->event_count;
+    return REX_TRUE;
 }
 
 static void connection_fail(rex_yamux *connection, const char *message)
@@ -314,6 +354,8 @@ static void connection_fail(rex_yamux *connection, const char *message)
     rex_strlcpy(connection->last_error, message, sizeof(connection->last_error));
     rex_buf_clear(&connection->input);
     rex_yamux_discard_output(connection);
+    /* failed/last_error are authoritative; the event is best-effort and
+       may itself require allocation. */
     emit_event(connection, REX_YAMUX_EV_ERROR, 0U);
 }
 
@@ -528,18 +570,28 @@ static rex_bool accept_syn(
         connection_fail(connection, "duplicate stream");
         return REX_FALSE;
     }
-    emit_event(connection, REX_YAMUX_EV_STREAM_OPENED, header->stream_id);
+    if (!emit_event(connection, REX_YAMUX_EV_STREAM_OPENED, header->stream_id)) {
+        connection_fail(connection, "event allocation failed");
+        return REX_FALSE;
+    }
     return send_ack(connection, header->stream_id, err);
 }
 
-static void close_from_peer(rex_yamux *connection, rex_yamux_stream_state *stream)
+static rex_bool close_from_peer(
+    rex_yamux *connection,
+    rex_yamux_stream_state *stream
+)
 {
     if (!stream->fin_received) {
         stream->fin_received = 1U;
-        emit_event(connection, REX_YAMUX_EV_STREAM_CLOSED, stream->id);
+        if (!emit_event(connection, REX_YAMUX_EV_STREAM_CLOSED, stream->id)) {
+            connection_fail(connection, "event allocation failed");
+            return REX_FALSE;
+        }
     }
     if (stream->fin_sent)
         remove_stream(connection, stream->id);
+    return REX_TRUE;
 }
 
 static rex_bool has_flag(rex_u16 flags, rex_yamux_flag flag)
@@ -568,7 +620,10 @@ static rex_bool handle_data(
     if (stream == NULL)
         return REX_TRUE;
     if (has_flag(header->flags, REX_YAMUX_FLAG_RST)) {
-        emit_event(connection, REX_YAMUX_EV_STREAM_RESET, header->stream_id);
+        if (!emit_event(connection, REX_YAMUX_EV_STREAM_RESET, header->stream_id)) {
+            connection_fail(connection, "event allocation failed");
+            return REX_FALSE;
+        }
         remove_stream(connection, header->stream_id);
         return REX_TRUE;
     }
@@ -585,10 +640,13 @@ static rex_bool handle_data(
         }
         stream->recv_window -= header->length;
         stream->unconsumed += header->length;
-        emit_data(connection, header->stream_id, payload, payload_len);
+        if (!emit_data(connection, header->stream_id, payload, payload_len)) {
+            connection_fail(connection, "event data allocation failed");
+            return REX_FALSE;
+        }
     }
     if (has_flag(header->flags, REX_YAMUX_FLAG_FIN))
-        close_from_peer(connection, stream);
+        return close_from_peer(connection, stream);
     return REX_TRUE;
 }
 
@@ -611,7 +669,10 @@ static rex_bool handle_window_update(
     if (stream == NULL)
         return REX_TRUE;
     if (has_flag(header->flags, REX_YAMUX_FLAG_RST)) {
-        emit_event(connection, REX_YAMUX_EV_STREAM_RESET, header->stream_id);
+        if (!emit_event(connection, REX_YAMUX_EV_STREAM_RESET, header->stream_id)) {
+            connection_fail(connection, "event allocation failed");
+            return REX_FALSE;
+        }
         remove_stream(connection, header->stream_id);
         return REX_TRUE;
     }
@@ -625,11 +686,18 @@ static rex_bool handle_window_update(
         }
         previous = stream->send_window;
         stream->send_window += header->length;
-        if (previous == 0U)
-            emit_event(connection, REX_YAMUX_EV_STREAM_WRITABLE, header->stream_id);
+        if (previous == 0U
+            && !emit_event(
+                   connection,
+                   REX_YAMUX_EV_STREAM_WRITABLE,
+                   header->stream_id
+               )) {
+            connection_fail(connection, "event allocation failed");
+            return REX_FALSE;
+        }
     }
     if (has_flag(header->flags, REX_YAMUX_FLAG_FIN))
-        close_from_peer(connection, stream);
+        return close_from_peer(connection, stream);
     return REX_TRUE;
 }
 
@@ -640,11 +708,17 @@ static rex_bool handle_ping(
 )
 {
     if (has_flag(header->flags, REX_YAMUX_FLAG_ACK)) {
-        emit_ping(connection, REX_YAMUX_EV_PING_ACK, header->length);
+        if (!emit_ping(connection, REX_YAMUX_EV_PING_ACK, header->length)) {
+            connection_fail(connection, "event allocation failed");
+            return REX_FALSE;
+        }
         return REX_TRUE;
     }
     if (has_flag(header->flags, REX_YAMUX_FLAG_SYN)) {
-        emit_ping(connection, REX_YAMUX_EV_PING, header->length);
+        if (!emit_ping(connection, REX_YAMUX_EV_PING, header->length)) {
+            connection_fail(connection, "event allocation failed");
+            return REX_FALSE;
+        }
         return queue_frame(
                    connection,
                    (rex_u8)REX_YAMUX_PING,
@@ -677,7 +751,10 @@ static rex_bool handle_frame(
         return handle_ping(connection, header, err);
     case REX_YAMUX_GO_AWAY:
         connection->closed = REX_TRUE;
-        emit_event(connection, REX_YAMUX_EV_CONNECTION_CLOSED, 0U);
+        if (!emit_event(connection, REX_YAMUX_EV_CONNECTION_CLOSED, 0U)) {
+            connection_fail(connection, "event allocation failed");
+            return REX_FALSE;
+        }
         return REX_TRUE;
     }
     connection_fail(connection, "invalid frame type");

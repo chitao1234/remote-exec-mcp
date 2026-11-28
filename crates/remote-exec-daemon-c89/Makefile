@@ -52,7 +52,8 @@ WIRE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(WIRE_TEST_SRCS))
 WIRE_TEST_BIN = $(BUILD_DIR)/test-wire
 
 YAMUX_TEST_SRCS = tests/test_yamux.c src/core/error.c src/core/buf.c $(MUX_SRCS)
-YAMUX_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(YAMUX_TEST_SRCS))
+YAMUX_TEST_CFLAGS = $(WIRE_TEST_CFLAGS) -DREX_YAMUX_TEST
+YAMUX_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/yamux-test/%.o,$(YAMUX_TEST_SRCS))
 YAMUX_TEST_BIN = $(BUILD_DIR)/test-yamux
 
 CORE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(CORE_TEST_SRCS))
@@ -139,6 +140,8 @@ OS2_TEST_YAMUX_SRCS = \
 	src/core/error.c \
 	src/core/buf.c \
 	$(MUX_SRCS)
+OS2_YAMUX_TEST_OBJ_DIR = $(BUILD_DIR)/os2-yamux-test/obj
+OS2_YAMUX_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_YAMUX_TEST
 PEER_COMMON_SRCS = \
 	tests/peer.c \
 	src/core/error.c \
@@ -154,7 +157,7 @@ POSIX_PEER_BIN = $(BUILD_DIR)/test-peer
 OS2_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_os2.c src/port/os2/port_os2.c src/port/os2/encoding_os2.c $(NET_OS2_SRCS)
 OS2_TEST_CORE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_CORE_SRCS))
 OS2_TEST_WIRE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_WIRE_SRCS))
-OS2_TEST_YAMUX_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_YAMUX_SRCS))
+OS2_TEST_YAMUX_OBJS = $(patsubst %.c,$(OS2_YAMUX_TEST_OBJ_DIR)/%.o,$(OS2_TEST_YAMUX_SRCS))
 OS2_PEER_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_PEER_SRCS))
 OS2_TEST_CORE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-core.exe
 OS2_TEST_WIRE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-wire.exe
@@ -331,6 +334,10 @@ $(OS2_TEST_WIRE_BIN): $(OS2_TEST_WIRE_OBJS)
 	@printf 'lib os2386\n' >> $@.lnk
 	$(WLINK) @$@.lnk
 
+$(OS2_YAMUX_TEST_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+	@mkdir -p $(dir $@)
+	$(WCC) $(OS2_YAMUX_TEST_CFLAGS) -fo=$@ $<
+
 $(OS2_TEST_YAMUX_BIN): $(OS2_TEST_YAMUX_OBJS)
 	@mkdir -p $(dir $@)
 	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
@@ -431,7 +438,11 @@ $(WIRE_TEST_BIN): $(WIRE_TEST_OBJS)
 	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(WIRE_TEST_OBJS)
 
 $(YAMUX_TEST_BIN): $(YAMUX_TEST_OBJS)
-	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(YAMUX_TEST_OBJS)
+	$(CC) $(YAMUX_TEST_CFLAGS) -o $@ $(YAMUX_TEST_OBJS)
+
+$(BUILD_DIR)/yamux-test/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(YAMUX_TEST_CFLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/test/%.o: %.c
 	@mkdir -p $(dir $@)

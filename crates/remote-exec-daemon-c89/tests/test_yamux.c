@@ -377,6 +377,71 @@ static void test_server_initiated_stream(void)
     rex_yamux_destroy(server);
 }
 
+
+#if defined(REX_YAMUX_TEST)
+static void test_event_failures(void)
+{
+    rex_yamux *client;
+    rex_yamux *server;
+    rex_u8 frame[REX_YAMUX_HEADER_LEN];
+    rex_yamux_event event;
+    rex_u32 stream_id = 0U;
+    rex_buf syn;
+    rex_buf ack;
+    rex_buf data;
+    rex_size accepted = 0U;
+
+    server = make_peer(REX_YAMUX_MODE_SERVER, NULL);
+    rex_yamux_test_fail_events(1);
+    make_header(frame, REX_YAMUX_DATA, REX_YAMUX_FLAG_SYN, 1U, 0U);
+    CHECK(rex_yamux_input(server, frame, sizeof(frame), NULL) != REX_OK);
+    CHECK(rex_yamux_failed(server));
+    CHECK(rex_yamux_test_event_count(server) == 0U);
+    CHECK(rex_yamux_next_event(server, &event) == 0);
+    rex_yamux_test_fail_events(0);
+    rex_yamux_destroy(server);
+
+    client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    server = make_peer(REX_YAMUX_MODE_SERVER, NULL);
+    CHECK(rex_yamux_open_stream(client, &stream_id, NULL) == REX_OK);
+    rex_buf_init(&syn);
+    CHECK(rex_yamux_take_output(client, &syn, NULL) == REX_OK);
+    CHECK(rex_yamux_input(server, syn.data, syn.len, NULL) == REX_OK);
+    rex_buf_free(&syn);
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_OPENED);
+    rex_yamux_event_release(&event);
+    rex_buf_init(&ack);
+    CHECK(rex_yamux_take_output(server, &ack, NULL) == REX_OK);
+    CHECK(rex_yamux_input(client, ack.data, ack.len, NULL) == REX_OK);
+    rex_buf_free(&ack);
+
+    CHECK(rex_yamux_write_stream(
+              client,
+              stream_id,
+              (const rex_u8 *)"x",
+              1U,
+              &accepted,
+              NULL
+          )
+          == REX_OK);
+    rex_buf_init(&data);
+    CHECK(rex_yamux_take_output(client, &data, NULL) == REX_OK);
+    rex_yamux_test_fail_data(1);
+    CHECK(rex_yamux_input(server, data.data, data.len, NULL) != REX_OK);
+    CHECK(rex_yamux_failed(server));
+    CHECK(rex_yamux_test_event_count(server) == 1U);
+    rex_yamux_test_fail_data(0);
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_ERROR);
+    rex_yamux_event_release(&event);
+    CHECK(rex_yamux_next_event(server, &event) == 0);
+    rex_buf_free(&data);
+    rex_yamux_destroy(client);
+    rex_yamux_destroy(server);
+}
+#endif
+
 int main(void)
 {
     test_header();
@@ -387,6 +452,9 @@ int main(void)
     test_late_data_after_close();
     test_go_away_and_failure();
     test_server_initiated_stream();
+#if defined(REX_YAMUX_TEST)
+    test_event_failures();
+#endif
     if (failures != 0) {
         fprintf(stderr, "%d yamux test failure(s)\n", failures);
         return 1;

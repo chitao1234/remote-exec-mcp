@@ -131,6 +131,12 @@ rex_result rex_yamux_take_output(rex_yamux *connection, rex_buf *out, rex_error 
 rex_bool rex_yamux_closed(const rex_yamux *connection);
 rex_bool rex_yamux_failed(const rex_yamux *connection);
 const char *rex_yamux_last_error(const rex_yamux *connection);
+
+#if defined(REX_YAMUX_TEST)
+void rex_yamux_test_fail_events(int enabled);
+void rex_yamux_test_fail_data(int enabled);
+rex_size rex_yamux_test_event_count(const rex_yamux *connection);
+#endif
 rex_bool rex_yamux_has_stream(const rex_yamux *connection, rex_u32 stream_id);
 rex_u32 rex_yamux_stream_count(const rex_yamux *connection);
 rex_u32 rex_yamux_send_window(const rex_yamux *connection, rex_u32 stream_id);
