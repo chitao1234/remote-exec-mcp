@@ -17,11 +17,18 @@ pub struct TargetCapabilities {
     pub supports_port_forward: bool,
     #[serde(default)]
     pub supports_file_tools: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_transfer: Option<bool>,
 }
 
 impl TargetCapabilities {
     pub fn supports_compatible_port_forward(&self) -> bool {
         self.supports_port_forward
+    }
+
+    pub fn supports_compatible_transfer(&self) -> bool {
+        // Preserve the broker's transfer behavior for peers that omit the field.
+        self.supports_transfer.unwrap_or(true)
     }
 }
 
@@ -54,6 +61,7 @@ mod tests {
             supports_pty: true,
             supports_port_forward,
             supports_file_tools: true,
+            supports_transfer: None,
         }
     }
 

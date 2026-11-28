@@ -840,6 +840,7 @@ struct TargetCapabilities {
     bool supports_pty{};
     bool supports_port_forward{};
     bool supports_file_tools{};
+    Optional<bool> supports_transfer{};
 };
 
 struct TargetInfoResponse {

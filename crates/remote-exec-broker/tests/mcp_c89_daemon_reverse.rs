@@ -270,7 +270,38 @@ impl Drop for Deployment {
 #[ignore = "requires the built C89 POSIX daemon"]
 async fn c89_reverse_target_becomes_healthy() {
     let deployment = Deployment::spawn().await;
-    drop(deployment);
+    let targets = deployment
+        .broker
+        .call_tool("list_targets", &json!({}))
+        .await
+        .unwrap();
+    let target = targets.structured_content["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["name"] == TARGET)
+        .unwrap();
+    assert_eq!(target["daemon_info"]["supports_transfer"], false);
+
+    let result = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": "/source"},
+                "destination": {"target": "local", "path": deployment._tempdir.path().join("destination")},
+                "create_parent": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(result.is_error, "{}", result.text_output());
+    let error = &result.structured_content["error"];
+    assert_eq!(error["code"], "transfer_source_unsupported", "{error}");
+    assert_eq!(
+        error["details"]["reason"], "transfer_not_supported",
+        "{error}"
+    );
 }
 
 #[cfg(target_os = "linux")]
