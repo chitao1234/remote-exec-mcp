@@ -76,7 +76,10 @@ struct exec_session {
     int output_eof;
     int read_failed;
     int exited;
+    int closing;
     int terminal_sent;
+    int terminal_published;
+    rex_u64 terminal_offset;
     int discarded;
     int abandoned;
     int exit_code;
@@ -296,7 +299,11 @@ static void release_pending_blocks(reverse_state *state, exec_session *session)
     session->queued_bytes = 0U;
 }
 
-static void remove_session(reverse_state *state, exec_session *session)
+static void remove_session_ex(
+    reverse_state *state,
+    exec_session *session,
+    rex_bool terminate
+)
 {
     exec_session **link = &state->sessions;
     unsigned index;
@@ -319,9 +326,18 @@ static void remove_session(reverse_state *state, exec_session *session)
         state->flush_cursor = session->next;
     log_session_event(state, REX_LOG_DEBUG, "session removed", session);
     release_pending_blocks(state, session);
-    if (session->proc != NULL)
-        rex_proc_release(session->proc);
+    if (session->proc != NULL) {
+        if (terminate)
+            rex_proc_release(session->proc);
+        else
+            rex_proc_release_retired(session->proc);
+    }
     free(session);
+}
+
+static void remove_session(reverse_state *state, exec_session *session)
+{
+    remove_session_ex(state, session, REX_TRUE);
 }
 
 static void abandon_session(reverse_state *state, exec_session *session)
@@ -1009,6 +1025,35 @@ static rex_result handle_exec_open(
     return REX_OK;
 }
 
+static rex_result send_exec_control_reply(
+    reverse_state *state,
+    exec_stream *stream,
+    rex_message_kind kind,
+    rex_error *err
+)
+{
+    rex_buf reply;
+    rex_result result;
+
+    rex_buf_init(&reply);
+    result = send_message(state, stream->id, kind, &reply, err);
+    rex_buf_free(&reply);
+    if (result == REX_ERR_AGAIN) {
+        rex_yamux_reset_stream(state->mux, stream->id, NULL);
+        clear_stream(stream);
+        return REX_OK;
+    }
+    if (result != REX_OK) {
+        clear_stream(stream);
+        return result;
+    }
+    result = rex_yamux_finish_stream(state->mux, stream->id, err);
+    clear_stream(stream);
+    return (result == REX_ERR_INVALID || result == REX_ERR_AGAIN)
+        ? REX_OK
+        : result;
+}
+
 static rex_result handle_exec_control(
     rex_core *core,
     reverse_state *state,
@@ -1020,20 +1065,26 @@ static rex_result handle_exec_control(
 {
     exec_session *session = NULL;
     rex_str session_id;
-    rex_buf reply;
+    rex_wire_ExecReleaseMode release_mode;
     rex_result result;
     int releasing = (kind == REX_MSG_EXEC_RELEASE);
+    int committed = 0;
 
     REX_UNUSED(core);
     session_id.data = NULL;
     session_id.len = 0U;
+    memset(&release_mode, 0, sizeof(release_mode));
     rex_arena_reset(&state->arena);
     if (releasing) {
         rex_wire_ExecRelease release;
         memset(&release, 0, sizeof(release));
         result = rex_wire_ExecRelease_decode(body, &release, &state->arena, 0U, err);
-        if (result == REX_OK)
+        if (result == REX_OK) {
             session_id = release.daemon_session_id;
+            release_mode = release.mode;
+            committed = (release_mode.kind
+                == REX_WIRE_EXEC_RELEASE_MODE_KIND_COMMITTED);
+        }
     } else {
         rex_wire_ExecStop stop;
         memset(&stop, 0, sizeof(stop));
@@ -1052,8 +1103,31 @@ static rex_result handle_exec_control(
             err
         );
     }
+    if (releasing
+        && release_mode.kind != REX_WIRE_EXEC_RELEASE_MODE_KIND_COMMITTED
+        && release_mode.kind != REX_WIRE_EXEC_RELEASE_MODE_KIND_ABANDON) {
+        rex_arena_reset(&state->arena);
+        return finish_stream_error(
+            state,
+            stream,
+            "invalid_input",
+            "bad_request",
+            "unknown exec release mode",
+            err
+        );
+    }
     session = find_session_by_id(state, session_id);
     if (session == NULL) {
+        if (releasing && committed) {
+            stream->role = REVERSE_STREAM_REQUEST;
+            rex_arena_reset(&state->arena);
+            return send_exec_control_reply(
+                state,
+                stream,
+                REX_MSG_EXEC_RELEASED,
+                err
+            );
+        }
         rex_arena_reset(&state->arena);
         return finish_stream_error(
             state,
@@ -1065,37 +1139,37 @@ static rex_result handle_exec_control(
         );
     }
     stream->role = REVERSE_STREAM_REQUEST;
-    log_session_event(
-        state,
-        REX_LOG_DEBUG,
-        releasing ? "session release" : "session stop",
-        session
-    );
-    if (releasing) {
+    if (releasing && committed) {
+        if (!session->terminal_published
+            || session->terminal_offset != release_mode.value.as_committed) {
+            rex_arena_reset(&state->arena);
+            return finish_stream_error(
+                state,
+                stream,
+                "invalid_input",
+                "bad_request",
+                "release does not match committed source terminal",
+                err
+            );
+        }
+        log_session_event(state, REX_LOG_DEBUG, "session release", session);
+        remove_session_ex(state, session, REX_FALSE);
+    } else if (releasing) {
+        log_session_event(state, REX_LOG_DEBUG, "session release", session);
         remove_session(state, session);
-    } else if (session->proc != NULL) {
-        rex_proc_kill(session->proc);
+    } else {
+        log_session_event(state, REX_LOG_DEBUG, "session stop", session);
+        session->closing = 1;
+        if (session->proc != NULL)
+            rex_proc_kill(session->proc);
     }
     rex_arena_reset(&state->arena);
-    rex_buf_init(&reply);
-    result = send_message(
+    return send_exec_control_reply(
         state,
-        stream->id,
+        stream,
         releasing ? REX_MSG_EXEC_RELEASED : REX_MSG_EXEC_STOPPED,
-        &reply,
         err
     );
-    rex_buf_free(&reply);
-    if (result == REX_ERR_AGAIN) {
-        rex_yamux_reset_stream(state->mux, stream->id, NULL);
-        result = REX_OK;
-    } else if (result == REX_OK) {
-        result = rex_yamux_finish_stream(state->mux, stream->id, err);
-        if (result == REX_ERR_AGAIN)
-            result = REX_OK;
-    }
-    clear_stream(stream);
-    return result;
 }
 
 static rex_result handle_exec_write_start(
@@ -1124,18 +1198,8 @@ static rex_result handle_exec_write_start(
         );
     }
     session = find_session_by_id(state, start.daemon_session_id);
-    if (session == NULL || session->exited || session->abandoned
-        || session->proc == NULL) {
+    if (session == NULL || session->abandoned || session->proc == NULL) {
         rex_arena_reset(&state->arena);
-        if (session != NULL && session->exited)
-            return finish_stream_error(
-                state,
-                stream,
-                "conflict",
-                "exec_session_exited",
-                "exec session has exited",
-                err
-            );
         return finish_stream_error(
             state,
             stream,
@@ -1144,6 +1208,30 @@ static rex_result handle_exec_write_start(
             "Unknown daemon session",
             err
         );
+    }
+    if (start.content_bytes != 0U || start.has_pty_size) {
+        if (session->closing) {
+            rex_arena_reset(&state->arena);
+            return finish_stream_error(
+                state,
+                stream,
+                "conflict",
+                "exec_session_closing",
+                "exec session is closing",
+                err
+            );
+        }
+        if (session->exited) {
+            rex_arena_reset(&state->arena);
+            return finish_stream_error(
+                state,
+                stream,
+                "conflict",
+                "exec_session_exited",
+                "exec session has exited",
+                err
+            );
+        }
     }
     if (start.has_pty_size) {
         rex_arena_reset(&state->arena);
@@ -1342,6 +1430,16 @@ static rex_result finish_input_stream(
             err
         );
     }
+    if (session->closing && stream->content_bytes != 0U) {
+        return finish_stream_error(
+            state,
+            stream,
+            "conflict",
+            "exec_session_closing",
+            "exec session is closing",
+            err
+        );
+    }
     if (stream->received != stream->content_bytes) {
         return finish_stream_error(
             state,
@@ -1445,6 +1543,8 @@ static rex_result send_terminal(reverse_state *state, exec_session *session, rex
         return REX_OK;
     if (result == REX_OK) {
         session->terminal_sent = 1;
+        session->terminal_published = 1;
+        session->terminal_offset = session->offset;
         result = rex_yamux_finish_stream(state->mux, session->stream_id, err);
         if (result == REX_ERR_INVALID)
             result = REX_OK;
@@ -1639,6 +1739,8 @@ static rex_result handle_port_event(
         session->exited = 1;
         session->exit_code = event->code;
         session->exit_signal = event->signal;
+        if (session->proc != NULL)
+            rex_proc_finish_output(session->proc);
         break;
     case REX_EVENT_ERROR:
         session->output_eof = 1;

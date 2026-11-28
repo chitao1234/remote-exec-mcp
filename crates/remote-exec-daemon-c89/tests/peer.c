@@ -1389,6 +1389,66 @@ static int exec_release(peer *self, const char *session_id)
     return ok;
 }
 
+static int read_error_code(
+    peer *self,
+    rex_u32 stream_id,
+    char *code,
+    rex_size capacity
+);
+
+static int exec_release_committed(
+    peer *self,
+    const char *session_id,
+    rex_u64 final_offset
+)
+{
+    rex_wire_ExecRelease release;
+    rex_buf body;
+    int ok;
+
+    memset(&release, 0, sizeof(release));
+    release.daemon_session_id = str_of(session_id);
+    release.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_COMMITTED;
+    release.mode.value.as_committed = final_offset;
+    rex_buf_init(&body);
+    ok = rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK
+         && send_control_stream(
+                self,
+                REX_MSG_EXEC_RELEASE,
+                &body,
+                REX_MSG_EXEC_RELEASED
+            );
+    rex_buf_free(&body);
+    return ok;
+}
+
+static int exec_release_committed_error(
+    peer *self,
+    const char *session_id,
+    rex_u64 final_offset,
+    const char *expected_code
+)
+{
+    rex_wire_ExecRelease release;
+    rex_buf body;
+    rex_u32 stream_id = 0U;
+    char code[PEER_MAX_ID];
+    int ok = 0;
+
+    memset(&release, 0, sizeof(release));
+    release.daemon_session_id = str_of(session_id);
+    release.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_COMMITTED;
+    release.mode.value.as_committed = final_offset;
+    rex_buf_init(&body);
+    if (rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK
+        && peer_open_stream(self, &stream_id)
+        && peer_send(self, stream_id, REX_MSG_EXEC_RELEASE, &body)
+        && read_error_code(self, stream_id, code, sizeof(code)))
+        ok = CHECK_TEXT(self, "committed release error", expected_code, code);
+    rex_buf_free(&body);
+    return ok;
+}
+
 static int open_input(
     peer *self,
     const char *session_id,
@@ -3608,6 +3668,86 @@ static void test_release_running_child(peer *self)
 #endif
 }
 
+static void test_committed_release(peer *self)
+{
+    rex_u32 exec_stream = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+    rex_u64 offset;
+
+    if (!open_exec(
+            self,
+            "echo c89-committed",
+            &exec_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, exec_stream))
+        return;
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            exec_stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    rex_buf_free(&output);
+    offset = terminal.final_offset;
+    if (!exec_stop(self, session_id))
+        return;
+    (void)exec_release_committed_error(
+        self,
+        session_id,
+        offset + 1U,
+        "bad_request"
+    );
+    (void)exec_release_committed(self, session_id, offset);
+    (void)exec_release_committed(self, session_id, offset);
+}
+
+static void test_committed_before_terminal(peer *self)
+{
+    rex_u32 exec_stream = 0U;
+    char session_id[PEER_MAX_ID];
+
+    if (!open_exec(
+            self,
+            self->environment.long_command,
+            &exec_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, exec_stream))
+        return;
+    (void)exec_release_committed_error(self, session_id, 0U, "bad_request");
+    if (exec_stop(self, session_id)) {
+        rex_buf output;
+        rex_wire_SourceTerminal terminal;
+        char error_code[PEER_MAX_ID];
+
+        rex_buf_init(&output);
+        (void)read_exec_result(
+            self,
+            exec_stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        );
+        rex_buf_free(&output);
+    }
+    exec_release(self, session_id);
+}
+
 static const peer_case peer_cases[] = {
     { "exec output and exit", test_exec_output_and_exit },
     { "config workdir", test_config_workdir },
@@ -3630,6 +3770,8 @@ static const peer_case peer_cases[] = {
     { "input timeout", test_input_timeout },
     { "large output", test_large_output },
     { "two sessions", test_two_sessions },
+    { "committed release", test_committed_release },
+    { "committed before terminal", test_committed_before_terminal },
     { "bad shell", test_bad_shell },
     { "bad workdir", test_bad_workdir },
     { "tty rejected", test_tty_rejected },

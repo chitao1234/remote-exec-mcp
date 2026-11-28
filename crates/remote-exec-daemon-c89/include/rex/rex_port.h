@@ -86,6 +86,12 @@ void rex_stdin_close(rex_proc *proc);
 /* Ask a non-PTY process to stop its current foreground work. */
 void rex_proc_interrupt(rex_proc *proc);
 void rex_proc_kill(rex_proc *proc);
+/* Finish capture after the process exit has been observed. The reader drains
+   currently available bytes and then reports EOF, without waiting for
+   inherited pipe writers. */
+void rex_proc_finish_output(rex_proc *proc);
+/* Release a session whose process has already exited; do not signal it. */
+void rex_proc_release_retired(rex_proc *proc);
 void rex_proc_release(rex_proc *proc);
 
 int rex_port_poll_event(rex_port *port, rex_event *event);

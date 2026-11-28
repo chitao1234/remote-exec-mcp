@@ -137,8 +137,10 @@ struct rex_proc {
     rex_buf output_carry;
     rex_bool fallback_logged;
     rex_bool stdin_closed;
+    rex_bool stdin_abort;
     rex_bool stopping;
     rex_bool output_paused;
+    rex_bool output_finish;
 };
 
 static int os2_expected_failure(const char *api, APIRET rc)
@@ -404,6 +406,27 @@ static rex_bool proc_stopping(rex_proc *proc)
 
 /* Workers signal only after their last proc access. Release waits for the
    counter instead of joining saved TIDs, which OS/2 reuses after exit. */
+static rex_bool proc_output_finish(rex_proc *proc)
+{
+    rex_bool finish = REX_FALSE;
+
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        finish = proc->output_finish;
+        release_mutex(proc->mutex);
+    }
+    return finish;
+}
+
+void rex_proc_finish_output(rex_proc *proc)
+{
+    if (proc == NULL)
+        return;
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        proc->output_finish = REX_TRUE;
+        release_mutex(proc->mutex);
+    }
+}
+
 static void worker_done(rex_proc *proc)
 {
     if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
@@ -1686,6 +1709,17 @@ static rex_bool post_reader_eof(rex_proc *proc)
     return REX_TRUE;
 }
 
+static rex_bool proc_stdin_abort(rex_proc *proc)
+{
+    rex_bool abort = REX_FALSE;
+
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        abort = proc->stdin_abort;
+        release_mutex(proc->mutex);
+    }
+    return abort;
+}
+
 static rex_bool write_stdin_pipe(rex_proc *proc, const void *data, ULONG len)
 {
     const char *bytes = (const char *)data;
@@ -1695,7 +1729,7 @@ static rex_bool write_stdin_pipe(rex_proc *proc, const void *data, ULONG len)
         ULONG written = 0U;
         APIRET rc;
 
-        if (proc_stopping(proc))
+        if (proc_stopping(proc) || proc_stdin_abort(proc))
             return REX_FALSE;
         rc = DosWrite(
             proc->stdin_write,
@@ -1724,6 +1758,9 @@ static void reader_main(void *argument)
     rex_proc *proc = (rex_proc *)argument;
     rex_bool eof_reported = REX_FALSE;
     rex_bool output_failed = REX_FALSE;
+    rex_bool finish_selected = REX_FALSE;
+    rex_bool finish_snapshot = REX_FALSE;
+    rex_size finish_remaining = 0U;
 
 #if defined(__WATCOMC__)
     rex_crash_install(&crash_record);
@@ -1756,6 +1793,16 @@ static void reader_main(void *argument)
             AVAILDATA avail;
             rex_size limit;
 
+            if (!finish_selected && proc_output_finish(proc))
+                finish_selected = REX_TRUE;
+            if (finish_selected && finish_snapshot && finish_remaining == 0U) {
+                rex_block_release(proc->port->blocks, block);
+                if (post_reader_eof(proc))
+                    eof_reported = REX_TRUE;
+                else
+                    output_failed = REX_TRUE;
+                break;
+            }
             memset(&avail, 0, sizeof(avail));
             rc = DosPeekNPipe(
                 proc->output_read,
@@ -1789,6 +1836,13 @@ static void reader_main(void *argument)
             }
             if (avail.cbpipe == 0U) {
                 rex_block_release(proc->port->blocks, block);
+                if (finish_selected) {
+                    if (post_reader_eof(proc))
+                        eof_reported = REX_TRUE;
+                    else
+                        output_failed = REX_TRUE;
+                    break;
+                }
                 if (pipe_state == NP_STATE_DISCONNECTED
                     || pipe_state == NP_STATE_CLOSING) {
                     if (post_reader_eof(proc))
@@ -1802,9 +1856,17 @@ static void reader_main(void *argument)
                 DosSleep(1U);
                 continue;
             }
+            if (finish_selected && !finish_snapshot) {
+                finish_remaining = (rex_size)avail.cbpipe;
+                finish_snapshot = REX_TRUE;
+            }
             limit = block->cap;
-            if (limit > (rex_size)avail.cbpipe)
+            if (finish_selected) {
+                if (limit > finish_remaining)
+                    limit = finish_remaining;
+            } else if (limit > (rex_size)avail.cbpipe) {
                 limit = (rex_size)avail.cbpipe;
+            }
             rc = DosRead(
                 proc->output_read,
                 block->data,
@@ -1813,6 +1875,8 @@ static void reader_main(void *argument)
             );
         }
         if (rc == NO_ERROR && got != 0U) {
+            if (finish_selected && finish_remaining >= (rex_size)got)
+                finish_remaining -= (rex_size)got;
             if (proc->encoding == NULL
                 || (proc->output_carry.len == 0U
                     && (rex_encoding_is_identity(proc->encoding)
@@ -2263,39 +2327,59 @@ void rex_stdin_close(rex_proc *proc)
     post_event(proc->stdin_event);
 }
 
-static void proc_stop(rex_proc *proc)
+static PID proc_terminate(rex_proc *proc)
 {
     PID pid = 0U;
     APIRET rc;
 
     if (proc == NULL)
-        return;
+        return 0U;
     rc = DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT);
     if (rc == NO_ERROR) {
-        proc->stopping = REX_TRUE;
         proc->stdin_closed = REX_TRUE;
+        proc->stdin_abort = REX_TRUE;
         pid = proc->pid;
         release_mutex(proc->mutex);
     } else {
         pid = proc->pid;
     }
     post_event(proc->stdin_event);
-    if (pid != 0U) {
-        port_log_pid(proc->port, REX_LOG_DEBUG, "proc kill tree", (unsigned long)pid);
+    if (pid != 0U)
         kill_process_tree(pid);
-        port_log_pid(proc->port, REX_LOG_DEBUG, "proc kill tree done", (unsigned long)pid);
+    return pid;
+}
+
+static void proc_cancel_io(rex_proc *proc)
+{
+    if (proc == NULL)
+        return;
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        proc->stopping = REX_TRUE;
+        proc->stdin_closed = REX_TRUE;
+        proc->stdin_abort = REX_TRUE;
+        release_mutex(proc->mutex);
     }
+    post_event(proc->stdin_event);
+}
+
+static void proc_cancel(rex_proc *proc)
+{
+    PID pid;
+
+    pid = proc_terminate(proc);
+    proc_cancel_io(proc);
+    (void)pid;
 }
 
 void rex_proc_interrupt(rex_proc *proc)
 {
     /* OS/2 has no SIGINT; terminate the process tree instead. */
-    proc_stop(proc);
+    proc_terminate(proc);
 }
 
 void rex_proc_kill(rex_proc *proc)
 {
-    proc_stop(proc);
+    proc_terminate(proc);
 }
 
 static void port_log(rex_port *port, rex_log_level level, const char *message)
@@ -2320,7 +2404,7 @@ static void port_log_pid(
     rex_log_flush(port, &line);
 }
 
-void rex_proc_release(rex_proc *proc)
+static void proc_release_common(rex_proc *proc, rex_bool terminate)
 {
     rex_bool free_here = REX_FALSE;
     rex_bool orphan = REX_FALSE;
@@ -2330,7 +2414,10 @@ void rex_proc_release(rex_proc *proc)
         return;
     port = proc->port;
     port_log(port, REX_LOG_DEBUG, "proc release start");
-    proc_stop(proc);
+    if (terminate)
+        proc_cancel(proc);
+    else
+        proc_cancel_io(proc);
     if (!wait_workers(proc)) {
         port_log(port, REX_LOG_ERROR, "proc release wait failed");
         DosExit(EXIT_PROCESS, 1U);
@@ -2365,6 +2452,16 @@ void rex_proc_release(rex_proc *proc)
         free(proc);
     }
     port_log(port, REX_LOG_DEBUG, "proc release done");
+}
+
+void rex_proc_release(rex_proc *proc)
+{
+    proc_release_common(proc, REX_TRUE);
+}
+
+void rex_proc_release_retired(rex_proc *proc)
+{
+    proc_release_common(proc, REX_FALSE);
 }
 
 int rex_port_poll_event(rex_port *port, rex_event *event)

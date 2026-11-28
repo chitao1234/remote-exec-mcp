@@ -8,6 +8,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <sys/ioctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <stdio.h>
@@ -317,8 +318,10 @@ struct rex_proc {
     pthread_cond_t cond;
     rex_buf stdin_queue;
     rex_bool stdin_closed;
+    rex_bool stdin_abort;
     rex_bool stopping;
     rex_bool output_paused;
+    rex_bool output_finish;
     rex_bool exit_reported;
     int exit_code;
     int exit_signal;
@@ -391,6 +394,35 @@ static rex_bool proc_is_stopping(rex_proc *proc)
     return stopping;
 }
 
+static rex_bool proc_output_finish(rex_proc *proc)
+{
+    rex_bool finish;
+
+    pthread_mutex_lock(&proc->mutex);
+    finish = proc->output_finish;
+    pthread_mutex_unlock(&proc->mutex);
+    return finish;
+}
+
+void rex_proc_finish_output(rex_proc *proc)
+{
+    if (proc == NULL)
+        return;
+    pthread_mutex_lock(&proc->mutex);
+    proc->output_finish = REX_TRUE;
+    pthread_mutex_unlock(&proc->mutex);
+}
+
+static rex_bool proc_stdin_abort(rex_proc *proc)
+{
+    rex_bool abort;
+
+    pthread_mutex_lock(&proc->mutex);
+    abort = proc->stdin_abort;
+    pthread_mutex_unlock(&proc->mutex);
+    return abort;
+}
+
 static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
 {
     rex_size offset = 0U;
@@ -400,7 +432,7 @@ static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
         int ready;
         ssize_t written;
 
-        if (proc_is_stopping(proc))
+        if (proc_is_stopping(proc) || proc_stdin_abort(proc))
             return 0;
         pfd.fd = proc->stdin_fd;
         pfd.events = POLLOUT;
@@ -430,6 +462,8 @@ static void *reader_main(void *argument)
     rex_proc *proc = (rex_proc *)argument;
     rex_bool eof_reported = REX_FALSE;
     rex_bool output_failed = REX_FALSE;
+    rex_bool finish_selected = REX_FALSE;
+    rex_size finish_remaining = 0U;
 
     for (;;) {
         rex_block *block = NULL;
@@ -464,6 +498,19 @@ static void *reader_main(void *argument)
             }
             continue;
         }
+        if (!finish_selected && proc_output_finish(proc)) {
+            int available = 0;
+            if (ioctl(proc->output_fd, FIONREAD, &available) == 0
+                && available > 0)
+                finish_remaining = (rex_size)available;
+            finish_selected = REX_TRUE;
+        }
+        if (finish_selected && finish_remaining == 0U) {
+            rex_block_release(proc->port->blocks, block);
+            post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
+            eof_reported = REX_TRUE;
+            break;
+        }
         pfd.fd = proc->output_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
@@ -472,6 +519,8 @@ static void *reader_main(void *argument)
         } while (ready < 0 && errno == EINTR);
         if (ready == 0) {
             rex_block_release(proc->port->blocks, block);
+            if (finish_selected)
+                finish_remaining = 0U;
             continue;
         }
         if (ready < 0) {
@@ -480,11 +529,18 @@ static void *reader_main(void *argument)
             output_failed = REX_TRUE;
             break;
         }
-        do {
-            count = read(proc->output_fd, block->data, block->cap);
-        } while (count < 0 && errno == EINTR);
+        {
+            rex_size limit = block->cap;
+            if (finish_selected && limit > finish_remaining)
+                limit = finish_remaining;
+            do {
+                count = read(proc->output_fd, block->data, limit);
+            } while (count < 0 && errno == EINTR);
+        }
         if (count > 0) {
             block->len = (rex_size)count;
+            if (finish_selected && finish_remaining >= (rex_size)count)
+                finish_remaining -= (rex_size)count;
             post_proc_event(proc, REX_EVENT_OUTPUT, block, block->len, 0, 0, REX_OK);
             continue;
         }
@@ -611,7 +667,47 @@ static void *waiter_main(void *argument)
     return NULL;
 }
 
-static void proc_stop(rex_proc *proc)
+static void kill_group(pid_t pid)
+{
+    if (pid <= 0)
+        return;
+    if (kill(-pid, SIGKILL) != 0) {
+        int group_error = errno;
+        if (kill(pid, SIGKILL) != 0)
+            log_posix_failure(__FILE__, __LINE__, "kill(proc group and pid)", errno, (unsigned long)pid);
+        else
+            log_posix_failure(__FILE__, __LINE__, "kill(proc group)", group_error, (unsigned long)pid);
+    }
+}
+
+static void proc_terminate(rex_proc *proc)
+{
+    pid_t pid;
+
+    if (proc == NULL)
+        return;
+    pthread_mutex_lock(&proc->mutex);
+    proc->stdin_closed = REX_TRUE;
+    proc->stdin_abort = REX_TRUE;
+    pid = proc->pid;
+    pthread_cond_broadcast(&proc->cond);
+    pthread_mutex_unlock(&proc->mutex);
+    kill_group(pid);
+}
+
+static void proc_cancel_io(rex_proc *proc)
+{
+    if (proc == NULL)
+        return;
+    pthread_mutex_lock(&proc->mutex);
+    proc->stopping = REX_TRUE;
+    proc->stdin_closed = REX_TRUE;
+    proc->stdin_abort = REX_TRUE;
+    pthread_cond_broadcast(&proc->cond);
+    pthread_mutex_unlock(&proc->mutex);
+}
+
+static void proc_cancel(rex_proc *proc)
 {
     pid_t pid;
 
@@ -620,18 +716,11 @@ static void proc_stop(rex_proc *proc)
     pthread_mutex_lock(&proc->mutex);
     proc->stopping = REX_TRUE;
     proc->stdin_closed = REX_TRUE;
+    proc->stdin_abort = REX_TRUE;
     pid = proc->pid;
     pthread_cond_broadcast(&proc->cond);
     pthread_mutex_unlock(&proc->mutex);
-    if (pid > 0) {
-        if (kill(-pid, SIGKILL) != 0) {
-            int group_error = errno;
-            if (kill(pid, SIGKILL) != 0)
-                log_posix_failure(__FILE__, __LINE__, "kill(proc group and pid)", errno, (unsigned long)pid);
-            else
-                log_posix_failure(__FILE__, __LINE__, "kill(proc group)", group_error, (unsigned long)pid);
-        }
-    }
+    kill_group(pid);
 }
 
 int rex_spawn_helper(int argc, char **argv)
@@ -945,7 +1034,7 @@ rex_result rex_spawn(
         if (rc != 0) {
             int status = 0;
             pid_t waited;
-            proc_stop(proc);
+            proc_cancel(proc);
             do {
                 waited = waitpid(proc->pid, &status, 0);
             } while (waited < 0 && errno == EINTR);
@@ -976,7 +1065,7 @@ rex_result rex_spawn(
     {
         int rc = pthread_create(&proc->writer, NULL, writer_main, proc);
         if (rc != 0) {
-            proc_stop(proc);
+            proc_cancel(proc);
             snprintf(
                 posix_error_text,
                 sizeof(posix_error_text),
@@ -1062,12 +1151,10 @@ void rex_proc_interrupt(rex_proc *proc)
 
 void rex_proc_kill(rex_proc *proc)
 {
-    if (proc == NULL)
-        return;
-    proc_stop(proc);
+    proc_terminate(proc);
 }
 
-void rex_proc_release(rex_proc *proc)
+static void proc_release_common(rex_proc *proc, rex_bool terminate)
 {
     rex_bool free_here = REX_FALSE;
     rex_port *port;
@@ -1076,7 +1163,10 @@ void rex_proc_release(rex_proc *proc)
     if (proc == NULL)
         return;
     port = proc->port;
-    proc_stop(proc);
+    if (terminate)
+        proc_cancel(proc);
+    else
+        proc_cancel_io(proc);
     if (proc->writer_started) {
         rc = pthread_join(proc->writer, NULL);
         if (rc != 0) {
@@ -1127,6 +1217,16 @@ void rex_proc_release(rex_proc *proc)
             log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
         free(proc);
     }
+}
+
+void rex_proc_release(rex_proc *proc)
+{
+    proc_release_common(proc, REX_TRUE);
+}
+
+void rex_proc_release_retired(rex_proc *proc)
+{
+    proc_release_common(proc, REX_FALSE);
 }
 
 int rex_port_poll_event(rex_port *port, rex_event *event)
