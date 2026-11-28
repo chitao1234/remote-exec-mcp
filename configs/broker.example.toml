@@ -14,19 +14,11 @@
 #broker_id = "00000000-0000-4000-8000-000000000000"
 #state_dir = "/var/lib/remote-exec/broker-state"
 
-# --- Optional broker management ---
-# Enables authenticated status and exec-session management through MCP custom
-# requests. Omit password or set it to an empty string to disable authentication.
-# HTTP clients send REMOTE_EXEC_ADMIN_PASSWORD as a Bearer token when a password
-# is configured. Stdio MCP clients pass it in the custom request parameters.
-#[admin]
-#password = "replace-with-a-secret"
-
 # --- MCP result format ---
-# This example enables text-only results for clients without structuredContent
-# support; disable_structured_content defaults to false. prepend_tool_names
-# defaults to true; false exposes the legacy unprefixed tool names.
-disable_structured_content = true
+# Structured results are enabled by default. Set disable_structured_content
+# to true for text-only clients. Set prepend_tool_names to false to use
+# unprefixed tool names.
+#disable_structured_content = true
 #prepend_tool_names = true
 
 # --- Connection and session defaults ---
@@ -138,6 +130,13 @@ allow_insecure_http = true
 #stateful = true
 #sse_keep_alive_ms = 15000
 #sse_retry_ms = 3000
+
+# --- Optional broker management ---
+# Add [admin] to enable status and exec-session management through MCP.
+# A missing or empty password allows unauthenticated admin requests.
+# The remote-exec HTTP client reads the password from REMOTE_EXEC_ADMIN_PASSWORD.
+#[admin]
+#password = "replace-with-a-secret"
 
 # --- Optional broker-host "local" target ---
 # Choose this OR the root local = "builder-a" option. The workdir must exist.

@@ -642,16 +642,24 @@ allow_insecure_http = true
     );
 }
 
-#[tokio::test]
-async fn bundled_broker_example_preserves_intentional_structured_content_override() {
-    let example_path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../configs/broker.example.toml");
-    let example_text = tokio::fs::read_to_string(&example_path).await.unwrap();
-
-    let config: BrokerConfig = toml::from_str(&example_text).unwrap();
+#[test]
+fn bundled_broker_example_preserves_mcp_defaults_and_admin_scope() {
+    let example = include_str!("../../../../configs/broker.example.toml");
+    let config: BrokerConfig = toml::from_str(example).unwrap();
     config.validate().unwrap();
-    assert!(config.disable_structured_content);
+    assert!(!config.disable_structured_content);
+    assert!(config.prepend_tool_names);
+    assert!(config.admin.is_none());
     assert!(matches!(config.mcp, McpServerConfig::Stdio));
+
+    let with_admin = example.replace("#[admin]", "[admin]").replace(
+        "#disable_structured_content = true",
+        "disable_structured_content = true",
+    );
+    let config: BrokerConfig = toml::from_str(&with_admin).unwrap();
+    config.validate().unwrap();
+    assert!(config.admin.is_some());
+    assert!(config.disable_structured_content);
 }
 
 #[tokio::test]
