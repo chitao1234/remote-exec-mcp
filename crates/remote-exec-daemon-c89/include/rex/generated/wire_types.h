@@ -1491,12 +1491,17 @@ rex_result rex_wire_Roots_write(rex_buf *out, const rex_wire_Roots *value, rex_u
 #define REX_ID_TARGET_CAPABILITIES_SUPPORTS_FILE_TOOLS 5U
 #define REX_PRESENCE_TARGET_CAPABILITIES_SUPPORTS_FILE_TOOLS 2U
 #define REX_SINCE_TARGET_CAPABILITIES_SUPPORTS_FILE_TOOLS 0U
+#define REX_ID_TARGET_CAPABILITIES_SUPPORTS_TRANSFER 6U
+#define REX_PRESENCE_TARGET_CAPABILITIES_SUPPORTS_TRANSFER 1U
+#define REX_SINCE_TARGET_CAPABILITIES_SUPPORTS_TRANSFER 0U
 typedef struct rex_wire_TargetCapabilities {
     rex_bool supports_exec;
     rex_bool supports_apply_patch;
     rex_bool supports_pty;
     rex_bool supports_port_forward;
     rex_bool supports_file_tools;
+    rex_bool has_supports_transfer;
+    rex_bool supports_transfer;
 } rex_wire_TargetCapabilities;
 rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCapabilities *out, rex_arena *arena, rex_u16 minor, rex_error *err);
 rex_size rex_wire_TargetCapabilities_size(const rex_wire_TargetCapabilities *value, rex_u16 minor);

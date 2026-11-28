@@ -540,6 +540,8 @@ static rex_result build_welcome(
     welcome.metadata.capabilities.supports_pty = REX_FALSE;
     welcome.metadata.capabilities.supports_port_forward = REX_FALSE;
     welcome.metadata.capabilities.supports_file_tools = REX_FALSE;
+    welcome.metadata.capabilities.has_supports_transfer = REX_TRUE;
+    welcome.metadata.capabilities.supports_transfer = REX_FALSE;
     welcome.metadata.supports_image_read = REX_FALSE;
     welcome.metadata.supports_transcript_sink = REX_FALSE;
     welcome.metadata.supports_transfer_compression = REX_FALSE;

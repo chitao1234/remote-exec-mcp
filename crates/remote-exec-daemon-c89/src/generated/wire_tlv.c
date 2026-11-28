@@ -10499,7 +10499,7 @@ rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCap
     rex_tlv_reader reader;
     rex_tlv_field field;
     rex_tlv_result next;
-    rex_u8 seen[5];
+    rex_u8 seen[6];
     (void)arena;
     (void)minor;
     memset(out, 0, sizeof(*out));
@@ -10587,6 +10587,22 @@ rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCap
             }
             break;
         }
+        case 6U: {
+            if (seen[5]) {
+                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
+                return REX_ERR_INVALID;
+            }
+            seen[5] = 1U;
+            {
+                rex_view view;
+                view.data = field.payload;
+                view.len = field.len;
+                out->has_supports_transfer = REX_TRUE;
+                result = rex_wire_bool_decode(view, &(out->supports_transfer), err);
+                if (result != REX_OK) return result;
+            }
+            break;
+        }
         default:
             break;
         }
@@ -10642,6 +10658,13 @@ rex_size rex_wire_TargetCapabilities_size(const rex_wire_TargetCapabilities *val
             total += rex_wire_field_size(5U, payload);
         }
     }
+    if (value->has_supports_transfer) {
+        {
+            rex_size payload = 0U;
+            payload += 1U;
+            total += rex_wire_field_size(6U, payload);
+        }
+    }
     return total;
 }
 
@@ -10691,6 +10714,16 @@ rex_result rex_wire_TargetCapabilities_write(rex_buf *out, const rex_wire_Target
             result = rex_wire_field_header(out, 5U, payload, err);
             if (result != REX_OK) return result;
             result = rex_buf_append_u8(out, (value->supports_file_tools) ? 1U : 0U, err);
+            if (result != REX_OK) return result;
+        }
+    }
+    if (value->has_supports_transfer) {
+        {
+            rex_size payload = 0U;
+            payload += 1U;
+            result = rex_wire_field_header(out, 6U, payload, err);
+            if (result != REX_OK) return result;
+            result = rex_buf_append_u8(out, (value->supports_transfer) ? 1U : 0U, err);
             if (result != REX_OK) return result;
         }
     }
