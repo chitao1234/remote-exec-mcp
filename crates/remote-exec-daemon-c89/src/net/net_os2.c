@@ -131,8 +131,11 @@ rex_result rex_net_connect(
     struct sockaddr_in address;
     unsigned long parsed;
     int fd;
+    int enabled = 1;
+    int disabled = 0;
+    int error = 0;
+    int length;
 
-    (void)timeout_ms;
     if (out == NULL || host == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid net connect");
         return REX_ERR_INVALID;
@@ -161,12 +164,60 @@ rex_result rex_net_connect(
         return REX_ERR_INVALID;
     }
     address.sin_addr.s_addr = parsed;
-    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-        net_fail(err, "socket connect failed", sock_errno());
+    if (ioctl(fd, FIONBIO, (char *)&enabled, (int)sizeof(enabled)) < 0) {
+        net_fail(err, "cannot set the socket non-blocking", sock_errno());
         net_close_fd(fd);
         free(net);
         return REX_ERR_IO;
     }
+    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        int code = sock_errno();
+
+        if (code != SOCEINPROGRESS && code != SOCEWOULDBLOCK) {
+            net_fail(err, "socket connect failed", code);
+            net_close_fd(fd);
+            free(net);
+            return REX_ERR_IO;
+        }
+        {
+            int ready = wait_fd(fd, 1, timeout_ms, err);
+            if (ready == 0) {
+                net_close_fd(fd);
+                free(net);
+                rex_error_set(err, REX_ERR_TIMEOUT, "socket connect timed out");
+                return REX_ERR_TIMEOUT;
+            }
+            if (ready < 0) {
+                net_close_fd(fd);
+                free(net);
+                return REX_ERR_IO;
+            }
+        }
+        length = (int)sizeof(error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&error, &length) != 0
+            || error != 0) {
+            int saved = (error != 0) ? error : sock_errno();
+
+            net_close_fd(fd);
+            free(net);
+            snprintf(
+                net_error_text,
+                sizeof(net_error_text),
+                "socket connect failed (error=%d)",
+                saved
+            );
+            rex_error_set(err, REX_ERR_IO, net_error_text);
+            return REX_ERR_IO;
+        }
+    }
+    if (ioctl(fd, FIONBIO, (char *)&disabled, (int)sizeof(disabled)) < 0)
+        net_log_failure(
+            __FILE__,
+            __LINE__,
+            "ioctl(FIONBIO clear)",
+            sock_errno(),
+            (unsigned long)fd
+        );
     net->fd = fd;
     *out = net;
     return REX_OK;
