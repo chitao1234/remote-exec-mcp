@@ -120,6 +120,21 @@ static void set_inheritable(HFILE handle)
     set_handle_state(handle, 0UL, OPEN_FLAGS_NOINHERIT);
 }
 
+/* DosSetCurrentDir rejects a trailing separator; keep drive roots intact. */
+static void normalize_workdir(char *path)
+{
+    size_t length = strlen(path);
+
+    while (length > 1U) {
+        char last = path[length - 1U];
+        if (last != '\\' && last != '/')
+            break;
+        if (length == 3U && path[1] == ':')
+            break;
+        path[--length] = '\0';
+    }
+}
+
 static void close_handle(HFILE *handle)
 {
     if (*handle != REX_OS2_NO_HANDLE) {
@@ -444,9 +459,18 @@ int rex_spawn_helper(int argc, char **argv)
     set_inheritable(2);
 
     if (workdir[0] != '\0') {
+        char message[160];
+        normalize_workdir(workdir);
         rc = DosSetCurrentDir(workdir);
         if (rc != NO_ERROR) {
-            helper_failure(status_write, "cannot change working directory");
+            snprintf(
+                message,
+                sizeof(message),
+                "cannot change working directory to %s (error %lu)",
+                workdir,
+                (unsigned long)rc
+            );
+            helper_failure(status_write, message);
             return 126;
         }
     }
