@@ -2501,7 +2501,7 @@ static void close_peer(peer *self, const char *config_path)
     rex_block_pool_free(&self->blocks);
     if (config_path != NULL && config_path[0] != '\0')
         (void)remove(config_path);
-    if (self->config_shell[0] != '\0')
+    if (!self->environment.os2 && self->config_shell[0] != '\0')
         (void)remove(self->config_shell);
     if (self->config_workdir[0] != '\0')
         (void)peer_rmdir(self->config_workdir);
