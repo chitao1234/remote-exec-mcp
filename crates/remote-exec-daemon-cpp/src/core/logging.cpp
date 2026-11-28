@@ -150,11 +150,11 @@ bool log_enabled(LogLevel level) {
     return static_cast<int>(level) >= static_cast<int>(configured);
 }
 
-void log_message(LogLevel level, const std::string& component, const std::string& message) {
-    if (!log_enabled(level)) {
-        return;
-    }
-
+static void write_log_message(
+    LogLevel level,
+    const std::string& component,
+    const std::string& message
+) {
 #ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     SYSTEMTIME now;
     GetLocalTime(&now);
@@ -194,6 +194,16 @@ void log_message(LogLevel level, const std::string& component, const std::string
         message.c_str()
     );
     std::fflush(stderr);
+}
+
+void log_message(LogLevel level, const std::string& component, const std::string& message) {
+    if (log_enabled(level)) {
+        write_log_message(level, component, message);
+    }
+}
+
+void log_fatal_error(const std::string& component, const std::string& message) {
+    write_log_message(LOG_ERROR, component, message);
 }
 
 std::string preview_text(const std::string& text, std::size_t limit) {

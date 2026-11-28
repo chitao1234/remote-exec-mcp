@@ -1,4 +1,3 @@
-#include <cstdio>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -39,8 +38,7 @@ int run_server(const DaemonConfig& config) {
     ReactorServer server(config);
     std::string start_error;
     if (!server.start(&start_error)) {
-        REMOTE_EXEC_CPP_LOG(LOG_ERROR, "server", start_error);
-        std::fprintf(stderr, "%s\n", start_error.c_str());
+        log_fatal_error("server", start_error);
         return 1;
     }
 

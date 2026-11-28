@@ -25,12 +25,7 @@ int main(int argc, char** argv) {
         );
         return run_server(config);
     } catch (...) {
-        // log_message is suppressed when LOG_OFF is configured; keep the
-        // fprintf so fatal startup errors always reach stderr regardless of
-        // the configured log level.
-        const auto cause = exception_message(std::current_exception());
-        REMOTE_EXEC_CPP_LOG(LOG_ERROR, "main", cause);
-        std::fprintf(stderr, "%s\n", cause.c_str());
+        log_fatal_error("main", exception_message(std::current_exception()));
         return 1;
     }
 }
