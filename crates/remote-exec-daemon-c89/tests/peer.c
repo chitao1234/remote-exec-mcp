@@ -58,7 +58,7 @@
 #define PEER_HANDSHAKE_TIMEOUT_MS 15000U
 #define PEER_EXEC_TIMEOUT_MS 20000U
 #define PEER_SPAWN_TIMEOUT_MS 15000U
-#define PEER_MAX_STREAMS 64U
+#define PEER_MAX_STREAMS 128U
 #define PEER_READ_BYTES 16384U
 #define PEER_MAX_ID 96U
 #define PEER_PATH_BYTES 512U
@@ -1395,6 +1395,66 @@ static int read_error_code(
     char *code,
     rex_size capacity
 );
+
+static int exec_abandon_open(
+    peer *self,
+    const char *session_id,
+    rex_u32 *stream_id
+)
+{
+    rex_wire_ExecRelease release;
+    rex_buf body;
+    int ok;
+
+    memset(&release, 0, sizeof(release));
+    release.daemon_session_id = str_of(session_id);
+    release.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_ABANDON;
+    release.mode.value.as_abandon = REX_WIRE_EXEC_CLOSE_CAUSE_ABANDONED;
+    rex_buf_init(&body);
+    ok = rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK
+         && peer_open_stream(self, stream_id)
+         && peer_send(self, *stream_id, REX_MSG_EXEC_RELEASE, &body);
+    rex_buf_free(&body);
+    if (!ok)
+        FAIL(self, "cannot send an abandon request");
+    return ok;
+}
+
+static int read_released(peer *self, rex_u32 stream_id)
+{
+    rex_message_kind reply = REX_MSG_ERROR;
+    rex_buf body;
+    int ok = 0;
+
+    rex_buf_init(&body);
+    if (peer_read(self, stream_id, &reply, &body, PEER_EXEC_TIMEOUT_MS))
+        ok = CHECK_INT(self, "abandon reply kind", REX_MSG_EXEC_RELEASED, reply);
+    rex_buf_free(&body);
+    if (ok)
+        read_stream_close(self, stream_id, PEER_EXEC_TIMEOUT_MS);
+    return ok;
+}
+
+static int exec_stop_unknown(peer *self, const char *session_id)
+{
+    rex_wire_ExecStop stop;
+    rex_buf body;
+    rex_u32 stream_id = 0U;
+    char code[PEER_MAX_ID];
+    int ok = 0;
+
+    memset(&stop, 0, sizeof(stop));
+    stop.daemon_session_id = str_of(session_id);
+    stop.cause = REX_WIRE_EXEC_CLOSE_CAUSE_STOPPED;
+    rex_buf_init(&body);
+    if (rex_wire_ExecStop_write(&body, &stop, 0U, NULL) == REX_OK
+        && peer_open_stream(self, &stream_id)
+        && peer_send(self, stream_id, REX_MSG_EXEC_STOP, &body)
+        && read_error_code(self, stream_id, code, sizeof(code)))
+        ok = CHECK_TEXT(self, "abandoned stop error", "unknown_session", code);
+    rex_buf_free(&body);
+    return ok;
+}
 
 static int exec_release_committed(
     peer *self,
@@ -3748,6 +3808,120 @@ static void test_committed_before_terminal(peer *self)
     exec_release(self, session_id);
 }
 
+static void test_abandon_unknown(peer *self)
+{
+    (void)exec_release(self, "c89s0000000000000000");
+}
+
+static void test_abandon_live(peer *self)
+{
+    rex_u32 exec_stream = 0U;
+    char session_id[PEER_MAX_ID];
+
+    if (!open_exec(
+            self,
+            self->environment.long_command,
+            &exec_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, exec_stream))
+        return;
+    if (!exec_release(self, session_id))
+        return;
+    (void)exec_stop_unknown(self, session_id);
+    (void)exec_release(self, session_id);
+}
+
+static void test_abandon_terminal(peer *self)
+{
+    rex_u32 exec_stream = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    if (!open_exec(
+            self,
+            "echo c89-abandon",
+            &exec_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, exec_stream))
+        return;
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            exec_stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    rex_buf_free(&output);
+    (void)exec_release(self, session_id);
+    (void)exec_release(self, session_id);
+}
+
+static void test_abandon_output_holder(peer *self)
+{
+    rex_u32 exec_stream = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_u64 started;
+    rex_u64 elapsed;
+
+    if (self->environment.os2)
+        return;
+    if (!open_exec(
+            self,
+            "sleep 2 & echo c89-holder",
+            &exec_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, exec_stream))
+        return;
+    started = now_ms(self);
+    if (!exec_release(self, session_id))
+        return;
+    elapsed = now_ms(self) - started;
+    CHECK_INT(self, "abandon holder elapsed under 1000ms", 1, elapsed < 1000U);
+    (void)exec_stop_unknown(self, session_id);
+}
+
+static void test_abandon_duplicate(peer *self)
+{
+    rex_u32 exec_stream = 0U;
+    rex_u32 first = 0U;
+    rex_u32 second = 0U;
+    char session_id[PEER_MAX_ID];
+
+    if (!open_exec(
+            self,
+            self->environment.long_command,
+            &exec_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, exec_stream))
+        return;
+    if (!exec_abandon_open(self, session_id, &first))
+        return;
+    if (!exec_abandon_open(self, session_id, &second))
+        return;
+    (void)read_released(self, first);
+    (void)read_released(self, second);
+    (void)exec_stop_unknown(self, session_id);
+}
+
 static const peer_case peer_cases[] = {
     { "exec output and exit", test_exec_output_and_exit },
     { "config workdir", test_config_workdir },
@@ -3772,6 +3946,11 @@ static const peer_case peer_cases[] = {
     { "two sessions", test_two_sessions },
     { "committed release", test_committed_release },
     { "committed before terminal", test_committed_before_terminal },
+    { "abandon unknown", test_abandon_unknown },
+    { "abandon live", test_abandon_live },
+    { "abandon terminal", test_abandon_terminal },
+    { "abandon output holder", test_abandon_output_holder },
+    { "abandon duplicate", test_abandon_duplicate },
     { "bad shell", test_bad_shell },
     { "bad workdir", test_bad_workdir },
     { "tty rejected", test_tty_rejected },
