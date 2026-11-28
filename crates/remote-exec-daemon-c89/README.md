@@ -60,8 +60,11 @@ the failing tail is printed. The same runner is built for OS/2.
 The peer test is a generic reverse-broker peer that uses the platform port and
 net layers. It starts the daemon on loopback and checks exec output/exit,
 config and request `workdir` precedence, config and request shell selection,
-non-PTY input handling, interrupt, stop, release, and request timeouts without
-needing Rust.
+non-PTY input handling, interrupt, stop, release, request timeouts, large
+output, concurrent sessions, spawn failures, session limits, and peer-close
+shutdown without needing Rust. On OS/2 it also covers the UTF-8 input/output
+round trip, invalid UTF-8 rejection, raw-byte output conversion, the child
+locale, and slash-normalized workdirs.
 
 Run the daemon against a broker's reverse listener:
 

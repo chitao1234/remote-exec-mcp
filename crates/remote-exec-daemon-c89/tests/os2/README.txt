@@ -30,4 +30,7 @@ Files:
 The peer starts the daemon on loopback through the OS/2 port layer, performs
 the reverse registration and yamux handshake, and exercises exec output, exit
 status, config/request workdir and shell selection, stdin polling, stop,
-release, and request timeouts. No Rust, cargo, make, or compiler is needed.
+release, request timeouts, large output, concurrent sessions, spawn failures,
+session limits, and peer-close shutdown. It also checks the UTF-8 round trip,
+invalid UTF-8 rejection, raw-byte output conversion, the child locale, and
+slash-normalized workdirs. No Rust, cargo, make, or compiler is needed.

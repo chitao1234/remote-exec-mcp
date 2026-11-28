@@ -78,6 +78,27 @@ static void test_fake_events(void)
     rex_port_close(port);
 }
 
+static int config_load_fails(const char *contents)
+{
+    static const char *path = "c89-test-config-bad.ini";
+    rex_config config;
+    rex_error err;
+    rex_result result;
+    FILE *file;
+
+    file = fopen(path, "w");
+    if (file == NULL)
+        return 0;
+    fputs(contents, file);
+    if (fclose(file) != 0)
+        return 0;
+    rex_config_defaults(&config);
+    rex_error_clear(&err);
+    result = rex_config_load(&config, path, &err);
+    (void)remove(path);
+    return result != REX_OK;
+}
+
 static void test_config(void)
 {
     static const char *path = "c89-test-config.ini";
@@ -117,6 +138,17 @@ static void test_config(void)
         CHECK(strcmp(config.default_shell, "") == 0);
     }
     (void)remove(path);
+
+    CHECK(config_load_fails("connection_mode = forward\n"));
+    CHECK(config_load_fails("reverse_transport = tls\n"));
+    CHECK(config_load_fails("reverse_broker_port = 0\n"));
+    CHECK(config_load_fails("reverse_broker_port = 70000\n"));
+    CHECK(config_load_fails("request_timeout_ms = 0\n"));
+    CHECK(config_load_fails("max_open_sessions = 0\n"));
+    CHECK(config_load_fails("max_envelope_bytes = 4095\n"));
+    CHECK(config_load_fails("log_level = loud\n"));
+    CHECK(config_load_fails("reverse_allow_insecure_http = maybe\n"));
+    CHECK(!config_load_fails("unknown_key = value\n"));
 }
 
 int main(void)
