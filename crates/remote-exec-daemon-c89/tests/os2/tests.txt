@@ -1,0 +1,5 @@
+# OS/2 test list for run-tests: name command
+core  c89-test-core.exe
+wire  c89-test-wire.exe
+yamux c89-test-yamux.exe
+peer  c89-peer.exe

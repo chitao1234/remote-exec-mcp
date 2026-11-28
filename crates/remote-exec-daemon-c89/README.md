@@ -52,11 +52,16 @@ make test-yamux
 make test-peer
 ```
 
-`make test` also runs `test-peer`, a generic reverse-broker peer that uses the
-platform port and net layers. It starts the daemon on loopback and checks exec
-output/exit, config and request `workdir` precedence, config and request shell
-selection, non-PTY input handling, interrupt, stop, release, and request
-timeouts without needing Rust.
+`make test` runs `build/run-tests`, a small runner that reads
+`tests/posix-tests.txt`, starts each test through the platform port, and
+reports the duration and exit status. Logs go to `run-tests-logs` under TMP and
+the failing tail is printed. The same runner is built for OS/2.
+
+The peer test is a generic reverse-broker peer that uses the platform port and
+net layers. It starts the daemon on loopback and checks exec output/exit,
+config and request `workdir` precedence, config and request shell selection,
+non-PTY input handling, interrupt, stop, release, and request timeouts without
+needing Rust.
 
 Run the daemon against a broker's reverse listener:
 
@@ -137,17 +142,18 @@ make dist-os2-tests
 Copy `build/os2-tests/` to the OS/2 machine and run it there:
 
 ```bat
-run-tests.cmd
+run-tests.exe
 ```
 
-The bundle contains the daemon, the C unit tests, the generic peer, and
-`run-tests.cmd`. Nothing is compiled on OS/2; no Rust, cargo, make, or
-compiler is needed. The batch file prints a summary and returns to the
-prompt without calling `EXIT`, so its output stays visible; use
-`cmd /c run-tests.cmd` for a non-interactive child shell. The peer reads the daemon path from its own location and
-writes its temporary daemon config under `TMP`, so the bundle does not need a
-writable installation directory. Report the command's exit code and output
-when a test fails.
+The bundle contains the daemon, the C unit tests, the generic peer, and the
+`run-tests.exe` runner with its `tests.txt` list. Nothing is compiled on OS/2;
+no Rust, cargo, make, or compiler is needed. The runner prints one line per
+test with the duration and exit status, captures output in
+`%TMP%\run-tests-logs`, and returns 0 only when every test passes. Use
+`cmd /c run-tests.exe` for a non-interactive child shell. The peer reads the
+daemon path from its own location and writes its temporary daemon config under
+`TMP`, so the bundle does not need a writable installation directory. Report
+the command's exit code and output when a test fails.
 
 ## Current limitations
 

@@ -145,6 +145,20 @@ OS2_TEST_YAMUX_BIN = $(OS2_TEST_BIN_DIR)/c89-test-yamux.exe
 OS2_PEER_BIN = $(OS2_TEST_BIN_DIR)/c89-peer.exe
 OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN)
 
+RUNNER_SRCS = \
+	tests/runner.c \
+	src/core/error.c \
+	src/core/buf.c \
+	src/core/block.c \
+	src/core/log.c
+POSIX_RUNNER_SRCS = $(RUNNER_SRCS) src/core/mutex_posix.c src/port/posix/port_posix.c $(NET_POSIX_SRCS)
+POSIX_RUNNER_OBJS = $(patsubst %.c,$(BUILD_DIR)/runner/%.o,$(POSIX_RUNNER_SRCS))
+POSIX_RUNNER_BIN = $(BUILD_DIR)/run-tests
+OS2_RUNNER_SRCS = $(RUNNER_SRCS) src/core/mutex_os2.c src/port/os2/port_os2.c src/port/os2/encoding_os2.c $(NET_OS2_SRCS)
+OS2_RUNNER_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_RUNNER_SRCS))
+OS2_RUNNER_BIN = $(OS2_TEST_BIN_DIR)/run-tests.exe
+POSIX_TEST_MANIFEST = $(BUILD_DIR)/tests.txt
+
 .PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean
 
 all: $(TARGET)
@@ -153,16 +167,16 @@ posix: $(POSIX_BIN)
 fake: $(FAKE_BIN)
 os2: $(OS2_BIN)
 
-os2-tests: $(OS2_TEST_BINS)
+os2-tests: $(OS2_TEST_BINS) $(OS2_RUNNER_BIN)
 
 dist-os2-tests: os2 os2-tests
 	@mkdir -p $(OS2_TEST_BIN_DIR)
-	@rm -f $(OS2_TEST_BIN_DIR)/*.lnk
+	@rm -f $(OS2_TEST_BIN_DIR)/*.lnk $(OS2_TEST_BIN_DIR)/run-tests.cmd
 	@rm -rf $(OS2_TEST_BIN_DIR)/obj
 	@cp $(OS2_BIN) $(OS2_TEST_BIN_DIR)/remote-exec-daemon-c89.exe
-	@sed 's/$$/\r/' tests/os2/run-tests.cmd > $(OS2_TEST_BIN_DIR)/run-tests.cmd
+	@cp tests/os2/tests.txt $(OS2_TEST_BIN_DIR)/tests.txt
 	@cp tests/os2/README.txt $(OS2_TEST_BIN_DIR)/README.txt
-	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
+	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\nrunner=run-tests.exe\ntests=tests.txt\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
 
 
 $(POSIX_BIN): $(POSIX_OBJS)
@@ -234,18 +248,37 @@ $(OS2_PEER_BIN): $(OS2_PEER_OBJS) $(OS2_NET_LIBS)
 $(POSIX_PEER_BIN): $(POSIX_PEER_OBJS)
 	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_PEER_OBJS)
 
+$(OS2_RUNNER_BIN): $(OS2_RUNNER_OBJS) $(OS2_NET_LIBS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(OS2_RUNNER_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@for f in $(OS2_NET_LIBS); do printf 'lib %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(POSIX_RUNNER_BIN): $(POSIX_RUNNER_OBJS)
+	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_RUNNER_OBJS)
+
+$(BUILD_DIR)/runner/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
+
+$(POSIX_TEST_MANIFEST): tests/posix-tests.txt
+	@mkdir -p $(dir $@)
+	@cp $< $@
+
 $(BUILD_DIR)/peer/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
 
-test: posix test-core test-posix-port test-wire test-yamux test-peer
-	./$(POSIX_BIN) --self-test config/daemon-c89.example.ini
+test: $(POSIX_BIN) $(CORE_TEST_BIN) $(POSIX_PORT_TEST_BIN) $(WIRE_TEST_BIN) $(YAMUX_TEST_BIN) $(POSIX_PEER_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
+	./$(POSIX_RUNNER_BIN)
 
-test-core: $(CORE_TEST_BIN)
-	./$(CORE_TEST_BIN)
+test-core: $(CORE_TEST_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
+	./$(POSIX_RUNNER_BIN) core
 
-test-posix-port: $(POSIX_PORT_TEST_BIN)
-	./$(POSIX_PORT_TEST_BIN)
+test-posix-port: $(POSIX_PORT_TEST_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
+	./$(POSIX_RUNNER_BIN) posix-port
 
 $(CORE_TEST_BIN): $(CORE_TEST_OBJS)
 	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(CORE_TEST_OBJS)
@@ -253,14 +286,14 @@ $(CORE_TEST_BIN): $(CORE_TEST_OBJS)
 $(POSIX_PORT_TEST_BIN): $(POSIX_PORT_TEST_OBJS)
 	$(CC) $(WIRE_TEST_CFLAGS) -o $@ $(POSIX_PORT_TEST_OBJS)
 
-test-wire: $(WIRE_TEST_BIN)
-	./$(WIRE_TEST_BIN)
+test-wire: $(WIRE_TEST_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
+	./$(POSIX_RUNNER_BIN) wire
 
-test-yamux: $(YAMUX_TEST_BIN)
-	./$(YAMUX_TEST_BIN)
+test-yamux: $(YAMUX_TEST_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
+	./$(POSIX_RUNNER_BIN) yamux
 
-test-peer: posix $(POSIX_PEER_BIN)
-	./$(POSIX_PEER_BIN)
+test-peer: posix $(POSIX_PEER_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
+	./$(POSIX_RUNNER_BIN) peer
 
 test-yamux-peer: $(YAMUX_PEER_BIN)
 
