@@ -445,7 +445,11 @@ static void update_backpressure(reverse_state *state, exec_session *session)
     }
 }
 
-static void output_enqueue(exec_session *session, rex_block *block)
+static void output_enqueue(
+    reverse_state *state,
+    exec_session *session,
+    rex_block *block
+)
 {
     block->next = NULL;
     if (session->output.tail != NULL)
@@ -454,6 +458,7 @@ static void output_enqueue(exec_session *session, rex_block *block)
         session->output.head = block;
     session->output.tail = block;
     session->output.queued_bytes += (rex_u64)block->len;
+    update_backpressure(state, session);
 }
 
 static void output_consume(reverse_state *state, exec_session *session, rex_size chunk)
@@ -1908,8 +1913,7 @@ static rex_result handle_port_event(
             rex_block_release(&state->core->blocks, event->block);
             break;
         }
-        output_enqueue(session, event->block);
-        update_backpressure(state, session);
+        output_enqueue(state, session, event->block);
         break;
     case REX_EVENT_OUTPUT_EOF:
         if (session->output_end == EXEC_OUTPUT_OPEN)
