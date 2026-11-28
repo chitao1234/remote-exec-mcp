@@ -24,6 +24,10 @@ struct rex_net {
 static int net_initialized;
 static char net_error_text[128];
 
+/* The classic 16-bit TCP/IP stack rejects large single sends with EFAULT.
+   Keep each call well below 64 KiB and let the caller loop. */
+#define REX_OS2_SEND_CHUNK 16384U
+
 static void net_log_failure(
     const char *file,
     int line,
@@ -106,9 +110,12 @@ static int wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_error *err)
         return 1;
     if (result == 0)
         return 0;
-    if (errno == EINTR)
-        return wait_fd(fd, writable, timeout_ms, err);
-    net_fail(err, "socket select failed", sock_errno());
+    {
+        int code = sock_errno();
+        if (code == SOCEINTR)
+            return wait_fd(fd, writable, timeout_ms, err);
+        net_fail(err, "socket select failed", code);
+    }
     return -1;
 }
 
@@ -273,9 +280,11 @@ rex_result rex_net_accept(
     if (ready < 0)
         return REX_ERR_IO;
     length = (int)sizeof(address);
-    do {
+    for (;;) {
         fd = accept(listener->fd, (struct sockaddr *)&address, &length);
-    } while (fd < 0 && errno == EINTR);
+        if (fd >= 0 || sock_errno() != SOCEINTR)
+            break;
+    }
     if (fd < 0) {
         net_fail(err, "socket accept failed", sock_errno());
         return REX_ERR_IO;
@@ -324,18 +333,20 @@ rex_result rex_net_send_partial(
     }
     if (len == 0U)
         return REX_OK;
-    if (len > 0x7FFFFFFFU)
-        len = 0x7FFFFFFFU;
+    if (len > REX_OS2_SEND_CHUNK)
+        len = REX_OS2_SEND_CHUNK;
     for (;;) {
+        int code;
+
         written = send(net->fd, (char *)data, (int)len, 0);
-        if (written < 0 && errno == EINTR)
+        if (written >= 0)
+            break;
+        code = sock_errno();
+        if (code == SOCEINTR)
             continue;
-        break;
-    }
-    if (written < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        if (code == SOCEWOULDBLOCK)
             return REX_ERR_AGAIN;
-        net_fail(err, "socket send failed", sock_errno());
+        net_fail(err, "socket send failed", code);
         return REX_ERR_IO;
     }
     if (written == 0) {
@@ -356,16 +367,22 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
         return REX_ERR_INVALID;
     }
     while (offset < len) {
-        int written = send(
+        rex_size chunk = len - offset;
+        int written;
+
+        if (chunk > REX_OS2_SEND_CHUNK)
+            chunk = REX_OS2_SEND_CHUNK;
+        written = send(
             net->fd,
             (char *)bytes + offset,
-            (int)(len - offset),
+            (int)chunk,
             0
         );
         if (written < 0) {
-            if (errno == EINTR)
+            int code = sock_errno();
+            if (code == SOCEINTR)
                 continue;
-            net_fail(err, "socket send failed", sock_errno());
+            net_fail(err, "socket send failed", code);
             return REX_ERR_IO;
         }
         if (written == 0) {
@@ -405,11 +422,12 @@ rex_result rex_net_recv(
     }
     count = recv(net->fd, (char *)data, (int)capacity, 0);
     if (count < 0) {
-        if (errno == EINTR)
+        int code = sock_errno();
+        if (code == SOCEINTR)
             return rex_net_recv(net, data, capacity, got, timeout_ms, err);
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        if (code == SOCEWOULDBLOCK)
             return REX_ERR_TIMEOUT;
-        net_fail(err, "socket recv failed", sock_errno());
+        net_fail(err, "socket recv failed", code);
         return REX_ERR_IO;
     }
     *got = (rex_size)count;
