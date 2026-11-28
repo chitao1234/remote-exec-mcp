@@ -13,7 +13,7 @@
 inline void wait_for_windows_output_agent(HANDLE agent) {
     if (WaitForSingleObject(agent, INFINITE) != WAIT_OBJECT_0) {
         const DWORD error = GetLastError();
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_output_cleanup",
             error_message_from_code("WaitForSingleObject(winpty agent)", error)

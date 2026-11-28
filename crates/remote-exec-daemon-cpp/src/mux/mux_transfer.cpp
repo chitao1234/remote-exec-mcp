@@ -141,14 +141,14 @@ private:
             try {
                 (void)writer->abort();
             } catch (const std::exception& error) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "transfer",
                     std::string("transfer abort failed: ")
                         + exception_message(std::current_exception())
                 );
             } catch (...) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "transfer",
                     "transfer abort failed: " + exception_message(std::current_exception())
@@ -256,7 +256,7 @@ private:
                 try {
                     partial = writer->abort();
                 } catch (...) {
-                    log_message(
+                    REMOTE_EXEC_CPP_LOG(
                         LOG_WARN,
                         "transfer",
                         std::string("partial summary failed: ")

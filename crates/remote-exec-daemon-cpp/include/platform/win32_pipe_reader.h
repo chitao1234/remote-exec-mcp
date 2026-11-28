@@ -96,7 +96,7 @@ public:
         } catch (...) {
             // This is physical release after capture ended, not another result
             // publication. The pending operation was collected before throwing.
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "exec_output_cleanup",
                 exception_message(std::current_exception())
@@ -305,7 +305,7 @@ private:
         if (!completed && error == ERROR_IO_INCOMPLETE) {
             cancellation_failure = cancellation_.request(pipe);
             if (!cancellation_failure.empty())
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_output",
                     cancellation_failure + "; waiting for the original read to release its buffer"

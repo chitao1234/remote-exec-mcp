@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
 
     try {
         const DaemonConfig config = load_config(argv[1]);
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_INFO,
             "main",
             "loaded daemon-cpp config for target `" + config.target + "`"
@@ -29,7 +29,7 @@ int main(int argc, char** argv) {
         // fprintf so fatal startup errors always reach stderr regardless of
         // the configured log level.
         const auto cause = exception_message(std::current_exception());
-        log_message(LOG_ERROR, "main", cause);
+        REMOTE_EXEC_CPP_LOG(LOG_ERROR, "main", cause);
         std::fprintf(stderr, "%s\n", cause.c_str());
         return 1;
     }

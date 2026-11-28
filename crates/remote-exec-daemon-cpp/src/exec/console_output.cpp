@@ -32,7 +32,7 @@ void log_console_decode_fallback_once(
     if (flag->exchange(true)) {
         return;
     }
-    log_message(
+    REMOTE_EXEC_CPP_LOG(
         LOG_WARN,
         "console_output",
         std::string("console output decode failed; falling back to ") + fallback + ": "

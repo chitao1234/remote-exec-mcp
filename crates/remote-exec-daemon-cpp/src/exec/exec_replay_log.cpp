@@ -98,9 +98,9 @@ ExecReplayLog::~ExecReplayLog() {
     try {
         std::string failure;
         if (!remove_file(&failure))
-            log_message(LOG_WARN, "exec_cleanup", failure);
+            REMOTE_EXEC_CPP_LOG(LOG_WARN, "exec_cleanup", failure);
     } catch (...) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_cleanup",
             "replay destruction: " + exception_message(std::current_exception())

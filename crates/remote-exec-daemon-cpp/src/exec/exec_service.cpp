@@ -88,7 +88,7 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
             std::rethrow_exception(error);
         }
     } catch (const SessionLimitError& ex) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_service",
             std::string(route) + " rejected: " + exception_message(std::current_exception())
@@ -102,7 +102,7 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
         outcome.error.quota.value.resource = "sessions";
         return outcome;
     } catch (const SandboxError& ex) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_service",
             std::string(route) + " denied: " + exception_message(std::current_exception())
@@ -127,7 +127,7 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
         return outcome;
     } catch (...) {
         const auto message = exception_message(std::current_exception());
-        log_message(LOG_ERROR, "exec_service", std::string(route) + " failed: " + message);
+        REMOTE_EXEC_CPP_LOG(LOG_ERROR, "exec_service", std::string(route) + " failed: " + message);
         return catalog_error("internal_error", message);
     }
     return catalog_error("internal_error", "exec request failed");
@@ -175,7 +175,7 @@ void ExecService::record_capture_failure(
     int native_code
 ) {
     if (session->capture_failure) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_service",
             "session=" + session->id + " secondary " + operation + ": " + message
@@ -188,7 +188,7 @@ void ExecService::record_capture_failure(
     error.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
     attach_errno(error, native_code);
     session->capture_failure = std::make_shared<const remote_exec::wire::Error>(std::move(error));
-    log_message(
+    REMOTE_EXEC_CPP_LOG(
         LOG_ERROR,
         "exec_service",
         "session=" + session->id + " " + operation + ": " + message
@@ -208,7 +208,7 @@ struct ExecLaunch {
             try {
                 session->process->terminate();
             } catch (...) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_cleanup",
                     "uninstalled process: " + exception_message(std::current_exception())
@@ -220,7 +220,7 @@ struct ExecLaunch {
             session->output->stop_io();
             std::string failure;
             if (!session->output->discard_files(&failure))
-                log_message(LOG_WARN, "exec_cleanup", failure);
+                REMOTE_EXEC_CPP_LOG(LOG_WARN, "exec_cleanup", failure);
         }
     }
 };
@@ -1052,7 +1052,7 @@ void ExecService::cleanup_process(const std::shared_ptr<ExecSession>& session) {
                 work->worker.join();
             work->phase = ExecCleanupWork::Phase::Complete;
             if (work->failure)
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_cleanup",
                     "session=" + session->id + ": " + exception_message(work->failure)
@@ -1349,7 +1349,11 @@ void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session)
                 const auto reason = exception_message(failure);
                 const auto level =
                     work->diagnostics.failed(platform::monotonic_ms(), reason, false);
-                log_message(level, "exec_cleanup", "session=" + session->id + ": " + reason);
+                REMOTE_EXEC_CPP_LOG(
+                    level,
+                    "exec_cleanup",
+                    "session=" + session->id + ": " + reason
+                );
                 work->phase = ExecRetirementWork::Phase::Retry;
                 work->retry = session_loop_->add_timer(
                     platform::monotonic_ms() + work->retry_delay_ms,
@@ -1364,7 +1368,7 @@ void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session)
             }
             const auto recovery = work->diagnostics.activated(platform::monotonic_ms());
             if (recovery.recovered)
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_INFO,
                     "exec_cleanup",
                     "session=" + session->id
@@ -1449,7 +1453,7 @@ void ExecService::cancel_all() {
             try {
                 session->process->terminate();
             } catch (...) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_cleanup",
                     "session=" + session->id + ": " + exception_message(std::current_exception())

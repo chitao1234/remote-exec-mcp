@@ -604,7 +604,7 @@ std::unique_ptr<ProcessSession> adopt_posix_process(
                     (void)posix_process::wait_pid(pid, &ignored, 0);
                 }
             } catch (...) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_ERROR,
                     "process_session",
                     std::string("launch cleanup failed: ")
@@ -640,7 +640,7 @@ bool process_session_supports_pty() {
             verify_posix_pty_launch_setup(pair);
             return pair.master.valid() && !pair.slave_path.empty();
         } catch (const std::exception& ex) {
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "process_session",
                 std::string("POSIX PTY probe failed; tty support disabled: ") + ex.what()

@@ -185,9 +185,7 @@ void report_forward_failure(
 ) {
     const auto level =
         diagnostics.failed(platform::monotonic_ms(), std::string(operation) + ": " + reason, false);
-    if (!log_enabled(level))
-        return;
-    log_message(
+    REMOTE_EXEC_CPP_LOG(
         level,
         "forward",
         LogMessageBuilder("forward connection operation failed")
@@ -204,7 +202,7 @@ void report_forward_failure(
 void report_connect_recovery(const std::shared_ptr<MuxForwardRole>& role) {
     const auto recovery = role->connect_diagnostics.activated(platform::monotonic_ms());
     if (recovery.recovered)
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_INFO,
             "forward",
             LogMessageBuilder("forward destination operation recovered")
@@ -498,7 +496,7 @@ remote_exec::wire::ForwardRegisterAck registration_ack(
     ack.error.value.kind = remote_exec::contract::error_kind_name(fallback->kind);
     ack.error.value.code = fallback->wire;
     if (!error.empty())
-        log_message(LOG_DEBUG, "forward", error);
+        REMOTE_EXEC_CPP_LOG(LOG_DEBUG, "forward", error);
     ack.error.value.retryable = fallback->retryable;
     ack.error.value.system = system;
     if (system.has && system.value.os_code.has) {
@@ -1047,7 +1045,7 @@ void MuxForwardManager::Impl::finish_registration(const std::shared_ptr<ForwardE
         code = "unavailable";
     }
     if (!ok && code == "internal_error")
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_ERROR,
             "forward",
             LogMessageBuilder("forward registration failed")
@@ -1087,7 +1085,7 @@ void MuxForwardManager::Impl::remove_forward_async(
             try {
                 done();
             } catch (...) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_ERROR,
                     "forward",
                     LogMessageBuilder("forward removal result notification failed")
@@ -2577,7 +2575,7 @@ void MuxForwardManager::register_forward_async(
                 // The role's authoritative transition has already completed.
                 // A failed result consumer cannot revise it or skip another
                 // waiter attached to the same preparation.
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_ERROR,
                     "forward",
                     LogMessageBuilder("forward registration result notification failed")

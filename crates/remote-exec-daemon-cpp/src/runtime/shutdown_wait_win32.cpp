@@ -76,12 +76,14 @@ bool ShutdownWait::install_signal_handlers() {
 }
 
 void ShutdownWait::wait() {
-    if (WaitForSingleObject(state().requested.get(), INFINITE) != WAIT_OBJECT_0)
-        log_message(
+    if (WaitForSingleObject(state().requested.get(), INFINITE) != WAIT_OBJECT_0) {
+        const auto error = GetLastError();
+        REMOTE_EXEC_CPP_LOG(
             LOG_ERROR,
             "server",
-            "waiting for console shutdown failed: Win32 error " + std::to_string(GetLastError())
+            "waiting for console shutdown failed: Win32 error " + std::to_string(error)
         );
+    }
 }
 
 void ShutdownWait::wake() {

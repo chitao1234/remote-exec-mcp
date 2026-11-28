@@ -76,7 +76,7 @@ struct TemporaryFile {
     ~TemporaryFile() {
         if (owned && !path_utils::remove_path(path) && errno != ENOENT) {
             const int code = errno;
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "transcript",
                 file_failure("remove temporary transcript", path, code)
@@ -473,7 +473,7 @@ bool TranscriptStore::close_output(Entry& entry, std::string* error) {
         if (entry.io_error.empty())
             entry.io_error = cause;
         else
-            log_message(LOG_WARN, "transcript", cause);
+            REMOTE_EXEC_CPP_LOG(LOG_WARN, "transcript", cause);
     }
     return flush(entry, error);
 }
@@ -482,7 +482,7 @@ bool TranscriptStore::remove_entry(Entry& entry, std::string* error) {
     // still proceeds, and cleanup cannot rewrite an already published seal.
     if (entry.output.close() != 0) {
         const int code = errno;
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "transcript",
             file_failure("fclose retired transcript", entry.path, code)
@@ -683,9 +683,9 @@ bool TranscriptStore::maintenance(std::string* error, const std::string& owner_f
             recovery = maintenance_diagnostics_.activated(clock);
     }
     if (!healthy)
-        log_message(level, "transcript", "maintenance: " + failure);
+        REMOTE_EXEC_CPP_LOG(level, "transcript", "maintenance: " + failure);
     else if (recovery.recovered)
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_INFO,
             "transcript",
             "maintenance recovered; suppressed=" + std::to_string(recovery.suppressed)

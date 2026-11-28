@@ -39,7 +39,7 @@ int run_server(const DaemonConfig& config) {
     ReactorServer server(config);
     std::string start_error;
     if (!server.start(&start_error)) {
-        log_message(LOG_ERROR, "server", start_error);
+        REMOTE_EXEC_CPP_LOG(LOG_ERROR, "server", start_error);
         std::fprintf(stderr, "%s\n", start_error.c_str());
         return 1;
     }
@@ -48,24 +48,21 @@ int run_server(const DaemonConfig& config) {
         write_test_bound_addr_file(config, server.bound_port());
     }
 
-    LogMessageBuilder message(
-        config.connection_mode == ConnectionMode::Reverse ? "connecting" : "listening"
-    );
-    const std::string log_host = config.connection_mode == ConnectionMode::Reverse
-                                     ? config.reverse_broker_host
-                                     : config.listen_host;
-    const int log_port = config.connection_mode == ConnectionMode::Reverse
-                             ? config.reverse_broker_port
-                             : static_cast<int>(server.bound_port());
-    message.raw("on")
-        .raw(log_host)
-        .field("port", log_port)
-        .quoted_field("target", server.config().target)
-        .quoted_field("platform", platform::platform_name())
-        .quoted_field("arch", platform::arch_name())
-        .quoted_field("default_shell", server.metadata().default_shell)
-        .quoted_field("daemon_instance_id", server.metadata().daemon_instance_id);
-    log_message(LOG_INFO, "server", message.str());
+    if (log_enabled(LOG_INFO)) {
+        const bool reverse = config.connection_mode == ConnectionMode::Reverse;
+        const auto& log_host = reverse ? config.reverse_broker_host : config.listen_host;
+        const int log_port = reverse ? config.reverse_broker_port : server.bound_port();
+        LogMessageBuilder message(reverse ? "connecting" : "listening");
+        message.raw("on")
+            .raw(log_host)
+            .field("port", log_port)
+            .quoted_field("target", server.config().target)
+            .quoted_field("platform", platform::platform_name())
+            .quoted_field("arch", platform::arch_name())
+            .quoted_field("default_shell", server.metadata().default_shell)
+            .quoted_field("daemon_instance_id", server.metadata().daemon_instance_id);
+        log_message(LOG_INFO, "server", message.str());
+    }
 
     std::thread shutdown_thread([&server, &shutdown]() {
         shutdown.wait();
@@ -82,6 +79,6 @@ int run_server(const DaemonConfig& config) {
     shutdown.wake();
     shutdown_thread.join();
 
-    log_message(LOG_INFO, "server", "shutdown complete");
+    REMOTE_EXEC_CPP_LOG(LOG_INFO, "server", "shutdown complete");
     return 0;
 }

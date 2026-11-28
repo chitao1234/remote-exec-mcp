@@ -277,7 +277,7 @@ void MuxService::expire_owners_for_testing(std::uint64_t now_ms) {
 #endif
 
 void MuxService::evict_owner(const std::shared_ptr<MuxBrokerOwner>& owner) {
-    log_message(
+    REMOTE_EXEC_CPP_LOG(
         LOG_INFO,
         "mux",
         "disconnected broker retention expired; evicting resources for `" + owner->principal + "`"
@@ -342,7 +342,7 @@ void MuxService::on_closed(std::uint64_t id, const std::string& failure) {
     if (reverse_closed) {
         reverse_closed(reverse_hello_complete, failure);
     } else if (!failure.empty()) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "mux",
             LogMessageBuilder("mux connection failed")
@@ -368,7 +368,7 @@ void MuxService::on_activated(std::uint64_t id) {
         try {
             activated();
         } catch (...) {
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_ERROR,
                 "mux",
                 LogMessageBuilder("connection activation notification failed")

@@ -134,7 +134,7 @@ void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) 
         try {
             session->process->wait_for_exit(&code, &signal);
         } catch (...) {
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "exec_wait",
                 "session=" + session->id + ": " + exception_message(std::current_exception())

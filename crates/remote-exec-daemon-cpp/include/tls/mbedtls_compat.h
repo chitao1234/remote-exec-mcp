@@ -316,7 +316,7 @@ public:
 #if defined(REMOTE_EXEC_CPP_HAS_POLARSSL) && POLARSSL_VERSION_NUMBER < 0x01031400                  \
     && !defined(REMOTE_EXEC_CPP_POLARSSL_SIGALG_PAIRS)
         static const bool warned = []() {
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "tls",
                 "This unpatched PolarSSL version can select an unsupported TLS signature/hash "

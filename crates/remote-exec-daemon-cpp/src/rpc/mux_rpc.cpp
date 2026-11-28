@@ -432,7 +432,7 @@ MuxRpc::Result MuxRpc::patch_apply(
     } catch (const PatchLimitError& error) {
         return make_error("patch_limit_exceeded", "", minor);
     } catch (const std::exception& error) {
-        log_message(LOG_DEBUG, "patch_apply", error.what());
+        REMOTE_EXEC_CPP_LOG(LOG_DEBUG, "patch_apply", error.what());
         return make_error("patch_failed", "", minor);
     }
 }

@@ -167,13 +167,13 @@ struct EventLoop::Impl {
             );
         if (deferred != *reported_deferred) {
             if (deferred)
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "event_loop",
                     socket_error_message("event loop wake send deferred", deferred)
                 );
             else if (*reported_deferred)
-                log_message(LOG_DEBUG, "event_loop", "event loop wake writes recovered");
+                REMOTE_EXEC_CPP_LOG(LOG_DEBUG, "event_loop", "event loop wake writes recovered");
             *reported_deferred = deferred;
         }
         return stop;
@@ -266,7 +266,7 @@ EventLoop::EventLoop(std::size_t capacity) : impl_(new Impl()) {
     // Each byte can wake a worker completion or an earlier timer. Nagle
     // can hold it behind a delayed ACK for the preceding wake on Win9x.
     if (set_socket_nodelay(connector) != 0) {
-        log_message(LOG_WARN, "event_loop", "could not set TCP_NODELAY on the wake socket");
+        REMOTE_EXEC_CPP_LOG(LOG_WARN, "event_loop", "could not set TCP_NODELAY on the wake socket");
     }
 
     impl_->wake_read = accepted;

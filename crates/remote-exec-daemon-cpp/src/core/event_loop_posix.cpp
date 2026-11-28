@@ -139,14 +139,14 @@ struct EventLoop::Impl {
             );
         if (deferred != *reported_deferred) {
             if (deferred)
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "event_loop",
                     std::string("event loop wake write deferred: ")
                         + errno_error::message_from_errno(deferred)
                 );
             else if (*reported_deferred)
-                log_message(LOG_DEBUG, "event_loop", "event loop wake writes recovered");
+                REMOTE_EXEC_CPP_LOG(LOG_DEBUG, "event_loop", "event loop wake writes recovered");
             *reported_deferred = deferred;
         }
         return stop;

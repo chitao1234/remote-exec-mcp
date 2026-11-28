@@ -425,7 +425,7 @@ void stop_uninstalled_process(HANDLE process, DWORD pid) {
         if (pid && win32_process_tree::process_tree_snapshot_supported())
             (void)win32_process_tree::terminate_process_descendants(pid);
     } catch (...) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_launch_cleanup",
             "descendants of pid=" + std::to_string(pid) + ": "
@@ -435,7 +435,7 @@ void stop_uninstalled_process(HANDLE process, DWORD pid) {
     try {
         (void)win32_process_tree::terminate_and_wait(process);
     } catch (...) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_launch_cleanup",
             "root pid=" + std::to_string(pid) + ": " + exception_message(std::current_exception())
@@ -716,7 +716,7 @@ public:
             if (!failure)
                 failure = std::current_exception();
             else
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_cleanup",
                     "root pid=" + std::to_string(process_id_) + ": "
@@ -1126,7 +1126,7 @@ public:
                 if (!failure)
                     failure = std::current_exception();
                 else
-                    log_message(
+                    REMOTE_EXEC_CPP_LOG(
                         LOG_WARN,
                         "exec_cleanup",
                         "root pid=" + std::to_string(process_id_) + ": "
@@ -1144,7 +1144,7 @@ public:
             if (!failure)
                 failure = std::make_exception_ptr(std::runtime_error(message));
             else
-                log_message(LOG_WARN, "exec_cleanup", message);
+                REMOTE_EXEC_CPP_LOG(LOG_WARN, "exec_cleanup", message);
         }
         if (failure)
             std::rethrow_exception(failure);
@@ -1339,7 +1339,7 @@ bool process_session_supports_pty() {
             UniqueWinpty probe = open_winpty_session();
             return probe.valid();
         } catch (const std::exception& ex) {
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "process_session",
                 std::string("WinPTY probe failed; tty support disabled: ") + ex.what()

@@ -123,7 +123,7 @@ inline void report_rpc_failure(
     const remote_exec::wire::Error& error,
     const std::string& resource = {}
 ) {
-    if (error.kind != "internal")
+    if (error.kind != "internal" || !log_enabled(LOG_ERROR))
         return;
     auto message = LogMessageBuilder("operation failed");
     message.field("stream", stream_id)

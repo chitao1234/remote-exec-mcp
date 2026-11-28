@@ -834,11 +834,15 @@ FileEditOutcome edit_file_text(
     );
     line_count += tail_has_content ? 1U : 0U;
 
-    LogMessageBuilder summary("file/edit");
-    summary.field("path", path);
-    summary.field("replacements", static_cast<unsigned long>(matches));
-    summary.field("line_count", line_count);
-    log_message(LOG_INFO, "server", summary.str());
+    REMOTE_EXEC_CPP_LOG(
+        LOG_INFO,
+        "server",
+        LogMessageBuilder("file/edit")
+            .field("path", path)
+            .field("replacements", static_cast<unsigned long>(matches))
+            .field("line_count", line_count)
+            .str()
+    );
 
     FileEditOutcome outcome;
     outcome.replacements = static_cast<std::uint64_t>(matches);

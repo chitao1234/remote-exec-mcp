@@ -130,17 +130,22 @@ std::vector<ProcessEntry> snapshot_processes(const ToolhelpApi& api, bool* suppo
     *supported = false;
 
     if (!api.loaded) {
-        log_message(LOG_WARN, "process_tree", "Toolhelp process snapshot APIs are unavailable");
+        REMOTE_EXEC_CPP_LOG(
+            LOG_WARN,
+            "process_tree",
+            "Toolhelp process snapshot APIs are unavailable"
+        );
         return entries;
     }
 
     UniqueHandle snapshot(api.create_snapshot(TH32CS_SNAPPROCESS, 0U));
     if (!snapshot.valid()) {
-        log_message(
+        const auto error = GetLastError();
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "process_tree",
             std::string("CreateToolhelp32Snapshot failed: ")
-                + last_error_message("CreateToolhelp32Snapshot")
+                + error_message_from_code("CreateToolhelp32Snapshot", error)
         );
         return entries;
     }
@@ -156,7 +161,7 @@ std::vector<ProcessEntry> snapshot_processes(const ToolhelpApi& api, bool* suppo
     if (api.process_first(snapshot.get(), &raw_entry) == 0) {
         const DWORD error = GetLastError();
         if (error != ERROR_NO_MORE_FILES) {
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "process_tree",
                 std::string("Process32First failed: ")
@@ -184,7 +189,7 @@ std::vector<ProcessEntry> snapshot_processes(const ToolhelpApi& api, bool* suppo
         if (api.process_next(snapshot.get(), &raw_entry) == 0) {
             const DWORD error = GetLastError();
             if (error != ERROR_NO_MORE_FILES) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "process_tree",
                     std::string("Process32Next failed: ")
@@ -253,11 +258,10 @@ bool terminate_process_tree_impl(DWORD root_pid) {
     std::vector<std::pair<DWORD, UniqueHandle>> targets;
     std::string failure;
     const auto remember_failure = [&](DWORD pid, const std::string& cause) {
-        const auto message = "descendant " + std::to_string(pid) + ": " + cause;
         if (failure.empty())
-            failure = message;
+            failure = "descendant " + std::to_string(pid) + ": " + cause;
         else
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "process_tree",
                 LogMessageBuilder("additional process tree cleanup failure")
