@@ -3896,6 +3896,88 @@ static void test_abandon_output_holder(peer *self)
     (void)exec_stop_unknown(self, session_id);
 }
 
+static void test_output_drain_tail(peer *self)
+{
+    rex_u32 exec_stream = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    if (self->environment.os2)
+        return;
+    if (!open_exec(
+            self,
+            "(sleep 1; printf c89-late) & printf c89-early",
+            &exec_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, exec_stream))
+        return;
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            exec_stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    CHECK_CONTAINS(self, "drain tail early", &output, "c89-early");
+    CHECK_CONTAINS(self, "drain tail late", &output, "c89-late");
+    rex_buf_free(&output);
+    (void)exec_release(self, session_id);
+}
+
+static void test_output_drain_bound(peer *self)
+{
+    rex_u32 exec_stream = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+    rex_u64 started;
+    rex_u64 elapsed;
+
+    if (self->environment.os2)
+        return;
+    if (!open_exec(
+            self,
+            "(sleep 5; printf c89-too-late) & printf c89-early",
+            &exec_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, exec_stream))
+        return;
+    started = now_ms(self);
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            exec_stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    elapsed = now_ms(self) - started;
+    CHECK_CONTAINS(self, "drain bound early", &output, "c89-early");
+    CHECK_EXCLUDES(self, "drain bound late", &output, "c89-too-late");
+    CHECK_INT(self, "drain bound waited", 1, elapsed >= 2500U);
+    CHECK_INT(self, "drain bound finished", 1, elapsed < 4500U);
+    rex_buf_free(&output);
+    (void)exec_release(self, session_id);
+}
+
 static void test_abandon_duplicate(peer *self)
 {
     rex_u32 exec_stream = 0U;
@@ -3946,6 +4028,8 @@ static const peer_case peer_cases[] = {
     { "two sessions", test_two_sessions },
     { "committed release", test_committed_release },
     { "committed before terminal", test_committed_before_terminal },
+    { "output drain tail", test_output_drain_tail },
+    { "output drain bound", test_output_drain_bound },
     { "abandon unknown", test_abandon_unknown },
     { "abandon live", test_abandon_live },
     { "abandon terminal", test_abandon_terminal },

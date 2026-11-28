@@ -46,6 +46,9 @@ enum {
 #define REVERSE_OUTPUT_LOW (128U * 1024U)
 #define REVERSE_OUTPUT_QUANTUM (64U * 1024U)
 #define REVERSE_HANDSHAKE_TIMEOUT_MS 10000U
+/* Root exit can leave descendants writing to the pipe; drain them for a
+   bounded window before selecting the finite tail. */
+#define REVERSE_OUTPUT_DRAIN_MS 3000U
 
 typedef struct exec_session exec_session;
 
@@ -90,6 +93,7 @@ struct exec_session {
     int replay_sent;
     int output_eof;
     int read_failed;
+    rex_u64 output_drain_deadline_ms;
     exec_phase phase;
     exec_retire_mode retire_mode;
     int terminal_published;
@@ -377,6 +381,7 @@ static void abandon_session(reverse_state *state, exec_session *session)
     log_session_event(state, REX_LOG_DEBUG, "session abandoned", session);
     session->phase = EXEC_PHASE_ORPHANED;
     session->retire_mode = EXEC_RETIRE_NONE;
+    session->output_drain_deadline_ms = 0U;
     session->output_paused = 0;
     release_pending_blocks(state, session);
 }
@@ -1280,6 +1285,7 @@ static rex_result handle_exec_control(
         session->phase = EXEC_PHASE_RETIRING;
         session->retire_mode = EXEC_RETIRE_ABANDON;
         session->retire_deadline_ms = 0U;
+        session->output_drain_deadline_ms = 0U;
         release_pending_blocks(state, session);
         if (session->output_paused) {
             session->output_paused = 0;
@@ -1663,6 +1669,7 @@ static rex_result send_terminal(reverse_state *state, exec_session *session, rex
         || session->phase != EXEC_PHASE_EXITED)
         return REX_OK;
     if (!rex_yamux_has_stream(state->mux, session->stream_id)) {
+        session->output_drain_deadline_ms = 0U;
         session->phase = EXEC_PHASE_TERMINAL;
         return REX_OK;
     }
@@ -1696,6 +1703,7 @@ static rex_result send_terminal(reverse_state *state, exec_session *session, rex
     if (result == REX_ERR_AGAIN)
         return REX_OK;
     if (result == REX_OK) {
+        session->output_drain_deadline_ms = 0U;
         session->terminal_published = 1;
         session->terminal_offset = session->offset;
         session->phase = EXEC_PHASE_TERMINAL;
@@ -1884,6 +1892,7 @@ static rex_result handle_port_event(
         break;
     case REX_EVENT_OUTPUT_EOF:
         session->output_eof = 1;
+        session->output_drain_deadline_ms = 0U;
         break;
     case REX_EVENT_EXIT:
         session->exit_code = event->code;
@@ -1892,14 +1901,17 @@ static rex_result handle_port_event(
             && session->retire_mode == EXEC_RETIRE_ABANDON)
             return finish_session_retire(state, session, "session abandoned", err);
         if (session->phase == EXEC_PHASE_RUNNING
-            || session->phase == EXEC_PHASE_STOPPING)
+            || session->phase == EXEC_PHASE_STOPPING) {
             session->phase = EXEC_PHASE_EXITED;
-        if (session->proc != NULL)
-            rex_proc_finish_output(session->proc);
+            if (!session->output_eof)
+                session->output_drain_deadline_ms =
+                    rex_port_now_ms(state->core->port) + REVERSE_OUTPUT_DRAIN_MS;
+        }
         break;
     case REX_EVENT_ERROR:
         session->output_eof = 1;
         session->read_failed = 1;
+        session->output_drain_deadline_ms = 0U;
         break;
     default:
         break;
@@ -1953,6 +1965,32 @@ static rex_result expire_retires(
     return REX_OK;
 }
 
+static rex_result expire_output_drains(
+    reverse_state *state,
+    rex_u64 now
+)
+{
+    exec_session *session;
+
+    for (session = state->sessions; session != NULL; session = session->next) {
+        if (session->phase != EXEC_PHASE_EXITED
+            || session->output_eof
+            || session->output_drain_deadline_ms == 0U
+            || now < session->output_drain_deadline_ms)
+            continue;
+        session->output_drain_deadline_ms = 0U;
+        if (session->output_paused) {
+            session->output_paused = 0;
+            if (session->proc != NULL)
+                rex_proc_set_output_paused(session->proc, REX_FALSE);
+        }
+        if (session->proc != NULL)
+            rex_proc_finish_output(session->proc);
+        log_session_event(state, REX_LOG_DEBUG, "session output drained", session);
+    }
+    return REX_OK;
+}
+
 static rex_result expire_timers(
     reverse_state *state,
     rex_u64 now,
@@ -1999,7 +2037,12 @@ static rex_result expire_timers(
         if (result != REX_OK)
             return result;
     }
-    return expire_retires(state, now, err);
+    {
+        rex_result result = expire_retires(state, now, err);
+        if (result != REX_OK)
+            return result;
+    }
+    return expire_output_drains(state, now);
 }
 
 static rex_result append_input(
