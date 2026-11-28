@@ -1,5 +1,6 @@
 #include "rex/rex_encoding.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,8 +16,11 @@
 
 struct rex_encoding {
     UconvObject object;
+    UconvObject fallback_object;
     ULONG codepage;
+    ULONG fallback_codepage;
     int identity;
+    int fallback_utf8;
     int utf8_fallback;
 };
 
@@ -87,6 +91,93 @@ static rex_result append_ucs(rex_buf *out, const UniChar *text, size_t count)
             return REX_ERR_NOMEM;
     }
     return REX_OK;
+}
+
+static void codepage_name(ULONG codepage, UniChar *name)
+{
+    char text[24];
+    int length;
+    int index;
+
+    length = snprintf(
+        text,
+        sizeof(text),
+        "IBM-%lu",
+        (unsigned long)codepage
+    );
+    if (length < 0)
+        length = 0;
+    if (length >= (int)sizeof(text))
+        length = (int)sizeof(text) - 1;
+    for (index = 0; index < length; ++index)
+        name[index] = (UniChar)(unsigned char)text[index];
+    name[length] = 0U;
+}
+
+typedef enum {
+    REX_CONVERT_OK = 0,
+    REX_CONVERT_INCOMPLETE,
+    REX_CONVERT_FAILED
+} rex_convert_status;
+
+static rex_convert_status convert_with_object(
+    UconvObject object,
+    const rex_u8 *data,
+    rex_size len,
+    rex_buf *out,
+    rex_bool allow_partial,
+    rex_size *consumed
+)
+{
+    UniChar *ucs;
+    UniChar *ucs_out;
+    void *input;
+    size_t capacity;
+    size_t inbytes;
+    size_t outchars;
+    size_t substitutions = 0U;
+    int rc;
+
+    *consumed = 0U;
+    capacity = len + 1U;
+    ucs = (UniChar *)malloc(capacity * sizeof(UniChar));
+    if (ucs == NULL)
+        return REX_CONVERT_FAILED;
+    input = (void *)data;
+    inbytes = len;
+    ucs_out = ucs;
+    outchars = capacity;
+    rc = UniUconvToUcs(
+        object,
+        &input,
+        &inbytes,
+        &ucs_out,
+        &outchars,
+        &substitutions
+    );
+    {
+        size_t written = capacity - outchars;
+        if (rc == ULS_SUCCESS && substitutions == 0U) {
+            if (append_ucs(out, ucs, written) != REX_OK) {
+                free(ucs);
+                return REX_CONVERT_FAILED;
+            }
+            *consumed = len;
+            free(ucs);
+            return REX_CONVERT_OK;
+        }
+        if (rc == UCONV_EINVAL && allow_partial) {
+            if (append_ucs(out, ucs, written) != REX_OK) {
+                free(ucs);
+                return REX_CONVERT_FAILED;
+            }
+            *consumed = (inbytes <= len) ? (len - inbytes) : 0U;
+            free(ucs);
+            return REX_CONVERT_INCOMPLETE;
+        }
+    }
+    free(ucs);
+    return REX_CONVERT_FAILED;
 }
 
 static rex_result sanitize_utf8(
@@ -188,13 +279,51 @@ static rex_result fallback_utf8(
     return result;
 }
 
+static void apply_strict_attributes(UconvObject object)
+{
+    uconv_attribute_t attributes;
+    char first[256];
+    char other[256];
+    udcrange_t ranges[32];
+
+    memset(&attributes, 0, sizeof(attributes));
+    memset(first, 0, sizeof(first));
+    memset(other, 0, sizeof(other));
+    memset(ranges, 0, sizeof(ranges));
+    if (UniQueryUconvObject(
+            object,
+            &attributes,
+            (size_t)sizeof(attributes),
+            first,
+            other,
+            ranges
+        )
+        == ULS_SUCCESS) {
+        attributes.version = 0U;
+        attributes.options = 0;
+        (void)UniSetUconvObject(object, &attributes);
+    }
+}
+
+static UconvObject create_conversion_object(const UniChar *name)
+{
+    UconvObject object = NULL;
+
+    if (UniCreateUconvObject((UniChar *)name, &object) != ULS_SUCCESS)
+        return NULL;
+    apply_strict_attributes(object);
+    return object;
+}
+
 rex_result rex_encoding_create(rex_encoding **out, rex_error *err)
 {
     rex_encoding *encoding;
-    ULONG codepages[4];
+    ULONG codepages[8];
     ULONG returned = (ULONG)sizeof(codepages);
+    ULONG count;
+    ULONG index;
     UniChar empty[1];
-    UconvObject object = NULL;
+    UniChar name[24];
     APIRET rc;
 
     if (out == NULL) {
@@ -208,44 +337,32 @@ rex_result rex_encoding_create(rex_encoding **out, rex_error *err)
     }
     memset(codepages, 0, sizeof(codepages));
     rc = DosQueryCp((ULONG)sizeof(codepages), codepages, &returned);
-    encoding->codepage = (rc == NO_ERROR && returned >= sizeof(ULONG))
-        ? codepages[0]
-        : 850UL;
+    count = (rc == NO_ERROR) ? (returned / (ULONG)sizeof(ULONG)) : 0UL;
+    encoding->codepage = (count != 0UL) ? codepages[0] : 850UL;
+    for (index = 1UL; index < count; ++index) {
+        if (codepages[index] != 0UL
+            && codepages[index] != encoding->codepage) {
+            encoding->fallback_codepage = codepages[index];
+            break;
+        }
+    }
     if (encoding->codepage == REX_CP_UTF8) {
         encoding->identity = 1;
         *out = encoding;
         return REX_OK;
     }
     empty[0] = 0U;
-    if (UniCreateUconvObject(empty, &object) != ULS_SUCCESS) {
+    encoding->object = create_conversion_object(empty);
+    if (encoding->object == NULL) {
         encoding->utf8_fallback = 1;
-        rex_error_set(err, REX_ERR_UNSUPPORTED, "codepage conversion unavailable");
         *out = encoding;
         return REX_OK;
     }
-    encoding->object = object;
-    {
-        uconv_attribute_t attributes;
-        char first[256];
-        char other[256];
-        udcrange_t ranges[32];
-        memset(&attributes, 0, sizeof(attributes));
-        memset(first, 0, sizeof(first));
-        memset(other, 0, sizeof(other));
-        memset(ranges, 0, sizeof(ranges));
-        if (UniQueryUconvObject(
-                object,
-                &attributes,
-                (size_t)sizeof(attributes),
-                first,
-                other,
-                ranges
-            )
-            == ULS_SUCCESS) {
-            attributes.version = 0U;
-            attributes.options = 0;
-            (void)UniSetUconvObject(object, &attributes);
-        }
+    if (encoding->fallback_codepage == REX_CP_UTF8) {
+        encoding->fallback_utf8 = 1;
+    } else if (encoding->fallback_codepage != 0UL) {
+        codepage_name(encoding->fallback_codepage, name);
+        encoding->fallback_object = create_conversion_object(name);
     }
     *out = encoding;
     return REX_OK;
@@ -257,6 +374,8 @@ void rex_encoding_destroy(rex_encoding *encoding)
         return;
     if (encoding->object != NULL)
         (void)UniFreeUconvObject(encoding->object);
+    if (encoding->fallback_object != NULL)
+        (void)UniFreeUconvObject(encoding->fallback_object);
     free(encoding);
 }
 
@@ -279,14 +398,7 @@ rex_result rex_encoding_output(
     const rex_u8 *bytes = (const rex_u8 *)data;
     rex_buf raw;
     rex_result result;
-    UniChar *ucs;
-    UniChar *ucs_out;
-    void *input;
-    size_t capacity;
-    size_t inbytes;
-    size_t outchars;
-    size_t substitutions = 0U;
-    int rc;
+    rex_size consumed = 0U;
 
     if (used_fallback != NULL)
         *used_fallback = REX_FALSE;
@@ -294,12 +406,10 @@ rex_result rex_encoding_output(
         rex_error_set(err, REX_ERR_INVALID, "invalid encoding request");
         return REX_ERR_INVALID;
     }
-    if (encoding->identity || encoding->utf8_fallback) {
-        if (encoding->identity) {
-            return rex_buf_append(out, data, len, err);
-        }
+    if (encoding->identity)
+        return rex_buf_append(out, data, len, err);
+    if (encoding->utf8_fallback)
         return fallback_utf8(encoding, bytes, len, carry, out, flush, used_fallback);
-    }
     if (carry->len == 0U && all_ascii(bytes, len))
         return rex_buf_append(out, data, len, err);
 
@@ -316,71 +426,75 @@ rex_result rex_encoding_output(
         rex_buf_free(&raw);
         return REX_OK;
     }
-    capacity = raw.len + 1U;
-    ucs = (UniChar *)malloc(capacity * sizeof(UniChar));
-    if (ucs == NULL) {
-        rex_buf_free(&raw);
-        rex_error_set(err, REX_ERR_NOMEM, "encoding buffer allocation failed");
-        return REX_ERR_NOMEM;
-    }
-    input = raw.data;
-    inbytes = raw.len;
-    ucs_out = ucs;
-    outchars = capacity;
-    rc = UniUconvToUcs(
-        encoding->object,
-        &input,
-        &inbytes,
-        &ucs_out,
-        &outchars,
-        &substitutions
-    );
-    {
-        size_t written = capacity - outchars;
-        if (rc == ULS_SUCCESS && substitutions == 0U) {
-            result = append_ucs(out, ucs, written);
-        } else if (rc == ULS_SUCCESS) {
-            result = fallback_utf8(
-                encoding,
-                raw.data,
-                raw.len,
-                carry,
-                out,
-                flush,
-                used_fallback
-            );
-        } else if (rc == UCONV_EINVAL) {
-            size_t remaining = inbytes;
-            size_t consumed;
-            if (remaining > raw.len)
-                remaining = raw.len;
-            consumed = raw.len - remaining;
-            result = append_ucs(out, ucs, written);
-            if (result == REX_OK) {
-                if (flush) {
-                    result = append_utf8_codepoint(out, 0xFFFDU);
-                } else {
-                    result = rex_buf_append(
-                        carry,
-                        raw.data + consumed,
-                        remaining,
-                        err
-                    );
-                }
+
+    if (encoding->object != NULL) {
+        rex_convert_status status = convert_with_object(
+            encoding->object,
+            raw.data,
+            raw.len,
+            out,
+            REX_TRUE,
+            &consumed
+        );
+        if (status == REX_CONVERT_OK) {
+            rex_buf_free(&raw);
+            return REX_OK;
+        }
+        if (status == REX_CONVERT_INCOMPLETE) {
+            if (flush) {
+                result = append_utf8_codepoint(out, 0xFFFDU);
+            } else if (consumed <= raw.len) {
+                result = rex_buf_append(
+                    carry,
+                    raw.data + consumed,
+                    raw.len - consumed,
+                    err
+                );
+            } else {
+                result = REX_OK;
             }
-        } else {
-            result = fallback_utf8(
-                encoding,
-                raw.data,
-                raw.len,
-                carry,
-                out,
-                flush,
-                used_fallback
-            );
+            rex_buf_free(&raw);
+            return result;
         }
     }
-    free(ucs);
+
+    if (encoding->fallback_object != NULL) {
+        rex_buf fallback_output;
+        rex_convert_status status;
+        rex_buf_init(&fallback_output);
+        status = convert_with_object(
+            encoding->fallback_object,
+            raw.data,
+            raw.len,
+            &fallback_output,
+            REX_FALSE,
+            &consumed
+        );
+        if (status == REX_CONVERT_OK) {
+            result = rex_buf_append(
+                out,
+                fallback_output.data,
+                fallback_output.len,
+                err
+            );
+            if (result == REX_OK && used_fallback != NULL)
+                *used_fallback = REX_TRUE;
+            rex_buf_free(&fallback_output);
+            rex_buf_free(&raw);
+            return result;
+        }
+        rex_buf_free(&fallback_output);
+    }
+
+    result = fallback_utf8(
+        encoding,
+        raw.data,
+        raw.len,
+        carry,
+        out,
+        flush,
+        used_fallback
+    );
     rex_buf_free(&raw);
     return result;
 }
