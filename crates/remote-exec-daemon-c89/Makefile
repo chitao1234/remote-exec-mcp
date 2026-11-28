@@ -104,6 +104,21 @@ OS2_NET_LIBS = $(OS2TK)/lib/so32dll.lib $(OS2TK)/lib/tcp32dll.lib $(OS2TK)/lib/l
 OS2_TEST_CFLAGS = $(OS2_CFLAGS)
 OS2_TEST_OBJ_DIR = $(BUILD_DIR)/os2-tests/obj
 OS2_TEST_BIN_DIR = $(BUILD_DIR)/os2-tests
+
+# Optional OS/2 supervising debugger.  It has no dependency on the daemon
+# and is not part of the daemon test bundle.
+SUPERVISOR_DIR = tools/supervisor
+SUPERVISOR_OBJ_DIR = $(BUILD_DIR)/os2-supervisor/obj
+SUPERVISOR_BIN_DIR = $(BUILD_DIR)/os2-supervisor
+SUPERVISOR_SRCS = $(SUPERVISOR_DIR)/supervisor.c $(SUPERVISOR_DIR)/sup_core.c
+SUPERVISOR_OBJS = $(patsubst %.c,$(SUPERVISOR_OBJ_DIR)/%.o,$(SUPERVISOR_SRCS))
+SUPERVISOR_BIN = $(SUPERVISOR_BIN_DIR)/supervisor.exe
+SUPERVISOR_PROBE_OBJS = \
+	$(patsubst %.c,$(SUPERVISOR_OBJ_DIR)/%.o,$(SUPERVISOR_DIR)/probe_av.c)
+SUPERVISOR_PROBE_BIN = $(SUPERVISOR_BIN_DIR)/supervisor-probe.exe
+SUPERVISOR_OS2_TEST_OBJS = \
+	$(patsubst %.c,$(SUPERVISOR_OBJ_DIR)/%.o,$(SUPERVISOR_DIR)/test_os2.c)
+SUPERVISOR_OS2_TEST_BIN = $(SUPERVISOR_BIN_DIR)/supervisor-test.exe
 OS2_TEST_CORE_SRCS = \
 	tests/test_core.c \
 	src/core/error.c \
@@ -162,7 +177,14 @@ OS2_RUNNER_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_RUNNER_SRCS))
 OS2_RUNNER_BIN = $(OS2_TEST_BIN_DIR)/run-tests.exe
 POSIX_TEST_MANIFEST = $(BUILD_DIR)/tests.txt
 
-.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean
+SUPERVISOR_HOST_CFLAGS = \
+	-std=gnu89 -Wall -Wextra -O2 -g -I$(SUPERVISOR_DIR)
+SUPERVISOR_HOST_TEST_SRCS = tests/test_supervisor.c $(SUPERVISOR_DIR)/sup_core.c
+SUPERVISOR_HOST_TEST_OBJS = \
+	$(patsubst %.c,$(BUILD_DIR)/test/supervisor/%.o,$(SUPERVISOR_HOST_TEST_SRCS))
+SUPERVISOR_HOST_TEST_BIN = $(BUILD_DIR)/test-supervisor
+
+.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean supervisor supervisor-test dist-os2-supervisor test-supervisor
 
 all: $(TARGET)
 
@@ -180,6 +202,18 @@ dist-os2-tests: os2 os2-tests
 	@cp tests/os2/tests.txt $(OS2_TEST_BIN_DIR)/tests.txt
 	@cp tests/os2/README.txt $(OS2_TEST_BIN_DIR)/README.txt
 	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\nrunner=run-tests.exe\ntests=tests.txt\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
+
+# Supervisor is a separate debug tool: its own build, bundle and tests.
+supervisor: $(SUPERVISOR_BIN)
+
+supervisor-test: $(SUPERVISOR_PROBE_BIN) $(SUPERVISOR_OS2_TEST_BIN)
+
+dist-os2-supervisor: supervisor supervisor-test
+	@mkdir -p $(SUPERVISOR_BIN_DIR)
+	@rm -f $(SUPERVISOR_BIN_DIR)/*.lnk
+	@rm -rf $(SUPERVISOR_OBJ_DIR)
+	@cp $(SUPERVISOR_DIR)/README.md $(SUPERVISOR_BIN_DIR)/README.md
+	@printf 'bundle=c89-os2-supervisor\nsupervisor=supervisor.exe\nprobe=supervisor-probe.exe\ntest=supervisor-test.exe\n' > $(SUPERVISOR_BIN_DIR)/manifest.txt
 
 
 $(POSIX_BIN): $(POSIX_OBJS)
@@ -218,6 +252,41 @@ $(BUILD_DIR)/os2/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
 $(OS2_TEST_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_TEST_CFLAGS) -fo=$@ $<
+
+$(SUPERVISOR_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+	@mkdir -p $(dir $@)
+	$(WCC) $(OS2_CFLAGS) -fo=$@ $<
+
+$(SUPERVISOR_BIN): $(SUPERVISOR_OBJS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(SUPERVISOR_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(SUPERVISOR_PROBE_BIN): $(SUPERVISOR_PROBE_OBJS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(SUPERVISOR_PROBE_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(SUPERVISOR_OS2_TEST_BIN): $(SUPERVISOR_OS2_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(SUPERVISOR_OS2_TEST_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(BUILD_DIR)/test/supervisor/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(SUPERVISOR_HOST_CFLAGS) -c -o $@ $<
+
+$(SUPERVISOR_HOST_TEST_BIN): $(SUPERVISOR_HOST_TEST_OBJS)
+	$(CC) $(SUPERVISOR_HOST_CFLAGS) -o $@ $(SUPERVISOR_HOST_TEST_OBJS)
+
+test-supervisor: $(SUPERVISOR_HOST_TEST_BIN)
+	./$(SUPERVISOR_HOST_TEST_BIN)
 
 $(OS2_TEST_CORE_BIN): $(OS2_TEST_CORE_OBJS)
 	@mkdir -p $(dir $@)

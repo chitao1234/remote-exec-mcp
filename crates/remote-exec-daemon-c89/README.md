@@ -158,6 +158,17 @@ daemon path from its own location and writes its temporary daemon config under
 `TMP`, so the bundle does not need a writable installation directory. Report
 the command's exit code and output when a test fails.
 
+### OS/2 supervising debugger
+
+The optional debugger is built and bundled separately:
+
+```sh
+make supervisor
+make dist-os2-supervisor
+```
+
+See `tools/supervisor/README.md` for usage, output and its own tests.
+
 ## Current limitations
 
 - No TLS, replay/transcript, file/patch/image/transfer/forwarding, or PTY.
