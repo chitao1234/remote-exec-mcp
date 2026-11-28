@@ -160,7 +160,15 @@ OS2_TEST_CORE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-core.exe
 OS2_TEST_WIRE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-wire.exe
 OS2_TEST_YAMUX_BIN = $(OS2_TEST_BIN_DIR)/c89-test-yamux.exe
 OS2_PEER_BIN = $(OS2_TEST_BIN_DIR)/c89-peer.exe
-OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN)
+OS2_DOSERROR_TEST_SRCS = tests/doserror_test.c
+OS2_DOSERROR_PROBE_SRCS = tests/doserror_probe.c
+OS2_DOSERROR_TEST_OBJS = \
+	$(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_DOSERROR_TEST_SRCS))
+OS2_DOSERROR_PROBE_OBJS = \
+	$(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_DOSERROR_PROBE_SRCS))
+OS2_DOSERROR_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-doserror.exe
+OS2_DOSERROR_PROBE_BIN = $(OS2_TEST_BIN_DIR)/c89-doserror-probe.exe
+OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN) $(OS2_DOSERROR_TEST_BIN) $(OS2_DOSERROR_PROBE_BIN)
 
 RUNNER_SRCS = \
 	tests/runner.c \
@@ -201,7 +209,7 @@ dist-os2-tests: os2 os2-tests
 	@cp $(OS2_BIN) $(OS2_TEST_BIN_DIR)/remote-exec-daemon-c89.exe
 	@cp tests/os2/tests.txt $(OS2_TEST_BIN_DIR)/tests.txt
 	@cp tests/os2/README.txt $(OS2_TEST_BIN_DIR)/README.txt
-	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\nrunner=run-tests.exe\ntests=tests.txt\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
+	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\nrunner=run-tests.exe\ndoserror_test=c89-test-doserror.exe\ndoserror_probe=c89-doserror-probe.exe\ntests=tests.txt\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
 
 # Supervisor is a separate debug tool: its own build, bundle and tests.
 supervisor: $(SUPERVISOR_BIN)
@@ -314,6 +322,20 @@ $(OS2_PEER_BIN): $(OS2_PEER_OBJS) $(OS2_NET_LIBS)
 	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
 	@for f in $(OS2_PEER_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
 	@for f in $(OS2_NET_LIBS); do printf 'lib %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(OS2_DOSERROR_TEST_BIN): $(OS2_DOSERROR_TEST_OBJS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(OS2_DOSERROR_TEST_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(OS2_DOSERROR_PROBE_BIN): $(OS2_DOSERROR_PROBE_OBJS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(OS2_DOSERROR_PROBE_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
 	@printf 'lib os2386\n' >> $@.lnk
 	$(WLINK) @$@.lnk
 

@@ -25,6 +25,8 @@ Files:
     c89-test-wire.exe           wire/TLV/envelope tests
     c89-test-yamux.exe          yamux state-machine tests
     c89-peer.exe                generic reverse broker peer (exec/stdin/stop/release)
+    c89-test-doserror.exe       DosError popup-disable test driver
+    c89-doserror-probe.exe      fault probe used by the DosError test
     manifest.txt                bundle contents
 
 The peer starts the daemon on loopback through the OS/2 port layer, performs
