@@ -4867,6 +4867,9 @@ impl Value for crate::rpc::TargetCapabilities {
             let value = &self.supports_file_tools;
             value.check_minor(_minor)?;
         }
+        if let Some(value) = &self.supports_transfer {
+            value.check_minor(_minor)?;
+        }
         Ok(())
     }
     fn value_len(&self, _minor: u16) -> usize {
@@ -4883,6 +4886,9 @@ impl Value for crate::rpc::TargetCapabilities {
             let value = &self.supports_file_tools;
             length += field_len(5, value, _minor);
         }
+        if let Some(value) = &self.supports_transfer {
+            length += field_len(6, value, _minor);
+        }
         length
     }
     fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
@@ -4898,6 +4904,9 @@ impl Value for crate::rpc::TargetCapabilities {
             let value = &self.supports_file_tools;
             field(_output, 5, value, _minor);
         }
+        if let Some(value) = &self.supports_transfer {
+            field(_output, 6, value, _minor);
+        }
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
         let mut supports_exec = None;
@@ -4905,6 +4914,7 @@ impl Value for crate::rpc::TargetCapabilities {
         let mut supports_pty = None;
         let mut supports_port_forward = None;
         let mut supports_file_tools = None;
+        let mut supports_transfer = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
             match item.id {
@@ -4938,6 +4948,12 @@ impl Value for crate::rpc::TargetCapabilities {
                     }
                     supports_file_tools = Some(Value::read_value(item.payload, _minor)?);
                 }
+                6 => {
+                    if supports_transfer.is_some() {
+                        return Err(CodecError::DuplicateField(6));
+                    }
+                    supports_transfer = Some(Value::read_value(item.payload, _minor)?);
+                }
                 _ => {}
             }
         }
@@ -4947,6 +4963,7 @@ impl Value for crate::rpc::TargetCapabilities {
             supports_pty: supports_pty.ok_or(CodecError::MissingField(3))?,
             supports_port_forward: supports_port_forward.ok_or(CodecError::MissingField(4))?,
             supports_file_tools: supports_file_tools.unwrap_or_default(),
+            supports_transfer,
         })
     }
 }

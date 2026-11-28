@@ -223,6 +223,11 @@ fn message(
         Some(TransferPathNotAbsolute) => "The transfer requires an absolute path.",
         Some(TransferDestinationExists) => "The transfer destination already exists.",
         Some(TransferParentMissing) => "The transfer destination's parent does not exist.",
+        Some(TransferSourceUnsupported | TransferDestinationUnsupported)
+            if reason == Some("transfer_not_supported") =>
+        {
+            "The endpoint does not support file transfer."
+        }
         Some(TransferDestinationUnsupported) => "The destination cannot accept this transfer.",
         Some(TransferCompressionUnsupported) => {
             "The endpoint does not support the selected transfer compression."

@@ -1586,6 +1586,7 @@ pub(crate) fn test_metadata(
             supports_pty: false,
             supports_port_forward: true,
             supports_file_tools: true,
+            supports_transfer: None,
         },
         supports_image_read: true,
         supports_transfer_compression: false,

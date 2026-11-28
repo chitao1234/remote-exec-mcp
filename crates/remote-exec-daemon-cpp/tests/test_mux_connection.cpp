@@ -1293,6 +1293,8 @@ void test_handshake_control_and_metadata() {
     TEST_ASSERT(!welcome.connection_id.empty());
     TEST_ASSERT(!welcome.metadata.capabilities.supports_exec);
     TEST_ASSERT(!welcome.metadata.capabilities.supports_apply_patch);
+    TEST_ASSERT(welcome.metadata.capabilities.supports_transfer.has);
+    TEST_ASSERT(welcome.metadata.capabilities.supports_transfer.value);
     TEST_ASSERT(!welcome.metadata.supports_transcript_sink);
 
     TEST_ASSERT(

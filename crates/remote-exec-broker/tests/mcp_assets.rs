@@ -135,7 +135,8 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
                     "supports_pty": true,
                     "supports_port_forward": false,
                     "supports_file_tools": true,
-                    "supports_image_read": true
+                    "supports_image_read": true,
+                    "supports_transfer": true
                 }
             },
             {
@@ -153,7 +154,8 @@ async fn list_targets_returns_cached_daemon_info_and_null_for_unavailable_target
         && target["daemon_info"]["supports_exec"] == serde_json::json!(false)
         && target["daemon_info"]["supports_apply_patch"] == serde_json::json!(false)
         && target["daemon_info"]["supports_file_tools"] == serde_json::json!(false)
-        && target["daemon_info"]["supports_image_read"] == serde_json::json!(false)));
+        && target["daemon_info"]["supports_image_read"] == serde_json::json!(false)
+        && target["daemon_info"]["supports_transfer"] == serde_json::json!(true)));
     fixture.shutdown().await;
 }
 

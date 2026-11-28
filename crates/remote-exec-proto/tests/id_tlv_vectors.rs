@@ -31,6 +31,24 @@ fn shared_handshake_vectors_match_and_reject_malformed_fields() {
 }
 
 #[test]
+fn transfer_capability_has_distinct_baseline_values_for_absent_false_and_true() {
+    use remote_exec_proto::{id_tlv::value, rpc::TargetCapabilities};
+
+    let baseline = b"\x01\x01\x01\x02\x01\x01\x03\x01\x00\x04\x01\x01";
+    for (suffix, advertised, effective) in [
+        (&b""[..], None, true),
+        (&b"\x06\x01\x00"[..], Some(false), false),
+        (&b"\x06\x01\x01"[..], Some(true), true),
+    ] {
+        let bytes = [baseline.as_slice(), suffix].concat();
+        let caps = value::decode::<TargetCapabilities>(&bytes, 0).unwrap();
+        assert_eq!(caps.supports_transfer, advertised);
+        assert_eq!(caps.supports_compatible_transfer(), effective);
+        assert_eq!(value::encode(&caps, 0).unwrap(), bytes);
+    }
+}
+
+#[test]
 fn transcript_open_vectors_keep_archive_modes_explicit() {
     use remote_exec_proto::generated::messages::message;
     use remote_exec_proto::{

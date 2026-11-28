@@ -7502,6 +7502,10 @@ template <> struct Codec<wire::TargetCapabilities> {
             if (!Codec<bool>::check(value.supports_file_tools, minor, error))
                 return false;
         }
+        if (value.supports_transfer.has) {
+            if (!Codec<bool>::check(value.supports_transfer.value, minor, error))
+                return false;
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -7514,6 +7518,9 @@ template <> struct Codec<wire::TargetCapabilities> {
         length += field_size(4U, value.supports_port_forward, minor);
         if (value.supports_file_tools) {
             length += field_size(5U, value.supports_file_tools, minor);
+        }
+        if (value.supports_transfer.has) {
+            length += field_size(6U, value.supports_transfer.value, minor);
         }
         return length;
     }
@@ -7528,11 +7535,14 @@ template <> struct Codec<wire::TargetCapabilities> {
         if (value.supports_file_tools) {
             field(out, 5U, value.supports_file_tools, minor);
         }
+        if (value.supports_transfer.has) {
+            field(out, 6U, value.supports_transfer.value, minor);
+        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[5] = {};
+        bool seen[6] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -7601,6 +7611,19 @@ template <> struct Codec<wire::TargetCapabilities> {
                         error
                     ))
                     return false;
+                break;
+            case 6U:
+                if (seen[5])
+                    return invalid(error, "duplicate TargetCapabilities.supports_transfer");
+                seen[5] = true;
+                if (!Codec<bool>::read(
+                        View{item.payload, item.length},
+                        &value.supports_transfer.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.supports_transfer.has = true;
                 break;
             default:
                 break;

@@ -399,6 +399,7 @@ pub fn target_info_response(state: &HostRuntimeState, daemon_version: &str) -> T
             supports_pty: state.supports_pty,
             supports_port_forward: true,
             supports_file_tools: true,
+            supports_transfer: Some(true),
         },
         supports_image_read: true,
         supports_transcript_sink: state.has_transcript_config(),

@@ -85,6 +85,7 @@ pub struct ListTargetDaemonInfo {
     pub supports_port_forward: bool,
     pub supports_file_tools: bool,
     pub supports_image_read: bool,
+    pub supports_transfer: bool,
 }
 
 impl ListTargetDaemonInfo {
@@ -101,6 +102,7 @@ impl ListTargetDaemonInfo {
             supports_port_forward: capabilities.supports_compatible_port_forward(),
             supports_file_tools: capabilities.supports_file_tools,
             supports_image_read,
+            supports_transfer: capabilities.supports_compatible_transfer(),
         }
     }
 }

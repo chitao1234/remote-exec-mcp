@@ -372,6 +372,20 @@ pub async fn spawn_broker_with_stub_daemon_without_file_tool_support(
     spawn_broker_fixture_with_stub_target(addr, stub_state, None, Some(extra_top_level)).await
 }
 
+pub async fn spawn_broker_with_stub_daemon_without_transfer_support() -> BrokerFixture {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut stub_state = stub_daemon_state(
+        DEFAULT_TEST_TARGET,
+        ExecWriteBehavior::Success,
+        "linux",
+        true,
+    );
+    stub_state.target_supports_transfer = Some(false);
+    spawn_plain_mux_stub_on_listener(listener, stub_state.clone()).await;
+    spawn_broker_fixture_with_stub_target(addr, stub_state, None, None).await
+}
+
 pub async fn spawn_broker_config_with_stub_daemon() -> BrokerConfigFixture {
     let tempdir = tempfile::tempdir().unwrap();
     let (addr, stub_state) = spawn_plain_mux_stub_daemon().await;

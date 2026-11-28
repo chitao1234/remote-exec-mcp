@@ -39,6 +39,7 @@ async fn welcome_metadata_advertises_daemon_capabilities() {
     assert!(info.supports_image_read);
     assert!(info.supports_transcript_sink);
     assert!(info.supports_transfer_compression);
+    assert_eq!(info.capabilities.supports_transfer, Some(true));
     assert!(info.capabilities.supports_file_tools);
 }
 
