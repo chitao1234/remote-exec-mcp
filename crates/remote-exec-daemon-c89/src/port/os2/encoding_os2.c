@@ -189,7 +189,10 @@ static UconvObject create_conversion_object(ULONG codepage, int *poolable)
         *poolable = poolable_esid(attributes.esid);
         attributes.version = 0U;
         attributes.options = 0;
-        (void)UniSetUconvObject(object, &attributes);
+        if (UniSetUconvObject(object, &attributes) != ULS_SUCCESS) {
+            UniFreeUconvObject(object);
+            return NULL;
+        }
     }
     return object;
 }
@@ -211,13 +214,15 @@ static UconvObject pool_take(ULONG codepage, int *poolable)
                 --pool_free_count;
                 object = entry->object;
                 *poolable = entry->poolable;
-                (void)DosReleaseMutexSem(pool_mutex);
+                if (DosReleaseMutexSem(pool_mutex) != NO_ERROR)
+                    pool_mutex_ready = 0;
                 free(entry);
                 return object;
             }
             link = &entry->next;
         }
-        (void)DosReleaseMutexSem(pool_mutex);
+        if (DosReleaseMutexSem(pool_mutex) != NO_ERROR)
+            pool_mutex_ready = 0;
     }
     return create_conversion_object(codepage, poolable);
 }
@@ -256,7 +261,8 @@ static void pool_put(ULONG codepage, UconvObject object, int poolable)
             }
         }
     }
-    (void)DosReleaseMutexSem(pool_mutex);
+    if (DosReleaseMutexSem(pool_mutex) != NO_ERROR)
+        pool_mutex_ready = 0;
     if (!keep)
         (void)UniFreeUconvObject(object);
 }

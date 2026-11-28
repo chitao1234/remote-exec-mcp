@@ -22,7 +22,7 @@ static volatile sig_atomic_t rex_stop_flag;
 
 static void stop_handler(int signal_number)
 {
-    (void)signal_number;
+    REX_UNUSED(signal_number);
     rex_stop_flag = 1;
 }
 
@@ -424,7 +424,9 @@ static void *reader_main(void *argument)
                 pfd.fd = proc->output_fd;
                 pfd.events = POLLIN;
                 pfd.revents = 0;
-                (void)poll(&pfd, 1, 10);
+                ready = poll(&pfd, 1, 10);
+                if (ready < 0 && errno != EINTR)
+                    break;
             }
         }
         if (block == NULL)
@@ -644,9 +646,8 @@ static int resolve_shell(const char *shell, char *out, rex_size capacity, rex_er
 
 static void child_note(const char *text, size_t length)
 {
-    ssize_t written = write(STDERR_FILENO, text, length);
-
-    (void)written;
+    if (write(STDERR_FILENO, text, length) < 0)
+        return;
 }
 
 #define CHILD_NOTE(text) child_note((text), sizeof(text) - 1U)

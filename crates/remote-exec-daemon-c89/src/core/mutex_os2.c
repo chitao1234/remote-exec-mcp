@@ -42,14 +42,22 @@ void rex_mutex_destroy(rex_mutex *mutex)
     free(mutex);
 }
 
-void rex_mutex_lock(rex_mutex *mutex)
+rex_result rex_mutex_lock(rex_mutex *mutex)
 {
-    if (mutex != NULL)
-        (void)DosRequestMutexSem(mutex->value, SEM_INDEFINITE_WAIT);
+    APIRET rc;
+
+    if (mutex == NULL)
+        return REX_ERR_INVALID;
+    rc = DosRequestMutexSem(mutex->value, SEM_INDEFINITE_WAIT);
+    return (rc == NO_ERROR) ? REX_OK : REX_ERR_IO;
 }
 
-void rex_mutex_unlock(rex_mutex *mutex)
+rex_result rex_mutex_unlock(rex_mutex *mutex)
 {
-    if (mutex != NULL)
-        (void)DosReleaseMutexSem(mutex->value);
+    APIRET rc;
+
+    if (mutex == NULL)
+        return REX_ERR_INVALID;
+    rc = DosReleaseMutexSem(mutex->value);
+    return (rc == NO_ERROR) ? REX_OK : REX_ERR_IO;
 }

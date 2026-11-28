@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "rex/rex_types.h"
+
 #define TEST_TIMEOUT_MS 10000U
 #define TEST_POLL_MS 100U
 #define TEST_PATH_BYTES 512U
@@ -49,7 +51,7 @@ int main(int argc, char **argv)
     ULONG waited = 0U;
     size_t used;
 
-    (void)argc;
+    REX_UNUSED(argc);
     directory_of(argv[0], directory, sizeof(directory));
     snprintf(probe, sizeof(probe), "%s\\c89-doserror-probe.exe", directory);
     used = strlen(probe) + 1U;

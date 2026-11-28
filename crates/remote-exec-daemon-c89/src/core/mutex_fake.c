@@ -28,12 +28,14 @@ void rex_mutex_destroy(rex_mutex *mutex)
     free(mutex);
 }
 
-void rex_mutex_lock(rex_mutex *mutex)
+rex_result rex_mutex_lock(rex_mutex *mutex)
 {
-    (void)mutex;
+    REX_UNUSED(mutex);
+    return REX_OK;
 }
 
-void rex_mutex_unlock(rex_mutex *mutex)
+rex_result rex_mutex_unlock(rex_mutex *mutex)
 {
-    (void)mutex;
+    REX_UNUSED(mutex);
+    return REX_OK;
 }

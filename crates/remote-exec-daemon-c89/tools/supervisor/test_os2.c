@@ -14,6 +14,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "rex/rex_types.h"
+
 #define TEST_PATH_BYTES 512U
 #define TEST_LOG_BYTES (64U * 1024U)
 
@@ -64,7 +66,7 @@ int main(int argc, char **argv)
     size_t used;
     int failures = 0;
 
-    (void)argc;
+    REX_UNUSED(argc);
     directory_of(argv[0], directory, sizeof(directory));
     snprintf(supervisor, sizeof(supervisor), "%s\\supervisor.exe", directory);
     snprintf(probe, sizeof(probe), "%s\\supervisor-probe.exe", directory);
@@ -80,8 +82,8 @@ int main(int argc, char **argv)
         probe
     );
 
-    (void)remove(log_path);
-    (void)remove(bin_path);
+    remove(log_path);
+    remove(bin_path);
     object[0] = '\0';
     rc = DosExecPgm(
         object,

@@ -39,14 +39,16 @@ void rex_mutex_destroy(rex_mutex *mutex)
     free(mutex);
 }
 
-void rex_mutex_lock(rex_mutex *mutex)
+rex_result rex_mutex_lock(rex_mutex *mutex)
 {
-    if (mutex != NULL)
-        (void)pthread_mutex_lock(&mutex->value);
+    if (mutex == NULL)
+        return REX_ERR_INVALID;
+    return (pthread_mutex_lock(&mutex->value) == 0) ? REX_OK : REX_ERR_IO;
 }
 
-void rex_mutex_unlock(rex_mutex *mutex)
+rex_result rex_mutex_unlock(rex_mutex *mutex)
 {
-    if (mutex != NULL)
-        (void)pthread_mutex_unlock(&mutex->value);
+    if (mutex == NULL)
+        return REX_ERR_INVALID;
+    return (pthread_mutex_unlock(&mutex->value) == 0) ? REX_OK : REX_ERR_IO;
 }

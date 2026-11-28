@@ -81,7 +81,7 @@ static char port_error_text[160];
 
 static void stop_handler(int signal_number)
 {
-    (void)signal_number;
+    REX_UNUSED(signal_number);
     rex_stop_flag = 1;
 }
 
@@ -731,7 +731,7 @@ int rex_spawn_helper(int argc, char **argv)
         APIRET write_rc = DosWrite(status_write, "K", 1U, &written);
         if (write_rc != NO_ERROR || written != 1U) {
             kill_process_tree((PID)child_pid);
-            (void)cwait(&child_status, child_pid, WAIT_CHILD);
+            cwait(&child_status, child_pid, WAIT_CHILD);
             return 127;
         }
     }
@@ -1387,8 +1387,11 @@ static void reader_main(void *argument)
             );
             if (fallback)
                 log_encoding_fallback(proc);
-            if (encode_result == REX_OK && output.len != 0U)
-                (void)post_output_bytes(proc, output.data, output.len);
+            if (encode_result == REX_OK && output.len != 0U
+                && !post_output_bytes(proc, output.data, output.len)) {
+                rex_buf_free(&output);
+                break;
+            }
             rex_buf_free(&output);
             post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
             eof_reported = REX_TRUE;

@@ -35,8 +35,18 @@ static unsigned sup_tid_count;
 
 static void sup_text(const char *text)
 {
-    if (log_fd >= 0 && text != NULL)
-        (void)write(log_fd, text, (int)strlen(text));
+    int written;
+
+    if (log_fd < 0 || text == NULL)
+        return;
+    written = (int)write(log_fd, text, (int)strlen(text));
+    if (written != (int)strlen(text)) {
+        static int reported;
+        if (!reported) {
+            reported = 1;
+            fprintf(stderr, "supervisor: log write failed\n");
+        }
+    }
 }
 
 static void sup_hex(ULONG value, int digits)

@@ -1,3 +1,5 @@
+#include "rex/rex_types.h"
+
 #if defined(__WATCOMC__)
 
 #include <fcntl.h>
@@ -24,6 +26,7 @@ static int crash_file = -1;
 static int crash_mem_file = -1;
 static int crash_file_tried;
 static volatile int crash_busy;
+static volatile int crash_write_failed;
 static ULONG crash_pid;
 static char crash_mem_path[CCHMAXPATH];
 
@@ -35,9 +38,15 @@ static PCONTEXTRECORD crash_context;
 
 static void crash_write(const char *text, ULONG length)
 {
-    if (crash_file < 0 || text == NULL || length == 0U)
+    int written;
+
+    if (crash_file < 0 || text == NULL || length == 0U) {
+        crash_write_failed = 1;
         return;
-    (void)write(crash_file, text, (int)length);
+    }
+    written = (int)write(crash_file, text, (int)length);
+    if (written != (int)length)
+        crash_write_failed = 1;
 }
 
 static void crash_put(const char *text)
@@ -229,6 +238,14 @@ static void crash_dump_memory(
     crash_put("\n");
 }
 
+static void crash_report_write_failure(void)
+{
+    static const char message[] = "c89: crash log write failed\n";
+
+    if (crash_write_failed)
+        write(2, message, (int)(sizeof(message) - 1U));
+}
+
 static void crash_write_all(
     PEXCEPTIONREPORTRECORD report,
     PCONTEXTRECORD context
@@ -294,14 +311,15 @@ static void crash_worker(void *argument)
 {
     ULONG count = 0U;
 
-    (void)argument;
+    REX_UNUSED(argument);
     for (;;) {
         if (DosWaitEventSem(crash_event, SEM_INDEFINITE_WAIT) != NO_ERROR)
             break;
-        (void)DosResetEventSem(crash_event, &count);
+        DosResetEventSem(crash_event, &count);
         if (!crash_pending)
             continue;
         crash_write_all(crash_report, crash_context);
+        crash_report_write_failure();
         (void)DosKillProcess(DKP_PROCESS, crash_pid);
         DosExit(EXIT_PROCESS, 1);
     }
@@ -333,8 +351,8 @@ static ULONG APIENTRY crash_handler(
     PVOID dispatch
 )
 {
-    (void)registration;
-    (void)dispatch;
+    REX_UNUSED(registration);
+    REX_UNUSED(dispatch);
     if (report == NULL || !crash_is_fatal(report->ExceptionNum))
         return XCPT_CONTINUE_SEARCH;
     if (crash_busy)
@@ -359,14 +377,15 @@ static ULONG APIENTRY crash_handler(
     crash_report = report;
     crash_context = context;
     crash_pending = 1;
-    if (crash_thread_ready) {
-        (void)DosPostEventSem(crash_event);
+    if (crash_thread_ready
+        && DosPostEventSem(crash_event) == NO_ERROR) {
         /* Never return to the dispatcher: the worker dumps and exits the
            process from a healthy stack, so no system popup is shown. */
         for (;;)
             DosSleep(1000U);
     }
     crash_write_all(report, context);
+    crash_report_write_failure();
     (void)DosKillProcess(DKP_PROCESS, crash_pid);
     DosExit(EXIT_PROCESS, 1);
     return XCPT_CONTINUE_SEARCH;
@@ -395,16 +414,26 @@ void rex_crash_install(EXCEPTIONREGISTRATIONRECORD *record)
     }
     record->prev_structure = NULL;
     record->ExceptionHandler = crash_handler;
-    (void)DosSetExceptionHandler(record);
+    {
+        APIRET rc = DosSetExceptionHandler(record);
+        if (rc != NO_ERROR) {
+            fprintf(
+                stderr,
+                "c89: cannot install exception handler rc=%lu\n",
+                (unsigned long)rc
+            );
+        }
+    }
 }
 
 #else
 
 #include "rex/rex_crash.h"
+#include "rex/rex_types.h"
 
 void rex_crash_install(void *record)
 {
-    (void)record;
+    REX_UNUSED(record);
 }
 
 #endif

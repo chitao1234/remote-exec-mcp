@@ -309,7 +309,7 @@ static void remove_session(reverse_state *state, exec_session *session)
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
         exec_stream *stream = &state->streams[index];
         if (stream->id != 0U && stream->session == session) {
-            (void)rex_yamux_reset_stream(state->mux, stream->id, NULL);
+            rex_yamux_reset_stream(state->mux, stream->id, NULL);
             clear_stream(stream);
         }
     }
@@ -489,7 +489,7 @@ static rex_result finish_stream_error(
 
     result = send_wire_error(state, stream->id, kind, code, message, err);
     if (result == REX_ERR_AGAIN) {
-        (void)rex_yamux_reset_stream(state->mux, stream->id, NULL);
+        rex_yamux_reset_stream(state->mux, stream->id, NULL);
         result = REX_OK;
     } else if (result == REX_OK) {
         result = rex_yamux_finish_stream(state->mux, stream->id, err);
@@ -866,7 +866,7 @@ static rex_result send_exec_response(
 static void fail_stream(reverse_state *state, exec_stream *stream)
 {
     if (stream->id != 0U)
-        (void)rex_yamux_reset_stream(state->mux, stream->id, NULL);
+        rex_yamux_reset_stream(state->mux, stream->id, NULL);
     clear_stream(stream);
 }
 
@@ -992,7 +992,7 @@ static rex_result handle_exec_control(
     rex_result result;
     int releasing = (kind == REX_MSG_EXEC_RELEASE);
 
-    (void)core;
+    REX_UNUSED(core);
     session_id.data = NULL;
     session_id.len = 0U;
     rex_arena_reset(&state->arena);
@@ -1055,7 +1055,7 @@ static rex_result handle_exec_control(
     );
     rex_buf_free(&reply);
     if (result == REX_ERR_AGAIN) {
-        (void)rex_yamux_reset_stream(state->mux, stream->id, NULL);
+        rex_yamux_reset_stream(state->mux, stream->id, NULL);
         result = REX_OK;
     } else if (result == REX_OK) {
         result = rex_yamux_finish_stream(state->mux, stream->id, err);
@@ -1345,7 +1345,7 @@ static rex_result finish_input_stream(
     }
     result = send_exec_response(state, stream->id, session->id, err);
     if (result == REX_ERR_AGAIN) {
-        (void)rex_yamux_reset_stream(state->mux, stream->id, NULL);
+        rex_yamux_reset_stream(state->mux, stream->id, NULL);
         clear_stream(stream);
         return REX_OK;
     }
@@ -1576,7 +1576,7 @@ static rex_result handle_port_event(
 {
     exec_session *session;
 
-    (void)core;
+    REX_UNUSED(core);
     session = find_session_by_token(state, event->token);
     if (session == NULL) {
         if (event->block != NULL)
@@ -1615,7 +1615,7 @@ static rex_result handle_port_event(
     default:
         break;
     }
-    (void)err;
+    REX_UNUSED(err);
     return REX_OK;
 }
 

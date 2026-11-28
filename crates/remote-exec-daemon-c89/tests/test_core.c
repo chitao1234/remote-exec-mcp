@@ -95,7 +95,7 @@ static int config_load_fails(const char *contents)
     rex_config_defaults(&config);
     rex_error_clear(&err);
     result = rex_config_load(&config, path, &err);
-    (void)remove(path);
+    remove(path);
     return result != REX_OK;
 }
 
@@ -137,7 +137,7 @@ static void test_config(void)
         CHECK(strcmp(config.workdir, "") == 0);
         CHECK(strcmp(config.default_shell, "") == 0);
     }
-    (void)remove(path);
+    remove(path);
 
     CHECK(config_load_fails("connection_mode = forward\n"));
     CHECK(config_load_fails("reverse_transport = tls\n"));

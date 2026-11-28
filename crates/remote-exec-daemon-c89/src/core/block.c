@@ -90,14 +90,16 @@ rex_block *rex_block_acquire(rex_block_pool *pool)
 
     if (pool == NULL)
         return NULL;
-    rex_mutex_lock(pool->mutex);
+    if (rex_mutex_lock(pool->mutex) != REX_OK)
+        return NULL;
     block = pool->free_list;
     if (block != NULL) {
         pool->free_list = block->next;
         block->next = NULL;
         block->len = 0U;
     }
-    rex_mutex_unlock(pool->mutex);
+    if (rex_mutex_unlock(pool->mutex) != REX_OK)
+        return NULL;
     return block;
 }
 
@@ -105,11 +107,13 @@ void rex_block_release(rex_block_pool *pool, rex_block *block)
 {
     if (pool == NULL || block == NULL)
         return;
-    rex_mutex_lock(pool->mutex);
+    if (rex_mutex_lock(pool->mutex) != REX_OK)
+        return;
     block->len = 0U;
     block->next = pool->free_list;
     pool->free_list = block;
-    rex_mutex_unlock(pool->mutex);
+    if (rex_mutex_unlock(pool->mutex) != REX_OK)
+        return;
 }
 
 rex_u8 *rex_block_data(rex_block *block)

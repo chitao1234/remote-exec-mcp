@@ -286,7 +286,7 @@ static int prepare_log_dir(
         out[0] = '\0';
         return 0;
     }
-    (void)runner_mkdir(out);
+    runner_mkdir(out);
     return 1;
 }
 
@@ -448,7 +448,7 @@ static void run_one(
         end_ms = rex_port_now_ms(port);
         outcome->duration_ms = (unsigned long)(end_ms - start_ms);
         if (log != NULL)
-            (void)fclose(log);
+            fclose(log);
         return;
     }
     rex_stdin_close(proc);
@@ -486,8 +486,17 @@ static void run_one(
         if (got == 0)
             continue;
         if (event.block != NULL) {
-            if (log != NULL)
-                (void)fwrite(event.block->data, 1U, event.block->len, log);
+            if (log != NULL
+                && fwrite(
+                       event.block->data,
+                       1U,
+                       event.block->len,
+                       log
+                   )
+                    != event.block->len) {
+                fclose(log);
+                log = NULL;
+            }
             rex_block_release(pool, event.block);
         }
         if (event.type == REX_EVENT_OUTPUT_EOF) {
@@ -508,8 +517,17 @@ static void run_one(
     rex_proc_release(proc);
     while (rex_port_poll_event(port, &event)) {
         if (event.block != NULL) {
-            if (log != NULL)
-                (void)fwrite(event.block->data, 1U, event.block->len, log);
+            if (log != NULL
+                && fwrite(
+                       event.block->data,
+                       1U,
+                       event.block->len,
+                       log
+                   )
+                    != event.block->len) {
+                fclose(log);
+                log = NULL;
+            }
             rex_block_release(pool, event.block);
         }
         if (event.type == REX_EVENT_EXIT && !finished) {
