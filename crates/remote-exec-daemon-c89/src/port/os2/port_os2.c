@@ -15,7 +15,9 @@
 #include "rex/rex_encoding.h"
 #include "rex/rex_port.h"
 
-#define REX_OS2_THREAD_STACK (4U * 1024U * 1024U)
+/* Stack painting across the peer suite peaked near 4 KiB in the reader
+   thread; keep the normal thread stack with room to spare. */
+#define REX_OS2_THREAD_STACK (64U * 1024U)
 #define REX_OS2_PIPE_BYTES 4096U
 #define REX_OS2_OUTPUT_BYTES 16384U
 #define REX_OS2_WAIT_SLICE 100U

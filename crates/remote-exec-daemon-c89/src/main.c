@@ -1,6 +1,13 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(__WATCOMC__)
+#define INCL_DOS
+#define INCL_DOSERRORS
+#define INCL_DOSEXCEPTIONS
+#include <os2.h>
+#endif
+
 #include "rex/rex_config.h"
 #include "rex/rex_crash.h"
 #include "rex/rex_core.h"
@@ -142,8 +149,19 @@ int main(int argc, char **argv)
 {
     int result;
 #if defined(__WATCOMC__)
+    APIRET dos_error_rc;
     /* Unregister before this frame returns to CRT process teardown. */
     EXCEPTIONREGISTRATIONRECORD record;
+
+    /* Keep hard errors and exceptions in-process instead of system popups. */
+    dos_error_rc = DosError(FERR_DISABLEHARDERR | FERR_DISABLEEXCEPTION);
+    if (dos_error_rc != NO_ERROR) {
+        fprintf(
+            stderr,
+            "error: cannot disable OS/2 popups: rc=%lu\n",
+            (unsigned long)dos_error_rc
+        );
+    }
     rex_crash_install(&record);
 #endif
     result = program_main(argc, argv);
