@@ -45,6 +45,8 @@ typedef struct {
 
 rex_result rex_port_open(rex_port **out, rex_error *err);
 void rex_port_close(rex_port *port);
+/* Returns the running module's full path when the platform can provide it. */
+rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err);
 const char *rex_port_name(const rex_port *port);
 rex_u64 rex_port_now_ms(rex_port *port);
 void rex_port_set_log_level(rex_port *port, rex_log_level level);

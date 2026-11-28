@@ -50,6 +50,14 @@ const char *rex_port_name(const rex_port *port)
     return "fake";
 }
 
+rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
+{
+    REX_UNUSED(path);
+    REX_UNUSED(capacity);
+    rex_error_set(err, REX_ERR_UNSUPPORTED, "self path is not available");
+    return REX_ERR_UNSUPPORTED;
+}
+
 rex_u64 rex_port_now_ms(rex_port *port)
 {
     if (port == NULL)

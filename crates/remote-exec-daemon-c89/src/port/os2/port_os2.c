@@ -869,6 +869,17 @@ const char *rex_port_name(const rex_port *port)
     return "os2";
 }
 
+rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
+{
+    if (path == NULL || capacity == 0U) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid self path buffer");
+        return REX_ERR_INVALID;
+    }
+    if (!own_module_path(path, capacity, err))
+        return (err != NULL && err->code != REX_OK) ? err->code : REX_ERR_IO;
+    return REX_OK;
+}
+
 rex_u64 rex_port_now_ms(rex_port *port)
 {
     ULONG ms;

@@ -147,6 +147,25 @@ const char *rex_port_name(const rex_port *port)
     return "posix";
 }
 
+rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
+{
+    if (path == NULL || capacity == 0U) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid self path buffer");
+        return REX_ERR_INVALID;
+    }
+#if defined(__linux__)
+    {
+        ssize_t length = readlink("/proc/self/exe", path, capacity - 1U);
+        if (length > 0 && (rex_size)length < capacity) {
+            path[length] = '\0';
+            return REX_OK;
+        }
+    }
+#endif
+    rex_error_set(err, REX_ERR_UNSUPPORTED, "cannot resolve the executable path");
+    return REX_ERR_UNSUPPORTED;
+}
+
 rex_u64 rex_port_now_ms(rex_port *port)
 {
     struct timespec ts;

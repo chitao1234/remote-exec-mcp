@@ -2254,6 +2254,8 @@ int main(int argc, char **argv)
     char temp[PEER_PATH_BYTES];
     char daemon_name[64];
     char config_path[PEER_PATH_BYTES];
+    char module_path[PEER_PATH_BYTES];
+    const char *identity_path;
     char connection_id[PEER_MAX_ID];
     rex_u32 control_id = 0U;
     rex_u16 port = 0U;
@@ -2286,9 +2288,28 @@ int main(int argc, char **argv)
     }
     rex_port_set_block_pool(self.port, &self.blocks);
 
-    if (!executable_directory(argv[0], directory, sizeof(directory))
+    identity_path = argv[0];
+    {
+        rex_error path_error;
+        rex_error_clear(&path_error);
+        if (rex_port_self_path(
+                module_path,
+                sizeof(module_path),
+                &path_error
+            )
+            == REX_OK) {
+            identity_path = module_path;
+        } else {
+            fprintf(
+                stderr,
+                "WARN: cannot resolve the peer module path: %s; using argv[0]\n",
+                path_error.message
+            );
+        }
+    }
+    if (!executable_directory(identity_path, directory, sizeof(directory))
         || !local_command_name(
-            executable_name(argv[0]),
+            executable_name(identity_path),
             self.environment.os2,
             self.environment.self_command,
             sizeof(self.environment.self_command)
