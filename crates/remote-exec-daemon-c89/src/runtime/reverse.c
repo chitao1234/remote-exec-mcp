@@ -340,14 +340,44 @@ static void abandon_session(reverse_state *state, exec_session *session)
     release_pending_blocks(state, session);
 }
 
-static void update_backpressure(exec_session *session)
+static rex_size output_high_water(const rex_core *core)
 {
+    rex_size stride = core->blocks.stride;
+    rex_size pool = (rex_size)core->blocks.count * stride;
+    rex_size high = REVERSE_OUTPUT_HIGH;
+
+    if (pool != 0U && high > pool / 2U)
+        high = pool / 2U;
+    if (high < stride * 2U)
+        high = stride * 2U;
+    return high;
+}
+
+static rex_size output_low_water(const rex_core *core)
+{
+    rex_size high = output_high_water(core);
+    rex_size low = high / 4U;
+
+    if (low < core->blocks.stride)
+        low = core->blocks.stride;
+    if (low >= high)
+        low = (high > 0U) ? high - 1U : 0U;
+    return low;
+}
+
+static void update_backpressure(reverse_state *state, exec_session *session)
+{
+    rex_size high;
+    rex_size low;
+
     if (session->proc == NULL || session->abandoned || session->discarded)
         return;
-    if (!session->output_paused && session->queued_bytes >= REVERSE_OUTPUT_HIGH) {
+    high = output_high_water(state->core);
+    low = output_low_water(state->core);
+    if (!session->output_paused && session->queued_bytes >= high) {
         session->output_paused = 1;
         rex_proc_set_output_paused(session->proc, REX_TRUE);
-    } else if (session->output_paused && session->queued_bytes <= REVERSE_OUTPUT_LOW) {
+    } else if (session->output_paused && session->queued_bytes <= low) {
         session->output_paused = 0;
         rex_proc_set_output_paused(session->proc, REX_FALSE);
     }
@@ -1519,7 +1549,7 @@ static rex_result send_session_output(
             session->queued_bytes -= (rex_u64)chunk;
         else
             session->queued_bytes = 0U;
-        update_backpressure(session);
+        update_backpressure(state, session);
         *made_progress = REX_TRUE;
         if (block->len == 0U) {
             session->pending_head = block->next;
@@ -1599,7 +1629,7 @@ static rex_result handle_port_event(
             session->pending_head = event->block;
         session->pending_tail = event->block;
         session->queued_bytes += (rex_u64)event->block->len;
-        update_backpressure(session);
+        update_backpressure(state, session);
         break;
     case REX_EVENT_OUTPUT_EOF:
         session->output_eof = 1;

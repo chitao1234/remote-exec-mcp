@@ -432,12 +432,9 @@ static void *reader_main(void *argument)
             }
             block = rex_block_acquire(proc->port->blocks);
             if (block == NULL) {
-                pfd.fd = proc->output_fd;
-                pfd.events = POLLIN;
-                pfd.revents = 0;
-                ready = poll(&pfd, 1, 10);
-                if (ready < 0 && errno != EINTR)
-                    break;
+                delay.tv_sec = 0;
+                delay.tv_nsec = 1000000L;
+                nanosleep(&delay, NULL);
             }
         }
         if (block == NULL)
