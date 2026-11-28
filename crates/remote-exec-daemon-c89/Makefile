@@ -216,11 +216,10 @@ os2-tests: $(OS2_TEST_BINS) $(OS2_RUNNER_BIN)
 
 dist-os2-tests: os2 os2-tests
 	@mkdir -p $(OS2_TEST_BIN_DIR)
-	@rm -f $(OS2_TEST_BIN_DIR)/*.lnk $(OS2_TEST_BIN_DIR)/run-tests.cmd
+	@rm -f $(OS2_TEST_BIN_DIR)/*.lnk $(OS2_TEST_BIN_DIR)/run-tests.cmd $(OS2_TEST_BIN_DIR)/README.txt
 	@rm -rf $(OS2_TEST_BIN_DIR)/obj
 	@cp $(OS2_BIN) $(OS2_TEST_BIN_DIR)/remote-exec-daemon-c89.exe
 	@cp tests/os2/tests.txt $(OS2_TEST_BIN_DIR)/tests.txt
-	@cp tests/os2/README.txt $(OS2_TEST_BIN_DIR)/README.txt
 	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\nrunner=run-tests.exe\ndoserror_test=c89-test-doserror.exe\ndoserror_probe=c89-doserror-probe.exe\nnet_test=c89-test-net.exe\ntests=tests.txt\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
 
 # Supervisor is a separate debug tool: its own build, bundle and tests.

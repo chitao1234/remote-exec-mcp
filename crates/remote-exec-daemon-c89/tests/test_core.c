@@ -110,7 +110,7 @@ static void test_config(void)
     CHECK(strcmp(config.target, "c89-daemon") == 0);
     CHECK(strcmp(config.default_shell, "") == 0);
     CHECK(strcmp(config.workdir, "") == 0);
-    CHECK(config.log_level == REX_LOG_OFF);
+    CHECK(config.log_level == REX_LOG_INFO);
 
     file = fopen(path, "w");
     CHECK(file != NULL);

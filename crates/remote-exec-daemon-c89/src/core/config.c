@@ -100,7 +100,7 @@ void rex_config_defaults(rex_config *config)
     config->max_open_sessions = 8U;
     config->request_timeout_ms = 300000U;
     config->max_envelope_bytes = 1048576U;
-    config->log_level = REX_LOG_OFF;
+    config->log_level = REX_LOG_INFO;
 }
 
 rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
