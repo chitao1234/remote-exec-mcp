@@ -65,6 +65,10 @@ void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused);
 /* Internal same-binary mode used by the OS/2 A1 spawn helper. */
 int rex_spawn_helper(int argc, char **argv);
 
+#if defined(REX_OS2_TEST)
+void rex_port_test_fail_watchdog(int enabled);
+#endif
+
 /* On success, *out owns the process handle used by the stop/stdin APIs. */
 rex_result rex_spawn(
     rex_port *port,

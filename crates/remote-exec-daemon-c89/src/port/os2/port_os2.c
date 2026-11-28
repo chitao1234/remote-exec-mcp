@@ -43,6 +43,19 @@ typedef struct {
     volatile int timed_out;
 } spawn_watch;
 
+#define SPAWN_WATCH_DISABLED 0
+#define SPAWN_WATCH_STARTED 1
+#define SPAWN_WATCH_FAILED (-1)
+
+#if defined(REX_OS2_TEST)
+static int test_fail_watchdog;
+
+void rex_port_test_fail_watchdog(int enabled)
+{
+    test_fail_watchdog = enabled;
+}
+#endif
+
 static void kill_process_tree(PID pid);
 static void wait_thread(TID *tid);
 static void port_log(rex_port *port, rex_log_level level, const char *message);
@@ -773,10 +786,14 @@ static int start_spawn_watch(spawn_watch *watch, PID pid, HEV *done, int *tid, U
     APIRET rc;
 
     if (timeout_ms == 0U)
-        return 0;
+        return SPAWN_WATCH_DISABLED;
+#if defined(REX_OS2_TEST)
+    if (test_fail_watchdog)
+        return SPAWN_WATCH_FAILED;
+#endif
     rc = DosCreateEventSem(NULL, done, 0UL, FALSE);
     if (rc != NO_ERROR)
-        return 0;
+        return SPAWN_WATCH_FAILED;
     watch->pid = pid;
     watch->done = *done;
     watch->timeout_ms = timeout_ms;
@@ -786,16 +803,16 @@ static int start_spawn_watch(spawn_watch *watch, PID pid, HEV *done, int *tid, U
     if (*tid == -1) {
         close_event(*done);
         *done = 0;
-        return 0;
+        return SPAWN_WATCH_FAILED;
     }
-    return 1;
+    return SPAWN_WATCH_STARTED;
 }
 
 static void stop_spawn_watch(spawn_watch *watch, HEV done, int tid, int started)
 {
     TID thread;
 
-    if (!started)
+    if (started != SPAWN_WATCH_STARTED)
         return;
     watch->finished = 1;
     post_event(done);
@@ -839,7 +856,7 @@ static rex_result spawn_helper(
     spawn_watch watch;
     HEV watch_done = 0U;
     int watch_tid = -1;
-    int watch_started = 0;
+    int watch_started = SPAWN_WATCH_DISABLED;
     rex_result result = REX_ERR_IO;
 
     shell = (req->shell != NULL && req->shell[0] != '\0') ? req->shell : getenv("COMSPEC");
@@ -860,7 +877,6 @@ static rex_result spawn_helper(
         return REX_ERR_IO;
     }
     locked = REX_TRUE;
-    memset(&watch, 0, sizeof(watch));
     if (!own_module_path(module, sizeof(module), err))
         goto done;
     rc = DosCreatePipe(&request_read, &request_write, REX_OS2_PIPE_BYTES);
@@ -938,6 +954,7 @@ static rex_result spawn_helper(
     close_handle(&status_write);
     release_mutex(port->spawn_mutex);
     locked = REX_FALSE;
+    memset(&watch, 0, sizeof(watch));
     watch_started = start_spawn_watch(
         &watch,
         *pid_out,
@@ -945,6 +962,12 @@ static rex_result spawn_helper(
         &watch_tid,
         req->spawn_timeout_ms
     );
+    if (watch_started == SPAWN_WATCH_FAILED) {
+        rex_error_set(err, REX_ERR_IO, "cannot start the spawn watchdog");
+        kill_process_tree(*pid_out);
+        reap_pid(*pid_out);
+        goto done;
+    }
 
     memset(&request, 0, sizeof(request));
     request.workdir_len = (ULONG)strlen(workdir);
@@ -1302,6 +1325,7 @@ static void reader_main(void *argument)
 #endif
     rex_proc *proc = (rex_proc *)argument;
     rex_bool eof_reported = REX_FALSE;
+    rex_bool output_failed = REX_FALSE;
 
 #if defined(__WATCOMC__)
     rex_crash_install(&crash_record);
@@ -1359,6 +1383,7 @@ static void reader_main(void *argument)
                 if (encode_result != REX_OK) {
                     post_proc_event(proc, REX_EVENT_ERROR, NULL, 0U, 0, 0, encode_result);
                     rex_buf_free(&output);
+                    output_failed = REX_TRUE;
                     break;
                 }
                 if (!post_output_bytes(proc, output.data, output.len)) {
@@ -1387,7 +1412,21 @@ static void reader_main(void *argument)
             );
             if (fallback)
                 log_encoding_fallback(proc);
-            if (encode_result == REX_OK && output.len != 0U
+            if (encode_result != REX_OK) {
+                rex_buf_free(&output);
+                post_proc_event(
+                    proc,
+                    REX_EVENT_ERROR,
+                    NULL,
+                    0U,
+                    0,
+                    0,
+                    encode_result
+                );
+                output_failed = REX_TRUE;
+                break;
+            }
+            if (output.len != 0U
                 && !post_output_bytes(proc, output.data, output.len)) {
                 rex_buf_free(&output);
                 break;
@@ -1403,9 +1442,10 @@ static void reader_main(void *argument)
             break;
         }
         post_proc_event(proc, REX_EVENT_ERROR, NULL, 0U, 0, 0, REX_ERR_IO);
+        output_failed = REX_TRUE;
         break;
     }
-    if (!eof_reported)
+    if (!eof_reported && !output_failed)
         post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
     close_handle(&proc->output_read);
 #if defined(__WATCOMC__)

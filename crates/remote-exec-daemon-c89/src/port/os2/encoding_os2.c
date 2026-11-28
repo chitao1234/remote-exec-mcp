@@ -283,6 +283,8 @@ static ULONG *query_codepages(ULONG *count)
         rc = DosQueryCp(capacity * (ULONG)sizeof(ULONG), list, &returned);
         if (rc == NO_ERROR) {
             *count = returned / (ULONG)sizeof(ULONG);
+            if (*count > capacity)
+                *count = capacity;
             return list;
         }
         if (rc == ERROR_CPLIST_TOO_SMALL) {
@@ -292,11 +294,15 @@ static ULONG *query_codepages(ULONG *count)
                 capacity = needed;
             else
                 capacity *= 2UL;
-            if (capacity > REX_PLAN_MAX_CODEPAGES) {
-                *count = (returned / (ULONG)sizeof(ULONG));
-                if (*count > capacity)
-                    *count = capacity;
-                return list;
+            if (capacity > REX_PLAN_MAX_CODEPAGES)
+                capacity = REX_PLAN_MAX_CODEPAGES;
+            if (capacity >= REX_PLAN_MAX_CODEPAGES
+                && needed > REX_PLAN_MAX_CODEPAGES) {
+                /* The system returned more entries than the local cap; do
+                   not return an incomplete list as if it were complete. */
+                free(list);
+                *count = 0UL;
+                return NULL;
             }
             grown = (ULONG *)realloc(list, capacity * sizeof(ULONG));
             if (grown == NULL) {

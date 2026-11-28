@@ -155,10 +155,12 @@ POSIX_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_posix.c src/port/posix/port
 POSIX_PEER_OBJS = $(patsubst %.c,$(BUILD_DIR)/peer/%.o,$(POSIX_PEER_SRCS))
 POSIX_PEER_BIN = $(BUILD_DIR)/test-peer
 OS2_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_os2.c src/port/os2/port_os2.c src/port/os2/encoding_os2.c $(NET_OS2_SRCS)
+OS2_PEER_OBJ_DIR = $(BUILD_DIR)/os2-peer-test/obj
+OS2_PEER_CFLAGS = $(OS2_CFLAGS) -DREX_OS2_TEST
 OS2_TEST_CORE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_CORE_SRCS))
 OS2_TEST_WIRE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_WIRE_SRCS))
 OS2_TEST_YAMUX_OBJS = $(patsubst %.c,$(OS2_YAMUX_TEST_OBJ_DIR)/%.o,$(OS2_TEST_YAMUX_SRCS))
-OS2_PEER_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_PEER_SRCS))
+OS2_PEER_OBJS = $(patsubst %.c,$(OS2_PEER_OBJ_DIR)/%.o,$(OS2_PEER_SRCS))
 OS2_TEST_CORE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-core.exe
 OS2_TEST_WIRE_BIN = $(OS2_TEST_BIN_DIR)/c89-test-wire.exe
 OS2_TEST_YAMUX_BIN = $(OS2_TEST_BIN_DIR)/c89-test-yamux.exe
@@ -344,6 +346,10 @@ $(OS2_TEST_YAMUX_BIN): $(OS2_TEST_YAMUX_OBJS)
 	@for f in $(OS2_TEST_YAMUX_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
 	@printf 'lib os2386\n' >> $@.lnk
 	$(WLINK) @$@.lnk
+
+$(OS2_PEER_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+	@mkdir -p $(dir $@)
+	$(WCC) $(OS2_PEER_CFLAGS) -fo=$@ $<
 
 $(OS2_PEER_BIN): $(OS2_PEER_OBJS) $(OS2_NET_LIBS)
 	@mkdir -p $(dir $@)

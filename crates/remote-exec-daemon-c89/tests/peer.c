@@ -3444,6 +3444,32 @@ static int emit_raw_bytes(void)
     return 0;
 }
 
+static void test_spawn_watchdog(peer *self)
+{
+#if defined(__WATCOMC__) && defined(REX_OS2_TEST)
+    rex_spawn_req request;
+    rex_proc *proc = (rex_proc *)1;
+    rex_error error;
+    rex_result result;
+
+    memset(&request, 0, sizeof(request));
+    request.shell = self->environment.shell;
+    request.command = "exit 0";
+    request.workdir = self->config_workdir;
+    request.spawn_timeout_ms = 1000U;
+    rex_error_clear(&error);
+    rex_port_test_fail_watchdog(1);
+    result = rex_spawn(self->port, &request, 0U, &proc, &error);
+    rex_port_test_fail_watchdog(0);
+    (void)CHECK_INT(self, "watchdog failure result", REX_ERR_IO, result);
+    (void)CHECK_INT(self, "watchdog failure output", 1, proc == NULL);
+    if (proc != NULL)
+        rex_proc_release(proc);
+#else
+    REX_UNUSED(self);
+#endif
+}
+
 static const peer_case peer_cases[] = {
     { "exec output and exit", test_exec_output_and_exit },
     { "config workdir", test_config_workdir },
@@ -3471,6 +3497,7 @@ static const peer_case peer_cases[] = {
     { "tty rejected", test_tty_rejected },
     { "resume rejected", test_resume_rejected },
     { "session limit", test_session_limit },
+    { "spawn watchdog", test_spawn_watchdog },
     { "peer close", test_peer_close }
 };
 
