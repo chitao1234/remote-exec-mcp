@@ -105,13 +105,15 @@ OS2_BIN = $(BUILD_DIR)/remote-exec-daemon-c89.exe
 OS2_NET_LIBS = $(OS2TK)/lib/so32dll.lib $(OS2TK)/lib/tcp32dll.lib $(OS2TK)/lib/libconv.lib
 
 OS2_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_PORT_TEST
-OS2_TEST_OBJ_DIR = $(BUILD_DIR)/os2-tests/obj
+# Keep objects outside the bundle so dist targets stay incremental.
+OS2_TEST_OBJ_DIR = $(BUILD_DIR)/os2-test/obj
 OS2_TEST_BIN_DIR = $(BUILD_DIR)/os2-tests
 
 # Optional OS/2 supervising debugger.  It has no dependency on the daemon
 # and is not part of the daemon test bundle.
 SUPERVISOR_DIR = tools/supervisor
-SUPERVISOR_OBJ_DIR = $(BUILD_DIR)/os2-supervisor/obj
+# Keep objects outside the bundle so dist targets stay incremental.
+SUPERVISOR_OBJ_DIR = $(BUILD_DIR)/os2-supervisor-build/obj
 SUPERVISOR_BIN_DIR = $(BUILD_DIR)/os2-supervisor
 SUPERVISOR_SRCS = $(SUPERVISOR_DIR)/supervisor.c $(SUPERVISOR_DIR)/sup_core.c
 SUPERVISOR_OBJS = $(patsubst %.c,$(SUPERVISOR_OBJ_DIR)/%.o,$(SUPERVISOR_SRCS))
@@ -224,7 +226,6 @@ os2-tests: $(OS2_TEST_BINS) $(OS2_RUNNER_BIN)
 dist-os2-tests: os2 os2-tests
 	@mkdir -p $(OS2_TEST_BIN_DIR)
 	@rm -f $(OS2_TEST_BIN_DIR)/*.lnk $(OS2_TEST_BIN_DIR)/run-tests.cmd $(OS2_TEST_BIN_DIR)/README.txt
-	@rm -rf $(OS2_TEST_BIN_DIR)/obj
 	@cp $(OS2_BIN) $(OS2_TEST_BIN_DIR)/remote-exec-daemon-c89.exe
 	@cp tests/os2/tests.txt $(OS2_TEST_BIN_DIR)/tests.txt
 	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\nrunner=run-tests.exe\ndoserror_test=c89-test-doserror.exe\ndoserror_probe=c89-doserror-probe.exe\nnet_test=c89-test-net.exe\ntests=tests.txt\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
@@ -237,7 +238,6 @@ supervisor-test: $(SUPERVISOR_PROBE_BIN) $(SUPERVISOR_OS2_TEST_BIN)
 dist-os2-supervisor: supervisor supervisor-test
 	@mkdir -p $(SUPERVISOR_BIN_DIR)
 	@rm -f $(SUPERVISOR_BIN_DIR)/*.lnk
-	@rm -rf $(SUPERVISOR_OBJ_DIR)
 	@cp $(SUPERVISOR_DIR)/README.md $(SUPERVISOR_BIN_DIR)/README.md
 	@printf 'bundle=c89-os2-supervisor\nsupervisor=supervisor.exe\nprobe=supervisor-probe.exe\ntest=supervisor-test.exe\n' > $(SUPERVISOR_BIN_DIR)/manifest.txt
 
