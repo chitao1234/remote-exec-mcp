@@ -6,3 +6,4 @@ posix-port ./test-posix-port
 wire       ./test-wire
 yamux      ./test-yamux
 peer       ./test-peer
+net      ./test-net

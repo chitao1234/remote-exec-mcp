@@ -168,7 +168,13 @@ OS2_DOSERROR_PROBE_OBJS = \
 	$(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_DOSERROR_PROBE_SRCS))
 OS2_DOSERROR_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-doserror.exe
 OS2_DOSERROR_PROBE_BIN = $(OS2_TEST_BIN_DIR)/c89-doserror-probe.exe
-OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN) $(OS2_DOSERROR_TEST_BIN) $(OS2_DOSERROR_PROBE_BIN)
+OS2_NET_TEST_OBJ_DIR = $(BUILD_DIR)/os2-net-test/obj
+OS2_NET_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_NET_TEST
+OS2_NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/net/net_os2.c
+OS2_NET_TEST_OBJS = \
+	$(patsubst %.c,$(OS2_NET_TEST_OBJ_DIR)/%.o,$(OS2_NET_TEST_SRCS))
+OS2_NET_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-net.exe
+OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN) $(OS2_DOSERROR_TEST_BIN) $(OS2_DOSERROR_PROBE_BIN) $(OS2_NET_TEST_BIN)
 
 RUNNER_SRCS = \
 	tests/runner.c \
@@ -192,7 +198,13 @@ SUPERVISOR_HOST_TEST_OBJS = \
 	$(patsubst %.c,$(BUILD_DIR)/test/supervisor/%.o,$(SUPERVISOR_HOST_TEST_SRCS))
 SUPERVISOR_HOST_TEST_BIN = $(BUILD_DIR)/test-supervisor
 
-.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean supervisor supervisor-test dist-os2-supervisor test-supervisor
+NET_TEST_CFLAGS = \
+	-std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread -DREX_NET_TEST
+NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/net/net_posix.c
+NET_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/net-test/%.o,$(NET_TEST_SRCS))
+NET_TEST_BIN = $(BUILD_DIR)/test-net
+
+.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean supervisor supervisor-test dist-os2-supervisor test-supervisor test-net
 
 all: $(TARGET)
 
@@ -209,7 +221,7 @@ dist-os2-tests: os2 os2-tests
 	@cp $(OS2_BIN) $(OS2_TEST_BIN_DIR)/remote-exec-daemon-c89.exe
 	@cp tests/os2/tests.txt $(OS2_TEST_BIN_DIR)/tests.txt
 	@cp tests/os2/README.txt $(OS2_TEST_BIN_DIR)/README.txt
-	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\nrunner=run-tests.exe\ndoserror_test=c89-test-doserror.exe\ndoserror_probe=c89-doserror-probe.exe\ntests=tests.txt\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
+	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=c89-peer.exe\nrunner=run-tests.exe\ndoserror_test=c89-test-doserror.exe\ndoserror_probe=c89-doserror-probe.exe\nnet_test=c89-test-net.exe\ntests=tests.txt\n' > $(OS2_TEST_BIN_DIR)/manifest.txt
 
 # Supervisor is a separate debug tool: its own build, bundle and tests.
 supervisor: $(SUPERVISOR_BIN)
@@ -293,8 +305,18 @@ $(BUILD_DIR)/test/supervisor/%.o: %.c
 $(SUPERVISOR_HOST_TEST_BIN): $(SUPERVISOR_HOST_TEST_OBJS)
 	$(CC) $(SUPERVISOR_HOST_CFLAGS) -o $@ $(SUPERVISOR_HOST_TEST_OBJS)
 
+$(BUILD_DIR)/net-test/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(NET_TEST_CFLAGS) -c -o $@ $<
+
+$(NET_TEST_BIN): $(NET_TEST_OBJS)
+	$(CC) $(NET_TEST_CFLAGS) -o $@ $(NET_TEST_OBJS)
+
 test-supervisor: $(SUPERVISOR_HOST_TEST_BIN)
 	./$(SUPERVISOR_HOST_TEST_BIN)
+
+test-net: $(NET_TEST_BIN)
+	./$(NET_TEST_BIN)
 
 $(OS2_TEST_CORE_BIN): $(OS2_TEST_CORE_OBJS)
 	@mkdir -p $(dir $@)
@@ -339,6 +361,18 @@ $(OS2_DOSERROR_PROBE_BIN): $(OS2_DOSERROR_PROBE_OBJS)
 	@printf 'lib os2386\n' >> $@.lnk
 	$(WLINK) @$@.lnk
 
+$(OS2_NET_TEST_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+	@mkdir -p $(dir $@)
+	$(WCC) $(OS2_NET_TEST_CFLAGS) -fo=$@ $<
+
+$(OS2_NET_TEST_BIN): $(OS2_NET_TEST_OBJS) $(OS2_NET_LIBS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(OS2_NET_TEST_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@for f in $(OS2_NET_LIBS); do printf 'lib %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
 $(POSIX_PEER_BIN): $(POSIX_PEER_OBJS)
 	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_PEER_OBJS)
 
@@ -365,7 +399,7 @@ $(BUILD_DIR)/peer/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
 
-test: $(POSIX_BIN) $(CORE_TEST_BIN) $(POSIX_PORT_TEST_BIN) $(WIRE_TEST_BIN) $(YAMUX_TEST_BIN) $(POSIX_PEER_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)
+test: $(POSIX_BIN) $(CORE_TEST_BIN) $(POSIX_PORT_TEST_BIN) $(WIRE_TEST_BIN) $(YAMUX_TEST_BIN) $(POSIX_PEER_BIN) $(POSIX_RUNNER_BIN) $(NET_TEST_BIN) $(POSIX_TEST_MANIFEST)
 	./$(POSIX_RUNNER_BIN)
 
 test-core: $(CORE_TEST_BIN) $(POSIX_RUNNER_BIN) $(POSIX_TEST_MANIFEST)

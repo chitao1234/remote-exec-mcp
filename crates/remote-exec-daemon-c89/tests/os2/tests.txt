@@ -4,3 +4,4 @@ wire  c89-test-wire.exe
 yamux c89-test-yamux.exe
 peer  c89-peer.exe
 doserror c89-test-doserror.exe
+net c89-test-net.exe

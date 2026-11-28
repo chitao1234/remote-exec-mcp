@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "rex/rex_net.h"
+#include "rex/rex_net_test.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -83,6 +84,36 @@ static int wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_error *err)
     return -1;
 }
 
+#if defined(REX_NET_TEST)
+static int net_test_force_pending;
+static int net_test_force_timeout;
+
+void rex_net_test_force_pending(int enabled)
+{
+    net_test_force_pending = enabled;
+}
+
+void rex_net_test_force_timeout(int enabled)
+{
+    net_test_force_timeout = enabled;
+}
+
+int rex_net_test_wait_timeout(rex_u32 timeout_ms)
+{
+    rex_net *listener = NULL;
+    rex_u16 port = 0U;
+    rex_error err;
+    int ready;
+
+    rex_error_clear(&err);
+    if (rex_net_listen("127.0.0.1", 0U, &listener, &port, &err) != REX_OK)
+        return 0;
+    ready = wait_fd(listener->fd, 0, timeout_ms, &err);
+    rex_net_close(listener);
+    return ready == 0;
+}
+#endif
+
 rex_result rex_net_connect(
     const char *host,
     rex_u16 port,
@@ -102,6 +133,7 @@ rex_result rex_net_connect(
         rex_error_set(err, REX_ERR_INVALID, "invalid net connect");
         return REX_ERR_INVALID;
     }
+    *out = NULL;
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         net_log_errno(__FILE__, __LINE__, "signal(SIGPIPE)", errno, 0UL);
     net = (rex_net *)calloc(1U, sizeof(*net));
@@ -137,15 +169,32 @@ rex_result rex_net_connect(
     } else {
         net_log_errno(__FILE__, __LINE__, "fcntl(F_GETFL)", errno, (unsigned long)fd);
     }
-    if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-        if (errno != EINPROGRESS) {
-            net_close_fd(fd);
-            free(net);
-            net_fail(err, "socket connect failed");
-            return REX_ERR_IO;
+    {
+        int pending = 0;
+
+#if defined(REX_NET_TEST)
+        if (net_test_force_pending)
+            pending = 1;
+        else
+#endif
+        if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+            if (errno == EINPROGRESS)
+                pending = 1;
+            else {
+                net_close_fd(fd);
+                free(net);
+                net_fail(err, "socket connect failed");
+                return REX_ERR_IO;
+            }
         }
-        {
-            int ready = wait_fd(fd, 1, timeout_ms, err);
+        if (pending) {
+            int ready;
+#if defined(REX_NET_TEST)
+            if (net_test_force_timeout)
+                ready = 0;
+            else
+#endif
+                ready = wait_fd(fd, 1, timeout_ms, err);
             if (ready <= 0) {
                 net_close_fd(fd);
                 free(net);
@@ -153,20 +202,20 @@ rex_result rex_net_connect(
                     rex_error_set(err, REX_ERR_TIMEOUT, "socket connect timed out");
                 return (ready == 0) ? REX_ERR_TIMEOUT : REX_ERR_IO;
             }
-        }
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0
-            || error != 0) {
-            int saved = (error != 0) ? error : errno;
-            net_close_fd(fd);
-            free(net);
-            snprintf(
-                net_error_text,
-                sizeof(net_error_text),
-                "socket connect failed (error=%d)",
-                saved
-            );
-            rex_error_set(err, REX_ERR_IO, net_error_text);
-            return REX_ERR_IO;
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0
+                || error != 0) {
+                int saved = (error != 0) ? error : errno;
+                net_close_fd(fd);
+                free(net);
+                snprintf(
+                    net_error_text,
+                    sizeof(net_error_text),
+                    "socket connect failed (error=%d)",
+                    saved
+                );
+                rex_error_set(err, REX_ERR_IO, net_error_text);
+                return REX_ERR_IO;
+            }
         }
     }
     flags = fcntl(fd, F_GETFL, 0);
