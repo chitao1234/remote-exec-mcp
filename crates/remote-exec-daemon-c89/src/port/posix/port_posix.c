@@ -415,6 +415,7 @@ static void *reader_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
     rex_bool eof_reported = REX_FALSE;
+    rex_bool output_failed = REX_FALSE;
 
     for (;;) {
         rex_block *block = NULL;
@@ -462,6 +463,7 @@ static void *reader_main(void *argument)
         if (ready < 0) {
             rex_block_release(proc->port->blocks, block);
             post_proc_event(proc, REX_EVENT_ERROR, NULL, 0U, 0, 0, REX_ERR_IO);
+            output_failed = REX_TRUE;
             break;
         }
         do {
@@ -475,12 +477,14 @@ static void *reader_main(void *argument)
         rex_block_release(proc->port->blocks, block);
         if (count < 0) {
             post_proc_event(proc, REX_EVENT_ERROR, NULL, 0U, 0, 0, REX_ERR_IO);
+            output_failed = REX_TRUE;
             break;
         }
         post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
+        eof_reported = REX_TRUE;
         break;
     }
-    if (!eof_reported)
+    if (!eof_reported && !output_failed)
         post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
     if (proc->output_fd >= 0) {
         close(proc->output_fd);
