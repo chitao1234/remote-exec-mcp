@@ -34,6 +34,7 @@ enum {
 #define REVERSE_MAX_STREAMS 32
 #define REVERSE_OUTPUT_WINDOW_MARGIN 64U
 #define REVERSE_TX_LIMIT (4U * 1024U * 1024U)
+#define REVERSE_TX_MAX_FRAME (REX_YAMUX_HEADER_LEN + REX_YAMUX_MAX_FRAME_DATA)
 #define REVERSE_INPUT_BUDGET 65536U
 #define REVERSE_INPUT_SLACK (2U * REX_YAMUX_MAX_FRAME_DATA)
 #define REVERSE_EVENT_BUDGET 256U
@@ -1903,18 +1904,34 @@ static rex_result fill_tx(reverse_state *state, rex_error *err)
 {
     rex_yamux_frame frame;
 
-    if (state->tx_offset != 0U) {
-        rex_buf_consume(&state->tx, state->tx_offset);
-        state->tx_offset = 0U;
-    }
-    while (state->tx.len < REVERSE_TX_LIMIT
-           && rex_yamux_next_frame(state->mux, &frame)) {
-        rex_result result = rex_buf_append(
-            &state->tx,
-            frame.header,
-            REX_YAMUX_HEADER_LEN,
-            err
-        );
+    /* tx.len is the append end and tx_offset the unsent start. Compact
+       only after half the capacity is consumed; if the tail is short and
+       the prefix is small, leave the frame queued for flush_tx to drain. */
+    while (state->tx.len - state->tx_offset < REVERSE_TX_LIMIT) {
+        rex_size tail = state->tx.cap - state->tx.len;
+        rex_size frame_size;
+        rex_result result;
+
+        if (tail < (rex_size)REVERSE_TX_MAX_FRAME
+            && state->tx_offset != 0U) {
+            if (state->tx_offset >= state->tx.cap / 2U) {
+                rex_buf_consume(&state->tx, state->tx_offset);
+                state->tx_offset = 0U;
+            } else {
+                break;
+            }
+        }
+        if (!rex_yamux_next_frame(state->mux, &frame))
+            break;
+        frame_size = (rex_size)REX_YAMUX_HEADER_LEN + frame.body_len;
+        result = rex_buf_reserve(&state->tx, state->tx.len + frame_size, err);
+        if (result == REX_OK)
+            result = rex_buf_append(
+                &state->tx,
+                frame.header,
+                REX_YAMUX_HEADER_LEN,
+                err
+            );
         if (result == REX_OK)
             result = rex_buf_append(&state->tx, frame.body, frame.body_len, err);
         rex_yamux_frame_release(&frame);
