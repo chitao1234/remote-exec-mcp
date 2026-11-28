@@ -127,13 +127,23 @@ rex_uvarint_status rex_uvarint_read_incremental(
     rex_size position;
     unsigned index;
 
-    if (data == NULL || offset == NULL || out == NULL) {
+    /* An empty or exhausted range needs more input, even when data is NULL.
+       A NULL non-empty range or an offset past the end is invalid. */
+    if (offset == NULL || out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid varint arguments");
         return REX_UVARINT_INVALID;
     }
     position = *offset;
-    if (position >= len)
+    if (position > len) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid varint offset");
+        return REX_UVARINT_INVALID;
+    }
+    if (position == len)
         return REX_UVARINT_NEED_MORE;
+    if (data == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid varint arguments");
+        return REX_UVARINT_INVALID;
+    }
 
     /* One-byte and two-byte values dominate; keep them out of the loop. */
     {

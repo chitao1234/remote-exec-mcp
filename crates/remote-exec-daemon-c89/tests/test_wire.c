@@ -94,6 +94,63 @@ static void test_varint(void)
         rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL)
         == REX_UVARINT_INVALID
     );
+
+    /* Empty and exhausted ranges ask for more; bad offsets and pointers
+       are rejected before any byte is read. */
+    offset = 0U;
+    CHECK(
+        rex_uvarint_read_incremental(NULL, 0U, &offset, &value, NULL)
+        == REX_UVARINT_NEED_MORE
+    );
+    CHECK(offset == 0U);
+    CHECK(rex_uvarint_read(NULL, 0U, &offset, &value, NULL) == REX_ERR_INVALID);
+    CHECK(rex_uvarint_decode(view_of(NULL, 0U), &value, NULL) == REX_ERR_INVALID);
+    buffer[0] = 0x80U;
+    offset = 1U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 1U, &offset, &value, NULL)
+        == REX_UVARINT_NEED_MORE
+    );
+    CHECK(offset == 1U);
+    offset = 2U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 1U, &offset, &value, NULL)
+        == REX_UVARINT_INVALID
+    );
+    offset = 0U;
+    CHECK(
+        rex_uvarint_read_incremental(NULL, 1U, &offset, &value, NULL)
+        == REX_UVARINT_INVALID
+    );
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 1U, NULL, &value, NULL)
+        == REX_UVARINT_INVALID
+    );
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 1U, &offset, NULL, NULL)
+        == REX_UVARINT_INVALID
+    );
+    memset(buffer, 0x80U, 11U);
+    offset = 0U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 11U, &offset, &value, NULL)
+        == REX_UVARINT_INVALID
+    );
+    memset(buffer, 0x80U, 9U);
+    buffer[9] = 0x00U;
+    offset = 0U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL)
+        == REX_UVARINT_INVALID
+    );
+    memset(buffer, 0xFFU, 9U);
+    buffer[9] = 0x01U;
+    offset = 10U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL)
+        == REX_UVARINT_NEED_MORE
+    );
+    CHECK(offset == 10U);
     rex_buf_free(&out);
 }
 
