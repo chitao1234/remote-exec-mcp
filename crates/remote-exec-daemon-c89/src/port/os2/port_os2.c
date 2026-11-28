@@ -100,6 +100,19 @@ struct rex_proc {
     int exit_signal;
 };
 
+static int os2_expected_failure(const char *api, APIRET rc)
+{
+    if ((strcmp(api, "DosQueryFHState") == 0
+         || strcmp(api, "DosSetFHState") == 0)
+        && (rc == ERROR_INVALID_HANDLE || rc == ERROR_INVALID_PARAMETER))
+        return 1;
+    if (strcmp(api, "DosWaitThread") == 0 && rc == ERROR_INVALID_THREADID)
+        return 1;
+    if (strcmp(api, "DosKillProcess") == 0 && rc == ERROR_SIGNAL_PENDING)
+        return 1;
+    return 0;
+}
+
 static void log_os2_failure(
     const char *file,
     int line,
@@ -108,6 +121,8 @@ static void log_os2_failure(
     unsigned long value
 )
 {
+    if (os2_expected_failure(api, rc))
+        return;
     fprintf(
         stderr,
         "os2 %s failed rc=%lu value=%lu at %s:%d\n",

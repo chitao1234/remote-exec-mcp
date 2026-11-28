@@ -24,6 +24,15 @@ struct rex_net {
 static int net_initialized;
 static char net_error_text[128];
 
+static int net_expected_failure(const char *api, int code)
+{
+    if ((strcmp(api, "DosQueryFHState") == 0
+         || strcmp(api, "DosSetFHState") == 0)
+        && code == ERROR_INVALID_HANDLE)
+        return 1;
+    return 0;
+}
+
 static void net_log_failure(
     const char *file,
     int line,
@@ -32,6 +41,8 @@ static void net_log_failure(
     unsigned long value
 )
 {
+    if (net_expected_failure(api, code))
+        return;
     fprintf(
         stderr,
         "os2 net %s failed code=%d errno=%d value=%lu at %s:%d\n",
