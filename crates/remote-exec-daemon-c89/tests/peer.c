@@ -83,6 +83,8 @@ typedef struct {
     rex_block_pool blocks;
     rex_proc *daemon;
     int daemon_exited;
+    int daemon_exit_code;
+    int transport_failed;
     rex_net *listener;
     rex_net *net;
     rex_yamux *mux;
@@ -212,6 +214,12 @@ static void peer_dump(peer *self)
         return;
     fprintf(stderr, "  case: %s\n", self->case_name != NULL ? self->case_name : "(setup)");
     fprintf(stderr, "  checks=%u failures=%u\n", self->checks, self->failures);
+    fprintf(
+        stderr,
+        "  daemon exit: seen=%d code=%d\n",
+        self->daemon_exited,
+        self->daemon_exit_code
+    );
     if (!self->dumped_streams) {
         self->dumped_streams = 1;
         for (index = 0U; index < PEER_MAX_STREAMS; ++index) {
@@ -229,8 +237,8 @@ static void peer_dump(peer *self)
     }
     if (self->daemon_log.len != 0U) {
         shown = self->daemon_log.len;
-        if (shown > 1024U)
-            shown = 1024U;
+        if (shown > 2048U)
+            shown = 2048U;
         fprintf(stderr, "  daemon log (last %lu bytes):\n", (unsigned long)shown);
         (void)fwrite(
             self->daemon_log.data + self->daemon_log.len - shown,
@@ -479,8 +487,10 @@ static void drain_port(peer *self)
     while (rex_port_poll_event(self->port, &event)) {
         if (event.type == REX_EVENT_OUTPUT && event.block != NULL)
             append_log(self, event.block->data, event.block->len);
-        if (event.type == REX_EVENT_EXIT && event.proc == self->daemon)
+        if (event.type == REX_EVENT_EXIT && event.proc == self->daemon) {
             self->daemon_exited = 1;
+            self->daemon_exit_code = event.code;
+        }
         if (event.block != NULL)
             rex_block_release(&self->blocks, event.block);
     }
@@ -572,6 +582,7 @@ static int peer_flush(peer *self)
                 "cannot send pending yamux frame: result=%s",
                 rex_result_name(result)
             );
+            self->transport_failed = 1;
             return 0;
         }
     }
@@ -2745,7 +2756,7 @@ static int write_config(
     fprintf(file, "max_open_sessions = 8\n");
     fprintf(file, "request_timeout_ms = %u\n", PEER_REQUEST_TIMEOUT_MS);
     fprintf(file, "max_envelope_bytes = 1048576\n");
-    fprintf(file, "log_level = off\n");
+    fprintf(file, "log_level = debug\n");
     if (fclose(file) != 0) {
         NOTE("cannot write the peer daemon config");
         return 0;
@@ -3305,6 +3316,15 @@ static void test_peer_close(peer *self)
     rex_u64 deadline;
     int exited = 0;
 
+    if (self->daemon_exited) {
+        (void)CHECK_INT(
+            self,
+            "daemon exit after peer close",
+            0,
+            self->daemon_exit_code
+        );
+        return;
+    }
     if (self->net == NULL) {
         FAIL(self, "peer close needs an open connection");
         return;
@@ -3318,6 +3338,8 @@ static void test_peer_close(peer *self)
                 rex_block_release(&self->blocks, event.block);
             if (event.type == REX_EVENT_EXIT && event.proc == self->daemon) {
                 exited = 1;
+                self->daemon_exited = 1;
+                self->daemon_exit_code = event.code;
                 (void)CHECK_INT(
                     self,
                     "daemon exit after peer close",
@@ -3597,6 +3619,11 @@ int main(int argc, char **argv)
              ++case_index) {
             unsigned before = self.failures;
             self.case_name = peer_cases[case_index].name;
+            if (self.transport_failed) {
+                printf("SKIP %s (connection closed)\n", self.case_name);
+                fflush(stdout);
+                continue;
+            }
             printf("CASE %s\n", self.case_name);
             fflush(stdout);
             peer_cases[case_index].run(&self);
