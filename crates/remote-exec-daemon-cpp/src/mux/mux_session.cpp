@@ -1991,15 +1991,18 @@ void MuxSession::dispatch_exec_control(
             self->streams_.erase(stream_id);
         });
     };
-    if (releasing)
+    if (releasing) {
+        auto& waiter = streams_.at(stream_id).exec_release;
+        waiter = std::make_shared<ExecCallback>(done);
         options_.exec->release_async(
             release.daemon_session_id,
             options_.broker_owner,
             release.mode,
-            done,
-            options_.connection_lease
+            {},
+            options_.connection_lease,
+            waiter
         );
-    else
+    } else
         options_.exec->stop_async(
             stop.daemon_session_id,
             options_.broker_owner,

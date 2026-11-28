@@ -123,22 +123,3 @@ void ExecService::write_native_input(
     }
     complete_input_chunk(session);
 }
-
-void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
-    if (session->exit_waiter.joinable())
-        session->exit_waiter.join();
-    else {
-        // The shared reaper also owns delivery of the source notification.
-        // Join that handoff before the service/loop can be destroyed.
-        int code = 1, signal = 0;
-        try {
-            session->process->wait_for_exit(&code, &signal);
-        } catch (...) {
-            REMOTE_EXEC_CPP_LOG(
-                LOG_WARN,
-                "exec_wait",
-                "session=" + session->id + ": " + exception_message(std::current_exception())
-            );
-        }
-    }
-}

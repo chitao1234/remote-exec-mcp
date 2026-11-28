@@ -51,6 +51,8 @@ struct ExecCleanupWork {
     std::exception_ptr failure;
 };
 
+struct ExecExitNotification;
+
 struct ExecSession {
     std::string id;
     ExecOwner owner;
@@ -80,6 +82,7 @@ struct ExecSession {
     EventLoop::Timer drain_timer;
     std::string decode_carry;
     std::thread exit_waiter;
+    std::shared_ptr<ExecExitNotification> exit_notification;
     std::deque<std::shared_ptr<ExecControlWork>> controls;
 };
 

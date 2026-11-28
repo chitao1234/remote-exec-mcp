@@ -1,9 +1,8 @@
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex as TableMutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use remote_exec_util::reconnect_log::ReconnectLog;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
@@ -36,15 +35,17 @@ struct SessionEntry {
 #[derive(Clone)]
 pub struct ExecSourceRetirement {
     session_id: String,
-    done: tokio_util::sync::CancellationToken,
+    done: CancellationToken,
+    failure: Arc<std::sync::OnceLock<HostRpcError>>,
 }
 
 impl ExecSourceRetirement {
     pub fn session_id(&self) -> &str {
         &self.session_id
     }
-    pub async fn wait(&self) {
+    pub async fn wait(&self) -> Result<(), HostRpcError> {
         self.done.cancelled().await;
+        self.failure.get().cloned().map_or(Ok(()), Err)
     }
 }
 
@@ -418,6 +419,7 @@ impl SessionStore {
         let receipt = ExecSourceRetirement {
             session_id: session_id.to_string(),
             done: entry.removed.clone(),
+            failure: Arc::default(),
         };
         entry.retirement = Some(receipt.clone());
         let mode = if committed_offset.is_some() {
@@ -520,6 +522,7 @@ impl SessionStore {
         let receipt = ExecSourceRetirement {
             session_id: victim,
             done: entry.removed.clone(),
+            failure: Arc::default(),
         };
         entry.retirement = Some(receipt.clone());
         // Stop accepts the close intent while the claim is still exclusive.
@@ -535,73 +538,63 @@ impl SessionStore {
     }
 
     pub(crate) async fn complete_retirement(&self, victim: RetirementWork) {
-        let mut failures = ReconnectLog::new(1);
-        let mut retry_delay = Duration::from_millis(100);
-        loop {
-            let work = async {
-                if victim.receipt.done.is_cancelled() {
-                    return anyhow::Ok(());
-                }
-                if matches!(victim.mode, RetirementMode::Abandon) {
-                    self.evict(victim.receipt.session_id()).await?;
-                    return Ok(());
-                }
-                if matches!(victim.mode, RetirementMode::Capacity) {
-                    victim.output.stop_process().await?;
-                }
-                let mut changes = victim.output.subscribe();
-                loop {
-                    if victim.receipt.done.is_cancelled() {
-                        return Ok(());
-                    }
-                    if victim.output.state().finished() && victim.output.attachment_count() == 0 {
-                        self.retire_if_finished(victim.receipt.session_id()).await?;
-                        return Ok(());
-                    }
-                    tokio::select! {
-                        _ = victim.receipt.wait() => return Ok(()),
-                        _ = victim.output.cancelled() => {
-                            self.evict(victim.receipt.session_id()).await?;
-                            return Ok(());
-                        },
-                        changed = changes.changed() => if changed.is_err() {
-                            anyhow::bail!("capacity victim output owner ended before retirement");
-                        },
-                    }
+        let id = victim.receipt.session_id();
+        let output = &victim.output;
+        let stop_failure = output.stop_process().await.err();
+        if let Some(error) = &stop_failure {
+            tracing::warn!(session_id = id, error = %format_args!("{error:#}"), "exec process may still be running");
+        }
+        if stop_failure.is_some() || matches!(victim.mode, RetirementMode::Abandon) {
+            output.cancel_capture();
+        } else {
+            let mut changes = output.subscribe();
+            while !output.state().finished() {
+                tokio::select! {
+                    _ = output.cancelled() => break,
+                    _ = victim.receipt.done.cancelled() => return,
+                    changed = changes.changed() => if changed.is_err() { break },
                 }
             }
-            .await;
-            match work {
-                Ok(()) => {
-                    let recovery = failures.connected(0);
-                    if recovery.recovered {
-                        tracing::info!(
-                            session_id = %victim.receipt.session_id(),
-                            unavailable_ms = recovery.unavailable_for.as_millis(),
-                            suppressed_attempts = recovery.suppressed_attempts,
-                            "exec source retirement recovered"
-                        );
-                    }
-                    return;
-                }
-                Err(error) => {
-                    let reason = format!("{error:#}");
-                    let report = failures.failed(0, reason.clone(), false);
-                    if report.visible {
-                        tracing::error!(
-                            error = %reason,
-                            session_id = %victim.receipt.session_id(),
-                            suppressed_attempts = report.suppressed_attempts,
-                            "exec source retirement failed; retrying"
-                        );
-                    }
-                    tokio::select! {
-                        _ = victim.receipt.wait() => continue,
-                        _ = tokio::time::sleep(retry_delay) => {},
-                    }
-                    retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
-                }
+        }
+        let _controls = self.drain_controls(id).await;
+        output.join_capture().await;
+        let deletion_failure = output.cleanup().await.err();
+        if let Some(error) = &deletion_failure {
+            tracing::warn!(session_id = id, %error, "exec replay cleanup failed");
+        }
+        let failure = deletion_failure
+            .map(|error| {
+                remote_exec_proto::system_error::with_io(
+                    HostRpcError::internal(RpcErrorCode::Internal, error.to_string())
+                        .with_operation("exec_cleanup"),
+                    None,
+                    &error,
+                )
+            })
+            .or_else(|| {
+                stop_failure.map(|error| {
+                    HostRpcError::internal(
+                        RpcErrorCode::Internal,
+                        format!("exec process may still be running: {error:#}"),
+                    )
+                    .with_operation("exec_cleanup")
+                })
+            });
+
+        let mut table = self.table();
+        if table
+            .sessions
+            .get(id)
+            .is_some_and(|entry| entry.output.same_capture(output))
+        {
+            if let Some(error) = failure {
+                let _ = victim.receipt.failure.set(error);
             }
+            let entry = table
+                .sessions
+                .remove(id)
+                .expect("retirement owns this session");
+            entry.removed.cancel();
         }
     }
 
@@ -643,33 +636,24 @@ impl SessionStore {
             .await
     }
 
-    /// Remove a finished session only after its capture and OS waiters ended.
-    pub async fn retire_if_finished(
-        &self,
-        session_id: &str,
-    ) -> anyhow::Result<Option<SessionOutput>> {
+    #[cfg(test)]
+    async fn retire_if_finished(&self, session_id: &str) -> anyhow::Result<Option<SessionOutput>> {
         let Some(output) = self.output(session_id).await else {
             return Ok(None);
         };
-        if !output.state().finished() {
+        let Some(terminal) = output.state().terminal else {
             return Ok(None);
-        }
-        output.request_stop();
-        let _controls = self.drain_controls(session_id).await;
-        output.join_capture().await;
-        output.cleanup().await?;
-        let mut table = self.table();
-        let sessions = &mut table.sessions;
-        if !sessions
-            .get(session_id)
-            .is_some_and(|entry| entry.output.same_capture(&output))
+        };
+        if let Some((receipt, work)) = self
+            .claim_release(session_id, Some(terminal.final_offset), None)
+            .await?
         {
-            return Ok(None);
+            if let Some(work) = work {
+                self.complete_retirement(work).await;
+            }
+            receipt.wait().await?;
         }
-        Ok(sessions.remove(session_id).map(|entry| {
-            entry.removed.cancel();
-            entry.output
-        }))
+        Ok(Some(output))
     }
 
     pub async fn ids_for_owner(&self, owner: &str) -> Vec<String> {
@@ -681,23 +665,14 @@ impl SessionStore {
             .collect()
     }
 
-    /// An owner expiry abandons recovery/output rights. Its existing work owner
-    /// waits for actual capture/readers/attachments before releasing the slot.
+    #[cfg(test)]
     pub async fn evict(&self, session_id: &str) -> anyhow::Result<bool> {
-        if let Some(output) = self.output(session_id).await {
-            output.stop_process().await?;
+        if let Some((receipt, work)) = self.claim_release(session_id, None, None).await? {
+            if let Some(work) = work {
+                self.complete_retirement(work).await;
+            }
+            receipt.wait().await?;
         }
-        let _controls = self.drain_controls(session_id).await;
-        let Some(mut session) = self.lock(session_id).await else {
-            return Ok(true);
-        };
-        session.terminate().await?;
-        let output = session.output_handle();
-        output.cancel_capture();
-        output.join_capture().await;
-        output.wait_detached().await;
-        output.cleanup().await?;
-        session.retire().await;
         Ok(true)
     }
 

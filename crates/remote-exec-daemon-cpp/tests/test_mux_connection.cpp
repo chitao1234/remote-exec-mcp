@@ -3448,8 +3448,7 @@ void test_exec_rpc_over_mux() {
     // Termination acknowledgement preserves replay until the stream terminal ACK.
     collect_exec(client, client_fd, terminate.daemon_session_id);
 
-    // Completion publishes one typed source terminal. A foreign nonempty
-    // directory entry keeps physical cleanup owned until a later release retry.
+    // A replay deletion failure must leave the published terminal intact.
     const auto capture_gate = root / "capture-release";
     remote_exec::wire::ExecStartRequest capture_request;
     capture_request.cmd =
@@ -3491,29 +3490,31 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT(read_one(client, client_fd, sibling, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
     TEST_ASSERT(pending_frames[capture_stream].empty());
-    // Release is source-owned once accepted. Its waiter can reset while file
-    // removal retries; retrying the business request joins the same work.
     remote_exec::wire::ExecRelease abandoned;
     abandoned.daemon_session_id = capture_session.daemon_session_id;
     abandoned.mode =
         remote_exec::wire::ExecReleaseMode::abandon(remote_exec::wire::ExecCloseCause::Abandoned);
-    std::uint32_t cancelled_release;
-    TEST_ASSERT(client.open_stream(&cancelled_release));
-    send_tlv(client, client_fd, cancelled_release, MessageKind::ExecRelease, abandoned);
-    native_ping(client, client_fd, 403U);
-    TEST_ASSERT(test_fs::is_directory(capture_path));
-    TEST_ASSERT(exec.find_output(capture_session.daemon_session_id));
-    TEST_ASSERT(client.reset_stream(cancelled_release));
-    pump(client, client_fd);
-    native_ping(client, client_fd, 402U);
-    std::uint32_t resumed_release;
-    TEST_ASSERT(client.open_stream(&resumed_release));
-    send_tlv(client, client_fd, resumed_release, MessageKind::ExecRelease, abandoned);
-    capture_fault.restore();
-    TEST_ASSERT(read_one(client, client_fd, resumed_release, &kind, &body));
-    TEST_ASSERT_EQ((kind), (MessageKind::ExecReleased));
+    std::uint32_t release_stream;
+    TEST_ASSERT(client.open_stream(&release_stream));
+    send_tlv(client, client_fd, release_stream, MessageKind::ExecRelease, abandoned);
+    TEST_ASSERT(read_one(client, client_fd, release_stream, &kind, &body));
+    TEST_ASSERT_EQ(kind, MessageKind::Error);
+    remote_exec::wire::Error cleanup_error;
+    TEST_ASSERT(
+        remote_exec::id_tlv::decode(
+            body,
+            &cleanup_error,
+            remote_exec::contract::kMaxProtocolMinor,
+            &decode_error
+        )
+    );
+    TEST_ASSERT_EQ(cleanup_error.code, "internal_error");
+    TEST_ASSERT(cleanup_error.operation.has);
+    TEST_ASSERT_EQ(cleanup_error.operation.value, "exec_cleanup");
+    TEST_ASSERT(!cleanup_error.retryable);
     TEST_ASSERT(!exec.find_output(capture_session.daemon_session_id));
-    TEST_ASSERT(!test_fs::exists(capture_path));
+    TEST_ASSERT(test_fs::is_directory(capture_path));
+    capture_fault.restore();
 
     // A later replay read failure carries the already committed exit unchanged.
     // It does not create a competing source failure or block Abandon cleanup.
@@ -5082,38 +5083,22 @@ void test_exec_global_cap_reports_daemon_details() {
     TEST_ASSERT(cleanup_replay->terminal());
     const test_fs::path replay_path(cleanup_replay->path());
     test_fs::FileCleanupFault replay_fault(replay_path);
-    const auto retirement = std::make_shared<std::promise<bool>>();
-    auto retirement_ready = retirement->get_future();
-    const auto cleanup_lease = std::make_shared<MuxConnectionLease>(78U, new_owner);
-    exec.release_async(
-        cleanup_source.response.daemon_session_id,
-        new_owner,
-        remote_exec::wire::ExecReleaseMode::committed(cleanup_replay->terminal()->final_offset),
-        [retirement](const ExecRpcOutcome& result) { retirement->set_value(!result.has_error); },
-        cleanup_lease
-    );
+    const auto retirement = control_result([&](const ExecCallback& done) {
+        exec.release_async(
+            cleanup_source.response.daemon_session_id,
+            new_owner,
+            remote_exec::wire::ExecReleaseMode::committed(cleanup_replay->terminal()->final_offset),
+            done
+        );
+    });
+    TEST_ASSERT(retirement.has_error);
+    TEST_ASSERT_EQ(retirement.error.code, "internal_error");
+    TEST_ASSERT(retirement.error.operation.has);
+    TEST_ASSERT_EQ(retirement.error.operation.value, "exec_cleanup");
+    TEST_ASSERT(!retirement.error.retryable);
     TEST_ASSERT(test_fs::is_directory(replay_path));
-    TEST_ASSERT_EQ(
-        (retirement_ready.wait_for(std::chrono::milliseconds(20))),
-        (std::future_status::timeout)
-    );
-    TEST_ASSERT(exec.find_output(cleanup_source.response.daemon_session_id));
-    // Release has been accepted: replacing the caller's connection cannot
-    // revoke cleanup or publish success before actual deletion completes.
-    cleanup_lease->valid.store(false);
-    const auto retiring_touch = touch(cleanup_source.response.daemon_session_id, new_owner);
-    TEST_ASSERT(retiring_touch.has_error && retiring_touch.error.code == "unknown_session");
-    const auto unrelated_owner = std::make_shared<MuxBrokerOwner>("owner-c");
-    const auto still_full = start("true", unrelated_owner);
-    TEST_ASSERT(still_full.has_error && still_full.error.code == "exec_session_limit_exceeded");
-    replay_fault.restore();
-    TEST_ASSERT_EQ(
-        (retirement_ready.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
-        (std::future_status::ready)
-    );
-    TEST_ASSERT(retirement_ready.get());
-    TEST_ASSERT(!test_fs::exists(replay_path));
     TEST_ASSERT(!exec.find_output(cleanup_source.response.daemon_session_id));
+    const auto unrelated_owner = std::make_shared<MuxBrokerOwner>("owner-c");
     const auto missing_release = control_result([&](const ExecCallback& done) {
         exec.release_async(
             cleanup_source.response.daemon_session_id,
@@ -5126,6 +5111,7 @@ void test_exec_global_cap_reports_daemon_details() {
     });
     TEST_ASSERT(!missing_release.has_error);
     TEST_ASSERT(!start("true", unrelated_owner).has_error);
+    replay_fault.restore();
 
     loop.post([&loop, &exec]() {
         exec.cancel_all();

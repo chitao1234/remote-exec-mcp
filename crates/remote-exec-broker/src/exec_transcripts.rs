@@ -22,6 +22,10 @@ const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 10_000;
 const RELAY_MIN_BACKOFF: Duration = Duration::from_millis(100);
 const RELAY_MAX_BACKOFF: Duration = Duration::from_secs(5);
 
+pub(crate) fn cleanup_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + Duration::from_secs(10)
+}
+
 async fn wait_cleanup_retry(delay: &mut Duration) {
     tokio::time::sleep(*delay).await;
     *delay = (*delay * 2).min(RELAY_MAX_BACKOFF);
@@ -430,10 +434,10 @@ impl ExecView {
             .capture(&self.public_session_id, gap.to_offset);
         Ok(())
     }
-    async fn commit_completion(&self, completion: BrokerCompletion) -> anyhow::Result<()> {
+    async fn seal_completion(&self, completion: &BrokerCompletion) -> anyhow::Result<Option<u64>> {
         if let Some(existing) = self.sessions.completion(&self.public_session_id) {
-            anyhow::ensure!(existing == completion, "conflicting broker completion");
-            return Ok(());
+            anyhow::ensure!(&existing == completion, "conflicting broker completion");
+            return Ok(None);
         }
         let captured_through = self
             .sessions
@@ -457,7 +461,7 @@ impl ExecView {
                 .map(|result| Some(result.earliest_offset)),
         };
         let earliest = sealed.map_err(|error| {
-            let terminal = match &completion {
+            let terminal = match completion {
                 BrokerCompletion::Captured(terminal) => Some(terminal.clone()),
                 BrokerCompletion::SourceLost(lost) => lost.known_terminal.clone(),
             };
@@ -471,9 +475,16 @@ impl ExecView {
         if let Some(earliest) = earliest {
             self.observe_retention(earliest);
         }
-        self.sessions
-            .complete(&self.public_session_id, captured_through, completion)
-            .await
+        Ok(Some(captured_through))
+    }
+
+    async fn commit_completion(&self, completion: BrokerCompletion) -> anyhow::Result<()> {
+        if let Some(captured_through) = self.seal_completion(&completion).await? {
+            self.sessions
+                .complete(&self.public_session_id, captured_through, completion)
+                .await?;
+        }
+        Ok(())
     }
     pub(crate) async fn mark_lost(&self, reason: ExecLossReason) -> anyhow::Result<()> {
         if self.sessions.has_completion(&self.public_session_id) {
@@ -1355,47 +1366,32 @@ async fn wait_for_runtime(
 }
 
 async fn preserve_archive_failure(sessions: &SessionStore, id: &str, failure: &ArchiveFailure) {
-    let mut cleanup_delay = RELAY_MIN_BACKOFF;
     tracing::error!(session_id=id,error=%failure.error,"exec archive failed; retaining captured prefix and abandoning source capture");
-    loop {
-        if !sessions.is_running(id) {
-            return;
-        }
-        let Some(captured_through) = sessions.captured_through(id) else {
-            return;
-        };
-        let completion = BrokerCompletion::SourceLost(ExecSourceLost {
-            reason: ExecLossReason::ArchiveUnavailable,
-            error: Some(remote_exec_mux::domain_to_wire(&failure.error)),
-            known_terminal: failure.known_terminal.clone(),
-        });
-        // The failed archive cannot certify a seal. Persist that failure in the
-        // one broker record instead of retrying the same impossible seal.
-        match sessions.complete(id, captured_through, completion).await {
-            Ok(()) => return,
-            Err(error) => {
-                tracing::warn!(error = %format_args!("{error:#}"),"preserving unavailable exec archive result");
-                wait_cleanup_retry(&mut cleanup_delay).await;
-            }
-        }
-    }
+    sessions
+        .complete_cleanup(
+            id,
+            BrokerCompletion::SourceLost(ExecSourceLost {
+                reason: ExecLossReason::ArchiveUnavailable,
+                error: Some(remote_exec_mux::domain_to_wire(&failure.error)),
+                known_terminal: failure.known_terminal.clone(),
+            }),
+        )
+        .await;
 }
 
-async fn commit_owned_completion(
-    view: &ExecView,
-    completion: BrokerCompletion,
-) -> anyhow::Result<()> {
-    match view.commit_completion(completion).await {
-        Err(error) if error.is::<ArchiveFailure>() => {
-            preserve_archive_failure(
-                &view.sessions,
-                &view.public_session_id,
-                error.downcast_ref::<ArchiveFailure>().unwrap(),
-            )
-            .await;
-            Ok(())
+async fn commit_owned_completion(view: &ExecView, completion: BrokerCompletion) {
+    let id = &view.public_session_id;
+    match view.seal_completion(&completion).await {
+        Ok(Some(_)) => view.sessions.complete_cleanup(id, completion).await,
+        Ok(None) => {}
+        Err(error) => {
+            if let Some(failure) = error.downcast_ref::<ArchiveFailure>() {
+                preserve_archive_failure(&view.sessions, id, failure).await;
+            } else {
+                tracing::warn!(session_id = id, %error, "preserving exec cleanup result in memory");
+                view.sessions.complete_cleanup(id, completion).await;
+            }
         }
-        result => result,
     }
 }
 
@@ -1406,34 +1402,28 @@ async fn finish_failed_archive_recovery(failed: FailedArchiveRecovery) {
         backend,
         failure,
     } = failed;
+    let deadline = sessions
+        .cleanup_deadline(&record.session_id)
+        .unwrap_or_else(cleanup_deadline);
     preserve_archive_failure(&sessions, &record.session_id, &failure).await;
-    let Some(mode) = sessions.release_mode(&record.session_id) else {
-        return;
-    };
+    let mode = sessions
+        .release_mode(&record.session_id)
+        .unwrap_or_else(|| record.release_mode());
     if let Some(backend) = backend {
-        if !release_source(
+        release_source(
             &backend,
             &(record.daemon_id, record.daemon_instance_id),
             &record.daemon_session_id,
             mode,
+            deadline,
             &CancellationToken::new(),
         )
-        .await
-        {
-            return;
-        }
+        .await;
     } else {
         tracing::warn!(session_id=%record.session_id,"failed exec archive has no configured source endpoint; relinquishing broker recovery without a release receipt; daemon owner TTL remains responsible for source cleanup");
     }
-    if sessions
-        .removal_status(&record.session_id)
-        .is_some_and(|should_remove| should_remove)
-    {
-        let mut cleanup_delay = RELAY_MIN_BACKOFF;
-        while let Err(error) = sessions.remove(&record.session_id).await {
-            tracing::warn!(error = %format_args!("{error:#}"),"removing abandoned unavailable exec archive mapping");
-            wait_cleanup_retry(&mut cleanup_delay).await;
-        }
+    if sessions.removal_status(&record.session_id) == Some(true) {
+        sessions.remove_after_cleanup(&record.session_id).await;
     }
 }
 
@@ -1452,11 +1442,7 @@ async fn finish_removed_endpoint(view: &ExecView, daemon_id: &str, sessions: &Se
             ))),
             known_terminal: None,
         });
-        let mut cleanup_delay = RELAY_MIN_BACKOFF;
-        while let Err(error) = commit_owned_completion(view, completion.clone()).await {
-            tracing::warn!(error = %format_args!("{error:#}"),"preserving abandoned endpoint result");
-            wait_cleanup_retry(&mut cleanup_delay).await;
-        }
+        commit_owned_completion(view, completion).await;
     }
 }
 
@@ -1468,25 +1454,15 @@ async fn run_runtime(runtime: ExecRuntimeStart) {
     if !Box::pin(capture_and_release(runtime)).await {
         return;
     }
-    // A configured endpoint gets here only after an actual release receipt or
-    // verified instance loss. Removing its configuration explicitly relinquishes
-    // broker recovery instead; it does not prove that daemon resources are gone.
-    // In either case, preserve the archived result until caller delivery.
+    // Preserve the archived result until delivery, independently of the release outcome.
     let mut changes = sessions.subscribe();
-    let mut cleanup_delay = RELAY_MIN_BACKOFF;
     loop {
         let Some(should_remove) = sessions.removal_status(&view.public_session_id) else {
             return;
         };
         if should_remove {
-            match sessions.remove(&view.public_session_id).await {
-                Ok(()) => return,
-                Err(error) => {
-                    tracing::warn!(error = %format_args!("{error:#}"),"removing delivered exec mapping");
-                    wait_cleanup_retry(&mut cleanup_delay).await;
-                    continue;
-                }
-            }
+            sessions.remove_after_cleanup(&view.public_session_id).await;
+            return;
         }
         tokio::select! {_=view.cancel.cancelled()=>return,result=changes.changed()=>if result.is_err(){return;}}
     }
@@ -1502,7 +1478,7 @@ async fn capture_and_release(runtime: ExecRuntimeStart) -> bool {
         startup_cancel,
         sessions,
     } = runtime;
-    if backend.is_none() {
+    if backend.is_none() && sessions.is_running(&view.public_session_id) {
         Box::pin(finish_removed_endpoint(
             &view,
             &daemon_identity.0,
@@ -1531,73 +1507,83 @@ async fn capture_and_release(runtime: ExecRuntimeStart) -> bool {
                     return;
                 }
             };
+            let deadline = sessions.cleanup_deadline(&view.public_session_id);
             if cause == ExecCloseCause::Abandoned {
-                abandon_capture.cancel();
                 return;
             }
-            let mut cleanup_delay = RELAY_MIN_BACKOFF;
-            loop {
-                let result = bound_exec_link(backend, &daemon_identity);
-                if let Ok(link) = result {
-                    if link
-                        .exec_stop(
-                            &ExecStop {
-                                daemon_session_id: daemon_session_id.clone(),
-                                cause,
-                            },
-                            exec_request_timeout(backend),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        return;
-                    }
+            let request = ExecStop {
+                daemon_session_id: daemon_session_id.clone(),
+                cause,
+            };
+            let result = cleanup_rpc(
+                backend,
+                &daemon_identity,
+                deadline.unwrap_or_else(cleanup_deadline),
+                &view.cancel,
+                |link, timeout| {
+                    let request = &request;
+                    async move { link.exec_stop(request, timeout).await }
+                },
+            )
+            .await;
+            if let Err(error) = &result {
+                tracing::warn!(daemon_session_id, %error, "exec stop unconfirmed");
+            }
+            if let Some(deadline) = deadline {
+                if result.is_ok() {
+                    tokio::time::sleep_until(deadline).await;
                 }
-                wait_cleanup_retry(&mut cleanup_delay).await;
+            } else {
+                // An operator stop leaves the active capture available.
+                std::future::pending::<()>().await;
             }
         };
         let abandoned = async {
-            if let Some(cancel) = startup_cancel {
+            if let Some(cancel) = &startup_cancel {
                 cancel.cancelled().await;
-                let mut cleanup_delay = RELAY_MIN_BACKOFF;
-                while let Err(error) = sessions
-                    .set_intent(&view.public_session_id, ExecCloseCause::Abandoned)
-                    .await
-                {
-                    tracing::warn!(error = %format_args!("{error:#}"), "preserving abandoned exec intent");
-                    wait_cleanup_retry(&mut cleanup_delay).await;
-                }
-                abandon_capture.cancel();
+                sessions.abandon_start(&view.public_session_id).await;
             } else {
                 std::future::pending::<()>().await;
             }
         };
         if sessions.is_running(&view.public_session_id) {
-            tokio::pin!(stop);
-            tokio::select! {
-                _ = &mut capture => {},
-                _ = &mut stop => capture.await,
-                _ = abandoned => {
-                    // Drain only already accepted archive writes. Waiting for
-                    // source EOF here could strand an escaped descendant;
-                    // the independent Abandon release owns physical cleanup.
-                    abandon_capture.cancel();
-                    capture.await;
-                },
+            let abandon = tokio::select! {
+                _ = &mut capture => false,
+                _ = stop => true,
+                _ = abandoned => true,
                 _ = view.cancel.cancelled() => return false,
+            };
+            if abandon {
+                // Give already accepted archive writes the remaining cleanup budget.
+                abandon_capture.cancel();
+                let deadline = sessions
+                    .cleanup_deadline(&view.public_session_id)
+                    .unwrap_or_else(cleanup_deadline);
+                let _ = tokio::time::timeout_at(deadline, &mut capture).await;
             }
         }
+        if startup_cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            sessions.abandon_start(&view.public_session_id).await;
+        }
+        let deadline = sessions
+            .cleanup_deadline(&view.public_session_id)
+            .unwrap_or_else(cleanup_deadline);
         let Some(mode) = sessions.release_mode(&view.public_session_id) else {
             return false;
         };
-        return release_source(
+        release_source(
             backend,
             &daemon_identity,
             &daemon_session_id,
             mode,
+            deadline,
             &view.cancel,
         )
         .await;
+        return !view.cancel.is_cancelled();
     }
     true
 }
@@ -1648,55 +1634,73 @@ async fn release_source(
     identity: &(String, String),
     id: &str,
     mode: ExecReleaseMode,
+    deadline: tokio::time::Instant,
     cancel: &CancellationToken,
-) -> bool {
-    let mut backoff = RELAY_MIN_BACKOFF;
-    let mut connections = backend
-        .remote_client()
-        .map(|client| client.subscribe_connection());
-    loop {
-        if cancel.is_cancelled() {
-            return false;
-        }
-        let previous = connections
-            .as_mut()
-            .and_then(|changes| changes.borrow_and_update().link.clone());
-        let result = match bound_exec_link(backend, identity) {
-            Ok(link) => {
-                link.exec_release(
-                    &ExecRelease {
-                        daemon_session_id: id.to_owned(),
-                        mode: mode.clone(),
-                    },
-                    exec_request_timeout(backend),
-                )
-                .await
-            }
-            Err(error) => {
-                // Only a verified new instance of the same principal proves old resources
-                // gone. An RPC/auth UnknownSession never substitutes for ExecReleased.
-                if backend
-                    .daemon_link()
-                    .map(|link| link.cached_info())
-                    .is_some_and(|info| {
-                        info.daemon_id == identity.0 && info.daemon_instance_id != identity.1
-                    })
-                {
-                    return true;
+) {
+    let request = ExecRelease {
+        daemon_session_id: id.to_owned(),
+        mode,
+    };
+    let result = cleanup_rpc(backend, identity, deadline, cancel, |link, timeout| {
+        let request = &request;
+        async move { link.exec_release(request, timeout).await }
+    })
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(daemon_session_id = id, %error, "exec source release unconfirmed");
+    }
+}
+
+async fn cleanup_rpc<T, F>(
+    backend: &TargetBackend,
+    identity: &(String, String),
+    deadline: tokio::time::Instant,
+    cancel: &CancellationToken,
+    rpc: impl Fn(Arc<crate::daemon_link::DaemonLink>, Duration) -> F,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = Result<T, DaemonClientError>>,
+{
+    let retry = async {
+        let mut backoff = RELAY_MIN_BACKOFF;
+        let mut connections = backend
+            .remote_client()
+            .map(|client| client.subscribe_connection());
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            anyhow::ensure!(!remaining.is_zero(), "exec cleanup deadline elapsed");
+            let previous = connections
+                .as_mut()
+                .and_then(|changes| changes.borrow_and_update().link.clone());
+            let result = match bound_exec_link(backend, identity) {
+                Ok(link) => rpc(link, remaining.min(exec_request_timeout(backend))).await,
+                // bound_exec_link only creates this error for a verified new
+                // instance of the same principal. RPC errors go through result below.
+                Err(error) if error.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
+                    return Ok(());
                 }
-                Err(error)
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(_) => return Ok(()),
+                Err(DaemonClientError::Rpc { error }) if !error.retryable => {
+                    return Err(error.into());
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "exec cleanup RPC will retry within its deadline")
+                }
             }
-        };
-        if result.is_ok() {
-            return true;
+            tokio::select! {
+                _ = exec_connection_changed(&mut connections, &previous) => {},
+                _ = tokio::time::sleep(backoff) => {},
+            }
+            backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
         }
-        tracing::debug!(daemon_session_id=id,error=%result.unwrap_err(),"exec release remains owned; retrying");
-        tokio::select! {
-            _ = cancel.cancelled() => return false,
-            _ = exec_connection_changed(&mut connections, &previous) => {},
-            _ = tokio::time::sleep(backoff) => {},
-        }
-        backoff = (backoff * 2).min(RELAY_MAX_BACKOFF);
+    };
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => anyhow::bail!("exec cleanup owner ended"),
+        result = tokio::time::timeout_at(deadline, retry) => result.context("exec cleanup deadline elapsed")?,
     }
 }
 
@@ -1823,11 +1827,7 @@ async fn finish_abandoned_capture(view: &ExecView) {
         ))),
         known_terminal: None,
     });
-    let mut cleanup_delay = RELAY_MIN_BACKOFF;
-    while let Err(error) = commit_owned_completion(view, completion.clone()).await {
-        tracing::warn!(error = %format_args!("{error:#}"), "preserving abandoned exec result");
-        wait_cleanup_retry(&mut cleanup_delay).await;
-    }
+    commit_owned_completion(view, completion).await;
 }
 
 async fn relay_stream(
@@ -2578,6 +2578,65 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(result, Err(DaemonClientError::RequestTimeout(_))));
+        backend.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_rpc_spends_one_deadline_on_stop_and_release() {
+        use remote_exec_proto::generated::contract::MessageKind;
+        use remote_exec_proto::generated::messages::message as msg;
+
+        let (link, _peer, mut inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
+        let info = link.cached_info();
+        let identity = (info.daemon_id.clone(), info.daemon_instance_id.clone());
+        let backend = crate::transcript_sink::tests::test_backend(link, 5000);
+        let cancel = CancellationToken::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        let request = ExecStop {
+            daemon_session_id: "source".into(),
+            cause: ExecCloseCause::CapacityEvicted,
+        };
+        let rpc = async {
+            cleanup_rpc(&backend, &identity, deadline, &cancel, |link, timeout| {
+                let request = &request;
+                async move { link.exec_stop(request, timeout).await }
+            })
+            .await
+            .unwrap();
+            release_source(
+                &backend,
+                &identity,
+                "source",
+                ExecReleaseMode::Abandon(ExecCloseCause::CapacityEvicted),
+                deadline,
+                &cancel,
+            )
+            .await;
+        };
+        let peer = async {
+            let mut stop = inbound.recv().await.unwrap();
+            assert_eq!(
+                remote_exec_mux::read_frame(&mut stop).await.unwrap().0,
+                MessageKind::ExecStop
+            );
+            remote_exec_mux::write_message::<msg::ExecStopped>(
+                &mut stop,
+                &remote_exec_proto::wire_contract::ExecStopped {},
+            )
+            .await
+            .unwrap();
+            let mut release = inbound.recv().await.unwrap();
+            assert_eq!(
+                remote_exec_mux::read_frame(&mut release).await.unwrap().0,
+                MessageKind::ExecRelease
+            );
+            release.abort_handle().closed().await;
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(rpc, peer);
+        })
+        .await
+        .unwrap();
         backend.shutdown().await;
     }
 

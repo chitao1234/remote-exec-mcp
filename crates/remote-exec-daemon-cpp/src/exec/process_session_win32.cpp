@@ -585,6 +585,27 @@ bool needs_pipe_eof_fallback() {
     return (GetVersion() & 0x80000000UL) != 0U;
 }
 
+UniqueHandle create_exit_cancel_event() {
+    UniqueHandle event(CreateEvent(nullptr, TRUE, FALSE, nullptr));
+    if (!event.valid())
+        throw std::runtime_error(last_error_message("CreateEvent(exec exit)"));
+    return event;
+}
+
+void wait_for_process_exit(HANDLE process, HANDLE cancel, int* exit_code, int* signal) {
+    *signal = 0;
+    const HANDLE handles[] = {process, cancel};
+    const DWORD status = WaitForMultipleObjects(2U, handles, FALSE, INFINITE);
+    if (status == WAIT_OBJECT_0 + 1U)
+        return;
+    if (status != WAIT_OBJECT_0)
+        throw std::runtime_error(last_error_message("WaitForMultipleObjects(exec exit)"));
+    DWORD raw_exit_code = 0;
+    if (GetExitCodeProcess(process, &raw_exit_code) == 0)
+        throw std::runtime_error(last_error_message("GetExitCodeProcess(exec exit)"));
+    *exit_code = static_cast<int>(raw_exit_code);
+}
+
 class Win32ProcessSession : public ProcessSession {
 public:
     Win32ProcessSession(
@@ -683,17 +704,10 @@ public:
     }
 
     void wait_for_exit(int* exit_code, int* signal) override {
-        *signal = 0;
-        if (!process_handle_.valid()
-            || WaitForSingleObject(process_handle_.get(), INFINITE) != WAIT_OBJECT_0) {
-            throw std::runtime_error(last_error_message("WaitForSingleObject(exec exit)"));
-        }
-        DWORD raw_exit_code = 0;
-        if (GetExitCodeProcess(process_handle_.get(), &raw_exit_code) == 0) {
-            throw std::runtime_error(last_error_message("GetExitCodeProcess(exec exit)"));
-        }
-        *exit_code = static_cast<int>(raw_exit_code);
+        wait_for_process_exit(process_handle_.get(), exit_cancel_.get(), exit_code, signal);
     }
+
+    void cancel_exit_wait() override { SetEvent(exit_cancel_.get()); }
 
     void terminate() override {
         std::lock_guard<std::mutex> lock(stop_mutex_);
@@ -732,6 +746,7 @@ private:
     CanonicalTextFilter canonical_filter_;
     std::mutex stop_mutex_;
     UniqueHandle process_handle_;
+    UniqueHandle exit_cancel_ = create_exit_cancel_event();
     DWORD process_id_;
     UniqueHandle stdin_write_;
     UniqueHandle stdout_read_;
@@ -1097,17 +1112,10 @@ public:
     }
 
     void wait_for_exit(int* exit_code, int* signal) override {
-        *signal = 0;
-        if (!process_handle_.valid()
-            || WaitForSingleObject(process_handle_.get(), INFINITE) != WAIT_OBJECT_0) {
-            throw std::runtime_error(last_error_message("WaitForSingleObject(exec exit)"));
-        }
-        DWORD raw_exit_code = 0;
-        if (GetExitCodeProcess(process_handle_.get(), &raw_exit_code) == 0) {
-            throw std::runtime_error(last_error_message("GetExitCodeProcess(exec exit)"));
-        }
-        *exit_code = static_cast<int>(raw_exit_code);
+        wait_for_process_exit(process_handle_.get(), exit_cancel_.get(), exit_code, signal);
     }
+
+    void cancel_exit_wait() override { SetEvent(exit_cancel_.get()); }
 
     void terminate() override {
         std::lock_guard<std::mutex> lock(stop_mutex_);
@@ -1168,6 +1176,7 @@ private:
     UniqueWinpty winpty_;
     UniqueHandle agent_handle_;
     UniqueHandle process_handle_;
+    UniqueHandle exit_cancel_ = create_exit_cancel_event();
     DWORD process_id_;
     UniqueHandle stdin_write_;
     UniqueHandle stdout_read_;

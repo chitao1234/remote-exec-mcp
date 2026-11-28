@@ -93,8 +93,9 @@ ExecReplayLog::ExecReplayLog(std::uint64_t memory_window_bytes)
 }
 
 ExecReplayLog::~ExecReplayLog() {
-    // Failed setup and a dropped shutdown handoff have no registry entry to
-    // retire. Normal retirement still retries deletion before releasing quota.
+    // Failed setup and a dropped shutdown handoff have no retirement owner.
+    if (removal_attempted_)
+        return;
     try {
         std::string failure;
         if (!remove_file(&failure))
@@ -562,6 +563,7 @@ void ExecReplayLog::read_at(std::uint64_t offset, char* bytes, std::size_t size)
 }
 
 bool ExecReplayLog::remove_file(std::string* failure) {
+    removal_attempted_ = true;
     if (memory_mode_) {
         memory_.clear();
         earliest_offset_ = total_bytes_.load();
@@ -576,9 +578,6 @@ bool ExecReplayLog::remove_file(std::string* failure) {
         message = replay_io_failure("fclose", output_path_, error);
         removed = false;
     }
-    // A previous attempt can already have removed a subset of these paths.
-    // Missing is success; ordinary permission/type/nonempty failures retain
-    // the service's cleanup ownership for a later bounded retry.
     if (!path_utils::remove_path(output_path_) && errno != ENOENT) {
         const int error = errno;
         if (!message.empty())

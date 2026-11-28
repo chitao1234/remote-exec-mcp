@@ -108,6 +108,7 @@ private:
     struct IoWork;
     void dispatch_io(const std::shared_ptr<IoWork>& work);
     bool remove_file(std::string* failure = nullptr);
+    bool removal_attempted_ = false;
 
     mutable std::mutex mutex_;
     std::map<std::uint64_t, std::function<void()>> subscribers_;

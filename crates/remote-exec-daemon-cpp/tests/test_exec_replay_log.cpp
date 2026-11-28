@@ -524,6 +524,39 @@ void test_replay_root_cleans_other_instances() {
     TEST_ASSERT_EQ((separate->read(0U, 100U).bytes), ("other daemon"));
 }
 
+#if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
+void test_unreadable_stale_run_does_not_block_a_new_run() {
+    const auto root = make_root("cpp-replay-stale");
+    ExecReplayConfig config;
+    config.dir = root.string();
+    const std::string daemon_id = "daemon";
+    std::string old_run;
+    {
+        ExecReplayRoot replay(config, daemon_id);
+        const auto capture = replay.open();
+        old_run = path_utils::parent_directory(capture->path());
+    }
+    const auto orphan = test_fs::path(old_run) / "orphan";
+    test_fs::write_file_bytes(orphan, "left by interrupted process");
+    TEST_ASSERT(path_utils::set_path_mode(old_run, 0000U));
+    ExecReplayRoot restarted(config, daemon_id);
+    std::shared_ptr<ExecReplayLog> capture;
+    std::exception_ptr failure;
+    try {
+        capture = restarted.open();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    if (test_fs::exists(test_fs::path(old_run))) {
+        TEST_ASSERT(path_utils::set_path_mode(old_run, 0700U));
+        TEST_ASSERT(test_fs::exists(orphan));
+    }
+    TEST_ASSERT(!failure);
+    TEST_ASSERT(capture->append("fresh"));
+    test_fs::remove_all(root);
+}
+#endif
+
 void test_new_replay_never_truncates_an_existing_capture() {
     const auto root = make_root("cpp-replay-exclusive");
     const auto path = (root / "00000000.bin").string();
@@ -1327,6 +1360,9 @@ int main() {
     test_retention_floor_does_not_block_overflow();
     test_discard_removes_only_its_capture_file();
     test_replay_root_cleans_other_instances();
+#if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX)
+    TEST_RUN(test_unreadable_stale_run_does_not_block_a_new_run());
+#endif
     test_new_replay_never_truncates_an_existing_capture();
     test_replay_final_owner_removes_unregistered_capture();
     return 0;

@@ -317,7 +317,7 @@ async fn permanent_archive_failure_abandons_capture_and_next_exec_recovers_witho
     ] {
         let fixture = fixture(500).await;
         fixture.reject_transcript(Some(rejected));
-        fixture.block_exec_release_after_unknown();
+        fixture.block_exec_release_after_retryable_error();
         let started = fixture
             .call_tool(
                 "exec_command",
@@ -417,12 +417,12 @@ async fn permanent_archive_failure_abandons_capture_and_next_exec_recovers_witho
 }
 
 #[tokio::test]
-async fn zero_output_terminal_delivery_waits_for_actual_release_despite_unknown_index() {
+async fn zero_output_terminal_delivery_waits_for_release_after_a_retryable_error() {
     use super::support::test_helpers::{ReadinessWaitOutcome, poll_until_ready};
     use std::time::Duration;
     let fixture = super::support::spawners::spawn_broker_with_stub_daemon().await;
     fixture.set_exec_zero_output().await;
-    fixture.block_exec_release_after_unknown();
+    fixture.block_exec_release_after_retryable_error();
     let result = tokio::time::timeout(
         Duration::from_secs(2),
         fixture.call_tool(
@@ -446,7 +446,7 @@ async fn zero_output_terminal_delivery_waits_for_actual_release_despite_unknown_
     assert_eq!(
         retried,
         ReadinessWaitOutcome::Ready,
-        "UnknownSession from an index must not count as the resource receipt"
+        "a retryable error must leave the release pending"
     );
     assert!(
         fixture.exec_session_active(),

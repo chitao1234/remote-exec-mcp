@@ -30,6 +30,7 @@ class EncodedMessage;
 }
 
 class BlockingPool;
+struct ExecRpcOutcome;
 class EventLoop;
 class ExecService;
 class MuxForwardManager;
@@ -116,6 +117,7 @@ private:
         std::shared_ptr<ExecRequestInterest> interest;
         std::shared_ptr<FileWriteState> file_write;
         std::shared_ptr<ExecInputState> exec_input;
+        std::shared_ptr<std::function<void(const ExecRpcOutcome&)>> exec_release;
         std::string registering_forward;
         remote_exec::wire::ForwardRole registering_role;
         std::uint64_t opened_at_ms;

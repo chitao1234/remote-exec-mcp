@@ -211,16 +211,15 @@ async fn a_replacement_connection_keeps_sessions_past_the_old_disconnect_deadlin
 
 #[cfg(unix)]
 #[tokio::test]
-async fn an_expired_owner_cannot_turn_a_still_physical_source_into_released() {
-    use remote_exec_proto::wire_contract::{ExecCloseCause, ExecRelease, ExecReleaseMode};
+async fn owner_expiry_returns_capacity_when_replay_removal_fails() {
     let fixture = support::spawn::spawn_daemon_with_extra_config(
         support::test_helpers::DEFAULT_TEST_TARGET,
-        "broker_disconnect_ttl_seconds = 1\n",
+        "max_open_sessions = 1\nbroker_disconnect_ttl_seconds = 1\n",
     )
     .await;
     let first = support::mux_client::connect(fixture.addr, "retained-owner").await;
     let mut output = create(&first, "printf retained").await;
-    let response: ExecControlResponse =
+    let _: ExecControlResponse =
         read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut output)
             .await
             .unwrap();
@@ -229,53 +228,31 @@ async fn an_expired_owner_cannot_turn_a_still_physical_source_into_released() {
     let path = remote_exec_test_support::replay::only_file(
         &fixture.workdir.parent().unwrap().join("exec-replay"),
     );
-    let fault = support::FileCleanupFault::new(&path);
+    let _fault = support::FileCleanupFault::new(&path);
     first.client.close();
     drop(output);
-    // This is the configured owner-expiry deadline, not a cleanup grace.
-    tokio::time::sleep(Duration::from_millis(1300)).await;
-    let replacement = support::mux_client::connect(fixture.addr, "retained-owner").await;
-    let release = ExecRelease {
-        daemon_session_id: response.daemon_session_id.clone(),
-        mode: ExecReleaseMode::Abandon(ExecCloseCause::Abandoned),
-    };
-    let mut denied = replacement
-        .write_request::<remote_exec_proto::generated::messages::message::ExecRelease>(&release)
-        .await;
-    let error = tokio::time::timeout(
-        Duration::from_secs(2),
-        read_reply::<remote_exec_proto::generated::messages::message::ExecReleased>(&mut denied),
-    )
-    .await
-    .unwrap()
-    .unwrap_err();
-    assert!(error.to_string().contains("unauthorized"), "{error}");
-    assert!(
-        path.exists(),
-        "auth ledger disappearance cannot confirm physical resource release"
-    );
-    fault.restore();
-    tokio::time::timeout(Duration::from_secs(3), async {
+
+    let other = fixture.connect_mux_as("next-owner").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(4), async {
         loop {
-            let mut probe = replacement
-                .write_request::<remote_exec_proto::generated::messages::message::ExecRelease>(
-                    &release,
-                )
-                .await;
-            match read_reply::<remote_exec_proto::generated::messages::message::ExecReleased>(
-                &mut probe,
-            )
-            .await
-            {
-                Ok(_) => {
-                    assert!(!path.exists());
-                    break;
-                }
-                Err(error) => assert!(error.to_string().contains("unauthorized"), "{error}"),
+            let mut attempt = create(&other, "printf reclaimed").await;
+            let (kind, body) = read_frame(&mut attempt).await.unwrap();
+            if kind == MessageKind::ExecOpened {
+                support::exec::accept_start(&mut attempt).await;
+                assert_eq!(
+                    support::exec::collect_to_exit(&mut attempt).await.0,
+                    "reclaimed"
+                );
+                break;
             }
-            tokio::task::yield_now().await;
+            assert_eq!(kind, MessageKind::Error);
+            let error: remote_exec_proto::wire_contract::Error =
+                remote_exec_test_support::wire::decode(&body, attempt.protocol_minor()).unwrap();
+            assert_eq!(error.code, "exec_session_limit_exceeded");
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("the original cleanup owner must finish after the fault is removed");
+    .expect("expiry must release the slot while the orphan still exists");
+    assert!(path.join("blocker").exists());
 }

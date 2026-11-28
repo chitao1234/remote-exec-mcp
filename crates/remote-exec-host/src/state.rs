@@ -213,8 +213,6 @@ impl HostRuntimeState {
                 let _ = publish.send(Ok(Some(receipt.clone())));
                 if let Some(work) = work {
                     sessions.complete_retirement(work).await;
-                } else {
-                    receipt.wait().await;
                 }
                 Ok(())
             })
@@ -282,7 +280,7 @@ impl HostRuntimeState {
             })?? {
                 SessionAdmission::Reserved(reservation) => return Ok(reservation),
                 SessionAdmission::Retiring(receipt, _) => {
-                    tokio::time::timeout(std::time::Duration::from_secs(10), receipt.wait())
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), receipt.wait())
                         .await
                         .map_err(|_| crate::HostRpcError::new(
                             remote_exec_proto::rpc::RpcErrorCode::RequestTimeout,
@@ -301,21 +299,15 @@ impl HostRuntimeState {
     /// No offline ACK is required: this owner has abandoned replay rights.
     pub async fn evict_exec_session(&self, session_id: &str) -> anyhow::Result<bool> {
         if let Some(receipt) = self.begin_exec_release(session_id, None).await? {
-            receipt.wait().await;
+            receipt.wait().await?;
         }
         Ok(true)
     }
 
     /// Discard an unaccepted start after its physical process/capture has ended.
     pub async fn abandon_exec_session(&self, session_id: &str) {
-        loop {
-            match self.evict_exec_session(session_id).await {
-                Ok(_) => return,
-                Err(error) => {
-                    tracing::error!(%error, session_id, "failed to retire abandoned source session; retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                }
-            }
+        if let Err(error) = self.evict_exec_session(session_id).await {
+            tracing::debug!(%error, session_id, "abandoned source retirement ended with an error");
         }
     }
 

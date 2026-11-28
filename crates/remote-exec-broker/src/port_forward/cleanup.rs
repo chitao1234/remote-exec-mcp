@@ -31,11 +31,23 @@ pub(crate) struct CleanupWork {
     pub(crate) forward_id: ForwardId,
     // The public record and its target cleanup entries share one admission permit.
     pub(crate) record: Arc<ForwardRecordPermit>,
+    pub(crate) deadline: tokio::time::Instant,
 }
 
 impl CleanupWork {
     fn identity(&self) -> Identity {
         (self.daemon_id.clone(), self.daemon_instance_id.clone())
+    }
+
+    fn unconfirmed(&self, message: impl Into<String>) -> DomainError {
+        DomainError::new(RpcErrorCode::ForwardCleanupUnconfirmed, message)
+            .with_instance_id(&self.daemon_instance_id)
+            .with_extension(
+                "daemon_id",
+                remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                    self.daemon_id.clone(),
+                ),
+            )
     }
 
     fn key(&self) -> Key {
@@ -75,19 +87,55 @@ impl Queue {
         }
     }
 
-    fn complete(&self, work: CleanupWork) {
+    fn complete(&self, work: CleanupWork, result: Result<(), DomainError>) {
+        let key = work.key();
+        drop(work.record);
         if let Some(pending) = self
             .pending
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_mut()
         {
-            if let Some(completion) = pending.completions.remove(&work.key()) {
-                completion.send_replace(Some(Ok(())));
+            if let Some(completion) = pending.completions.remove(&key) {
+                completion.send_replace(Some(result));
             }
         }
-        // The permit remains alive until both the public record and all target work end.
-        drop(work.record);
+    }
+
+    fn expire_waiting(&self) -> Option<tokio::time::Instant> {
+        let mut state = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let Pending {
+            waiting,
+            completions,
+        } = state.as_mut()?;
+        let now = tokio::time::Instant::now();
+        let mut next = None;
+        waiting.retain(|_, queue| {
+            let mut expired = Vec::new();
+            queue.retain(|work| {
+                if work.deadline <= now {
+                    expired.push((
+                        work.key(),
+                        work.unconfirmed("forward close deadline elapsed"),
+                    ));
+                    false
+                } else {
+                    next = Some(
+                        next.map_or(work.deadline, |deadline: tokio::time::Instant| {
+                            deadline.min(work.deadline)
+                        }),
+                    );
+                    true
+                }
+            });
+            for (key, error) in expired {
+                if let Some(completion) = completions.remove(&key) {
+                    completion.send_replace(Some(Err(error)));
+                }
+            }
+            !queue.is_empty()
+        });
+        next
     }
 
     fn retry(&self, work: CleanupWork) {
@@ -230,15 +278,14 @@ impl ForwardCleanupWorker {
             if retry_at.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                 retry_at = None;
             }
-            {
-                let (identity, link) = self.source.snapshot();
-                if let Some(identity) = identity {
-                    self.confirm_previous_instances(&identity);
-                    if retry_at.is_none() {
-                        if let Some(link) = link {
-                            self.start_attempts(&identity, &link, &mut attempts);
-                        }
-                    }
+            let (identity, link) = self.source.snapshot();
+            if let Some(identity) = &identity {
+                self.confirm_previous_instances(identity);
+            }
+            let expires_at = self.queue.expire_waiting();
+            if retry_at.is_none() {
+                if let (Some(identity), Some(link)) = (identity, link) {
+                    self.start_attempts(&identity, &link, &mut attempts);
                 }
             }
             // Never retain a disconnected or replaced connection while waiting.
@@ -249,23 +296,38 @@ impl ForwardCleanupWorker {
                 result = attempts.next(), if !attempts.is_empty() => {
                     if let Some((work, result)) = result {
                         match result {
-                            Ok(()) => self.queue.complete(work),
+                            Ok(()) => self.queue.complete(work, Ok(())),
                             Err(error) => {
+                                let (current, _) = self.source.snapshot();
+                                if current.is_some_and(|(daemon, instance)| daemon == work.daemon_id
+                                    && instance != work.daemon_instance_id)
+                                {
+                                    self.queue.complete(work, Ok(()));
+                                    continue;
+                                }
                                 tracing::debug!(
                                     daemon_id = work.daemon_id,
                                     instance_id = work.daemon_instance_id,
                                     forward_id = work.forward_id.as_str(),
                                     %error,
-                                    "remote forward release will retry"
+                                    "remote forward release attempt failed"
                                 );
-                                self.queue.retry(work);
-                                retry_at = Some(tokio::time::Instant::now() + RETRY_DELAY);
+                                let retryable = matches!(&error,
+                                    DaemonClientError::RequestTimeout(_) | DaemonClientError::Transport(_) | DaemonClientError::Decode(_))
+                                    || matches!(&error, DaemonClientError::Rpc { error } if error.retryable);
+                                if retryable && tokio::time::Instant::now() < work.deadline {
+                                    self.queue.retry(work);
+                                    retry_at = Some(tokio::time::Instant::now() + RETRY_DELAY);
+                                } else {
+                                    let result = work.unconfirmed(format!("remote forward removal unconfirmed: {error}"));
+                                    self.queue.complete(work, Err(result));
+                                }
                             }
                         }
                     }
                 },
                 _ = async {
-                    match retry_at {
+                    match retry_at.into_iter().chain(expires_at).min() {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
@@ -295,7 +357,7 @@ impl ForwardCleanupWorker {
         };
         for waiting in retired {
             for work in waiting {
-                self.queue.complete(work);
+                self.queue.complete(work, Ok(()));
             }
         }
     }
@@ -319,7 +381,12 @@ impl ForwardCleanupWorker {
             };
             let link = link.clone();
             attempts.push(Box::pin(async move {
-                let result = link.remove_forward_cleanup(work.forward_id.as_str()).await;
+                let result = tokio::time::timeout_at(
+                    work.deadline,
+                    link.remove_forward_cleanup(work.forward_id.as_str()),
+                )
+                .await
+                .unwrap_or_else(|error| Err(DaemonClientError::RequestTimeout(error.into())));
                 (work, result)
             }));
         }
@@ -362,6 +429,7 @@ mod tests {
             daemon_instance_id: format!("inst_{}", "01".repeat(16)),
             forward_id: ForwardId::new(id),
             record,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
         }
     }
 
@@ -443,6 +511,29 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn disconnected_cleanup_expires_and_returns_the_permit() {
+        let cancel = CancellationToken::new();
+        let (handle, worker) =
+            ForwardCleanupHandle::remote(DaemonLinkSlot::default(), cancel.clone());
+        let record = ForwardRecordPermit::test_permit();
+        let retained = Arc::downgrade(&record);
+        let mut request = work("offline", record.clone());
+        request.deadline = tokio::time::Instant::now() + Duration::from_millis(25);
+        let mut first = handle.submit(request);
+        let mut duplicate = handle.submit(work("offline", record));
+        let task = tokio::spawn(worker.run());
+        let error = completion(&mut first).await.unwrap_err();
+        assert_eq!(
+            error.code.as_str(),
+            RpcErrorCode::ForwardCleanupUnconfirmed.wire_value()
+        );
+        assert_eq!(error, completion(&mut duplicate).await.unwrap_err());
+        assert!(retained.upgrade().is_none());
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]

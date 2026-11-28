@@ -123,6 +123,9 @@ struct Inner {
     stop_job: Mutex<Option<StopJob>>,
     pump: Mutex<Option<tokio::task::JoinHandle<()>>>,
     workers: Mutex<Vec<CaptureWorker>>,
+    exit_worker: Mutex<Option<CaptureWorker>>,
+    stop_failed: CancellationToken,
+    cleanup_started: AtomicBool,
 }
 
 // Installed before any pump task can join workers or publish a source result.
@@ -238,13 +241,13 @@ impl SessionOutput {
         let replay_path = replay.path().map(Path::to_path_buf);
         let (state, _) = watch::channel(initial);
         let (exit, _) = watch::channel(None);
-        let (mut workers, reader_control) = match source {
+        let (workers, reader_control) = match source {
             Some(source) => (vec![source.worker], Some(source.control)),
             None => (Vec::new(), None),
         };
-        if let Some(process) = &process {
-            workers.push(process.observe(exit.clone()));
-        }
+        let exit_worker = process
+            .as_ref()
+            .map(|process| process.observe(exit.clone()));
         Self {
             inner: Arc::new(Inner {
                 state,
@@ -263,6 +266,9 @@ impl SessionOutput {
                 stop_job: Mutex::new(None),
                 pump: Mutex::new(None),
                 workers: Mutex::new(workers),
+                exit_worker: Mutex::new(exit_worker),
+                stop_failed: CancellationToken::new(),
+                cleanup_started: AtomicBool::new(false),
             }),
         }
     }
@@ -326,11 +332,11 @@ impl SessionOutput {
                 break outcome;
             }
             if current.outcome.changed().await.is_err() {
-                let cause = match current.worker.as_mut() {
-                    Some(worker) => worker.join().await.err(),
+                let cause = match current.worker.take() {
+                    Some(mut worker) => worker.join().await.err(),
                     None => None,
                 };
-                job.take();
+                self.inner.stop_failed.cancel();
                 return Err(cause.unwrap_or_else(|| {
                     anyhow::anyhow!("session stop worker ended without a result")
                 }));
@@ -345,7 +351,7 @@ impl SessionOutput {
         match outcome {
             Ok(()) => Ok(()),
             Err(error) => {
-                job.take();
+                self.inner.stop_failed.cancel();
                 Err(anyhow::anyhow!(error))
             }
         }
@@ -371,6 +377,10 @@ impl SessionOutput {
             .try_lock()
             .expect("unpublished capture workers")
             .push(worker);
+    }
+
+    pub(super) fn cleanup_started(&self) -> bool {
+        self.inner.cleanup_started.load(Ordering::Acquire)
     }
 
     pub fn cancel_capture(&self) {
@@ -446,6 +456,28 @@ impl SessionOutput {
             }
         }
         workers.clear();
+        drop(workers);
+        let mut exit_worker = self.inner.exit_worker.lock().await;
+        if let Some(worker) = exit_worker.as_mut() {
+            let joined = tokio::select! {
+                biased;
+                _ = self.inner.stop_failed.cancelled() => None,
+                result = worker.join() => Some(result),
+            };
+            match joined {
+                Some(Err(error)) if failure.is_none() => failure = Some(error),
+                // The Unix observer still owns waitpid for a surviving child.
+                // Windows can unregister its process wait and close the handle.
+                #[cfg(windows)]
+                None => {
+                    let CaptureWorker::Task(task) = worker;
+                    task.abort();
+                    let _ = task.await;
+                }
+                _ => {}
+            }
+        }
+        exit_worker.take();
         failure.map_or(Ok(()), Err)
     }
 
@@ -674,19 +706,9 @@ impl SessionOutput {
 
     /// Stop capturing and remove the session's replay directory.
     ///
-    /// The caller owns cleanup until all consumers detach and deletion succeeds.
+    /// The caller owns cleanup until all consumers detach and deletion is attempted.
     pub async fn cleanup(&self) -> std::io::Result<()> {
-        if self
-            .inner
-            .process
-            .as_ref()
-            .is_some_and(|process| process.has_pending_stop())
-        {
-            // A failed native stop owns its pinned targets even after the
-            // root exited. Retirement retries before removing this owner.
-            self.stop_process().await.map_err(std::io::Error::other)?;
-        }
-
+        self.inner.cleanup_started.store(true, Ordering::Release);
         self.inner.discard_requested.store(true, Ordering::SeqCst);
         self.wait_detached().await;
         self.inner.replay.lock().await.remove_file().await
