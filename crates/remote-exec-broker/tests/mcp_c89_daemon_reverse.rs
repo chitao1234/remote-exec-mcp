@@ -182,7 +182,6 @@ impl Deployment {
 
         let mut command = tokio::process::Command::new(daemon_binary());
         command
-            .arg("--run")
             .arg(&daemon_config)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

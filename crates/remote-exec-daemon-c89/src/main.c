@@ -9,7 +9,13 @@
 
 static void usage(const char *program)
 {
-    fprintf(stderr, "usage: %s [--self-test|--run] [config]\n", program);
+    fprintf(
+        stderr,
+        "usage: %s <config>\n"
+        "       %s --self-test [config]\n",
+        program,
+        program
+    );
 }
 
 int main(int argc, char **argv)
@@ -32,20 +38,34 @@ int main(int argc, char **argv)
     if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
         return rex_spawn_helper(argc, argv);
 
+    if (argc <= 1) {
+        usage(argv[0]);
+        return 2;
+    }
     for (i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--self-test") == 0) {
             self_test = REX_TRUE;
-        } else if (strcmp(argv[i], "--run") == 0) {
-            run = REX_TRUE;
         } else if (strcmp(argv[i], "--help") == 0) {
             usage(argv[0]);
             return 0;
         } else if (argv[i][0] == '-') {
             usage(argv[0]);
             return 2;
+        } else if (config_path != NULL) {
+            usage(argv[0]);
+            return 2;
         } else {
             config_path = argv[i];
         }
+    }
+    if (self_test) {
+        run = REX_FALSE;
+    } else {
+        if (config_path == NULL) {
+            usage(argv[0]);
+            return 2;
+        }
+        run = REX_TRUE;
     }
 
     rex_config_defaults(&config);
@@ -83,9 +103,6 @@ int main(int argc, char **argv)
         rex_log_flush(port, &line);
     }
 
-    if (!run)
-        self_test = REX_TRUE;
-
     if (run) {
         result = rex_reverse_run(&core, &err);
         if (result != REX_OK && core.stop_reason[0] == 'n') {
@@ -97,16 +114,8 @@ int main(int argc, char **argv)
             core.stop_reason = "error";
         }
     }
-    if (self_test) {
+    if (self_test)
         result = rex_core_self_test(&core, &err);
-        if (result != REX_OK) {
-            rex_log_line line;
-            rex_log_begin(&line, REX_LOG_ERROR, "self_test", "failed");
-            rex_log_result(&line, result);
-            rex_log_str(&line, "message", err.message);
-            rex_log_flush(port, &line);
-        }
-    }
 
     {
         rex_log_line line;

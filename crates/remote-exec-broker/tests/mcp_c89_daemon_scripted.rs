@@ -79,7 +79,6 @@ impl ScriptedPeer {
 
         let mut command = tokio::process::Command::new(daemon_binary());
         command
-            .arg("--run")
             .arg(&config)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

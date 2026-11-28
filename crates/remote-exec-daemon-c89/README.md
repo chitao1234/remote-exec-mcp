@@ -60,7 +60,7 @@ timeouts without needing Rust.
 Run the daemon against a broker's reverse listener:
 
 ```sh
-./build/remote-exec-daemon-c89 --run config/daemon-c89.example.ini
+./build/remote-exec-daemon-c89 config/daemon-c89.example.ini
 ```
 
 The reverse health check is an ignored broker test:

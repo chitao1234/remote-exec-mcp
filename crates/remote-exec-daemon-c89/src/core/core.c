@@ -90,7 +90,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     }
     port_name = rex_port_name(core->port);
     if (strcmp(port_name, "fake") == 0) {
-        core->stop_reason = "self_test_skipped";
+        core->stop_reason = "completed";
         {
             rex_log_line line;
             rex_log_begin(&line, REX_LOG_INFO, "self_test", "skipped");
@@ -166,10 +166,18 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         }
     }
     if (result != REX_OK) {
-        core->stop_reason = "self_test_failed";
+        rex_log_line line;
+        core->stop_reason = "error";
+        rex_log_begin(&line, REX_LOG_ERROR, "self_test", "failed");
+        rex_log_result(&line, result);
+        rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+        rex_log_flush(core->port, &line);
         rex_proc_kill(proc);
     } else {
-        core->stop_reason = "self_test_ok";
+        rex_log_line line;
+        core->stop_reason = "completed";
+        rex_log_begin(&line, REX_LOG_INFO, "self_test", "passed");
+        rex_log_flush(core->port, &line);
     }
     rex_proc_release(proc);
     rex_buf_free(&output);

@@ -1737,7 +1737,7 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
     length = snprintf(
         command,
         sizeof(command),
-        "%s --run \"%s\"",
+        "%s \"%s\"",
         self->environment.daemon_command,
         config
     );
