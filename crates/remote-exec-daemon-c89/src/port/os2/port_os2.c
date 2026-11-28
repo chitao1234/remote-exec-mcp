@@ -102,10 +102,6 @@ struct rex_proc {
 
 static int os2_expected_failure(const char *api, APIRET rc)
 {
-    if ((strcmp(api, "DosQueryFHState") == 0
-         || strcmp(api, "DosSetFHState") == 0)
-        && (rc == ERROR_INVALID_HANDLE || rc == ERROR_INVALID_PARAMETER))
-        return 1;
     if (strcmp(api, "DosWaitThread") == 0 && rc == ERROR_INVALID_THREADID)
         return 1;
     if (strcmp(api, "DosKillProcess") == 0 && rc == ERROR_SIGNAL_PENDING)
@@ -192,6 +188,10 @@ static void set_handle_state(HFILE handle, ULONG extra, ULONG clear)
     rc = DosQueryFHState(handle, &state);
     if (rc == NO_ERROR) {
         state = (state | extra) & ~clear;
+        state &= (ULONG)(OPEN_FLAGS_WRITE_THROUGH
+            | OPEN_FLAGS_FAIL_ON_ERROR
+            | OPEN_FLAGS_NO_CACHE
+            | OPEN_FLAGS_NOINHERIT);
         rc = DosSetFHState(handle, state);
         if (rc != NO_ERROR)
             log_os2_failure(__FILE__, __LINE__, "DosSetFHState", rc, (unsigned long)handle);

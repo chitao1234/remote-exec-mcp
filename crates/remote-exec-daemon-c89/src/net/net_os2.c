@@ -24,15 +24,6 @@ struct rex_net {
 static int net_initialized;
 static char net_error_text[128];
 
-static int net_expected_failure(const char *api, int code)
-{
-    if ((strcmp(api, "DosQueryFHState") == 0
-         || strcmp(api, "DosSetFHState") == 0)
-        && code == ERROR_INVALID_HANDLE)
-        return 1;
-    return 0;
-}
-
 static void net_log_failure(
     const char *file,
     int line,
@@ -41,8 +32,6 @@ static void net_log_failure(
     unsigned long value
 )
 {
-    if (net_expected_failure(api, code))
-        return;
     fprintf(
         stderr,
         "os2 net %s failed code=%d errno=%d value=%lu at %s:%d\n",
@@ -154,18 +143,6 @@ rex_result rex_net_connect(
         rex_error_set(err, REX_ERR_IO, "socket creation failed");
         return REX_ERR_IO;
     }
-    /* A spawned helper must not inherit the daemon's network socket. */
-    {
-        ULONG state = 0U;
-        APIRET rc = DosQueryFHState(fd, &state);
-        if (rc != NO_ERROR) {
-            net_log_failure(__FILE__, __LINE__, "DosQueryFHState", (int)rc, (unsigned long)fd);
-            state = 0U;
-        }
-        rc = DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
-        if (rc != NO_ERROR)
-            net_log_failure(__FILE__, __LINE__, "DosSetFHState", (int)rc, (unsigned long)fd);
-    }
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
     address.sin_port = net_swap16(port);
@@ -219,17 +196,6 @@ rex_result rex_net_listen(
         free(net);
         rex_error_set(err, REX_ERR_IO, "socket creation failed");
         return REX_ERR_IO;
-    }
-    {
-        ULONG state = 0U;
-        APIRET rc = DosQueryFHState(fd, &state);
-        if (rc != NO_ERROR) {
-            net_log_failure(__FILE__, __LINE__, "DosQueryFHState", (int)rc, (unsigned long)fd);
-            state = 0U;
-        }
-        rc = DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
-        if (rc != NO_ERROR)
-            net_log_failure(__FILE__, __LINE__, "DosSetFHState", (int)rc, (unsigned long)fd);
     }
     {
         int rc = setsockopt(
@@ -313,17 +279,6 @@ rex_result rex_net_accept(
     if (fd < 0) {
         net_fail(err, "socket accept failed", sock_errno());
         return REX_ERR_IO;
-    }
-    {
-        ULONG state = 0U;
-        APIRET rc = DosQueryFHState(fd, &state);
-        if (rc != NO_ERROR) {
-            net_log_failure(__FILE__, __LINE__, "DosQueryFHState", (int)rc, (unsigned long)fd);
-            state = 0U;
-        }
-        rc = DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
-        if (rc != NO_ERROR)
-            net_log_failure(__FILE__, __LINE__, "DosSetFHState", (int)rc, (unsigned long)fd);
     }
     net = (rex_net *)calloc(1U, sizeof(*net));
     if (net == NULL) {
