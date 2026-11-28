@@ -139,10 +139,13 @@ when a test fails.
 
 ## Current limitations
 
-- No TLS, replay/transcript, file/patch/image/transfer/forwarding, PTY, or
-  text-encoding detection. Exec output is sent as text, so non-UTF-8 output is
-  not supported. Without PTY support, `write_stdin` accepts only empty polls
-  and interrupt command spellings, matching the other daemon backends.
+- No TLS, replay/transcript, file/patch/image/transfer/forwarding, or PTY.
+  Without PTY support, `write_stdin` accepts only empty polls and interrupt
+  command spellings, matching the other daemon backends.
+- OS/2 exec output is converted from the child process code page to UTF-8.
+  If code-page decoding fails, the stream falls back to UTF-8 sanitization.
+  Spawned children receive a UTF-8 locale (`LANG`, `LC_CTYPE`, `LC_ALL`) for
+  kLIBC/libcn programs. Input command conversion is not implemented yet.
 
 ## Notes
 

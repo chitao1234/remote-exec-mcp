@@ -10,6 +10,7 @@
 #include <os2.h>
 
 #include "rex/rex_buf.h"
+#include "rex/rex_encoding.h"
 #include "rex/rex_port.h"
 
 #define REX_OS2_THREAD_STACK 32768U
@@ -93,6 +94,9 @@ struct rex_proc {
     HMTX mutex;
     HEV stdin_event;
     rex_buf stdin_queue;
+    rex_encoding *encoding;
+    rex_buf output_carry;
+    rex_bool fallback_logged;
     rex_bool stdin_closed;
     rex_bool stopping;
     rex_bool output_paused;
@@ -228,6 +232,56 @@ static void normalize_workdir(char *path)
             break;
         path[--length] = '\0';
     }
+}
+
+static int env_entry_filtered(const char *entry)
+{
+    return strnicmp(entry, "LANG=", 5U) == 0
+        || strnicmp(entry, "LC_", 3U) == 0;
+}
+
+/* Children get a POSIX-style UTF-8 locale; inherited LC_* would override it. */
+static char *build_child_environment(PPIB pib)
+{
+    static const char overrides[] =
+        "LANG=C.UTF-8\0"
+        "LC_CTYPE=C.UTF-8\0"
+        "LC_ALL=C.UTF-8";
+    char *source;
+    char *cursor;
+    char *result;
+    char *target;
+    rex_size retained = 0U;
+    rex_size total;
+
+    if (pib == NULL || pib->pib_pchenv == NULL)
+        return NULL;
+    source = (char *)pib->pib_pchenv;
+    cursor = source;
+    while (*cursor != '\0') {
+        rex_size length = strlen(cursor);
+        if (!env_entry_filtered(cursor))
+            retained += length + 1U;
+        cursor += length + 1U;
+    }
+    total = retained + sizeof(overrides) + 1U;
+    result = (char *)malloc(total);
+    if (result == NULL)
+        return NULL;
+    target = result;
+    cursor = source;
+    while (*cursor != '\0') {
+        rex_size length = strlen(cursor);
+        if (!env_entry_filtered(cursor)) {
+            memcpy(target, cursor, length + 1U);
+            target += length + 1U;
+        }
+        cursor += length + 1U;
+    }
+    memcpy(target, overrides, sizeof(overrides));
+    target += sizeof(overrides);
+    *target = '\0';
+    return result;
 }
 
 static void close_handle(HFILE *handle)
@@ -518,6 +572,9 @@ int rex_spawn_helper(int argc, char **argv)
     int child_status = 0;
     int exit_code = 1;
     RESULTCODES child_codes;
+    PTIB tib;
+    PPIB pib;
+    char *child_env = NULL;
     APIRET rc;
 
     if (argc != 6)
@@ -621,15 +678,19 @@ int rex_spawn_helper(int argc, char **argv)
      */
     set_noinherit(status_write);
     memset(&child_codes, 0, sizeof(child_codes));
+    rc = DosGetInfoBlocks(&tib, &pib);
+    if (rc == NO_ERROR)
+        child_env = build_child_environment(pib);
     rc = DosExecPgm(
         NULL,
         0,
         EXEC_ASYNCRESULT,
         child_command,
-        NULL,
+        child_env,
         &child_codes,
         shell
     );
+    free(child_env);
     free(child_command);
     free(payload);
     payload = NULL;
@@ -1160,6 +1221,55 @@ void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused)
     }
 }
 
+static rex_bool output_all_ascii(const rex_u8 *data, rex_size len)
+{
+    rex_size index;
+
+    for (index = 0U; index < len; ++index) {
+        if (data[index] >= 0x80U)
+            return REX_FALSE;
+    }
+    return REX_TRUE;
+}
+
+static rex_bool post_output_bytes(rex_proc *proc, const rex_u8 *data, rex_size len)
+{
+    rex_size offset = 0U;
+
+    while (offset < len) {
+        rex_block *block;
+        rex_size chunk;
+
+        if (proc_stopping(proc))
+            return REX_FALSE;
+        block = rex_block_acquire(proc->port->blocks);
+        if (block == NULL) {
+            DosSleep(1);
+            continue;
+        }
+        chunk = len - offset;
+        if (chunk > block->cap)
+            chunk = block->cap;
+        memcpy(block->data, data + offset, chunk);
+        block->len = chunk;
+        post_proc_event(proc, REX_EVENT_OUTPUT, block, chunk, 0, 0, REX_OK);
+        offset += chunk;
+    }
+    return REX_TRUE;
+}
+
+static void log_encoding_fallback(rex_proc *proc)
+{
+    if (proc->fallback_logged)
+        return;
+    proc->fallback_logged = REX_TRUE;
+    rex_log(
+        proc->port,
+        REX_LOG_DEBUG,
+        "exec output encoding fell back to UTF-8"
+    );
+}
+
 static void reader_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
@@ -1188,12 +1298,66 @@ static void reader_main(void *argument)
         }
         rc = DosRead(proc->output_read, block->data, (ULONG)block->cap, &got);
         if (rc == NO_ERROR && got != 0U) {
-            block->len = (rex_size)got;
-            post_proc_event(proc, REX_EVENT_OUTPUT, block, block->len, 0, 0, REX_OK);
-            continue;
+            if (proc->encoding == NULL
+                || (proc->output_carry.len == 0U
+                    && (rex_encoding_is_identity(proc->encoding)
+                        || output_all_ascii(block->data, (rex_size)got)))) {
+                block->len = (rex_size)got;
+                post_proc_event(proc, REX_EVENT_OUTPUT, block, block->len, 0, 0, REX_OK);
+                continue;
+            }
+            {
+                rex_buf output;
+                rex_bool fallback = REX_FALSE;
+                rex_result encode_result;
+                rex_buf_init(&output);
+                encode_result = rex_encoding_output(
+                    proc->encoding,
+                    block->data,
+                    (rex_size)got,
+                    &proc->output_carry,
+                    &output,
+                    REX_FALSE,
+                    &fallback,
+                    NULL
+                );
+                rex_block_release(proc->port->blocks, block);
+                if (fallback)
+                    log_encoding_fallback(proc);
+                if (encode_result != REX_OK) {
+                    post_proc_event(proc, REX_EVENT_ERROR, NULL, 0U, 0, 0, encode_result);
+                    rex_buf_free(&output);
+                    break;
+                }
+                if (!post_output_bytes(proc, output.data, output.len)) {
+                    rex_buf_free(&output);
+                    break;
+                }
+                rex_buf_free(&output);
+                continue;
+            }
         }
         rex_block_release(proc->port->blocks, block);
         if (rc == NO_ERROR && got == 0U) {
+            rex_buf output;
+            rex_bool fallback = REX_FALSE;
+            rex_result encode_result;
+            rex_buf_init(&output);
+            encode_result = rex_encoding_output(
+                proc->encoding,
+                NULL,
+                0U,
+                &proc->output_carry,
+                &output,
+                REX_TRUE,
+                &fallback,
+                NULL
+            );
+            if (fallback)
+                log_encoding_fallback(proc);
+            if (encode_result == REX_OK && output.len != 0U)
+                (void)post_output_bytes(proc, output.data, output.len);
+            rex_buf_free(&output);
             post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
             eof_reported = REX_TRUE;
             break;
@@ -1366,6 +1530,12 @@ rex_result rex_spawn(
         return REX_ERR_IO;
     }
     proc->handles_valid = REX_TRUE;
+    rex_buf_init(&proc->output_carry);
+    result = rex_encoding_create(&proc->encoding, err);
+    if (result != REX_OK) {
+        rex_proc_release(proc);
+        return result;
+    }
     if (!start_thread(&proc->reader_tid, reader_main, proc)) {
         rex_error_set(err, REX_ERR_IO, "cannot start the output thread");
         rex_proc_release(proc);
@@ -1494,6 +1664,8 @@ void rex_proc_release(rex_proc *proc)
     close_handle(&proc->stdin_write);
     close_handle(&proc->output_read);
     rex_buf_free(&proc->stdin_queue);
+    rex_buf_free(&proc->output_carry);
+    rex_encoding_destroy(proc->encoding);
     if (proc->handles_valid) {
         close_event(proc->stdin_event);
         close_mutex(proc->mutex);

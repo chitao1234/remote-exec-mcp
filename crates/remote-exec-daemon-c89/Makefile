@@ -35,7 +35,7 @@ NET_OS2_SRCS = src/net/net_os2.c
 COMMON_SRCS = src/main.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) $(RUNTIME_SRCS)
 POSIX_BACKEND_SRCS = src/port/posix/port_posix.c src/core/mutex_posix.c $(NET_POSIX_SRCS)
 FAKE_BACKEND_SRCS = src/port/fake/port_fake.c src/core/mutex_fake.c $(NET_POSIX_SRCS)
-OS2_BACKEND_SRCS = src/port/os2/port_os2.c src/core/mutex_os2.c $(NET_OS2_SRCS)
+OS2_BACKEND_SRCS = src/port/os2/port_os2.c src/port/os2/encoding_os2.c src/core/mutex_os2.c $(NET_OS2_SRCS)
 
 POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread
 POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(COMMON_SRCS) $(POSIX_BACKEND_SRCS))
@@ -97,7 +97,7 @@ OS2_CFLAGS = -bt=OS2 -q -w4 -ox \
 	-DTCPV40HDRS -DBSD_SELECT -DINCL_NOPMAPI
 OS2_OBJS = $(patsubst %.c,$(BUILD_DIR)/os2/%.o,$(COMMON_SRCS) $(OS2_BACKEND_SRCS))
 OS2_BIN = $(BUILD_DIR)/remote-exec-daemon-c89.exe
-OS2_NET_LIBS = $(OS2TK)/lib/so32dll.lib $(OS2TK)/lib/tcp32dll.lib
+OS2_NET_LIBS = $(OS2TK)/lib/so32dll.lib $(OS2TK)/lib/tcp32dll.lib $(OS2TK)/lib/libconv.lib
 
 OS2_TEST_CFLAGS = $(OS2_CFLAGS)
 OS2_TEST_OBJ_DIR = $(BUILD_DIR)/os2-tests/obj
@@ -132,7 +132,7 @@ PEER_COMMON_SRCS = \
 POSIX_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_posix.c src/port/posix/port_posix.c $(NET_POSIX_SRCS)
 POSIX_PEER_OBJS = $(patsubst %.c,$(BUILD_DIR)/peer/%.o,$(POSIX_PEER_SRCS))
 POSIX_PEER_BIN = $(BUILD_DIR)/test-peer
-OS2_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_os2.c src/port/os2/port_os2.c $(NET_OS2_SRCS)
+OS2_PEER_SRCS = $(PEER_COMMON_SRCS) src/core/mutex_os2.c src/port/os2/port_os2.c src/port/os2/encoding_os2.c $(NET_OS2_SRCS)
 OS2_TEST_CORE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_CORE_SRCS))
 OS2_TEST_WIRE_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_WIRE_SRCS))
 OS2_TEST_YAMUX_OBJS = $(patsubst %.c,$(OS2_TEST_OBJ_DIR)/%.o,$(OS2_TEST_YAMUX_SRCS))
