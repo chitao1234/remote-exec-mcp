@@ -42,11 +42,22 @@ impl BrokerProcess {
     }
 
     pub fn reverse_addr(&self) -> SocketAddr {
-        // MCP initialize completes after build_state has bound the listener and
-        // logged its actual address. The broker owns the socket throughout.
+        self.reverse_listener_addr("default")
+    }
+
+    pub fn reverse_listener_addr(&self, name: &str) -> SocketAddr {
+        // MCP initialize completes after build_state binds and logs each listener.
         let logs = self.logs();
         logs.lines()
-            .filter(|line| line.contains("broker reverse listener bound"))
+            .filter(|line| {
+                line.contains("broker reverse listener bound")
+                    && line.split_whitespace().any(|field| {
+                        field
+                            .strip_prefix("listener=")
+                            .map(|name| name.trim_matches('"'))
+                            == Some(name)
+                    })
+            })
             .find_map(|line| {
                 let start = line.find("listen=")? + "listen=".len();
                 line[start..]
@@ -57,7 +68,7 @@ impl BrokerProcess {
                     .ok()
             })
             .unwrap_or_else(|| {
-                panic!("broker did not report its reverse listener address:\n{logs}")
+                panic!("broker did not report the address of reverse listener {name}:\n{logs}")
             })
     }
 

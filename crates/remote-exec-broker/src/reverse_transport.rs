@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -24,6 +25,7 @@ impl<T> ReverseIo for T where T: AsyncRead + AsyncWrite + Unpin + Send {}
 type BoxIo = Box<dyn ReverseIo>;
 
 struct ReverseTarget {
+    listener: String,
     mux_link: crate::daemon_client::DaemonLinkSlot,
     config: crate::config::TargetConfig,
     identity: crate::daemon_client::TargetIdentityBinding,
@@ -32,22 +34,57 @@ struct ReverseTarget {
 struct ReverseTransportInner {
     targets: BTreeMap<String, ReverseTarget>,
     broker_id: String,
-    cancel: CancellationToken,
-    accept_task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
-    admission: Arc<Semaphore>,
-    max_connections: usize,
 }
 
 #[derive(Clone)]
 pub(crate) struct ReverseTransportManager {
     inner: Arc<ReverseTransportInner>,
-    _lifetime: Arc<ReverseLifetime>,
+    lifetime: Arc<ReverseLifetime>,
 }
 
-struct ReverseLifetime(CancellationToken);
+struct ReverseLifetime {
+    cancel: CancellationToken,
+    listeners: tokio::sync::Mutex<Vec<ReverseListenerTask>>,
+}
+
 impl Drop for ReverseLifetime {
     fn drop(&mut self) {
-        self.0.cancel();
+        self.cancel.cancel();
+    }
+}
+
+struct ReverseListenerTask {
+    accept: Option<tokio::task::JoinHandle<()>>,
+    admission: Arc<Semaphore>,
+    max_connections: usize,
+}
+
+struct BoundReverseListener {
+    name: Arc<str>,
+    local_addr: SocketAddr,
+    socket: TcpListener,
+    acceptor: ReverseAcceptor,
+    registration_timeout: Duration,
+    max_connections: usize,
+}
+
+impl BoundReverseListener {
+    async fn prepare(
+        name: &str,
+        config: &ReverseListenerConfig,
+        socket: TcpListener,
+    ) -> anyhow::Result<Self> {
+        let acceptor = build_acceptor(config)
+            .await
+            .with_context(|| format!("setting up reverse listener `{name}`"))?;
+        Ok(Self {
+            name: Arc::from(name),
+            local_addr: socket.local_addr()?,
+            socket,
+            acceptor,
+            registration_timeout: Duration::from_millis(config.registration_timeout_ms),
+            max_connections: config.max_connections,
+        })
     }
 }
 
@@ -98,12 +135,6 @@ impl ReverseTargetConnection {
     }
 }
 
-impl Drop for ReverseTransportInner {
-    fn drop(&mut self) {
-        self.cancel.cancel();
-    }
-}
-
 impl ReverseTransportManager {
     pub(crate) async fn start(
         config: &BrokerConfig,
@@ -113,40 +144,35 @@ impl ReverseTransportManager {
         if !config.targets.values().any(|target| target.is_reverse()) {
             return Ok(None);
         }
-        let listener_config = config
-            .reverse
-            .as_ref()
-            .context("reverse listener configuration is missing")?;
-        let listener = TcpListener::bind(listener_config.listen).await?;
-        Self::start_on_listener(config, broker_id, bindings, listener)
-            .await
-            .map(Some)
+        let configs = config.reverse_listener_configs()?;
+        let routes = config.reverse_routes(&configs)?;
+        let mut listeners = Vec::with_capacity(configs.len());
+        for (name, listener) in configs {
+            let socket = TcpListener::bind(listener.listen).await.with_context(|| {
+                format!("binding reverse listener `{name}` at {}", listener.listen)
+            })?;
+            listeners.push(BoundReverseListener::prepare(name, listener, socket).await?);
+        }
+        Ok(Some(Self::start_on_listeners(
+            config, broker_id, bindings, routes, listeners,
+        )))
     }
 
-    async fn start_on_listener(
+    fn start_on_listeners(
         config: &BrokerConfig,
         broker_id: &str,
         bindings: &BTreeMap<String, crate::daemon_client::TargetIdentityBinding>,
-        listener: TcpListener,
-    ) -> anyhow::Result<Self> {
-        let reverse_targets = config
-            .targets
-            .iter()
-            .filter(|(_, target)| target.is_reverse())
-            .collect::<Vec<_>>();
-        let listener_config = config
-            .reverse
-            .as_ref()
-            .context("reverse listener configuration is missing")?
-            .clone();
-        let cancel = CancellationToken::new();
+        routes: BTreeMap<&str, &str>,
+        listeners: Vec<BoundReverseListener>,
+    ) -> Self {
         let mut targets = BTreeMap::new();
-        for (name, target) in reverse_targets {
+        for (name, listener) in routes {
             targets.insert(
-                name.clone(),
+                name.to_owned(),
                 ReverseTarget {
+                    listener: listener.to_owned(),
                     mux_link: crate::daemon_client::DaemonLinkSlot::default(),
-                    config: target.clone(),
+                    config: config.targets[name].clone(),
                     identity: bindings[name].clone(),
                 },
             );
@@ -155,59 +181,43 @@ impl ReverseTransportManager {
         let inner = Arc::new(ReverseTransportInner {
             targets,
             broker_id: broker_id.to_string(),
-            cancel,
-            accept_task: std::sync::Mutex::new(None),
-            admission: Arc::new(Semaphore::new(listener_config.max_connections)),
-            max_connections: listener_config.max_connections,
         });
-        let manager = Self {
-            _lifetime: Arc::new(ReverseLifetime(inner.cancel.clone())),
+        let cancel = CancellationToken::new();
+        let listeners = listeners
+            .into_iter()
+            .map(|listener| listener.spawn(&inner, cancel.clone()))
+            .collect();
+        Self {
+            lifetime: Arc::new(ReverseLifetime {
+                cancel,
+                listeners: tokio::sync::Mutex::new(listeners),
+            }),
             inner,
-        };
-        manager.spawn_acceptor(listener_config, listener).await?;
-        Ok(manager)
+        }
     }
 
     pub(crate) async fn shutdown(&self) {
-        self.inner.cancel.cancel();
+        self.lifetime.cancel.cancel();
+        let mut listeners = self.lifetime.listeners.lock().await;
+        // A candidate can install its link until its admission task has joined.
+        for listener in listeners.iter_mut() {
+            if let Some(accept) = &mut listener.accept {
+                let _ = accept.await;
+                listener.accept = None;
+            }
+        }
         let links: Vec<_> = self
             .inner
             .targets
             .values()
-            .filter_map(|target| target.mux_link.snapshot().link)
+            .filter_map(|target| target.mux_link.close_current())
             .collect();
-        for target in self.inner.targets.values() {
-            target.mux_link.unavailable();
-        }
-        let task = self
-            .inner
-            .accept_task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        if let Some(task) = task {
-            let _ = task.await;
-        }
         for link in links {
             link.wait_closed().await;
         }
-        // Cancelled candidate futures may have requested driver shutdown while
-        // their AdmittedIo is still owned by that driver. The same admission
-        // permits are the actual transport-lifetime completion barrier.
-        let mut remaining = self.inner.max_connections;
-        let mut returned = Vec::new();
-        while remaining != 0 {
-            let batch = remaining.min(u32::MAX as usize);
-            if let Ok(permit) = self
-                .inner
-                .admission
-                .clone()
-                .acquire_many_owned(batch as u32)
-                .await
-            {
-                returned.push(permit);
-            }
-            remaining -= batch;
+        while let Some(listener) = listeners.last() {
+            listener.wait_transports_released().await;
+            listeners.pop();
         }
     }
 
@@ -219,23 +229,54 @@ impl ReverseTransportManager {
                 mux_link: target.mux_link.clone(),
             })
     }
+}
 
-    async fn spawn_acceptor(
-        &self,
-        config: ReverseListenerConfig,
-        listener: TcpListener,
-    ) -> anyhow::Result<()> {
-        let local_addr = listener.local_addr()?;
+impl ReverseListenerTask {
+    async fn wait_transports_released(&self) {
+        // Cancelled candidate futures may have requested driver shutdown while
+        // their AdmittedIo is still owned by that driver. The same admission
+        // permits are the actual transport-lifetime completion barrier.
+        let mut remaining = self.max_connections;
+        let mut returned = Vec::new();
+        while remaining != 0 {
+            let batch = remaining.min(u32::MAX as usize);
+            if let Ok(permit) = self
+                .admission
+                .clone()
+                .acquire_many_owned(batch as u32)
+                .await
+            {
+                returned.push(permit);
+            }
+            remaining -= batch;
+        }
+    }
+}
+
+impl BoundReverseListener {
+    fn spawn(
+        self,
+        inner: &Arc<ReverseTransportInner>,
+        cancel: CancellationToken,
+    ) -> ReverseListenerTask {
+        let Self {
+            name,
+            local_addr,
+            socket,
+            acceptor,
+            registration_timeout,
+            max_connections,
+        } = self;
         tracing::info!(
+            listener = %name,
             listen = %local_addr,
-            transport = ?config.transport,
+            transport = acceptor.transport(),
             "broker reverse listener bound"
         );
-        let acceptor = build_acceptor(&config).await?;
-        let inner = Arc::downgrade(&self.inner);
-        let cancel = self.inner.cancel.clone();
-        let limit = self.inner.admission.clone();
-        let task = tokio::spawn(async move {
+        let inner = Arc::downgrade(inner);
+        let admission = Arc::new(Semaphore::new(max_connections));
+        let limit = admission.clone();
+        let accept = tokio::spawn(async move {
             let mut connections = tokio::task::JoinSet::new();
             loop {
                 let accepted = tokio::select! {
@@ -243,24 +284,24 @@ impl ReverseTransportManager {
                     result = connections.join_next(), if !connections.is_empty() => {
                         if let Some(Err(error)) = result {
                             if !error.is_cancelled() {
-                                tracing::error!(%error, "reverse connection task failed");
+                                tracing::error!(listener = %name, %error, "reverse connection task failed");
                             }
                         }
                         continue;
                     },
-                    accepted = listener.accept() => accepted,
+                    accepted = socket.accept() => accepted,
                 };
                 let (stream, peer) = match accepted {
                     Ok(value) => value,
                     Err(err) => {
-                        tracing::warn!(error = %err, "reverse listener accept failed");
+                        tracing::warn!(listener = %name, error = %err, "reverse listener accept failed");
                         continue;
                     }
                 };
                 let permit = match limit.clone().try_acquire_owned() {
                     Ok(permit) => permit,
                     Err(_) => {
-                        tracing::warn!(peer = %peer, "rejecting reverse connection: connection limit reached");
+                        tracing::warn!(listener = %name, peer = %peer, "rejecting reverse connection: connection limit reached");
                         continue;
                     }
                 };
@@ -268,10 +309,10 @@ impl ReverseTransportManager {
                     break;
                 };
                 let acceptor = acceptor.clone();
-                let timeout = Duration::from_millis(config.registration_timeout_ms);
+                let name = name.clone();
                 let cancel = cancel.clone();
                 connections.spawn(async move {
-                    let deadline = tokio::time::Instant::now() + timeout;
+                    let deadline = tokio::time::Instant::now() + registration_timeout;
                     let accepted = async {
                         let stream = AdmittedIo {
                             inner: Box::new(stream),
@@ -286,7 +327,7 @@ impl ReverseTransportManager {
                                 (Box::new(stream) as BoxIo, Some(principal))
                             }
                         };
-                        accept_reverse_io(inner, io, principal, deadline).await
+                        accept_reverse_io(inner, &name, io, principal, deadline).await
                     };
                     let result = tokio::select! {
                         biased;
@@ -297,34 +338,23 @@ impl ReverseTransportManager {
                         .context("reverse connection admission timed out")
                         .and_then(|value| value)
                     {
-                        tracing::warn!(peer = %peer, error = %format_args!("{err:#}"), "reverse registration failed");
+                        tracing::warn!(listener = %name, peer = %peer, error = %format_args!("{err:#}"), "reverse registration failed");
                     }
                 });
-            }
-            if let Some(inner) = inner.upgrade() {
-                for target in inner.targets.values() {
-                    target.mux_link.unavailable();
-                }
             }
             while let Some(result) = connections.join_next().await {
                 if let Err(error) = result {
                     if !error.is_cancelled() {
-                        tracing::error!(%error, "reverse connection task failed during shutdown");
+                        tracing::error!(listener = %name, %error, "reverse connection task failed during shutdown");
                     }
                 }
             }
-            if let Some(inner) = inner.upgrade() {
-                for target in inner.targets.values() {
-                    target.mux_link.unavailable();
-                }
-            }
         });
-        *self
-            .inner
-            .accept_task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(task);
-        Ok(())
+        ReverseListenerTask {
+            accept: Some(accept),
+            admission,
+            max_connections,
+        }
     }
 }
 
@@ -333,6 +363,16 @@ enum ReverseAcceptor {
     Plain,
     #[cfg(feature = "broker-tls")]
     Tls(tokio_rustls::TlsAcceptor),
+}
+
+impl ReverseAcceptor {
+    fn transport(&self) -> &'static str {
+        match self {
+            Self::Plain => "http",
+            #[cfg(feature = "broker-tls")]
+            Self::Tls(_) => "tls",
+        }
+    }
 }
 
 async fn build_acceptor(config: &ReverseListenerConfig) -> anyhow::Result<ReverseAcceptor> {
@@ -382,6 +422,7 @@ async fn build_tls_acceptor(_: &ReverseListenerConfig) -> anyhow::Result<Reverse
 #[cfg(test)]
 async fn accept_reverse_connection(
     inner: Arc<ReverseTransportInner>,
+    listener: &str,
     acceptor: ReverseAcceptor,
     stream: TcpStream,
     timeout: Duration,
@@ -400,13 +441,14 @@ async fn accept_reverse_connection(
     };
     tokio::time::timeout_at(
         deadline,
-        accept_reverse_io(inner, io, authenticated_principal, deadline),
+        accept_reverse_io(inner, listener, io, authenticated_principal, deadline),
     )
     .await?
 }
 
 async fn accept_reverse_io(
     inner: Arc<ReverseTransportInner>,
+    listener: &str,
     mut io: BoxIo,
     _authenticated_principal: Option<(String, String)>,
     deadline: tokio::time::Instant,
@@ -416,6 +458,12 @@ async fn accept_reverse_io(
         .targets
         .get(&registration.target)
         .context("reverse connection registered an unknown target")?;
+    anyhow::ensure!(
+        target.listener == listener,
+        "reverse target `{}` is assigned to listener `{}`",
+        registration.target,
+        target.listener
+    );
     #[cfg(feature = "broker-tls")]
     if let Some((authenticated_target, daemon_principal)) = &_authenticated_principal {
         anyhow::ensure!(
@@ -459,7 +507,7 @@ async fn accept_reverse_io(
     link.activate().await?;
     claim.commit();
     target.mux_link.install(Arc::new(link));
-    tracing::info!(target = %registration.target, "reverse mux connection established");
+    tracing::info!(%listener, target = %registration.target, "reverse mux connection established");
     Ok(())
 }
 
@@ -556,16 +604,25 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let config: BrokerConfig = toml::from_str(&format!(
-            "[reverse]\nlisten = \"{addr}\"\ntransport = \"http\"\nregistration_timeout_ms = 1000\nmax_connections = 1\n[targets.reverse-target]\nbase_url = \"reverse://\"\n"
+            "[reverse]\nlisten = \"{addr}\"\ntransport = \"http\"\nallow_insecure_http = true\nregistration_timeout_ms = 1000\nmax_connections = 1\n[targets.reverse-target]\nbase_url = \"reverse://\"\n"
         )).unwrap();
         let bindings = BTreeMap::from([(
             "reverse-target".into(),
             crate::daemon_client::DaemonIdentityDirectory::default().target("reverse-target"),
         )]);
-        let manager =
-            ReverseTransportManager::start_on_listener(&config, "broker", &bindings, listener)
-                .await
-                .unwrap();
+        let configs = config.reverse_listener_configs().unwrap();
+        let routes = config.reverse_routes(&configs).unwrap();
+        let listener = BoundReverseListener::prepare("default", configs["default"], listener)
+            .await
+            .unwrap();
+        let manager = ReverseTransportManager::start_on_listeners(
+            &config,
+            "broker",
+            &bindings,
+            routes,
+            vec![listener],
+        );
+        let admission = manager.lifetime.listeners.lock().await[0].admission.clone();
         let mut peer = TcpStream::connect(addr).await.unwrap();
         let (_, registration) = registration_wire();
         peer.write_all(&registration).await.unwrap();
@@ -615,7 +672,7 @@ mod tests {
         while installed.borrow_and_update().link.is_none() {
             installed.changed().await.unwrap();
         }
-        assert_eq!(manager.inner.admission.available_permits(), 0);
+        assert_eq!(admission.available_permits(), 0);
         let mut rejected = TcpStream::connect(addr).await.unwrap();
         let mut byte = [0; 1];
         assert_eq!(
@@ -632,7 +689,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), manager.shutdown())
             .await
             .expect("reverse shutdown must join actual transports");
-        assert_eq!(manager.inner.admission.available_permits(), 1);
+        assert_eq!(admission.available_permits(), 1);
         server.wait_closed().await;
     }
 
@@ -729,6 +786,7 @@ mod tests {
             targets: BTreeMap::from([(
                 "reverse-target".into(),
                 ReverseTarget {
+                    listener: "default".into(),
                     mux_link: slot.clone(),
                     config,
                     identity: crate::daemon_client::DaemonIdentityDirectory::default()
@@ -736,10 +794,6 @@ mod tests {
                 },
             )]),
             broker_id: "broker-test".into(),
-            cancel: CancellationToken::new(),
-            accept_task: std::sync::Mutex::new(None),
-            admission: Arc::new(Semaphore::new(1)),
-            max_connections: 1,
         });
         for cut in 0..wire.len() {
             let mut peer = TcpStream::connect(listener.local_addr().unwrap())
@@ -750,6 +804,7 @@ mod tests {
             peer.shutdown().await.unwrap();
             let result = accept_reverse_connection(
                 inner.clone(),
+                "default",
                 ReverseAcceptor::Plain,
                 stream,
                 Duration::from_secs(5),
@@ -783,6 +838,7 @@ mod tests {
             targets: BTreeMap::from([(
                 "reverse-target".into(),
                 ReverseTarget {
+                    listener: "default".into(),
                     mux_link: slot.clone(),
                     config: toml::from_str("base_url = \"reverse://reverse-target\"").unwrap(),
                     identity: crate::daemon_client::DaemonIdentityDirectory::default()
@@ -790,15 +846,17 @@ mod tests {
                 },
             )]),
             broker_id: "broker-test".into(),
-            cancel: CancellationToken::new(),
-            accept_task: std::sync::Mutex::new(None),
-            admission: Arc::new(Semaphore::new(1)),
-            max_connections: 1,
         });
         assert!(
-            accept_reverse_connection(inner, ReverseAcceptor::Plain, stream, Duration::ZERO)
-                .await
-                .is_err()
+            accept_reverse_connection(
+                inner,
+                "default",
+                ReverseAcceptor::Plain,
+                stream,
+                Duration::ZERO
+            )
+            .await
+            .is_err()
         );
         assert!(slot.snapshot().link.is_none());
         let mut reply = Vec::new();

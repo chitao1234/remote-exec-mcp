@@ -27,6 +27,16 @@ impl RustReverseBroker {
         expected_daemon_id: Option<&str>,
         tls: Option<&TestCerts>,
     ) -> Self {
+        Self::spawn_with_extra_config(root, broker_id, expected_daemon_id, tls, "").await
+    }
+
+    pub async fn spawn_with_extra_config(
+        root: &Path,
+        broker_id: &str,
+        expected_daemon_id: Option<&str>,
+        tls: Option<&TestCerts>,
+        extra_config: &str,
+    ) -> Self {
         std::fs::create_dir_all(root).unwrap();
         let config_path = root.join("broker.toml");
         let identity = expected_daemon_id
@@ -44,7 +54,7 @@ impl RustReverseBroker {
         std::fs::write(
             &config_path,
             format!(
-                "broker_id = {}\nstate_dir = {}\n[exec_output]\ndir = {}\n[targets.{DEFAULT_TEST_TARGET}]\nbase_url = \"reverse://\"\n{identity}[reverse]\nlisten = \"127.0.0.1:0\"\n{transport}",
+                "broker_id = {}\nstate_dir = {}\n[exec_output]\ndir = {}\n[targets.{DEFAULT_TEST_TARGET}]\nbase_url = \"reverse://\"\n{identity}[reverse]\nlisten = \"127.0.0.1:0\"\n{transport}\n{extra_config}",
                 toml_string(broker_id),
                 toml_string(&root.join("state").display().to_string()),
                 toml_string(&root.join("transcripts").display().to_string()),
@@ -54,6 +64,10 @@ impl RustReverseBroker {
         let process = BrokerProcess::spawn(&config_path, &root.join("broker.log")).await;
         let addr = process.reverse_addr();
         Self { addr, process }
+    }
+
+    pub fn listener_addr(&self, name: &str) -> SocketAddr {
+        self.process.reverse_listener_addr(name)
     }
 
     pub async fn call_tool(
@@ -75,6 +89,10 @@ impl RustReverseBroker {
     }
 
     pub async fn assert_exec(&self, marker: &str) {
+        self.assert_exec_on(DEFAULT_TEST_TARGET, marker).await;
+    }
+
+    pub async fn assert_exec_on(&self, target: &str, marker: &str) {
         let mut last_error = String::new();
         let result = tokio::time::timeout(READY_TIMEOUT, async {
             loop {
@@ -82,7 +100,7 @@ impl RustReverseBroker {
                     .call_tool(
                         "exec_command",
                         serde_json::json!({
-                            "target": DEFAULT_TEST_TARGET,
+                            "target": target,
                             "cmd": format!("echo {marker}"),
                             "tty": false,
                             "login": false,
@@ -141,6 +159,26 @@ impl RustReverseDaemon {
         tls: Option<&TestCerts>,
         registration_timeout_ms: u64,
     ) -> Self {
+        Self::spawn_for_target(
+            root,
+            (DEFAULT_TEST_TARGET, DAEMON_ID),
+            address,
+            alternatives,
+            expected_broker_id,
+            tls,
+            registration_timeout_ms,
+        )
+    }
+
+    pub fn spawn_for_target(
+        root: &Path,
+        (target, daemon_id): (&str, &str),
+        address: SocketAddr,
+        alternatives: &[SocketAddr],
+        expected_broker_id: Option<&str>,
+        tls: Option<&TestCerts>,
+        registration_timeout_ms: u64,
+    ) -> Self {
         std::fs::create_dir_all(root).unwrap();
         let identity = expected_broker_id
             .map(|id| format!("expected_broker_id = {}\n", toml_string(id)))
@@ -161,7 +199,9 @@ impl RustReverseDaemon {
                 .collect(),
         );
         let config: remote_exec_daemon::config::DaemonConfig = toml::from_str(&format!(
-            "target = \"{DEFAULT_TEST_TARGET}\"\ndaemon_id = \"{DAEMON_ID}\"\nstate_dir = {}\ndefault_workdir = {}\npty = \"none\"\nconnection_mode = \"reverse\"\n{identity}[exec_replay]\ndir = {}\n[exec_output]\ndir = {}\n[reverse]\nbroker_addr = \"{address}\"\nalternative_addresses = {alternatives}\nconnect_timeout_ms = 1000\nregistration_timeout_ms = {registration_timeout_ms}\nreconnect_min_ms = 50\nreconnect_max_ms = 100\n{transport}",
+            "target = {}\ndaemon_id = {}\nstate_dir = {}\ndefault_workdir = {}\npty = \"none\"\nconnection_mode = \"reverse\"\n{identity}[exec_replay]\ndir = {}\n[exec_output]\ndir = {}\n[reverse]\nbroker_addr = \"{address}\"\nalternative_addresses = {alternatives}\nconnect_timeout_ms = 1000\nregistration_timeout_ms = {registration_timeout_ms}\nreconnect_min_ms = 50\nreconnect_max_ms = 100\n{transport}",
+            toml_string(target),
+            toml_string(daemon_id),
             toml_string(&root.join("state").display().to_string()),
             toml_string(&root.display().to_string()),
             toml_string(&root.join("replay").display().to_string()),

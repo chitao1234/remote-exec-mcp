@@ -538,6 +538,108 @@ base_url = "reverse://"
     let reverse = config.reverse.as_ref().unwrap();
     assert_eq!(reverse.registration_timeout_ms, 5_000);
     assert_eq!(reverse.max_connections, 1_024);
+    assert_eq!(
+        config
+            .reverse_routes(&config.reverse_listener_configs().unwrap())
+            .unwrap()["reverse-builder"],
+        "default"
+    );
+}
+
+#[test]
+fn reverse_routes_use_transport_defaults_and_explicit_listener_names() {
+    let text = r#"
+[reverse]
+listen = "127.0.0.1:9555"
+[reverse.tls]
+cert_pem = "broker.pem"
+key_pem = "broker.key"
+ca_pem = "ca.pem"
+
+[reverse_listeners.other_tls]
+listen = "127.0.0.1:9556"
+default_for_transport = true
+[reverse_listeners.other_tls.tls]
+cert_pem = "other.pem"
+key_pem = "other.key"
+ca_pem = "other-ca.pem"
+
+[reverse_listeners.legacy]
+listen = "127.0.0.1:9557"
+transport = "http"
+allow_insecure_http = true
+
+[targets.automatic_tls]
+base_url = "reverse://"
+[targets.automatic_plain]
+base_url = "reverse://"
+allow_insecure_http = true
+[targets.explicit]
+base_url = "reverse://"
+reverse_listener = "default"
+"#;
+    for (text, expected_tls) in [
+        (text.to_owned(), "other_tls"),
+        (
+            text.replace("default_for_transport = true\n", ""),
+            "default",
+        ),
+    ] {
+        let config: BrokerConfig = toml::from_str(&text).unwrap();
+        config.validate().unwrap();
+        let configs = config.reverse_listener_configs().unwrap();
+        let routes = config.reverse_routes(&configs).unwrap();
+        assert_eq!(routes["automatic_tls"], expected_tls);
+        assert_eq!(routes["automatic_plain"], "legacy");
+        assert_eq!(routes["explicit"], "default");
+    }
+}
+
+#[test]
+fn reverse_routes_reject_ambiguous_missing_and_unapproved_listeners() {
+    let listeners = r#"
+[reverse_listeners.first]
+listen = "127.0.0.1:9555"
+transport = "http"
+allow_insecure_http = true
+[reverse_listeners.second]
+listen = "127.0.0.1:9556"
+transport = "http"
+allow_insecure_http = true
+"#;
+    for (target, expected) in [
+        (
+            "allow_insecure_http = true",
+            "has multiple reverse listeners",
+        ),
+        ("", "has no reverse listener for transport `tls`"),
+        (
+            r#"reverse_listener = "first""#,
+            "requires allow_insecure_http = true",
+        ),
+        (
+            r#"reverse_listener = "missing""#,
+            "selects unknown reverse listener",
+        ),
+    ] {
+        let config: BrokerConfig = toml::from_str(&format!(
+            "{listeners}\n[targets.daemon]\nbase_url = \"reverse://\"\n{target}"
+        ))
+        .unwrap();
+        let error = config.validate().unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    let config: BrokerConfig = toml::from_str(&listeners.replace(
+        "allow_insecure_http = true",
+        "allow_insecure_http = true\ndefault_for_transport = true",
+    ))
+    .unwrap();
+    let error = config.validate().unwrap_err();
+    assert!(
+        error.to_string().contains("are both default_for_transport"),
+        "{error}"
+    );
 }
 
 #[tokio::test]

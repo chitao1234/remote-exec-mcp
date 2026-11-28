@@ -87,15 +87,14 @@ allow_insecure_http = true
 #expected_daemon_id = "00000000-0000-4000-8000-0000000000c3"
 
 # --- Reverse connections ---
-# Enable both the listener and a reverse target. The daemon connects outward
-# to this broker. Identity/name checks remain optional for reverse targets.
+# The daemon connects outward to a reverse listener on this broker.
 # registration_timeout_ms covers admission; max_connections includes handshakes.
-# For plain TCP, set transport to "http" and allow_insecure_http to true, and
-# omit [reverse.tls]. Plain TCP does not authenticate peers.
+# With only [reverse], all reverse targets use this listener as before.
+# For a plain [reverse], set transport = "http" and allow_insecure_http = true
+# and omit [reverse.tls].
 #[reverse]
 #listen = "0.0.0.0:9555"
 #transport = "tls"
-#allow_insecure_http = false
 #registration_timeout_ms = 5000
 #max_connections = 1024
 
@@ -108,6 +107,26 @@ allow_insecure_http = true
 #base_url = "reverse://"
 #expected_daemon_id = "00000000-0000-4000-8000-0000000000d4"
 #expected_daemon_name = "reverse-builder"
+
+# Add named listeners to use multiple ports or transports. The name "default"
+# refers to [reverse]. A named TLS listener uses [reverse_listeners.NAME.tls]
+# with cert_pem, key_pem, and ca_pem.
+# With named listeners configured, a reverse target defaults to TLS. Set
+# allow_insecure_http = true on the target to select plain TCP automatically.
+# Plain TCP also requires allow_insecure_http on its listener and does not
+# authenticate peers.
+#[reverse_listeners.legacy]
+#listen = "192.0.2.10:9556"
+#transport = "http"
+#allow_insecure_http = true
+
+#[targets.reverse-legacy]
+#base_url = "reverse://"
+#allow_insecure_http = true
+
+# With multiple listeners of the same transport, choose one with
+# default_for_transport = true or set reverse_listener = "NAME" on a target.
+# [reverse] serves as the default for its transport if none is marked.
 
 # --- Optional MCP HTTP frontend ---
 # Omit this section for stdio. This listener serves MCP clients, separately
