@@ -1839,7 +1839,11 @@ static rex_result fill_tx(reverse_state *state, rex_error *err)
 {
     rex_yamux_frame frame;
 
-    while (state->tx.len - state->tx_offset < REVERSE_TX_LIMIT
+    if (state->tx_offset != 0U) {
+        rex_buf_consume(&state->tx, state->tx_offset);
+        state->tx_offset = 0U;
+    }
+    while (state->tx.len < REVERSE_TX_LIMIT
            && rex_yamux_next_frame(state->mux, &frame)) {
         rex_result result = rex_buf_append(
             &state->tx,

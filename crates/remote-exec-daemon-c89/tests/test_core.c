@@ -51,6 +51,23 @@ static void test_arena(void)
     rex_arena_reset(&arena);
 }
 
+static void test_buf_reuse(void)
+{
+    rex_buf buf;
+    rex_u8 data[1024];
+    unsigned index;
+
+    memset(data, 0x5A, sizeof(data));
+    rex_buf_init(&buf);
+    for (index = 0U; index < 1000U; ++index) {
+        CHECK(rex_buf_append(&buf, data, sizeof(data), NULL) == REX_OK);
+        rex_buf_consume(&buf, sizeof(data));
+    }
+    CHECK(buf.len == 0U);
+    CHECK(buf.cap <= 2048U);
+    rex_buf_free(&buf);
+}
+
 static void test_fake_events(void)
 {
     rex_port *port;
@@ -75,6 +92,56 @@ static void test_fake_events(void)
     CHECK(rex_port_wait_event(port, &event, 0U) == 1);
     CHECK(event.type == REX_EVENT_EXIT);
     CHECK(event.token == 9U);
+
+    /* Fill the ring, consume part of it, then post again: the next post
+       must compact the unconsumed tail instead of growing or dropping it. */
+    {
+        rex_u64 token;
+
+        for (token = 0U; token < 8U; ++token) {
+            memset(&event, 0, sizeof(event));
+            event.token = token;
+            CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
+        }
+        for (token = 0U; token < 2U; ++token) {
+            memset(&event, 0, sizeof(event));
+            CHECK(rex_port_poll_event(port, &event) == 1);
+            CHECK(event.token == token);
+        }
+        memset(&event, 0, sizeof(event));
+        event.token = 8U;
+        CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
+        for (token = 2U; token <= 8U; ++token) {
+            memset(&event, 0, sizeof(event));
+            CHECK(rex_port_poll_event(port, &event) == 1);
+            CHECK(event.token == token);
+        }
+        CHECK(rex_port_poll_event(port, &event) == 0);
+    }
+
+    /* Keeping a small live tail while posting must not grow the ring. */
+    {
+        rex_u64 token;
+
+        for (token = 0U; token < 3U; ++token) {
+            memset(&event, 0, sizeof(event));
+            event.token = token;
+            CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
+        }
+        for (token = 3U; token < 1003U; ++token) {
+            memset(&event, 0, sizeof(event));
+            event.token = token;
+            CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
+            CHECK(rex_port_poll_event(port, &event) == 1);
+            CHECK(event.token == token - 3U);
+        }
+        CHECK(rex_port_test_event_capacity(port) <= 8U);
+        for (token = 1000U; token < 1003U; ++token) {
+            CHECK(rex_port_poll_event(port, &event) == 1);
+            CHECK(event.token == token);
+        }
+        CHECK(rex_port_poll_event(port, &event) == 0);
+    }
     rex_port_close(port);
 }
 
@@ -155,6 +222,7 @@ int main(void)
 {
     test_block_pool();
     test_arena();
+    test_buf_reuse();
     test_fake_events();
     test_config();
     if (failures != 0) {

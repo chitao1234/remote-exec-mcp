@@ -46,7 +46,7 @@ FAKE_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -MMD -MP
 FAKE_OBJS = $(patsubst %.c,$(BUILD_DIR)/fake/%.o,$(COMMON_SRCS) $(FAKE_BACKEND_SRCS))
 FAKE_BIN = $(BUILD_DIR)/remote-exec-daemon-c89-fake
 
-WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread -MMD -MP
+WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread -DREX_PORT_TEST -MMD -MP
 WIRE_TEST_SRCS = tests/test_wire.c src/core/error.c src/core/buf.c $(WIRE_SRCS)
 WIRE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(WIRE_TEST_SRCS))
 WIRE_TEST_BIN = $(BUILD_DIR)/test-wire
@@ -102,7 +102,7 @@ OS2_OBJS = $(patsubst %.c,$(BUILD_DIR)/os2/%.o,$(COMMON_SRCS) $(OS2_BACKEND_SRCS
 OS2_BIN = $(BUILD_DIR)/remote-exec-daemon-c89.exe
 OS2_NET_LIBS = $(OS2TK)/lib/so32dll.lib $(OS2TK)/lib/tcp32dll.lib $(OS2TK)/lib/libconv.lib
 
-OS2_TEST_CFLAGS = $(OS2_CFLAGS)
+OS2_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_PORT_TEST
 OS2_TEST_OBJ_DIR = $(BUILD_DIR)/os2-tests/obj
 OS2_TEST_BIN_DIR = $(BUILD_DIR)/os2-tests
 

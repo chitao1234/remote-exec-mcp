@@ -69,6 +69,10 @@ int rex_spawn_helper(int argc, char **argv);
 void rex_port_test_fail_watchdog(int enabled);
 #endif
 
+#if defined(REX_PORT_TEST)
+rex_size rex_port_test_event_capacity(const rex_port *port);
+#endif
+
 /* On success, *out owns the process handle used by the stop/stdin APIs. */
 rex_result rex_spawn(
     rex_port *port,

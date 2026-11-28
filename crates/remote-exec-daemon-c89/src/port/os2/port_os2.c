@@ -1067,6 +1067,17 @@ static rex_bool ensure_events(rex_port *port, rex_error *err)
     }
     if (port->count < port->capacity)
         return REX_TRUE;
+    if (port->head > 0U) {
+        memmove(
+            port->events,
+            port->events + port->head,
+            (port->count - port->head) * sizeof(*port->events)
+        );
+        port->count -= port->head;
+        port->head = 0U;
+        if (port->count < port->capacity)
+            return REX_TRUE;
+    }
     capacity = (port->capacity == 0U) ? 8U : port->capacity * 2U;
     events = (rex_event *)realloc(port->events, capacity * sizeof(*events));
     if (events == NULL) {

@@ -296,6 +296,77 @@ static void test_window_update(void)
     rex_yamux_destroy(server);
 }
 
+static void test_pending_accounting(void)
+{
+    rex_yamux_config config;
+    rex_yamux *client;
+    rex_yamux *server;
+    rex_u32 ids[2];
+    rex_u32 index;
+    rex_size accepted = 0U;
+    rex_yamux_event event;
+    rex_yamux_frame frame;
+    rex_u8 data[64];
+    rex_buf out;
+
+    rex_yamux_default_config(&config);
+    config.initial_window = 64U;
+    config.max_frame_data = 16U;
+    config.max_output_bytes = 65536U;
+    client = make_peer(REX_YAMUX_MODE_CLIENT, &config);
+    server = make_peer(REX_YAMUX_MODE_SERVER, &config);
+    memset(data, 0x33, sizeof(data));
+
+    for (index = 0U; index < 2U; ++index) {
+        CHECK(rex_yamux_open_stream(client, &ids[index], NULL) == REX_OK);
+        pump(client, server);
+        CHECK(rex_yamux_next_event(server, &event) == 1);
+        CHECK(event.type == REX_YAMUX_EV_STREAM_OPENED);
+        rex_yamux_event_release(&event);
+        rex_buf_init(&out);
+        CHECK(rex_yamux_take_output(server, &out, NULL) == REX_OK);
+        rex_buf_free(&out);
+        pump(server, client);
+    }
+
+    for (index = 0U; index < 2U; ++index) {
+        rex_size received = 0U;
+
+        CHECK(rex_yamux_write_stream(
+                  client,
+                  ids[index],
+                  data,
+                  sizeof(data),
+                  &accepted,
+                  NULL
+              )
+              == REX_OK);
+        CHECK(accepted == sizeof(data));
+        pump(client, server);
+        while (received < sizeof(data)) {
+            CHECK(rex_yamux_next_event(server, &event) == 1);
+            CHECK(event.type == REX_YAMUX_EV_STREAM_DATA);
+            received += event.len;
+            rex_yamux_event_release(&event);
+        }
+        CHECK(rex_yamux_consume_stream(server, ids[index], sizeof(data), NULL)
+              == REX_OK);
+    }
+
+    /* Two pending window updates are queued. Once one is consumed, only
+       the remaining header may count against the output limit. */
+    CHECK(rex_yamux_output_bytes(server) == 2U * REX_YAMUX_HEADER_LEN);
+    CHECK(rex_yamux_next_frame(server, &frame) == 1);
+    rex_yamux_frame_release(&frame);
+    CHECK(rex_yamux_output_bytes(server) == REX_YAMUX_HEADER_LEN);
+    CHECK(rex_yamux_next_frame(server, &frame) == 1);
+    rex_yamux_frame_release(&frame);
+    CHECK(rex_yamux_output_bytes(server) == 0U);
+
+    rex_yamux_destroy(client);
+    rex_yamux_destroy(server);
+}
+
 static void test_reset_and_ping(void)
 {
     rex_yamux *client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
@@ -452,6 +523,7 @@ int main(void)
     test_late_data_after_close();
     test_go_away_and_failure();
     test_server_initiated_stream();
+    test_pending_accounting();
 #if defined(REX_YAMUX_TEST)
     test_event_failures();
 #endif

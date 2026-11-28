@@ -18,6 +18,13 @@ struct rex_proc {
     int unused;
 };
 
+#if defined(REX_PORT_TEST)
+rex_size rex_port_test_event_capacity(const rex_port *port)
+{
+    return port != NULL ? port->capacity : 0U;
+}
+#endif
+
 rex_result rex_port_open(rex_port **out, rex_error *err)
 {
     rex_port *port;
@@ -89,6 +96,17 @@ static rex_bool ensure_events(rex_port *port, rex_error *err)
     }
     if (port->count < port->capacity)
         return REX_TRUE;
+    if (port->head > 0U) {
+        memmove(
+            port->events,
+            port->events + port->head,
+            (port->count - port->head) * sizeof(*port->events)
+        );
+        port->count -= port->head;
+        port->head = 0U;
+        if (port->count < port->capacity)
+            return REX_TRUE;
+    }
     capacity = (port->capacity == 0U) ? 8U : port->capacity * 2U;
     events = (rex_event *)realloc(port->events, capacity * sizeof(*events));
     if (events == NULL) {

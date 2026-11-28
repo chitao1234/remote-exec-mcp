@@ -139,7 +139,11 @@ void rex_yamux_encode_header(rex_u8 out[REX_YAMUX_HEADER_LEN], const rex_yamux_h
 
 static rex_size queue_output_bytes(const rex_yamux *connection)
 {
-    return connection->queued_output_bytes + connection->pending_count * REX_YAMUX_HEADER_LEN;
+    rex_size pending = connection->pending_count > connection->pending_head
+        ? connection->pending_count - connection->pending_head
+        : 0U;
+
+    return connection->queued_output_bytes + pending * REX_YAMUX_HEADER_LEN;
 }
 
 static rex_yamux_stream_state *find_stream(rex_yamux *connection, rex_u32 stream_id)
@@ -238,6 +242,18 @@ static rex_bool ensure_frames(rex_yamux *connection, rex_error *err)
     }
     if (connection->frame_count < connection->frame_cap)
         return REX_TRUE;
+    if (connection->frame_head > 0U) {
+        memmove(
+            connection->frames,
+            connection->frames + connection->frame_head,
+            (connection->frame_count - connection->frame_head)
+                * sizeof(*connection->frames)
+        );
+        connection->frame_count -= connection->frame_head;
+        connection->frame_head = 0U;
+        if (connection->frame_count < connection->frame_cap)
+            return REX_TRUE;
+    }
     capacity = (connection->frame_cap == 0U) ? 8U : connection->frame_cap * 2U;
     frames = (rex_yamux_frame *)realloc(
         connection->frames,
@@ -263,6 +279,18 @@ static rex_bool ensure_pending(rex_yamux *connection, rex_error *err)
     }
     if (connection->pending_count < connection->pending_cap)
         return REX_TRUE;
+    if (connection->pending_head > 0U) {
+        memmove(
+            connection->pending,
+            connection->pending + connection->pending_head,
+            (connection->pending_count - connection->pending_head)
+                * sizeof(*connection->pending)
+        );
+        connection->pending_count -= connection->pending_head;
+        connection->pending_head = 0U;
+        if (connection->pending_count < connection->pending_cap)
+            return REX_TRUE;
+    }
     capacity = (connection->pending_cap == 0U) ? 8U : connection->pending_cap * 2U;
     pending = (rex_yamux_pending_update *)realloc(
         connection->pending,
