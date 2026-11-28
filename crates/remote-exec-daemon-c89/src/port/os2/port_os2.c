@@ -111,8 +111,18 @@ struct rex_port {
     rex_size head;
     rex_size count;
     rex_size capacity;
-    rex_u32 orphan_waits;
     rex_u32 spawn_sequence;
+};
+
+typedef struct rex_wait rex_wait;
+
+struct rex_wait {
+    HMTX mutex;
+    rex_port *port;
+    rex_u64 token;
+    PID pid;
+    rex_proc *proc;
+    rex_u32 refs;
 };
 
 struct rex_proc {
@@ -125,9 +135,8 @@ struct rex_proc {
     int writer_tid;
     rex_bool reader_started;
     rex_bool writer_started;
-    rex_bool waiter_done;
-    rex_bool released;
     rex_bool handles_valid;
+    rex_wait *wait;
     HMTX mutex;
     HEV stdin_event;
     HEV threads_done;
@@ -1499,11 +1508,6 @@ void rex_port_close(rex_port *port)
 {
     if (port == NULL)
         return;
-    if (port->orphan_waits != 0U) {
-        fprintf(stderr, "os2 port retained for %lu orphan waiter(s)\n",
-                (unsigned long)port->orphan_waits);
-        return;
-    }
     if (port->handles_valid)
         close_event(port->wake);
     if (port->spawn_handle_valid)
@@ -1765,7 +1769,6 @@ static void reader_main(void *argument)
 #if defined(__WATCOMC__)
     rex_crash_install(&crash_record);
 #endif
-
     for (;;) {
         rex_block *block = NULL;
         ULONG got = 0U;
@@ -2010,29 +2013,80 @@ static void writer_main(void *argument)
     _endthread();
 }
 
+static rex_wait *wait_create(rex_proc *proc)
+{
+    rex_wait *wait = (rex_wait *)calloc(1U, sizeof(*wait));
+    APIRET rc;
+
+    if (wait == NULL)
+        return NULL;
+    rc = DosCreateMutexSem(NULL, &wait->mutex, 0UL, FALSE);
+    if (rc != NO_ERROR) {
+        free(wait);
+        return NULL;
+    }
+    wait->port = proc->port;
+    wait->token = proc->token;
+    wait->pid = proc->pid;
+    wait->proc = proc;
+    wait->refs = 2U;
+    return wait;
+}
+
+static void wait_destroy(rex_wait *wait)
+{
+    if (wait == NULL)
+        return;
+    close_mutex(wait->mutex);
+    free(wait);
+}
+
+static void wait_detach(rex_wait *wait)
+{
+    rex_bool free_here = REX_FALSE;
+
+    if (wait == NULL)
+        return;
+    if (DosRequestMutexSem(wait->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
+        return;
+    wait->port = NULL;
+    wait->proc = NULL;
+    if (wait->refs > 1U)
+        --wait->refs;
+    else {
+        wait->refs = 0U;
+        free_here = REX_TRUE;
+    }
+    release_mutex(wait->mutex);
+    if (free_here) {
+        close_mutex(wait->mutex);
+        free(wait);
+    }
+}
+
 static void waiter_main(void *argument)
 {
 #if defined(__WATCOMC__)
     EXCEPTIONREGISTRATIONRECORD crash_record;
 #endif
-    rex_proc *proc = (rex_proc *)argument;
+    rex_wait *wait = (rex_wait *)argument;
     RESULTCODES result_codes;
     PID waited = 0U;
     PID pid;
     APIRET rc;
     int code = 0;
     int signal_number = 0;
-    int released = 0;
+    rex_bool free_here = REX_FALSE;
     rex_event event;
 
 #if defined(__WATCOMC__)
     rex_crash_install(&crash_record);
 #endif
 
-    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
+    if (DosRequestMutexSem(wait->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
         _endthread();
-    pid = proc->pid;
-    release_mutex(proc->mutex);
+    pid = wait->pid;
+    release_mutex(wait->mutex);
 
     memset(&result_codes, 0, sizeof(result_codes));
     rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, pid);
@@ -2045,37 +2099,37 @@ static void waiter_main(void *argument)
     } else {
         code = 1;
     }
-    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
-        released = proc->released;
-        release_mutex(proc->mutex);
-    }
 
     memset(&event, 0, sizeof(event));
     event.type = REX_EVENT_EXIT;
-    event.token = proc->token;
-    event.proc = released ? NULL : proc;
     event.code = code;
     event.signal = signal_number;
     event.result = REX_OK;
-    (void)rex_port_post_event(proc->port, &event, NULL);
 
-    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
-        proc->pid = 0U;
-        proc->waiter_done = REX_TRUE;
-        released = proc->released;
-        release_mutex(proc->mutex);
+    if (DosRequestMutexSem(wait->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        rex_proc *proc = wait->proc;
+
+        if (proc != NULL
+            && DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+            proc->pid = 0U;
+            release_mutex(proc->mutex);
+        }
+        event.token = wait->token;
+        event.proc = proc;
+        if (wait->port != NULL)
+            (void)rex_port_post_event(wait->port, &event, NULL);
+        if (wait->refs > 1U)
+            --wait->refs;
+        else {
+            wait->refs = 0U;
+            free_here = REX_TRUE;
+        }
+        release_mutex(wait->mutex);
     }
 
-    if (released) {
-        close_event(proc->threads_done);
-        close_event(proc->stdin_event);
-        close_mutex(proc->mutex);
-        if (DosRequestMutexSem(proc->port->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
-            if (proc->port->orphan_waits > 0U)
-                --proc->port->orphan_waits;
-            release_mutex(proc->port->mutex);
-        }
-        free(proc);
+    if (free_here) {
+        close_mutex(wait->mutex);
+        free(wait);
     }
 #if defined(__WATCOMC__)
     DosUnsetExceptionHandler(&crash_record);
@@ -2083,9 +2137,9 @@ static void waiter_main(void *argument)
     _endthread();
 }
 
-static rex_bool start_thread(int *tid, void (*entry)(void *), rex_proc *proc)
+static rex_bool start_thread(int *tid, void (*entry)(void *), void *argument)
 {
-    *tid = _beginthread(entry, NULL, REX_OS2_THREAD_STACK, proc);
+    *tid = _beginthread(entry, NULL, REX_OS2_THREAD_STACK, argument);
     return *tid != -1;
 }
 
@@ -2258,15 +2312,32 @@ rex_result rex_spawn(
         rex_proc_release(proc);
         return result;
     }
+    proc->wait = wait_create(proc);
+    if (proc->wait == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "cannot create the wait record");
+        close_event(proc->threads_done);
+        close_event(proc->stdin_event);
+        close_mutex(proc->mutex);
+        close_handle(&proc->stdin_write);
+        close_handle(&proc->output_read);
+        rex_encoding_destroy(proc->encoding);
+        kill_process_tree(pid);
+        reap_pid(pid);
+        free(proc);
+        return REX_ERR_NOMEM;
+    }
     {
         int waiter_tid = -1;
-        if (!start_thread(&waiter_tid, waiter_main, proc)) {
+        if (!start_thread(&waiter_tid, waiter_main, proc->wait)) {
             rex_error_set(err, REX_ERR_IO, "cannot start the wait thread");
+            wait_destroy(proc->wait);
+            proc->wait = NULL;
             close_event(proc->threads_done);
             close_event(proc->stdin_event);
             close_mutex(proc->mutex);
             close_handle(&proc->stdin_write);
             close_handle(&proc->output_read);
+            rex_encoding_destroy(proc->encoding);
             kill_process_tree(pid);
             reap_pid(pid);
             free(proc);
@@ -2406,51 +2477,35 @@ static void port_log_pid(
 
 static void proc_release_common(rex_proc *proc, rex_bool terminate)
 {
-    rex_bool free_here = REX_FALSE;
-    rex_bool orphan = REX_FALSE;
     rex_port *port;
 
     if (proc == NULL)
         return;
     port = proc->port;
     port_log(port, REX_LOG_DEBUG, "proc release start");
+    wait_detach(proc->wait);
+    proc->wait = NULL;
     if (terminate)
         proc_cancel(proc);
     else
         proc_cancel_io(proc);
     if (!wait_workers(proc)) {
-        port_log(port, REX_LOG_ERROR, "proc release wait failed");
-        DosExit(EXIT_PROCESS, 1U);
+        /* A worker still references this process; leave it allocated rather
+           than freeing memory the worker may still touch. */
+        port_log(port, REX_LOG_ERROR, "proc release abandoned");
+        return;
     }
     close_handle(&proc->stdin_write);
     close_handle(&proc->output_read);
     rex_buf_free(&proc->stdin_queue);
     rex_buf_free(&proc->output_carry);
     rex_encoding_destroy(proc->encoding);
-
-    /* If the waiter outlives release, it owns proc cleanup; the port is
-       retained until orphan_waits returns to zero. */
-    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
-        proc->released = REX_TRUE;
-        if (proc->waiter_done)
-            free_here = REX_TRUE;
-        else {
-            orphan = REX_TRUE;
-            if (DosRequestMutexSem(proc->port->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
-                ++proc->port->orphan_waits;
-                release_mutex(proc->port->mutex);
-            }
-        }
-        release_mutex(proc->mutex);
+    if (proc->handles_valid) {
+        close_event(proc->threads_done);
+        close_event(proc->stdin_event);
+        close_mutex(proc->mutex);
     }
-    if (free_here) {
-        if (proc->handles_valid) {
-            close_event(proc->threads_done);
-            close_event(proc->stdin_event);
-            close_mutex(proc->mutex);
-        }
-        free(proc);
-    }
+    free(proc);
     port_log(port, REX_LOG_DEBUG, "proc release done");
 }
 

@@ -72,7 +72,6 @@ struct rex_port {
     rex_size head;
     rex_size count;
     rex_size capacity;
-    rex_u32 orphan_waits;
 };
 
 static void set_nonblocking(int fd)
@@ -198,18 +197,8 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
 
 void rex_port_close(rex_port *port)
 {
-    rex_u32 orphan_waits;
-
     if (port == NULL)
         return;
-    pthread_mutex_lock(&port->mutex);
-    orphan_waits = port->orphan_waits;
-    pthread_mutex_unlock(&port->mutex);
-    if (orphan_waits != 0U) {
-        fprintf(stderr, "posix port retained for %lu orphan waiter(s)\n",
-                (unsigned long)orphan_waits);
-        return;
-    }
     if (port->wake_valid) {
         if (close(port->wake_read) != 0)
             log_posix_failure(__FILE__, __LINE__, "close(wake_read)", errno, (unsigned long)port->wake_read);
@@ -301,6 +290,17 @@ int rex_port_stop_requested(const rex_port *port)
     return rex_stop_flag != 0;
 }
 
+typedef struct rex_wait rex_wait;
+
+struct rex_wait {
+    pthread_mutex_t mutex;
+    rex_port *port;
+    rex_u64 token;
+    pid_t pid;
+    rex_proc *proc;
+    unsigned refs;
+};
+
 struct rex_proc {
     rex_port *port;
     rex_u64 token;
@@ -309,11 +309,9 @@ struct rex_proc {
     int output_fd;
     pthread_t reader;
     pthread_t writer;
-    pthread_t waiter;
     rex_bool reader_started;
     rex_bool writer_started;
-    rex_bool waiter_done;
-    rex_bool released;
+    rex_wait *wait;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     rex_buf stdin_queue;
@@ -322,9 +320,6 @@ struct rex_proc {
     rex_bool stopping;
     rex_bool output_paused;
     rex_bool output_finish;
-    rex_bool exit_reported;
-    int exit_code;
-    int exit_signal;
 };
 
 static rex_bool proc_output_paused(rex_proc *proc)
@@ -612,18 +607,53 @@ static void *writer_main(void *argument)
     return NULL;
 }
 
+static rex_wait *wait_create(rex_proc *proc)
+{
+    rex_wait *wait = (rex_wait *)calloc(1U, sizeof(*wait));
+
+    if (wait == NULL)
+        return NULL;
+    if (pthread_mutex_init(&wait->mutex, NULL) != 0) {
+        free(wait);
+        return NULL;
+    }
+    wait->port = proc->port;
+    wait->token = proc->token;
+    wait->pid = proc->pid;
+    wait->proc = proc;
+    wait->refs = 2U;
+    return wait;
+}
+
+static void wait_detach(rex_wait *wait)
+{
+    rex_bool free_here;
+
+    if (wait == NULL)
+        return;
+    pthread_mutex_lock(&wait->mutex);
+    wait->port = NULL;
+    wait->proc = NULL;
+    free_here = (--wait->refs == 0U);
+    pthread_mutex_unlock(&wait->mutex);
+    if (free_here) {
+        pthread_mutex_destroy(&wait->mutex);
+        free(wait);
+    }
+}
+
 static void *waiter_main(void *argument)
 {
-    rex_proc *proc = (rex_proc *)argument;
+    rex_wait *wait = (rex_wait *)argument;
     int status = 0;
     int code = 1;
     int signal_number = 0;
-    int released = 0;
     pid_t result;
     rex_event event;
+    rex_bool free_here;
 
     do {
-        result = waitpid(proc->pid, &status, 0);
+        result = waitpid(wait->pid, &status, 0);
     } while (result < 0 && errno == EINTR);
     if (result >= 0) {
         if (WIFEXITED(status))
@@ -633,36 +663,27 @@ static void *waiter_main(void *argument)
             code = 0;
         }
     }
-    pthread_mutex_lock(&proc->mutex);
-    released = proc->released;
-    pthread_mutex_unlock(&proc->mutex);
-
     memset(&event, 0, sizeof(event));
     event.type = REX_EVENT_EXIT;
-    event.token = proc->token;
-    event.proc = released ? NULL : proc;
+    event.token = wait->token;
     event.code = code;
     event.signal = signal_number;
     event.result = REX_OK;
-    (void)rex_port_post_event(proc->port, &event, NULL);
 
-    pthread_mutex_lock(&proc->mutex);
-    proc->exit_reported = REX_TRUE;
-    proc->pid = 0;
-    proc->exit_code = code;
-    proc->exit_signal = signal_number;
-    proc->waiter_done = REX_TRUE;
-    released = proc->released;
-    pthread_mutex_unlock(&proc->mutex);
-
-    if (released) {
-        pthread_cond_destroy(&proc->cond);
-        pthread_mutex_destroy(&proc->mutex);
-        pthread_mutex_lock(&proc->port->mutex);
-        if (proc->port->orphan_waits > 0U)
-            --proc->port->orphan_waits;
-        pthread_mutex_unlock(&proc->port->mutex);
-        free(proc);
+    pthread_mutex_lock(&wait->mutex);
+    if (wait->proc != NULL) {
+        pthread_mutex_lock(&wait->proc->mutex);
+        wait->proc->pid = 0;
+        pthread_mutex_unlock(&wait->proc->mutex);
+        event.proc = wait->proc;
+    }
+    if (wait->port != NULL)
+        (void)rex_port_post_event(wait->port, &event, NULL);
+    free_here = (--wait->refs == 0U);
+    pthread_mutex_unlock(&wait->mutex);
+    if (free_here) {
+        pthread_mutex_destroy(&wait->mutex);
+        free(wait);
     }
     return NULL;
 }
@@ -1029,11 +1050,34 @@ rex_result rex_spawn(
     }
     rex_buf_init(&proc->stdin_queue);
     set_nonblocking(proc->stdin_fd);
+    proc->wait = wait_create(proc);
+    if (proc->wait == NULL) {
+        int status = 0;
+        pid_t waited;
+        proc_cancel(proc);
+        do {
+            waited = waitpid(proc->pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited < 0)
+            log_posix_failure(__FILE__, __LINE__, "waitpid(waiter init)", errno, (unsigned long)proc->pid);
+        if (proc->stdin_fd >= 0)
+            close(proc->stdin_fd);
+        if (proc->output_fd >= 0)
+            close(proc->output_fd);
+        pthread_cond_destroy(&proc->cond);
+        pthread_mutex_destroy(&proc->mutex);
+        rex_error_set(err, REX_ERR_NOMEM, "waiter allocation failed");
+        free(proc);
+        return REX_ERR_NOMEM;
+    }
     {
-        int rc = pthread_create(&proc->waiter, NULL, waiter_main, proc);
+        pthread_t waiter;
+        int rc = pthread_create(&waiter, NULL, waiter_main, proc->wait);
         if (rc != 0) {
             int status = 0;
             pid_t waited;
+            wait_detach(proc->wait);
+            proc->wait = NULL;
             proc_cancel(proc);
             do {
                 waited = waitpid(proc->pid, &status, 0);
@@ -1057,7 +1101,7 @@ rex_result rex_spawn(
             return REX_ERR_IO;
         }
         {
-            int detach_rc = pthread_detach(proc->waiter);
+            int detach_rc = pthread_detach(waiter);
             if (detach_rc != 0)
                 log_posix_failure(__FILE__, __LINE__, "pthread_detach(waiter)", detach_rc, 0UL);
         }
@@ -1156,13 +1200,13 @@ void rex_proc_kill(rex_proc *proc)
 
 static void proc_release_common(rex_proc *proc, rex_bool terminate)
 {
-    rex_bool free_here = REX_FALSE;
-    rex_port *port;
+    rex_bool joined = REX_TRUE;
     int rc;
 
     if (proc == NULL)
         return;
-    port = proc->port;
+    wait_detach(proc->wait);
+    proc->wait = NULL;
     if (terminate)
         proc_cancel(proc);
     else
@@ -1171,15 +1215,21 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
         rc = pthread_join(proc->writer, NULL);
         if (rc != 0) {
             log_posix_failure(__FILE__, __LINE__, "pthread_join(writer)", rc, 0UL);
-            _exit(1);
+            joined = REX_FALSE;
         }
     }
     if (proc->reader_started) {
         rc = pthread_join(proc->reader, NULL);
         if (rc != 0) {
             log_posix_failure(__FILE__, __LINE__, "pthread_join(reader)", rc, 0UL);
-            _exit(1);
+            joined = REX_FALSE;
         }
+    }
+    if (!joined) {
+        /* A worker still references this process; leave it allocated rather
+           than freeing memory the worker may still touch. */
+        log_posix_failure(__FILE__, __LINE__, "proc release abandoned", 0, (unsigned long)proc->pid);
+        return;
     }
     if (proc->stdin_fd >= 0 && close(proc->stdin_fd) != 0)
         log_posix_failure(__FILE__, __LINE__, "close(stdin_fd)", errno, (unsigned long)proc->stdin_fd);
@@ -1188,35 +1238,13 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
     proc->stdin_fd = -1;
     proc->output_fd = -1;
     rex_buf_free(&proc->stdin_queue);
-
-    rc = pthread_mutex_lock(&proc->mutex);
-    if (rc != 0) {
-        log_posix_failure(__FILE__, __LINE__, "pthread_mutex_lock(release)", rc, 0UL);
-        _exit(1);
-    }
-    proc->released = REX_TRUE;
-    if (proc->waiter_done)
-        free_here = REX_TRUE;
-    else {
-        rc = pthread_mutex_lock(&port->mutex);
-        if (rc != 0) {
-            log_posix_failure(__FILE__, __LINE__, "pthread_mutex_lock(orphan)", rc, 0UL);
-            _exit(1);
-        }
-        ++port->orphan_waits;
-        pthread_mutex_unlock(&port->mutex);
-    }
-    pthread_mutex_unlock(&proc->mutex);
-
-    if (free_here) {
-        rc = pthread_cond_destroy(&proc->cond);
-        if (rc != 0)
-            log_posix_failure(__FILE__, __LINE__, "pthread_cond_destroy", rc, 0UL);
-        rc = pthread_mutex_destroy(&proc->mutex);
-        if (rc != 0)
-            log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
-        free(proc);
-    }
+    rc = pthread_cond_destroy(&proc->cond);
+    if (rc != 0)
+        log_posix_failure(__FILE__, __LINE__, "pthread_cond_destroy", rc, 0UL);
+    rc = pthread_mutex_destroy(&proc->mutex);
+    if (rc != 0)
+        log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
+    free(proc);
 }
 
 void rex_proc_release(rex_proc *proc)
