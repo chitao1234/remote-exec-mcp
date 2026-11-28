@@ -115,7 +115,7 @@ void rex_tlv_reader_init(rex_tlv_reader *reader, rex_view bytes)
     reader->offset = 0U;
 }
 
-rex_result rex_uvarint_read(
+rex_uvarint_status rex_uvarint_read_incremental(
     const rex_u8 *data,
     rex_size len,
     rex_size *offset,
@@ -124,32 +124,85 @@ rex_result rex_uvarint_read(
 )
 {
     rex_u64 result = 0U;
+    rex_size position;
     unsigned index;
+
+    if (data == NULL || offset == NULL || out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid varint arguments");
+        return REX_UVARINT_INVALID;
+    }
+    position = *offset;
+    if (position >= len)
+        return REX_UVARINT_NEED_MORE;
+
+    /* One-byte and two-byte values dominate; keep them out of the loop. */
+    {
+        rex_u8 first = data[position];
+        if ((first & 0x80U) == 0U) {
+            *out = (rex_u64)first;
+            *offset = position + 1U;
+            return REX_UVARINT_OK;
+        }
+        if (len - position >= 2U) {
+            rex_u8 second = data[position + 1U];
+            if ((second & 0x80U) == 0U) {
+                if (second == 0U) {
+                    rex_error_set(err, REX_ERR_INVALID, "non-canonical varint");
+                    return REX_UVARINT_INVALID;
+                }
+                *out = (rex_u64)(first & 0x7fU)
+                    | ((rex_u64)second << 7U);
+                *offset = position + 2U;
+                return REX_UVARINT_OK;
+            }
+        }
+    }
 
     for (index = 0U; index < 10U; ++index) {
         rex_u8 byte;
-        if (*offset >= len) {
-            rex_error_set(err, REX_ERR_INVALID, "truncated varint");
-            return REX_ERR_INVALID;
-        }
-        byte = data[*offset];
-        ++(*offset);
+        if (position >= len)
+            return REX_UVARINT_NEED_MORE;
+        byte = data[position++];
         if (index == 9U && byte > 1U) {
             rex_error_set(err, REX_ERR_INVALID, "varint overflow");
-            return REX_ERR_INVALID;
+            return REX_UVARINT_INVALID;
         }
         result |= (rex_u64)(byte & 0x7fU) << (index * 7U);
         if ((byte & 0x80U) == 0U) {
             if (index > 0U && byte == 0U) {
                 rex_error_set(err, REX_ERR_INVALID, "non-canonical varint");
-                return REX_ERR_INVALID;
+                return REX_UVARINT_INVALID;
             }
             *out = result;
-            return REX_OK;
+            *offset = position;
+            return REX_UVARINT_OK;
         }
     }
     rex_error_set(err, REX_ERR_INVALID, "varint overflow");
-    return REX_ERR_INVALID;
+    return REX_UVARINT_INVALID;
+}
+
+rex_result rex_uvarint_read(
+    const rex_u8 *data,
+    rex_size len,
+    rex_size *offset,
+    rex_u64 *out,
+    rex_error *err
+)
+{
+    rex_uvarint_status status = rex_uvarint_read_incremental(
+        data,
+        len,
+        offset,
+        out,
+        err
+    );
+
+    if (status == REX_UVARINT_NEED_MORE) {
+        rex_error_set(err, REX_ERR_INVALID, "truncated varint");
+        return REX_ERR_INVALID;
+    }
+    return (status == REX_UVARINT_OK) ? REX_OK : REX_ERR_INVALID;
 }
 
 rex_result rex_uvarint_decode(rex_view bytes, rex_u64 *out, rex_error *err)
@@ -177,20 +230,19 @@ rex_size rex_uvarint_size(rex_u64 value)
 
 rex_result rex_uvarint_write(rex_buf *out, rex_u64 value, rex_error *err)
 {
-    rex_u8 byte;
-    rex_result result;
+    rex_u8 buffer[10];
+    rex_size count = 0U;
 
-    for (;;) {
-        byte = (rex_u8)(value & 0x7fU);
+    if (value < 0x80U)
+        return rex_buf_append_u8(out, (rex_u8)value, err);
+    do {
+        rex_u8 byte = (rex_u8)(value & 0x7fU);
         value >>= 7U;
         if (value != 0U)
             byte |= 0x80U;
-        result = rex_buf_append_u8(out, byte, err);
-        if (result != REX_OK)
-            return result;
-        if (value == 0U)
-            return REX_OK;
-    }
+        buffer[count++] = byte;
+    } while (value != 0U);
+    return rex_buf_append(out, buffer, count, err);
 }
 
 rex_tlv_result rex_tlv_next(rex_tlv_reader *reader, rex_tlv_field *field, rex_error *err)

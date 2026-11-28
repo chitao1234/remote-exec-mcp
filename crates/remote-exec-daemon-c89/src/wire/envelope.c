@@ -46,12 +46,20 @@ rex_envelope_status rex_envelope_decode_limited(
     rex_size offset = 0U;
     rex_u64 length;
     rex_u8 raw_kind;
-    rex_result result;
+    rex_uvarint_status length_status;
 
     *consumed = 0U;
-    result = rex_uvarint_read(input.data, input.len, &offset, &length, err);
-    if (result != REX_OK)
+    length_status = rex_uvarint_read_incremental(
+        input.data,
+        input.len,
+        &offset,
+        &length,
+        err
+    );
+    if (length_status == REX_UVARINT_NEED_MORE)
         return REX_ENVELOPE_TRUNCATED;
+    if (length_status != REX_UVARINT_OK)
+        return REX_ENVELOPE_INVALID;
     if (length == 0U) {
         rex_error_set(err, REX_ERR_INVALID, "zero envelope length");
         return REX_ENVELOPE_INVALID;

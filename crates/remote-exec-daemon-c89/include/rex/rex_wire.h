@@ -65,6 +65,20 @@ rex_tlv_result rex_tlv_next(rex_tlv_reader *reader, rex_tlv_field *field, rex_er
 
 rex_size rex_uvarint_size(rex_u64 value);
 rex_result rex_uvarint_write(rex_buf *out, rex_u64 value, rex_error *err);
+
+typedef enum {
+    REX_UVARINT_OK = 0,
+    REX_UVARINT_NEED_MORE,
+    REX_UVARINT_INVALID
+} rex_uvarint_status;
+
+rex_uvarint_status rex_uvarint_read_incremental(
+    const rex_u8 *data,
+    rex_size len,
+    rex_size *offset,
+    rex_u64 *out,
+    rex_error *err
+);
 rex_result rex_uvarint_read(
     const rex_u8 *data,
     rex_size len,

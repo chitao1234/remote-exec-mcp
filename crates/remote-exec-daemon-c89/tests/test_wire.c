@@ -56,6 +56,44 @@ static void test_varint(void)
     buffer[9] = 0x02U;
     offset = 0U;
     CHECK(rex_uvarint_read(buffer, 10U, &offset, &value, NULL) == REX_ERR_INVALID);
+
+    /* Incremental status must distinguish truncation from malformed input. */
+    buffer[0] = 0xACU;
+    buffer[1] = 0x02U;
+    offset = 0U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 2U, &offset, &value, NULL)
+        == REX_UVARINT_OK
+    );
+    CHECK(value == 300U && offset == 2U);
+    buffer[0] = 0x80U;
+    offset = 0U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 1U, &offset, &value, NULL)
+        == REX_UVARINT_NEED_MORE
+    );
+    CHECK(offset == 0U);
+    buffer[1] = 0x00U;
+    offset = 0U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 2U, &offset, &value, NULL)
+        == REX_UVARINT_INVALID
+    );
+    memset(buffer, 0xFFU, 9U);
+    buffer[9] = 0x01U;
+    offset = 0U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL)
+        == REX_UVARINT_OK
+    );
+    CHECK(value == 0xFFFFFFFFFFFFFFFFULL);
+    memset(buffer, 0x80U, 9U);
+    buffer[9] = 0x02U;
+    offset = 0U;
+    CHECK(
+        rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL)
+        == REX_UVARINT_INVALID
+    );
     rex_buf_free(&out);
 }
 
@@ -107,6 +145,42 @@ static void test_envelope(void)
               NULL
           )
           == REX_ENVELOPE_INVALID);
+
+    {
+        static const rex_u8 truncated_length[1] = { 0x80U };
+        static const rex_u8 noncanonical_length[4] = {
+            0x83U, 0x00U, (rex_u8)REX_MSG_ACTIVATE, 0x00U
+        };
+        rex_u8 overflow_length[11];
+
+        CHECK(rex_envelope_decode(
+                  view_of(truncated_length, sizeof(truncated_length)),
+                  &kind,
+                  &decoded,
+                  &consumed,
+                  NULL
+              )
+              == REX_ENVELOPE_TRUNCATED);
+        CHECK(rex_envelope_decode(
+                  view_of(noncanonical_length, sizeof(noncanonical_length)),
+                  &kind,
+                  &decoded,
+                  &consumed,
+                  NULL
+              )
+              == REX_ENVELOPE_INVALID);
+        memset(overflow_length, 0x80U, 9U);
+        overflow_length[9] = 0x02U;
+        overflow_length[10] = (rex_u8)REX_MSG_ACTIVATE;
+        CHECK(rex_envelope_decode(
+                  view_of(overflow_length, sizeof(overflow_length)),
+                  &kind,
+                  &decoded,
+                  &consumed,
+                  NULL
+              )
+              == REX_ENVELOPE_INVALID);
+    }
     rex_buf_free(&out);
 }
 
