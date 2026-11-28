@@ -1462,6 +1462,49 @@ static rex_bool start_thread(int *tid, void (*entry)(void *), rex_proc *proc)
     return *tid != -1;
 }
 
+static rex_result convert_spawn_request(
+    const rex_spawn_req *request,
+    rex_spawn_req *converted,
+    char **command,
+    char **workdir,
+    char **shell,
+    rex_error *err
+)
+{
+    rex_result result;
+
+    *command = NULL;
+    *workdir = NULL;
+    *shell = NULL;
+    *converted = *request;
+    result = rex_encoding_input(request->command, command, err);
+    if (result != REX_OK)
+        goto done;
+    converted->command = *command;
+    if (request->workdir != NULL) {
+        result = rex_encoding_input(request->workdir, workdir, err);
+        if (result != REX_OK)
+            goto done;
+        converted->workdir = *workdir;
+    }
+    if (request->shell != NULL) {
+        result = rex_encoding_input(request->shell, shell, err);
+        if (result != REX_OK)
+            goto done;
+        converted->shell = *shell;
+    }
+    return REX_OK;
+
+done:
+    free(*command);
+    free(*workdir);
+    free(*shell);
+    *command = NULL;
+    *workdir = NULL;
+    *shell = NULL;
+    return result;
+}
+
 rex_result rex_spawn(
     rex_port *port,
     const rex_spawn_req *req,
@@ -1474,6 +1517,10 @@ rex_result rex_spawn(
     PID pid = 0U;
     HFILE stdin_write = REX_OS2_NO_HANDLE;
     HFILE output_read = REX_OS2_NO_HANDLE;
+    rex_spawn_req converted;
+    char *converted_command = NULL;
+    char *converted_workdir = NULL;
+    char *converted_shell = NULL;
     rex_result result;
     APIRET rc;
 
@@ -1499,7 +1546,29 @@ rex_result rex_spawn(
     proc->reader_tid = -1;
     proc->writer_tid = -1;
     proc->waiter_tid = -1;
-    result = spawn_helper(port, req, &pid, &stdin_write, &output_read, err);
+    result = convert_spawn_request(
+        req,
+        &converted,
+        &converted_command,
+        &converted_workdir,
+        &converted_shell,
+        err
+    );
+    if (result != REX_OK) {
+        free(proc);
+        return result;
+    }
+    result = spawn_helper(
+        port,
+        &converted,
+        &pid,
+        &stdin_write,
+        &output_read,
+        err
+    );
+    free(converted_command);
+    free(converted_workdir);
+    free(converted_shell);
     if (result != REX_OK) {
         free(proc);
         return result;

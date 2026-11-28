@@ -146,7 +146,9 @@ when a test fails.
 - OS/2 exec output is converted from the child process code page to UTF-8.
   If code-page decoding fails, the stream falls back to UTF-8 sanitization.
   Spawned children receive a UTF-8 locale (`LANG`, `LC_CTYPE`, `LC_ALL`) for
-  kLIBC/libcn programs. Input command conversion is not implemented yet.
+  kLIBC/libcn programs. Commands, workdirs, and shell paths from the broker
+  are converted from UTF-8 to the process code page; kLIBC shell command-line
+  handling is not implemented yet.
 
 ## Notes
 

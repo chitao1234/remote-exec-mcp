@@ -153,6 +153,7 @@ static int poolable_esid(unsigned short esid)
     case ESID_dbcs_data:
     case ESID_dbcs_pc:
     case ESID_dbcs_ebcdic:
+    case ESID_utf_8:
         return 1;
     default:
         return 0;
@@ -734,4 +735,139 @@ rex_result rex_encoding_output(
     );
     rex_buf_free(&raw);
     return result;
+}
+
+static char *copy_input_string(const char *text)
+{
+    rex_size length = strlen(text);
+    char *copy = (char *)malloc(length + 1U);
+
+    if (copy == NULL)
+        return NULL;
+    memcpy(copy, text, length + 1U);
+    return copy;
+}
+
+rex_result rex_encoding_input(const char *text, char **out, rex_error *err)
+{
+    UconvObject utf8_object = NULL;
+    UconvObject target_object = NULL;
+    char *result = NULL;
+    UniChar *ucs = NULL;
+    UniChar *ucs_input;
+    UniChar *ucs_output;
+    void *input;
+    void *output;
+    size_t bytes;
+    size_t capacity;
+    size_t inbytes;
+    size_t inchars;
+    size_t outchars;
+    size_t outbytes;
+    size_t written;
+    size_t encoded;
+    size_t substitutions = 0U;
+    int utf8_poolable = 0;
+    int target_poolable = 0;
+    int rc;
+
+    if (out == NULL || text == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid input conversion");
+        return REX_ERR_INVALID;
+    }
+    *out = NULL;
+    if (!ensure_plan(err))
+        return REX_ERR_NOMEM;
+    bytes = strlen(text);
+    if (encoding_plan->primary == REX_CP_UTF8
+        || all_ascii((const rex_u8 *)text, bytes)) {
+        result = copy_input_string(text);
+        if (result == NULL) {
+            rex_error_set(err, REX_ERR_NOMEM, "input conversion allocation failed");
+            return REX_ERR_NOMEM;
+        }
+        *out = result;
+        return REX_OK;
+    }
+    utf8_object = pool_take(REX_CP_UTF8, &utf8_poolable);
+    if (utf8_object == NULL) {
+        rex_error_set(err, REX_ERR_UNSUPPORTED, "cannot create UTF-8 conversion");
+        return REX_ERR_UNSUPPORTED;
+    }
+    target_object = pool_take(encoding_plan->primary, &target_poolable);
+    if (target_object == NULL) {
+        pool_put(REX_CP_UTF8, utf8_object, utf8_poolable);
+        rex_error_set(err, REX_ERR_UNSUPPORTED, "cannot create codepage conversion");
+        return REX_ERR_UNSUPPORTED;
+    }
+
+    capacity = bytes + 1U;
+    ucs = (UniChar *)malloc(capacity * sizeof(UniChar));
+    if (ucs == NULL) {
+        pool_put(REX_CP_UTF8, utf8_object, utf8_poolable);
+        pool_put(encoding_plan->primary, target_object, target_poolable);
+        rex_error_set(err, REX_ERR_NOMEM, "input conversion allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    input = (void *)text;
+    inbytes = bytes;
+    ucs_output = ucs;
+    outchars = capacity;
+    rc = UniUconvToUcs(
+        utf8_object,
+        &input,
+        &inbytes,
+        &ucs_output,
+        &outchars,
+        &substitutions
+    );
+    written = capacity - outchars;
+    if (rc != ULS_SUCCESS || inbytes != 0U || substitutions != 0U) {
+        pool_put(REX_CP_UTF8, utf8_object, utf8_poolable);
+        pool_put(encoding_plan->primary, target_object, target_poolable);
+        free(ucs);
+        rex_error_set(err, REX_ERR_INVALID, "command is not valid UTF-8");
+        return REX_ERR_INVALID;
+    }
+
+    encoded = (written + 1U) * 8U + 1U;
+    result = (char *)malloc(encoded);
+    if (result == NULL) {
+        pool_put(REX_CP_UTF8, utf8_object, utf8_poolable);
+        pool_put(encoding_plan->primary, target_object, target_poolable);
+        free(ucs);
+        rex_error_set(err, REX_ERR_NOMEM, "input conversion allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    ucs_input = ucs;
+    inchars = written;
+    output = result;
+    outbytes = encoded - 1U;
+    substitutions = 0U;
+    rc = UniUconvFromUcs(
+        target_object,
+        &ucs_input,
+        &inchars,
+        &output,
+        &outbytes,
+        &substitutions
+    );
+    if (rc != ULS_SUCCESS || inchars != 0U || substitutions != 0U) {
+        pool_put(REX_CP_UTF8, utf8_object, utf8_poolable);
+        pool_put(encoding_plan->primary, target_object, target_poolable);
+        free(ucs);
+        free(result);
+        rex_error_set(
+            err,
+            REX_ERR_INVALID,
+            "command cannot be encoded in the process codepage"
+        );
+        return REX_ERR_INVALID;
+    }
+    result[(encoded - 1U) - outbytes] = '\0';
+    pool_put(REX_CP_UTF8, utf8_object, utf8_poolable);
+    pool_put(encoding_plan->primary, target_object, target_poolable);
+    free(ucs);
+    *out = result;
+    return REX_OK;
 }
