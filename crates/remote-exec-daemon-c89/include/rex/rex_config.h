@@ -25,6 +25,8 @@ typedef struct {
     rex_bool reverse_allow_insecure_http;
     rex_u32 max_open_sessions;
     rex_u32 request_timeout_ms;
+    rex_u32 spawn_timeout_ms;
+    rex_u32 abandon_timeout_ms;
     rex_u32 max_envelope_bytes;
     rex_log_level log_level;
 } rex_config;

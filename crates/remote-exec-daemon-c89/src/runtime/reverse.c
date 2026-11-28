@@ -993,7 +993,7 @@ static rex_result handle_exec_open(
     spawn.workdir = request->has_workdir
         ? request->workdir.data
         : (core->config.workdir[0] != '\0' ? core->config.workdir : NULL);
-    spawn.spawn_timeout_ms = core->config.request_timeout_ms;
+    spawn.spawn_timeout_ms = core->config.spawn_timeout_ms;
     result = rex_spawn(core->port, &spawn, session->token, &proc, err);
     rex_arena_reset(&state->arena);
     if (result != REX_OK) {
