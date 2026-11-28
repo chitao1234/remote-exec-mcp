@@ -26,6 +26,40 @@ static void stop_handler(int signal_number)
     rex_stop_flag = 1;
 }
 
+static char posix_error_text[160];
+
+static void log_posix_failure(
+    const char *file,
+    int line,
+    const char *api,
+    int error,
+    unsigned long value
+)
+{
+    fprintf(
+        stderr,
+        "posix %s failed errno=%d value=%lu at %s:%d\n",
+        api,
+        error,
+        value,
+        file,
+        line
+    );
+}
+
+static void posix_fail(rex_error *err, const char *stage)
+{
+    int saved = errno;
+    snprintf(
+        posix_error_text,
+        sizeof(posix_error_text),
+        "%s (errno=%d)",
+        stage,
+        saved
+    );
+    rex_error_set(err, REX_ERR_IO, posix_error_text);
+}
+
 struct rex_port {
     rex_log_level level;
     rex_block_pool *blocks;
@@ -42,15 +76,23 @@ struct rex_port {
 static void set_nonblocking(int fd)
 {
     int flags = fcntl(fd, F_GETFL, 0);
-    if (flags >= 0)
-        (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags < 0) {
+        log_posix_failure(__FILE__, __LINE__, "fcntl(F_GETFL)", errno, (unsigned long)fd);
+        return;
+    }
+    if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+        log_posix_failure(__FILE__, __LINE__, "fcntl(O_NONBLOCK)", errno, (unsigned long)fd);
 }
 
 static void set_cloexec(int fd)
 {
     int flags = fcntl(fd, F_GETFD, 0);
-    if (flags >= 0)
-        (void)fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+    if (flags < 0) {
+        log_posix_failure(__FILE__, __LINE__, "fcntl(F_GETFD)", errno, (unsigned long)fd);
+        return;
+    }
+    if (fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0)
+        log_posix_failure(__FILE__, __LINE__, "fcntl(FD_CLOEXEC)", errno, (unsigned long)fd);
 }
 
 static void wake_byte(rex_port *port)
@@ -63,6 +105,8 @@ static void wake_byte(rex_port *port)
     do {
         result = write(port->wake_write, &byte, 1U);
     } while (result < 0 && errno == EINTR);
+    if (result < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+        log_posix_failure(__FILE__, __LINE__, "write(port wake)", errno, (unsigned long)port->wake_write);
 }
 
 static rex_bool ensure_events(rex_port *port, rex_error *err)
@@ -102,8 +146,8 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         return REX_ERR_NOMEM;
     }
     if (pipe(pipe_fds) != 0) {
+        posix_fail(err, "port wake pipe failed");
         free(port);
-        rex_error_set(err, REX_ERR_IO, "port wake pipe failed");
         return REX_ERR_IO;
     }
     port->wake_read = pipe_fds[0];
@@ -112,18 +156,29 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
     set_nonblocking(port->wake_write);
     set_cloexec(port->wake_read);
     set_cloexec(port->wake_write);
-    if (pthread_mutex_init(&port->mutex, NULL) != 0) {
-        close(port->wake_read);
-        close(port->wake_write);
-        free(port);
-        rex_error_set(err, REX_ERR_IO, "port mutex init failed");
-        return REX_ERR_IO;
+    {
+        int rc = pthread_mutex_init(&port->mutex, NULL);
+        if (rc != 0) {
+            close(port->wake_read);
+            close(port->wake_write);
+            free(port);
+            snprintf(
+                posix_error_text,
+                sizeof(posix_error_text),
+                "port mutex init failed (error %d)",
+                rc
+            );
+            rex_error_set(err, REX_ERR_IO, posix_error_text);
+            return REX_ERR_IO;
+        }
     }
     port->wake_valid = REX_TRUE;
     port->level = REX_LOG_INFO;
     rex_stop_flag = 0;
-    (void)signal(SIGTERM, stop_handler);
-    (void)signal(SIGINT, stop_handler);
+    if (signal(SIGTERM, stop_handler) == SIG_ERR)
+        log_posix_failure(__FILE__, __LINE__, "signal(SIGTERM)", errno, 0UL);
+    if (signal(SIGINT, stop_handler) == SIG_ERR)
+        log_posix_failure(__FILE__, __LINE__, "signal(SIGINT)", errno, 0UL);
     *out = port;
     return REX_OK;
 }
@@ -133,9 +188,15 @@ void rex_port_close(rex_port *port)
     if (port == NULL)
         return;
     if (port->wake_valid) {
-        close(port->wake_read);
-        close(port->wake_write);
-        pthread_mutex_destroy(&port->mutex);
+        if (close(port->wake_read) != 0)
+            log_posix_failure(__FILE__, __LINE__, "close(wake_read)", errno, (unsigned long)port->wake_read);
+        if (close(port->wake_write) != 0)
+            log_posix_failure(__FILE__, __LINE__, "close(wake_write)", errno, (unsigned long)port->wake_write);
+        {
+            int rc = pthread_mutex_destroy(&port->mutex);
+            if (rc != 0)
+                log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy(port)", rc, 0UL);
+        }
     }
     free(port->events);
     free(port);
@@ -504,8 +565,15 @@ static void proc_stop(rex_proc *proc)
     pid = proc->pid;
     pthread_cond_broadcast(&proc->cond);
     pthread_mutex_unlock(&proc->mutex);
-    if (pid > 0 && kill(-pid, SIGKILL) != 0)
-        (void)kill(pid, SIGKILL);
+    if (pid > 0) {
+        if (kill(-pid, SIGKILL) != 0) {
+            int group_error = errno;
+            if (kill(pid, SIGKILL) != 0)
+                log_posix_failure(__FILE__, __LINE__, "kill(proc group and pid)", errno, (unsigned long)pid);
+            else
+                log_posix_failure(__FILE__, __LINE__, "kill(proc group)", group_error, (unsigned long)pid);
+        }
+    }
 }
 
 int rex_spawn_helper(int argc, char **argv)
@@ -562,18 +630,30 @@ static int resolve_shell(const char *shell, char *out, rex_size capacity, rex_er
     return 0;
 }
 
+static void child_note(const char *text, size_t length)
+{
+    ssize_t written = write(STDERR_FILENO, text, length);
+
+    (void)written;
+}
+
+#define CHILD_NOTE(text) child_note((text), sizeof(text) - 1U)
+
 static void child_fail(int error_fd, int code)
 {
     int error = errno;
-    ssize_t ignored = write(error_fd, &error, sizeof(error));
-    (void)ignored;
+    ssize_t written = write(error_fd, &error, sizeof(error));
+
+    if (written != (ssize_t)sizeof(error))
+        CHILD_NOTE("peer: cannot report child start error\n");
     _exit(code);
 }
 
 static void close_fd(int *fd)
 {
     if (*fd >= 0) {
-        close(*fd);
+        if (close(*fd) != 0)
+            log_posix_failure(__FILE__, __LINE__, "close", errno, (unsigned long)*fd);
         *fd = -1;
     }
 }
@@ -660,21 +740,21 @@ rex_result rex_spawn(
     argv[argc] = NULL;
 
     if (pipe(stdin_pipe) != 0) {
-        rex_error_set(err, REX_ERR_IO, "stdin pipe creation failed");
+        posix_fail(err, "stdin pipe creation failed");
         return REX_ERR_IO;
     }
     if (pipe(output_pipe) != 0) {
+        posix_fail(err, "output pipe creation failed");
         close_fd(&stdin_pipe[0]);
         close_fd(&stdin_pipe[1]);
-        rex_error_set(err, REX_ERR_IO, "output pipe creation failed");
         return REX_ERR_IO;
     }
     if (pipe(error_pipe) != 0) {
+        posix_fail(err, "exec status pipe creation failed");
         close_fd(&stdin_pipe[0]);
         close_fd(&stdin_pipe[1]);
         close_fd(&output_pipe[0]);
         close_fd(&output_pipe[1]);
-        rex_error_set(err, REX_ERR_IO, "exec status pipe creation failed");
         return REX_ERR_IO;
     }
     set_cloexec(stdin_pipe[0]);
@@ -686,19 +766,21 @@ rex_result rex_spawn(
 
     pid = fork();
     if (pid < 0) {
+        posix_fail(err, "process fork failed");
         close_fd(&stdin_pipe[0]);
         close_fd(&stdin_pipe[1]);
         close_fd(&output_pipe[0]);
         close_fd(&output_pipe[1]);
         close_fd(&error_pipe[0]);
         close_fd(&error_pipe[1]);
-        rex_error_set(err, REX_ERR_IO, "process fork failed");
         return REX_ERR_IO;
     }
     if (pid == 0) {
         close(error_pipe[0]);
-        (void)signal(SIGPIPE, SIG_DFL);
-        (void)setpgid(0, 0);
+        if (signal(SIGPIPE, SIG_DFL) == SIG_ERR)
+            CHILD_NOTE("peer: signal(SIGPIPE) failed\n");
+        if (setpgid(0, 0) != 0)
+            CHILD_NOTE("peer: setpgid(0, 0) failed\n");
         if (dup2(stdin_pipe[0], STDIN_FILENO) < 0
             || dup2(output_pipe[1], STDOUT_FILENO) < 0
             || dup2(output_pipe[1], STDERR_FILENO) < 0) {
@@ -715,7 +797,8 @@ rex_result rex_spawn(
         execve(shell_path, argv, environ);
         child_fail(error_pipe[1], 127);
     }
-    (void)setpgid(pid, pid);
+    if (setpgid(pid, pid) != 0 && errno != EACCES)
+        log_posix_failure(__FILE__, __LINE__, "setpgid(parent)", errno, (unsigned long)pid);
     close_fd(&stdin_pipe[0]);
     close_fd(&output_pipe[1]);
     close_fd(&error_pipe[1]);
@@ -732,8 +815,8 @@ rex_result rex_spawn(
             close_fd(&error_pipe[0]);
             close_fd(&stdin_pipe[1]);
             close_fd(&output_pipe[0]);
-            (void)kill(-pid, SIGKILL);
-            (void)kill(pid, SIGKILL);
+            if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
+                log_posix_failure(__FILE__, __LINE__, "kill(spawn cleanup)", errno, (unsigned long)pid);
             while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
             }
             if (has_error < 0) {
@@ -753,8 +836,8 @@ rex_result rex_spawn(
     if (proc == NULL) {
         close_fd(&stdin_pipe[1]);
         close_fd(&output_pipe[0]);
-        (void)kill(-pid, SIGKILL);
-        (void)kill(pid, SIGKILL);
+        if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
+            log_posix_failure(__FILE__, __LINE__, "kill(spawn alloc cleanup)", errno, (unsigned long)pid);
         rex_error_set(err, REX_ERR_NOMEM, "process allocation failed");
         return REX_ERR_NOMEM;
     }
@@ -763,20 +846,71 @@ rex_result rex_spawn(
     proc->pid = pid;
     proc->stdin_fd = stdin_pipe[1];
     proc->output_fd = output_pipe[0];
-    pthread_mutex_init(&proc->mutex, NULL);
-    pthread_cond_init(&proc->cond, NULL);
+    {
+        int rc = pthread_mutex_init(&proc->mutex, NULL);
+        if (rc != 0) {
+            if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
+                log_posix_failure(__FILE__, __LINE__, "kill(mutex init cleanup)", errno, (unsigned long)pid);
+            close_fd(&proc->stdin_fd);
+            close_fd(&proc->output_fd);
+            snprintf(
+                posix_error_text,
+                sizeof(posix_error_text),
+                "process mutex init failed (error %d)",
+                rc
+            );
+            rex_error_set(err, REX_ERR_IO, posix_error_text);
+            free(proc);
+            return REX_ERR_IO;
+        }
+        rc = pthread_cond_init(&proc->cond, NULL);
+        if (rc != 0) {
+            if (kill(-pid, SIGKILL) != 0 && kill(pid, SIGKILL) != 0)
+                log_posix_failure(__FILE__, __LINE__, "kill(cond init cleanup)", errno, (unsigned long)pid);
+            close_fd(&proc->stdin_fd);
+            close_fd(&proc->output_fd);
+            pthread_mutex_destroy(&proc->mutex);
+            snprintf(
+                posix_error_text,
+                sizeof(posix_error_text),
+                "process condition init failed (error %d)",
+                rc
+            );
+            rex_error_set(err, REX_ERR_IO, posix_error_text);
+            free(proc);
+            return REX_ERR_IO;
+        }
+    }
     rex_buf_init(&proc->stdin_queue);
-    if (pthread_create(&proc->writer, NULL, writer_main, proc) != 0) {
-        proc_stop(proc);
-        rex_error_set(err, REX_ERR_IO, "stdin thread creation failed");
-        rex_proc_release(proc);
-        return REX_ERR_IO;
+    {
+        int rc = pthread_create(&proc->writer, NULL, writer_main, proc);
+        if (rc != 0) {
+            proc_stop(proc);
+            snprintf(
+                posix_error_text,
+                sizeof(posix_error_text),
+                "stdin thread creation failed (error %d)",
+                rc
+            );
+            rex_error_set(err, REX_ERR_IO, posix_error_text);
+            rex_proc_release(proc);
+            return REX_ERR_IO;
+        }
     }
     proc->writer_started = REX_TRUE;
-    if (pthread_create(&proc->reader, NULL, reader_main, proc) != 0) {
-        rex_error_set(err, REX_ERR_IO, "output thread creation failed");
-        rex_proc_release(proc);
-        return REX_ERR_IO;
+    {
+        int rc = pthread_create(&proc->reader, NULL, reader_main, proc);
+        if (rc != 0) {
+            snprintf(
+                posix_error_text,
+                sizeof(posix_error_text),
+                "output thread creation failed (error %d)",
+                rc
+            );
+            rex_error_set(err, REX_ERR_IO, posix_error_text);
+            rex_proc_release(proc);
+            return REX_ERR_IO;
+        }
     }
     proc->reader_started = REX_TRUE;
     if (pthread_create(&proc->waiter, NULL, waiter_main, proc) != 0) {
@@ -832,8 +966,13 @@ void rex_proc_interrupt(rex_proc *proc)
     pthread_mutex_unlock(&proc->mutex);
     if (pid <= 0)
         return;
-    if (kill(-pid, SIGINT) != 0)
-        (void)kill(pid, SIGINT);
+    if (kill(-pid, SIGINT) != 0) {
+        int group_error = errno;
+        if (kill(pid, SIGINT) != 0)
+            log_posix_failure(__FILE__, __LINE__, "kill(interrupt group and pid)", errno, (unsigned long)pid);
+        else
+            log_posix_failure(__FILE__, __LINE__, "kill(interrupt group)", group_error, (unsigned long)pid);
+    }
 }
 
 void rex_proc_kill(rex_proc *proc)
@@ -848,24 +987,44 @@ void rex_proc_release(rex_proc *proc)
     if (proc == NULL)
         return;
     proc_stop(proc);
-    if (proc->writer_started)
-        pthread_join(proc->writer, NULL);
-    if (proc->reader_started)
-        pthread_join(proc->reader, NULL);
+    if (proc->writer_started) {
+        int rc = pthread_join(proc->writer, NULL);
+        if (rc != 0)
+            log_posix_failure(__FILE__, __LINE__, "pthread_join(writer)", rc, 0UL);
+    }
+    if (proc->reader_started) {
+        int rc = pthread_join(proc->reader, NULL);
+        if (rc != 0)
+            log_posix_failure(__FILE__, __LINE__, "pthread_join(reader)", rc, 0UL);
+    }
     if (proc->waiter_started) {
-        pthread_join(proc->waiter, NULL);
+        int rc = pthread_join(proc->waiter, NULL);
+        if (rc != 0)
+            log_posix_failure(__FILE__, __LINE__, "pthread_join(waiter)", rc, 0UL);
     } else if (proc->pid > 0) {
         int status = 0;
-        while (waitpid(proc->pid, &status, 0) < 0 && errno == EINTR) {
-        }
+        pid_t waited;
+        do {
+            waited = waitpid(proc->pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited < 0)
+            log_posix_failure(__FILE__, __LINE__, "waitpid", errno, (unsigned long)proc->pid);
     }
-    if (proc->stdin_fd >= 0)
-        close(proc->stdin_fd);
-    if (proc->output_fd >= 0)
-        close(proc->output_fd);
+    if (proc->stdin_fd >= 0 && close(proc->stdin_fd) != 0)
+        log_posix_failure(__FILE__, __LINE__, "close(stdin_fd)", errno, (unsigned long)proc->stdin_fd);
+    if (proc->output_fd >= 0 && close(proc->output_fd) != 0)
+        log_posix_failure(__FILE__, __LINE__, "close(output_fd)", errno, (unsigned long)proc->output_fd);
     rex_buf_free(&proc->stdin_queue);
-    pthread_cond_destroy(&proc->cond);
-    pthread_mutex_destroy(&proc->mutex);
+    {
+        int rc = pthread_cond_destroy(&proc->cond);
+        if (rc != 0)
+            log_posix_failure(__FILE__, __LINE__, "pthread_cond_destroy", rc, 0UL);
+    }
+    {
+        int rc = pthread_mutex_destroy(&proc->mutex);
+        if (rc != 0)
+            log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
+    }
     free(proc);
 }
 

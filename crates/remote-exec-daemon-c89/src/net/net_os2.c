@@ -24,6 +24,34 @@ struct rex_net {
 static int net_initialized;
 static char net_error_text[128];
 
+static void net_log_failure(
+    const char *file,
+    int line,
+    const char *api,
+    int code,
+    unsigned long value
+)
+{
+    fprintf(
+        stderr,
+        "os2 net %s failed code=%d errno=%d value=%lu at %s:%d\n",
+        api,
+        code,
+        errno,
+        value,
+        file,
+        line
+    );
+}
+
+static void net_close_fd(int fd)
+{
+    int rc = soclose(fd);
+
+    if (rc != 0)
+        net_log_failure(__FILE__, __LINE__, "soclose", sock_errno(), (unsigned long)fd);
+}
+
 static void net_fail(rex_error *err, const char *stage, int code)
 {
     snprintf(
@@ -80,7 +108,7 @@ static int wait_fd(int fd, int writable, rex_u32 timeout_ms, rex_error *err)
         return 0;
     if (errno == EINTR)
         return wait_fd(fd, writable, timeout_ms, err);
-    rex_error_set(err, REX_ERR_IO, "socket select failed");
+    net_fail(err, "socket select failed", sock_errno());
     return -1;
 }
 
@@ -118,25 +146,30 @@ rex_result rex_net_connect(
     /* A spawned helper must not inherit the daemon's network socket. */
     {
         ULONG state = 0U;
-        if (DosQueryFHState(fd, &state) != NO_ERROR)
+        APIRET rc = DosQueryFHState(fd, &state);
+        if (rc != NO_ERROR) {
+            net_log_failure(__FILE__, __LINE__, "DosQueryFHState", (int)rc, (unsigned long)fd);
             state = 0U;
-        (void)DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
+        }
+        rc = DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
+        if (rc != NO_ERROR)
+            net_log_failure(__FILE__, __LINE__, "DosSetFHState", (int)rc, (unsigned long)fd);
     }
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
     address.sin_port = net_swap16(port);
     parsed = inet_addr((char *)host);
     if (parsed == INADDR_NONE) {
-        soclose(fd);
+        net_close_fd(fd);
         free(net);
         rex_error_set(err, REX_ERR_INVALID, "reverse host must be an IPv4 address");
         return REX_ERR_INVALID;
     }
     address.sin_addr.s_addr = parsed;
     if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-        soclose(fd);
+        net_fail(err, "socket connect failed", sock_errno());
+        net_close_fd(fd);
         free(net);
-        rex_error_set(err, REX_ERR_IO, "socket connect failed");
         return REX_ERR_IO;
     }
     net->fd = fd;
@@ -178,17 +211,26 @@ rex_result rex_net_listen(
     }
     {
         ULONG state = 0U;
-        if (DosQueryFHState(fd, &state) != NO_ERROR)
+        APIRET rc = DosQueryFHState(fd, &state);
+        if (rc != NO_ERROR) {
+            net_log_failure(__FILE__, __LINE__, "DosQueryFHState", (int)rc, (unsigned long)fd);
             state = 0U;
-        (void)DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
+        }
+        rc = DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
+        if (rc != NO_ERROR)
+            net_log_failure(__FILE__, __LINE__, "DosSetFHState", (int)rc, (unsigned long)fd);
     }
-    (void)setsockopt(
-        fd,
-        SOL_SOCKET,
-        SO_REUSEADDR,
-        (char *)&option,
-        (int)sizeof(option)
-    );
+    {
+        int rc = setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_REUSEADDR,
+            (char *)&option,
+            (int)sizeof(option)
+        );
+        if (rc != 0)
+            net_log_failure(__FILE__, __LINE__, "setsockopt(SO_REUSEADDR)", sock_errno(), (unsigned long)fd);
+    }
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
     address.sin_port = net_swap16(port);
@@ -197,7 +239,7 @@ rex_result rex_net_listen(
     } else {
         parsed = inet_addr((char *)host);
         if (parsed == INADDR_NONE) {
-            soclose(fd);
+            net_close_fd(fd);
             free(net);
             rex_error_set(err, REX_ERR_INVALID, "listen host must be an IPv4 address");
             return REX_ERR_INVALID;
@@ -207,19 +249,19 @@ rex_result rex_net_listen(
     length = (int)sizeof(address);
     if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
         net_fail(err, "socket bind failed", sock_errno());
-        soclose(fd);
+        net_close_fd(fd);
         free(net);
         return REX_ERR_IO;
     }
     if (listen(fd, 4) != 0) {
         net_fail(err, "socket listen failed", sock_errno());
-        soclose(fd);
+        net_close_fd(fd);
         free(net);
         return REX_ERR_IO;
     }
     if (getsockname(fd, (struct sockaddr *)&address, &length) != 0) {
         net_fail(err, "socket getsockname failed", sock_errno());
-        soclose(fd);
+        net_close_fd(fd);
         free(net);
         return REX_ERR_IO;
     }
@@ -258,18 +300,23 @@ rex_result rex_net_accept(
         fd = accept(listener->fd, (struct sockaddr *)&address, &length);
     } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        rex_error_set(err, REX_ERR_IO, "socket accept failed");
+        net_fail(err, "socket accept failed", sock_errno());
         return REX_ERR_IO;
     }
     {
         ULONG state = 0U;
-        if (DosQueryFHState(fd, &state) != NO_ERROR)
+        APIRET rc = DosQueryFHState(fd, &state);
+        if (rc != NO_ERROR) {
+            net_log_failure(__FILE__, __LINE__, "DosQueryFHState", (int)rc, (unsigned long)fd);
             state = 0U;
-        (void)DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
+        }
+        rc = DosSetFHState(fd, state | OPEN_FLAGS_NOINHERIT);
+        if (rc != NO_ERROR)
+            net_log_failure(__FILE__, __LINE__, "DosSetFHState", (int)rc, (unsigned long)fd);
     }
     net = (rex_net *)calloc(1U, sizeof(*net));
     if (net == NULL) {
-        soclose(fd);
+        net_close_fd(fd);
         rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
         return REX_ERR_NOMEM;
     }
@@ -322,7 +369,7 @@ rex_result rex_net_send_partial(
     if (written < 0) {
         if (errno == EAGAIN || errno == EWOULDBLOCK)
             return REX_ERR_AGAIN;
-        rex_error_set(err, REX_ERR_IO, "socket send failed");
+        net_fail(err, "socket send failed", sock_errno());
         return REX_ERR_IO;
     }
     if (written == 0) {
@@ -352,7 +399,7 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
         if (written < 0) {
             if (errno == EINTR)
                 continue;
-            rex_error_set(err, REX_ERR_IO, "socket send failed");
+            net_fail(err, "socket send failed", sock_errno());
             return REX_ERR_IO;
         }
         if (written == 0) {
@@ -396,7 +443,7 @@ rex_result rex_net_recv(
             return rex_net_recv(net, data, capacity, got, timeout_ms, err);
         if (errno == EAGAIN || errno == EWOULDBLOCK)
             return REX_ERR_TIMEOUT;
-        rex_error_set(err, REX_ERR_IO, "socket recv failed");
+        net_fail(err, "socket recv failed", sock_errno());
         return REX_ERR_IO;
     }
     *got = (rex_size)count;
