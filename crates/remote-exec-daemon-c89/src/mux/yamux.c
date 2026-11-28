@@ -211,6 +211,18 @@ static rex_bool ensure_events(rex_yamux *connection, rex_error *err)
     }
     if (connection->event_count < connection->event_cap)
         return REX_TRUE;
+    if (connection->event_head > 0U) {
+        memmove(
+            connection->events,
+            connection->events + connection->event_head,
+            (connection->event_count - connection->event_head)
+                * sizeof(*connection->events)
+        );
+        connection->event_count -= connection->event_head;
+        connection->event_head = 0U;
+        if (connection->event_count < connection->event_cap)
+            return REX_TRUE;
+    }
 #if defined(REX_YAMUX_TEST)
     if (yamux_test_fail_events) {
         rex_error_set(err, REX_ERR_NOMEM, "yamux event allocation failed");

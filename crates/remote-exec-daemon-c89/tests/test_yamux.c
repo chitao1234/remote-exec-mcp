@@ -450,6 +450,39 @@ static void test_server_initiated_stream(void)
 
 
 #if defined(REX_YAMUX_TEST)
+static void test_event_compaction(void)
+{
+    rex_yamux *server = make_peer(REX_YAMUX_MODE_SERVER, NULL);
+    rex_u8 frame[REX_YAMUX_HEADER_LEN];
+    rex_yamux_event event;
+    rex_u32 value;
+
+    for (value = 0U; value < 8U; ++value) {
+        make_header(frame, REX_YAMUX_PING, REX_YAMUX_FLAG_SYN, 0U, value);
+        CHECK(rex_yamux_input(server, frame, sizeof(frame), NULL) == REX_OK);
+    }
+    CHECK(rex_yamux_test_event_count(server) == 8U);
+    for (value = 0U; value < 2U; ++value) {
+        CHECK(rex_yamux_next_event(server, &event) == 1);
+        CHECK(event.type == REX_YAMUX_EV_PING);
+        CHECK(event.ping_value == value);
+        rex_yamux_event_release(&event);
+    }
+    make_header(frame, REX_YAMUX_PING, REX_YAMUX_FLAG_SYN, 0U, 8U);
+    CHECK(rex_yamux_input(server, frame, sizeof(frame), NULL) == REX_OK);
+    CHECK(rex_yamux_test_event_count(server) == 7U);
+    for (value = 2U; value <= 8U; ++value) {
+        CHECK(rex_yamux_next_event(server, &event) == 1);
+        CHECK(event.type == REX_YAMUX_EV_PING);
+        CHECK(event.ping_value == value);
+        rex_yamux_event_release(&event);
+    }
+    CHECK(rex_yamux_next_event(server, &event) == 0);
+    rex_yamux_destroy(server);
+}
+#endif
+
+#if defined(REX_YAMUX_TEST)
 static void test_event_failures(void)
 {
     rex_yamux *client;
@@ -525,6 +558,7 @@ int main(void)
     test_server_initiated_stream();
     test_pending_accounting();
 #if defined(REX_YAMUX_TEST)
+    test_event_compaction();
     test_event_failures();
 #endif
     if (failures != 0) {
