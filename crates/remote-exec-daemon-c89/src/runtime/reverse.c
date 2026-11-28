@@ -35,6 +35,7 @@ enum {
 #define REVERSE_OUTPUT_WINDOW_MARGIN 64U
 #define REVERSE_TX_LIMIT (4U * 1024U * 1024U)
 #define REVERSE_INPUT_BUDGET 65536U
+#define REVERSE_INPUT_SLACK (2U * REX_YAMUX_MAX_FRAME_DATA)
 #define REVERSE_EVENT_BUDGET 256U
 #define REVERSE_WAIT_ACTIVE 5U
 #define REVERSE_WAIT_BUSY 1U
@@ -1684,6 +1685,27 @@ static rex_result expire_timers(
     return REX_OK;
 }
 
+static rex_result append_input(
+    rex_core *core,
+    rex_buf *input,
+    const void *data,
+    rex_size len,
+    rex_error *err
+)
+{
+    rex_size limit = core->config.max_envelope_bytes;
+
+    if (limit > REX_SIZE_MAX - REVERSE_INPUT_SLACK)
+        limit = REX_SIZE_MAX;
+    else
+        limit += REVERSE_INPUT_SLACK;
+    if (len > limit || input->len > limit - len) {
+        rex_error_set(err, REX_ERR_INVALID, "input buffer limit exceeded");
+        return REX_ERR_INVALID;
+    }
+    return rex_buf_append(input, data, len, err);
+}
+
 static rex_result handle_stream_event(
     rex_core *core,
     reverse_state *state,
@@ -1704,7 +1726,13 @@ static rex_result handle_stream_event(
     }
     if (event->type == REX_YAMUX_EV_STREAM_DATA) {
         if (event->stream_id == state->control_id) {
-            result = rex_buf_append(&state->control_input, event->data, event->len, err);
+            result = append_input(
+                core,
+                &state->control_input,
+                event->data,
+                event->len,
+                err
+            );
             if (result == REX_OK && event->len != 0U)
                 result = rex_yamux_consume_stream(
                     state->mux,
@@ -1723,7 +1751,13 @@ static rex_result handle_stream_event(
                 result = REX_OK;
             return result;
         }
-        result = rex_buf_append(&stream->input, event->data, event->len, err);
+        result = append_input(
+            core,
+            &stream->input,
+            event->data,
+            event->len,
+            err
+        );
         if (result == REX_OK && event->len != 0U)
             result = rex_yamux_consume_stream(
                 state->mux,
