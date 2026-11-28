@@ -17,27 +17,46 @@
 
 #include "rex/rex_net.h"
 
-#ifndef INADDR_LOOPBACK
-#define INADDR_LOOPBACK 0x7F000001UL
-#endif
-
 struct rex_net {
     int fd;
 };
+
+static int net_initialized;
+static char net_error_text[128];
+
+static void net_fail(rex_error *err, const char *stage, int code)
+{
+    snprintf(
+        net_error_text,
+        sizeof(net_error_text),
+        "%s (sock_errno=%d, errno=%d)",
+        stage,
+        code,
+        errno
+    );
+    rex_error_set(err, REX_ERR_IO, net_error_text);
+}
+
+static int net_ensure_init(rex_error *err)
+{
+    int result;
+
+    if (net_initialized)
+        return 1;
+    result = sock_init();
+    if (result != 0) {
+        net_fail(err, "socket stack initialization failed", result);
+        return 0;
+    }
+    net_initialized = 1;
+    return 1;
+}
 
 /* The classic stack libraries do not export htonl/htons/ntohl/ntohs.
    OS/2 32-bit is little-endian, so byte swapping is sufficient. */
 static rex_u16 net_swap16(rex_u16 value)
 {
     return (rex_u16)((rex_u16)(value << 8U) | (rex_u16)(value >> 8U));
-}
-
-static rex_u32 net_swap32(rex_u32 value)
-{
-    return ((value & 0x000000FFU) << 24U)
-         | ((value & 0x0000FF00U) << 8U)
-         | ((value & 0x00FF0000U) >> 8U)
-         | ((value & 0xFF000000U) >> 24U);
 }
 
 /* 1 = ready, 0 = timeout, -1 = error. */
@@ -83,6 +102,8 @@ rex_result rex_net_connect(
         rex_error_set(err, REX_ERR_INVALID, "invalid net connect");
         return REX_ERR_INVALID;
     }
+    if (!net_ensure_init(err))
+        return REX_ERR_IO;
     net = (rex_net *)calloc(1U, sizeof(*net));
     if (net == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
@@ -106,14 +127,14 @@ rex_result rex_net_connect(
     address.sin_port = net_swap16(port);
     parsed = inet_addr((char *)host);
     if (parsed == INADDR_NONE) {
-        close(fd);
+        soclose(fd);
         free(net);
         rex_error_set(err, REX_ERR_INVALID, "reverse host must be an IPv4 address");
         return REX_ERR_INVALID;
     }
     address.sin_addr.s_addr = parsed;
     if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
-        close(fd);
+        soclose(fd);
         free(net);
         rex_error_set(err, REX_ERR_IO, "socket connect failed");
         return REX_ERR_IO;
@@ -142,6 +163,8 @@ rex_result rex_net_listen(
         rex_error_set(err, REX_ERR_INVALID, "invalid net listen");
         return REX_ERR_INVALID;
     }
+    if (!net_ensure_init(err))
+        return REX_ERR_IO;
     net = (rex_net *)calloc(1U, sizeof(*net));
     if (net == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
@@ -170,11 +193,11 @@ rex_result rex_net_listen(
     address.sin_family = AF_INET;
     address.sin_port = net_swap16(port);
     if (host == NULL || host[0] == '\0') {
-        address.sin_addr.s_addr = net_swap32(INADDR_LOOPBACK);
+        address.sin_addr.s_addr = 0UL;
     } else {
         parsed = inet_addr((char *)host);
         if (parsed == INADDR_NONE) {
-            close(fd);
+            soclose(fd);
             free(net);
             rex_error_set(err, REX_ERR_INVALID, "listen host must be an IPv4 address");
             return REX_ERR_INVALID;
@@ -182,12 +205,22 @@ rex_result rex_net_listen(
         address.sin_addr.s_addr = parsed;
     }
     length = (int)sizeof(address);
-    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0
-        || listen(fd, 4) != 0
-        || getsockname(fd, (struct sockaddr *)&address, &length) != 0) {
-        close(fd);
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+        net_fail(err, "socket bind failed", sock_errno());
+        soclose(fd);
         free(net);
-        rex_error_set(err, REX_ERR_IO, "socket bind or listen failed");
+        return REX_ERR_IO;
+    }
+    if (listen(fd, 4) != 0) {
+        net_fail(err, "socket listen failed", sock_errno());
+        soclose(fd);
+        free(net);
+        return REX_ERR_IO;
+    }
+    if (getsockname(fd, (struct sockaddr *)&address, &length) != 0) {
+        net_fail(err, "socket getsockname failed", sock_errno());
+        soclose(fd);
+        free(net);
         return REX_ERR_IO;
     }
     net->fd = fd;
@@ -236,7 +269,7 @@ rex_result rex_net_accept(
     }
     net = (rex_net *)calloc(1U, sizeof(*net));
     if (net == NULL) {
-        close(fd);
+        soclose(fd);
         rex_error_set(err, REX_ERR_NOMEM, "net allocation failed");
         return REX_ERR_NOMEM;
     }

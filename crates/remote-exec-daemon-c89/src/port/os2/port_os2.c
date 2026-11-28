@@ -51,6 +51,7 @@ static void spawn_watchdog(void *argument)
 }
 
 static volatile sig_atomic_t rex_stop_flag;
+static char spawn_error_text[160];
 
 static void stop_handler(int signal_number)
 {
@@ -672,7 +673,13 @@ static rex_result spawn_helper(
         module
     );
     if (rc != NO_ERROR) {
-        rex_error_set(err, REX_ERR_IO, "cannot start the OS/2 spawn helper");
+        snprintf(
+            spawn_error_text,
+            sizeof(spawn_error_text),
+            "cannot start the OS/2 spawn helper (error %lu)",
+            (unsigned long)rc
+        );
+        rex_error_set(err, REX_ERR_IO, spawn_error_text);
         goto done;
     }
     *pid_out = (PID)result_codes.codeTerminate;

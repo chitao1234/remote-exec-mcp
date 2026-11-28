@@ -154,7 +154,7 @@ rex_result rex_net_listen(
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
     if (host == NULL || host[0] == '\0') {
-        address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        address.sin_addr.s_addr = htonl(INADDR_ANY);
     } else if (inet_pton(AF_INET, host, &address.sin_addr) != 1) {
         close(fd);
         free(net);

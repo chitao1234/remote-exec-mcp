@@ -13,8 +13,9 @@ rex_result rex_net_connect(
     rex_net **out,
     rex_error *err
 );
-/* Binds and listens on 127.0.0.1 when host is NULL or empty.  A zero port
-   selects an ephemeral port and reports the bound port in *port_out. */
+/* Binds and listens on all local interfaces when host is NULL or empty.
+   A zero port selects an ephemeral port and reports the bound port in
+   *port_out. */
 rex_result rex_net_listen(
     const char *host,
     rex_u16 port,

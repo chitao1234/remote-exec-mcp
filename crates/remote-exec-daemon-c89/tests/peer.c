@@ -1336,9 +1336,25 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
     request.workdir = (workdir != NULL && workdir[0] != '\0') ? workdir : NULL;
     request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = PEER_SPAWN_TIMEOUT_MS;
-    if (rex_spawn(self->port, &request, 1U, &self->daemon, NULL) != REX_OK) {
-        note("cannot start the daemon process");
-        return 0;
+    {
+        rex_error error;
+        rex_error_clear(&error);
+        if (rex_spawn(self->port, &request, 1U, &self->daemon, &error) != REX_OK) {
+            fprintf(
+                stderr,
+                "FAIL: cannot start daemon: %s (code=%s)\n",
+                error.message,
+                rex_result_name(error.code)
+            );
+            fprintf(stderr, "      command: %s\n", command);
+            fprintf(
+                stderr,
+                "      workdir: %s\n",
+                request.workdir != NULL ? request.workdir : "(current)"
+            );
+            fprintf(stderr, "      shell: %s\n", request.shell);
+            return 0;
+        }
     }
     return 1;
 }
@@ -1637,6 +1653,16 @@ static void close_peer(peer *self, const char *config_path)
         self->daemon = NULL;
     }
     drain_port(self);
+    if (self->failures != 0U && self->daemon_log.len != 0U) {
+        fprintf(stderr, "daemon output:\n");
+        (void)fwrite(
+            self->daemon_log.data,
+            1U,
+            self->daemon_log.len,
+            stderr
+        );
+        fprintf(stderr, "\n");
+    }
     if (self->port != NULL) {
         rex_port_close(self->port);
         self->port = NULL;
@@ -1662,6 +1688,8 @@ int main(int argc, char **argv)
     char separator;
     unsigned index;
 
+    if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
+        return rex_spawn_helper(argc, argv);
     if (argc == 3 && strcmp(argv[1], "--exit") == 0)
         return atoi(argv[2]);
     memset(&self, 0, sizeof(self));
@@ -1721,23 +1749,33 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    if (rex_net_listen(
-            "127.0.0.1",
-            0U,
-            &self.listener,
-            &port,
-            NULL
-        )
-        != REX_OK) {
-        note("cannot listen on loopback");
-        close_peer(&self, NULL);
-        return 1;
+    {
+        rex_error error;
+        rex_error_clear(&error);
+        if (rex_net_listen(
+                NULL,
+                0U,
+                &self.listener,
+                &port,
+                &error
+            )
+            != REX_OK) {
+            fprintf(
+                stderr,
+                "FAIL: cannot listen on loopback: %s\n",
+                error.message
+            );
+            close_peer(&self, NULL);
+            return 1;
+        }
     }
     if (!write_config(&self, config_path, port)
         || !start_daemon(&self, directory, config_path)
         || !accept_daemon(&self)
         || !receive_registration(&self)
         || !send_registration_ack(&self)) {
+        if (self.failures == 0U)
+            note("reverse registration setup failed");
         close_peer(&self, config_path);
         return 1;
     }

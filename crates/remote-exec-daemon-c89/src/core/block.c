@@ -40,6 +40,10 @@ rex_result rex_block_pool_init(
         return REX_ERR_NOMEM;
     }
     total = stride * (rex_size)count;
+    if (total > REX_SIZE_MAX - (align - 1U)) {
+        rex_error_set(err, REX_ERR_NOMEM, "block pool size overflow");
+        return REX_ERR_NOMEM;
+    }
     {
         rex_result result = rex_mutex_init(&pool->mutex, err);
         if (result != REX_OK) {
@@ -47,7 +51,7 @@ rex_result rex_block_pool_init(
             return result;
         }
     }
-    pool->memory = (rex_u8 *)malloc(total);
+    pool->memory = (rex_u8 *)malloc(total + (align - 1U));
     if (pool->memory == NULL) {
         rex_mutex_destroy(pool->mutex);
         memset(pool, 0, sizeof(*pool));
@@ -56,12 +60,16 @@ rex_result rex_block_pool_init(
     }
     pool->stride = stride;
     pool->count = count;
-    for (i = 0U; i < count; ++i) {
-        rex_block *block = (rex_block *)(void *)(pool->memory + (rex_size)i * stride);
-        block->next = pool->free_list;
-        block->len = 0U;
-        block->cap = block_size;
-        pool->free_list = block;
+    {
+        rex_u8 *base = (rex_u8 *)(void *)(((rex_size)(void *)pool->memory
+            + (align - 1U)) & ~(align - 1U));
+        for (i = 0U; i < count; ++i) {
+            rex_block *block = (rex_block *)(void *)(base + (rex_size)i * stride);
+            block->next = pool->free_list;
+            block->len = 0U;
+            block->cap = block_size;
+            pool->free_list = block;
+        }
     }
     return REX_OK;
 }
