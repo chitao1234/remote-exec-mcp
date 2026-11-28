@@ -197,6 +197,57 @@ static void test_data_and_fin(void)
     rex_yamux_destroy(server);
 }
 
+static void test_late_data_after_close(void)
+{
+    rex_yamux *client = make_peer(REX_YAMUX_MODE_CLIENT, NULL);
+    rex_yamux *server = make_peer(REX_YAMUX_MODE_SERVER, NULL);
+    rex_u32 stream_id = 0U;
+    rex_size accepted = 0U;
+    rex_yamux_event event;
+
+    CHECK(rex_yamux_open_stream(client, &stream_id, NULL) == REX_OK);
+    pump(client, server);
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_OPENED);
+    rex_yamux_event_release(&event);
+    pump(server, client);
+
+    /* The server closes its send half first. */
+    CHECK(rex_yamux_finish_stream(server, stream_id, NULL) == REX_OK);
+    pump(server, client);
+    CHECK(rex_yamux_next_event(client, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_CLOSED);
+    rex_yamux_event_release(&event);
+
+    /* The client's send half stays open: data plus FIN retire the stream
+       on the server while the data event is still queued. */
+    CHECK(rex_yamux_write_stream(
+              client,
+              stream_id,
+              (const rex_u8 *)"late",
+              4U,
+              &accepted,
+              NULL
+          )
+          == REX_OK);
+    CHECK(accepted == 4U);
+    CHECK(rex_yamux_finish_stream(client, stream_id, NULL) == REX_OK);
+    pump(client, server);
+
+    CHECK(rex_yamux_next_event(server, &event) == 1);
+    CHECK(event.type == REX_YAMUX_EV_STREAM_DATA);
+    CHECK(event.len == 4U);
+    rex_yamux_event_release(&event);
+    CHECK(!rex_yamux_has_stream(server, stream_id));
+
+    /* Late credits and resets for a retired stream are not errors. */
+    CHECK(rex_yamux_consume_stream(server, stream_id, 4U, NULL) == REX_OK);
+    CHECK(rex_yamux_reset_stream(server, stream_id, NULL) == REX_OK);
+
+    rex_yamux_destroy(client);
+    rex_yamux_destroy(server);
+}
+
 static void test_window_update(void)
 {
     rex_yamux_config config;
@@ -333,6 +384,7 @@ int main(void)
     test_data_and_fin();
     test_window_update();
     test_reset_and_ping();
+    test_late_data_after_close();
     test_go_away_and_failure();
     test_server_initiated_stream();
     if (failures != 0) {

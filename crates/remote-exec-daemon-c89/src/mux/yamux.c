@@ -911,8 +911,10 @@ rex_result rex_yamux_reset_stream(rex_yamux *connection, rex_u32 stream_id, rex_
         return REX_ERR_CLOSED;
     }
     if (find_stream(connection, stream_id) == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "unknown yamux stream");
-        return REX_ERR_INVALID;
+        /* A FIN or RST can retire a stream before the caller resets it.
+           The broker's yamux drops late frames for dropped streams instead
+           of treating them as protocol errors. */
+        return REX_OK;
     }
     result = queue_frame(
         connection,
@@ -949,8 +951,9 @@ rex_result rex_yamux_consume_stream(
     }
     stream = find_stream(connection, stream_id);
     if (stream == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "unknown yamux stream");
-        return REX_ERR_INVALID;
+        /* A FIN or RST can retire the stream while its data event is still
+           queued; there is no window left to credit. */
+        return REX_OK;
     }
     if (len == 0U || stream->unconsumed == 0U)
         return REX_OK;
