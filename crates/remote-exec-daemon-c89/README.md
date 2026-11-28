@@ -100,8 +100,9 @@ libraries:
 - Headers come from `$(OS2TK)/h` with `TCPV40HDRS`, `BSD_SELECT`, and
   `INCL_NOPMAPI`. They are staged under `build/os2tk-h` with include
   separators normalized for the Linux-hosted compiler.
-- Link libraries are `$(OS2TK)/lib/so32dll.lib` and
-  `$(OS2TK)/lib/tcp32dll.lib`.
+- Link libraries are `$(OS2TK)/lib/so32dll.lib`,
+  `$(OS2TK)/lib/tcp32dll.lib`, and `$(OS2TK)/lib/libconv.lib`; the last one
+  requires `UCONV.DLL` at runtime.
 - The C runtime remains OpenWatcom's `os2386`; the C library is not taken
   from the toolkit.
 
