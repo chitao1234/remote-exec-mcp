@@ -871,6 +871,7 @@ static rex_result spawn_helper(
     memset(arguments, 0, sizeof(arguments));
     if (strlen(module) + 1U >= sizeof(arguments)) {
         rex_error_set(err, REX_ERR_INVALID, "daemon executable path is too long");
+        result = REX_ERR_INVALID;
         goto done;
     }
     memcpy(arguments, module, strlen(module) + 1U);
@@ -948,6 +949,7 @@ static rex_result spawn_helper(
             result = REX_ERR_TIMEOUT;
         } else {
             rex_error_set(err, REX_ERR_INVALID, "spawn helper exited before starting the shell");
+            result = REX_ERR_INVALID;
         }
         kill_process_tree(*pid_out);
         reap_pid(*pid_out);
@@ -977,6 +979,7 @@ static rex_result spawn_helper(
             REX_ERR_INVALID,
             status[0] == 'E' ? status + 1 : status
         );
+        result = REX_ERR_INVALID;
         kill_process_tree(*pid_out);
         reap_pid(*pid_out);
         goto done;
