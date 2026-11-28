@@ -3555,6 +3555,59 @@ static void test_release_after_worker_exit(peer *self)
 #endif
 }
 
+static void test_release_running_child(peer *self)
+{
+#if defined(__WATCOMC__) && defined(REX_OS2_TEST)
+    rex_error error;
+    rex_port *port = NULL;
+    rex_block_pool pool;
+    rex_spawn_req request;
+    rex_proc *proc = NULL;
+    rex_u64 start;
+    rex_u64 elapsed;
+    rex_result result;
+
+    rex_error_clear(&error);
+    result = rex_block_pool_init(&pool, 4096U, 8U, &error);
+    (void)CHECK_INT(self, "running child pool", REX_OK, result);
+    if (result != REX_OK)
+        return;
+    result = rex_port_open(&port, &error);
+    (void)CHECK_INT(self, "running child port", REX_OK, result);
+    if (result != REX_OK) {
+        rex_block_pool_free(&pool);
+        return;
+    }
+    rex_port_set_block_pool(port, &pool);
+    memset(&request, 0, sizeof(request));
+    request.shell = self->environment.shell;
+    request.command = "ping -n 5 127.0.0.1 >nul";
+    request.workdir = self->config_workdir;
+    request.spawn_timeout_ms = 5000U;
+    result = rex_spawn(port, &request, 1U, &proc, &error);
+    (void)CHECK_INT(self, "running child spawn", REX_OK, result);
+    if (result != REX_OK) {
+        rex_port_close(port);
+        rex_block_pool_free(&pool);
+        return;
+    }
+    DosSleep(200U);
+    start = rex_port_now_ms(port);
+    rex_proc_release(proc);
+    elapsed = rex_port_now_ms(port) - start;
+    (void)CHECK_INT(
+        self,
+        "release running child under 1000ms",
+        1,
+        elapsed < 1000U
+    );
+    rex_port_close(port);
+    rex_block_pool_free(&pool);
+#else
+    REX_UNUSED(self);
+#endif
+}
+
 static const peer_case peer_cases[] = {
     { "exec output and exit", test_exec_output_and_exit },
     { "config workdir", test_config_workdir },
@@ -3584,6 +3637,7 @@ static const peer_case peer_cases[] = {
     { "session limit", test_session_limit },
     { "spawn watchdog", test_spawn_watchdog },
     { "release after worker exit", test_release_after_worker_exit },
+    { "release running child", test_release_running_child },
     { "peer close", test_peer_close }
 };
 
