@@ -95,6 +95,7 @@ typedef struct {
     peer_environment environment;
     const char *case_name;
     unsigned failures;
+    int dumped_streams;
     unsigned checks;
 } peer;
 
@@ -211,22 +212,25 @@ static void peer_dump(peer *self)
         return;
     fprintf(stderr, "  case: %s\n", self->case_name != NULL ? self->case_name : "(setup)");
     fprintf(stderr, "  checks=%u failures=%u\n", self->checks, self->failures);
-    for (index = 0U; index < PEER_MAX_STREAMS; ++index) {
-        if (self->streams[index].id != 0U) {
-            fprintf(
-                stderr,
-                "  stream id=%lu buffered=%lu closed=%d reset=%d\n",
-                (unsigned long)self->streams[index].id,
-                (unsigned long)self->streams[index].input.len,
-                self->streams[index].closed,
-                self->streams[index].reset
-            );
+    if (!self->dumped_streams) {
+        self->dumped_streams = 1;
+        for (index = 0U; index < PEER_MAX_STREAMS; ++index) {
+            if (self->streams[index].id != 0U) {
+                fprintf(
+                    stderr,
+                    "  stream id=%lu buffered=%lu closed=%d reset=%d\n",
+                    (unsigned long)self->streams[index].id,
+                    (unsigned long)self->streams[index].input.len,
+                    self->streams[index].closed,
+                    self->streams[index].reset
+                );
+            }
         }
     }
     if (self->daemon_log.len != 0U) {
         shown = self->daemon_log.len;
-        if (shown > 2048U)
-            shown = 2048U;
+        if (shown > 1024U)
+            shown = 1024U;
         fprintf(stderr, "  daemon log (last %lu bytes):\n", (unsigned long)shown);
         (void)fwrite(
             self->daemon_log.data + self->daemon_log.len - shown,

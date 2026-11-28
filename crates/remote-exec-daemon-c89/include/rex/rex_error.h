@@ -17,7 +17,7 @@ typedef enum {
 
 typedef struct {
     rex_result code;
-    const char *message;
+    char message[256];
 } rex_error;
 
 void rex_error_clear(rex_error *err);
