@@ -267,8 +267,20 @@ static void post_proc_event(
     event.code = code;
     event.signal = signal_number;
     event.result = result;
-    if (rex_port_post_event(proc->port, &event, NULL) != REX_OK && block != NULL)
-        rex_block_release(proc->port->blocks, block);
+    {
+        rex_result post_result = rex_port_post_event(proc->port, &event, NULL);
+        if (post_result != REX_OK) {
+            log_os2_failure(
+                __FILE__,
+                __LINE__,
+                "rex_port_post_event",
+                (int)post_result,
+                (unsigned long)event.token
+            );
+            if (block != NULL)
+                rex_block_release(proc->port->blocks, block);
+        }
+    }
 }
 
 static rex_bool proc_stopping(rex_proc *proc)
