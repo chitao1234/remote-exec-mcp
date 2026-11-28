@@ -3882,6 +3882,20 @@ bool decode(const Json& value, TargetCapabilities* out, std::string* error) {
             out->supports_file_tools = {};
         }
     }
+    {
+        const auto it = value.find("supports_transfer");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode_bool(
+                    *it,
+                    &out->supports_transfer.value,
+                    "TargetCapabilities.supports_transfer",
+                    error
+                )) {
+                return false;
+            }
+            out->supports_transfer.has = true;
+        }
+    }
     return true;
 }
 
@@ -3892,6 +3906,9 @@ Json encode(const TargetCapabilities& value) {
     out["supports_pty"] = value.supports_pty;
     out["supports_port_forward"] = value.supports_port_forward;
     out["supports_file_tools"] = value.supports_file_tools;
+    if (value.supports_transfer.has) {
+        out["supports_transfer"] = value.supports_transfer.value;
+    }
     return out;
 }
 

@@ -562,6 +562,22 @@ async fn endpoint(
             )
             .into()
         })?;
+    if !link
+        .cached_info()
+        .capabilities
+        .supports_compatible_transfer()
+    {
+        let code = if side == "source" {
+            RpcErrorCode::TransferSourceUnsupported
+        } else {
+            RpcErrorCode::TransferDestinationUnsupported
+        };
+        return Err(
+            transfer_failure(code, side, "setup", "transfer_not_supported")
+                .with_target(target)
+                .into(),
+        );
+    }
     Ok(Endpoint {
         link,
         deadline,

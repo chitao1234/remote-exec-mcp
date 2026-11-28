@@ -78,7 +78,7 @@ fn format_targets_text(targets: &[ListTargetEntry]) -> String {
                             "maybe unhealthy"
                         };
                     format!(
-                        "- {}: {status_label}, {}/{}, host={}, version={}, exec={}, apply_patch={}, pty={}, forward_ports={}, file_tools={}, view_image={}",
+                        "- {}: {status_label}, {}/{}, host={}, version={}, exec={}, apply_patch={}, pty={}, forward_ports={}, file_tools={}, view_image={}, transfer_files={}",
                         target.name,
                         info.identity.platform.as_str(),
                         info.identity.arch.as_str(),
@@ -94,6 +94,7 @@ fn format_targets_text(targets: &[ListTargetEntry]) -> String {
                         },
                         if info.supports_file_tools { "yes" } else { "no" },
                         if info.supports_image_read { "yes" } else { "no" },
+                        if info.supports_transfer { "yes" } else { "no" },
                     )
                 }
                 (TargetHealthStatus::MaybeUnhealthy, None) => {

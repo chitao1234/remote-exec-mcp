@@ -5,6 +5,7 @@ use std::process::Command;
 
 use rmcp::model::PaginatedRequestParams;
 use support::fixture::ToolResult;
+use support::test_helpers::DEFAULT_TEST_TARGET;
 
 fn local_dir(fixture: &support::fixture::BrokerFixture) -> std::path::PathBuf {
     let path = fixture.local_workdir();
@@ -69,6 +70,59 @@ async fn transfer_files_is_listed_for_mcp_clients() {
             .iter()
             .any(|tool| tool.name.as_ref() == "remote_transfer_files")
     );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn unsupported_transfer_endpoints_are_reported_and_rejected_before_opening_streams() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon_without_transfer_support().await;
+    let missing_source = local_dir(&fixture).join("missing-source.txt");
+    let destination = local_dir(&fixture).join("destination.txt");
+    for (source_target, destination_target, side, code) in [
+        (
+            DEFAULT_TEST_TARGET,
+            "local",
+            "source",
+            "transfer_source_unsupported",
+        ),
+        (
+            "local",
+            DEFAULT_TEST_TARGET,
+            "destination",
+            "transfer_destination_unsupported",
+        ),
+    ] {
+        let result = fixture
+            .call_tool_error_result(
+                "transfer_files",
+                serde_json::json!({
+                    "source": {"target": source_target, "path": authorized_path(&missing_source)},
+                    "destination": {"target": destination_target, "path": authorized_path(&destination)},
+                    "create_parent": false,
+                }),
+            )
+            .await;
+        let error = &result.structured_content["error"];
+        assert_eq!(error["code"], code, "{error}");
+        assert_eq!(error["target"], DEFAULT_TEST_TARGET, "{error}");
+        assert_eq!(error["details"]["side"], side, "{error}");
+        assert_eq!(
+            error["details"]["reason"], "transfer_not_supported",
+            "{error}"
+        );
+    }
+    assert!(!destination.exists());
+    let targets = fixture
+        .call_tool("list_targets", serde_json::json!({}))
+        .await;
+    let target = targets.structured_content["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|target| target["name"] == DEFAULT_TEST_TARGET)
+        .unwrap();
+    assert_eq!(target["daemon_info"]["supports_transfer"], false);
+    assert!(targets.text_output().contains("transfer_files=no"));
     fixture.shutdown().await;
 }
 

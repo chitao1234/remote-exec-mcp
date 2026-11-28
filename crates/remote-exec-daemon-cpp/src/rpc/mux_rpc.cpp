@@ -274,6 +274,8 @@ remote_exec::wire::TargetInfoResponse MuxRpc::target_info(bool supports_transcri
     info.capabilities.supports_pty = capabilities_.supports_pty;
     info.capabilities.supports_port_forward = capabilities_.supports_port_forward;
     info.capabilities.supports_file_tools = capabilities_.supports_file_tools;
+    info.capabilities.supports_transfer.has = true;
+    info.capabilities.supports_transfer.value = true;
     info.supports_image_read = capabilities_.supports_image_read;
     info.supports_transcript_sink = supports_transcript_sink;
     info.supports_transfer_compression = capabilities_.supports_transfer_compression;
