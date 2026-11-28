@@ -86,7 +86,8 @@ void rex_config_defaults(rex_config *config)
         return;
     memset(config, 0, sizeof(*config));
     rex_strlcpy(config->target, "c89-daemon", sizeof(config->target));
-    rex_strlcpy(config->default_shell, "cmd.exe", sizeof(config->default_shell));
+    config->default_shell[0] = '\0';
+    config->workdir[0] = '\0';
     rex_strlcpy(
         config->reverse_broker_host,
         "127.0.0.1",
@@ -153,6 +154,16 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                     value
                 )) {
                 rex_error_set(err, REX_ERR_INVALID, "default_shell is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+        } else if (strcmp(key, "workdir") == 0) {
+            if (!rex_copy_string(
+                    config->workdir,
+                    sizeof(config->workdir),
+                    value
+                )) {
+                rex_error_set(err, REX_ERR_INVALID, "workdir is too long");
                 result = REX_ERR_INVALID;
                 break;
             }

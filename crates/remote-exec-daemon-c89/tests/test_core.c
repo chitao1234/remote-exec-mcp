@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "rex/rex_block.h"
+#include "rex/rex_config.h"
 #include "rex/rex_port.h"
 #include "rex/rex_wire.h"
 
@@ -77,11 +78,53 @@ static void test_fake_events(void)
     rex_port_close(port);
 }
 
+static void test_config(void)
+{
+    static const char *path = "c89-test-config.ini";
+    rex_config config;
+    rex_error err;
+    FILE *file;
+
+    rex_config_defaults(&config);
+    CHECK(strcmp(config.target, "c89-daemon") == 0);
+    CHECK(strcmp(config.default_shell, "") == 0);
+    CHECK(strcmp(config.workdir, "") == 0);
+    CHECK(config.log_level == REX_LOG_OFF);
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file == NULL)
+        return;
+    fprintf(file, "workdir = /peer/work\n");
+    fprintf(file, "default_shell = /bin/sh\n");
+    fprintf(file, "log_level = trace\n");
+    CHECK(fclose(file) == 0);
+
+    rex_error_clear(&err);
+    CHECK(rex_config_load(&config, path, &err) == REX_OK);
+    CHECK(strcmp(config.workdir, "/peer/work") == 0);
+    CHECK(strcmp(config.default_shell, "/bin/sh") == 0);
+    CHECK(config.log_level == REX_LOG_TRACE);
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        fprintf(file, "workdir =\n");
+        fprintf(file, "default_shell =\n");
+        CHECK(fclose(file) == 0);
+        CHECK(rex_config_load(&config, path, &err) == REX_OK);
+        CHECK(strcmp(config.workdir, "") == 0);
+        CHECK(strcmp(config.default_shell, "") == 0);
+    }
+    (void)remove(path);
+}
+
 int main(void)
 {
     test_block_pool();
     test_arena();
     test_fake_events();
+    test_config();
     if (failures != 0) {
         fprintf(stderr, "%d core test failure(s)\n", failures);
         return 1;

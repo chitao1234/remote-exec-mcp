@@ -17,6 +17,7 @@ typedef struct {
     char target[64];
     char daemon_id[64];
     char default_shell[256];
+    char workdir[512];
     char reverse_broker_host[128];
     rex_u16 reverse_broker_port;
     rex_connection_mode connection_mode;

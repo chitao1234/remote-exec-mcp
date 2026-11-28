@@ -17,6 +17,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(__WATCOMC__)
+#include <direct.h>
+#define peer_mkdir(path) mkdir(path)
+#define peer_rmdir(path) rmdir(path)
+#else
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#define peer_mkdir(path) mkdir((path), 0755)
+#define peer_rmdir(path) rmdir(path)
+#define peer_chmod(path, mode) chmod((path), (mode))
+#endif
+
 #include "rex/rex_block.h"
 #include "rex/rex_buf.h"
 #include "rex/rex_envelope.h"
@@ -33,6 +46,9 @@
 #define PEER_DAEMON_ID "00000000-0000-4000-8000-0000000000c3"
 #define PEER_DAEMON_NAME "remote-exec-daemon-c89"
 #define PEER_CONFIG_NAME "c89-peer.ini"
+#define CONFIG_WORKDIR_NAME "8901"
+#define REQUEST_WORKDIR_NAME "8902"
+#define PEER_CONFIG_SHELL_NAME "c89-peer-shell.sh"
 
 #define PEER_REQUEST_TIMEOUT_MS 2000U
 #define PEER_HANDSHAKE_TIMEOUT_MS 15000U
@@ -69,6 +85,9 @@ typedef struct {
     rex_yamux *mux;
     peer_stream streams[PEER_MAX_STREAMS];
     rex_buf daemon_log;
+    char config_workdir[PEER_PATH_BYTES];
+    char request_workdir[PEER_PATH_BYTES];
+    char config_shell[PEER_PATH_BYTES];
     peer_environment environment;
     const char *case_name;
     unsigned failures;
@@ -263,6 +282,38 @@ static int check_contains_at(
 }
 
 
+static int check_excludes_at(
+    peer *self,
+    const char *file,
+    int line,
+    const char *what,
+    const rex_buf *buffer,
+    const char *needle
+)
+{
+    rex_size length = strlen(needle);
+    rex_size index;
+
+    ++self->checks;
+    if (buffer->len < length)
+        return 1;
+    for (index = 0U; index + length <= buffer->len; ++index) {
+        if (memcmp(buffer->data + index, needle, length) == 0) {
+            failf_at(
+                self,
+                file,
+                line,
+                "%s: buffer unexpectedly contains \"%s\"",
+                what,
+                needle
+            );
+            dump_bytes("buffer", buffer->data, buffer->len);
+            return 0;
+        }
+    }
+    return 1;
+}
+
 static int check_exit_at(
     peer *self,
     const char *file,
@@ -321,6 +372,8 @@ static int check_exit_at(
     check_text_at((self), __FILE__, __LINE__, (what), (expected), (actual))
 #define CHECK_CONTAINS(self, what, buffer, needle) \
     check_contains_at((self), __FILE__, __LINE__, (what), (buffer), (needle))
+#define CHECK_EXCLUDES(self, what, buffer, needle) \
+    check_excludes_at((self), __FILE__, __LINE__, (what), (buffer), (needle))
 #define CHECK_EXIT(self, what, terminal, expected) \
     check_exit_at((self), __FILE__, __LINE__, (what), (terminal), (long)(expected))
 
@@ -814,9 +867,11 @@ static void dump_wire_error(
     dump_bytes("error body", body.data, body.len);
 }
 
-static int open_exec(
+static int open_exec_full(
     peer *self,
     const char *command,
+    const char *workdir,
+    const char *shell,
     rex_u32 *stream_id,
     char *session_id,
     rex_size session_capacity
@@ -837,8 +892,12 @@ static int open_exec(
     memset(&open, 0, sizeof(open));
     open.kind = REX_WIRE_EXEC_OPEN_KIND_START;
     open.value.as_start.cmd = str_of(command);
-    open.value.as_start.has_workdir = REX_FALSE;
-    open.value.as_start.has_shell = REX_FALSE;
+    open.value.as_start.has_workdir = (workdir != NULL) ? REX_TRUE : REX_FALSE;
+    if (workdir != NULL)
+        open.value.as_start.workdir = str_of(workdir);
+    open.value.as_start.has_shell = (shell != NULL) ? REX_TRUE : REX_FALSE;
+    if (shell != NULL)
+        open.value.as_start.shell = str_of(shell);
     open.value.as_start.tty = REX_FALSE;
     open.value.as_start.has_login = REX_FALSE;
 
@@ -921,6 +980,25 @@ static int open_exec(
 done:
     rex_buf_free(&body);
     return ok;
+}
+
+static int open_exec(
+    peer *self,
+    const char *command,
+    rex_u32 *stream_id,
+    char *session_id,
+    rex_size session_capacity
+)
+{
+    return open_exec_full(
+        self,
+        command,
+        NULL,
+        NULL,
+        stream_id,
+        session_id,
+        session_capacity
+    );
 }
 
 static int send_takeover(peer *self, rex_u32 stream_id)
@@ -1311,6 +1389,168 @@ static void test_exec_output_and_exit(peer *self)
     (void)exec_release(self, session_id);
 }
 
+static void test_config_workdir(peer *self)
+{
+    rex_u32 stream_id = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+    const char *command = self->environment.os2 ? "cd" : "pwd";
+
+    if (!open_exec(
+            self,
+            command,
+            &stream_id,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, stream_id))
+        return;
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            stream_id,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    (void)CHECK_CONTAINS(self, "config workdir", &output, CONFIG_WORKDIR_NAME);
+    (void)CHECK_EXCLUDES(self, "config workdir override", &output, REQUEST_WORKDIR_NAME);
+    (void)CHECK_EXIT(self, "config workdir result", &terminal, 0);
+    rex_buf_free(&output);
+    (void)exec_release(self, session_id);
+}
+
+static void test_request_workdir(peer *self)
+{
+    rex_u32 stream_id = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+    const char *command = self->environment.os2 ? "cd" : "pwd";
+
+    if (!open_exec_full(
+            self,
+            command,
+            self->request_workdir,
+            NULL,
+            &stream_id,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, stream_id))
+        return;
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            stream_id,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    (void)CHECK_CONTAINS(self, "request workdir", &output, REQUEST_WORKDIR_NAME);
+    (void)CHECK_EXCLUDES(self, "request workdir wins", &output, CONFIG_WORKDIR_NAME);
+    (void)CHECK_EXIT(self, "request workdir result", &terminal, 0);
+    rex_buf_free(&output);
+    (void)exec_release(self, session_id);
+}
+
+static void test_config_shell(peer *self)
+{
+    rex_u32 stream_id = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    if (self->environment.os2) {
+        printf("SKIP config shell marker needs a POSIX wrapper\n");
+        return;
+    }
+    if (!open_exec(
+            self,
+            "echo c89-peer-command",
+            &stream_id,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, stream_id))
+        return;
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            stream_id,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    (void)CHECK_CONTAINS(self, "config shell marker", &output, "c89-peer-config-shell");
+    (void)CHECK_CONTAINS(self, "config shell command", &output, "c89-peer-command");
+    (void)CHECK_EXIT(self, "config shell result", &terminal, 0);
+    rex_buf_free(&output);
+    (void)exec_release(self, session_id);
+}
+
+static void test_request_shell(peer *self)
+{
+    rex_u32 stream_id = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    if (self->environment.os2) {
+        printf("SKIP request shell marker needs a POSIX wrapper\n");
+        return;
+    }
+    if (!open_exec_full(
+            self,
+            "echo c89-peer-request-shell",
+            NULL,
+            "/bin/sh",
+            &stream_id,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, stream_id))
+        return;
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            stream_id,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    (void)CHECK_CONTAINS(self, "request shell", &output, "c89-peer-request-shell");
+    (void)CHECK_EXCLUDES(self, "request shell wins", &output, "c89-peer-config-shell");
+    (void)CHECK_EXIT(self, "request shell result", &terminal, 0);
+    rex_buf_free(&output);
+    (void)exec_release(self, session_id);
+}
+
 static void test_exec_nonzero_exit(peer *self)
 {
     rex_u32 stream_id = 0U;
@@ -1671,6 +1911,40 @@ static int build_path(
     return 1;
 }
 
+static int prepare_directory(const char *path)
+{
+    (void)peer_rmdir(path);
+    return peer_mkdir(path) == 0;
+}
+
+static int write_config_shell(peer *self, const char *path)
+{
+#if defined(__WATCOMC__)
+    (void)self;
+    (void)path;
+    return 1;
+#else
+    FILE *file;
+    int ok;
+
+    (void)self;
+    file = fopen(path, "w");
+    if (file == NULL)
+        return 0;
+    ok = fprintf(
+             file,
+             "#!/bin/sh\n"
+             "echo c89-peer-config-shell\n"
+             "exec /bin/sh \"$@\"\n"
+         ) > 0;
+    if (fclose(file) != 0)
+        ok = 0;
+    if (ok && peer_chmod(path, 0755) != 0)
+        ok = 0;
+    return ok;
+#endif
+}
+
 static int temp_directory(
     char *directory,
     rex_size capacity,
@@ -1716,7 +1990,8 @@ static int write_config(
     fprintf(file, "reverse_broker_port = %u\n", (unsigned)port);
     fprintf(file, "reverse_transport = http\n");
     fprintf(file, "reverse_allow_insecure_http = true\n");
-    fprintf(file, "default_shell = %s\n", self->environment.shell);
+    fprintf(file, "default_shell = %s\n", self->config_shell);
+    fprintf(file, "workdir = %s\n", self->config_workdir);
     fprintf(file, "max_open_sessions = 8\n");
     fprintf(file, "request_timeout_ms = %u\n", PEER_REQUEST_TIMEOUT_MS);
     fprintf(file, "max_envelope_bytes = 1048576\n");
@@ -2226,6 +2501,12 @@ static void close_peer(peer *self, const char *config_path)
     rex_block_pool_free(&self->blocks);
     if (config_path != NULL && config_path[0] != '\0')
         (void)remove(config_path);
+    if (self->config_shell[0] != '\0')
+        (void)remove(self->config_shell);
+    if (self->config_workdir[0] != '\0')
+        (void)peer_rmdir(self->config_workdir);
+    if (self->request_workdir[0] != '\0')
+        (void)peer_rmdir(self->request_workdir);
     for (index = 0U; index < PEER_MAX_STREAMS; ++index)
         rex_buf_free(&self->streams[index].input);
     rex_buf_free(&self->daemon_log);
@@ -2238,6 +2519,10 @@ typedef struct {
 
 static const peer_case peer_cases[] = {
     { "exec output and exit", test_exec_output_and_exit },
+    { "config workdir", test_config_workdir },
+    { "request workdir", test_request_workdir },
+    { "config shell", test_config_shell },
+    { "request shell", test_request_shell },
     { "exec nonzero exit", test_exec_nonzero_exit },
     { "non-PTY input rejected", test_non_pty_input_rejected },
     { "interrupt", test_interrupt },
@@ -2308,9 +2593,10 @@ int main(int argc, char **argv)
         }
     }
     if (!executable_directory(identity_path, directory, sizeof(directory))
-        || !local_command_name(
+        || !build_path(
+            directory,
             executable_name(identity_path),
-            self.environment.os2,
+            separator,
             self.environment.self_command,
             sizeof(self.environment.self_command)
         )) {
@@ -2339,6 +2625,45 @@ int main(int argc, char **argv)
             sizeof(config_path)
         )) {
         NOTE("the peer paths are too long");
+        close_peer(&self, NULL);
+        return 1;
+    }
+    if (!build_path(
+            temp,
+            CONFIG_WORKDIR_NAME,
+            separator,
+            self.config_workdir,
+            sizeof(self.config_workdir)
+        )
+        || !build_path(
+            temp,
+            REQUEST_WORKDIR_NAME,
+            separator,
+            self.request_workdir,
+            sizeof(self.request_workdir)
+        )
+        || !prepare_directory(self.config_workdir)
+        || !prepare_directory(self.request_workdir)) {
+        NOTE("cannot prepare the peer workdirs");
+        close_peer(&self, NULL);
+        return 1;
+    }
+    if (self.environment.os2) {
+        snprintf(
+            self.config_shell,
+            sizeof(self.config_shell),
+            "%s",
+            self.environment.shell
+        );
+    } else if (!build_path(
+                   temp,
+                   PEER_CONFIG_SHELL_NAME,
+                   separator,
+                   self.config_shell,
+                   sizeof(self.config_shell)
+               )
+               || !write_config_shell(&self, self.config_shell)) {
+        NOTE("cannot create the peer config shell");
         close_peer(&self, NULL);
         return 1;
     }

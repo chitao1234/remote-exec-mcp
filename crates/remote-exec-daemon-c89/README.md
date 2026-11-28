@@ -54,7 +54,8 @@ make test-peer
 
 `make test` also runs `test-peer`, a generic reverse-broker peer that uses the
 platform port and net layers. It starts the daemon on loopback and checks exec
-output/exit, non-PTY input handling, interrupt, stop, release, and request
+output/exit, config and request `workdir` precedence, config and request shell
+selection, non-PTY input handling, interrupt, stop, release, and request
 timeouts without needing Rust.
 
 Run the daemon against a broker's reverse listener:
@@ -62,6 +63,16 @@ Run the daemon against a broker's reverse listener:
 ```sh
 ./build/remote-exec-daemon-c89 config/daemon-c89.example.ini
 ```
+
+The first positional argument is the configuration file; without
+`--self-test` the daemon runs normally. `--self-test [config]` only runs the
+smoke test, and no arguments print usage.
+
+Exec requests may carry `workdir` and `shell`. When a request omits them the
+daemon applies `workdir` and `default_shell` from its configuration, and when
+those are empty the request workdir falls back to the daemon's inherited
+current directory while the shell falls back to the platform default
+(`/bin/sh` on POSIX, `COMSPEC` or `cmd.exe` on OS/2).
 
 The reverse health check is an ignored broker test:
 
@@ -147,8 +158,9 @@ when a test fails.
   If code-page decoding fails, the stream falls back to UTF-8 sanitization.
   Spawned children receive a UTF-8 locale (`LANG`, `LC_CTYPE`, `LC_ALL`) for
   kLIBC/libcn programs. Commands, workdirs, and shell paths from the broker
-  are converted from UTF-8 to the process code page; kLIBC shell command-line
-  handling is not implemented yet.
+  and from the config's `workdir`/`default_shell` are converted from UTF-8 to
+  the process code page, so keep non-ASCII config values in UTF-8. kLIBC shell
+  command-line handling is not implemented yet.
 
 ## Notes
 

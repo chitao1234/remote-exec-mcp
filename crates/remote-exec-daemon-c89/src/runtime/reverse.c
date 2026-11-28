@@ -934,9 +934,15 @@ static rex_result handle_exec_open(
     }
     memset(&spawn, 0, sizeof(spawn));
     spawn.command = request->cmd.data;
-    spawn.shell = request->has_shell ? request->shell.data : NULL;
+    spawn.shell = request->has_shell
+        ? request->shell.data
+        : (core->config.default_shell[0] != '\0'
+            ? core->config.default_shell
+            : NULL);
     spawn.login = request->has_login && request->login;
-    spawn.workdir = request->has_workdir ? request->workdir.data : NULL;
+    spawn.workdir = request->has_workdir
+        ? request->workdir.data
+        : (core->config.workdir[0] != '\0' ? core->config.workdir : NULL);
     spawn.spawn_timeout_ms = core->config.request_timeout_ms;
     result = rex_spawn(core->port, &spawn, session->token, &proc, err);
     rex_arena_reset(&state->arena);
