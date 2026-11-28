@@ -18,7 +18,9 @@
 #include <string.h>
 
 #if defined(__WATCOMC__)
+#define INCL_DOS
 #include <direct.h>
+#include <process.h>
 #define peer_mkdir(path) mkdir(path)
 #define peer_rmdir(path) rmdir(path)
 #else
@@ -3470,6 +3472,89 @@ static void test_spawn_watchdog(peer *self)
 #endif
 }
 
+#if defined(__WATCOMC__) && defined(REX_OS2_TEST)
+static void reuse_tid_thread(void *argument)
+{
+    REX_UNUSED(argument);
+    DosSleep(1500U);
+    _endthread();
+}
+#endif
+
+static void test_release_after_worker_exit(peer *self)
+{
+#if defined(__WATCOMC__) && defined(REX_OS2_TEST)
+    rex_error error;
+    rex_port *port = NULL;
+    rex_block_pool pool;
+    rex_spawn_req request;
+    rex_proc *proc = NULL;
+    rex_event event;
+    rex_u64 start;
+    rex_u64 elapsed;
+    int tid;
+    int exited = 0;
+    unsigned index;
+    rex_result result;
+
+    rex_error_clear(&error);
+    result = rex_block_pool_init(&pool, 4096U, 8U, &error);
+    (void)CHECK_INT(self, "reuse pool", REX_OK, result);
+    if (result != REX_OK)
+        return;
+    result = rex_port_open(&port, &error);
+    (void)CHECK_INT(self, "reuse port", REX_OK, result);
+    if (result != REX_OK) {
+        rex_block_pool_free(&pool);
+        return;
+    }
+    rex_port_set_block_pool(port, &pool);
+    memset(&request, 0, sizeof(request));
+    request.shell = self->environment.shell;
+    request.command = "exit 0";
+    request.workdir = self->config_workdir;
+    request.spawn_timeout_ms = 5000U;
+    result = rex_spawn(port, &request, 1U, &proc, &error);
+    (void)CHECK_INT(self, "reuse spawn", REX_OK, result);
+    if (result != REX_OK) {
+        rex_port_close(port);
+        rex_block_pool_free(&pool);
+        return;
+    }
+    for (index = 0U; index < 100U && !exited; ++index) {
+        if (rex_port_wait_event(port, &event, 100U) == 1) {
+            if (event.type == REX_EVENT_EXIT)
+                exited = 1;
+            if (event.block != NULL)
+                rex_block_release(&pool, event.block);
+        }
+    }
+    (void)CHECK_INT(self, "reuse exit", 1, exited);
+    if (!exited) {
+        rex_proc_release(proc);
+        rex_port_close(port);
+        rex_block_pool_free(&pool);
+        return;
+    }
+    DosSleep(20U);
+    tid = _beginthread(reuse_tid_thread, NULL, 64U * 1024U, NULL);
+    (void)CHECK_INT(self, "reuse thread", 1, tid != -1);
+    start = rex_port_now_ms(port);
+    rex_proc_release(proc);
+    elapsed = rex_port_now_ms(port) - start;
+    (void)CHECK_INT(
+        self,
+        "release after worker exit under 700ms",
+        1,
+        elapsed < 700U
+    );
+    rex_port_close(port);
+    rex_block_pool_free(&pool);
+#else
+    REX_UNUSED(self);
+#endif
+}
+
 static const peer_case peer_cases[] = {
     { "exec output and exit", test_exec_output_and_exit },
     { "config workdir", test_config_workdir },
@@ -3498,6 +3583,7 @@ static const peer_case peer_cases[] = {
     { "resume rejected", test_resume_rejected },
     { "session limit", test_session_limit },
     { "spawn watchdog", test_spawn_watchdog },
+    { "release after worker exit", test_release_after_worker_exit },
     { "peer close", test_peer_close }
 };
 

@@ -127,6 +127,8 @@ struct rex_proc {
     rex_bool handles_valid;
     HMTX mutex;
     HEV stdin_event;
+    HEV threads_done;
+    rex_u32 workers_running;
     rex_buf stdin_queue;
     rex_encoding *encoding;
     rex_buf output_carry;
@@ -397,6 +399,42 @@ static rex_bool proc_stopping(rex_proc *proc)
     stopping = proc->stopping;
     release_mutex(proc->mutex);
     return stopping;
+}
+
+/* Worker TIDs are reused after _endthread; never join a saved TID.  The
+   completion event and counter keep release tied to the actual workers. */
+static void worker_done(rex_proc *proc)
+{
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        if (proc->workers_running > 0U) {
+            --proc->workers_running;
+            if (proc->workers_running == 0U)
+                post_event(proc->threads_done);
+        }
+        release_mutex(proc->mutex);
+    }
+}
+
+static void wait_workers(rex_proc *proc)
+{
+    for (;;) {
+        rex_bool done;
+        APIRET rc;
+
+        if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
+            return;
+        done = proc->workers_running == 0U;
+        release_mutex(proc->mutex);
+        if (done)
+            return;
+        rc = DosWaitEventSem(proc->threads_done, SEM_INDEFINITE_WAIT);
+        if (rc == ERROR_INTERRUPT)
+            continue;
+        if (rc != NO_ERROR) {
+            log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem", rc, 0UL);
+            return;
+        }
+    }
 }
 
 static rex_bool read_exact(HFILE handle, void *data, ULONG len)
@@ -1459,6 +1497,7 @@ static void reader_main(void *argument)
     if (!eof_reported && !output_failed)
         post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
     close_handle(&proc->output_read);
+    worker_done(proc);
 #if defined(__WATCOMC__)
     DosUnsetExceptionHandler(&crash_record);
 #endif
@@ -1519,6 +1558,7 @@ static void writer_main(void *argument)
             break;
         }
     }
+    worker_done(proc);
 #if defined(__WATCOMC__)
     DosUnsetExceptionHandler(&crash_record);
 #endif
@@ -1559,6 +1599,7 @@ static void waiter_main(void *argument)
         release_mutex(proc->mutex);
     }
     post_proc_event(proc, REX_EVENT_EXIT, NULL, 0U, code, signal_number, REX_OK);
+    worker_done(proc);
 #if defined(__WATCOMC__)
     DosUnsetExceptionHandler(&crash_record);
 #endif
@@ -1569,6 +1610,19 @@ static rex_bool start_thread(int *tid, void (*entry)(void *), rex_proc *proc)
 {
     *tid = _beginthread(entry, NULL, REX_OS2_THREAD_STACK, proc);
     return *tid != -1;
+}
+
+static rex_bool start_worker(rex_proc *proc, int *tid, void (*entry)(void *))
+{
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
+        return REX_FALSE;
+    ++proc->workers_running;
+    release_mutex(proc->mutex);
+    if (!start_thread(tid, entry, proc)) {
+        worker_done(proc);
+        return REX_FALSE;
+    }
+    return REX_TRUE;
 }
 
 static rex_result convert_spawn_request(
@@ -1708,6 +1762,18 @@ rex_result rex_spawn(
         rex_error_set(err, REX_ERR_IO, "cannot create the stdin event");
         return REX_ERR_IO;
     }
+    rc = DosCreateEventSem(NULL, &proc->threads_done, 0UL, FALSE);
+    if (rc != NO_ERROR) {
+        close_event(proc->stdin_event);
+        close_mutex(proc->mutex);
+        kill_process_tree(pid);
+        reap_pid(pid);
+        close_handle(&proc->stdin_write);
+        close_handle(&proc->output_read);
+        free(proc);
+        rex_error_set(err, REX_ERR_IO, "cannot create the worker completion event");
+        return REX_ERR_IO;
+    }
     proc->handles_valid = REX_TRUE;
     rex_buf_init(&proc->output_carry);
     result = rex_encoding_create(&proc->encoding, err);
@@ -1715,19 +1781,19 @@ rex_result rex_spawn(
         rex_proc_release(proc);
         return result;
     }
-    if (!start_thread(&proc->reader_tid, reader_main, proc)) {
+    if (!start_worker(proc, &proc->reader_tid, reader_main)) {
         rex_error_set(err, REX_ERR_IO, "cannot start the output thread");
         rex_proc_release(proc);
         return REX_ERR_IO;
     }
     proc->reader_started = REX_TRUE;
-    if (!start_thread(&proc->writer_tid, writer_main, proc)) {
+    if (!start_worker(proc, &proc->writer_tid, writer_main)) {
         rex_error_set(err, REX_ERR_IO, "cannot start the stdin thread");
         rex_proc_release(proc);
         return REX_ERR_IO;
     }
     proc->writer_started = REX_TRUE;
-    if (!start_thread(&proc->waiter_tid, waiter_main, proc)) {
+    if (!start_worker(proc, &proc->waiter_tid, waiter_main)) {
         rex_error_set(err, REX_ERR_IO, "cannot start the wait thread");
         rex_proc_release(proc);
         return REX_ERR_IO;
@@ -1834,27 +1900,12 @@ static void port_log_pid(
 
 void rex_proc_release(rex_proc *proc)
 {
-    TID tid;
-
     if (proc == NULL)
         return;
     port_log(proc->port, REX_LOG_DEBUG, "proc release start");
     proc_stop(proc);
-    if (proc->reader_started) {
-        tid = (TID)proc->reader_tid;
-        wait_thread(&tid);
-        port_log(proc->port, REX_LOG_DEBUG, "proc reader joined");
-    }
-    if (proc->writer_started) {
-        tid = (TID)proc->writer_tid;
-        wait_thread(&tid);
-        port_log(proc->port, REX_LOG_DEBUG, "proc writer joined");
-    }
-    if (proc->waiter_started) {
-        tid = (TID)proc->waiter_tid;
-        wait_thread(&tid);
-        port_log(proc->port, REX_LOG_DEBUG, "proc waiter joined");
-    } else if (proc->pid != 0U) {
+    wait_workers(proc);
+    if (!proc->waiter_started && proc->pid != 0U) {
         RESULTCODES result_codes;
         PID waited = 0U;
         APIRET rc;
@@ -1875,6 +1926,7 @@ void rex_proc_release(rex_proc *proc)
     rex_buf_free(&proc->output_carry);
     rex_encoding_destroy(proc->encoding);
     if (proc->handles_valid) {
+        close_event(proc->threads_done);
         close_event(proc->stdin_event);
         close_mutex(proc->mutex);
     }
