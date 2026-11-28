@@ -83,13 +83,9 @@ int main(int argc, char **argv)
             fprintf(stderr, "run: %s\n", err.message);
     }
     if (self_test) {
-        for (i = 0; i < 4; ++i) {
-            result = rex_core_poll(&core, 0U, &err);
-            if (result != REX_OK) {
-                fprintf(stderr, "poll: %s\n", err.message);
-                break;
-            }
-        }
+        result = rex_core_self_test(&core, &err);
+        if (result != REX_OK)
+            fprintf(stderr, "self-test: %s\n", err.message);
     }
 
     rex_log(port, REX_LOG_INFO, "c89 daemon stopping");

@@ -21,7 +21,6 @@ rex_result rex_core_init(
 );
 void rex_core_shutdown(rex_core *core);
 void rex_core_request_stop(rex_core *core);
-rex_result rex_core_poll(rex_core *core, rex_u32 timeout_ms, rex_error *err);
-rex_result rex_core_run(rex_core *core, rex_error *err);
+rex_result rex_core_self_test(rex_core *core, rex_error *err);
 
 #endif
