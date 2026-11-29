@@ -3554,33 +3554,22 @@ done:
     return ok;
 }
 
-static int handshake_control(
+static int send_hello_with_broker_id(
     peer *self,
-    rex_u32 *control_id,
-    char *connection_id,
-    rex_size connection_capacity
+    rex_u32 control_id,
+    const char *broker_id
 )
 {
     rex_wire_Hello hello;
-    rex_wire_Welcome welcome;
-    rex_wire_Activate activate;
-    rex_wire_Activated activated;
     rex_buf tlv;
     rex_buf body;
-    rex_message_kind kind = REX_MSG_ERROR;
-    rex_arena arena;
     rex_u8 major[2];
     int ok = 0;
-
-    *control_id = 0U;
-    connection_id[0] = '\0';
-    if (!peer_open_stream(self, control_id))
-        return 0;
 
     memset(&hello, 0, sizeof(hello));
     hello.min_minor = 0U;
     hello.max_minor = REX_PROTOCOL_MAX_MINOR;
-    hello.broker_id = str_of("c89-peer");
+    hello.broker_id = str_of(broker_id);
     rex_buf_init(&tlv);
     rex_buf_init(&body);
     if (rex_wire_Hello_write(&tlv, &hello, 0U, NULL) != REX_OK
@@ -3591,7 +3580,80 @@ static int handshake_control(
     if (rex_buf_append(&body, major, 2U, NULL) != REX_OK
         || rex_buf_append(&body, tlv.data, tlv.len, NULL) != REX_OK)
         goto done;
-    if (!peer_send(self, *control_id, REX_MSG_HELLO, &body))
+    ok = peer_send(self, control_id, REX_MSG_HELLO, &body);
+
+done:
+    rex_buf_free(&tlv);
+    rex_buf_free(&body);
+    return ok;
+}
+
+static int reject_empty_broker_id(peer *self)
+{
+    rex_u32 control_id = 0U;
+    rex_u64 deadline;
+
+    if (!peer_open_stream(self, &control_id)
+        || !send_hello_with_broker_id(self, control_id, ""))
+        return 0;
+    deadline = now_ms(self) + PEER_HANDSHAKE_TIMEOUT_MS;
+    while (now_ms(self) < deadline) {
+        peer_stream *stream = stream_slot(self, control_id, 1);
+        rex_message_kind kind;
+        rex_view body;
+        rex_size consumed = 0U;
+        rex_envelope_status status;
+        int pumped;
+
+        if (stream == NULL) {
+            FAIL(self, "empty-identity control stream disappeared before rejection");
+            return 0;
+        }
+        if (stream->input.len != 0U) {
+            status = rex_envelope_decode_limited(
+                view_of(stream->input.data, stream->input.len),
+                0U,
+                &kind,
+                &body,
+                &consumed,
+                NULL
+            );
+            if (status == REX_ENVELOPE_OK && kind == REX_MSG_ERROR)
+                return 1;
+            FAIL(self, "daemon accepted or mishandled an empty broker identity");
+            return 0;
+        }
+        if (stream->closed || stream->reset)
+            return 1;
+        pumped = peer_pump(self, 50U);
+        if (pumped < 0)
+            return 1;
+    }
+    FAIL(self, "daemon did not reject an empty broker identity");
+    return 0;
+}
+
+static int handshake_control(
+    peer *self,
+    rex_u32 *control_id,
+    char *connection_id,
+    rex_size connection_capacity
+)
+{
+    rex_wire_Welcome welcome;
+    rex_wire_Activate activate;
+    rex_wire_Activated activated;
+    rex_buf body;
+    rex_message_kind kind = REX_MSG_ERROR;
+    rex_arena arena;
+    int ok = 0;
+
+    *control_id = 0U;
+    connection_id[0] = '\0';
+    rex_buf_init(&body);
+    if (!peer_open_stream(self, control_id))
+        goto done;
+    if (!send_hello_with_broker_id(self, *control_id, "c89-peer"))
         goto done;
 
     rex_buf_clear(&body);
@@ -3746,7 +3808,6 @@ static int handshake_control(
     ok = 1;
 
 done:
-    rex_buf_free(&tlv);
     rex_buf_free(&body);
     return ok;
 }
@@ -4050,6 +4111,7 @@ static void test_direct_retention(peer *self)
 static void test_direct_rotation(peer *self)
 {
     peer candidate;
+    peer empty_identity;
     char connection_id[PEER_MAX_ID];
     char command[PEER_PATH_BYTES * 2U];
     rex_u32 first_stream = 0U;
@@ -4074,6 +4136,23 @@ static void test_direct_rotation(peer *self)
         return;
     if (!send_takeover(self, first_stream))
         return;
+
+    init_connection_peer(&empty_identity, self);
+    if (!connect_daemon(&empty_identity))
+        goto done_empty_identity;
+    empty_identity.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
+    if (empty_identity.mux == NULL) {
+        NOTE("cannot create empty-identity yamux client");
+        goto done_empty_identity;
+    }
+    CHECK_INT(
+        self,
+        "empty broker identity rejected",
+        1,
+        reject_empty_broker_id(&empty_identity)
+    );
+done_empty_identity:
+    release_connection_peer(&empty_identity);
 
     init_connection_peer(&candidate, self);
     if (!connect_daemon(&candidate))

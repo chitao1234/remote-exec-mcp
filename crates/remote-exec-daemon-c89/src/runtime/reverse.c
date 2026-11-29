@@ -396,8 +396,7 @@ static int broker_allowed(const rex_config *config, rex_str broker_id)
 
 static int session_owned_by_link(const reverse_context *state, const exec_session *session)
 {
-    return session->owner_broker_id[0] == '\0'
-        || strcmp(session->owner_broker_id, state->link->broker_id) == 0;
+    return strcmp(session->owner_broker_id, state->link->broker_id) == 0;
 }
 
 static exec_session *find_owned_session(reverse_context *state, rex_str id)
@@ -1002,6 +1001,10 @@ static rex_result handle_hello(
         rex_error_set(err, REX_ERR_INVALID, "no compatible protocol minor");
         return REX_ERR_INVALID;
     }
+    if (hello.broker_id.len == 0U) {
+        rex_error_set(err, REX_ERR_INVALID, "broker identity is empty");
+        return REX_ERR_INVALID;
+    }
     if (!broker_allowed(&core->config, hello.broker_id)) {
         rex_error_set(err, REX_ERR_INVALID, "broker identity is not allowed");
         return REX_ERR_INVALID;
@@ -1010,8 +1013,7 @@ static rex_result handle_hello(
         rex_error_set(err, REX_ERR_INVALID, "broker identity is too long");
         return REX_ERR_INVALID;
     }
-    if (hello.broker_id.len != 0U)
-        memcpy(state->link->broker_id, hello.broker_id.data, hello.broker_id.len);
+    memcpy(state->link->broker_id, hello.broker_id.data, hello.broker_id.len);
     state->link->broker_id[hello.broker_id.len] = '\0';
     if (core->config.connection_mode == REX_CONNECTION_DIRECT) {
         snprintf(
