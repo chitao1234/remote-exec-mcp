@@ -4465,6 +4465,263 @@ static void test_fs_case_equal(peer *self)
 #endif
 }
 
+static void test_transfer_destination_error_partial(peer *self)
+{
+    char source[PEER_PATH_BYTES];
+    char destination[PEER_PATH_BYTES];
+    char separator = self->environment.os2 ? '\\' : '/';
+    char code[64];
+    char text[64];
+    rex_wire_ExportOpen export_open;
+    rex_wire_Roots roots;
+    rex_wire_ImportOpen import_open;
+    rex_wire_TransferAccept accept;
+    rex_wire_RootStart root_start;
+    rex_wire_EntryStart entry;
+    rex_wire_Error peer_error;
+    rex_wire_Error reply;
+    rex_str source_items[1];
+    rex_arena roots_arena;
+    rex_arena accept_arena;
+    rex_arena reply_arena;
+    rex_buf body;
+    rex_message_kind kind = REX_MSG_ERROR;
+    rex_u32 source_stream = 0U;
+    rex_u32 destination_stream = 0U;
+
+    if (!build_path(
+            self->request_workdir,
+            "transfer-partial-source.txt",
+            separator,
+            source,
+            sizeof(source)
+        )
+        || !build_path(
+            self->request_workdir,
+            "transfer-partial-destination",
+            separator,
+            destination,
+            sizeof(destination)
+        )) {
+        FAIL(self, "cannot build partial transfer paths");
+        return;
+    }
+    remove(destination);
+    peer_write_text(source, "partial transfer source");
+    rex_arena_init(&roots_arena);
+    rex_arena_init(&accept_arena);
+    rex_arena_init(&reply_arena);
+    memset(&roots, 0, sizeof(roots));
+    memset(&accept, 0, sizeof(accept));
+    memset(&reply, 0, sizeof(reply));
+
+    source_items[0] = str_of(source);
+    memset(&export_open, 0, sizeof(export_open));
+    export_open.transfer_id = str_of("peer-transfer");
+    export_open.sources.items = source_items;
+    export_open.sources.count = 1U;
+    export_open.symlink_mode = REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE;
+    export_open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    if (!peer_open_stream(self, &source_stream))
+        goto done;
+    rex_buf_init(&body);
+    if (rex_wire_ExportOpen_write(&body, &export_open, 0U, NULL) != REX_OK
+        || !peer_send(self, source_stream, REX_MSG_EXPORT_OPEN, &body)) {
+        FAIL(self, "cannot send partial ExportOpen");
+        rex_buf_free(&body);
+        goto done;
+    }
+    rex_buf_free(&body);
+
+    rex_buf_init(&body);
+    if (!peer_read(self, source_stream, &kind, &body, PEER_EXEC_TIMEOUT_MS)) {
+        rex_buf_free(&body);
+        goto done;
+    }
+    if (kind != REX_MSG_ROOTS) {
+        if (kind == REX_MSG_ERROR)
+            dump_wire_error(self, __FILE__, __LINE__, "partial export", view_of(body.data, body.len));
+        rex_buf_free(&body);
+        goto done;
+    }
+    if (rex_wire_Roots_decode(
+            view_of(body.data, body.len),
+            &roots,
+            &roots_arena,
+            0U,
+            NULL
+        )
+        != REX_OK) {
+        rex_buf_free(&body);
+        FAIL(self, "cannot decode partial Roots");
+        goto done;
+    }
+    rex_buf_free(&body);
+
+    memset(&import_open, 0, sizeof(import_open));
+    import_open.transfer_id = str_of("peer-transfer");
+    import_open.destination = str_of(destination);
+    import_open.mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    import_open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_MERGE;
+    import_open.create_parent = REX_TRUE;
+    import_open.roots = roots.roots;
+    import_open.source_endpoint_id = roots.source_endpoint_id;
+    import_open.compression = roots.compression;
+    if (!peer_open_stream(self, &destination_stream))
+        goto done;
+    rex_buf_init(&body);
+    if (rex_wire_ImportOpen_write(&body, &import_open, 0U, NULL) != REX_OK
+        || !peer_send(self, destination_stream, REX_MSG_IMPORT_OPEN, &body)) {
+        FAIL(self, "cannot send partial ImportOpen");
+        rex_buf_free(&body);
+        goto done;
+    }
+    rex_buf_free(&body);
+
+    rex_buf_init(&body);
+    if (!peer_read(self, destination_stream, &kind, &body, PEER_EXEC_TIMEOUT_MS)) {
+        rex_buf_free(&body);
+        goto done;
+    }
+    if (kind != REX_MSG_TRANSFER_ACCEPT) {
+        if (kind == REX_MSG_ERROR)
+            dump_wire_error(self, __FILE__, __LINE__, "partial import", view_of(body.data, body.len));
+        rex_buf_free(&body);
+        goto done;
+    }
+    if (!peer_send(self, source_stream, REX_MSG_TRANSFER_ACCEPT, &body)) {
+        rex_buf_free(&body);
+        goto done;
+    }
+    if (rex_wire_TransferAccept_decode(
+            view_of(body.data, body.len),
+            &accept,
+            &accept_arena,
+            0U,
+            NULL
+        )
+        != REX_OK) {
+        rex_buf_free(&body);
+        FAIL(self, "cannot decode partial TransferAccept");
+        goto done;
+    }
+    rex_buf_free(&body);
+
+    memset(&root_start, 0, sizeof(root_start));
+    root_start.root_index = 0U;
+    root_start.name = ((rex_str *)accept.root_plan.items)[0];
+    rex_buf_init(&body);
+    if (rex_wire_RootStart_write(&body, &root_start, 0U, NULL) != REX_OK
+        || !peer_send(self, destination_stream, REX_MSG_ROOT_START, &body)) {
+        FAIL(self, "cannot send partial RootStart");
+        rex_buf_free(&body);
+        goto done;
+    }
+    rex_buf_free(&body);
+
+    memset(&entry, 0, sizeof(entry));
+    entry.root_index = 0U;
+    entry.rel_path = str_of("");
+    entry.kind = REX_WIRE_ENTRY_KIND_FILE;
+    entry.size = 16U;
+    rex_buf_init(&body);
+    if (rex_wire_EntryStart_write(&body, &entry, 0U, NULL) != REX_OK
+        || !peer_send(self, destination_stream, REX_MSG_ENTRY_START, &body)) {
+        FAIL(self, "cannot send partial EntryStart");
+        rex_buf_free(&body);
+        goto done;
+    }
+    rex_buf_free(&body);
+
+    rex_buf_init(&body);
+    if (rex_buf_append(&body, "part", 4U, NULL) != REX_OK
+        || !peer_send(self, destination_stream, REX_MSG_RAW_DATA, &body)) {
+        FAIL(self, "cannot send partial raw data");
+        rex_buf_free(&body);
+        goto done;
+    }
+    rex_buf_free(&body);
+
+    memset(&peer_error, 0, sizeof(peer_error));
+    peer_error.kind = str_of("invalid_input");
+    peer_error.code = str_of("transfer_source_unsupported");
+    peer_error.message = str_of("peer source failed");
+    rex_buf_init(&body);
+    if (rex_wire_Error_write(&body, &peer_error, 0U, NULL) != REX_OK
+        || !peer_send(self, destination_stream, REX_MSG_ERROR, &body)) {
+        FAIL(self, "cannot send partial source error");
+        rex_buf_free(&body);
+        goto done;
+    }
+    rex_buf_free(&body);
+
+    rex_buf_init(&body);
+    if (!peer_read(self, destination_stream, &kind, &body, PEER_EXEC_TIMEOUT_MS)) {
+        rex_buf_free(&body);
+        goto done;
+    }
+    CHECK_INT(self, "partial reply kind", REX_MSG_ERROR, kind);
+    if (kind != REX_MSG_ERROR) {
+        rex_buf_free(&body);
+        goto done;
+    }
+    if (rex_wire_Error_decode(
+            view_of(body.data, body.len),
+            &reply,
+            &reply_arena,
+            0U,
+            NULL
+        )
+        != REX_OK) {
+        rex_buf_free(&body);
+        FAIL(self, "cannot decode partial destination error");
+        goto done;
+    }
+    rex_buf_free(&body);
+
+    CHECK_INT(self, "partial error has transfer", 1, reply.has_transfer);
+    CHECK_INT(
+        self,
+        "partial outcome",
+        REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT,
+        reply.transfer.outcome.kind
+    );
+    CHECK_INT(
+        self,
+        "partial destination state",
+        REX_WIRE_DESTINATION_STATE_PARTIAL,
+        reply.transfer.outcome.value.as_snapshot.destination_state
+    );
+    CHECK_INT(
+        self,
+        "partial bytes",
+        4,
+        (long)reply.transfer.outcome.value.as_snapshot.bytes
+    );
+    CHECK_INT(
+        self,
+        "partial files",
+        0,
+        (long)reply.transfer.outcome.value.as_snapshot.files
+    );
+    if (reply.code.len < sizeof(code)) {
+        memcpy(code, reply.code.data, reply.code.len);
+        code[reply.code.len] = '\0';
+        CHECK_TEXT(self, "partial error code", "transfer_source_unsupported", code);
+    } else {
+        FAIL(self, "partial error code is too long");
+    }
+    CHECK_INT(self, "partial destination text", 1, peer_read_text(destination, text, sizeof(text)));
+    CHECK_TEXT(self, "partial destination content", "part", text);
+
+done:
+    remove(source);
+    remove(destination);
+    rex_arena_reset(&reply_arena);
+    rex_arena_reset(&accept_arena);
+    rex_arena_reset(&roots_arena);
+}
+
 static void test_transfer_file(peer *self)
 {
     char source[PEER_PATH_BYTES];
@@ -5266,6 +5523,7 @@ static const peer_case peer_cases[] = {
     { "release after worker exit", test_release_after_worker_exit },
     { "release running child", test_release_running_child },
     { "fs case equal", test_fs_case_equal },
+    { "transfer destination error partial", test_transfer_destination_error_partial },
     { "transfer file", test_transfer_file },
     { "transfer directory exclude", test_transfer_directory_exclude },
     { "transfer huge file", test_transfer_large_file },

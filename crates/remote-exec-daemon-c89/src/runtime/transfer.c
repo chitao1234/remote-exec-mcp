@@ -2283,6 +2283,56 @@ static rex_result rt_import_finish(rex_transfer *transfer)
     return REX_OK;
 }
 
+static rex_result rt_import_peer_error(
+    rex_transfer *transfer,
+    rex_view body,
+    rex_error *err
+)
+{
+    rex_arena arena;
+    rex_wire_Error error;
+    rex_wire_TransferComplete partial;
+    rex_result result;
+
+    if (transfer->phase == RT_PHASE_DONE || transfer->phase == RT_PHASE_FAILED)
+        return REX_OK;
+    rex_arena_init(&arena);
+    memset(&error, 0, sizeof(error));
+    result = rex_wire_Error_decode(body, &error, &arena, 0U, err);
+    if (result != REX_OK) {
+        rex_arena_reset(&arena);
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "invalid transfer error"
+        );
+    }
+    rt_close_file(transfer);
+    transfer->pending_active = 0;
+    transfer->pending_data = NULL;
+    transfer->pending_len = 0U;
+    transfer->after_send = RT_AFTER_NONE;
+    rt_import_partial(transfer, &partial);
+    error.has_transfer = REX_TRUE;
+    error.transfer.outcome.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT;
+    error.transfer.outcome.value.as_snapshot = partial;
+    rex_buf_clear(&transfer->pending_body);
+    result = rex_wire_Error_write(&transfer->pending_body, &error, 0U, NULL);
+    rex_arena_reset(&arena);
+    if (result != REX_OK) {
+        transfer->phase = RT_PHASE_DONE;
+        return REX_OK;
+    }
+    transfer->pending_active = 1;
+    transfer->pending_kind = REX_MSG_ERROR;
+    transfer->pending_data = NULL;
+    transfer->pending_len = transfer->pending_body.len;
+    transfer->phase = RT_PHASE_FAILED;
+    transfer->finish_pending = 0;
+    return REX_OK;
+}
+
 static rex_result rt_import_frame(
     rex_transfer *transfer,
     rex_message_kind kind,
@@ -2293,10 +2343,8 @@ static rex_result rt_import_frame(
     rex_arena arena;
     rex_result result = REX_OK;
 
-    if (kind == REX_MSG_ERROR) {
-        transfer->phase = RT_PHASE_DONE;
-        return REX_OK;
-    }
+    if (kind == REX_MSG_ERROR)
+        return rt_import_peer_error(transfer, body, err);
     if (kind == REX_MSG_ROOT_START) {
         rex_wire_RootStart start;
 
