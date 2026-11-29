@@ -142,6 +142,10 @@ impl PauseProxy {
         let _ = self.paused.send(true);
     }
 
+    fn resume(&self) {
+        let _ = self.paused.send(false);
+    }
+
     fn disconnect(&self) {
         let next = *self.disconnect.borrow() + 1;
         let _ = self.disconnect.send(next);
@@ -660,6 +664,44 @@ async fn c89_transfer_multi_root_and_parents() {
             .map(Vec::len),
         Some(2)
     );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_transfer_aborts_on_transport_loss() {
+    let (deployment, proxy) = Deployment::spawn_with_proxy().await;
+    let root = deployment._tempdir.path();
+    let source = root.join("transfer-loss-source.bin");
+    let destination = root.join("transfer-loss-destination.bin");
+    std::fs::write(&source, vec![0x5Au8; 32 * 1024 * 1024]).expect("write source");
+    let input = json!({
+        "source": {"target": TARGET, "path": source.display().to_string()},
+        "destination": {"target": TARGET, "path": destination.display().to_string()},
+        "overwrite": "merge",
+        "destination_mode": "exact",
+        "create_parent": true
+    });
+    let transfer = deployment.broker.call_tool("transfer_files", &input);
+    tokio::pin!(transfer);
+    tokio::select! {
+        result = &mut transfer => {
+            panic!("transfer completed before the transport was paused: {}", result.expect("transfer").text_output());
+        }
+        _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+    }
+    proxy.pause();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    proxy.disconnect();
+    proxy.resume();
+    let result = tokio::time::timeout(Duration::from_secs(10), transfer)
+        .await
+        .expect("transfer did not finish after transport loss")
+        .expect("transfer tool result");
+    assert!(result.is_error, "{}", result.text_output());
+
+    let recovered = deployment.exec("printf transfer-recovered", 2_000).await;
+    assert_eq!(recovered["status"], "exited", "{recovered}");
+    assert_eq!(recovered["output"], "transfer-recovered", "{recovered}");
 }
 
 #[tokio::test]
