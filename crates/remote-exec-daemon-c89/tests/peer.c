@@ -42,6 +42,7 @@
 #include "rex/rex_port.h"
 #include "rex/rex_wire.h"
 #include "rex/rex_yamux.h"
+#include "rex/rex_fs.h"
 #include "rex/generated/contract.h"
 #include "rex/generated/messages.h"
 #include "rex/generated/wire_types.h"
@@ -4421,6 +4422,49 @@ static int peer_read_text(const char *path, char *out, rex_size capacity)
     return 1;
 }
 
+static void test_fs_case_equal(peer *self)
+{
+#if defined(__WATCOMC__)
+    CHECK_INT(
+        self,
+        "os2 name case",
+        1,
+        rex_fs_name_equal("Client", "client")
+    );
+    CHECK_INT(
+        self,
+        "os2 path case",
+        1,
+        rex_fs_path_overlap("C:\\Work\\Out", "c:\\work\\out\\file")
+    );
+    CHECK_INT(
+        self,
+        "os2 path distinct",
+        0,
+        rex_fs_path_overlap("C:\\Work\\Out", "C:\\Work\\Other")
+    );
+#else
+    CHECK_INT(
+        self,
+        "posix name case",
+        0,
+        rex_fs_name_equal("Client", "client")
+    );
+    CHECK_INT(
+        self,
+        "posix path case",
+        0,
+        rex_fs_path_overlap("/tmp/Out", "/tmp/out/file")
+    );
+    CHECK_INT(
+        self,
+        "posix path prefix",
+        1,
+        rex_fs_path_overlap("/tmp/Out", "/tmp/Out/file")
+    );
+#endif
+}
+
 static void test_transfer_file(peer *self)
 {
     char source[PEER_PATH_BYTES];
@@ -5221,6 +5265,7 @@ static const peer_case peer_cases[] = {
     { "spawn watchdog", test_spawn_watchdog },
     { "release after worker exit", test_release_after_worker_exit },
     { "release running child", test_release_running_child },
+    { "fs case equal", test_fs_case_equal },
     { "transfer file", test_transfer_file },
     { "transfer directory exclude", test_transfer_directory_exclude },
     { "transfer huge file", test_transfer_large_file },

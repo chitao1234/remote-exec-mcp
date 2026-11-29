@@ -317,49 +317,6 @@ static rex_result rt_utf8_to_local(
 #endif
 }
 
-static int rt_path_overlap(const char *left, const char *right)
-{
-    rex_size left_len = strlen(left);
-    rex_size right_len = strlen(right);
-    rex_size common;
-    rex_size index;
-
-    while (left_len > 1U && rt_is_separator(left[left_len - 1U]))
-        --left_len;
-    while (right_len > 1U && rt_is_separator(right[right_len - 1U]))
-        --right_len;
-    if (left_len > right_len) {
-        const char *tmp = left;
-        rex_size tmp_len = left_len;
-
-        left = right;
-        left_len = right_len;
-        right = tmp;
-        right_len = tmp_len;
-    }
-    common = left_len;
-    for (index = 0U; index < common; ++index) {
-        char a = left[index];
-        char b = right[index];
-
-        if (a == '/')
-            a = rt_separator();
-        if (b == '/')
-            b = rt_separator();
-#if defined(__WATCOMC__)
-        if (a >= 'A' && a <= 'Z')
-            a = (char)(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z')
-            b = (char)(b - 'A' + 'a');
-#endif
-        if (a != b)
-            return 0;
-    }
-    if (left_len == right_len)
-        return 1;
-    return rt_is_separator(right[left_len]);
-}
-
 static int rt_component_valid(const char *name, int is_root_name)
 {
     rex_size length = strlen(name);
@@ -3148,27 +3105,6 @@ rex_result rex_transfer_export_open(
     return REX_OK;
 }
 
-static int rt_name_equal(const char *left, const char *right)
-{
-    rex_size index = 0U;
-
-    while (left[index] != '\0' && right[index] != '\0') {
-        char a = left[index];
-        char b = right[index];
-
-#if defined(__WATCOMC__)
-        if (a >= 'A' && a <= 'Z')
-            a = (char)(a - 'A' + 'a');
-        if (b >= 'A' && b <= 'Z')
-            b = (char)(b - 'A' + 'a');
-#endif
-        if (a != b)
-            return 0;
-        ++index;
-    }
-    return left[index] == right[index];
-}
-
 static int rt_root_name_duplicate(
     rex_transfer *transfer,
     const char *name,
@@ -3179,7 +3115,7 @@ static int rt_root_name_duplicate(
 
     for (other = 0U; other < index; ++other) {
         if (transfer->root_plan[other] != NULL
-            && rt_name_equal(transfer->root_plan[other], name))
+            && rex_fs_name_equal(transfer->root_plan[other], name))
             return 1;
     }
     return 0;
@@ -3543,7 +3479,7 @@ rex_result rex_transfer_import_open(
             unsigned other;
 
             for (other = 0U; other < index; ++other) {
-                if (rt_path_overlap(root_path, transfer->roots[other].local_path)) {
+                if (rex_fs_path_overlap(root_path, transfer->roots[other].local_path)) {
                     free(root_path);
                     free(name_utf8);
                     free(name_local);
@@ -3683,7 +3619,7 @@ rex_result rex_transfer_import_open(
                 }
                 free(source_utf8);
                 for (other = 0U; other < transfer->root_count; ++other) {
-                    if (rt_path_overlap(source_local, transfer->roots[other].local_path)) {
+                    if (rex_fs_path_overlap(source_local, transfer->roots[other].local_path)) {
                         free(source_local);
                         free(endpoint);
                         free(destination_utf8);

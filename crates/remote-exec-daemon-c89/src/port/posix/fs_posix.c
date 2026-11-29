@@ -612,3 +612,57 @@ void rex_fs_close_dir(rex_fs_dir *dir)
     free(dir->path);
     free(dir);
 }
+
+int rex_fs_name_equal(const char *left, const char *right)
+{
+    if (left == NULL || right == NULL)
+        return left == right;
+    return strcmp(left, right) == 0;
+}
+
+static int next_component(
+    const char **cursor,
+    const char **start,
+    rex_size *length
+)
+{
+    const char *value = *cursor;
+
+    while (*value == '/')
+        ++value;
+    if (*value == '\0') {
+        *cursor = value;
+        return 0;
+    }
+    *start = value;
+    while (*value != '\0' && *value != '/')
+        ++value;
+    *length = (rex_size)(value - *start);
+    *cursor = value;
+    return 1;
+}
+
+int rex_fs_path_overlap(const char *left, const char *right)
+{
+    const char *left_cursor;
+    const char *right_cursor;
+    const char *left_component;
+    const char *right_component;
+    rex_size left_length;
+    rex_size right_length;
+
+    if (left == NULL || right == NULL)
+        return left == right;
+    left_cursor = left;
+    right_cursor = right;
+    for (;;) {
+        int has_left = next_component(&left_cursor, &left_component, &left_length);
+        int has_right = next_component(&right_cursor, &right_component, &right_length);
+
+        if (!has_left || !has_right)
+            return 1;
+        if (left_length != right_length
+            || memcmp(left_component, right_component, left_length) != 0)
+            return 0;
+    }
+}

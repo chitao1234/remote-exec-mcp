@@ -42,6 +42,11 @@ typedef struct rex_fs_dir rex_fs_dir;
 
 void rex_fs_error_clear(rex_fs_error *err);
 
+/* Platform path identity: case-insensitive where the host filesystem is
+   case-insensitive.  Both strings are native, NUL-terminated paths/names. */
+int rex_fs_name_equal(const char *left, const char *right);
+int rex_fs_path_overlap(const char *left, const char *right);
+
 rex_result rex_fs_lstat(
     const char *path,
     rex_fs_meta *out,

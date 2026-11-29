@@ -1,5 +1,6 @@
 #define INCL_DOS
 #define INCL_DOSERRORS
+#define INCL_DOSNLS
 #include <os2.h>
 
 #include <errno.h>
@@ -487,4 +488,118 @@ void rex_fs_close_dir(rex_fs_dir *dir)
         DosFindClose(dir->hdir);
     free(dir->spec);
     free(dir);
+}
+
+
+static int name_equal_length(
+    const char *left,
+    rex_size left_length,
+    const char *right,
+    rex_size right_length
+)
+{
+    COUNTRYCODE country;
+    char *left_copy;
+    char *right_copy;
+    APIRET left_rc;
+    APIRET right_rc;
+    int equal;
+
+    if (left_length != right_length)
+        return 0;
+    if (left_length == 0U)
+        return 1;
+    if (memcmp(left, right, left_length) == 0)
+        return 1;
+    left_copy = (char *)malloc(left_length + 1U);
+    right_copy = (char *)malloc(right_length + 1U);
+    if (left_copy == NULL || right_copy == NULL) {
+        free(left_copy);
+        free(right_copy);
+        return 0;
+    }
+    memcpy(left_copy, left, left_length);
+    left_copy[left_length] = '\0';
+    memcpy(right_copy, right, right_length);
+    right_copy[right_length] = '\0';
+    country.country = 0U;
+    country.codepage = 0U;
+    left_rc = DosMapCase((ULONG)left_length, &country, left_copy);
+    right_rc = DosMapCase((ULONG)right_length, &country, right_copy);
+    equal = (left_rc == NO_ERROR && right_rc == NO_ERROR
+        && memcmp(left_copy, right_copy, left_length) == 0);
+    free(left_copy);
+    free(right_copy);
+    return equal;
+}
+
+int rex_fs_name_equal(const char *left, const char *right)
+{
+    if (left == NULL || right == NULL)
+        return left == right;
+    return name_equal_length(
+        left,
+        strlen(left),
+        right,
+        strlen(right)
+    );
+}
+
+static int next_path_component(
+    const char **cursor,
+    const char **start,
+    rex_size *length
+)
+{
+    const char *value = *cursor;
+
+    while (*value == '/' || *value == '\\')
+        ++value;
+    if (*value == '\0') {
+        *cursor = value;
+        return 0;
+    }
+    *start = value;
+    while (*value != '\0' && *value != '/' && *value != '\\')
+        ++value;
+    *length = (rex_size)(value - *start);
+    *cursor = value;
+    return 1;
+}
+
+int rex_fs_path_overlap(const char *left, const char *right)
+{
+    const char *left_cursor;
+    const char *right_cursor;
+    const char *left_component;
+    const char *right_component;
+    rex_size left_length;
+    rex_size right_length;
+
+    if (left == NULL || right == NULL)
+        return left == right;
+    left_cursor = left;
+    right_cursor = right;
+    for (;;) {
+        int has_left = next_path_component(
+            &left_cursor,
+            &left_component,
+            &left_length
+        );
+        int has_right = next_path_component(
+            &right_cursor,
+            &right_component,
+            &right_length
+        );
+
+        if (!has_left || !has_right)
+            return 1;
+        if (!name_equal_length(
+                left_component,
+                left_length,
+                right_component,
+                right_length
+            ))
+            return 0;
+    }
 }
