@@ -9,6 +9,7 @@
 #endif
 
 #include "rex/rex_block.h"
+#include "rex/rex_build_version.h"
 #include "rex/rex_envelope.h"
 #include "rex/rex_net.h"
 #include "rex/rex_port.h"
@@ -1256,7 +1257,7 @@ static rex_result build_welcome(
     welcome.metadata.daemon_id = str_of(core->config.daemon_id);
     welcome.metadata.daemon_instance_id.data = state->daemon->instance;
     welcome.metadata.daemon_instance_id.len = 16U;
-    welcome.metadata.identity.daemon_version = str_of("c89-mini");
+    welcome.metadata.identity.daemon_version = str_of(REX_BUILD_VERSION);
     welcome.metadata.identity.hostname = str_of(state->daemon->hostname);
     welcome.metadata.identity.platform = str_of(host_platform());
     welcome.metadata.identity.arch = str_of(host_arch());

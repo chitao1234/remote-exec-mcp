@@ -2,6 +2,7 @@
 #include <string.h>
 
 #include "rex/rex_block.h"
+#include "rex/rex_build_version.h"
 #include "rex/rex_config.h"
 #include "rex/rex_core.h"
 #include "rex/rex_port.h"
@@ -87,6 +88,12 @@ static void test_buf_consume(void)
     CHECK(buf.len == 2U);
     CHECK(memcmp(buf.data, "xy", 2U) == 0);
     rex_buf_free(&buf);
+}
+
+static void test_build_version(void)
+{
+    CHECK(REX_BUILD_VERSION[0] != '\0');
+    CHECK(strstr(REX_BUILD_VERSION, "+c89.") != NULL);
 }
 
 static void test_stop_reason_names(void)
@@ -274,6 +281,7 @@ int main(void)
     test_arena();
     test_buf_reuse();
     test_buf_consume();
+    test_build_version();
     test_stop_reason_names();
     test_fake_events();
     test_config();

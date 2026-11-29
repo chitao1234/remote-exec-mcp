@@ -2,6 +2,10 @@ TARGET ?= posix
 BUILD_DIR ?= build
 CC ?= cc
 
+REX_GENERATED_DIR = $(BUILD_DIR)/generated
+REX_BUILD_VERSION_HEADER = $(REX_GENERATED_DIR)/rex/rex_build_version.h
+REX_BUILD_VERSION_SCRIPT = scripts/write_build_version_header.sh
+
 WATCOM ?= /opt/openwatcom-v2
 WCC ?= $(WATCOM)/binl64/wcc386
 WLINK ?= $(WATCOM)/binl64/wlink
@@ -38,15 +42,15 @@ POSIX_BACKEND_SRCS = src/port/posix/port_posix.c src/port/posix/fs_posix.c src/c
 FAKE_BACKEND_SRCS = src/port/fake/port_fake.c src/port/posix/fs_posix.c src/core/mutex_fake.c $(NET_POSIX_SRCS)
 OS2_BACKEND_SRCS = src/port/os2/port_os2.c src/port/os2/encoding_os2.c src/port/os2/fs_os2.c src/core/mutex_os2.c $(NET_OS2_SRCS)
 
-POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200112L -pthread -MMD -MP
+POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -I$(REX_GENERATED_DIR) -D_POSIX_C_SOURCE=200112L -pthread -MMD -MP
 POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(COMMON_SRCS) $(POSIX_BACKEND_SRCS))
 POSIX_BIN = $(BUILD_DIR)/remote-exec-daemon-c89
 
-FAKE_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -MMD -MP
+FAKE_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -I$(REX_GENERATED_DIR) -MMD -MP
 FAKE_OBJS = $(patsubst %.c,$(BUILD_DIR)/fake/%.o,$(COMMON_SRCS) $(FAKE_BACKEND_SRCS))
 FAKE_BIN = $(BUILD_DIR)/remote-exec-daemon-c89-fake
 
-WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200112L -pthread -DREX_PORT_TEST -MMD -MP
+WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -I$(REX_GENERATED_DIR) -D_POSIX_C_SOURCE=200112L -pthread -DREX_PORT_TEST -MMD -MP
 WIRE_TEST_SRCS = tests/test_wire.c src/core/error.c src/core/buf.c $(WIRE_SRCS)
 WIRE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(WIRE_TEST_SRCS))
 WIRE_TEST_BIN = $(BUILD_DIR)/test-wire
@@ -107,7 +111,8 @@ YAMUX_PEER_BIN = $(BUILD_DIR)/test-yamux-peer
 
 OS2TK_INCLUDE = $(BUILD_DIR)/os2tk-h
 OS2_CFLAGS = -bt=OS2 -q -w4 -ox -of+ \
-	-i=include -i=$(OS2TK_INCLUDE) -i=$(WATCOM)/h -i=$(WATCOM)/h/os2 \
+	-i=include -i=$(REX_GENERATED_DIR) -i=$(OS2TK_INCLUDE) \
+	-i=$(WATCOM)/h -i=$(WATCOM)/h/os2 \
 	-DTCPV40HDRS -DBSD_SELECT -DINCL_NOPMAPI
 # -add keeps the source path; -adt makes the target match the .o rule.
 OS2_DEP_FLAGS = -ad=$(@:.o=.d) -adt=$@ -add=$< -adfs
@@ -225,9 +230,15 @@ NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/net/net_pos
 NET_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/net-test/%.o,$(NET_TEST_SRCS))
 NET_TEST_BIN = $(BUILD_DIR)/test-net
 
-.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean supervisor supervisor-test dist-os2-supervisor test-supervisor test-net
+.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean supervisor supervisor-test dist-os2-supervisor test-supervisor test-net force-build-version
 
 all: $(TARGET)
+
+force-build-version:
+
+$(REX_BUILD_VERSION_HEADER): $(REX_BUILD_VERSION_SCRIPT) force-build-version
+	@mkdir -p $(dir $@)
+	@sh $(REX_BUILD_VERSION_SCRIPT) "$@"
 
 posix: $(POSIX_BIN)
 fake: $(FAKE_BIN)
@@ -257,14 +268,14 @@ dist-os2-supervisor: supervisor supervisor-test
 $(POSIX_BIN): $(POSIX_OBJS)
 	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_OBJS)
 
-$(BUILD_DIR)/posix/%.o: %.c
+$(BUILD_DIR)/posix/%.o: %.c | $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
 
 $(FAKE_BIN): $(FAKE_OBJS)
 	$(CC) $(FAKE_CFLAGS) -o $@ $(FAKE_OBJS)
 
-$(BUILD_DIR)/fake/%.o: %.c
+$(BUILD_DIR)/fake/%.o: %.c | $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(CC) $(FAKE_CFLAGS) -c -o $@ $<
 
@@ -283,11 +294,11 @@ $(OS2_BIN): $(OS2_OBJS) $(OS2_NET_LIBS)
 	@printf 'lib os2386\n' >> $(BUILD_DIR)/os2/link.lnk
 	$(WLINK) @$(BUILD_DIR)/os2/link.lnk
 
-$(BUILD_DIR)/os2/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+$(BUILD_DIR)/os2/%.o: %.c | $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
-$(OS2_TEST_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+$(OS2_TEST_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
@@ -478,7 +489,7 @@ $(BUILD_DIR)/yamux-test/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(YAMUX_TEST_CFLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/test/%.o: %.c
+$(BUILD_DIR)/test/%.o: %.c | $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(CC) $(WIRE_TEST_CFLAGS) -c -o $@ $<
 

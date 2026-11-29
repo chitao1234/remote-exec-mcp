@@ -3829,6 +3829,19 @@ static int handshake_control_as(
         rex_arena_reset(&arena);
         goto done;
     }
+    {
+        rex_buf version;
+
+        rex_buf_init(&version);
+        if (rex_buf_append(
+                &version,
+                welcome.metadata.identity.daemon_version.data,
+                welcome.metadata.identity.daemon_version.len,
+                NULL
+            ) == REX_OK)
+            CHECK_CONTAINS(self, "welcome daemon version", &version, "+c89.");
+        rex_buf_free(&version);
+    }
     if (!copy_text(
             connection_id,
             connection_capacity,
