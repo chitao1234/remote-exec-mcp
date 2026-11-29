@@ -2993,7 +2993,7 @@ rex_result rex_transfer_export_open(
                 snprintf(transfer->tmp_path, transfer->path_cap, "%s", resolved);
             }
         }
-        leaf = rt_leaf(transfer->tmp_path, &leaf_len);
+        leaf = rt_leaf(source_local, &leaf_len);
         if (leaf_len == 0U || leaf_len > limits->max_path_bytes) {
             free(parent);
             free(source_utf8);
@@ -3148,6 +3148,27 @@ rex_result rex_transfer_export_open(
     return REX_OK;
 }
 
+static int rt_name_equal(const char *left, const char *right)
+{
+    rex_size index = 0U;
+
+    while (left[index] != '\0' && right[index] != '\0') {
+        char a = left[index];
+        char b = right[index];
+
+#if defined(__WATCOMC__)
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b - 'A' + 'a');
+#endif
+        if (a != b)
+            return 0;
+        ++index;
+    }
+    return left[index] == right[index];
+}
+
 static int rt_root_name_duplicate(
     rex_transfer *transfer,
     const char *name,
@@ -3158,7 +3179,7 @@ static int rt_root_name_duplicate(
 
     for (other = 0U; other < index; ++other) {
         if (transfer->root_plan[other] != NULL
-            && strcmp(transfer->root_plan[other], name) == 0)
+            && rt_name_equal(transfer->root_plan[other], name))
             return 1;
     }
     return 0;
