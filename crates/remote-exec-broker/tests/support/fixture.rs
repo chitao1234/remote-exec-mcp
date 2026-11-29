@@ -63,9 +63,9 @@ impl BrokerFixture {
         self.stub_state.forward.clone()
     }
 
-    pub fn block_exec_release_after_unknown(&self) {
+    pub fn block_exec_release_after_retryable_error(&self) {
         self.stub_state
-            .exec_release_unknown
+            .exec_release_unavailable_once
             .store(true, std::sync::atomic::Ordering::Release);
         self.stub_state.exec_release_blocked.send_replace(true);
     }

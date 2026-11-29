@@ -2,7 +2,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::rpc::TransferWarning;
-use crate::transfer::{TransferOverwrite, TransferSourceType, TransferSymlinkMode};
+use crate::transfer::{
+    TransferDestinationSymlinkMode, TransferOverwrite, TransferSourceType, TransferSymlinkMode,
+};
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -36,6 +38,8 @@ pub struct TransferFilesInput {
     pub destination_mode: TransferDestinationMode,
     #[serde(default)]
     pub symlink_mode: TransferSymlinkMode,
+    #[serde(default)]
+    pub destination_symlink_mode: TransferDestinationSymlinkMode,
     pub create_parent: bool,
 }
 
@@ -65,6 +69,7 @@ pub struct TransferFilesResult {
     /// Destination roots that completed writing and finalization.
     pub committed_paths: Vec<String>,
     pub symlink_mode: TransferSymlinkMode,
+    pub destination_symlink_mode: TransferDestinationSymlinkMode,
     pub source_type: TransferSourceType,
     pub bytes_copied: u64,
     pub files_copied: u64,

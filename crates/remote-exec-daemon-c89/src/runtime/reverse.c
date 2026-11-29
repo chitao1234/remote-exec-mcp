@@ -202,6 +202,7 @@ struct link_state {
     char connection[17];
     char observed_connection[17];
     char broker_id[64];
+    rex_u16 protocol_minor;
     rex_buf tx;
     rex_size tx_offset;
     rex_u64 handshake_deadline_ms;
@@ -833,7 +834,7 @@ static rex_result finish_stream_error(
     error.message = str_of(message);
     error.retryable = REX_FALSE;
     rex_buf_init(&body);
-    result = rex_wire_Error_write(&body, &error, 0U, err);
+    result = rex_wire_Error_write(&body, &error, link->protocol_minor, err);
     if (result == REX_OK)
         result = finish_reply_body(daemon, link, stream, REX_MSG_ERROR, &body, err);
     rex_buf_free(&body);
@@ -1122,7 +1123,7 @@ static rex_result handle_transfer_open(
             body,
             &open,
             &link->arena,
-            0U,
+            link->protocol_minor,
             err
         );
         if (result == REX_OK)
@@ -1130,6 +1131,7 @@ static rex_result handle_transfer_open(
                 &transfer,
                 &io,
                 stream->id,
+                link->protocol_minor,
                 core->config.daemon_id,
                 daemon->instance,
                 &open,
@@ -1144,7 +1146,7 @@ static rex_result handle_transfer_open(
             body,
             &open,
             &link->arena,
-            0U,
+            link->protocol_minor,
             err
         );
         if (result == REX_OK)
@@ -1152,6 +1154,7 @@ static rex_result handle_transfer_open(
                 &transfer,
                 &io,
                 stream->id,
+                link->protocol_minor,
                 core->config.daemon_id,
                 daemon->instance,
                 &open,
@@ -1239,7 +1242,7 @@ static rex_result build_welcome(
     rex_u8 major[2];
 
     memset(&welcome, 0, sizeof(welcome));
-    welcome.protocol_minor = 0U;
+    welcome.protocol_minor = link->protocol_minor;
     welcome.daemon_id = str_of(core->config.daemon_id);
     welcome.instance_id = daemon->instance_id;
     welcome.connection_id = str_of(link->connection);
@@ -1273,7 +1276,7 @@ static rex_result build_welcome(
     welcome.metadata.supports_transfer_compression = REX_FALSE;
 
     rex_buf_init(&tlv);
-    result = rex_wire_Welcome_write(&tlv, &welcome, 0U, err);
+    result = rex_wire_Welcome_write(&tlv, &welcome, link->protocol_minor, err);
     if (result != REX_OK) {
         rex_buf_free(&tlv);
         return result;
@@ -1519,6 +1522,8 @@ static rex_result handle_hello(
     rex_buf welcome;
     rex_result result;
     rex_u16 major;
+    rex_u16 min_minor;
+    rex_u16 max_minor;
 
     if (body.len < 10U || memcmp(body.data, REX_PROTOCOL_MAGIC, 8U) != 0) {
         rex_error_set(err, REX_ERR_INVALID, "invalid hello preface");
@@ -1540,7 +1545,9 @@ static rex_result handle_hello(
     );
     if (result != REX_OK)
         return result;
-    if (hello.min_minor > REX_PROTOCOL_MAX_MINOR) {
+    min_minor = REX_MAX(hello.min_minor, REX_PROTOCOL_MIN_MINOR);
+    max_minor = REX_MIN(hello.max_minor, REX_PROTOCOL_MAX_MINOR);
+    if (min_minor > max_minor) {
         rex_error_set(err, REX_ERR_INVALID, "no compatible protocol minor");
         return REX_ERR_INVALID;
     }
@@ -1556,6 +1563,7 @@ static rex_result handle_hello(
         rex_error_set(err, REX_ERR_INVALID, "broker identity is too long");
         return REX_ERR_INVALID;
     }
+    link->protocol_minor = max_minor;
     memcpy(link->broker_id, hello.broker_id.data, hello.broker_id.len);
     link->broker_id[hello.broker_id.len] = '\0';
     if (core->config.connection_mode == REX_CONNECTION_DIRECT) {
@@ -1591,7 +1599,7 @@ static rex_result handle_activate(
 
     rex_arena_reset(&link->arena);
     memset(&activate, 0, sizeof(activate));
-    result = rex_wire_Activate_decode(body, &activate, &link->arena, 0U, err);
+    result = rex_wire_Activate_decode(body, &activate, &link->arena, link->protocol_minor, err);
     if (result != REX_OK)
         return result;
     if (!str_equal(activate.connection_id, link->connection)) {
@@ -1613,7 +1621,7 @@ static rex_result handle_activate(
     memset(&activated, 0, sizeof(activated));
     activated.connection_id = str_of(link->connection);
     rex_buf_init(&reply);
-    result = rex_wire_Activated_write(&reply, &activated, 0U, err);
+    result = rex_wire_Activated_write(&reply, &activated, link->protocol_minor, err);
     if (result == REX_OK)
         result = queue_control_reply(daemon, link, REX_MSG_ACTIVATED, &reply, err);
     rex_buf_free(&reply);
@@ -1677,7 +1685,7 @@ static rex_result send_exec_opened(daemon_state *daemon, link_state *link, exec_
     response.daemon_instance_id.data = daemon->instance;
     response.daemon_instance_id.len = 16U;
     rex_buf_init(&body);
-    result = rex_wire_ExecControlResponse_write(&body, &response, 0U, err);
+    result = rex_wire_ExecControlResponse_write(&body, &response, link->protocol_minor, err);
     if (result == REX_OK)
         result = send_message(link, session->attachment.stream_id, REX_MSG_EXEC_OPENED, &body, err);
     rex_buf_free(&body);
@@ -1702,7 +1710,7 @@ static rex_result send_exec_response(
     response.daemon_instance_id.data = daemon->instance;
     response.daemon_instance_id.len = 16U;
     rex_buf_init(&body);
-    result = rex_wire_ExecControlResponse_write(&body, &response, 0U, err);
+    result = rex_wire_ExecControlResponse_write(&body, &response, link->protocol_minor, err);
     if (result == REX_OK)
         result = finish_reply_body(daemon, link, stream, REX_MSG_EXEC_WRITE_RESPONSE, &body, err);
     rex_buf_free(&body);
@@ -1734,7 +1742,7 @@ static rex_result handle_exec_open(
 
     rex_arena_reset(&link->arena);
     memset(&open, 0, sizeof(open));
-    result = rex_wire_ExecOpen_decode(body, &open, &link->arena, 0U, err);
+    result = rex_wire_ExecOpen_decode(body, &open, &link->arena, link->protocol_minor, err);
     if (result != REX_OK) {
         rex_arena_reset(&link->arena);
         return finish_stream_error(
@@ -1960,7 +1968,7 @@ static rex_result handle_exec_release(
 
     rex_arena_reset(&link->arena);
     memset(&release, 0, sizeof(release));
-    result = rex_wire_ExecRelease_decode(body, &release, &link->arena, 0U, err);
+    result = rex_wire_ExecRelease_decode(body, &release, &link->arena, link->protocol_minor, err);
     if (result != REX_OK) {
         rex_arena_reset(&link->arena);
         return finish_stream_error(
@@ -2095,7 +2103,7 @@ static rex_result handle_exec_stop(
 
     rex_arena_reset(&link->arena);
     memset(&stop, 0, sizeof(stop));
-    result = rex_wire_ExecStop_decode(body, &stop, &link->arena, 0U, err);
+    result = rex_wire_ExecStop_decode(body, &stop, &link->arena, link->protocol_minor, err);
     if (result != REX_OK) {
         rex_arena_reset(&link->arena);
         return finish_stream_error(
@@ -2163,7 +2171,7 @@ static rex_result handle_exec_write_start(
 
     rex_arena_reset(&link->arena);
     memset(&start, 0, sizeof(start));
-    result = rex_wire_ExecWriteStart_decode(body, &start, &link->arena, 0U, err);
+    result = rex_wire_ExecWriteStart_decode(body, &start, &link->arena, link->protocol_minor, err);
     if (result != REX_OK) {
         rex_arena_reset(&link->arena);
         return finish_stream_error(
@@ -2590,7 +2598,7 @@ static rex_result send_read_failure(
         failure.known_terminal = session->terminal;
     }
     rex_buf_init(&body);
-    result = rex_wire_ExecReadFailure_write(&body, &failure, 0U, err);
+    result = rex_wire_ExecReadFailure_write(&body, &failure, link->protocol_minor, err);
     if (result == REX_OK)
         result = send_message(
             link,
@@ -2616,7 +2624,7 @@ static rex_result send_terminal(daemon_state *daemon, link_state *link, exec_ses
     if (!rex_yamux_has_stream(link->mux, session->attachment.stream_id))
         return REX_OK;
     rex_buf_init(&body);
-    result = rex_wire_SourceTerminal_write(&body, &session->terminal, 0U, err);
+    result = rex_wire_SourceTerminal_write(&body, &session->terminal, link->protocol_minor, err);
     if (result == REX_OK)
         result = send_message(link, session->attachment.stream_id, REX_MSG_EXEC_TERMINAL, &body, err);
     rex_buf_free(&body);
@@ -2667,7 +2675,7 @@ static rex_result send_session_output(
         replay.earliest_offset = session->output.earliest_offset;
         replay.total_bytes = session->offset;
         rex_buf_init(&body);
-        result = rex_wire_ReplayInfo_write(&body, &replay, 0U, err);
+        result = rex_wire_ReplayInfo_write(&body, &replay, link->protocol_minor, err);
         if (result == REX_OK)
             result = send_message(link, session->attachment.stream_id, REX_MSG_REPLAY_INFO, &body, err);
         rex_buf_free(&body);
@@ -2697,7 +2705,7 @@ static rex_result send_session_output(
             gap.to_offset = session->output.earliest_offset;
             gap.reason = REX_WIRE_GAP_REASON_REPLAY_OVERFLOW;
             rex_buf_init(&body);
-            result = rex_wire_GapInfo_write(&body, &gap, 0U, err);
+            result = rex_wire_GapInfo_write(&body, &gap, link->protocol_minor, err);
             if (result == REX_OK)
                 result = send_message(
                     link,
@@ -2749,7 +2757,7 @@ static rex_result send_session_output(
         text.text.data = daemon->send_buffer;
         text.text.len = copied;
         rex_buf_init(&body);
-        result = rex_wire_ExecOutputChunk_write(&body, &text, 0U, err);
+        result = rex_wire_ExecOutputChunk_write(&body, &text, link->protocol_minor, err);
         if (result == REX_OK)
             result = send_message(
                 link,
@@ -3502,6 +3510,7 @@ static void link_invalidate(link_state *link)
     rex_buf_init(&link->tx);
     link->state = REVERSE_WAIT_HELLO;
     link->control_id = 0U;
+    link->protocol_minor = 0U;
     link->tx_offset = 0U;
     link->handshake_deadline_ms = 0U;
     link->connection[0] = '\0';

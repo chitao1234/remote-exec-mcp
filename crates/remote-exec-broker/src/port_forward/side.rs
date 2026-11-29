@@ -55,12 +55,14 @@ impl SideHandle {
         &self,
         forward_id: ForwardId,
         record: Arc<ForwardRecordPermit>,
+        deadline: tokio::time::Instant,
     ) -> CleanupWork {
         CleanupWork {
             daemon_id: self.daemon_id.clone(),
             daemon_instance_id: self.daemon_instance_id.clone(),
             forward_id,
             record,
+            deadline,
         }
     }
 

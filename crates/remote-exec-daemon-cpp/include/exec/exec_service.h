@@ -110,7 +110,8 @@ public:
         const ExecOwner& owner,
         const remote_exec::wire::ExecReleaseMode& mode,
         const ExecCallback& done,
-        const std::shared_ptr<MuxConnectionLease>& lease = {}
+        const std::shared_ptr<MuxConnectionLease>& lease = {},
+        const std::weak_ptr<ExecCallback>& waiter = {}
     );
     bool adopt_session(
         const std::string& session_id,

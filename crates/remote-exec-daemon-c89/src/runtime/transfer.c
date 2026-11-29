@@ -128,6 +128,7 @@ typedef struct {
 struct rex_transfer {
     rex_transfer_io io;
     rex_u32 stream_id;
+    rex_u16 protocol_minor;
     rt_side side;
     rt_phase phase;
     rt_after_send after_send;
@@ -579,7 +580,7 @@ static void rt_fail(
         error.transfer.has_cleanup_error = REX_FALSE;
     }
     rex_buf_clear(&transfer->pending_body);
-    result = rex_wire_Error_write(&transfer->pending_body, &error, 0U, NULL);
+    result = rex_wire_Error_write(&transfer->pending_body, &error, transfer->protocol_minor, NULL);
     if (result != REX_OK) {
         transfer->phase = RT_PHASE_UNSENDABLE;
         return;
@@ -655,7 +656,7 @@ static void rt_queue_complete(
     if (rex_wire_TransferComplete_write(
             &transfer->pending_body,
             &complete,
-            0U,
+            transfer->protocol_minor,
             NULL
         ) != REX_OK) {
         rt_fail(
@@ -868,7 +869,7 @@ static rex_result rt_export_process_accept(
     }
     rex_arena_init(&arena);
     memset(&accept, 0, sizeof(accept));
-    result = rex_wire_TransferAccept_decode(body, &accept, &arena, 0U, err);
+    result = rex_wire_TransferAccept_decode(body, &accept, &arena, transfer->protocol_minor, err);
     if (result != REX_OK) {
         rex_arena_reset(&arena);
         return rt_source_failure(
@@ -977,7 +978,7 @@ static rex_result rt_export_send_entry(
     if (symlink_target != NULL)
         entry.symlink_target = rt_str(symlink_target);
     rex_buf_clear(&transfer->pending_body);
-    if (rex_wire_EntryStart_write(&transfer->pending_body, &entry, 0U, NULL) != REX_OK)
+    if (rex_wire_EntryStart_write(&transfer->pending_body, &entry, transfer->protocol_minor, NULL) != REX_OK)
         return REX_ERR_INTERNAL;
     transfer->pending_active = 1;
     transfer->pending_kind = REX_MSG_ENTRY_START;
@@ -1189,7 +1190,7 @@ static rex_result rt_export_after_send(rex_transfer *transfer)
 
         memset(&end, 0, sizeof(end));
         rex_buf_clear(&transfer->pending_body);
-        if (rex_wire_EntryEnd_write(&transfer->pending_body, &end, 0U, NULL) != REX_OK)
+        if (rex_wire_EntryEnd_write(&transfer->pending_body, &end, transfer->protocol_minor, NULL) != REX_OK)
             return REX_ERR_INTERNAL;
         transfer->pending_active = 1;
         transfer->pending_kind = REX_MSG_ENTRY_END;
@@ -1211,7 +1212,7 @@ static rex_result rt_export_after_send(rex_transfer *transfer)
 
         memset(&end, 0, sizeof(end));
         rex_buf_clear(&transfer->pending_body);
-        if (rex_wire_EntryEnd_write(&transfer->pending_body, &end, 0U, NULL) != REX_OK)
+        if (rex_wire_EntryEnd_write(&transfer->pending_body, &end, transfer->protocol_minor, NULL) != REX_OK)
             return REX_ERR_INTERNAL;
         transfer->pending_active = 1;
         transfer->pending_kind = REX_MSG_ENTRY_END;
@@ -1252,7 +1253,7 @@ static rex_result rt_export_after_send(rex_transfer *transfer)
 
             memset(&end, 0, sizeof(end));
             rex_buf_clear(&transfer->pending_body);
-            if (rex_wire_EntryEnd_write(&transfer->pending_body, &end, 0U, NULL) != REX_OK)
+            if (rex_wire_EntryEnd_write(&transfer->pending_body, &end, transfer->protocol_minor, NULL) != REX_OK)
                 return REX_ERR_INTERNAL;
             transfer->pending_active = 1;
             transfer->pending_kind = REX_MSG_ENTRY_END;
@@ -1340,7 +1341,7 @@ static rex_result rt_export_write_root_start(rex_transfer *transfer, unsigned in
     start.root_index = index;
     start.name = rt_str(transfer->root_plan[index]);
     rex_buf_clear(&transfer->pending_body);
-    if (rex_wire_RootStart_write(&transfer->pending_body, &start, 0U, NULL) != REX_OK)
+    if (rex_wire_RootStart_write(&transfer->pending_body, &start, transfer->protocol_minor, NULL) != REX_OK)
         return REX_ERR_INTERNAL;
     transfer->pending_active = 1;
     transfer->pending_kind = REX_MSG_ROOT_START;
@@ -1814,8 +1815,6 @@ static rex_result rt_import_root_start(
 )
 {
     rt_root *root;
-    rex_fs_meta meta;
-    rex_fs_error fs_error;
     rex_result result;
     unsigned index = start->root_index;
 
@@ -1873,15 +1872,6 @@ static rex_result rt_import_root_start(
                 "cannot replace transfer destination root"
             );
     }
-    rex_fs_error_clear(&fs_error);
-    if (rex_fs_lstat(root->local_path, &meta, &fs_error) == REX_OK
-        && meta.kind == REX_FS_KIND_SYMLINK)
-        return rt_destination_failure(
-            transfer,
-            "invalid_input",
-            "transfer_destination_unsupported",
-            "transfer destination root is a symlink"
-        );
     result = rt_import_ensure_parent(transfer, root->local_path);
     if (result != REX_OK)
         return result;
@@ -1928,6 +1918,14 @@ static rex_result rt_import_build_full_path(
         rex_error error;
         rex_size part;
 
+        rex_fs_meta parent_meta;
+        rex_fs_error parent_error;
+
+        rex_fs_error_clear(&parent_error);
+        if (rex_fs_lstat(transfer->path_buf, &parent_meta, &parent_error) == REX_OK
+            && parent_meta.kind == REX_FS_KIND_SYMLINK)
+            return rt_destination_failure(transfer, "invalid_input", "bad_request",
+                "transfer entry traverses a symlink inside its root");
         while (end < rel_utf8->data + rel_utf8->len && *end != '/')
             ++end;
         part = (rex_size)(end - cursor);
@@ -2039,6 +2037,8 @@ static rex_result rt_import_begin_entry(
     result = rt_import_build_full_path(transfer, &entry->rel_path, &path);
     if (result != REX_OK)
         return result;
+    if (transfer->outcome == RT_OUTCOME_FAILED)
+        return REX_OK;
     result = rt_import_ensure_parent(transfer, path);
     if (result != REX_OK)
         return result;
@@ -2060,7 +2060,9 @@ static rex_result rt_import_begin_entry(
                 && entry->kind == REX_WIRE_ENTRY_KIND_DIRECTORY)
             || meta.kind == REX_FS_KIND_SYMLINK
             || entry->kind == REX_WIRE_ENTRY_KIND_SYMLINK) {
-            if (meta.kind == REX_FS_KIND_DIRECTORY
+            if (meta.kind != REX_FS_KIND_SYMLINK
+                && (meta.kind == REX_FS_KIND_DIRECTORY
+                    || entry->kind == REX_WIRE_ENTRY_KIND_DIRECTORY)
                 && transfer->work.import.overwrite != REX_WIRE_TRANSFER_OVERWRITE_REPLACE)
                 return rt_destination_failure(
                     transfer,
@@ -2342,7 +2344,7 @@ static rex_result rt_import_peer_error(
         return REX_OK;
     rex_arena_init(&arena);
     memset(&error, 0, sizeof(error));
-    result = rex_wire_Error_decode(body, &error, &arena, 0U, err);
+    result = rex_wire_Error_decode(body, &error, &arena, transfer->protocol_minor, err);
     if (result != REX_OK) {
         rex_arena_reset(&arena);
         return rt_destination_failure(
@@ -2364,7 +2366,7 @@ static rex_result rt_import_peer_error(
     error.transfer.outcome.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT;
     error.transfer.outcome.value.as_snapshot = partial;
     rex_buf_clear(&transfer->pending_body);
-    result = rex_wire_Error_write(&transfer->pending_body, &error, 0U, NULL);
+    result = rex_wire_Error_write(&transfer->pending_body, &error, transfer->protocol_minor, NULL);
     rex_arena_reset(&arena);
     if (result != REX_OK) {
         transfer->phase = RT_PHASE_UNSENDABLE;
@@ -2394,7 +2396,7 @@ static rex_result rt_import_frame(
 
         rex_arena_init(&arena);
         memset(&start, 0, sizeof(start));
-        result = rex_wire_RootStart_decode(body, &start, &arena, 0U, err);
+        result = rex_wire_RootStart_decode(body, &start, &arena, transfer->protocol_minor, err);
         if (result != REX_OK)
             result = rt_destination_failure(
                 transfer,
@@ -2412,7 +2414,7 @@ static rex_result rt_import_frame(
 
         rex_arena_init(&arena);
         memset(&entry, 0, sizeof(entry));
-        result = rex_wire_EntryStart_decode(body, &entry, &arena, 0U, err);
+        result = rex_wire_EntryStart_decode(body, &entry, &arena, transfer->protocol_minor, err);
         if (result != REX_OK)
             result = rt_destination_failure(
                 transfer,
@@ -2433,7 +2435,7 @@ static rex_result rt_import_frame(
 
         rex_arena_init(&arena);
         memset(&end, 0, sizeof(end));
-        result = rex_wire_EntryEnd_decode(body, &end, &arena, 0U, err);
+        result = rex_wire_EntryEnd_decode(body, &end, &arena, transfer->protocol_minor, err);
         rex_arena_reset(&arena);
         if (result != REX_OK)
             return rt_destination_failure(
@@ -2449,7 +2451,7 @@ static rex_result rt_import_frame(
 
         rex_arena_init(&arena);
         memset(&complete, 0, sizeof(complete));
-        result = rex_wire_TransferComplete_decode(body, &complete, &arena, 0U, err);
+        result = rex_wire_TransferComplete_decode(body, &complete, &arena, transfer->protocol_minor, err);
         rex_arena_reset(&arena);
         if (result != REX_OK)
             return rt_destination_failure(
@@ -2751,6 +2753,7 @@ rex_result rex_transfer_export_open(
     rex_transfer **out,
     const rex_transfer_io *io,
     rex_u32 stream_id,
+    rex_u16 protocol_minor,
     const char *daemon_id,
     const char *instance,
     const rex_wire_ExportOpen *open,
@@ -2773,6 +2776,7 @@ rex_result rex_transfer_export_open(
         return REX_ERR_NOMEM;
     transfer->io = *io;
     transfer->stream_id = stream_id;
+    transfer->protocol_minor = protocol_minor;
     transfer->side = RT_SIDE_EXPORT;
     transfer->phase = RT_PHASE_WAIT_ACCEPT;
     transfer->work.export.symlink_mode = open->symlink_mode;
@@ -3215,7 +3219,7 @@ rex_result rex_transfer_export_open(
         roots.roots.count = transfer->root_count;
         roots.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
         rex_buf_clear(&transfer->pending_body);
-        result = rex_wire_Roots_write(&transfer->pending_body, &roots, 0U, err);
+        result = rex_wire_Roots_write(&transfer->pending_body, &roots, transfer->protocol_minor, err);
         if (result != REX_OK) {
             rex_transfer_free(transfer);
             return result;
@@ -3249,6 +3253,7 @@ rex_result rex_transfer_import_open(
     rex_transfer **out,
     const rex_transfer_io *io,
     rex_u32 stream_id,
+    rex_u16 protocol_minor,
     const char *daemon_id,
     const char *instance,
     const rex_wire_ImportOpen *open,
@@ -3264,6 +3269,7 @@ rex_result rex_transfer_import_open(
     rex_fs_error fs_error;
     int destination_exists = 0;
     int destination_is_dir = 0;
+    int follow_symlink = 0;
     unsigned index;
     rex_size plan_bytes = 0U;
     char *endpoint = NULL;
@@ -3277,6 +3283,7 @@ rex_result rex_transfer_import_open(
         return REX_ERR_NOMEM;
     transfer->io = *io;
     transfer->stream_id = stream_id;
+    transfer->protocol_minor = protocol_minor;
     transfer->side = RT_SIDE_IMPORT;
     transfer->phase = RT_PHASE_STREAM;
     transfer->limits = *limits;
@@ -3387,22 +3394,46 @@ rex_result rex_transfer_import_open(
     }
     {
         char resolved[4096];
-        rex_fs_error_clear(&fs_error);
-        if (rex_fs_resolve_absolute(
-                destination_local,
-                resolved,
-                sizeof(resolved),
-                &fs_error
-            ) != REX_OK) {
+        rex_result result;
+
+        /* Resolve ancestors while preserving the requested leaf. Policy is
+           applied to that entry, including dangling links, before following. */
+        result = rex_fs_resolve_entry(destination_local, resolved,
+            sizeof(resolved), &fs_error);
+        if (result == REX_OK) {
+            rex_fs_error_clear(&fs_error);
+            if (rex_fs_lstat(resolved, &destination_meta, &fs_error) == REX_OK) {
+                destination_exists = 1;
+                follow_symlink = destination_meta.kind == REX_FS_KIND_SYMLINK
+                    && open->has_destination_symlink_mode
+                    && open->destination_symlink_mode
+                        == REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW;
+            } else if (fs_error.reason != REX_FS_REASON_NOT_FOUND) {
+                result = REX_ERR_IO;
+            }
+        }
+        if (result == REX_OK && follow_symlink) {
+            if (open->overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL) {
+                free(destination_local);
+                free(destination_utf8);
+                rt_fail(transfer, "conflict", "transfer_destination_exists",
+                    "transfer destination entry already exists", 1);
+                *out = transfer;
+                return REX_OK;
+            }
+            result = rex_fs_stat(resolved, &destination_meta, &fs_error);
+            if (result == REX_OK && destination_meta.kind != REX_FS_KIND_FILE
+                && destination_meta.kind != REX_FS_KIND_DIRECTORY)
+                result = REX_ERR_INVALID;
+            if (result == REX_OK)
+                result = rex_fs_realpath(resolved, resolved,
+                    sizeof(resolved), &fs_error);
+        }
+        if (result != REX_OK) {
             free(destination_utf8);
             free(destination_local);
-            rt_fail(
-                transfer,
-                "invalid_input",
-                "transfer_destination_unsupported",
-                "cannot resolve transfer destination path",
-                1
-            );
+            rt_fail(transfer, "invalid_input", "transfer_destination_unsupported",
+                "cannot resolve transfer destination to a file or directory", 1);
             *out = transfer;
             return REX_OK;
         }
@@ -3416,19 +3447,26 @@ rex_result rex_transfer_import_open(
         strcpy(destination_local, resolved);
     }
     transfer->work.import.destination_local = destination_local;
-    rex_fs_error_clear(&fs_error);
-    if (rex_fs_lstat(destination_local, &destination_meta, &fs_error) == REX_OK) {
-        destination_exists = 1;
-        destination_is_dir = destination_meta.kind == REX_FS_KIND_DIRECTORY;
-    } else if (fs_error.reason != REX_FS_REASON_NOT_FOUND) {
+    destination_is_dir = destination_exists
+        && destination_meta.kind == REX_FS_KIND_DIRECTORY;
+    /* Auto may place a directory source inside a directory target, but it
+       must not replace a file reached through the requested symlink. */
+    if (follow_symlink && open->mode == REX_WIRE_TRANSFER_MODE_AUTO
+        && open->roots.count == 1U && !destination_is_dir
+        && ((rex_wire_Root *)open->roots.items)[0].kind == REX_WIRE_ROOT_KIND_DIRECTORY) {
         free(destination_utf8);
-        rt_fail(
-            transfer,
-            "invalid_input",
-            "transfer_destination_unsupported",
-            "cannot inspect transfer destination",
-            1
-        );
+        rt_fail(transfer, "invalid_input", "transfer_destination_unsupported",
+            "directory source cannot use a file symlink target in auto mode", 1);
+        *out = transfer;
+        return REX_OK;
+    }
+    /* All plans and returned paths must use the same resolved destination. */
+    free(destination_utf8);
+    destination_utf8 = NULL;
+    if (rt_local_to_utf8(transfer, destination_local, &destination_utf8, &error) != REX_OK) {
+        free(destination_utf8);
+        rt_fail(transfer, "invalid_input", "transfer_destination_unsupported",
+            "transfer destination path is not valid UTF-8", 1);
         *out = transfer;
         return REX_OK;
     }
@@ -3844,7 +3882,7 @@ rex_result rex_transfer_import_open(
         result = rex_wire_TransferAccept_write(
             &transfer->pending_body,
             &accept,
-            0U,
+            transfer->protocol_minor,
             err
         );
         free(resolved_utf8);

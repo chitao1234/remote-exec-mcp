@@ -6,6 +6,7 @@
 #include "policy/path_authority.h"
 #include "test_assert.h"
 #include "test_filesystem.h"
+#include "test_path_encoding.h"
 
 namespace fs = test_fs;
 
@@ -37,6 +38,7 @@ std::string read_all(const ScopedFile& file) {
 
 int main() {
     TEST_SUITE("path-authority");
+    path_encoding_test::run_basic();
     const fs::path root = make_test_root();
     const std::string default_workdir = root.string();
     const std::string empty_root;
@@ -144,6 +146,10 @@ int main() {
         denied_symlink_parent = true;
     }
     TEST_ASSERT(denied_symlink_parent);
+#endif
+
+#if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX) && defined(REMOTE_EXEC_CPP_HAS_POSIX_ICONV)
+    path_encoding_test::run(root);
 #endif
 
     fs::remove_all(root);

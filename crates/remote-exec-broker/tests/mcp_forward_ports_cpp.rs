@@ -201,8 +201,8 @@ async fn list_targets_reports_version_checked_port_forward_support_for_real_cpp_
                 .as_str()
                 .expect("C++ daemon version should be reported through MCP");
             let (_, metadata) = version
-                .split_once('+')
-                .expect("C++ daemon version should include build metadata");
+                .split_once("+cpp.")
+                .expect("daemon version should identify the C++ implementation");
             let date = if let Some(revision_and_date) = metadata.strip_prefix('g') {
                 let (revision, date) = revision_and_date
                     .split_once('.')

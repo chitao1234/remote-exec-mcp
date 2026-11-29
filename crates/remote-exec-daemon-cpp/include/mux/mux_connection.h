@@ -87,11 +87,13 @@ private:
     };
     struct NetworkChunk {
         explicit NetworkChunk(remote_exec::mux::OutputFrame value)
-            : header(value.header), body(std::move(value.body)), size(header.size() + body.size()) {
-        }
+            : header(value.header), body(std::move(value.body)), size(header.size() + body.size()),
+              data_stream(value.data_stream), data_fin(value.data_fin) {}
         std::array<std::uint8_t, remote_exec::mux::YAMUX_HEADER_LEN> header;
         OwnedBytes body;
         std::size_t size;
+        std::uint32_t data_stream;
+        bool data_fin;
         std::size_t header_offset = 0U;
         std::size_t attempt = 0U;
         int wait = 0;

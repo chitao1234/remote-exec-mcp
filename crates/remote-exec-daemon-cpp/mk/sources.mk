@@ -185,7 +185,9 @@ MUX_SRCS = \
 	$(SOURCE_PREFIX)src/mux/mux_transfer.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_service.cpp
 
-PATH_UTILS_COMMON_SRCS = $(SOURCE_PREFIX)src/platform/path_utils.cpp
+PATH_UTILS_COMMON_SRCS = \
+	$(SOURCE_PREFIX)src/platform/path_utils.cpp \
+	$(SOURCE_PREFIX)src/platform/path_encoding.cpp
 PATH_UTILS_POSIX_SRCS = \
 	$(PATH_UTILS_COMMON_SRCS) \
 	$(SOURCE_PREFIX)src/platform/path_utils_posix.cpp

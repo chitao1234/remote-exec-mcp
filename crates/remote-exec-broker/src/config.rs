@@ -21,6 +21,7 @@ use crate::local;
 use crate::port_forward::BrokerPortForwardLimits;
 
 pub(crate) const DEFAULT_MAX_EXEC_SESSIONS: usize = 1_000_000;
+const LEGACY_REVERSE_LISTENER: &str = "default";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BrokerConfig {
@@ -62,6 +63,8 @@ pub struct BrokerConfig {
     pub liveness: LivenessConfig,
     #[serde(default)]
     pub reverse: Option<ReverseListenerConfig>,
+    #[serde(default)]
+    pub reverse_listeners: BTreeMap<String, ReverseListenerConfig>,
     #[serde(default)]
     pub admin: Option<AdminConfig>,
 }
@@ -114,12 +117,21 @@ impl From<remote_exec_host::exec::transcript_store::TranscriptConfig> for Broker
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
 pub enum ReverseTransport {
     #[default]
     Tls,
     Http,
+}
+
+impl ReverseTransport {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Tls => "tls",
+            Self::Http => "http",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -131,10 +143,43 @@ pub struct ReverseListenerConfig {
     pub allow_insecure_http: bool,
     #[serde(default)]
     pub tls: Option<ReverseListenerTlsConfig>,
+    #[serde(default)]
+    pub default_for_transport: bool,
     #[serde(default = "default_reverse_registration_timeout_ms")]
     pub registration_timeout_ms: u64,
     #[serde(default = "default_reverse_max_connections")]
     pub max_connections: usize,
+}
+
+impl ReverseListenerConfig {
+    fn validate(&self, name: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.registration_timeout_ms > 0,
+            "reverse listener `{name}`: registration_timeout_ms must be greater than zero"
+        );
+        anyhow::ensure!(
+            (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.max_connections),
+            "reverse listener `{name}`: max_connections must be between 1 and {}",
+            tokio::sync::Semaphore::MAX_PERMITS
+        );
+        match self.transport {
+            ReverseTransport::Tls => anyhow::ensure!(
+                self.tls.is_some(),
+                "reverse listener `{name}` requires TLS credentials when transport = \"tls\""
+            ),
+            ReverseTransport::Http => {
+                anyhow::ensure!(
+                    self.allow_insecure_http,
+                    "plain reverse listener `{name}` requires allow_insecure_http = true"
+                );
+                anyhow::ensure!(
+                    self.tls.is_none(),
+                    "reverse listener `{name}` cannot set TLS credentials when transport = \"http\""
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -294,6 +339,8 @@ impl SseInterval {
 pub struct TargetConfig {
     pub base_url: String,
     #[serde(default)]
+    pub reverse_listener: Option<String>,
+    #[serde(default)]
     pub alternative_addresses: Vec<String>,
     #[serde(default)]
     pub timeouts: TargetTimeoutConfig,
@@ -430,6 +477,10 @@ impl TargetConfig {
             return Ok(());
         }
 
+        anyhow::ensure!(
+            self.reverse_listener.is_none(),
+            "target `{name}` can only set reverse_listener with base_url = \"reverse://\""
+        );
         if self.base_url.starts_with("http://") {
             self.validate_http_transport(name)?;
         } else {
@@ -596,6 +647,107 @@ impl BrokerConfig {
             })
     }
 
+    pub(crate) fn reverse_listener_configs(
+        &self,
+    ) -> anyhow::Result<BTreeMap<&str, &ReverseListenerConfig>> {
+        anyhow::ensure!(
+            !self.reverse_listeners.contains_key(LEGACY_REVERSE_LISTENER),
+            "reverse listener name `{LEGACY_REVERSE_LISTENER}` is reserved for [reverse]"
+        );
+        let listeners: BTreeMap<_, _> = self
+            .reverse_listeners
+            .iter()
+            .map(|(name, listener)| (name.as_str(), listener))
+            .chain(
+                self.reverse
+                    .iter()
+                    .map(|listener| (LEGACY_REVERSE_LISTENER, listener)),
+            )
+            .collect();
+        for (&name, listener) in &listeners {
+            anyhow::ensure!(
+                !name.trim().is_empty(),
+                "reverse listener name must not be empty"
+            );
+            listener.validate(name)?;
+        }
+        Ok(listeners)
+    }
+
+    pub(crate) fn reverse_routes<'a>(
+        &'a self,
+        listeners: &BTreeMap<&'a str, &ReverseListenerConfig>,
+    ) -> anyhow::Result<BTreeMap<&'a str, &'a str>> {
+        let mut defaults = BTreeMap::new();
+        for (&name, listener) in listeners
+            .iter()
+            .filter(|(_, listener)| listener.default_for_transport)
+        {
+            if let Some(previous) = defaults.insert(listener.transport, name) {
+                anyhow::bail!(
+                    "reverse listeners `{previous}` and `{name}` are both default_for_transport for `{}`",
+                    listener.transport.as_str()
+                );
+            }
+        }
+        if let Some(legacy) = &self.reverse {
+            defaults
+                .entry(legacy.transport)
+                .or_insert(LEGACY_REVERSE_LISTENER);
+        }
+
+        let legacy_only = self.reverse.is_some() && self.reverse_listeners.is_empty();
+        let mut routes = BTreeMap::new();
+        for (target_name, target) in self
+            .targets
+            .iter()
+            .filter(|(_, target)| target.is_reverse())
+        {
+            let name = if let Some(name) = target.reverse_listener.as_deref() {
+                let listener = listeners.get(name).with_context(|| {
+                    format!("target `{target_name}` selects unknown reverse listener `{name}`")
+                })?;
+                anyhow::ensure!(
+                    listener.transport != ReverseTransport::Http
+                        || target.allow_insecure_http
+                        || legacy_only,
+                    "target `{target_name}` requires allow_insecure_http = true for plain reverse listener `{name}`"
+                );
+                name
+            } else if legacy_only {
+                LEGACY_REVERSE_LISTENER
+            } else {
+                let transport = if target.allow_insecure_http {
+                    ReverseTransport::Http
+                } else {
+                    ReverseTransport::Tls
+                };
+                match defaults.get(&transport) {
+                    Some(&name) => name,
+                    None => {
+                        let mut matching = listeners
+                            .iter()
+                            .filter(|(_, listener)| listener.transport == transport);
+                        let (&name, _) = matching.next().with_context(|| {
+                            format!(
+                                "target `{target_name}` has no reverse listener for transport `{}`",
+                                transport.as_str()
+                            )
+                        })?;
+                        anyhow::ensure!(
+                            matching.next().is_none(),
+                            "target `{target_name}` has multiple reverse listeners for transport `{}`; set reverse_listener or default_for_transport",
+                            transport.as_str()
+                        );
+                        name
+                    }
+                }
+            };
+            routes.insert(target_name.as_str(), name);
+        }
+        Ok(routes)
+    }
+
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         if !self.broker_id.is_empty() {
             uuid::Uuid::parse_str(&self.broker_id)
@@ -619,32 +771,6 @@ impl BrokerConfig {
                 if let Some(previous) = seen_daemon_ids.insert(daemon_id.clone(), name) {
                     anyhow::bail!(
                         "targets `{previous}` and `{name}` both expect daemon `{daemon_id}`; two targets for the same daemon are not supported"
-                    );
-                }
-            }
-        }
-        if let Some(reverse) = &self.reverse {
-            anyhow::ensure!(
-                reverse.registration_timeout_ms > 0,
-                "reverse.registration_timeout_ms must be greater than zero"
-            );
-            anyhow::ensure!(
-                reverse.max_connections > 0,
-                "reverse.max_connections must be greater than zero"
-            );
-            match reverse.transport {
-                ReverseTransport::Tls => anyhow::ensure!(
-                    reverse.tls.is_some(),
-                    "reverse.tls is required when reverse.transport = \"tls\""
-                ),
-                ReverseTransport::Http => {
-                    anyhow::ensure!(
-                        reverse.allow_insecure_http,
-                        "reverse plain HTTP requires reverse.allow_insecure_http = true"
-                    );
-                    anyhow::ensure!(
-                        reverse.tls.is_none(),
-                        "reverse.tls cannot be set when reverse.transport = \"http\""
                     );
                 }
             }
@@ -678,13 +804,8 @@ impl BrokerConfig {
         }
         for (name, target) in &self.targets {
             target.validate(name)?;
-            if target.is_reverse() {
-                anyhow::ensure!(
-                    self.reverse.is_some(),
-                    "target `{name}` uses reverse mode but broker reverse listener is not configured"
-                );
-            }
         }
+        self.reverse_routes(&self.reverse_listener_configs()?)?;
         Ok(())
     }
 

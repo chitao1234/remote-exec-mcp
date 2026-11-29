@@ -15,6 +15,7 @@
 #include "core/text_utils.h"
 #include "core/uuid.h"
 #include "platform/host_path.h"
+#include "platform/path_encoding.h"
 #include "platform/path_utils.h"
 #include "platform/scoped_file.h"
 
@@ -612,6 +613,8 @@ DaemonConfig load_config(const std::string& path) {
     FileLock config_lock(path_utils::join_path(path_utils::parent_directory(path), "identity.lck"));
     const ConfigValues values = read_config_values(path);
     DaemonConfig config;
+    config.posix_filename_encoding =
+        path_encoding::resolve_codeset(read_optional_string(values, "posix_filename_encoding", ""));
     const std::string connection_mode_str =
         read_optional_string(values, "connection_mode", "listen");
     if (connection_mode_str != "listen" && connection_mode_str != "reverse") {
@@ -702,7 +705,10 @@ DaemonConfig load_config(const std::string& path) {
         config.windows_posix_root.swap(root);
     }
 #endif
-    const std::string configured_workdir = read_required_string(values, "default_workdir");
+    const std::string configured_workdir = path_encoding::to_native_path(
+        read_required_string(values, "default_workdir"),
+        config.posix_filename_encoding
+    );
     std::string resolved_workdir;
     if (host_path::resolve_absolute_input(
             configured_workdir,
@@ -736,8 +742,12 @@ DaemonConfig load_config(const std::string& path) {
     } else if (replay_storage != "file") {
         throw std::runtime_error("exec_replay_storage must be `file` or `memory`");
     }
-    config.exec_replay.dir =
-        read_optional_string(values, "exec_replay_dir", config.exec_replay.dir);
+    if (values.find("exec_replay_dir") != values.end()) {
+        config.exec_replay.dir = path_encoding::to_native_path(
+            read_optional_string(values, "exec_replay_dir", ""),
+            config.posix_filename_encoding
+        );
+    }
     config.exec_replay.window_bytes = read_optional_uint64(
         values,
         "exec_replay_window_bytes",
@@ -774,6 +784,23 @@ DaemonConfig load_config(const std::string& path) {
     config.yield_time = read_yield_time_config(values);
     config.sandbox_configured = has_key_with_prefix(values, "sandbox_");
     config.sandbox = read_sandbox(values);
+    // Config text is UTF-8. Explicit filesystem settings cross into native
+    // paths here once; defaults obtained from the OS remain native already.
+    for (std::string* configured_path :
+         {&config.state_dir,
+          &config.default_shell,
+          &config.test_bound_addr_file,
+          &config.exec_output_dir,
+          &config.tls_cert_pem,
+          &config.tls_key_pem,
+          &config.tls_ca_pem,
+          &config.tls_pinned_client_cert_pem,
+          &config.reverse_tls_cert_pem,
+          &config.reverse_tls_key_pem,
+          &config.reverse_tls_ca_pem}) {
+        *configured_path =
+            path_encoding::to_native_path(*configured_path, config.posix_filename_encoding);
+    }
     validate_daemon_config(config);
     return config;
 }

@@ -60,6 +60,7 @@ public:
     virtual std::string flush_carry(std::string* carry) = 0;
     virtual bool has_exited(int* exit_code, int* signal) = 0;
     virtual void wait_for_exit(int* exit_code, int* signal) = 0;
+    virtual void cancel_exit_wait() {}
     // Backends with a shared reaper publish its immutable result directly.
     // False selects the caller-owned blocking waiter on legacy Windows.
     virtual bool observe_exit(const std::function<void(const ProcessExitResult&)>&) {

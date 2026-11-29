@@ -26,6 +26,7 @@ struct MemoryBlock {
 #[derive(Debug)]
 pub struct ReplayLog {
     path: Option<PathBuf>,
+    removal_attempted: bool,
     storage: Storage,
     earliest_offset: u64,
     total_bytes: u64,
@@ -37,7 +38,9 @@ impl Drop for ReplayLog {
     fn drop(&mut self) {
         // This object only adopts an exclusively created private file. A
         // failed launch has no source registry entry to retire it later.
-        // Normal retirement still owns retryable deletion and its receipt.
+        if self.removal_attempted {
+            return;
+        }
         if let Storage::File(file) = &mut self.storage {
             file.take();
             if let Some(path) = &self.path {
@@ -112,6 +115,7 @@ impl ReplayLog {
     fn from_file(path: &Path, file: tokio::fs::File, window_bytes: u64, capacity: u64) -> Self {
         Self {
             path: Some(path.to_path_buf()),
+            removal_attempted: false,
             storage: Storage::File(Some(file)),
             earliest_offset: 0,
             total_bytes: 0,
@@ -124,6 +128,7 @@ impl ReplayLog {
         let capacity = Self::capacity(window_bytes)?;
         Ok(Self {
             path: None,
+            removal_attempted: false,
             storage: Storage::Memory(VecDeque::new()),
             earliest_offset: 0,
             total_bytes: 0,
@@ -389,7 +394,10 @@ impl ReplayLog {
     /// Release the file handle before deleting only this capture's file. Other
     /// captures share its run directory and retain their own cleanup owners.
     pub async fn remove_file(&mut self) -> std::io::Result<()> {
-        let Some(path) = self.path.clone() else {
+        if std::mem::replace(&mut self.removal_attempted, true) {
+            return Ok(());
+        }
+        let Some(path) = self.path.as_ref() else {
             if let Storage::Memory(blocks) = &mut self.storage {
                 blocks.clear();
             }
@@ -399,7 +407,7 @@ impl ReplayLog {
         if let Storage::File(file) = &mut self.storage {
             *file = None;
         }
-        match tokio::fs::remove_file(&path).await {
+        match tokio::fs::remove_file(path).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(io_context(

@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <mutex>
 
+#include "platform/path_encoding.h"
 #include "platform/scoped_file.h"
 #include "transfer/transfer_warnings.h"
 
@@ -44,11 +45,13 @@ public:
     explicit TransferHarness(
         std::size_t queue = 8U,
         bool with_exec = false,
-        bool with_sandbox = false
+        bool with_sandbox = false,
+        const std::string& filename_encoding = "UTF-8"
     )
         : pool(1U, queue) {
         test_fs::create_directories(root);
         config.default_workdir = root.string();
+        config.posix_filename_encoding = filename_encoding;
         config.target = "transfer-owner";
         config.daemon_id = config.target;
         metadata.daemon_instance_id = "transfer-instance";
@@ -57,13 +60,18 @@ public:
             policy.read.allow_present = true;
             policy.read.allow.push_back(root.string());
             policy.read.deny.push_back((root / "private").string());
-            sandbox.compiled = compile_filesystem_sandbox(policy);
+            sandbox.compiled = compile_filesystem_sandbox(policy, filename_encoding);
             sandbox.enabled = true;
         }
         if (with_exec) {
             config.exec_replay.dir = (root / "replay").string();
             metadata.default_shell = platform::resolve_default_shell("");
-            PathResolutionContext paths(config.default_workdir, config.windows_posix_root, nullptr);
+            PathResolutionContext paths(
+                config.default_workdir,
+                config.windows_posix_root,
+                nullptr,
+                filename_encoding
+            );
             ExecRequestContext context(paths, metadata.capabilities, metadata.default_shell, true);
             exec.reset(new ExecService(
                 context,
@@ -615,6 +623,127 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
 }
 #endif
 
+#if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX) && defined(REMOTE_EXEC_CPP_HAS_POSIX_ICONV)
+void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
+    try {
+        if (path_encoding::resolve_codeset("GBK") != "GBK")
+            return;
+    } catch (const path_encoding::Error&) {
+        return;
+    }
+    TransferHarness fixture(8U, false, false, "GBK");
+    const auto source = fixture.root / "source";
+    test_fs::create_directories(source);
+    const std::string native_name = "\xD6\xD0.txt";
+    const std::string utf8_name = "\xE4\xB8\xAD.txt";
+    test_fs::write_file_bytes(
+        test_fs::path::physical(source.string() + "/" + native_name),
+        "contents"
+    );
+    test_fs::create_symlink(test_fs::path::physical(native_name), source / "link");
+    remote_exec::wire::ExportOpen exporting;
+    exporting.transfer_id = "native-codec-export";
+    exporting.sources.push_back(source.string());
+    exporting.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
+    on_loop(fixture.loop, [&]() {
+        fixture.session->on_stream_opened(3U);
+        fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, exporting));
+    });
+    const auto roots_reply = fixture.reply(3U);
+    TEST_ASSERT_EQ((roots_reply.kind), (MessageKind::Roots));
+    const auto roots = decode_tlv<remote_exec::wire::Roots>(roots_reply.body);
+    remote_exec::wire::ImportOpen importing;
+    importing.transfer_id = "native-codec-import";
+    importing.destination = fixture.root.string() + "/\xE7\x9B\xAE\xE6\xA0\x87";
+    importing.mode = remote_exec::wire::TransferMode::Exact;
+    importing.overwrite = remote_exec::wire::TransferOverwrite::Merge;
+    importing.create_parent = true;
+    importing.compression = remote_exec::wire::TransferCompression::None;
+    importing.roots = roots.roots;
+    importing.source_endpoint_id = roots.source_endpoint_id;
+    on_loop(fixture.loop, [&]() {
+        fixture.session->on_stream_opened(5U);
+        fixture.session->on_stream_data(5U, request_frame(MessageKind::ImportOpen, importing));
+    });
+    const auto accept_reply = fixture.reply(5U);
+    TEST_ASSERT_EQ((accept_reply.kind), (MessageKind::TransferAccept));
+    const auto accept = decode_tlv<remote_exec::wire::TransferAccept>(accept_reply.body);
+    TEST_ASSERT_EQ((accept.resolved_destination), (importing.destination));
+    fixture.feed(3U, MessageKind::TransferAccept, accept);
+    bool found_file = false, found_link = false;
+    for (;;) {
+        const auto reply = fixture.reply(3U);
+        TEST_ASSERT(reply.kind != MessageKind::Error);
+        if (reply.kind == MessageKind::TransferComplete) {
+            fixture.feed(5U, MessageKind::TransferComplete, remote_exec::wire::TransferComplete());
+            break;
+        }
+        if (reply.kind == MessageKind::EntryStart) {
+            const auto entry = decode_tlv<remote_exec::wire::EntryStart>(reply.body);
+            if (entry.kind == remote_exec::wire::EntryKind::File) {
+                TEST_ASSERT_EQ((entry.rel_path), (utf8_name));
+                found_file = true;
+            } else if (entry.kind == remote_exec::wire::EntryKind::Symlink) {
+                TEST_ASSERT(entry.symlink_target.has);
+                TEST_ASSERT_EQ((entry.symlink_target.value), (utf8_name));
+                found_link = true;
+            }
+        }
+        const auto frame = remote_exec::mux::encode_envelope(reply.kind, reply.body);
+        on_loop(fixture.loop, [&]() { fixture.session->on_stream_data(5U, frame); });
+    }
+    TEST_ASSERT(found_file && found_link);
+    const auto complete_reply = fixture.reply(5U);
+    TEST_ASSERT_EQ((complete_reply.kind), (MessageKind::TransferComplete));
+    const auto complete = decode_tlv<remote_exec::wire::TransferComplete>(complete_reply.body);
+    TEST_ASSERT_EQ((complete.committed_roots.size()), (1U));
+    TEST_ASSERT_EQ((complete.committed_roots[0]), (importing.destination));
+    const std::string native_destination = fixture.root.string() + "/\xC4\xBF\xB1\xEA";
+    TEST_ASSERT_EQ(
+        (test_fs::read_file_bytes(test_fs::path::physical(native_destination + "/" + native_name))),
+        ("contents")
+    );
+    std::string target;
+    TEST_ASSERT(path_utils::read_symlink_target(native_destination + "/link", &target));
+    TEST_ASSERT_EQ((target), (native_name));
+
+    // An unrepresentable link target must fail before replacing an existing
+    // regular file. The destination owner publishes the unchanged snapshot.
+    const auto kept = fixture.root / "keep";
+    test_fs::write_file_bytes(kept, "keep");
+    importing.destination = kept.string();
+    importing.roots[0].kind = remote_exec::wire::RootKind::File;
+    on_loop(fixture.loop, [&]() {
+        fixture.session->on_stream_opened(7U);
+        fixture.session->on_stream_data(7U, request_frame(MessageKind::ImportOpen, importing));
+    });
+    const auto kept_accept_reply = fixture.reply(7U);
+    TEST_ASSERT_EQ((kept_accept_reply.kind), (MessageKind::TransferAccept));
+    const auto kept_accept = decode_tlv<remote_exec::wire::TransferAccept>(kept_accept_reply.body);
+    remote_exec::wire::RootStart start;
+    start.root_index = 0U;
+    start.name = kept_accept.root_plan[0];
+    fixture.feed(7U, MessageKind::RootStart, start);
+    remote_exec::wire::EntryStart entry;
+    entry.root_index = 0U;
+    entry.kind = remote_exec::wire::EntryKind::Symlink;
+    entry.symlink_target.has = true;
+    entry.symlink_target.value = "\xF0\x9F\x98\x80";
+    fixture.feed(7U, MessageKind::EntryStart, entry);
+    const auto rejected_reply = fixture.reply(7U);
+    TEST_ASSERT_EQ((rejected_reply.kind), (MessageKind::Error));
+    const auto rejected = decode_tlv<remote_exec::wire::Error>(rejected_reply.body);
+    TEST_ASSERT_EQ((rejected.code), ("transfer_destination_unsupported"));
+    TEST_ASSERT(rejected.transfer.has);
+    TEST_ASSERT_EQ(
+        (rejected.transfer.value.outcome.as_snapshot()->destination_state),
+        (remote_exec::wire::DestinationState::Unchanged)
+    );
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(kept)), ("keep"));
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
+}
+#endif
+
 void run_transfer_lifecycle_tests() {
     {
         std::vector<remote_exec::wire::TransferWarning> warnings;
@@ -635,5 +764,8 @@ void run_transfer_lifecycle_tests() {
     test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap();
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     test_transfer_non_utf8_paths_return_errors_and_release_the_backend();
+#ifdef REMOTE_EXEC_CPP_HAS_POSIX_ICONV
+    test_transfer_converts_native_names_and_targets_at_wire_boundaries();
+#endif
 #endif
 }

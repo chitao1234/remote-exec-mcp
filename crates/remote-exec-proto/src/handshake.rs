@@ -159,7 +159,7 @@ mod tests {
         HandshakeCodecError, PREFACE_LEN, decode_hello, decode_welcome, encode_hello,
         encode_welcome, negotiate_minor,
     };
-    use crate::generated::contract::{MIN_PROTOCOL_MINOR, PROTOCOL_MAGIC};
+    use crate::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MINOR, PROTOCOL_MAGIC};
     use crate::wire_contract::{Hello, InstanceId, Welcome};
 
     fn welcome() -> Welcome {
@@ -210,9 +210,9 @@ mod tests {
             max_minor: 4,
             broker_id: "broker-a".into(),
         };
-        assert_eq!(negotiate_minor(&hello), Ok(0));
+        assert_eq!(negotiate_minor(&hello), Ok(MAX_PROTOCOL_MINOR));
         let unsupported = Hello {
-            min_minor: 1,
+            min_minor: MAX_PROTOCOL_MINOR + 1,
             max_minor: 4,
             broker_id: hello.broker_id,
         };

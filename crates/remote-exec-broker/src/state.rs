@@ -216,7 +216,7 @@ impl BrokerState {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<ExecMappingReservation> {
         let mut evicted = Vec::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = crate::exec_transcripts::cleanup_deadline();
         let changes = self.sessions.capacity_changes();
         loop {
             let notified = changes.notified();
@@ -243,9 +243,8 @@ impl BrokerState {
             let state = self.owned_worker_state();
             let victim_id = victim.session_id.clone();
             let (done, completion) = tokio::sync::oneshot::channel();
-            // The claim and its owner are committed together. The task keeps
-            // retrying unavailable endpoints; abandoning the request only stops
-            // its wait and cannot strand an evicting record without an owner.
+            // The claim transfers cleanup to the broker even if the admission
+            // request stops waiting for the slot.
             self.spawn_owned_work(async move {
                 state.retire_exec_mapping(victim).await;
                 let _ = done.send(());
@@ -263,60 +262,32 @@ impl BrokerState {
     }
 
     async fn retire_exec_mapping(&self, victim: SessionRecord) {
-        let mut backoff = Duration::from_millis(100);
-        loop {
-            // Captured output from unrelated sessions is not a recovery event.
-            let capacity = self.sessions.capacity_changes();
-            let capacity_changed = capacity.notified();
-            tokio::pin!(capacity_changed);
-            capacity_changed.as_mut().enable();
-            let mut connections = self
-                .targets
-                .values()
-                .filter_map(|target| {
-                    target
-                        .backend()
-                        .remote_client()
-                        .map(|client| client.subscribe_connection())
-                })
-                .collect::<Vec<_>>();
-            if self.sessions.get(&victim.session_id).await.is_none() {
-                return;
-            }
-            match self.exec_view_inner(&victim.session_id, true).await {
-                Ok(Some(_view)) => {
-                    if let Some(transcripts) = &self.exec_transcripts {
-                        transcripts
-                            .wait_closed(&victim.session_id, Duration::from_secs(10))
-                            .await;
-                    }
+        let id = &victim.session_id;
+        let retirement_deadline = self.sessions.cleanup_deadline(id);
+        let deadline =
+            retirement_deadline.unwrap_or_else(crate::exec_transcripts::cleanup_deadline);
+        let result = tokio::time::timeout_at(deadline, async {
+            let mut backoff = Duration::from_millis(100);
+            while self.sessions.snapshot(id).is_some() {
+                if let Err(error) = self.exec_view_inner(id, true).await {
+                    tracing::debug!(session_id = id, %error, "exec retirement initialization will retry");
+                } else if let Some(transcripts) = &self.exec_transcripts {
+                    transcripts.wait_closed(id, deadline.saturating_duration_since(tokio::time::Instant::now())).await;
                 }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(session_id=%victim.session_id, %error, "exec retirement initialization will retry")
+                if self.sessions.snapshot(id).is_none() {
+                    break;
                 }
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(5));
             }
-            if self.sessions.get(&victim.session_id).await.is_none() {
-                return;
-            }
-            let connection_changed = async {
-                if connections.is_empty() {
-                    std::future::pending::<()>().await;
-                } else {
-                    let _ = futures_util::future::select_all(
-                        connections
-                            .iter_mut()
-                            .map(|connection| Box::pin(connection.changed())),
-                    )
-                    .await;
-                }
-            };
-            tokio::select! {
-                _ = &mut capacity_changed => {},
-                _ = connection_changed => {},
-                _ = tokio::time::sleep(backoff) => {},
-            }
-            backoff = (backoff * 2).min(Duration::from_secs(5));
+        }).await;
+        if result.is_err() && retirement_deadline.is_some() && self.sessions.snapshot(id).is_some()
+        {
+            tracing::warn!(
+                session_id = id,
+                "exec retirement deadline elapsed; relinquishing the mapping"
+            );
+            self.sessions.remove_after_cleanup(id).await;
         }
     }
 
@@ -1085,7 +1056,11 @@ impl BrokerState {
                 }
                 Some(self.targets[&name].backend())
             }
-            ExecEndpoint::AwaitingIdentity if record.completion.is_some() => None,
+            ExecEndpoint::AwaitingIdentity if record.completion.is_some() => self
+                .targets
+                .get(&record.target)
+                .filter(|target| target.could_resolve_daemon(&record.daemon_id))
+                .map(|target| target.backend()),
             ExecEndpoint::AwaitingIdentity => {
                 return Err(unavailable(
                     "execution endpoint identity is not verified yet; recovery remains pending",

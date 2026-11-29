@@ -18,7 +18,7 @@ assert_metadata() {
 # Source archives must remain buildable without a Git repository.
 sh "$test_root/archive/scripts/write_build_version_header.sh" "$header"
 build_date=$(date -u +%Y%m%d)
-assert_metadata "+$build_date"
+assert_metadata "+cpp.$build_date"
 
 if ! command -v git >/dev/null 2>&1; then
     exit 0
@@ -28,7 +28,7 @@ git -C "$test_root/repo" init -q
 git -C "$test_root/repo" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m first
 sh "$test_root/repo/scripts/write_build_version_header.sh" "$header"
 revision=$(git -C "$test_root/repo" rev-parse --short=12 HEAD)
-assert_metadata "+g$revision.$build_date"
+assert_metadata "+cpp.g$revision.$build_date"
 
 # Repeated builds preserve the header timestamp when metadata is unchanged.
 cp -p "$header" "$test_root/previous.h"
@@ -40,7 +40,7 @@ test ! "$header" -nt "$test_root/previous.h"
 git -C "$test_root/repo" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m second
 sh "$test_root/repo/scripts/write_build_version_header.sh" "$header"
 revision=$(git -C "$test_root/repo" rev-parse --short=12 HEAD)
-assert_metadata "+g$revision.$build_date"
+assert_metadata "+cpp.g$revision.$build_date"
 if cmp -s "$header" "$test_root/previous.h"; then
     echo 'build metadata did not change with HEAD' >&2
     exit 1
@@ -58,7 +58,7 @@ printf '%s\n' 20000101
 EOF
 chmod +x "$test_root/bin/date"
 PATH="$test_root/bin:$PATH" sh "$test_root/repo/scripts/write_build_version_header.sh" "$header"
-assert_metadata "+g$revision.20000101"
+assert_metadata "+cpp.g$revision.20000101"
 
 config_script=$script_dir/../scripts/check_build_config.sh
 config_dir=$test_root/configured-build

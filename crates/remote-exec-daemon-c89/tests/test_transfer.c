@@ -1,3 +1,6 @@
+#define _XOPEN_SOURCE 700
+#include <unistd.h>
+#include <sys/stat.h>
 #include "rex/rex_transfer.h"
 #include "rex/rex_wire.h"
 
@@ -74,7 +77,7 @@ static rex_transfer *open_failed_export(test_io *state)
     limits.max_entries = 64U;
     memset(&open, 0, sizeof(open));
     open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
-    CHECK(rex_transfer_export_open(&transfer, &io, 1U, "daemon", "instance",
+    CHECK(rex_transfer_export_open(&transfer, &io, 1U, 0U, "daemon", "instance",
         &open, &limits, NULL) == REX_OK);
     CHECK(transfer != NULL);
     return transfer;
@@ -267,6 +270,273 @@ static void test_completion_timeout(void)
     rex_buf_free(&transfer.pending_body);
 }
 
+
+static rex_transfer *import_destination(
+    const char *destination,
+    unsigned policy,
+    rex_wire_TransferOverwrite overwrite,
+    rex_wire_TransferMode mode,
+    rex_wire_RootKind root_kind
+)
+{
+    rex_transfer *transfer = NULL;
+    rex_transfer_io io;
+    rex_transfer_limits limits;
+    rex_wire_ImportOpen open;
+    rex_wire_Root root;
+
+    memset(&io, 0, sizeof(io));
+    io.send = send_frame;
+    memset(&limits, 0, sizeof(limits));
+    limits.max_path_bytes = 4095U;
+    limits.max_entries = 64U;
+    limits.max_archive_bytes = limits.max_entry_bytes = 1024U * 1024U;
+    limits.max_envelope_bytes = 1024U * 1024U;
+    memset(&open, 0, sizeof(open));
+    memset(&root, 0, sizeof(root));
+    root.name = rt_str("source");
+    root.kind = root_kind;
+    open.transfer_id = rt_str("symlink-test");
+    open.destination = rt_str(destination);
+    open.mode = mode;
+    open.overwrite = overwrite;
+    open.create_parent = REX_TRUE;
+    open.roots.items = &root;
+    open.roots.count = 1U;
+    open.source_endpoint_id = rt_str("other/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    open.has_destination_symlink_mode = policy != 0U;
+    open.destination_symlink_mode = policy;
+    CHECK(rex_transfer_import_open(&transfer, &io, 1U, policy == 0U ? 0U : 1U,
+        "daemon", "instance", &open, &limits, NULL) == REX_OK);
+    CHECK(transfer != NULL);
+    return transfer;
+}
+
+static void check_import_error(rex_transfer *transfer, const char *code)
+{
+    rex_wire_Error error;
+    rex_arena arena;
+    rex_view body;
+
+    CHECK(rex_transfer_failed(transfer));
+    CHECK(transfer->pending_kind == REX_MSG_ERROR);
+    rex_arena_init(&arena);
+    body.data = transfer->pending_body.data;
+    body.len = transfer->pending_body.len;
+    CHECK(rex_wire_Error_decode(body, &error, &arena, transfer->protocol_minor, NULL) == REX_OK);
+    CHECK(error.code.len == strlen(code));
+    CHECK(memcmp(error.code.data, code, error.code.len) == 0);
+    CHECK(!transfer->work.import.destination_changed);
+    CHECK(transfer->bytes == 0U && transfer->work.import.committed_count == 0U);
+    rex_arena_reset(&arena);
+}
+
+static void test_destination_symlink_policy(void)
+{
+    char directory[] = "/tmp/c89-import-XXXXXX";
+    char target[256];
+    char link[256];
+    char fifo[256];
+    rex_fs_meta meta;
+    rex_wire_RootStart start;
+    rex_wire_EntryStart entry;
+    rex_transfer *transfer;
+    FILE *file;
+    char data[8];
+    unsigned policy;
+    unsigned overwrite;
+    unsigned dangling;
+
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(target, sizeof(target), "%s/actual", directory);
+    snprintf(link, sizeof(link), "%s/link", directory);
+    snprintf(fifo, sizeof(fifo), "%s/fifo", directory);
+    for (policy = 0U; policy <= 2U; ++policy) {
+        for (overwrite = 1U; overwrite <= 3U; ++overwrite) {
+            for (dangling = 0U; dangling < 2U; ++dangling) {
+                if (!dangling) {
+                    file = fopen(target, "wb");
+                    CHECK(file != NULL && fwrite("old", 1U, 3U, file) == 3U);
+                    CHECK(fclose(file) == 0);
+                }
+                CHECK(symlink("actual", link) == 0);
+                transfer = import_destination(link, policy, overwrite,
+                    REX_WIRE_TRANSFER_MODE_EXACT, REX_WIRE_ROOT_KIND_FILE);
+                if (policy == REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW
+                    && (overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL || dangling)) {
+                    check_import_error(transfer, overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL
+                        ? "transfer_destination_exists" : "transfer_destination_unsupported");
+                } else {
+                    CHECK(!rex_transfer_failed(transfer));
+                    CHECK(strcmp(transfer->root_plan[0], policy == 1U ? "actual" : "link") == 0);
+                    memset(&start, 0, sizeof(start));
+                    start.name = rt_str(transfer->root_plan[0]);
+                    CHECK(rt_import_root_start(transfer, &start) == REX_OK);
+                    memset(&entry, 0, sizeof(entry));
+                    entry.rel_path = rt_str("");
+                    entry.kind = REX_WIRE_ENTRY_KIND_FILE;
+                    entry.size = 3U;
+                    CHECK(rt_import_begin_entry(transfer, &entry) == REX_OK);
+                    if (overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL) {
+                        check_import_error(transfer, "transfer_destination_exists");
+                    } else {
+                        rex_view body;
+                        body.data = (const rex_u8 *)"new";
+                        body.len = 3U;
+                        CHECK(rt_import_write_data(transfer, body) == REX_OK);
+                        CHECK(rt_import_end_entry(transfer) == REX_OK);
+                        CHECK(!rex_transfer_failed(transfer));
+                        file = fopen(link, "rb");
+                        CHECK(file != NULL && fread(data, 1U, sizeof(data), file) == 3U);
+                        CHECK(fclose(file) == 0 && memcmp(data, "new", 3U) == 0);
+                    }
+                }
+                CHECK(rex_fs_lstat(link, &meta, NULL) == REX_OK);
+                CHECK((meta.kind == REX_FS_KIND_SYMLINK)
+                    == (policy == 1U || overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL));
+                if (!dangling) {
+                    file = fopen(target, "rb");
+                    CHECK(file != NULL && fread(data, 1U, sizeof(data), file) == 3U);
+                    CHECK(fclose(file) == 0);
+                    CHECK(memcmp(data, policy == 1U && overwrite != 1U ? "new" : "old", 3U) == 0);
+                    CHECK(unlink(target) == 0);
+                } else {
+                    CHECK(access(target, F_OK) != 0);
+                }
+                rex_transfer_free(transfer);
+                CHECK(unlink(link) == 0);
+            }
+        }
+    }
+
+    file = fopen(target, "wb");
+    CHECK(file != NULL && fclose(file) == 0);
+    CHECK(symlink("actual", link) == 0);
+    transfer = import_destination(link, 1U, REX_WIRE_TRANSFER_OVERWRITE_REPLACE,
+        REX_WIRE_TRANSFER_MODE_AUTO, REX_WIRE_ROOT_KIND_DIRECTORY);
+    check_import_error(transfer, "transfer_destination_unsupported");
+    rex_transfer_free(transfer);
+    transfer = import_destination(link, 1U, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+        REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY, REX_WIRE_ROOT_KIND_FILE);
+    check_import_error(transfer, "transfer_destination_unsupported");
+    rex_transfer_free(transfer);
+    CHECK(unlink(link) == 0 && unlink(target) == 0);
+    CHECK(mkdir(target, 0700) == 0 && symlink("actual", link) == 0);
+    transfer = import_destination(link, 1U, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+        REX_WIRE_TRANSFER_MODE_AUTO, REX_WIRE_ROOT_KIND_DIRECTORY);
+    CHECK(!rex_transfer_failed(transfer));
+    CHECK(transfer->work.import.dest_mode == REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY);
+    CHECK(strcmp(transfer->root_plan[0], "source") == 0);
+    rex_transfer_free(transfer);
+    transfer = import_destination(link, 2U, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+        REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY, REX_WIRE_ROOT_KIND_FILE);
+    check_import_error(transfer, "transfer_destination_unsupported");
+    rex_transfer_free(transfer);
+    CHECK(unlink(link) == 0 && rmdir(target) == 0);
+    CHECK(mkfifo(fifo, 0600) == 0);
+    CHECK(symlink("fifo", link) == 0);
+    transfer = import_destination(link, 1U, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+        REX_WIRE_TRANSFER_MODE_AUTO, REX_WIRE_ROOT_KIND_FILE);
+    check_import_error(transfer, "transfer_destination_unsupported");
+    rex_transfer_free(transfer);
+    CHECK(unlink(link) == 0 && unlink(fifo) == 0);
+    CHECK(symlink("link", link) == 0);
+    transfer = import_destination(link, 1U, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+        REX_WIRE_TRANSFER_MODE_AUTO, REX_WIRE_ROOT_KIND_FILE);
+    check_import_error(transfer, "transfer_destination_unsupported");
+    rex_transfer_free(transfer);
+    CHECK(unlink(link) == 0);
+    CHECK(rmdir(directory) == 0);
+}
+
+
+static void test_import_does_not_traverse_inner_symlink(void)
+{
+    char directory[] = "/tmp/c89-inner-link-XXXXXX";
+    char root[256];
+    char outside[256];
+    char subdir[256];
+    char link[256];
+    char escaped[256];
+    rex_transfer *transfer;
+    rex_wire_RootStart start;
+    rex_wire_EntryStart entry;
+
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(root, sizeof(root), "%s/root", directory);
+    snprintf(outside, sizeof(outside), "%s/outside", directory);
+    snprintf(subdir, sizeof(subdir), "%s/outside/sub", directory);
+    snprintf(link, sizeof(link), "%s/root/link", directory);
+    snprintf(escaped, sizeof(escaped), "%s/outside/sub/file", directory);
+    CHECK(mkdir(root, 0700) == 0 && mkdir(outside, 0700) == 0 && mkdir(subdir, 0700) == 0);
+    CHECK(symlink("../outside", link) == 0);
+    transfer = import_destination(root, 1U, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+        REX_WIRE_TRANSFER_MODE_EXACT, REX_WIRE_ROOT_KIND_DIRECTORY);
+    CHECK(!rex_transfer_failed(transfer));
+    memset(&start, 0, sizeof(start));
+    start.name = rt_str(transfer->root_plan[0]);
+    CHECK(rt_import_root_start(transfer, &start) == REX_OK);
+    memset(&entry, 0, sizeof(entry));
+    entry.rel_path = rt_str("link/sub/file");
+    entry.kind = REX_WIRE_ENTRY_KIND_FILE;
+    entry.size = 3U;
+    CHECK(rt_import_begin_entry(transfer, &entry) == REX_OK);
+    check_import_error(transfer, "bad_request");
+    CHECK(access(escaped, F_OK) != 0);
+    rex_transfer_free(transfer);
+    CHECK(unlink(link) == 0 && rmdir(subdir) == 0 && rmdir(outside) == 0
+        && rmdir(root) == 0 && rmdir(directory) == 0);
+}
+
+static void test_resolve_destination_entry(void)
+{
+    char directory[] = "/tmp/c89-entry-XXXXXX";
+    char target[256];
+    char parent[256];
+    char link[256];
+    char path[512];
+    char resolved[512];
+    char expected[512];
+
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(parent, sizeof(parent), "%s/actual", directory);
+    CHECK(mkdir(parent, 0700) == 0);
+    snprintf(target, sizeof(target), "%s/actual/nested", directory);
+    CHECK(mkdir(target, 0700) == 0);
+    snprintf(link, sizeof(link), "%s/link", directory);
+    CHECK(symlink("actual/nested", link) == 0);
+    snprintf(path, sizeof(path), "%s/link/../missing", directory);
+    snprintf(expected, sizeof(expected), "%s/missing", parent);
+    CHECK(rex_fs_resolve_entry(path, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    snprintf(path, sizeof(path), "%s/link/missing/../leaf", directory);
+    snprintf(expected, sizeof(expected), "%s/leaf", target);
+    CHECK(rex_fs_resolve_entry(path, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    snprintf(path, sizeof(path), "%s/missing/../link/leaf", directory);
+    CHECK(rex_fs_resolve_entry(path, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    CHECK(rex_fs_resolve_absolute(path, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    strcpy(resolved, path);
+    CHECK(rex_fs_resolve_entry(resolved, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, expected) == 0);
+    CHECK(rex_fs_resolve_entry(link, resolved, sizeof(resolved), NULL) == REX_OK);
+    CHECK(strcmp(resolved, link) == 0);
+    CHECK(rex_fs_resolve_absolute("/", resolved, 2U, NULL) == REX_OK);
+    CHECK(strcmp(resolved, "/") == 0);
+    CHECK(rex_fs_resolve_absolute("/.", resolved, 3U, NULL) == REX_OK);
+    CHECK(rex_fs_resolve_entry("/.", resolved, 3U, NULL) == REX_OK);
+    CHECK(rex_fs_resolve_absolute("/a", resolved, 3U, NULL) == REX_OK);
+    CHECK(strcmp(resolved, "/a") == 0);
+    CHECK(rex_fs_resolve_entry("/a", resolved, 3U, NULL) == REX_OK);
+    CHECK(strcmp(resolved, "/a") == 0);
+    CHECK(rex_fs_resolve_entry("/a", resolved, 2U, NULL) != REX_OK);
+    CHECK(unlink(link) == 0 && rmdir(target) == 0
+        && rmdir(parent) == 0 && rmdir(directory) == 0);
+}
+
 int main(void)
 {
     test_error_delivery();
@@ -275,6 +545,9 @@ int main(void)
     test_completion_delivery();
     test_peer_failure_during_completion();
     test_completion_timeout();
+    test_destination_symlink_policy();
+    test_resolve_destination_entry();
+    test_import_does_not_traverse_inner_symlink();
     puts("transfer tests passed");
     return 0;
 }

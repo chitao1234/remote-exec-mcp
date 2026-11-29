@@ -88,6 +88,9 @@ pub struct ImportOpen {
     pub source_endpoint_id: String,
     /// Compression the source will apply.
     pub compression: TransferCompression,
+    /// How a destination root symlink is handled. Missing on protocol minor 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_symlink_mode: Option<TransferDestinationSymlinkMode>,
 }
 
 /// Compression chosen for a transfer.
@@ -128,6 +131,18 @@ pub enum TransferSymlinkMode {
     Follow,
     /// Skip symlinks.
     Skip,
+}
+
+/// How a destination root symlink is handled during import.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename_all = "snake_case")]
+pub enum TransferDestinationSymlinkMode {
+    /// Follow the root symlink and operate on its target.
+    #[default]
+    Follow,
+    /// Replace the root symlink itself.
+    Replace,
 }
 
 /// Destination acceptance.
@@ -232,4 +247,55 @@ pub struct TransferComplete {
     /// Non-fatal warnings raised while streaming.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<TransferWarning>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id_tlv::value::{decode, encode};
+
+    fn import_open(destination_symlink_mode: Option<TransferDestinationSymlinkMode>) -> ImportOpen {
+        ImportOpen {
+            transfer_id: "transfer".into(),
+            destination: "/destination".into(),
+            mode: TransferMode::Auto,
+            overwrite: TransferOverwrite::Merge,
+            create_parent: false,
+            roots: vec![Root {
+                name: "source".into(),
+                kind: RootKind::File,
+                source_path: None,
+            }],
+            source_endpoint_id: "source/instance".into(),
+            compression: TransferCompression::None,
+            destination_symlink_mode,
+        }
+    }
+
+    #[test]
+    fn destination_symlink_mode_is_an_optional_minor_one_field() {
+        use crate::generated::contract::{MAX_PROTOCOL_MINOR, PROTOCOL_MAJOR};
+
+        assert_eq!(PROTOCOL_MAJOR, 7);
+        assert_eq!(MAX_PROTOCOL_MINOR, 1);
+
+        let old_minor = encode(
+            &import_open(Some(TransferDestinationSymlinkMode::Follow)),
+            0,
+        )
+        .unwrap();
+        let old_decoded: ImportOpen = decode(&old_minor, 0).unwrap();
+        assert_eq!(old_decoded.destination_symlink_mode, None);
+
+        let current_minor = encode(
+            &import_open(Some(TransferDestinationSymlinkMode::Follow)),
+            1,
+        )
+        .unwrap();
+        let current_decoded: ImportOpen = decode(&current_minor, 1).unwrap();
+        assert_eq!(
+            current_decoded.destination_symlink_mode,
+            Some(TransferDestinationSymlinkMode::Follow)
+        );
+    }
 }

@@ -3,13 +3,16 @@
 use bytes::{Buf, BufMut, Bytes};
 use remote_exec_proto::message_codec::{EncodedMessage, MessageBody};
 use std::collections::VecDeque;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
+use std::time::Duration;
 
 use remote_exec_proto::envelope::{EnvelopeError, decode_length, encode_header};
 use remote_exec_proto::generated::contract::MessageKind;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::time::{Instant, Sleep};
 
 /// A framing or stream-read failure.
 #[derive(Debug, thiserror::Error)]
@@ -36,6 +39,46 @@ pub enum FrameError {
     Unusable,
     #[error("frame I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+struct IdleTimeout {
+    deadline: Instant,
+    interval: Duration,
+    timer: Pin<Box<Sleep>>,
+}
+
+impl IdleTimeout {
+    fn new(deadline: Instant, interval: Duration) -> Self {
+        Self {
+            deadline,
+            interval,
+            timer: Box::pin(tokio::time::sleep_until(deadline)),
+        }
+    }
+
+    fn observe<T, E: From<std::io::Error>>(
+        &mut self,
+        cx: &mut Context<'_>,
+        progressed: bool,
+        result: Poll<Result<T, E>>,
+    ) -> Poll<Result<T, E>> {
+        if progressed {
+            self.deadline = Instant::now() + self.interval;
+        }
+        while result.is_pending() && self.timer.as_mut().poll(cx).is_ready() {
+            if Instant::now() >= self.deadline {
+                return Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "stream stalled",
+                )
+                .into()));
+            }
+            // Re-arm only when the previous deadline fires. Small reads/writes
+            // are frequent and keep the existing timer registered.
+            self.timer.as_mut().reset(self.deadline);
+        }
+        result
+    }
 }
 
 /// A bounded piece of RawData, or one complete metadata message.
@@ -187,6 +230,7 @@ struct ReceiveState {
     kind: Option<MessageKind>,
     failed: bool,
     raw_data_limit: Option<u64>,
+    idle: Option<IdleTimeout>,
 }
 
 impl ReceiveState {
@@ -211,7 +255,13 @@ impl ReceiveState {
             self.failed = true;
             return Poll::Ready(Err(FrameError::Unusable));
         }
-        let result = self.poll_inner(io, cx, minor, pieces);
+        let before = (self.prefix_len, self.kind, self.received);
+        let mut result = self.poll_inner(io, cx, minor, pieces);
+        if let Some(idle) = &mut self.idle {
+            let progressed = matches!(&result, Poll::Ready(Ok(_)))
+                || before != (self.prefix_len, self.kind, self.received);
+            result = idle.observe(cx, progressed, result);
+        }
         if matches!(result, Poll::Ready(Err(_))) {
             self.failed = true;
         }
@@ -381,8 +431,13 @@ impl SendState {
         io: &mut W,
         write_owned: OwnedWriter<W>,
         cx: &mut Context<'_>,
+        idle: &mut Option<IdleTimeout>,
     ) -> Poll<Result<(), FrameError>> {
-        let result = self.poll_inner(io, write_owned, cx);
+        let mut progressed = false;
+        let mut result = self.poll_inner(io, write_owned, cx, &mut progressed);
+        if let Some(idle) = idle {
+            result = idle.observe(cx, progressed, result);
+        }
         if matches!(result, Poll::Ready(Err(_))) {
             *self = Self::Failed;
         }
@@ -393,6 +448,7 @@ impl SendState {
         io: &mut W,
         write_owned: OwnedWriter<W>,
         cx: &mut Context<'_>,
+        progressed: &mut bool,
     ) -> Poll<Result<(), FrameError>> {
         let chunks = match self {
             Self::Idle => return Poll::Ready(Ok(())),
@@ -413,6 +469,7 @@ impl SendState {
                     std::io::Error::from(std::io::ErrorKind::WriteZero).into()
                 ));
             }
+            *progressed = true;
             byte_budget -= written;
         }
         ready!(Pin::new(io).poll_flush(cx))?;
@@ -473,6 +530,7 @@ pub struct Framed<S> {
     inner: S,
     receive: ReceiveState,
     send: SendState,
+    write_idle: Option<IdleTimeout>,
     owned_writer: OwnedWriter<S>,
 }
 pub struct FramedRead<R> {
@@ -484,6 +542,7 @@ pub struct FramedWrite<W> {
     protocol_minor: u16,
     inner: W,
     send: SendState,
+    write_idle: Option<IdleTimeout>,
     owned_writer: OwnedWriter<W>,
 }
 
@@ -495,6 +554,7 @@ impl<S: AsyncWrite + Unpin> Framed<S> {
             inner,
             receive: ReceiveState::default(),
             send: SendState::default(),
+            write_idle: None,
             owned_writer: write_borrowed,
         }
     }
@@ -529,12 +589,44 @@ impl<R> FramedRead<R> {
         }
     }
 }
+impl<S> Framed<S> {
+    /// Use a request deadline for the first response byte, then an idle timer.
+    pub fn set_read_idle_timeout(&mut self, first_byte: Instant, interval: Duration) {
+        self.receive.idle = Some(IdleTimeout::new(first_byte, interval));
+    }
+
+    pub fn read_deadline(&self) -> Instant {
+        self.receive
+            .idle
+            .as_ref()
+            .expect("read idle timer")
+            .deadline
+    }
+}
+
+macro_rules! write_idle_methods {
+    ($name:ident) => {
+        impl<S> $name<S> {
+            pub fn set_write_idle_timeout(&mut self, interval: Duration) {
+                self.write_idle = Some(IdleTimeout::new(Instant::now() + interval, interval));
+            }
+
+            pub fn write_deadline(&self) -> Instant {
+                self.write_idle.as_ref().expect("write idle timer").deadline
+            }
+        }
+    };
+}
+write_idle_methods!(Framed);
+write_idle_methods!(FramedWrite);
+
 impl<W: AsyncWrite + Unpin> FramedWrite<W> {
     pub fn new(inner: W) -> Self {
         Self {
             protocol_minor: 0,
             inner,
             send: SendState::default(),
+            write_idle: None,
             owned_writer: write_borrowed,
         }
     }
@@ -558,6 +650,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Framed<S> {
                 protocol_minor: self.protocol_minor,
                 inner: writer,
                 send: self.send,
+                write_idle: self.write_idle,
                 owned_writer: write_half_owned,
             },
         )
@@ -639,7 +732,8 @@ macro_rules! frame_write_impl {
                 cx: &mut Context<'_>,
             ) -> Poll<Result<(), FrameError>> {
                 let this = self.get_mut();
-                this.send.poll(&mut this.inner, this.owned_writer, cx)
+                this.send
+                    .poll(&mut this.inner, this.owned_writer, cx, &mut this.write_idle)
             }
             fn frame_pending(&self) -> bool {
                 self.send.pending()
@@ -662,8 +756,13 @@ macro_rules! frame_write_impl {
             }
             fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
                 let this = self.get_mut();
-                ready!(this.send.poll(&mut this.inner, this.owned_writer, cx))
-                    .map_err(std::io::Error::other)?;
+                ready!(this.send.poll(
+                    &mut this.inner,
+                    this.owned_writer,
+                    cx,
+                    &mut this.write_idle
+                ))
+                .map_err(std::io::Error::other)?;
                 Pin::new(&mut this.inner).poll_flush(cx)
             }
             fn poll_shutdown(
@@ -671,9 +770,18 @@ macro_rules! frame_write_impl {
                 cx: &mut Context<'_>,
             ) -> Poll<std::io::Result<()>> {
                 let this = self.get_mut();
-                ready!(this.send.poll(&mut this.inner, this.owned_writer, cx))
-                    .map_err(std::io::Error::other)?;
-                Pin::new(&mut this.inner).poll_shutdown(cx)
+                ready!(this.send.poll(
+                    &mut this.inner,
+                    this.owned_writer,
+                    cx,
+                    &mut this.write_idle
+                ))
+                .map_err(std::io::Error::other)?;
+                let result = Pin::new(&mut this.inner).poll_shutdown(cx);
+                match &mut this.write_idle {
+                    Some(idle) => idle.observe(cx, false, result),
+                    None => result,
+                }
             }
         }
     };

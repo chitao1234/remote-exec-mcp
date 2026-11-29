@@ -49,7 +49,7 @@ struct ExportRoot {
 struct PreparedExport {
     PreparedExport()
         : source_endpoint_id(), roots(), prepared(), symlink_mode(TransferSymlinkMode::Preserve),
-          exclude(), authorizer(), limits(), stop() {}
+          exclude(), authorizer(), limits(), stop(), filename_encoding("UTF-8") {}
 
     std::string source_endpoint_id;
     std::vector<remote_exec::wire::Root> roots;
@@ -59,12 +59,14 @@ struct PreparedExport {
     TransferPathAuthorizer authorizer;
     TransferLimitConfig limits;
     std::shared_ptr<StopSignal> stop;
+    std::string filename_encoding;
 };
 
 struct PreparedImport {
     PreparedImport()
         : accept(), roots(), root_paths(), overwrite(TransferOverwrite::Merge),
-          create_parent(false), destination_existed(false), limits(), authorizer(), stop() {}
+          create_parent(false), destination_existed(false), limits(), authorizer(), stop(),
+          filename_encoding("UTF-8") {}
 
     remote_exec::wire::TransferAccept accept;
     std::vector<remote_exec::wire::Root> roots;
@@ -75,6 +77,7 @@ struct PreparedImport {
     TransferLimitConfig limits;
     TransferPathAuthorizer authorizer;
     std::shared_ptr<StopSignal> stop;
+    std::string filename_encoding;
 };
 
 PreparedExport prepare_export(

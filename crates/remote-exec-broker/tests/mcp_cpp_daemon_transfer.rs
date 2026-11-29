@@ -128,6 +128,165 @@ fn assert_tool_ok(result: &ToolResponse, tool: &str) {
     assert!(!result.is_error, "{tool} failed: {}", result.text_output());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a built C++ daemon with system GBK iconv support"]
+async fn cpp_posix_filename_encoding_crosses_mcp_and_rust_transfer_boundaries() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let fixture =
+        CppDaemonBrokerFixture::spawn_mux_with_daemon_config("posix_filename_encoding = GBK\n")
+            .await;
+    let native_root = fixture
+        .daemon_workdir()
+        .join(OsStr::from_bytes(b"\xD6\xD0\xCE\xC4"));
+    let wire_root = fixture.daemon_workdir().join("中文");
+    std::fs::create_dir(&native_root).unwrap();
+    // C2 A3 is valid in both encodings: GBK gives 拢, UTF-8 gives £.
+    // The daemon must consistently use its selected codeset for this name.
+    let native_name = OsStr::from_bytes(b"\xC2\xA3.txt");
+    std::fs::write(native_root.join(native_name), b"native bytes\n").unwrap();
+    std::os::unix::fs::symlink(native_name, native_root.join("link")).unwrap();
+
+    let patched = fixture
+        .client
+        .call_tool(
+            "apply_patch",
+            &serde_json::json!({
+                "target": CPP_TARGET,
+                "workdir": wire_root,
+                "input": "*** Begin Patch\n*** Add File: 新.txt\n+patched\n*** End Patch\n",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&patched, "patch native filename");
+    assert!(patched.text_output().contains("新.txt"));
+    assert_eq!(
+        std::fs::read(native_root.join(OsStr::from_bytes(b"\xD0\xC2.txt"))).unwrap(),
+        b"patched\n"
+    );
+
+    let executed = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": CPP_TARGET, "workdir": wire_root,
+                "cmd": "printf cwd-ok > exec-marker; printf cwd-ok",
+                "login": false, "yield_time_ms": 5000,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&executed, "exec native workdir");
+    assert!(executed.text_output().contains("cwd-ok"));
+    assert_eq!(
+        std::fs::read(native_root.join("exec-marker")).unwrap(),
+        b"cwd-ok"
+    );
+
+    let rejected = fixture
+        .client
+        .call_tool(
+            "exec_command",
+            &serde_json::json!({
+                "target": CPP_TARGET, "workdir": fixture.daemon_workdir().join("😀"),
+                "cmd": "printf must-not-run", "login": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(rejected.is_error);
+    assert_eq!(rejected.structured_content["error"]["code"], "bad_request");
+    assert_eq!(
+        rejected.structured_content["error"]["details"]["reason"],
+        "filename_encoding"
+    );
+
+    let downloaded = fixture.local_workdir().join("中文");
+    let result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &support::transfer::exact_transfer(
+                CPP_TARGET,
+                &wire_root,
+                "local",
+                &downloaded,
+                "fail",
+                false,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "GBK C++ to UTF-8 Rust");
+    assert_eq!(
+        std::fs::read(downloaded.join("拢.txt")).unwrap(),
+        b"native bytes\n"
+    );
+    assert!(!downloaded.join("£.txt").exists());
+    assert_eq!(
+        std::fs::read_link(downloaded.join("link")).unwrap(),
+        std::path::Path::new("拢.txt")
+    );
+
+    let received = fixture.daemon_workdir().join("received");
+    let uploaded = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &serde_json::json!({
+                "source": {"target": "local", "path": downloaded},
+                "destination": {"target": CPP_TARGET, "path": received},
+                "destination_mode": "into_directory", "create_parent": true,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&uploaded, "UTF-8 Rust to GBK C++");
+    let received_root = received.join(OsStr::from_bytes(b"\xD6\xD0\xCE\xC4"));
+    assert_eq!(
+        std::fs::read(received_root.join(native_name)).unwrap(),
+        b"native bytes\n"
+    );
+    assert_eq!(
+        std::fs::read_link(received_root.join("link"))
+            .unwrap()
+            .as_os_str(),
+        native_name
+    );
+    assert_eq!(
+        uploaded.structured_content["committed_paths"][0],
+        received.join("中文").to_str().unwrap()
+    );
+
+    let copied = fixture.daemon_workdir().join("中文-copy");
+    let result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &support::transfer::exact_transfer(
+                CPP_TARGET, &wire_root, CPP_TARGET, &copied, "fail", false,
+            ),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(&result, "GBK same endpoint copy");
+    assert_eq!(
+        std::fs::read(
+            fixture
+                .daemon_workdir()
+                .join(OsStr::from_bytes(b"\xD6\xD0\xCE\xC4-copy"))
+                .join(native_name),
+        )
+        .unwrap(),
+        b"native bytes\n"
+    );
+    fixture.shutdown().await;
+}
+
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn concurrent_large_transfers_share_the_cpp_link_with_a_control_request() {
@@ -613,6 +772,87 @@ async fn transfer_files_preserves_readonly_directory_modes_in_both_cpp_direction
         support::transfer::restore_writable_directory(tree);
         support::transfer::restore_writable_directory(&tree.join("nested"));
     }
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn transfer_files_cpp_default_destination_symlink_mode_follows_file_and_directory_targets() {
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
+    let local = fixture.local_workdir();
+    let remote = fixture.daemon_workdir();
+
+    let file_source = local.join("file-source.txt");
+    let file_target = remote.join("file-target.txt");
+    let file_link = remote.join("file-link");
+    std::fs::write(&file_source, "file-through-link").unwrap();
+    std::fs::write(&file_target, "old").unwrap();
+    std::os::unix::fs::symlink(&file_target, &file_link).unwrap();
+    let file_result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &serde_json::json!({
+                "source": {"target": "local", "path": file_source.display().to_string()},
+                "destination": {"target": CPP_TARGET, "path": file_link.display().to_string()},
+                "create_parent": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(
+        &file_result,
+        "transfer file through C++ destination symlink",
+    );
+    assert_eq!(
+        file_result.structured_content["destination_symlink_mode"],
+        "follow"
+    );
+    assert_eq!(std::fs::read(&file_target).unwrap(), b"file-through-link");
+    assert!(
+        std::fs::symlink_metadata(&file_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let directory_source = local.join("directory-source");
+    let directory_target = remote.join("directory-target");
+    let directory_link = remote.join("directory-link");
+    std::fs::create_dir_all(&directory_source).unwrap();
+    std::fs::write(directory_source.join("child.txt"), "directory-through-link").unwrap();
+    std::fs::create_dir_all(&directory_target).unwrap();
+    std::os::unix::fs::symlink(&directory_target, &directory_link).unwrap();
+    let directory_result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &serde_json::json!({
+                "source": {"target": "local", "path": directory_source.display().to_string()},
+                "destination": {"target": CPP_TARGET, "path": directory_link.display().to_string()},
+                "create_parent": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(
+        &directory_result,
+        "transfer directory through C++ destination symlink",
+    );
+    assert_eq!(
+        directory_result.structured_content["resolved_destination_mode"],
+        "into_directory"
+    );
+    assert_eq!(
+        std::fs::read(directory_target.join("directory-source/child.txt")).unwrap(),
+        b"directory-through-link"
+    );
+    assert!(
+        std::fs::symlink_metadata(&directory_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
     fixture.shutdown().await;
 }
 

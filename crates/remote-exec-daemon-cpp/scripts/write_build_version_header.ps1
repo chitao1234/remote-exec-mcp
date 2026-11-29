@@ -12,14 +12,14 @@ if ($git) {
             $revision = ([string]$revisionOutput).Trim()
         }
     } catch {
-        # Source archives and build machines without Git use the date alone.
+        # Source archives and build machines without Git omit the revision.
         $revision = ''
     }
 }
 $buildDate = (Get-Date).ToUniversalTime().ToString('yyyyMMdd', [System.Globalization.CultureInfo]::InvariantCulture)
-$metadata = "+$buildDate"
+$metadata = "+cpp.$buildDate"
 if ($revision -match '^[0-9a-fA-F]+$') {
-    $metadata = "+g$revision.$buildDate"
+    $metadata = "+cpp.g$revision.$buildDate"
 }
 
 $header = [System.IO.Path]::GetFullPath($OutputHeader)

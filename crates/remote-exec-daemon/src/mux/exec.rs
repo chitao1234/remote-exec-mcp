@@ -248,11 +248,15 @@ pub(crate) async fn serve_release(
         }
     };
     if let Some(receipt) = receipt {
-        tokio::select! {
+        let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => return,
             _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => return,
-            _ = receipt.wait() => {},
+            result = receipt.wait() => result,
+        };
+        if let Err(error) = result {
+            let _ = reply::send_error(&mut guard, &mut stream, &error).await;
+            return;
         }
     }
     if write_message::<msg::ExecReleased>(&mut stream, &ExecReleased {})

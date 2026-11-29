@@ -248,14 +248,14 @@ pub(super) async fn serve(
                 .exec_release_calls
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if state
-                .exec_release_unknown
+                .exec_release_unavailable_once
                 .swap(false, std::sync::atomic::Ordering::AcqRel)
             {
                 remote_exec_mux::write_error(
                     stream,
                     &DomainError::new(
-                        RpcErrorCode::UnknownSession,
-                        "ownership index no longer has the source",
+                        RpcErrorCode::DaemonUnavailable,
+                        "source cleanup is temporarily unavailable",
                     ),
                 )
                 .await?;

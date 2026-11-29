@@ -581,19 +581,6 @@ struct FileReadRequest {
     std::uint64_t max_bytes{};
 };
 
-struct FileReadResponse {
-    std::string output{};
-    std::uint64_t lines_returned{};
-    Optional<std::uint64_t> total_lines{};
-    bool eof{};
-};
-
-struct FileWriteRequest {
-    std::string path{};
-    std::string content{};
-    std::uint64_t max_bytes{};
-};
-
 struct FileWriteResponse {
     bool created{};
     std::uint64_t line_count{};
@@ -712,12 +699,6 @@ struct ImageReadRequest {
     Optional<std::string> detail{};
 };
 
-struct ImageReadResponse {
-    std::string mime_type{};
-    std::vector<std::uint8_t> bytes{};
-    Optional<std::string> detail{};
-};
-
 // How the destination interprets its path.
 enum class TransferMode {
     // Destination is the target path.
@@ -760,6 +741,14 @@ struct Root {
     Optional<std::string> source_path{};
 };
 
+// How a destination root symlink is handled during import.
+enum class TransferDestinationSymlinkMode {
+    // Follow the root symlink and operate on its target.
+    Follow,
+    // Replace the root symlink itself.
+    Replace,
+};
+
 // Open an import on the destination daemon.
 struct ImportOpen {
     // Opaque transfer identifier.
@@ -778,6 +767,8 @@ struct ImportOpen {
     std::string source_endpoint_id{};
     // Compression the source will apply.
     TransferCompression compression{};
+    // How a destination root symlink is handled. Missing on protocol minor 0.
+    Optional<TransferDestinationSymlinkMode> destination_symlink_mode{};
 };
 
 // A per-process daemon instance identifier.

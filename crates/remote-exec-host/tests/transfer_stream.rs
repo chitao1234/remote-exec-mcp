@@ -1,6 +1,8 @@
 use remote_exec_host::transfer::stream::{TransferContext, prepare_import};
 use remote_exec_proto::generated::contract::ErrorKind;
-use remote_exec_proto::transfer::{TransferCompression, TransferLimits, TransferOverwrite};
+use remote_exec_proto::transfer::{
+    TransferCompression, TransferDestinationSymlinkMode, TransferLimits, TransferOverwrite,
+};
 use remote_exec_proto::wire_contract::{
     DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferComplete,
     TransferMode, TransferOutcome,
@@ -48,6 +50,7 @@ fn request(destination: &std::path::Path, roots: usize) -> ImportOpen {
             .collect(),
         source_endpoint_id: "another-host/instance".into(),
         compression: TransferCompression::None,
+        destination_symlink_mode: None,
     }
 }
 
@@ -150,6 +153,118 @@ async fn invalid_import_plans_leave_the_destination_untouched() {
         assert!(!parent.exists(), "{case}");
         assert_eq!(std::fs::read(&existing).unwrap(), b"keep", "{case}");
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn destination_root_symlink_follow_copies_files_and_directories_through_the_link() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    let destination = temp.path().join("destination");
+    std::fs::create_dir(&target).unwrap();
+    symlink(&target, &destination).unwrap();
+
+    let mut file_request = request(&destination, 1);
+    file_request.mode = TransferMode::Auto;
+    file_request.destination_symlink_mode = Some(TransferDestinationSymlinkMode::Follow);
+    let (accept, file_writer) = prepare_import(&context(), file_request).await.unwrap();
+    assert_eq!(accept.destination_mode, TransferMode::IntoDirectory);
+    file_writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    file_writer.begin_entry(file(3)).await.unwrap();
+    file_writer.write_data(b"one".to_vec()).await.unwrap();
+    file_writer.end_entry().await.unwrap();
+    file_writer.finish().await.unwrap();
+    assert_eq!(std::fs::read(target.join("root-0")).unwrap(), b"one");
+    assert!(
+        std::fs::symlink_metadata(&destination)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let mut directory_request = request(&destination, 1);
+    directory_request.mode = TransferMode::Auto;
+    directory_request.overwrite = TransferOverwrite::Replace;
+    directory_request.roots[0].kind = RootKind::Directory;
+    directory_request.destination_symlink_mode = Some(TransferDestinationSymlinkMode::Follow);
+    let (accept, directory_writer) = prepare_import(&context(), directory_request).await.unwrap();
+    assert_eq!(accept.destination_mode, TransferMode::IntoDirectory);
+    directory_writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    directory_writer
+        .begin_entry(EntryStart {
+            root_index: 0,
+            rel_path: String::new(),
+            kind: EntryKind::Directory,
+            size: 0,
+            mode: None,
+            symlink_target: None,
+        })
+        .await
+        .unwrap();
+    directory_writer.end_entry().await.unwrap();
+    directory_writer
+        .begin_entry(EntryStart {
+            root_index: 0,
+            rel_path: "child".into(),
+            kind: EntryKind::File,
+            size: 3,
+            mode: None,
+            symlink_target: None,
+        })
+        .await
+        .unwrap();
+    directory_writer.write_data(b"two".to_vec()).await.unwrap();
+    directory_writer.end_entry().await.unwrap();
+    directory_writer.finish().await.unwrap();
+    assert_eq!(std::fs::read(target.join("root-0/child")).unwrap(), b"two");
+    assert!(
+        std::fs::symlink_metadata(&destination)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn destination_file_symlink_follow_writes_the_target_and_keeps_the_link() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let target = temp.path().join("target");
+    let destination = temp.path().join("destination");
+    std::fs::write(&target, b"old").unwrap();
+    symlink(&target, &destination).unwrap();
+
+    let mut open = request(&destination, 1);
+    open.mode = TransferMode::Auto;
+    open.destination_symlink_mode = Some(TransferDestinationSymlinkMode::Follow);
+    let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+    assert_eq!(accept.destination_mode, TransferMode::Exact);
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(3)).await.unwrap();
+    writer.write_data(b"new".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    writer.finish().await.unwrap();
+
+    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    assert!(
+        std::fs::symlink_metadata(&destination)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
 }
 
 #[cfg(unix)]

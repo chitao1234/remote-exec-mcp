@@ -17,7 +17,6 @@
 #include "core/blocking_pool.h"
 #include "core/exception_message.h"
 #include "core/logging.h"
-#include "core/reconnect_diagnostics.h"
 #include "core/text_utils.h"
 #include "exec/exec_types.h"
 #include "exec/process_session.h"
@@ -29,8 +28,6 @@
 
 namespace {
 
-const unsigned long RETIREMENT_MIN_RETRY_MS = 250UL;
-const unsigned long RETIREMENT_MAX_RETRY_MS = 5000UL;
 const std::size_t CONTROL_QUEUE_LIMIT = 32U;
 const unsigned long INTERRUPT_GRACE_MS = 250UL;
 
@@ -88,7 +85,7 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
             std::rethrow_exception(error);
         }
     } catch (const SessionLimitError& ex) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_service",
             std::string(route) + " rejected: " + exception_message(std::current_exception())
@@ -101,8 +98,15 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
         outcome.error.quota.value.scope = "daemon";
         outcome.error.quota.value.resource = "sessions";
         return outcome;
+    } catch (const path_encoding::Error& ex) {
+        auto outcome = catalog_error("bad_request", ex.what());
+        outcome.error.details.set(
+            "reason",
+            remote_exec::id_tlv::ExtensionValue::string("filename_encoding")
+        );
+        return outcome;
     } catch (const SandboxError& ex) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_service",
             std::string(route) + " denied: " + exception_message(std::current_exception())
@@ -127,7 +131,7 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
         return outcome;
     } catch (...) {
         const auto message = exception_message(std::current_exception());
-        log_message(LOG_ERROR, "exec_service", std::string(route) + " failed: " + message);
+        REMOTE_EXEC_CPP_LOG(LOG_ERROR, "exec_service", std::string(route) + " failed: " + message);
         return catalog_error("internal_error", message);
     }
     return catalog_error("internal_error", "exec request failed");
@@ -159,14 +163,17 @@ struct ExecFinalizeWork {
 struct ExecRetirementWork {
     enum class Policy { Committed, Abandon };
     Policy policy = Policy::Committed;
-    enum class Phase { Waiting, Deleting, Retry };
+    enum class Phase { Waiting, Deleting };
     Phase phase = Phase::Waiting;
-    EventLoop::Timer retry;
-    unsigned long retry_delay_ms = RETIREMENT_MIN_RETRY_MS;
-    ReconnectDiagnostics diagnostics;
-    std::string failure;
-    std::vector<std::function<void(bool)>> done;
+    std::vector<ExecCallback> done;
+    std::vector<std::weak_ptr<ExecCallback>> waiters;
 };
+
+struct ExecExitNotification {
+    std::mutex mutex;
+    std::function<void(const ProcessExitResult&)> post;
+};
+
 void ExecService::record_capture_failure(
     const std::shared_ptr<ExecSession>& session,
     const char* operation,
@@ -175,7 +182,7 @@ void ExecService::record_capture_failure(
     int native_code
 ) {
     if (session->capture_failure) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_service",
             "session=" + session->id + " secondary " + operation + ": " + message
@@ -188,7 +195,7 @@ void ExecService::record_capture_failure(
     error.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
     attach_errno(error, native_code);
     session->capture_failure = std::make_shared<const remote_exec::wire::Error>(std::move(error));
-    log_message(
+    REMOTE_EXEC_CPP_LOG(
         LOG_ERROR,
         "exec_service",
         "session=" + session->id + " " + operation + ": " + message
@@ -208,7 +215,7 @@ struct ExecLaunch {
             try {
                 session->process->terminate();
             } catch (...) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_cleanup",
                     "uninstalled process: " + exception_message(std::current_exception())
@@ -220,7 +227,7 @@ struct ExecLaunch {
             session->output->stop_io();
             std::string failure;
             if (!session->output->discard_files(&failure))
-                log_message(LOG_WARN, "exec_cleanup", failure);
+                REMOTE_EXEC_CPP_LOG(LOG_WARN, "exec_cleanup", failure);
         }
     }
 };
@@ -971,7 +978,7 @@ void ExecService::abandon_async(const std::string& id, const std::function<void(
         }
         if (!session->retirement)
             session->retirement = std::make_shared<ExecRetirementWork>();
-        session->retirement->done.push_back([done](bool) { done(); });
+        session->retirement->done.push_back([done](const ExecRpcOutcome&) { done(); });
         stop_session(session, true);
     });
 }
@@ -1051,12 +1058,20 @@ void ExecService::cleanup_process(const std::shared_ptr<ExecSession>& session) {
             if (work->worker.joinable())
                 work->worker.join();
             work->phase = ExecCleanupWork::Phase::Complete;
-            if (work->failure)
-                log_message(
+            if (work->failure) {
+                const auto reason = exception_message(work->failure);
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_cleanup",
-                    "session=" + session->id + ": " + exception_message(work->failure)
+                    "session=" + session->id + " process may still be running: " + reason
                 );
+                if (!session->process_exit) {
+                    join_exit_waiter(session);
+                    ProcessExitResult unknown;
+                    unknown.failure = reason;
+                    process_exited(session, unknown);
+                }
+            }
             drain_session(session);
             maybe_complete(session);
         });
@@ -1123,11 +1138,20 @@ void ExecService::drain_session(const std::shared_ptr<ExecSession>& session) {
 }
 void ExecService::start_exit_waiter(const std::shared_ptr<ExecSession>& session) {
     const std::weak_ptr<ExecSession> weak = session;
-    const auto observed = [this, weak](const ProcessExitResult& result) {
+    session->exit_notification = std::make_shared<ExecExitNotification>();
+    session->exit_notification->post = [this, weak](const ProcessExitResult& result) {
         session_loop_->post([this, weak, result]() {
             if (const auto held = weak.lock())
                 process_exited(held, result);
         });
+    };
+    const std::weak_ptr<ExecExitNotification> notification = session->exit_notification;
+    const auto observed = [notification](const ProcessExitResult& result) {
+        if (const auto held = notification.lock()) {
+            std::lock_guard<std::mutex> lock(held->mutex);
+            if (held->post)
+                held->post(result);
+        }
     };
     if (session->process->observe_exit(observed))
         return;
@@ -1141,6 +1165,18 @@ void ExecService::start_exit_waiter(const std::shared_ptr<ExecSession>& session)
         observed(result);
     });
 }
+void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
+    if (const auto notification = std::move(session->exit_notification)) {
+        std::lock_guard<std::mutex> lock(notification->mutex);
+        notification->post = {};
+    }
+    // The POSIX reaper remains responsible for waitpid after the session ends.
+    if (session->exit_waiter.joinable()) {
+        session->process->cancel_exit_wait();
+        session->exit_waiter.join();
+    }
+}
+
 void ExecService::process_exited(
     const std::shared_ptr<ExecSession>& session,
     const ProcessExitResult& result
@@ -1286,25 +1322,32 @@ void ExecService::release_async(
     const ExecOwner& owner,
     const remote_exec::wire::ExecReleaseMode& mode,
     const ExecCallback& done,
-    const std::shared_ptr<MuxConnectionLease>& lease
+    const std::shared_ptr<MuxConnectionLease>& lease,
+    const std::weak_ptr<ExecCallback>& waiter
 ) {
-    session_loop_->post([this, id, owner, mode, done, lease]() {
+    session_loop_->post([this, id, owner, mode, done, lease, waiter]() {
         ExecRpcOutcome result;
+        const auto reply = [&done, &waiter](const ExecRpcOutcome& outcome) {
+            if (done)
+                done(outcome);
+            else if (const auto current = waiter.lock())
+                (*current)(outcome);
+        };
         const auto session = authorized_session(id, owner, &result.error, lease);
-        // This is the actual source registry, within this verified daemon instance.
         if (!session) {
             if (result.error.code == "unknown_session")
-                done(ExecRpcOutcome());
+                reply(ExecRpcOutcome());
             else {
                 result.has_error = true;
-                done(result);
+                reply(result);
             }
             return;
         }
         if (const auto final_offset = mode.as_committed()) {
             const auto terminal = session->output->terminal();
-            if (!terminal || terminal->final_offset != *final_offset) {
-                done(
+            if (!terminal || terminal->final_offset != *final_offset
+                || !terminal->outcome.as_exited()) {
+                reply(
                     catalog_error("bad_request", "release does not match committed source terminal")
                 );
                 return;
@@ -1312,7 +1355,21 @@ void ExecService::release_async(
         }
         if (!session->retirement)
             session->retirement = std::make_shared<ExecRetirementWork>();
-        session->retirement->done.push_back([done](bool) { done(ExecRpcOutcome()); });
+        if (done)
+            session->retirement->done.push_back(done);
+        else {
+            auto& waiters = session->retirement->waiters;
+            waiters.erase(
+                std::remove_if(
+                    waiters.begin(),
+                    waiters.end(),
+                    [](const std::weak_ptr<ExecCallback>& entry) { return entry.expired(); }
+                ),
+                waiters.end()
+            );
+            if (!waiter.expired())
+                waiters.push_back(waiter);
+        }
         if (const auto cause = mode.as_abandon())
             stop_session(session, true, *cause);
         else
@@ -1334,50 +1391,49 @@ void ExecService::retire_session(const std::string& id) {
     join_exit_waiter(session);
     stop_output_reader(session);
     join_output_reader(session);
+    session->process->close_io();
     finish_retirement(session);
 }
 void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session) {
     const auto work = session->retirement;
-    work->phase = ExecRetirementWork::Phase::Deleting;
     session->output->enqueue_io(
-        [session, work]() {
-            if (!session->output->discard_files(&work->failure))
-                throw std::runtime_error(work->failure);
+        [session]() {
+            std::string failure;
+            if (!session->output->discard_files(&failure))
+                throw std::runtime_error(failure);
         },
         [this, session, work](std::exception_ptr failure) {
+            ExecRpcOutcome result;
             if (failure) {
                 const auto reason = exception_message(failure);
-                const auto level =
-                    work->diagnostics.failed(platform::monotonic_ms(), reason, false);
-                log_message(level, "exec_cleanup", "session=" + session->id + ": " + reason);
-                work->phase = ExecRetirementWork::Phase::Retry;
-                work->retry = session_loop_->add_timer(
-                    platform::monotonic_ms() + work->retry_delay_ms,
-                    [this, session, work](EventLoop::TimerKey fired) {
-                        if (work->retry.consume(fired))
-                            finish_retirement(session);
-                    }
-                );
-                work->retry_delay_ms =
-                    std::min(work->retry_delay_ms * 2UL, RETIREMENT_MAX_RETRY_MS);
-                return;
-            }
-            const auto recovery = work->diagnostics.activated(platform::monotonic_ms());
-            if (recovery.recovered)
-                log_message(
-                    LOG_INFO,
+                REMOTE_EXEC_CPP_LOG(
+                    LOG_WARN,
                     "exec_cleanup",
-                    "session=" + session->id
-                        + " cleanup recovered; suppressed=" + std::to_string(recovery.suppressed)
+                    "session=" + session->id + ": " + reason
                 );
+                result = catalog_error("internal_error", reason);
+            } else if (session->cleanup && session->cleanup->failure) {
+                result = catalog_error(
+                    "internal_error",
+                    "exec process may still be running: "
+                        + exception_message(session->cleanup->failure)
+                );
+            }
+            if (result.has_error) {
+                result.error.operation.has = true;
+                result.error.operation.value = "exec_cleanup";
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 sessions_.erase(session->id);
             }
-            const auto callbacks = work->done;
+            for (const auto& done : work->done)
+                done(result);
+            for (const auto& waiter : work->waiters)
+                if (const auto done = waiter.lock())
+                    (*done)(result);
             work->done.clear();
-            for (const auto& done : callbacks)
-                done(true);
+            work->waiters.clear();
             admit_starts();
             check_owner_evictions();
         }
@@ -1440,16 +1496,16 @@ void ExecService::cancel_all() {
             session->close->interrupt_grace.cancel();
         for (const auto& control : session->controls)
             control->timer.cancel();
-        if (session->retirement && session->retirement->retry)
-            session_loop_->cancel_timer(session->retirement->retry);
         stop_output_reader(session);
         session->process->cancel_output();
         session->output->stop_io();
-        if (!session->output->terminal()) {
+        if (session->cleanup && session->cleanup->worker.joinable())
+            session->cleanup->worker.join();
+        if (!session->cleanup && !session->output->terminal()) {
             try {
                 session->process->terminate();
             } catch (...) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_cleanup",
                     "session=" + session->id + ": " + exception_message(std::current_exception())
@@ -1458,8 +1514,6 @@ void ExecService::cancel_all() {
         }
         join_exit_waiter(session);
         join_output_reader(session);
-        if (session->cleanup && session->cleanup->worker.joinable())
-            session->cleanup->worker.join();
         if (session->output_finish && session->output_finish->worker.joinable())
             session->output_finish->worker.join();
         session->process->close_io();

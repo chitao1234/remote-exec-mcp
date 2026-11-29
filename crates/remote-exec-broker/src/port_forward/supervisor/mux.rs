@@ -253,7 +253,7 @@ pub(super) async fn open_mux_forward(
         drop(inbound);
         drop(inbound_tx);
         // Release actual local relay resources before giving up the live slot.
-        // Target owners retain remote cleanup beyond this forward's deadline.
+        // Target owners use the same deadline for remote cleanup.
         let cleanup_error = cleanup_forward(
             &forward_id,
             &listen_side,
@@ -527,7 +527,7 @@ async fn cleanup_side(
     for original in &originals {
         original.detach_forward(id.as_str()).await;
     }
-    let work = side.cleanup_work(id.clone(), record);
+    let work = side.cleanup_work(id.clone(), record, deadline);
     let daemon_id = work.daemon_id.clone();
     let instance_id = work.daemon_instance_id.clone();
     let mut completion = side.cleanup_handle().submit(work);

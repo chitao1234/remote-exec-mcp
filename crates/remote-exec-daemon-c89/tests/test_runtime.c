@@ -483,7 +483,7 @@ static void test_transfer_stream_isolation(void)
         memset(&open, 0, sizeof(open));
         open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
         /* No paths queues an Error frame, still pending when RST arrives. */
-        CHECK(rex_transfer_export_open(&stream->transfer, &io, id,
+        CHECK(rex_transfer_export_open(&stream->transfer, &io, id, 0U,
             "daemon", "instance", &open, &limits, NULL) == REX_OK);
         stream->role = REVERSE_STREAM_TRANSFER;
         fixture.link.transfers[0].transfer = stream->transfer;
@@ -1590,7 +1590,7 @@ static void test_transfer_owner_cleanup(void)
     limits.max_entries = 64U;
     memset(&open, 0, sizeof(open));
     open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
-    CHECK(rex_transfer_export_open(&transfer, &io, id, "daemon", "instance",
+    CHECK(rex_transfer_export_open(&transfer, &io, id, 0U, "daemon", "instance",
         &open, &limits, NULL) == REX_OK);
     stream->role = REVERSE_STREAM_TRANSFER;
     stream->transfer = transfer;
@@ -1615,6 +1615,73 @@ static void test_transfer_owner_cleanup(void)
     CHECK(rex_yamux_output_bytes(other.mux) == 0U);
     disconnect_link(&fixture.daemon, &other);
     fixture_close(&fixture);
+}
+
+static void test_protocol_minor_negotiation(void)
+{
+    static const struct {
+        rex_u16 min;
+        rex_u16 max;
+        int selected;
+    } cases[] = {
+        {0U, 0U, 0}, {0U, 1U, 1}, {1U, 1U, 1}, {0U, 9U, 1},
+        {2U, 9U, -1}, {1U, 0U, -1}, {2U, 1U, -1}
+    };
+    unsigned index;
+
+    for (index = 0U; index < REX_ARRAY_SIZE(cases); ++index) {
+        runtime_fixture fixture;
+        rex_wire_Hello hello;
+        rex_wire_Welcome welcome;
+        rex_yamux_frame frame;
+        rex_buf body;
+        rex_buf preface;
+        rex_arena arena;
+        rex_result result;
+        rex_message_kind kind;
+        rex_view payload;
+        rex_size consumed;
+        rex_u8 major[2];
+
+        fixture_open(&fixture);
+        CHECK(rex_yamux_open_stream(fixture.link.mux,
+            &fixture.link.control_id, NULL) == REX_OK);
+        rex_yamux_discard_output(fixture.link.mux);
+        memset(&hello, 0, sizeof(hello));
+        hello.min_minor = cases[index].min;
+        hello.max_minor = cases[index].max;
+        hello.broker_id = str_of("broker");
+        rex_buf_init(&body);
+        rex_buf_init(&preface);
+        rex_arena_init(&arena);
+        CHECK(rex_wire_Hello_write(&body, &hello, 0U, NULL) == REX_OK);
+        CHECK(rex_buf_append(&preface, REX_PROTOCOL_MAGIC, 8U, NULL) == REX_OK);
+        major[0] = (rex_u8)REX_PROTOCOL_MAJOR;
+        major[1] = 0U;
+        CHECK(rex_buf_append(&preface, major, sizeof(major), NULL) == REX_OK);
+        CHECK(rex_buf_append(&preface, body.data, body.len, NULL) == REX_OK);
+        result = handle_hello(&fixture.daemon, &fixture.link,
+            view_of(preface.data, preface.len), NULL);
+        if (cases[index].selected < 0) {
+            CHECK(result == REX_ERR_INVALID);
+            CHECK(rex_yamux_output_bytes(fixture.link.mux) == 0U);
+        } else {
+            CHECK(result == REX_OK);
+            CHECK(fixture.link.protocol_minor == (rex_u16)cases[index].selected);
+            CHECK(rex_yamux_next_frame(fixture.link.mux, &frame));
+            CHECK(rex_envelope_decode(view_of(frame.body, frame.body_len),
+                &kind, &payload, &consumed, NULL) == REX_ENVELOPE_OK);
+            CHECK(kind == REX_MSG_WELCOME && payload.len >= 10U);
+            CHECK(rex_wire_Welcome_decode(view_of(payload.data + 10U, payload.len - 10U),
+                &welcome, &arena, fixture.link.protocol_minor, NULL) == REX_OK);
+            CHECK(welcome.protocol_minor == fixture.link.protocol_minor);
+            rex_yamux_frame_release(&frame);
+        }
+        rex_arena_reset(&arena);
+        rex_buf_free(&preface);
+        rex_buf_free(&body);
+        fixture_close(&fixture);
+    }
 }
 
 int main(void)
@@ -1645,6 +1712,7 @@ int main(void)
     test_detached_source_maintenance();
     test_candidate_activated_then_disconnected();
     test_transfer_owner_cleanup();
+    test_protocol_minor_negotiation();
     puts("runtime tests passed");
     return 0;
 }

@@ -178,8 +178,3 @@ void ExecService::write_native_input(
         });
     }
 }
-
-void ExecService::join_exit_waiter(const std::shared_ptr<ExecSession>& session) {
-    if (session->exit_waiter.joinable())
-        session->exit_waiter.join();
-}

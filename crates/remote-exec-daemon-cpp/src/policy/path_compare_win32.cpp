@@ -111,11 +111,15 @@ bool windows_path_component_equal(const std::string& left, const std::string& ri
         static std::atomic<bool> warned(false);
         if (warned.exchange(true))
             return ascii_case_equal(left, right);
-        LogMessageBuilder message("Windows path comparison fallback to ASCII case folding");
-        message.quoted_field("left", preview_text(left, LOG_PREVIEW_LIMIT))
-            .quoted_field("right", preview_text(right, LOG_PREVIEW_LIMIT))
-            .raw(std::string("error=") + exception_message(std::current_exception()));
-        log_message(LOG_WARN, "path_policy", message.str());
+        REMOTE_EXEC_CPP_LOG(
+            LOG_WARN,
+            "path_policy",
+            LogMessageBuilder("Windows path comparison fallback to ASCII case folding")
+                .quoted_field("left", preview_text(left, LOG_PREVIEW_LIMIT))
+                .quoted_field("right", preview_text(right, LOG_PREVIEW_LIMIT))
+                .raw(std::string("error=") + exception_message(std::current_exception()))
+                .str()
+        );
         return ascii_case_equal(left, right);
     }
 }

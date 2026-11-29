@@ -8,7 +8,8 @@
 
 std::string resolve_absolute_transfer_path(
     const std::string& path,
-    const std::string& windows_posix_root = std::string()
+    const std::string& windows_posix_root = std::string(),
+    const std::string& filename_encoding = "UTF-8"
 );
 std::string resolve_authorized_transfer_path(
     const PathResolutionContext& context,

@@ -16,7 +16,7 @@ void notify_available(const std::vector<std::function<void()>>& callbacks) {
         } catch (...) {
             // This is an infrastructure fallback, not completion of the
             // retained operation. Keep notifying independent owners.
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_ERROR,
                 "blocking_pool",
                 "availability notification failed: " + exception_message(std::current_exception())
@@ -146,7 +146,7 @@ void BlockingPool::worker_loop() {
         try {
             task();
         } catch (...) {
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_ERROR,
                 "blocking_pool",
                 "task escaped its completion boundary: "

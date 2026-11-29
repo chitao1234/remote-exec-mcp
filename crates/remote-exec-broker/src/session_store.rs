@@ -106,6 +106,7 @@ struct StoreFile {
     broker_id: String,
     sessions: BTreeMap<String, SessionRecord>,
     next_use_order: u64,
+    cleanup_deadlines: BTreeMap<String, tokio::time::Instant>,
 }
 #[derive(Clone)]
 pub struct SessionStore {
@@ -218,6 +219,7 @@ impl SessionStore {
                     broker_id: broker_id.into(),
                     sessions: BTreeMap::new(),
                     next_use_order: 0,
+                    cleanup_deadlines: BTreeMap::new(),
                 }
             }
             Err(error) => return Err(error.into()),
@@ -273,6 +275,14 @@ impl SessionStore {
             .sessions
             .get(id)
             .and_then(|record| record.intent)
+    }
+    pub(crate) fn cleanup_deadline(&self, id: &str) -> Option<tokio::time::Instant> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .cleanup_deadlines
+            .get(id)
+            .copied()
     }
     pub(crate) fn release_mode(&self, id: &str) -> Option<ExecReleaseMode> {
         self.inner
@@ -381,6 +391,72 @@ impl SessionStore {
         self.notify();
         Ok(result)
     }
+    /// Cleanup remains authoritative when its single checkpoint fails.
+    async fn update_cleanup<T>(&self, mutate: impl FnOnce(&mut StoreFile) -> (T, bool)) -> T {
+        let _writer = self.persistence.lock().await;
+        let (result, snapshot) = {
+            let mut authority = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let (result, changed) = mutate(&mut authority);
+            if !changed {
+                return result;
+            }
+            (result, authority.clone())
+        };
+        self.notify();
+        let path = self.path.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || persist_file(&path, &snapshot))
+            .await
+            .context("exec cleanup checkpoint worker failed")
+            .and_then(|result| result)
+        {
+            tracing::warn!(%error, "could not checkpoint exec cleanup");
+        }
+        result
+    }
+
+    pub(crate) async fn complete_cleanup(&self, id: &str, completion: BrokerCompletion) {
+        self.update_cleanup(|file| {
+            let Some(record) = file.sessions.get_mut(id) else {
+                return ((), false);
+            };
+            if record.completion.is_some() {
+                return ((), false);
+            }
+            record.completion = Some(completion);
+            ((), true)
+        })
+        .await;
+    }
+
+    pub(crate) async fn abandon_start(&self, id: &str) {
+        self.update_cleanup(|file| {
+            let Some(record) = file.sessions.get_mut(id) else {
+                return ((), false);
+            };
+            if record.intent == Some(ExecCloseCause::Abandoned) {
+                return ((), false);
+            }
+            record.intent = Some(ExecCloseCause::Abandoned);
+            file.cleanup_deadlines
+                .entry(id.to_owned())
+                .or_insert_with(crate::exec_transcripts::cleanup_deadline);
+            ((), true)
+        })
+        .await;
+    }
+
+    pub(crate) async fn remove_after_cleanup(&self, id: &str) {
+        self.update_cleanup(|file| {
+            file.cleanup_deadlines.remove(id);
+            if file.sessions.remove(id).is_none() {
+                return ((), false);
+            }
+            self.capacity_changed.notify_waiters();
+            ((), true)
+        })
+        .await;
+    }
+
     pub(crate) async fn insert_allocated(
         &self,
         record: SessionRecord,
@@ -457,6 +533,7 @@ impl SessionStore {
         })
         .await
     }
+    #[cfg(test)]
     pub(crate) async fn set_intent(&self, id: &str, cause: ExecCloseCause) -> anyhow::Result<()> {
         self.update_if_changed(|file| {
             let Some(record) = file.sessions.get_mut(id) else {
@@ -466,6 +543,8 @@ impl SessionStore {
                 return Ok(((), false));
             }
             record.intent = Some(cause);
+            file.cleanup_deadlines
+                .insert(id.to_owned(), crate::exec_transcripts::cleanup_deadline());
             Ok(((), true))
         })
         .await
@@ -613,9 +692,11 @@ impl SessionStore {
             }
         }
     }
+    #[cfg(test)]
     pub async fn remove(&self, id: &str) -> anyhow::Result<()> {
         let removed = self
             .update_if_changed(|file| {
+                file.cleanup_deadlines.remove(id);
                 let removed = file.sessions.remove(id).is_some();
                 Ok((removed, removed))
             })
@@ -629,8 +710,10 @@ impl SessionStore {
         &self,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> anyhow::Result<Option<SessionRecord>> {
-        self.update_if_changed(|file| {
-            anyhow::ensure!(!cancel.is_cancelled(), "exec creation was cancelled");
+        self.update_cleanup(|file| {
+            if cancel.is_cancelled() {
+                return (Err(anyhow::anyhow!("exec creation was cancelled")), false);
+            }
             let victim = file
                 .sessions
                 .values()
@@ -645,9 +728,13 @@ impl SessionStore {
             if let Some(victim) = &victim {
                 file.sessions.get_mut(&victim.session_id).unwrap().intent =
                     Some(ExecCloseCause::CapacityEvicted);
+                file.cleanup_deadlines.insert(
+                    victim.session_id.clone(),
+                    crate::exec_transcripts::cleanup_deadline(),
+                );
             }
             let changed = victim.is_some();
-            Ok((victim, changed))
+            (Ok(victim), changed)
         })
         .await
     }
@@ -816,7 +903,23 @@ fn decode_store(bytes: &[u8]) -> std::io::Result<StoreFile> {
             ));
         }
     }
+    let cleanup_deadlines = sessions
+        .values()
+        .filter(|record| {
+            matches!(
+                record.intent,
+                Some(ExecCloseCause::CapacityEvicted | ExecCloseCause::Abandoned)
+            )
+        })
+        .map(|record| {
+            (
+                record.session_id.clone(),
+                crate::exec_transcripts::cleanup_deadline(),
+            )
+        })
+        .collect();
     Ok(StoreFile {
+        cleanup_deadlines,
         schema_minor,
         broker_id: root.broker_id,
         next_use_order: sessions
@@ -966,6 +1069,50 @@ mod tests {
         let restored = loaded.snapshot(&record.session_id).unwrap();
         assert_eq!(restored.captured_through, 1000);
         assert_eq!(restored.delivery, SessionDelivery::Pending(500));
+    }
+
+    #[tokio::test]
+    async fn cleanup_remains_authoritative_after_a_failed_checkpoint() {
+        let (dir, store, record) = store().await;
+        let path = dir.path().join(STORE_FILE_NAME);
+        let saved = dir.path().join("saved-state");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::create_dir(&path).unwrap();
+
+        store.abandon_start(&record.session_id).await;
+        assert_eq!(
+            store.intent(&record.session_id),
+            Some(ExecCloseCause::Abandoned)
+        );
+        store
+            .complete_cleanup(&record.session_id, completion())
+            .await;
+        assert_eq!(store.completion(&record.session_id), Some(completion()));
+        store.remove_after_cleanup(&record.session_id).await;
+        assert!(store.snapshot(&record.session_id).is_none());
+
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&saved, &path).unwrap();
+        assert!(
+            SessionStore::load(path.clone(), "broker-a", 64)
+                .await
+                .unwrap()
+                .snapshot(&record.session_id)
+                .is_some()
+        );
+        let other = store
+            .insert_new(
+                "target".into(),
+                "daemon".into(),
+                "other".into(),
+                "instance".into(),
+                TranscriptEndpoint::EmbeddedLocal,
+            )
+            .await
+            .unwrap();
+        let reloaded = SessionStore::load(path, "broker-a", 64).await.unwrap();
+        assert!(reloaded.snapshot(&record.session_id).is_none());
+        assert!(reloaded.snapshot(&other.session_id).is_some());
     }
 
     #[tokio::test]

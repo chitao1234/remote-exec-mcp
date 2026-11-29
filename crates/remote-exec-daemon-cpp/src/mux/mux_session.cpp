@@ -22,6 +22,7 @@
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
 #include "mux/mux_forward.h"
+#include "platform/deadline.h"
 #include "platform/platform.h"
 #include "rpc/error_context.h"
 #include "rpc/mux_rpc.h"
@@ -498,6 +499,7 @@ void MuxSession::on_connection_closed() {
         }
     }
     rpc_timers_.clear();
+    stream_idle_.clear();
     while (!exec_attaches_.empty()) {
         drop_exec_attach(exec_attaches_.begin()->first);
     }
@@ -572,7 +574,7 @@ void MuxSession::process_handshake_stream() {
             }
             continue;
         }
-        log_message(LOG_WARN, "mux", "unexpected data after Hello handshake");
+        REMOTE_EXEC_CPP_LOG(LOG_WARN, "mux", "unexpected data after Hello handshake");
         request_close();
         return;
     }
@@ -587,7 +589,7 @@ bool MuxSession::handle_hello(const OwnedBytes& body) {
     remote_exec::wire::Hello hello;
     std::string error;
     if (!remote_exec::mux::handshake_codec::decode_hello(body.flatten(), &hello, &error)) {
-        log_message(LOG_WARN, "mux", "invalid mux Hello: " + error);
+        REMOTE_EXEC_CPP_LOG(LOG_WARN, "mux", "invalid mux Hello: " + error);
         request_close();
         return false;
     }
@@ -597,7 +599,7 @@ bool MuxSession::handle_hello(const OwnedBytes& body) {
     const std::uint16_t maximum =
         std::min(hello.max_minor, remote_exec::contract::kMaxProtocolMinor);
     if (minimum > maximum) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "mux",
             "unsupported protocol minor range: received " + std::to_string(hello.min_minor)
@@ -610,14 +612,14 @@ bool MuxSession::handle_hello(const OwnedBytes& body) {
     }
     protocol_minor_ = maximum;
     if (hello.broker_id.empty()) {
-        log_message(LOG_WARN, "mux", "mux hello used an empty broker id");
+        REMOTE_EXEC_CPP_LOG(LOG_WARN, "mux", "mux hello used an empty broker id");
         request_close();
         return false;
     }
     if (options_.config != nullptr && options_.config->connection_mode == ConnectionMode::Reverse
         && !options_.config->expected_broker_id.empty()
         && hello.broker_id != options_.config->expected_broker_id) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_ERROR,
             "mux",
             "reverse mux broker id `" + hello.broker_id + "` does not match expected `"
@@ -629,7 +631,11 @@ bool MuxSession::handle_hello(const OwnedBytes& body) {
     const std::string authenticated_broker_id =
         options_.authenticated_broker_id ? options_.authenticated_broker_id() : std::string();
     if (!authenticated_broker_id.empty() && hello.broker_id != authenticated_broker_id) {
-        log_message(LOG_WARN, "mux", "mux hello broker id does not match the TLS principal");
+        REMOTE_EXEC_CPP_LOG(
+            LOG_WARN,
+            "mux",
+            "mux hello broker id does not match the TLS principal"
+        );
         request_close();
         return false;
     }
@@ -642,7 +648,7 @@ bool MuxSession::handle_hello(const OwnedBytes& body) {
             }
         }
         if (!allowed) {
-            log_message(LOG_WARN, "mux", "mux hello broker is not allowlisted");
+            REMOTE_EXEC_CPP_LOG(LOG_WARN, "mux", "mux hello broker is not allowlisted");
             request_close();
             return false;
         }
@@ -709,17 +715,16 @@ void MuxSession::handle_forward_register(std::uint32_t stream_id, const OwnedByt
     }
     streams_[stream_id].registering_forward = registration.forward_id;
     streams_[stream_id].registering_role = registration.role;
-    if (log_enabled(LOG_TRACE))
-        log_message(
-            LOG_TRACE,
-            "mux",
-            LogMessageBuilder("forward registration request")
-                .field("stream_id", stream_id)
-                .quoted_field("forward_id", registration.forward_id)
-                .field("role", static_cast<unsigned>(registration.role))
-                .field("protocol", static_cast<unsigned>(registration.protocol))
-                .str()
-        );
+    REMOTE_EXEC_CPP_LOG(
+        LOG_TRACE,
+        "mux",
+        LogMessageBuilder("forward registration request")
+            .field("stream_id", stream_id)
+            .quoted_field("forward_id", registration.forward_id)
+            .field("role", static_cast<unsigned>(registration.role))
+            .field("protocol", static_cast<unsigned>(registration.protocol))
+            .str()
+    );
     const std::weak_ptr<MuxSession> weak = shared_from_this();
     const std::string forward_id = registration.forward_id;
     const std::uint64_t timeout = options_.config ? options_.config->request_timeout_ms : 300000UL;
@@ -737,20 +742,19 @@ void MuxSession::handle_forward_register(std::uint32_t stream_id, const OwnedByt
             const auto self = weak.lock();
             if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end())
                 return;
-            if (log_enabled(LOG_TRACE))
-                log_message(
-                    LOG_TRACE,
-                    "mux",
-                    LogMessageBuilder("forward registration result")
-                        .field("stream_id", stream_id)
-                        .quoted_field("forward_id", forward_id)
-                        .field("result", ack.error.has ? "error" : "accepted")
-                        .quoted_field(
-                            "error_code",
-                            ack.error.has ? ack.error.value.code : std::string()
-                        )
-                        .str()
-                );
+            REMOTE_EXEC_CPP_LOG(
+                LOG_TRACE,
+                "mux",
+                LogMessageBuilder("forward registration result")
+                    .field("stream_id", stream_id)
+                    .quoted_field("forward_id", forward_id)
+                    .field("result", ack.error.has ? "error" : "accepted")
+                    .quoted_field(
+                        "error_code",
+                        ack.error.has ? ack.error.value.code : std::string()
+                    )
+                    .str()
+            );
             self->cancel_rpc_timer(stream_id);
             self->send_stream(
                 stream_id,
@@ -833,8 +837,8 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
     const auto status = input->next(protocol_minor_, &message);
     if (status == remote_exec::mux::EnvelopeStatus::Truncated)
         return;
-    if (status == remote_exec::mux::EnvelopeStatus::Ok && log_enabled(LOG_TRACE)) {
-        log_message(
+    if (status == remote_exec::mux::EnvelopeStatus::Ok) {
+        REMOTE_EXEC_CPP_LOG(
             LOG_TRACE,
             "mux",
             LogMessageBuilder("mux request preface completed")
@@ -1012,19 +1016,12 @@ void MuxSession::dispatch_typed_rpc(
         return;
     }
 
-    const std::uint64_t timeout_ms =
-        static_cast<std::uint64_t>(options_.config->request_timeout_ms);
     streams_[stream_id].request_started_at_ms = platform::monotonic_ms();
-    std::weak_ptr<MuxSession> weak = shared_from_this();
-    rpc_timers_[stream_id] = options_.loop->add_timer(
-        platform::monotonic_ms() + timeout_ms,
-        [weak, stream_id](EventLoop::TimerKey fired) {
-            std::shared_ptr<MuxSession> self = weak.lock();
-            if (self) {
-                self->on_rpc_timeout(stream_id, fired);
-            }
-        }
+    arm_rpc_timer(
+        stream_id,
+        platform::monotonic_deadline_after_ms(options_.config->request_timeout_ms)
     );
+    std::weak_ptr<MuxSession> weak = shared_from_this();
 
     const auto interest = std::make_shared<ExecRequestInterest>();
     const auto lease = options_.connection_lease;
@@ -1078,15 +1075,14 @@ void MuxSession::dispatch_typed_rpc(
                     reply.source = source;
                     reply.request_started_at_ms = request->second.request_started_at_ms;
                     reply.source_started_at_ms = platform::monotonic_ms();
-                    if (log_enabled(LOG_TRACE))
-                        log_message(
-                            LOG_TRACE,
-                            "mux",
-                            LogMessageBuilder("streamed response source ready")
-                                .field("stream_id", stream_id)
-                                .quoted_field("operation", source->operation())
-                                .str()
-                        );
+                    REMOTE_EXEC_CPP_LOG(
+                        LOG_TRACE,
+                        "mux",
+                        LogMessageBuilder("streamed response source ready")
+                            .field("stream_id", stream_id)
+                            .quoted_field("operation", source->operation())
+                            .str()
+                    );
                     self->flush_replies(stream_id);
                 } else {
                     self->cancel_rpc_timer(stream_id);
@@ -1114,7 +1110,7 @@ void MuxSession::on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey
         return;
     const auto it = streams_.find(stream_id);
     if (it != streams_.end())
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_DEBUG,
             "mux",
             LogMessageBuilder("mux request preface timed out")
@@ -1133,32 +1129,105 @@ void MuxSession::on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey
     }
 }
 
+void MuxSession::arm_rpc_timer(std::uint32_t stream_id, std::uint64_t deadline) {
+    const std::weak_ptr<MuxSession> weak = shared_from_this();
+    rpc_timers_[stream_id] =
+        options_.loop->add_timer(deadline, [weak, stream_id](EventLoop::TimerKey fired) {
+            if (const auto self = weak.lock())
+                self->on_rpc_timeout(stream_id, fired);
+        });
+}
+
+void MuxSession::begin_stream_idle(std::uint32_t stream_id, bool response) {
+    const auto timeout =
+        options_.config ? options_.config->request_timeout_ms : DEFAULT_REQUEST_TIMEOUT_MS;
+    const auto deadline = platform::monotonic_deadline_after_ms(timeout);
+    stream_idle_[stream_id] = {deadline, response};
+    arm_rpc_timer(stream_id, deadline);
+}
+
+void MuxSession::refresh_stream_idle(std::uint32_t stream_id, bool response) {
+    const auto found = stream_idle_.find(stream_id);
+    if (found == stream_idle_.end() || found->second.response != response)
+        return;
+    const auto timeout =
+        options_.config ? options_.config->request_timeout_ms : DEFAULT_REQUEST_TIMEOUT_MS;
+    // Let the current arm wake and consult the new deadline. This keeps timer
+    // registration off the per-byte path and never counts unrelated streams.
+    found->second.deadline = platform::monotonic_deadline_after_ms(timeout);
+}
+
+void MuxSession::on_response_written(std::uint32_t stream_id, bool fin) {
+    const auto found = stream_idle_.find(stream_id);
+    if (found == stream_idle_.end() || !found->second.response)
+        return;
+    if (fin)
+        cancel_rpc_timer(stream_id);
+    else
+        refresh_stream_idle(stream_id, true);
+}
+
 void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired) {
     if (!consume_rpc_timer(stream_id, fired))
         return;
-    if (replies_.count(stream_id)) {
-        const auto& reply = replies_.find(stream_id)->second;
-        std::size_t pending_bytes = 0U;
-        for (const auto& frame : reply.pending)
-            pending_bytes += frame.bytes.size();
-        log_message(
-            LOG_DEBUG,
-            "mux",
-            LogMessageBuilder("streamed response timed out")
-                .field("stream_id", stream_id)
-                .quoted_field("operation", reply.source ? reply.source->operation() : "unknown")
-                .field("request_elapsed_ms", platform::monotonic_ms() - reply.request_started_at_ms)
-                .field("source_elapsed_ms", platform::monotonic_ms() - reply.source_started_at_ms)
-                .field("source_chunks", reply.source_read_count)
-                .field("pending_frames", reply.pending.size())
-                .field("pending_bytes", pending_bytes)
-                .field(
-                    "queued_bytes",
-                    options_.queued_bytes ? options_.queued_bytes(stream_id) : 0U
-                )
-                .field("read_in_flight", reply.read ? 1 : 0)
-                .str()
-        );
+    bool idle_write = false;
+    const auto idle = stream_idle_.find(stream_id);
+    if (idle != stream_idle_.end()) {
+        if (platform::monotonic_ms() < idle->second.deadline) {
+            arm_rpc_timer(stream_id, idle->second.deadline);
+            return;
+        }
+        const bool response = idle->second.response;
+        stream_idle_.erase(idle);
+        if (response) {
+            REMOTE_EXEC_CPP_LOG(
+                LOG_DEBUG,
+                "mux",
+                LogMessageBuilder("streamed response made no progress")
+                    .field("stream_id", stream_id)
+                    .str()
+            );
+            // A partial envelope or a committed terminal may be in flight.
+            // Reset the stream instead of attempting a second terminal reply.
+            cancel_replies(stream_id);
+            if (options_.reset)
+                options_.reset(stream_id);
+            return;
+        }
+        idle_write = true;
+    }
+    const auto found_reply = replies_.find(stream_id);
+    if (found_reply != replies_.end()) {
+        if (log_enabled(LOG_DEBUG)) {
+            const auto& reply = found_reply->second;
+            std::size_t pending_bytes = 0U;
+            for (const auto& frame : reply.pending)
+                pending_bytes += frame.bytes.size();
+            log_message(
+                LOG_DEBUG,
+                "mux",
+                LogMessageBuilder("streamed response timed out")
+                    .field("stream_id", stream_id)
+                    .quoted_field("operation", reply.source ? reply.source->operation() : "unknown")
+                    .field(
+                        "request_elapsed_ms",
+                        platform::monotonic_ms() - reply.request_started_at_ms
+                    )
+                    .field(
+                        "source_elapsed_ms",
+                        platform::monotonic_ms() - reply.source_started_at_ms
+                    )
+                    .field("source_chunks", reply.source_read_count)
+                    .field("pending_frames", reply.pending.size())
+                    .field("pending_bytes", pending_bytes)
+                    .field(
+                        "queued_bytes",
+                        options_.queued_bytes ? options_.queued_bytes(stream_id) : 0U
+                    )
+                    .field("read_in_flight", reply.read ? 1 : 0)
+                    .str()
+            );
+        }
         // Transport-accepted envelopes retain their owner and drain in order.
         // Only not-yet-accepted data and interest in the source are withdrawn.
         cancel_replies(stream_id);
@@ -1199,7 +1268,8 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
         remote_exec::wire::Error error;
         error.kind = "timeout";
         error.code = "request_timeout";
-        error.message = "file write exceeded the daemon timeout";
+        error.message = idle_write ? "file write stream made no progress"
+                                   : "file write preparation exceeded the daemon timeout";
         error.retryable = true;
         fail_file_write(stream_id, error);
         return;
@@ -1228,6 +1298,7 @@ bool MuxSession::consume_rpc_timer(std::uint32_t stream_id, EventLoop::TimerKey 
 }
 
 void MuxSession::cancel_rpc_timer(std::uint32_t stream_id) {
+    stream_idle_.erase(stream_id);
     std::map<std::uint32_t, EventLoop::Timer>::iterator it = rpc_timers_.find(stream_id);
     if (it == rpc_timers_.end()) {
         return;
@@ -1410,7 +1481,7 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
             state->pump.reset();
             state->replay_prepared = true;
             if (!result->read_failure.empty()) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_ERROR,
                     "exec_replay",
                     "session=" + state->daemon_session_id + " stream=" + std::to_string(stream_id)
@@ -1548,7 +1619,7 @@ void MuxSession::pump_exec_progress(const std::shared_ptr<ExecAttachState>& stat
                 const auto message = exception_message(failure);
                 const auto level =
                     state->trim_diagnostics.failed(platform::monotonic_ms(), message, false);
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     level,
                     "exec_replay",
                     "session=" + state->daemon_session_id + " trim: " + message
@@ -1556,7 +1627,7 @@ void MuxSession::pump_exec_progress(const std::shared_ptr<ExecAttachState>& stat
             } else {
                 const auto recovery = state->trim_diagnostics.activated(platform::monotonic_ms());
                 if (recovery.recovered)
-                    log_message(
+                    REMOTE_EXEC_CPP_LOG(
                         LOG_INFO,
                         "exec_replay",
                         "session=" + state->daemon_session_id + " trim recovered"
@@ -1981,15 +2052,18 @@ void MuxSession::dispatch_exec_control(
             self->streams_.erase(stream_id);
         });
     };
-    if (releasing)
+    if (releasing) {
+        auto& waiter = streams_.at(stream_id).exec_release;
+        waiter = std::make_shared<ExecCallback>(done);
         options_.exec->release_async(
             release.daemon_session_id,
             options_.broker_owner,
             release.mode,
-            done,
-            options_.connection_lease
+            {},
+            options_.connection_lease,
+            waiter
         );
-    else
+    } else
         options_.exec->stop_async(
             stop.daemon_session_id,
             options_.broker_owner,
@@ -2105,7 +2179,9 @@ bool MuxSession::flush_replies(std::uint32_t stream_id) {
     if (result == PendingDrain::Backpressured)
         return false;
     if (result == PendingDrain::Closed || result == PendingDrain::TerminalAccepted) {
-        cancel_rpc_timer(stream_id);
+        // Transport owns an accepted terminal until the stream FIN is written.
+        if (result == PendingDrain::Closed || !stream_idle_.count(stream_id))
+            cancel_rpc_timer(stream_id);
         cancel_replies(stream_id);
         if (result == PendingDrain::TerminalAccepted && stream_id == handshake_stream_id_
             && handshake_ == Handshake::Active && options_.activated) {
@@ -2207,10 +2283,8 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
                         .str()
                 );
             }
-            // The operation result is known. Sending its terminal may wait for
-            // flow control, but that cannot turn success into a later timeout.
-            if (work->chunk.finish)
-                self->cancel_rpc_timer(stream_id);
+            if (!self->stream_idle_.count(stream_id))
+                self->begin_stream_idle(stream_id, true);
             reply.pending.emplace_back(std::move(work->chunk.bytes), work->chunk.finish);
             self->flush_replies(stream_id);
         });

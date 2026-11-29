@@ -83,6 +83,9 @@ struct Event {
 struct OutputFrame {
     std::array<std::uint8_t, YAMUX_HEADER_LEN> header;
     OwnedBytes body;
+    // Only stream data and its FIN advance an outgoing application stream.
+    std::uint32_t data_stream = 0U;
+    bool data_fin = false;
     std::size_t wire_size() const { return header.size() + body.size(); }
 };
 

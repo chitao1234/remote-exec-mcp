@@ -3,7 +3,9 @@ mod stream;
 use remote_exec_proto::public::{
     TransferDestinationMode, TransferEndpoint, TransferFilesInput, TransferFilesResult,
 };
-use remote_exec_proto::transfer::{TransferOverwrite, TransferSourceType, TransferSymlinkMode};
+use remote_exec_proto::transfer::{
+    TransferDestinationSymlinkMode, TransferOverwrite, TransferSourceType, TransferSymlinkMode,
+};
 
 use crate::mcp_server::ToolCallOutput;
 
@@ -15,6 +17,7 @@ pub(super) struct TransferPlanRequest {
     pub(super) destination_mode: TransferDestinationMode,
     pub(super) exclude: Vec<String>,
     pub(super) symlink_mode: TransferSymlinkMode,
+    pub(super) destination_symlink_mode: TransferDestinationSymlinkMode,
     pub(super) create_parent: bool,
 }
 
@@ -32,6 +35,7 @@ impl TransferPlanRequest {
             destination_mode: input.destination_mode,
             exclude: input.exclude,
             symlink_mode: input.symlink_mode,
+            destination_symlink_mode: input.destination_symlink_mode,
             create_parent: input.create_parent,
         })
     }
@@ -80,6 +84,7 @@ pub async fn transfer_files(
         destination_state: outcome.complete.destination_state,
         committed_paths: outcome.complete.committed_roots,
         symlink_mode: request.symlink_mode,
+        destination_symlink_mode: request.destination_symlink_mode,
         source_type: outcome.source_type,
         bytes_copied: outcome.complete.bytes,
         files_copied: outcome.complete.files,
@@ -133,8 +138,12 @@ fn format_transfer_text(result: &TransferFilesResult) -> String {
         TransferDestinationMode::Exact => "exact",
         TransferDestinationMode::IntoDirectory => "into_directory",
     };
+    let destination_symlink_mode = match result.destination_symlink_mode {
+        remote_exec_proto::transfer::TransferDestinationSymlinkMode::Follow => "follow",
+        remote_exec_proto::transfer::TransferDestinationSymlinkMode::Replace => "replace",
+    };
     let summary = format!(
-        "Transfer complete.\nSource: {source_summary}\nDestination: `{}` on `{}`\nDestination state: {state}\nResolved destination mode: {mode}\nCommitted paths: {}\nFiles copied: {}\nDirectories copied: {}\nBytes copied: {}",
+        "Transfer complete.\nSource: {source_summary}\nDestination: `{}` on `{}`\nDestination state: {state}\nResolved destination mode: {mode}\nDestination symlink mode: {destination_symlink_mode}\nCommitted paths: {}\nFiles copied: {}\nDirectories copied: {}\nBytes copied: {}",
         result.resolved_destination.path,
         result.resolved_destination.target,
         result.committed_paths.join(", "),

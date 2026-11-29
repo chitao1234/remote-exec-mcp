@@ -1,8 +1,6 @@
 //! Reply delivery after an operation has determined its result.
 
-use remote_exec_mux::{
-    FrameWrite, MuxError, MuxStream, StreamAbortGuard, flush_frame, write_message,
-};
+use remote_exec_mux::{MuxError, MuxStream, StreamAbortGuard, write_message};
 use remote_exec_proto::{
     error::Error,
     generated::{contract::ErrorKind, messages::TlvMessage},
@@ -71,25 +69,4 @@ pub(super) async fn reject(
             }
         }
     }
-}
-
-// The finite-read owner calls this only before it has queued a terminal. A
-// cancelled data flush belongs to the stream and must drain before Error.
-pub(super) async fn reject_after_data(
-    guard: &mut StreamAbortGuard,
-    stream: &mut MuxStream,
-    error: &Error,
-    cancel: &CancellationToken,
-) {
-    if stream.frame_pending() {
-        let result = tokio::select! {
-            _ = cancel.cancelled() => return,
-            result = flush_frame(stream) => result,
-        };
-        if let Err(error) = result {
-            tracing::debug!(%error, "finite reply data transport failed before error delivery");
-            return;
-        }
-    }
-    reject(guard, stream, error, cancel).await;
 }

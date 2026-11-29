@@ -66,6 +66,8 @@ FILE* open_file(const std::string& path, const char* mode);
 FILE* open_file_exclusive(const std::string& path);
 bool path_metadata(const std::string& path, PathMetadata* metadata);
 bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata);
+// Resolve an existing path through its final symbolic link or reparse point.
+bool resolve_followed_path(const std::string& path, std::string* resolved);
 // Wall-clock modification time in milliseconds since the Unix epoch.
 bool modified_time_ms(const std::string& path, std::uint64_t* time);
 bool file_identity(const std::string& path, FileIdentity* identity);

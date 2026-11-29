@@ -74,6 +74,9 @@ async fn run_transfer(
             roots: roots.roots.clone(),
             source_endpoint_id: roots.source_endpoint_id.clone(),
             compression: roots.compression,
+            destination_symlink_mode: Some(
+                remote_exec_proto::transfer::TransferDestinationSymlinkMode::Follow,
+            ),
         },
     )
     .await
@@ -254,6 +257,7 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
             }],
             source_endpoint_id: "other-source".into(),
             compression: TransferCompression::None,
+            destination_symlink_mode: None,
         },
     )
     .await;
@@ -349,6 +353,7 @@ async fn open_single_root_import(
             }],
             source_endpoint_id: "another-endpoint".into(),
             compression,
+            destination_symlink_mode: None,
         },
     )
     .await

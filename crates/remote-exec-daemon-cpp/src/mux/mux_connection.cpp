@@ -214,7 +214,7 @@ void MuxConnection::close(const std::string& failure) {
         loop_->cancel_timer(setup_timer_);
     }
     const auto cleanup_failed = [this](const char* stage) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_ERROR,
             "mux",
             LogMessageBuilder("connection cleanup failed")
@@ -252,7 +252,7 @@ void MuxConnection::close(const std::string& failure) {
     if (service_ != nullptr) {
         service_->on_closed(id_, failure);
     } else if (!failure.empty()) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "mux",
             LogMessageBuilder("mux connection failed")
@@ -472,7 +472,10 @@ bool MuxConnection::write_once() {
             chunk.body.consume(result.bytes);
         chunk.attempt = 0U;
         chunk.wait = 0;
-        if (chunk.header_offset == chunk.header.size() && chunk.body.empty()) {
+        const bool finished = chunk.header_offset == chunk.header.size() && chunk.body.empty();
+        if (session_ && chunk.data_stream)
+            session_->on_response_written(chunk.data_stream, finished && chunk.data_fin);
+        if (finished) {
             network_bytes_ -= chunk.size;
             output_.pop_front();
         }

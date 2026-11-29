@@ -129,65 +129,6 @@ rex_result rex_fs_stat(const char *path, rex_fs_meta *out, rex_fs_error *err)
     return REX_OK;
 }
 
-static rex_result lexical_absolute(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-)
-{
-    const char *cursor;
-    rex_size length = 0U;
-
-    rex_fs_error_clear(err);
-    if (path == NULL || path[0] != '/') {
-        fs_error_set(err, REX_FS_REASON_INVALID, 0);
-        return REX_ERR_INVALID;
-    }
-    if (capacity < 2U) {
-        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
-        return REX_ERR_IO;
-    }
-    out[length++] = '/';
-    cursor = path;
-    while (*cursor != '\0') {
-        const char *start;
-        rex_size part;
-
-        while (*cursor == '/')
-            ++cursor;
-        if (*cursor == '\0')
-            break;
-        start = cursor;
-        while (*cursor != '\0' && *cursor != '/')
-            ++cursor;
-        part = (rex_size)(cursor - start);
-        if (part == 1U && start[0] == '.')
-            continue;
-        if (part == 2U && start[0] == '.' && start[1] == '.') {
-            if (length > 1U) {
-                while (length > 1U && out[length - 1U] != '/')
-                    --length;
-                if (length > 1U)
-                    --length;
-            }
-            continue;
-        }
-        if (length + part + 2U > capacity) {
-            fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
-            return REX_ERR_IO;
-        }
-        if (length > 1U)
-            out[length++] = '/';
-        memcpy(out + length, start, part);
-        length += part;
-    }
-    if (length > 1U && out[length - 1U] == '/')
-        --length;
-    out[length] = '\0';
-    return REX_OK;
-}
-
 rex_result rex_fs_realpath(
     const char *path,
     char *out,
@@ -224,108 +165,130 @@ rex_result rex_fs_resolve_absolute(
 )
 {
     char *work;
-    char *suffix;
-    rex_size path_capacity;
-    rex_result result;
+    const char *cursor;
+    rex_size length = 1U;
+    rex_result result = REX_OK;
 
     rex_fs_error_clear(err);
-    if (path == NULL || out == NULL || capacity == 0U)
+    if (path == NULL || path[0] != '/' || out == NULL || capacity < 2U) {
+        fs_error_set(err, REX_FS_REASON_INVALID, 0);
         return REX_ERR_INVALID;
-    path_capacity = strlen(path) + 2U;
-    work = (char *)malloc(path_capacity);
-    suffix = (char *)malloc(path_capacity);
-    if (work == NULL || suffix == NULL) {
-        free(work);
-        free(suffix);
+    }
+    work = (char *)malloc(strlen(path) + 1U);
+    if (work == NULL) {
         fs_error_set(err, REX_FS_REASON_NOMEM, 0);
         return REX_ERR_NOMEM;
     }
-    result = lexical_absolute(path, work, path_capacity, err);
-    if (result != REX_OK) {
-        free(work);
-        free(suffix);
-        return result;
-    }
-    suffix[0] = '\0';
-    for (;;) {
+    strcpy(work, path);
+    out[0] = '/';
+    out[1] = '\0';
+    cursor = work;
+    /* Resolve each existing component before interpreting a later '..'.
+       Missing components may be cancelled by '..', after which following
+       components can exist again and must still be resolved. */
+    while (*cursor != '\0') {
+        const char *start;
+        rex_size part;
         char resolved[PATH_MAX];
 
-        if (strlen(work) >= PATH_MAX)
-            errno = ENAMETOOLONG;
-        else if (realpath(work, resolved) != NULL) {
-            rex_size base = strlen(resolved);
-            rex_size tail = strlen(suffix);
-
-            if (base + tail >= capacity) {
-                free(work);
-                free(suffix);
-                fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
-                return REX_ERR_IO;
-            }
-            memcpy(out, resolved, base);
-            memcpy(out + base, suffix, tail + 1U);
-            free(work);
-            free(suffix);
-            return REX_OK;
+        while (*cursor == '/')
+            ++cursor;
+        if (*cursor == '\0')
+            break;
+        start = cursor;
+        while (*cursor != '\0' && *cursor != '/')
+            ++cursor;
+        part = (rex_size)(cursor - start);
+        if (part == 1U && start[0] == '.')
+            continue;
+        if (part == 2U && start[0] == '.' && start[1] == '.') {
+            while (length > 1U && out[length - 1U] != '/')
+                --length;
+            if (length > 1U)
+                --length;
+            out[length] = '\0';
+            continue;
         }
-        if (errno != ENOENT && errno != ENOTDIR) {
-            int saved = errno;
-
-            free(work);
-            free(suffix);
-            return fail_errno(err, saved);
+        if (length + (length > 1U ? 1U : 0U) + part + 1U > capacity) {
+            fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+            result = REX_ERR_IO;
+            break;
         }
-        {
-            char *slash = strrchr(work, '/');
-            char *component;
-            rex_size component_len;
-            char *next;
-
-            if (slash == NULL) {
-                free(work);
-                free(suffix);
-                fs_error_set(err, REX_FS_REASON_NOT_FOUND, 0);
-                return REX_ERR_IO;
-            }
-            component = slash + 1;
-            component_len = strlen(component);
-            next = (char *)malloc(path_capacity);
-            if (next == NULL) {
-                free(work);
-                free(suffix);
-                fs_error_set(err, REX_FS_REASON_NOMEM, 0);
-                return REX_ERR_NOMEM;
-            }
-            if (component_len == 0U) {
-                if (slash == work) {
-                    free(next);
-                    free(work);
-                    free(suffix);
-                    fs_error_set(err, REX_FS_REASON_NOT_FOUND, 0);
-                    return REX_ERR_IO;
-                }
-                *slash = '\0';
-                free(next);
-                continue;
-            }
-            if (1U + component_len + strlen(suffix) + 1U > path_capacity) {
-                free(next);
-                free(work);
-                free(suffix);
+        if (length > 1U)
+            out[length++] = '/';
+        memcpy(out + length, start, part);
+        length += part;
+        out[length] = '\0';
+        if (realpath(out, resolved) != NULL) {
+            length = strlen(resolved);
+            if (length >= capacity) {
                 fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
-                return REX_ERR_IO;
+                result = REX_ERR_IO;
+                break;
             }
-            next[0] = '/';
-            memcpy(next + 1U, component, component_len);
-            memcpy(next + 1U + component_len, suffix, strlen(suffix) + 1U);
-            strcpy(suffix, next);
-            free(next);
-            if (slash == work)
-                work[1] = '\0';
-            else
-                *slash = '\0';
+            memcpy(out, resolved, length + 1U);
+        } else if (errno != ENOENT) {
+            result = fail_errno(err, errno);
+            break;
         }
     }
+    free(work);
+    return result;
+}
+
+rex_result rex_fs_resolve_entry(
+    const char *path,
+    char *out,
+    rex_size capacity,
+    rex_fs_error *err
+)
+{
+    char parent[PATH_MAX + 1U];
+    rex_size length;
+    rex_size base;
+    const char *leaf;
+    rex_result result;
+
+    rex_fs_error_clear(err);
+    if (path == NULL || path[0] != '/' || out == NULL || capacity == 0U)
+        return REX_ERR_INVALID;
+    length = strlen(path);
+    while (length > 1U && path[length - 1U] == '/')
+        --length;
+    leaf = path + length;
+    while (leaf > path && leaf[-1] != '/')
+        --leaf;
+    if (leaf == path + length
+        || (length - (rex_size)(leaf - path) == 1U && leaf[0] == '.')
+        || (length - (rex_size)(leaf - path) == 2U
+            && leaf[0] == '.' && leaf[1] == '.'))
+        return rex_fs_resolve_absolute(path, out, capacity, err);
+    base = (rex_size)(leaf - path);
+    if (length + 2U > sizeof(parent)) {
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        return REX_ERR_IO;
+    }
+    memcpy(parent, path, base);
+    parent[base] = '\0';
+    /* Keep the leaf in the same scratch buffer before out can overwrite
+       path. The extra byte separates the parent and leaf terminators. */
+    length -= base;
+    memcpy(parent + base + 1U, leaf, length);
+    parent[base + 1U + length] = '\0';
+    leaf = parent + base + 1U;
+    result = rex_fs_resolve_absolute(parent, out, capacity, err);
+    if (result != REX_OK)
+        return result;
+    base = strlen(out);
+    if (base + (base > 1U ? 1U : 0U) + length + 1U > capacity) {
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        return REX_ERR_IO;
+    }
+    if (base != 1U)
+        out[base++] = '/';
+    memcpy(out + base, leaf, length);
+    out[base + length] = '\0';
+    return REX_OK;
 }
 
 rex_result rex_fs_open_read(

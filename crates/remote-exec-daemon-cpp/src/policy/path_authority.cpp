@@ -1,6 +1,7 @@
 #include "policy/path_authority.h"
 
 #include "platform/host_path.h"
+#include "platform/path_encoding.h"
 
 namespace {
 
@@ -28,7 +29,9 @@ std::string PathAuthority::resolve_from(
     SandboxAccess access
 ) const {
     validate_path_input(raw);
-    const std::string resolved = host_path::resolve_input(base, raw, context_.windows_posix_root);
+    const std::string native = path_encoding::to_native_path(raw, context_.filename_encoding);
+    const std::string resolved =
+        host_path::resolve_input(base, native, context_.windows_posix_root);
     authorize(access, resolved);
     return resolved;
 }
@@ -40,15 +43,26 @@ std::string PathAuthority::resolve_cached_from(
     std::map<std::string, std::string>* cache
 ) const {
     validate_path_input(raw);
-    const std::string resolved = host_path::resolve_input(base, raw, context_.windows_posix_root);
+    const std::string native = path_encoding::to_native_path(raw, context_.filename_encoding);
+    const std::string resolved =
+        host_path::resolve_input(base, native, context_.windows_posix_root);
+    authorize_cached(resolved, access, cache);
+    return resolved;
+}
+
+void PathAuthority::authorize_cached(
+    const std::string& resolved,
+    SandboxAccess access,
+    std::map<std::string, std::string>* cache
+) const {
     if (context_.active_sandbox == nullptr) {
-        return resolved;
+        return;
     }
     if (!path_utils::is_absolute_path(resolved)) {
         throw SandboxError("path `" + resolved + "` is not absolute");
     }
     if (sandbox_is_unrestricted(context_.active_sandbox, access)) {
-        return resolved;
+        return;
     }
 
     const std::string parent = path_utils::parent_directory(resolved);
@@ -57,7 +71,7 @@ std::string PathAuthority::resolve_cached_from(
         path_utils::is_absolute_path(parent) && !leaf.empty() && leaf != "." && leaf != "..";
     if (!has_leaf) {
         authorize_path(context_.active_sandbox, access, resolved);
-        return resolved;
+        return;
     }
 
     std::string canonical_parent;
@@ -71,7 +85,7 @@ std::string PathAuthority::resolve_cached_from(
             (*cache)[parent] = canonical_parent;
         } catch (const SandboxError&) {
             authorize_path(context_.active_sandbox, access, resolved);
-            return resolved;
+            return;
         }
     }
 
@@ -80,16 +94,15 @@ std::string PathAuthority::resolve_cached_from(
     if (path_utils::path_metadata_no_follow(resolved, &metadata)) {
         if (metadata.is_symlink) {
             authorize_path(context_.active_sandbox, access, resolved);
-            return resolved;
+            return;
         }
     } else if (errno != 0 && errno != ENOENT) {
         authorize_path(context_.active_sandbox, access, resolved);
-        return resolved;
+        return;
     }
 
     const std::string canonical = path_utils::join_path(canonical_parent, leaf);
     authorize_canonical_path(context_.active_sandbox, access, canonical);
-    return resolved;
 }
 
 void PathAuthority::authorize(SandboxAccess access, const std::string& path) const {

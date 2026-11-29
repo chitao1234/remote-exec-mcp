@@ -61,6 +61,15 @@ text encoding, timeouts, and resource limits. Path rules narrow filesystem
 operations and command starting directories; they do not confine arbitrary
 commands or restrict forwarding networks.
 
+On POSIX, filename encoding follows the daemon's startup locale when system
+iconv is available; C/POSIX locales keep UTF-8 paths. Set
+`posix_filename_encoding` when the service locale does not describe the stored
+filenames. Configuration and MCP paths use UTF-8. File contents and shell
+command text have separate encoding semantics. Filenames that cannot be
+converted without loss return an error. If locale detection or system conversion
+is unavailable, automatic selection keeps UTF-8; explicitly selecting an
+unsupported encoding fails at startup.
+
 ## Build paths
 
 GNU make defaults to native POSIX. BSD make supports POSIX; NMAKE supports
@@ -355,7 +364,13 @@ bundles need `sh` for the patch CLI test.
   uses a bounded final output drain.
 - Image support is PNG, JPEG, and WebP passthrough without resizing. Transfer
   compression is unavailable in the C++ daemon.
-- Logs go to stderr. Set `REMOTE_EXEC_LOG=debug` when investigating a failure.
+- Logs go to stderr. `REMOTE_EXEC_LOG` takes precedence over `RUST_LOG` when its
+  value is valid. An explicitly empty value disables logging. Set either
+  variable to `trace`, `debug`, `info`, `warn`, `error`, `off`, or a
+  comma-separated filter such as
+  `warn,remote_exec_daemon=debug`. C++ also accepts its
+  `remote_exec_daemon_cpp`/`daemon_cpp` target names and the legacy
+  `remote_exec_daemon_xp`/`daemon_xp` names.
 
 For session recovery, partial changes, forwarding behavior, and security
 boundaries, see the [main usage notes](../../README.md#behavior-to-know).

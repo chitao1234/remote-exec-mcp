@@ -104,8 +104,9 @@ async fn image_read_round_trips_real_large_png_and_exact_image_byte_limit() {
 }
 
 #[tokio::test]
-async fn prepared_image_survives_backpressure_beyond_the_operation_deadline() {
+async fn image_response_survives_ongoing_progress_and_resets_on_idle() {
     use std::time::Duration;
+
     let fixture = support::spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
         "request_timeout_ms = 500",
@@ -116,26 +117,38 @@ async fn prepared_image_survives_backpressure_beyond_the_operation_deadline() {
         .await
         .unwrap();
     let mux = fixture.connect_mux().await;
-    let mut stream = mux
-        .write_request::<remote_exec_proto::generated::messages::message::ImageReadRequest>(
-            &ImageReadRequest {
-                path: "slow.png".into(),
-                workdir: None,
-                detail: None,
-            },
-        )
-        .await;
-    let (kind, first) = remote_exec_mux::read_frame(&mut stream).await.unwrap();
-    assert_eq!(kind, MessageKind::RawData);
-    // Receiving the first data frame proves preparation finished. Hold the
-    // receive window beyond the operation deadline, then resume the same image.
-    tokio::time::sleep(Duration::from_millis(750)).await;
-    let rest = remote_exec_mux::image::read_image_response(&mut stream, 20 * 1024 * 1024)
-        .await
-        .unwrap();
-    assert_eq!(first, original[..first.len()]);
-    assert_eq!(rest.bytes.0, original[first.len()..]);
-    assert_eq!(rest.mime_type, "image/png");
+    for stalled in [false, true] {
+        let mut stream = mux
+            .write_request::<remote_exec_proto::generated::messages::message::ImageReadRequest>(
+                &ImageReadRequest {
+                    path: "slow.png".into(),
+                    workdir: None,
+                    detail: None,
+                },
+            )
+            .await;
+        let (kind, mut received) = remote_exec_mux::read_frame(&mut stream).await.unwrap();
+        assert_eq!(kind, MessageKind::RawData);
+        if stalled {
+            tokio::time::timeout(Duration::from_secs(2), stream.abort_handle().closed())
+                .await
+                .expect("a stalled response must reset despite a live mux connection");
+            mux.client.ping(Duration::from_secs(1)).await.unwrap();
+            continue;
+        }
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(125)).await;
+            let (kind, block) = remote_exec_mux::read_frame(&mut stream).await.unwrap();
+            assert_eq!(kind, MessageKind::RawData);
+            received.extend(block);
+        }
+        let rest = remote_exec_mux::image::read_image_response(&mut stream, 20 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(received, original[..received.len()]);
+        assert_eq!(rest.bytes.0, original[received.len()..]);
+        assert_eq!(rest.mime_type, "image/png");
+    }
 }
 
 #[tokio::test]

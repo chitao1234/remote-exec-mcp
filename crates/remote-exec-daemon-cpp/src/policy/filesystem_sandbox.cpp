@@ -4,6 +4,7 @@
 
 #include "core/exception_message.h"
 #include "platform/host_path.h"
+#include "platform/path_encoding.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
 #include "policy/path_compare.h"
@@ -52,10 +53,15 @@ const CompiledSandboxPathList& compiled_list(
 std::string compile_root(
     SandboxAccess access,
     const std::string& list_label,
-    const std::string& raw
+    const std::string& raw,
+    const std::string& filename_encoding
 ) {
     std::string normalized;
-    if (!host_path::resolve_absolute_input(raw, "", &normalized)) {
+    if (!host_path::resolve_absolute_input(
+            path_encoding::to_native_path(raw, filename_encoding),
+            "",
+            &normalized
+        )) {
         throw SandboxError(
             std::string("sandbox ") + access_label(access) + "." + list_label + " path `" + raw
             + "` is not absolute"
@@ -72,14 +78,18 @@ std::string compile_root(
     }
 }
 
-CompiledSandboxPathList compile_list(SandboxAccess access, const SandboxPathList& list) {
+CompiledSandboxPathList compile_list(
+    SandboxAccess access,
+    const SandboxPathList& list,
+    const std::string& filename_encoding
+) {
     CompiledSandboxPathList compiled;
     compiled.allow_present = list.allow_present || !list.allow.empty();
     for (std::size_t i = 0; i < list.allow.size(); ++i) {
-        compiled.allow.push_back(compile_root(access, "allow", list.allow[i]));
+        compiled.allow.push_back(compile_root(access, "allow", list.allow[i], filename_encoding));
     }
     for (std::size_t i = 0; i < list.deny.size(); ++i) {
-        compiled.deny.push_back(compile_root(access, "deny", list.deny[i]));
+        compiled.deny.push_back(compile_root(access, "deny", list.deny[i], filename_encoding));
     }
     return compiled;
 }
@@ -133,11 +143,17 @@ void authorize_canonical_path(
     );
 }
 
-CompiledFilesystemSandbox compile_filesystem_sandbox(const FilesystemSandbox& sandbox) {
+CompiledFilesystemSandbox compile_filesystem_sandbox(
+    const FilesystemSandbox& sandbox,
+    const std::string& filename_encoding
+) {
     CompiledFilesystemSandbox compiled;
-    compiled.exec_cwd = compile_list(SANDBOX_EXEC_CWD, source_list(sandbox, SANDBOX_EXEC_CWD));
-    compiled.read = compile_list(SANDBOX_READ, source_list(sandbox, SANDBOX_READ));
-    compiled.write = compile_list(SANDBOX_WRITE, source_list(sandbox, SANDBOX_WRITE));
+    compiled.exec_cwd =
+        compile_list(SANDBOX_EXEC_CWD, source_list(sandbox, SANDBOX_EXEC_CWD), filename_encoding);
+    compiled.read =
+        compile_list(SANDBOX_READ, source_list(sandbox, SANDBOX_READ), filename_encoding);
+    compiled.write =
+        compile_list(SANDBOX_WRITE, source_list(sandbox, SANDBOX_WRITE), filename_encoding);
     return compiled;
 }
 

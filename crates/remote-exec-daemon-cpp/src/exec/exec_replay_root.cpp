@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/logging.h"
 #include "core/uuid.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
@@ -49,6 +50,28 @@ std::string short_name(std::uint32_t value) {
     char name[9];
     std::snprintf(name, sizeof(name), "%08lx", static_cast<unsigned long>(value));
     return name;
+}
+
+void remove_old_run(const std::string& path) {
+    try {
+        if (!path_utils::remove_tree(path)) {
+            const int code = errno;
+            REMOTE_EXEC_CPP_LOG(
+                LOG_WARN,
+                "exec_cleanup",
+                errno_error::operation_failed(
+                    "remove old exec replay directory `" + path + "`",
+                    code
+                )
+            );
+        }
+    } catch (const std::exception& error) {
+        REMOTE_EXEC_CPP_LOG(
+            LOG_WARN,
+            "exec_cleanup",
+            "remove old exec replay directory " + path + ": " + error.what()
+        );
+    }
 }
 
 } // namespace
@@ -107,29 +130,24 @@ void ExecReplayRoot::cleanup_legacy() {
             if (errno == ENOENT)
                 continue;
             const int error = errno;
-            throw std::runtime_error(
+            REMOTE_EXEC_CPP_LOG(
+                LOG_WARN,
+                "exec_cleanup",
                 errno_error::operation_failed(
                     "inspect old exec replay directory `" + old + "`",
                     error
                 )
             );
+            continue;
         }
-        if (metadata.is_directory && !metadata.is_symlink && !path_utils::remove_tree(old)) {
-            const int error = errno;
-            throw std::runtime_error(
-                errno_error::operation_failed(
-                    "remove old exec replay directory `" + old + "`",
-                    error
-                )
-            );
-        }
+        if (metadata.is_directory && !metadata.is_symlink)
+            remove_old_run(old);
     }
 }
 
 void ExecReplayRoot::prepare() {
     if (!run_dir_.empty())
         return;
-    cleanup_legacy();
     path_utils::create_parent_directories(path_utils::join_path(daemon_dir_, "prepare"));
     path_utils::set_path_mode(daemon_dir_, 0700U);
     const auto candidate = static_cast<std::uint32_t>(
@@ -152,7 +170,19 @@ void ExecReplayRoot::prepare() {
             throw std::runtime_error("replay run namespace is exhausted");
     }
     path_utils::set_path_mode(run, 0700U);
-    const auto entries = path_utils::read_directory_entries(daemon_dir_);
+    run_dir_ = run;
+    cleanup_legacy();
+    std::vector<path_utils::DirectoryEntryInfo> entries;
+    try {
+        entries = path_utils::read_directory_entries(daemon_dir_);
+    } catch (const std::exception& error) {
+        REMOTE_EXEC_CPP_LOG(
+            LOG_WARN,
+            "exec_cleanup",
+            "list old exec replay runs in " + daemon_dir_ + ": " + error.what()
+        );
+        return;
+    }
     for (const auto& entry : entries) {
         const auto path = path_utils::join_path(daemon_dir_, entry.name);
         std::string observed = entry.name;
@@ -162,15 +192,6 @@ void ExecReplayRoot::prepare() {
         }
         if (observed == short_name(slot) || !entry.is_directory || entry.is_symlink)
             continue;
-        if (!path_utils::remove_tree(path)) {
-            const int error = errno;
-            throw std::runtime_error(
-                errno_error::operation_failed(
-                    "remove stale exec replay directory `" + path + "`",
-                    error
-                )
-            );
-        }
+        remove_old_run(path);
     }
-    run_dir_ = run;
 }

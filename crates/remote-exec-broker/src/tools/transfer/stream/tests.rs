@@ -679,6 +679,7 @@ async fn import_setup_timeout_leaves_connection_usable() {
         }],
         source_endpoint_id: "daemon/instance".into(),
         compression: TransferCompression::None,
+        destination_symlink_mode: None,
     };
     let requester = link.clone();
     let first_open = open.clone();

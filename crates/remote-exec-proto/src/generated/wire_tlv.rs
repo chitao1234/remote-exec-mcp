@@ -3285,149 +3285,6 @@ impl Value for crate::rpc::FileReadRequest {
         })
     }
 }
-impl Value for crate::rpc::FileReadResponse {
-    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
-        let value = &self.output;
-        value.check_minor(_minor)?;
-        let value = &self.lines_returned;
-        value.check_minor(_minor)?;
-        if let Some(value) = &self.total_lines {
-            value.check_minor(_minor)?;
-        }
-        let value = &self.eof;
-        value.check_minor(_minor)?;
-        Ok(())
-    }
-    fn value_len(&self, _minor: u16) -> usize {
-        let mut length = 0;
-        let value = &self.output;
-        length += field_len(1, value, _minor);
-        let value = &self.lines_returned;
-        length += field_len(2, value, _minor);
-        if let Some(value) = &self.total_lines {
-            length += field_len(3, value, _minor);
-        }
-        let value = &self.eof;
-        length += field_len(4, value, _minor);
-        length
-    }
-    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
-        let value = &self.output;
-        field(_output, 1, value, _minor);
-        let value = &self.lines_returned;
-        field(_output, 2, value, _minor);
-        if let Some(value) = &self.total_lines {
-            field(_output, 3, value, _minor);
-        }
-        let value = &self.eof;
-        field(_output, 4, value, _minor);
-    }
-    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
-        let mut output = None;
-        let mut lines_returned = None;
-        let mut total_lines = None;
-        let mut eof = None;
-        let mut reader = Reader::new(_bytes);
-        while let Some(item) = reader.next_field()? {
-            match item.id {
-                1 => {
-                    if output.is_some() {
-                        return Err(CodecError::DuplicateField(1));
-                    }
-                    output = Some(Value::read_value(item.payload, _minor)?);
-                }
-                2 => {
-                    if lines_returned.is_some() {
-                        return Err(CodecError::DuplicateField(2));
-                    }
-                    lines_returned = Some(Value::read_value(item.payload, _minor)?);
-                }
-                3 => {
-                    if total_lines.is_some() {
-                        return Err(CodecError::DuplicateField(3));
-                    }
-                    total_lines = Some(Value::read_value(item.payload, _minor)?);
-                }
-                4 => {
-                    if eof.is_some() {
-                        return Err(CodecError::DuplicateField(4));
-                    }
-                    eof = Some(Value::read_value(item.payload, _minor)?);
-                }
-                _ => {}
-            }
-        }
-        Ok(Self {
-            output: output.ok_or(CodecError::MissingField(1))?,
-            lines_returned: lines_returned.ok_or(CodecError::MissingField(2))?,
-            total_lines,
-            eof: eof.ok_or(CodecError::MissingField(4))?,
-        })
-    }
-}
-impl Value for crate::rpc::FileWriteRequest {
-    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
-        let value = &self.path;
-        value.check_minor(_minor)?;
-        let value = &self.content;
-        value.check_minor(_minor)?;
-        let value = &self.max_bytes;
-        value.check_minor(_minor)?;
-        Ok(())
-    }
-    fn value_len(&self, _minor: u16) -> usize {
-        let mut length = 0;
-        let value = &self.path;
-        length += field_len(1, value, _minor);
-        let value = &self.content;
-        length += field_len(2, value, _minor);
-        let value = &self.max_bytes;
-        length += field_len(3, value, _minor);
-        length
-    }
-    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
-        let value = &self.path;
-        field(_output, 1, value, _minor);
-        let value = &self.content;
-        field(_output, 2, value, _minor);
-        let value = &self.max_bytes;
-        field(_output, 3, value, _minor);
-    }
-    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
-        let mut path = None;
-        let mut content = None;
-        let mut max_bytes = None;
-        let mut reader = Reader::new(_bytes);
-        while let Some(item) = reader.next_field()? {
-            match item.id {
-                1 => {
-                    if path.is_some() {
-                        return Err(CodecError::DuplicateField(1));
-                    }
-                    path = Some(Value::read_value(item.payload, _minor)?);
-                }
-                2 => {
-                    if content.is_some() {
-                        return Err(CodecError::DuplicateField(2));
-                    }
-                    content = Some(Value::read_value(item.payload, _minor)?);
-                }
-                3 => {
-                    if max_bytes.is_some() {
-                        return Err(CodecError::DuplicateField(3));
-                    }
-                    max_bytes = Some(Value::read_value(item.payload, _minor)?);
-                }
-                _ => {}
-            }
-        }
-        Ok(Self {
-            path: path.ok_or(CodecError::MissingField(1))?,
-            content: content.ok_or(CodecError::MissingField(2))?,
-            max_bytes: max_bytes.ok_or(CodecError::MissingField(3))?,
-        })
-    }
-}
 impl Value for crate::rpc::FileWriteResponse {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         let value = &self.created;
@@ -4229,142 +4086,6 @@ impl Value for crate::rpc::ImageReadRequest {
         })
     }
 }
-impl Value for crate::rpc::ImageReadResponse {
-    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
-        if let Some(value) = &self.detail {
-            value.check_minor(_minor)?;
-        }
-        let value = &self.mime_type;
-        value.check_minor(_minor)?;
-        let value = &self.bytes;
-        value.check_minor(_minor)?;
-        Ok(())
-    }
-    fn value_len(&self, _minor: u16) -> usize {
-        let mut length = 0;
-        if let Some(value) = &self.detail {
-            length += field_len(2, value, _minor);
-        }
-        let value = &self.mime_type;
-        length += field_len(3, value, _minor);
-        let value = &self.bytes;
-        length += field_len(4, value, _minor);
-        length
-    }
-    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
-        if let Some(value) = &self.detail {
-            field(_output, 2, value, _minor);
-        }
-        let value = &self.mime_type;
-        field(_output, 3, value, _minor);
-        let value = &self.bytes;
-        field(_output, 4, value, _minor);
-    }
-    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
-        let mut mime_type = None;
-        let mut bytes = None;
-        let mut detail = None;
-        let mut reader = Reader::new(_bytes);
-        while let Some(item) = reader.next_field()? {
-            match item.id {
-                3 => {
-                    if mime_type.is_some() {
-                        return Err(CodecError::DuplicateField(3));
-                    }
-                    mime_type = Some(Value::read_value(item.payload, _minor)?);
-                }
-                4 => {
-                    if bytes.is_some() {
-                        return Err(CodecError::DuplicateField(4));
-                    }
-                    bytes = Some(Value::read_value(item.payload, _minor)?);
-                }
-                2 => {
-                    if detail.is_some() {
-                        return Err(CodecError::DuplicateField(2));
-                    }
-                    detail = Some(Value::read_value(item.payload, _minor)?);
-                }
-                _ => {}
-            }
-        }
-        Ok(Self {
-            mime_type: mime_type.ok_or(CodecError::MissingField(3))?,
-            bytes: bytes.ok_or(CodecError::MissingField(4))?,
-            detail,
-        })
-    }
-}
-impl crate::message_codec::OwnedPayload for crate::rpc::ImageReadResponse {
-    fn into_message_body(
-        self,
-        _minor: u16,
-    ) -> Result<crate::message_codec::MessageBody, CodecError> {
-        self.check_minor(_minor)?;
-        let mut metadata = Vec::new();
-        let mut chunks = Vec::new();
-        if let Some(value) = &self.detail {
-            field(&mut metadata, 2, value, _minor);
-        }
-        let value = &self.mime_type;
-        field(&mut metadata, 3, value, _minor);
-        crate::id_tlv::write_uvarint(&mut metadata, 4);
-        crate::id_tlv::write_uvarint(&mut metadata, self.bytes.0.len() as u64);
-        chunks.push(bytes::Bytes::from(std::mem::take(&mut metadata)));
-        chunks.push(bytes::Bytes::from(self.bytes.0));
-        if !metadata.is_empty() {
-            chunks.push(bytes::Bytes::from(metadata));
-        }
-        Ok(crate::message_codec::MessageBody::from_chunks(chunks))
-    }
-}
-/// A read view borrowing text and binary fields from its complete message.
-#[derive(Debug, PartialEq)]
-pub struct ImageReadResponseView<'a> {
-    pub mime_type: &'a str,
-    pub bytes: &'a [u8],
-    pub detail: Option<&'a str>,
-}
-impl<'a> ImageReadResponseView<'a> {
-    pub fn decode(_bytes: &'a [u8], _minor: u16) -> Result<Self, CodecError> {
-        let mut mime_type = None;
-        let mut bytes = None;
-        let mut detail = None;
-        let mut reader = Reader::new(_bytes);
-        while let Some(item) = reader.next_field()? {
-            match item.id {
-                3 => {
-                    if mime_type.is_some() {
-                        return Err(CodecError::DuplicateField(3));
-                    }
-                    mime_type = Some(
-                        std::str::from_utf8(item.payload).map_err(|_| CodecError::InvalidValue)?,
-                    );
-                }
-                4 => {
-                    if bytes.is_some() {
-                        return Err(CodecError::DuplicateField(4));
-                    }
-                    bytes = Some(item.payload);
-                }
-                2 => {
-                    if detail.is_some() {
-                        return Err(CodecError::DuplicateField(2));
-                    }
-                    detail = Some(
-                        std::str::from_utf8(item.payload).map_err(|_| CodecError::InvalidValue)?,
-                    );
-                }
-                _ => {}
-            }
-        }
-        Ok(Self {
-            mime_type: mime_type.ok_or(CodecError::MissingField(3))?,
-            bytes: bytes.ok_or(CodecError::MissingField(4))?,
-            detail,
-        })
-    }
-}
 impl crate::wire_contract::TransferMode {
     pub fn wire_value(&self) -> &'static str {
         match self {
@@ -4584,6 +4305,65 @@ impl Value for crate::wire_contract::Root {
         })
     }
 }
+impl crate::wire_contract::TransferDestinationSymlinkMode {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::Follow => "follow",
+            Self::Replace => "replace",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "follow" => Some(Self::Follow),
+            "replace" => Some(Self::Replace),
+            _ => None,
+        }
+    }
+}
+impl Value for crate::wire_contract::TransferDestinationSymlinkMode {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        if _minor < 1 {
+            return Err(CodecError::UnsupportedMinor(_minor));
+        }
+        match self {
+            Self::Follow => {
+                if _minor < 1 {
+                    return Err(CodecError::UnsupportedMinor(_minor));
+                }
+                Ok(())
+            }
+            Self::Replace => {
+                if _minor < 1 {
+                    return Err(CodecError::UnsupportedMinor(_minor));
+                }
+                Ok(())
+            }
+        }
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        match self {
+            Self::Follow => 1u32.value_len(_minor),
+            Self::Replace => 2u32.value_len(_minor),
+        }
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        match self {
+            Self::Follow => 1u32.write_value(_output, _minor),
+            Self::Replace => 2u32.write_value(_output, _minor),
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        if _minor < 1 {
+            return Err(CodecError::UnsupportedMinor(_minor));
+        }
+        let id = u64::read_value(_bytes, _minor)?;
+        match id {
+            1 if _minor >= 1 => Ok(Self::Follow),
+            2 if _minor >= 1 => Ok(Self::Replace),
+            _ => Err(CodecError::UnknownVariant(id)),
+        }
+    }
+}
 impl Value for crate::wire_contract::ImportOpen {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         let value = &self.transfer_id;
@@ -4602,6 +4382,11 @@ impl Value for crate::wire_contract::ImportOpen {
         value.check_minor(_minor)?;
         let value = &self.compression;
         value.check_minor(_minor)?;
+        if _minor >= 1 {
+            if let Some(value) = &self.destination_symlink_mode {
+                value.check_minor(_minor)?;
+            }
+        }
         Ok(())
     }
     fn value_len(&self, _minor: u16) -> usize {
@@ -4622,6 +4407,11 @@ impl Value for crate::wire_contract::ImportOpen {
         length += field_len(7, value, _minor);
         let value = &self.compression;
         length += field_len(8, value, _minor);
+        if _minor >= 1 {
+            if let Some(value) = &self.destination_symlink_mode {
+                length += field_len(9, value, _minor);
+            }
+        }
         length
     }
     fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
@@ -4641,6 +4431,11 @@ impl Value for crate::wire_contract::ImportOpen {
         field(_output, 7, value, _minor);
         let value = &self.compression;
         field(_output, 8, value, _minor);
+        if _minor >= 1 {
+            if let Some(value) = &self.destination_symlink_mode {
+                field(_output, 9, value, _minor);
+            }
+        }
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
         let mut transfer_id = None;
@@ -4651,6 +4446,7 @@ impl Value for crate::wire_contract::ImportOpen {
         let mut roots = None;
         let mut source_endpoint_id = None;
         let mut compression = None;
+        let mut destination_symlink_mode = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
             match item.id {
@@ -4702,6 +4498,12 @@ impl Value for crate::wire_contract::ImportOpen {
                     }
                     compression = Some(Value::read_value(item.payload, _minor)?);
                 }
+                9 if _minor >= 1 => {
+                    if destination_symlink_mode.is_some() {
+                        return Err(CodecError::DuplicateField(9));
+                    }
+                    destination_symlink_mode = Some(Value::read_value(item.payload, _minor)?);
+                }
                 _ => {}
             }
         }
@@ -4714,6 +4516,7 @@ impl Value for crate::wire_contract::ImportOpen {
             roots: roots.ok_or(CodecError::MissingField(6))?,
             source_endpoint_id: source_endpoint_id.ok_or(CodecError::MissingField(7))?,
             compression: compression.ok_or(CodecError::MissingField(8))?,
+            destination_symlink_mode,
         })
     }
 }

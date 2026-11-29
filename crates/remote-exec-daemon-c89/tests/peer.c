@@ -97,6 +97,7 @@ typedef struct {
     rex_net *listener;
     rex_net *net;
     rex_yamux *mux;
+    rex_u16 protocol_minor;
     peer_stream streams[PEER_MAX_STREAMS];
     rex_buf daemon_log;
     rex_buf tx;
@@ -961,7 +962,7 @@ static void dump_wire_error(
 
     rex_arena_init(&arena);
     memset(&error, 0, sizeof(error));
-    if (rex_wire_Error_decode(body, &error, &arena, 0U, NULL) == REX_OK) {
+    if (rex_wire_Error_decode(body, &error, &arena, self->protocol_minor, NULL) == REX_OK) {
         failf_at(
             self,
             file,
@@ -1016,7 +1017,7 @@ static int send_exec_open(
     open.value.as_start.tty = tty;
     open.value.as_start.has_login = REX_FALSE;
     rex_buf_init(&body);
-    if (rex_wire_ExecOpen_write(&body, &open, 0U, NULL) != REX_OK) {
+    if (rex_wire_ExecOpen_write(&body, &open, self->protocol_minor, NULL) != REX_OK) {
         FAIL(self, "cannot encode ExecOpen");
         rex_buf_free(&body);
         return 0;
@@ -1070,7 +1071,7 @@ static int read_exec_opened(
             view_of(body.data, body.len),
             &opened,
             &arena,
-            0U,
+            self->protocol_minor,
             NULL
         )
         != REX_OK) {
@@ -1168,7 +1169,7 @@ static int resume_exec(
     open.value.as_resume.daemon_session_id = str_of(session_id);
     open.value.as_resume.from_offset = from_offset;
     rex_buf_init(&body);
-    if (rex_wire_ExecOpen_write(&body, &open, 0U, NULL) != REX_OK) {
+    if (rex_wire_ExecOpen_write(&body, &open, self->protocol_minor, NULL) != REX_OK) {
         FAIL(self, "cannot encode ExecResume");
         rex_buf_free(&body);
         return 0;
@@ -1207,7 +1208,7 @@ static int resume_exec_expect_error(
     open.value.as_resume.daemon_session_id = str_of(session_id);
     open.value.as_resume.from_offset = 0U;
     rex_buf_init(&body);
-    if (rex_wire_ExecOpen_write(&body, &open, 0U, NULL) != REX_OK) {
+    if (rex_wire_ExecOpen_write(&body, &open, self->protocol_minor, NULL) != REX_OK) {
         FAIL(self, "cannot encode ExecResume");
         rex_buf_free(&body);
         return 0;
@@ -1251,7 +1252,7 @@ static int send_takeover(peer *self, rex_u32 stream_id)
 
     memset(&takeover, 0, sizeof(takeover));
     rex_buf_init(&body);
-    ok = rex_wire_ExecTakeover_write(&body, &takeover, 0U, NULL) == REX_OK
+    ok = rex_wire_ExecTakeover_write(&body, &takeover, self->protocol_minor, NULL) == REX_OK
          && peer_send(self, stream_id, REX_MSG_EXEC_TAKEOVER, &body);
     rex_buf_free(&body);
     if (!ok)
@@ -1310,7 +1311,7 @@ static int read_exec_result_from(
                     view_of(body.data, body.len),
                     &replay,
                     &arena,
-                    0U,
+                    self->protocol_minor,
                     NULL
                 )
                 != REX_OK) {
@@ -1330,7 +1331,7 @@ static int read_exec_result_from(
                     view_of(body.data, body.len),
                     &chunk,
                     &arena,
-                    0U,
+                    self->protocol_minor,
                     NULL
                 )
                 != REX_OK) {
@@ -1380,7 +1381,7 @@ static int read_exec_result_from(
                     view_of(body.data, body.len),
                     terminal,
                     &arena,
-                    0U,
+                    self->protocol_minor,
                     NULL
                 )
                 != REX_OK) {
@@ -1412,7 +1413,7 @@ static int read_exec_result_from(
                     view_of(body.data, body.len),
                     &error,
                     &arena,
-                    0U,
+                    self->protocol_minor,
                     NULL
                 )
                 != REX_OK) {
@@ -1514,7 +1515,7 @@ static int exec_stop(peer *self, const char *session_id)
     stop.daemon_session_id = str_of(session_id);
     stop.cause = REX_WIRE_EXEC_CLOSE_CAUSE_STOPPED;
     rex_buf_init(&body);
-    ok = rex_wire_ExecStop_write(&body, &stop, 0U, NULL) == REX_OK
+    ok = rex_wire_ExecStop_write(&body, &stop, self->protocol_minor, NULL) == REX_OK
          && send_control_stream(
                 self,
                 REX_MSG_EXEC_STOP,
@@ -1536,7 +1537,7 @@ static int exec_release(peer *self, const char *session_id)
     release.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_ABANDON;
     release.mode.value.as_abandon = REX_WIRE_EXEC_CLOSE_CAUSE_ABANDONED;
     rex_buf_init(&body);
-    ok = rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK
+    ok = rex_wire_ExecRelease_write(&body, &release, self->protocol_minor, NULL) == REX_OK
          && send_control_stream(
                 self,
                 REX_MSG_EXEC_RELEASE,
@@ -1571,7 +1572,7 @@ static int exec_release_abandon_error(
     release.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_ABANDON;
     release.mode.value.as_abandon = REX_WIRE_EXEC_CLOSE_CAUSE_ABANDONED;
     rex_buf_init(&body);
-    if (rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK
+    if (rex_wire_ExecRelease_write(&body, &release, self->protocol_minor, NULL) == REX_OK
         && peer_open_stream(self, &stream_id)
         && peer_send(self, stream_id, REX_MSG_EXEC_RELEASE, &body)
         && read_error_code(self, stream_id, code, sizeof(code)))
@@ -1595,7 +1596,7 @@ static int exec_abandon_open(
     release.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_ABANDON;
     release.mode.value.as_abandon = REX_WIRE_EXEC_CLOSE_CAUSE_ABANDONED;
     rex_buf_init(&body);
-    ok = rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK
+    ok = rex_wire_ExecRelease_write(&body, &release, self->protocol_minor, NULL) == REX_OK
          && peer_open_stream(self, stream_id)
          && peer_send(self, *stream_id, REX_MSG_EXEC_RELEASE, &body);
     rex_buf_free(&body);
@@ -1631,7 +1632,7 @@ static int exec_stop_unknown(peer *self, const char *session_id)
     stop.daemon_session_id = str_of(session_id);
     stop.cause = REX_WIRE_EXEC_CLOSE_CAUSE_STOPPED;
     rex_buf_init(&body);
-    if (rex_wire_ExecStop_write(&body, &stop, 0U, NULL) == REX_OK
+    if (rex_wire_ExecStop_write(&body, &stop, self->protocol_minor, NULL) == REX_OK
         && peer_open_stream(self, &stream_id)
         && peer_send(self, stream_id, REX_MSG_EXEC_STOP, &body)
         && read_error_code(self, stream_id, code, sizeof(code)))
@@ -1655,7 +1656,7 @@ static int exec_release_committed(
     release.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_COMMITTED;
     release.mode.value.as_committed = final_offset;
     rex_buf_init(&body);
-    ok = rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK
+    ok = rex_wire_ExecRelease_write(&body, &release, self->protocol_minor, NULL) == REX_OK
          && send_control_stream(
                 self,
                 REX_MSG_EXEC_RELEASE,
@@ -1684,7 +1685,7 @@ static int exec_release_committed_error(
     release.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_COMMITTED;
     release.mode.value.as_committed = final_offset;
     rex_buf_init(&body);
-    if (rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK
+    if (rex_wire_ExecRelease_write(&body, &release, self->protocol_minor, NULL) == REX_OK
         && peer_open_stream(self, &stream_id)
         && peer_send(self, stream_id, REX_MSG_EXEC_RELEASE, &body)
         && read_error_code(self, stream_id, code, sizeof(code)))
@@ -1709,7 +1710,7 @@ static int open_input(
     start.content_bytes = content_bytes;
     start.has_pty_size = REX_FALSE;
     rex_buf_init(&body);
-    ok = rex_wire_ExecWriteStart_write(&body, &start, 0U, NULL) == REX_OK
+    ok = rex_wire_ExecWriteStart_write(&body, &start, self->protocol_minor, NULL) == REX_OK
          && peer_open_stream(self, stream_id)
          && peer_send(self, *stream_id, REX_MSG_EXEC_WRITE_START, &body);
     rex_buf_free(&body);
@@ -1763,7 +1764,7 @@ static int read_error_code(
             view_of(body.data, body.len),
             &error,
             &arena,
-            0U,
+            self->protocol_minor,
             NULL
         )
         == REX_OK
@@ -1822,7 +1823,7 @@ static void open_resume_expect_error(peer *self)
         str_of("00000000-0000-4000-8000-0000000000c3");
     open.value.as_resume.from_offset = 0U;
     rex_buf_init(&body);
-    if (rex_wire_ExecOpen_write(&body, &open, 0U, NULL) != REX_OK) {
+    if (rex_wire_ExecOpen_write(&body, &open, self->protocol_minor, NULL) != REX_OK) {
         FAIL(self, "cannot encode ExecResume");
         rex_buf_free(&body);
         return;
@@ -1868,7 +1869,7 @@ static int expect_write_response(
             view_of(body.data, body.len),
             &response,
             &arena,
-            0U,
+            self->protocol_minor,
             NULL
         )
             == REX_OK
@@ -2988,7 +2989,7 @@ static void test_interrupt(peer *self)
             view_of(body.data, body.len),
             &response,
             &arena,
-            0U,
+            self->protocol_minor,
             NULL
         )
             != REX_OK) {
@@ -3829,6 +3830,12 @@ static int handshake_control_as(
         rex_arena_reset(&arena);
         goto done;
     }
+    if (!CHECK_INT(self, "negotiated protocol minor", REX_PROTOCOL_MAX_MINOR,
+            welcome.protocol_minor)) {
+        rex_arena_reset(&arena);
+        goto done;
+    }
+    self->protocol_minor = welcome.protocol_minor;
     {
         rex_buf version;
 
@@ -3863,7 +3870,7 @@ static int handshake_control_as(
     memset(&activate, 0, sizeof(activate));
     activate.connection_id = str_of(connection_id);
     rex_buf_clear(&body);
-    if (rex_wire_Activate_write(&body, &activate, 0U, NULL) != REX_OK) {
+    if (rex_wire_Activate_write(&body, &activate, self->protocol_minor, NULL) != REX_OK) {
         FAIL(self, "cannot encode Activate");
         goto done;
     }
@@ -3899,7 +3906,7 @@ static int handshake_control_as(
             view_of(body.data, body.len),
             &activated,
             &arena,
-            0U,
+            self->protocol_minor,
             NULL
         )
             != REX_OK
@@ -4494,7 +4501,7 @@ static void transfer_capture_error(
         view_of(body->data, body->len),
         &error,
         &arena,
-        0U,
+        self->protocol_minor,
         NULL
     ) == REX_OK;
     if (!decoded) {
@@ -4609,7 +4616,7 @@ static int peer_transfer_full(
     if (!peer_open_stream(self, &source_stream))
         return 0;
     rex_buf_init(&body);
-    if (rex_wire_ExportOpen_write(&body, &export_open, 0U, NULL) != REX_OK
+    if (rex_wire_ExportOpen_write(&body, &export_open, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, source_stream, REX_MSG_EXPORT_OPEN, &body)) {
         FAIL(self, "cannot send ExportOpen");
         rex_buf_free(&body);
@@ -4631,7 +4638,7 @@ static int peer_transfer_full(
     }
     rex_arena_init(&arena);
     memset(&roots, 0, sizeof(roots));
-    if (rex_wire_Roots_decode(view_of(body.data, body.len), &roots, &arena, 0U, NULL)
+    if (rex_wire_Roots_decode(view_of(body.data, body.len), &roots, &arena, self->protocol_minor, NULL)
         != REX_OK) {
         rex_arena_reset(&arena);
         rex_buf_free(&body);
@@ -4649,10 +4656,12 @@ static int peer_transfer_full(
     import_open.roots = roots.roots;
     import_open.source_endpoint_id = roots.source_endpoint_id;
     import_open.compression = roots.compression;
+    import_open.has_destination_symlink_mode = REX_TRUE;
+    import_open.destination_symlink_mode = REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW;
     if (!peer_open_stream(self, &destination_stream))
         goto done;
     rex_buf_init(&body);
-    if (rex_wire_ImportOpen_write(&body, &import_open, 0U, NULL) != REX_OK
+    if (rex_wire_ImportOpen_write(&body, &import_open, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, destination_stream, REX_MSG_IMPORT_OPEN, &body)) {
         FAIL(self, "cannot send ImportOpen");
         rex_buf_free(&body);
@@ -4697,7 +4706,7 @@ static int peer_transfer_full(
                     view_of(body.data, body.len),
                     &source_complete,
                     &arena,
-                    0U,
+                    self->protocol_minor,
                     NULL
                 )
                 == REX_OK) {
@@ -4743,7 +4752,7 @@ static int peer_transfer_full(
                 view_of(body.data, body.len),
                 complete,
                 arena_ptr,
-                0U,
+                self->protocol_minor,
                 NULL
             )
             != REX_OK)
@@ -4973,7 +4982,7 @@ static void test_transfer_destination_error_partial(peer *self)
     if (!peer_open_stream(self, &source_stream))
         goto done;
     rex_buf_init(&body);
-    if (rex_wire_ExportOpen_write(&body, &export_open, 0U, NULL) != REX_OK
+    if (rex_wire_ExportOpen_write(&body, &export_open, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, source_stream, REX_MSG_EXPORT_OPEN, &body)) {
         FAIL(self, "cannot send partial ExportOpen");
         rex_buf_free(&body);
@@ -4996,7 +5005,7 @@ static void test_transfer_destination_error_partial(peer *self)
             view_of(body.data, body.len),
             &roots,
             &roots_arena,
-            0U,
+            self->protocol_minor,
             NULL
         )
         != REX_OK) {
@@ -5018,7 +5027,7 @@ static void test_transfer_destination_error_partial(peer *self)
     if (!peer_open_stream(self, &destination_stream))
         goto done;
     rex_buf_init(&body);
-    if (rex_wire_ImportOpen_write(&body, &import_open, 0U, NULL) != REX_OK
+    if (rex_wire_ImportOpen_write(&body, &import_open, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, destination_stream, REX_MSG_IMPORT_OPEN, &body)) {
         FAIL(self, "cannot send partial ImportOpen");
         rex_buf_free(&body);
@@ -5045,7 +5054,7 @@ static void test_transfer_destination_error_partial(peer *self)
             view_of(body.data, body.len),
             &accept,
             &accept_arena,
-            0U,
+            self->protocol_minor,
             NULL
         )
         != REX_OK) {
@@ -5059,7 +5068,7 @@ static void test_transfer_destination_error_partial(peer *self)
     root_start.root_index = 0U;
     root_start.name = ((rex_str *)accept.root_plan.items)[0];
     rex_buf_init(&body);
-    if (rex_wire_RootStart_write(&body, &root_start, 0U, NULL) != REX_OK
+    if (rex_wire_RootStart_write(&body, &root_start, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, destination_stream, REX_MSG_ROOT_START, &body)) {
         FAIL(self, "cannot send partial RootStart");
         rex_buf_free(&body);
@@ -5073,7 +5082,7 @@ static void test_transfer_destination_error_partial(peer *self)
     entry.kind = REX_WIRE_ENTRY_KIND_FILE;
     entry.size = 16U;
     rex_buf_init(&body);
-    if (rex_wire_EntryStart_write(&body, &entry, 0U, NULL) != REX_OK
+    if (rex_wire_EntryStart_write(&body, &entry, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, destination_stream, REX_MSG_ENTRY_START, &body)) {
         FAIL(self, "cannot send partial EntryStart");
         rex_buf_free(&body);
@@ -5095,7 +5104,7 @@ static void test_transfer_destination_error_partial(peer *self)
     peer_error.code = str_of("transfer_source_unsupported");
     peer_error.message = str_of("peer source failed");
     rex_buf_init(&body);
-    if (rex_wire_Error_write(&body, &peer_error, 0U, NULL) != REX_OK
+    if (rex_wire_Error_write(&body, &peer_error, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, destination_stream, REX_MSG_ERROR, &body)) {
         FAIL(self, "cannot send partial source error");
         rex_buf_free(&body);
@@ -5117,7 +5126,7 @@ static void test_transfer_destination_error_partial(peer *self)
             view_of(body.data, body.len),
             &reply,
             &reply_arena,
-            0U,
+            self->protocol_minor,
             NULL
         )
         != REX_OK) {
@@ -5901,7 +5910,7 @@ static void test_transfer_direct_abort(peer *self)
     if (!peer_open_stream(self, &stream))
         goto done;
     rex_buf_init(&body);
-    if (rex_wire_ExportOpen_write(&body, &export_open, 0U, NULL) != REX_OK
+    if (rex_wire_ExportOpen_write(&body, &export_open, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, stream, REX_MSG_EXPORT_OPEN, &body)) {
         FAIL(self, "cannot send direct abort ExportOpen");
         rex_buf_free(&body);
@@ -5919,7 +5928,7 @@ static void test_transfer_direct_abort(peer *self)
         rex_buf_free(&body);
         goto done;
     }
-    if (rex_wire_Roots_decode(view_of(body.data, body.len), &roots, &arena, 0U, NULL)
+    if (rex_wire_Roots_decode(view_of(body.data, body.len), &roots, &arena, self->protocol_minor, NULL)
         != REX_OK) {
         rex_buf_free(&body);
         FAIL(self, "cannot decode direct abort roots");
@@ -5934,7 +5943,7 @@ static void test_transfer_direct_abort(peer *self)
     accept.root_plan.count = 1U;
     accept.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
     rex_buf_init(&body);
-    if (rex_wire_TransferAccept_write(&body, &accept, 0U, NULL) != REX_OK
+    if (rex_wire_TransferAccept_write(&body, &accept, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, stream, REX_MSG_TRANSFER_ACCEPT, &body)) {
         FAIL(self, "cannot send direct abort accept");
         rex_buf_free(&body);
@@ -6373,7 +6382,7 @@ static void test_transfer_relative_rejected(peer *self)
     if (!peer_open_stream(self, &stream))
         return;
     rex_buf_init(&body);
-    if (rex_wire_ExportOpen_write(&body, &open, 0U, NULL) != REX_OK
+    if (rex_wire_ExportOpen_write(&body, &open, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, stream, REX_MSG_EXPORT_OPEN, &body)) {
         rex_buf_free(&body);
         return;

@@ -12,7 +12,7 @@ use remote_exec_proto::{
 use support::{spawn, test_helpers::DEFAULT_TEST_TARGET};
 
 #[tokio::test]
-async fn finite_read_timeout_follows_accepted_data_with_a_typed_error() {
+async fn stalled_file_read_resets_only_its_stream() {
     let fixture =
         spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, "request_timeout_ms = 500")
             .await;
@@ -37,15 +37,11 @@ async fn finite_read_timeout_follows_accepted_data_with_a_typed_error() {
     let (kind, first) = read_frame(&mut stream).await.unwrap();
     assert_eq!(kind, MessageKind::RawData);
     assert!(!first.is_empty());
-    tokio::time::sleep(Duration::from_millis(750)).await;
-    let result = tokio::time::timeout(
-        Duration::from_secs(3),
-        remote_exec_mux::file::read_file_response(&mut stream, 8 * 1024 * 1024),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(result, Err(RpcError::Remote(error))
-        if error.code.as_str() == "request_timeout"));
+    tokio::time::timeout(Duration::from_secs(3), stream.abort_handle().closed())
+        .await
+        .expect("the stalled response must reset while its receiver is idle");
+    let result = remote_exec_mux::file::read_file_response(&mut stream, 8 * 1024 * 1024).await;
+    assert!(matches!(result, Err(RpcError::Transport(_))), "{result:?}");
     mux.assert_alive().await;
 }
 
@@ -157,13 +153,13 @@ async fn malformed_file_text_after_streamed_data_returns_a_typed_error() {
 }
 
 #[tokio::test]
-async fn completed_read_keeps_success_while_its_final_data_is_backpressured() {
+async fn file_read_keeps_success_when_receive_progress_crosses_the_setup_deadline() {
     let fixture =
         spawn::spawn_daemon_with_extra_config(DEFAULT_TEST_TARGET, "request_timeout_ms = 500")
             .await;
-    // Output fits the initial window except its last bounded source chunk.
-    // That chunk determines EOF before its send waits for receive credit.
-    let content = "x".repeat(yamux::DEFAULT_CREDIT as usize - 16);
+    // Keep enough response data behind flow control to test pacing across
+    // the setup deadline before receiving the authoritative terminal.
+    let content = "x".repeat(3 * yamux::DEFAULT_CREDIT as usize);
     tokio::fs::write(fixture.workdir.join("complete.log"), &content)
         .await
         .unwrap();
@@ -178,14 +174,27 @@ async fn completed_read_keeps_success_while_its_final_data_is_backpressured() {
             },
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(750)).await;
+    let mut received = Vec::new();
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(125)).await;
+        // Drain enough data to advance the peer window before another idle interval.
+        for _ in 0..3 {
+            let (kind, bytes) = read_frame(&mut stream).await.unwrap();
+            assert_eq!(kind, MessageKind::RawData);
+            received.extend(bytes);
+        }
+    }
     let response = remote_exec_mux::file::read_file_response(&mut stream, 1024 * 1024)
         .await
         .unwrap();
     assert!(response.eof);
     assert_eq!(response.lines_returned, 1);
     assert_eq!(
-        response.output.bytes().filter(|byte| *byte == b'x').count(),
+        received
+            .into_iter()
+            .chain(response.output.bytes())
+            .filter(|byte| *byte == b'x')
+            .count(),
         content.len()
     );
     mux.assert_alive().await;

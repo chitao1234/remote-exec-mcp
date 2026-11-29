@@ -159,10 +159,7 @@ impl LocalDaemonClient {
     }
 
     pub async fn target_info(&self) -> Result<TargetInfoResponse, DaemonClientError> {
-        Ok(remote_exec_host::target_info_response(
-            &self.state,
-            env!("REMOTE_EXEC_BUILD_VERSION"),
-        ))
+        Ok(remote_exec_daemon::target_info_response(&self.state))
     }
 
     pub fn daemon_link(&self) -> Arc<crate::daemon_link::DaemonLink> {

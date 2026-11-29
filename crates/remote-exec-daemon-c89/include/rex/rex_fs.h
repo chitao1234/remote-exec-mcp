@@ -72,6 +72,14 @@ rex_result rex_fs_resolve_absolute(
     rex_size capacity,
     rex_fs_error *err
 );
+/* Resolves the parent of an absolute path, preserving its final entry even
+   when that entry is a symlink. Missing parent components are permitted. */
+rex_result rex_fs_resolve_entry(
+    const char *path,
+    char *out,
+    rex_size capacity,
+    rex_fs_error *err
+);
 
 rex_result rex_fs_open_read(
     const char *path,

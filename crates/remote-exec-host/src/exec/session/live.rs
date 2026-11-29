@@ -238,6 +238,11 @@ impl LiveSession {
 
     /// Remove this session's replay file once it is no longer needed.
     pub async fn discard_capture(&mut self) {
+        if let Err(error) = self.output.stop_process().await {
+            tracing::warn!(error = %format!("{error:#}"), "unstored exec process may still be running");
+        }
+        self.output.cancel_capture();
+        self.output.join_capture().await;
         if let Err(error) = self.output.cleanup().await {
             tracing::error!(%error, "failed to discard unstored exec replay capture");
         }
@@ -246,15 +251,16 @@ impl LiveSession {
 
 impl Drop for LiveSession {
     fn drop(&mut self) {
+        if self.output.cleanup_started() {
+            return;
+        }
         // The source's stop work retains physical ownership after this caller
         // disappears. A normal result never submits another group/tree kill.
         let output = self.output.clone();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
-                if output.exit_status().is_none() {
-                    if let Err(error) = output.stop_process().await {
-                        tracing::warn!(error = %format!("{error:#}"), "failed to stop unstored exec process");
-                    }
+                if let Err(error) = output.stop_process().await {
+                    tracing::warn!(error = %format!("{error:#}"), "unstored exec process may still be running");
                 }
                 output.cancel_capture();
                 output.join_capture().await;

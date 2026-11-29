@@ -28,4 +28,8 @@ Configuration: `config/daemon-c89.example.ini`.
 Reverse and direct modes, exec with replay/resume, and file transfer. Plain TCP.
 No TLS, PTY, forwarding, apply_patch, transcript, or sandbox.
 
+Daemon protocol 7.0 and 7.1 are negotiated per connection. Protocol 7.1 adds
+destination symlink follow/replace behavior for transfers; OS/2 paths use the
+same options, with no native symlink entries exposed by this backend.
+
 Optional OS/2 debugger: `make supervisor`; see `tools/supervisor/README.md`.

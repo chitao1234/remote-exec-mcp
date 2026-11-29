@@ -316,3 +316,156 @@ async fn c89_rust_transfer_multi_source_and_overwrite() {
     );
     assert_eq!(result["destination_state"], "merged");
 }
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_destination_symlink_policies() {
+    use std::os::unix::fs::symlink;
+
+    let deployment = MixedDeployment::spawn().await;
+    let root = deployment.root();
+    let source = deployment.rust().workdir.join("symlink-source.txt");
+    std::fs::write(&source, b"incoming").unwrap();
+    let file_target = root.join("actual-target.txt");
+    std::fs::write(&file_target, b"old").unwrap();
+    let file_link = root.join("different-link-name");
+    symlink(&file_target, &file_link).unwrap();
+
+    let result = deployment
+        .transfer(json!({
+            "source": {"target": RUST_TARGET, "path": source},
+            "destination": {"target": C89_TARGET, "path": file_link},
+            "create_parent": false,
+            "overwrite": "merge",
+            "destination_mode": "exact"
+        }))
+        .await;
+    assert_eq!(result["destination_symlink_mode"], "follow");
+    assert_eq!(result["resolved_destination"]["path"], json!(file_target));
+    assert_eq!(result["committed_paths"], json!([file_target]));
+    assert_eq!(std::fs::read(&file_target).unwrap(), b"incoming");
+    assert!(std::fs::symlink_metadata(&file_link).unwrap().is_symlink());
+
+    for overwrite in ["merge", "replace"] {
+        for dangling in [false, true] {
+            let referent = root.join(format!("referent-{overwrite}-{dangling}"));
+            if !dangling {
+                std::fs::write(&referent, b"untouched").unwrap();
+            }
+            let link = root.join(format!("replace-{overwrite}-{dangling}"));
+            symlink(&referent, &link).unwrap();
+            let result = deployment
+                .transfer(json!({
+                    "source": {"target": RUST_TARGET, "path": source},
+                    "destination": {"target": C89_TARGET, "path": link},
+                    "destination_symlink_mode": "replace",
+                    "create_parent": false,
+                    "overwrite": overwrite,
+                    "destination_mode": "exact"
+                }))
+                .await;
+            assert_eq!(result["resolved_destination"]["path"], json!(link));
+            assert_eq!(std::fs::read(&link).unwrap(), b"incoming");
+            assert!(!std::fs::symlink_metadata(&link).unwrap().is_symlink());
+            if dangling {
+                assert!(!referent.exists());
+            } else {
+                assert_eq!(std::fs::read(&referent).unwrap(), b"untouched");
+            }
+        }
+    }
+
+    let directory_target = root.join("actual-directory");
+    let directory_link = root.join("directory-link");
+    std::fs::create_dir(&directory_target).unwrap();
+    symlink(&directory_target, &directory_link).unwrap();
+    let result = deployment
+        .transfer(json!({
+            "source": {"target": RUST_TARGET, "path": source},
+            "destination": {"target": C89_TARGET, "path": directory_link},
+            "create_parent": false,
+            "overwrite": "merge"
+        }))
+        .await;
+    assert_eq!(result["resolved_destination_mode"], "into_directory");
+    assert_eq!(
+        std::fs::read(directory_target.join("symlink-source.txt")).unwrap(),
+        b"incoming"
+    );
+    assert!(
+        std::fs::symlink_metadata(&directory_link)
+            .unwrap()
+            .is_symlink()
+    );
+
+    let dangling = root.join("dangling-follow");
+    let missing_target = root.join("must-remain-missing");
+    symlink(&missing_target, &dangling).unwrap();
+    for (overwrite, code) in [
+        ("fail", "transfer_destination_exists"),
+        ("merge", "transfer_destination_unsupported"),
+        ("replace", "transfer_destination_unsupported"),
+    ] {
+        let result = deployment
+            .broker
+            .call_tool(
+                "transfer_files",
+                &json!({
+                    "source": {"target": RUST_TARGET, "path": source},
+                    "destination": {"target": C89_TARGET, "path": dangling},
+                    "destination_symlink_mode": "follow",
+                    "overwrite": overwrite,
+                    "create_parent": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(result.is_error, "{}", result.text_output());
+        let error = &result.structured_content["error"];
+        assert_eq!(error["code"], code, "{error}");
+        assert_eq!(
+            error["details"]["partial"]["destination_state"],
+            "unchanged"
+        );
+        assert!(!missing_target.exists());
+    }
+
+    // Replacing an alias to a source on the same daemon must not count as
+    // writing the source itself. Follow must detect the actual overlap.
+    let same_source = root.join("same-source");
+    let same_link = root.join("same-link");
+    std::fs::write(&same_source, b"same source").unwrap();
+    symlink(&same_source, &same_link).unwrap();
+    let overlap = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": C89_TARGET, "path": same_source},
+                "destination": {"target": C89_TARGET, "path": same_link},
+                "destination_symlink_mode": "follow",
+                "destination_mode": "exact",
+                "create_parent": false,
+            "overwrite": "merge"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(overlap.is_error, "{}", overlap.text_output());
+    assert_eq!(
+        overlap.structured_content["error"]["code"],
+        "transfer_destination_exists"
+    );
+    deployment
+        .transfer(json!({
+            "source": {"target": C89_TARGET, "path": same_source},
+            "destination": {"target": C89_TARGET, "path": same_link},
+            "destination_symlink_mode": "replace",
+            "destination_mode": "exact",
+            "create_parent": false,
+            "overwrite": "merge"
+        }))
+        .await;
+    assert!(!std::fs::symlink_metadata(&same_link).unwrap().is_symlink());
+    assert_eq!(std::fs::read(&same_source).unwrap(), b"same source");
+}

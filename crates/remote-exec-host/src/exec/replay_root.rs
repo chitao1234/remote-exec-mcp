@@ -58,13 +58,13 @@ impl ReplayRoot {
         Err(std::io::Error::other("replay file namespace is exhausted"))
     }
 
-    fn cleanup_legacy(&self) -> std::io::Result<()> {
+    fn cleanup_legacy(&self) {
         // Only canonical UUIDs have an unambiguous old directory spelling.
         // Do not reproduce the legacy sanitizer's aliases for arbitrary names.
         if !uuid::Uuid::parse_str(&self.inner.daemon_id)
             .is_ok_and(|id| id.to_string() == self.inner.daemon_id)
         {
-            return Ok(());
+            return;
         }
         let mut roots = vec![self.inner.config.dir.clone()];
         let default = ExecReplayConfig::default().dir;
@@ -77,31 +77,18 @@ impl ReplayRoot {
             let old = root.join(&self.inner.daemon_id);
             match std::fs::symlink_metadata(&old) {
                 Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                    std::fs::remove_dir_all(&old).map_err(|error| {
-                        io_context(
-                            error,
-                            format!("removing old exec replay directory `{}`", old.display()),
-                        )
-                    })?;
+                    remove_old_run(&old);
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
-                    return Err(io_context(
-                        error,
-                        format!(
-                            "preparing exec replay directory `{}`",
-                            self.inner.config.dir.display()
-                        ),
-                    ));
+                    tracing::warn!(path = %old.display(), %error, "checking old exec replay directory failed")
                 }
             }
         }
-        Ok(())
     }
 
     fn prepare(&self) -> std::io::Result<Run> {
-        self.cleanup_legacy()?;
         let daemon_dir = daemon_directory(&self.inner.config.dir, &self.inner.daemon_id);
         std::fs::create_dir_all(&daemon_dir).map_err(|error| {
             io_context(
@@ -137,32 +124,46 @@ impl ReplayRoot {
             }
         };
         restrict_to_owner(&path);
-        for item in std::fs::read_dir(&daemon_dir).map_err(|error| {
-            io_context(
-                error,
-                format!("listing exec replay directory `{}`", daemon_dir.display()),
-            )
-        })? {
-            let item = item?;
-            let current = item.file_name().to_string_lossy().eq_ignore_ascii_case(
-                path.file_name()
-                    .expect("run directory name")
-                    .to_str()
-                    .expect("hexadecimal run name"),
-            );
-            if !current && item.file_type()?.is_dir() {
-                std::fs::remove_dir_all(item.path()).map_err(|error| {
-                    io_context(
-                        error,
-                        format!(
-                            "removing stale exec replay directory `{}`",
-                            item.path().display()
-                        ),
-                    )
-                })?;
+        self.cleanup_legacy();
+        match std::fs::read_dir(&daemon_dir) {
+            Ok(items) => {
+                for item in items {
+                    let item = match item {
+                        Ok(item) => item,
+                        Err(error) => {
+                            tracing::warn!(path = %daemon_dir.display(), %error, "reading stale exec replay entry failed");
+                            continue;
+                        }
+                    };
+                    if item.file_name().to_string_lossy().eq_ignore_ascii_case(
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .expect("hexadecimal run name"),
+                    ) {
+                        continue;
+                    }
+                    match item.file_type() {
+                        Ok(kind) if kind.is_dir() => remove_old_run(&item.path()),
+                        Ok(_) => {}
+                        Err(error) => {
+                            tracing::warn!(path = %item.path().display(), %error, "checking stale exec replay entry failed")
+                        }
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(path = %daemon_dir.display(), %error, "listing stale exec replay directories failed")
             }
         }
         Ok(Run { path, next_file: 0 })
+    }
+}
+
+fn remove_old_run(path: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(path = %path.display(), %error, "removing old exec replay directory failed");
+        }
     }
 }
 
@@ -345,6 +346,29 @@ mod tests {
             .open()
             .unwrap();
         assert!(ambiguous.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_stale_run_does_not_block_a_new_run() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let first = ReplayRoot::new(config(root.path()), "daemon-a".into());
+        let capture = first.open().unwrap();
+        let old = capture.path().unwrap().parent().unwrap().to_path_buf();
+        drop(capture);
+        drop(first);
+        let orphan = old.join("orphan");
+        std::fs::write(&orphan, b"left by interrupted process").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let new = ReplayRoot::new(config(root.path()), "daemon-a".into()).open();
+        if old.exists() {
+            std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(orphan.exists());
+        }
+        assert!(new.unwrap().path().unwrap().exists());
     }
 
     #[tokio::test]

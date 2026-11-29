@@ -169,12 +169,6 @@ Json encode(const FileReadComplete& value);
 bool decode(const Json& value, FileReadRequest* out, std::string* error);
 Json encode(const FileReadRequest& value);
 
-bool decode(const Json& value, FileReadResponse* out, std::string* error);
-Json encode(const FileReadResponse& value);
-
-bool decode(const Json& value, FileWriteRequest* out, std::string* error);
-Json encode(const FileWriteRequest& value);
-
 bool decode(const Json& value, FileWriteResponse* out, std::string* error);
 Json encode(const FileWriteResponse& value);
 
@@ -217,9 +211,6 @@ Json encode(const ImageReadComplete& value);
 bool decode(const Json& value, ImageReadRequest* out, std::string* error);
 Json encode(const ImageReadRequest& value);
 
-bool decode(const Json& value, ImageReadResponse* out, std::string* error);
-Json encode(const ImageReadResponse& value);
-
 bool decode(const Json& value, TransferMode* out, std::string* error);
 Json encode(TransferMode value);
 
@@ -231,6 +222,9 @@ Json encode(RootKind value);
 
 bool decode(const Json& value, Root* out, std::string* error);
 Json encode(const Root& value);
+
+bool decode(const Json& value, TransferDestinationSymlinkMode* out, std::string* error);
+Json encode(TransferDestinationSymlinkMode value);
 
 bool decode(const Json& value, ImportOpen* out, std::string* error);
 Json encode(const ImportOpen& value);

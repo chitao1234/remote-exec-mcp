@@ -43,21 +43,6 @@ bool require_integer(const Json& value, const char* field, std::string* error) {
     return true;
 }
 
-bool decode_u8(const Json& value, std::uint8_t* out, const char* field, std::string* error) {
-    if (!require_integer(value, field, error)) {
-        return false;
-    }
-    if (!value.is_number_unsigned() && value.get<std::int64_t>() < 0) {
-        return fail(std::string(field) + " must not be negative", error);
-    }
-    const auto raw = value.get<std::uint64_t>();
-    if (raw > static_cast<std::uint64_t>(std::numeric_limits<std::uint8_t>::max())) {
-        return fail(std::string(field) + " is out of range", error);
-    }
-    *out = static_cast<std::uint8_t>(raw);
-    return true;
-}
-
 bool decode_u16(const Json& value, std::uint16_t* out, const char* field, std::string* error) {
     if (!require_integer(value, field, error)) {
         return false;
@@ -2571,102 +2556,6 @@ Json encode(const FileReadRequest& value) {
     return out;
 }
 
-bool decode(const Json& value, FileReadResponse* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("FileReadResponse must be an object", error);
-    }
-    {
-        const auto it = value.find("output");
-        if (it == value.end()) {
-            return fail("FileReadResponse.output is required", error);
-        }
-        if (!decode_string(*it, &out->output, "FileReadResponse.output", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("lines_returned");
-        if (it == value.end()) {
-            return fail("FileReadResponse.lines_returned is required", error);
-        }
-        if (!decode_u64(*it, &out->lines_returned, "FileReadResponse.lines_returned", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("total_lines");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_u64(*it, &out->total_lines.value, "FileReadResponse.total_lines", error)) {
-                return false;
-            }
-            out->total_lines.has = true;
-        }
-    }
-    {
-        const auto it = value.find("eof");
-        if (it == value.end()) {
-            return fail("FileReadResponse.eof is required", error);
-        }
-        if (!decode_bool(*it, &out->eof, "FileReadResponse.eof", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const FileReadResponse& value) {
-    Json out = Json::object();
-    out["output"] = value.output;
-    out["lines_returned"] = value.lines_returned;
-    if (value.total_lines.has) {
-        out["total_lines"] = value.total_lines.value;
-    }
-    out["eof"] = value.eof;
-    return out;
-}
-
-bool decode(const Json& value, FileWriteRequest* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("FileWriteRequest must be an object", error);
-    }
-    {
-        const auto it = value.find("path");
-        if (it == value.end()) {
-            return fail("FileWriteRequest.path is required", error);
-        }
-        if (!decode_string(*it, &out->path, "FileWriteRequest.path", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("content");
-        if (it == value.end()) {
-            return fail("FileWriteRequest.content is required", error);
-        }
-        if (!decode_string(*it, &out->content, "FileWriteRequest.content", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("max_bytes");
-        if (it == value.end()) {
-            return fail("FileWriteRequest.max_bytes is required", error);
-        }
-        if (!decode_u64(*it, &out->max_bytes, "FileWriteRequest.max_bytes", error)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-Json encode(const FileWriteRequest& value) {
-    Json out = Json::object();
-    out["path"] = value.path;
-    out["content"] = value.content;
-    out["max_bytes"] = value.max_bytes;
-    return out;
-}
-
 bool decode(const Json& value, FileWriteResponse* out, std::string* error) {
     if (!value.is_object()) {
         return fail("FileWriteResponse must be an object", error);
@@ -3209,56 +3098,6 @@ Json encode(const ImageReadRequest& value) {
     return out;
 }
 
-bool decode(const Json& value, ImageReadResponse* out, std::string* error) {
-    if (!value.is_object()) {
-        return fail("ImageReadResponse must be an object", error);
-    }
-    {
-        const auto it = value.find("mime_type");
-        if (it == value.end()) {
-            return fail("ImageReadResponse.mime_type is required", error);
-        }
-        if (!decode_string(*it, &out->mime_type, "ImageReadResponse.mime_type", error)) {
-            return false;
-        }
-    }
-    {
-        const auto it = value.find("bytes");
-        if (it == value.end()) {
-            return fail("ImageReadResponse.bytes is required", error);
-        }
-        if (!(*it).is_array())
-            return fail("ImageReadResponse.bytes must be bytes", error);
-        out->bytes.clear();
-        for (const auto& byte : *it) {
-            std::uint8_t decoded;
-            if (!decode_u8(byte, &decoded, "ImageReadResponse.bytes", error))
-                return false;
-            out->bytes.push_back(decoded);
-        }
-    }
-    {
-        const auto it = value.find("detail");
-        if (it != value.end() && !it->is_null()) {
-            if (!decode_string(*it, &out->detail.value, "ImageReadResponse.detail", error)) {
-                return false;
-            }
-            out->detail.has = true;
-        }
-    }
-    return true;
-}
-
-Json encode(const ImageReadResponse& value) {
-    Json out = Json::object();
-    out["mime_type"] = value.mime_type;
-    out["bytes"] = value.bytes;
-    if (value.detail.has) {
-        out["detail"] = value.detail.value;
-    }
-    return out;
-}
-
 bool decode(const Json& value, TransferMode* out, std::string* error) {
     if (!value.is_string()) {
         return fail("TransferMode must be a string", error);
@@ -3405,6 +3244,32 @@ Json encode(const Root& value) {
     return out;
 }
 
+bool decode(const Json& value, TransferDestinationSymlinkMode* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("TransferDestinationSymlinkMode must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "follow") {
+        *out = TransferDestinationSymlinkMode::Follow;
+        return true;
+    }
+    if (text == "replace") {
+        *out = TransferDestinationSymlinkMode::Replace;
+        return true;
+    }
+    return fail("unknown TransferDestinationSymlinkMode value", error);
+}
+
+Json encode(TransferDestinationSymlinkMode value) {
+    switch (value) {
+    case TransferDestinationSymlinkMode::Follow:
+        return "follow";
+    case TransferDestinationSymlinkMode::Replace:
+        return "replace";
+    }
+    return "";
+}
+
 bool decode(const Json& value, ImportOpen* out, std::string* error) {
     if (!value.is_object()) {
         return fail("ImportOpen must be an object", error);
@@ -3489,6 +3354,15 @@ bool decode(const Json& value, ImportOpen* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("destination_symlink_mode");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->destination_symlink_mode.value, error)) {
+                return false;
+            }
+            out->destination_symlink_mode.has = true;
+        }
+    }
     return true;
 }
 
@@ -3505,6 +3379,9 @@ Json encode(const ImportOpen& value) {
     }
     out["source_endpoint_id"] = value.source_endpoint_id;
     out["compression"] = encode(value.compression);
+    if (value.destination_symlink_mode.has) {
+        out["destination_symlink_mode"] = encode(value.destination_symlink_mode.value);
+    }
     return out;
 }
 

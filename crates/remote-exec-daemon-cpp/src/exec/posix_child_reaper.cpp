@@ -237,7 +237,7 @@ private:
                         const auto failure = std::current_exception();
                         if (!delivery_failure)
                             delivery_failure = failure;
-                        log_message(
+                        REMOTE_EXEC_CPP_LOG(
                             LOG_ERROR,
                             "posix_child_reaper",
                             "pid=" + std::to_string(child->pid)
@@ -275,10 +275,11 @@ private:
                 while (posix_fd::read_retry(input_.get(), bytes, sizeof(bytes)) > 0) {
                 }
             } else if (ready < 0 && errno != EINTR) {
-                log_message(
+                const int error = errno;
+                REMOTE_EXEC_CPP_LOG(
                     LOG_ERROR,
                     "posix_child_reaper",
-                    errno_error::operation_failed("poll", errno)
+                    errno_error::operation_failed("poll", error)
                 );
                 return;
             }

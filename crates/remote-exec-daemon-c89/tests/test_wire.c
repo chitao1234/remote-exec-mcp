@@ -513,6 +513,53 @@ static void test_vector_trailing_bytes(void)
     rex_arena_reset(&arena);
 }
 
+static void test_import_minor_one(void)
+{
+    /* Independent ID-TLV vector: eight baseline fields, then optional field 9. */
+    rex_u8 bytes[] = {
+        1U, 1U, 't', 2U, 2U, '/', 'd', 3U, 1U, 1U, 4U, 1U, 2U,
+        5U, 1U, 0U, 6U, 1U, 0U, 7U, 1U, 's', 8U, 1U, 1U,
+        9U, 1U, 1U
+    };
+    rex_wire_ImportOpen value;
+    rex_arena arena;
+    rex_buf encoded;
+    unsigned minor;
+
+    rex_arena_init(&arena);
+    rex_buf_init(&encoded);
+    for (minor = 0U; minor <= 1U; ++minor) {
+        CHECK(rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value,
+            &arena, (rex_u16)minor, NULL) == REX_OK);
+        CHECK(value.has_destination_symlink_mode == (minor == 1U));
+        if (minor == 1U)
+            CHECK(value.destination_symlink_mode == REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW);
+        /* Writing minor zero must omit field 9 even if the value contains it. */
+        value.has_destination_symlink_mode = REX_TRUE;
+        value.destination_symlink_mode = REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW;
+        CHECK(rex_wire_ImportOpen_write(&encoded, &value, (rex_u16)minor, NULL) == REX_OK);
+        CHECK(encoded.len == sizeof(bytes) - (minor == 0U ? 3U : 0U));
+        CHECK(memcmp(encoded.data, bytes, encoded.len) == 0);
+        CHECK(rex_wire_ImportOpen_size(&value, (rex_u16)minor) == encoded.len);
+        rex_buf_clear(&encoded);
+        rex_arena_reset(&arena);
+    }
+    bytes[sizeof(bytes) - 1U] = 2U;
+    CHECK(rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value,
+        &arena, 1U, NULL) == REX_OK);
+    CHECK(value.destination_symlink_mode == REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_REPLACE);
+    rex_arena_reset(&arena);
+    bytes[sizeof(bytes) - 1U] = 3U;
+    CHECK(rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value,
+        &arena, 1U, NULL) == REX_ERR_INVALID);
+    rex_arena_reset(&arena);
+    CHECK(rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value,
+        &arena, 0U, NULL) == REX_OK);
+    CHECK(!value.has_destination_symlink_mode);
+    rex_arena_reset(&arena);
+    rex_buf_free(&encoded);
+}
+
 int main(void)
 {
     test_varint();
@@ -524,6 +571,7 @@ int main(void)
     test_contract_tables();
     test_empty_envelope();
     test_vector_trailing_bytes();
+    test_import_minor_one();
     if (failures != 0) {
         fprintf(stderr, "%d wire test failure(s)\n", failures);
         return 1;

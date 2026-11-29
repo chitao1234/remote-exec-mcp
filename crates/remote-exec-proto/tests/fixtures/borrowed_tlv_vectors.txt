@@ -5,10 +5,6 @@ output_missing_offset 02 03 45 4e 44
 output_duplicate_text 01 01 64 02 03 45 4e 44 02 00
 output_invalid_text 01 01 64 02 01 ff
 output_truncated_text 01 01 64 02 02 45
-image_optional_empty 02 00 03 07 69 6d 61 67 65 2f 78 04 04 00 ff 22 5c
-image_missing_bytes 03 07 69 6d 61 67 65 2f 78
-image_duplicate_bytes 03 07 69 6d 61 67 65 2f 78 04 00 04 00
-image_invalid_mime 03 01 ff 04 00
 borrow_baseline 07 02 6f 6b
 borrow_additions 04 01 01 07 02 6f 6b 09 00
 borrow_invalid_later_text 09 01 ff 07 02 6f 6b

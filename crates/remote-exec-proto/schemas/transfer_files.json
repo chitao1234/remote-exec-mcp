@@ -31,6 +31,22 @@
         "into_directory"
       ]
     },
+    "destination_symlink_mode": {
+      "description": "How a destination root symlink is handled during import.",
+      "default": "follow",
+      "oneOf": [
+        {
+          "description": "Follow the root symlink and operate on its target.",
+          "type": "string",
+          "const": "follow"
+        },
+        {
+          "description": "Replace the root symlink itself.",
+          "type": "string",
+          "const": "replace"
+        }
+      ]
+    },
     "exclude": {
       "type": "array",
       "items": {

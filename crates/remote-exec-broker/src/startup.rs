@@ -493,6 +493,7 @@ mod tests {
                 port_forward_limits: Default::default(),
                 max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 reverse: None,
+                reverse_listeners: BTreeMap::new(),
                 targets: BTreeMap::new(),
                 local: Some(LocalConfig::Embedded(Box::new(LocalTargetConfig {
                     default_workdir: tempdir.path().to_path_buf(),
@@ -552,6 +553,7 @@ mod tests {
                 port_forward_limits: Default::default(),
                 max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 reverse: None,
+                reverse_listeners: BTreeMap::new(),
                 targets: BTreeMap::new(),
                 local: Some(LocalConfig::Embedded(Box::new(LocalTargetConfig {
                     default_workdir: tempdir.path().to_path_buf(),
@@ -603,6 +605,7 @@ mod tests {
             DEFAULT_TEST_TARGET.to_string(),
             TargetConfig {
                 base_url: "https://127.0.0.1:9443".to_string(),
+                reverse_listener: None,
                 alternative_addresses: Vec::new(),
                 timeouts: TargetTimeoutConfig::default(),
                 ca_pem: Some("/tmp/ca.pem".into()),
@@ -636,8 +639,10 @@ mod tests {
                 port_forward_limits: Default::default(),
                 max_exec_sessions: DEFAULT_MAX_EXEC_SESSIONS,
                 reverse: None,
+                reverse_listeners: BTreeMap::new(),
                 targets,
                 local: None,
+                admin: None,
             }
             .into_validated()
             .unwrap(),

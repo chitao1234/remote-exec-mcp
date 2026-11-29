@@ -708,7 +708,7 @@ async fn invalid_or_missing_takeover_stops_provisional_exec_and_releases_its_slo
 
 #[cfg(unix)]
 #[tokio::test]
-async fn exec_start_deadline_keeps_eviction_owned_and_does_not_spawn_the_waiter() {
+async fn capacity_eviction_reuses_the_slot_when_replay_removal_fails() {
     let fixture = spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
         "request_timeout_ms = 1500\nmax_open_sessions = 1\nmax_sessions_per_broker = 1\n",
@@ -718,30 +718,15 @@ async fn exec_start_deadline_keeps_eviction_owned_and_does_not_spawn_the_waiter(
     let first = start_detached(&mux, "printf retained", false).await;
     let mut output = attach(&mux, &first.daemon_session_id, 0).await;
     assert_eq!(collect_to_exit(&mut output).await.0, "retained");
+    drop(output);
     let capture = source_file(&fixture);
-    let fault = support::FileCleanupFault::new(&capture);
-    let mut incoming = mux
-        .write_request::<remote_exec_proto::generated::messages::message::ExecOpen>(&request(
-            "touch must-not-run",
-            false,
-        ))
-        .await;
-    let error = tokio::time::timeout(
-        Duration::from_secs(4),
-        read_reply::<remote_exec_proto::generated::messages::message::ExecOpened>(&mut incoming),
-    )
-    .await
-    .expect("the start deadline must expire while eviction is pending")
-    .unwrap_err();
-    assert!(matches!(error, remote_exec_mux::RpcError::Remote(error)
-        if error.code.as_str() == "request_timeout" && error.message.is_empty()));
-    assert!(capture.is_dir());
+    let _fault = support::FileCleanupFault::new(&capture);
 
-    fault.restore();
+    tokio::time::timeout(Duration::from_secs(4), assert_exec_capacity_reusable(&mux))
+        .await
+        .expect("cleanup failure must return the source slot");
     gone(&mux, &first.daemon_session_id).await;
-    assert!(!capture.exists());
-    assert_exec_capacity_reusable(&mux).await;
-    assert!(!fixture.workdir.join("must-not-run").exists());
+    assert!(capture.join("blocker").exists());
 }
 
 #[cfg(unix)]
@@ -1132,7 +1117,7 @@ async fn incomplete_release_at_every_byte_keeps_a_finished_source_until_complete
 
 #[cfg(unix)]
 #[tokio::test]
-async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellation() {
+async fn release_cleanup_error_is_final_and_releases_quota() {
     let fixture = spawn::spawn_daemon_with_extra_config(
         DEFAULT_TEST_TARGET,
         "max_open_sessions = 1\nmax_sessions_per_broker = 1\n",
@@ -1142,9 +1127,10 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
     let response = start_detached(&mux, "printf retained", false).await;
     let mut output = attach(&mux, &response.daemon_session_id, 0).await;
     let (_, exit) = collect_to_exit(&mut output).await;
+    drop(output);
     let path = source_file(&fixture);
-    let fault = support::FileCleanupFault::new(&path);
-    let mut first = mux
+    let _fault = support::FileCleanupFault::new(&path);
+    let mut release = mux
         .write_request::<remote_exec_proto::generated::messages::message::ExecRelease>(
             &ExecRelease {
                 daemon_session_id: response.daemon_session_id.clone(),
@@ -1152,52 +1138,22 @@ async fn release_cleanup_error_keeps_quota_and_continues_after_waiter_cancellati
             },
         )
         .await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(150), read_frame(&mut first))
-            .await
-            .is_err()
-    );
-    drop(first);
-    let mut control = mux
-        .exec_write(&ExecWriteRequest {
-            daemon_session_id: response.daemon_session_id.clone(),
-            chars: String::new(),
-            pty_size: None,
-        })
-        .await;
-    let retained: ExecControlResponse = read_reply::<
-        remote_exec_proto::generated::messages::message::ExecWriteResponse,
-    >(&mut control)
-    .await
-    .unwrap();
-    assert_eq!(retained.daemon_session_id, response.daemon_session_id);
-    let mut second = mux
-        .write_request::<remote_exec_proto::generated::messages::message::ExecRelease>(
-            &ExecRelease {
-                daemon_session_id: response.daemon_session_id.clone(),
-                mode: ExecReleaseMode::Committed(exit.final_offset),
-            },
-        )
-        .await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), read_frame(&mut second))
-            .await
-            .is_err()
-    );
-    fault.restore();
-    let _: ExecReleased = tokio::time::timeout(
+    let error = tokio::time::timeout(
         Duration::from_secs(3),
-        read_reply::<remote_exec_proto::generated::messages::message::ExecReleased>(&mut second),
+        read_reply::<remote_exec_proto::generated::messages::message::ExecReleased>(&mut release),
     )
     .await
-    .unwrap()
-    .unwrap();
-    assert!(!path.exists());
+    .expect("release must answer while the deletion fault remains")
+    .unwrap_err();
+    let remote_exec_mux::RpcError::Remote(error) = error else {
+        panic!("expected a structured cleanup error, got {error:?}");
+    };
+    assert_eq!(error.code.as_str(), "internal_error");
+    assert_eq!(error.operation.as_deref(), Some("exec_cleanup"));
+    assert!(!error.retryable);
     gone(&mux, &response.daemon_session_id).await;
-    let next = start_detached(&mux, "printf reused", false).await;
-    let mut output = attach(&mux, &next.daemon_session_id, 0).await;
-    assert_eq!(collect_to_exit(&mut output).await.0, "reused");
-    release(&mux, &next.daemon_session_id, ExecReleaseMode::Committed(6)).await;
+    assert_exec_capacity_reusable(&mux).await;
+    assert!(path.join("blocker").exists());
 }
 
 #[cfg(unix)]

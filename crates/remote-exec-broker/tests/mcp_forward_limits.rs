@@ -802,7 +802,7 @@ async fn new_open_preserves_published_and_unread_terminal_history_outside_live_q
 }
 
 #[tokio::test]
-async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_result() {
+async fn unconfirmed_close_releases_live_quota_and_preserves_the_terminal_result() {
     use std::time::Duration;
     use support::test_helpers::{DEFAULT_TEST_TARGET, ReadinessWaitOutcome, poll_until_ready};
 
@@ -910,10 +910,9 @@ async fn unconfirmed_close_releases_live_quota_and_keeps_cleanup_and_terminal_re
     );
     let next = open_while_rotating(&fixture, &request).await;
     let next_id = next.structured_content["forwards"][0]["forward_id"].clone();
+    // The daemon already received the request. Its eventual result cannot
+    // change the broker's published close result.
     barrier.release();
-    tokio::time::timeout(Duration::from_secs(3), stub.wait_removed(id))
-        .await
-        .expect("cleanup resumes without a second close");
     fixture
         .call_tool(
             "forward_ports",

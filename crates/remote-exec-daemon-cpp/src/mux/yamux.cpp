@@ -643,6 +643,10 @@ bool Connection::queue_frame(
     OutputFrame frame;
     std::copy(encoded.begin(), encoded.end(), frame.header.begin());
     frame.body = std::move(payload);
+    if (type == FrameType::Data && (payload_len || has_frame_flag(flags, FrameFlag::Fin))) {
+        frame.data_stream = stream_id;
+        frame.data_fin = has_frame_flag(flags, FrameFlag::Fin);
+    }
     output_bytes_ += YAMUX_HEADER_LEN + payload_len;
     output_.push_back(std::move(frame));
     return true;

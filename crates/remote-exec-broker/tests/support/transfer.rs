@@ -12,6 +12,7 @@ pub fn exact_transfer(
     serde_json::json!({
         "source": {"target": source_target, "path": source.display().to_string()},
         "destination": {"target": destination_target, "path": destination.display().to_string()},
+        "destination_symlink_mode": "replace",
         "destination_mode": "exact", "overwrite": overwrite, "create_parent": create_parent,
     })
 }

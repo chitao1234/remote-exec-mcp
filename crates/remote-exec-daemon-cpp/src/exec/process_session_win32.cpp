@@ -425,7 +425,7 @@ void stop_uninstalled_process(HANDLE process, DWORD pid) {
         if (pid && win32_process_tree::process_tree_snapshot_supported())
             (void)win32_process_tree::terminate_process_descendants(pid);
     } catch (...) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_launch_cleanup",
             "descendants of pid=" + std::to_string(pid) + ": "
@@ -435,7 +435,7 @@ void stop_uninstalled_process(HANDLE process, DWORD pid) {
     try {
         (void)win32_process_tree::terminate_and_wait(process);
     } catch (...) {
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_WARN,
             "exec_launch_cleanup",
             "root pid=" + std::to_string(pid) + ": " + exception_message(std::current_exception())
@@ -585,6 +585,27 @@ bool needs_pipe_eof_fallback() {
     return (GetVersion() & 0x80000000UL) != 0U;
 }
 
+UniqueHandle create_exit_cancel_event() {
+    UniqueHandle event(CreateEvent(nullptr, TRUE, FALSE, nullptr));
+    if (!event.valid())
+        throw std::runtime_error(last_error_message("CreateEvent(exec exit)"));
+    return event;
+}
+
+void wait_for_process_exit(HANDLE process, HANDLE cancel, int* exit_code, int* signal) {
+    *signal = 0;
+    const HANDLE handles[] = {process, cancel};
+    const DWORD status = WaitForMultipleObjects(2U, handles, FALSE, INFINITE);
+    if (status == WAIT_OBJECT_0 + 1U)
+        return;
+    if (status != WAIT_OBJECT_0)
+        throw std::runtime_error(last_error_message("WaitForMultipleObjects(exec exit)"));
+    DWORD raw_exit_code = 0;
+    if (GetExitCodeProcess(process, &raw_exit_code) == 0)
+        throw std::runtime_error(last_error_message("GetExitCodeProcess(exec exit)"));
+    *exit_code = static_cast<int>(raw_exit_code);
+}
+
 class Win32ProcessSession : public ProcessSession {
 public:
     Win32ProcessSession(
@@ -683,17 +704,10 @@ public:
     }
 
     void wait_for_exit(int* exit_code, int* signal) override {
-        *signal = 0;
-        if (!process_handle_.valid()
-            || WaitForSingleObject(process_handle_.get(), INFINITE) != WAIT_OBJECT_0) {
-            throw std::runtime_error(last_error_message("WaitForSingleObject(exec exit)"));
-        }
-        DWORD raw_exit_code = 0;
-        if (GetExitCodeProcess(process_handle_.get(), &raw_exit_code) == 0) {
-            throw std::runtime_error(last_error_message("GetExitCodeProcess(exec exit)"));
-        }
-        *exit_code = static_cast<int>(raw_exit_code);
+        wait_for_process_exit(process_handle_.get(), exit_cancel_.get(), exit_code, signal);
     }
+
+    void cancel_exit_wait() override { SetEvent(exit_cancel_.get()); }
 
     void terminate() override {
         std::lock_guard<std::mutex> lock(stop_mutex_);
@@ -716,7 +730,7 @@ public:
             if (!failure)
                 failure = std::current_exception();
             else
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_WARN,
                     "exec_cleanup",
                     "root pid=" + std::to_string(process_id_) + ": "
@@ -732,6 +746,7 @@ private:
     CanonicalTextFilter canonical_filter_;
     std::mutex stop_mutex_;
     UniqueHandle process_handle_;
+    UniqueHandle exit_cancel_ = create_exit_cancel_event();
     DWORD process_id_;
     UniqueHandle stdin_write_;
     UniqueHandle stdout_read_;
@@ -1097,17 +1112,10 @@ public:
     }
 
     void wait_for_exit(int* exit_code, int* signal) override {
-        *signal = 0;
-        if (!process_handle_.valid()
-            || WaitForSingleObject(process_handle_.get(), INFINITE) != WAIT_OBJECT_0) {
-            throw std::runtime_error(last_error_message("WaitForSingleObject(exec exit)"));
-        }
-        DWORD raw_exit_code = 0;
-        if (GetExitCodeProcess(process_handle_.get(), &raw_exit_code) == 0) {
-            throw std::runtime_error(last_error_message("GetExitCodeProcess(exec exit)"));
-        }
-        *exit_code = static_cast<int>(raw_exit_code);
+        wait_for_process_exit(process_handle_.get(), exit_cancel_.get(), exit_code, signal);
     }
+
+    void cancel_exit_wait() override { SetEvent(exit_cancel_.get()); }
 
     void terminate() override {
         std::lock_guard<std::mutex> lock(stop_mutex_);
@@ -1126,7 +1134,7 @@ public:
                 if (!failure)
                     failure = std::current_exception();
                 else
-                    log_message(
+                    REMOTE_EXEC_CPP_LOG(
                         LOG_WARN,
                         "exec_cleanup",
                         "root pid=" + std::to_string(process_id_) + ": "
@@ -1144,7 +1152,7 @@ public:
             if (!failure)
                 failure = std::make_exception_ptr(std::runtime_error(message));
             else
-                log_message(LOG_WARN, "exec_cleanup", message);
+                REMOTE_EXEC_CPP_LOG(LOG_WARN, "exec_cleanup", message);
         }
         if (failure)
             std::rethrow_exception(failure);
@@ -1168,6 +1176,7 @@ private:
     UniqueWinpty winpty_;
     UniqueHandle agent_handle_;
     UniqueHandle process_handle_;
+    UniqueHandle exit_cancel_ = create_exit_cancel_event();
     DWORD process_id_;
     UniqueHandle stdin_write_;
     UniqueHandle stdout_read_;
@@ -1339,7 +1348,7 @@ bool process_session_supports_pty() {
             UniqueWinpty probe = open_winpty_session();
             return probe.valid();
         } catch (const std::exception& ex) {
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "process_session",
                 std::string("WinPTY probe failed; tty support disabled: ") + ex.what()

@@ -85,12 +85,15 @@ impl TargetHandle {
             daemon_info: self.local_info.clone(),
         }
     }
-    pub(crate) fn request_deadline(&self) -> tokio::time::Instant {
-        let timeout = self.backend.remote_client().map_or_else(
+    fn request_timeout(&self) -> Duration {
+        self.backend.remote_client().map_or_else(
             || Duration::from_millis(remote_exec_daemon::config::DEFAULT_REQUEST_TIMEOUT_MS),
             crate::daemon_client::DaemonClient::request_timeout,
-        );
-        tokio::time::Instant::now() + timeout
+        )
+    }
+
+    pub(crate) fn request_deadline(&self) -> tokio::time::Instant {
+        tokio::time::Instant::now() + self.request_timeout()
     }
 
     pub(crate) async fn resolve_ready(&self) -> anyhow::Result<VerifiedTarget<'_>> {
@@ -194,7 +197,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.image_read(req).await
         } else {
             self.link
-                .image_read_with_timeout(req, self.request_timeout())
+                .image_read_with_timeout(req, self.deadline, self.handle.request_timeout())
                 .await
         }
     }
@@ -206,7 +209,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.file_read(req).await
         } else {
             self.link
-                .file_read_with_timeout(req, self.request_timeout())
+                .file_read_with_timeout(req, self.deadline, self.handle.request_timeout())
                 .await
         }
     }
@@ -218,7 +221,7 @@ impl<'a> VerifiedTarget<'a> {
             self.handle.backend.file_write(req).await
         } else {
             self.link
-                .file_write_with_timeout(&req, self.request_timeout())
+                .file_write_with_timeout(&req, self.deadline, self.handle.request_timeout())
                 .await
         }
     }

@@ -199,6 +199,17 @@ rex_result rex_fs_resolve_absolute(
     return REX_OK;
 }
 
+rex_result rex_fs_resolve_entry(
+    const char *path,
+    char *out,
+    rex_size capacity,
+    rex_fs_error *err
+)
+{
+    /* This backend exposes no symlink entries. */
+    return rex_fs_resolve_absolute(path, out, capacity, err);
+}
+
 rex_result rex_fs_open_read(
     const char *path,
     rex_fs_file **out,

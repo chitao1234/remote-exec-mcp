@@ -960,49 +960,6 @@ rex_result rex_wire_FileReadRequest_decode(rex_view bytes, rex_wire_FileReadRequ
 rex_size rex_wire_FileReadRequest_size(const rex_wire_FileReadRequest *value, rex_u16 minor);
 rex_result rex_wire_FileReadRequest_write(rex_buf *out, const rex_wire_FileReadRequest *value, rex_u16 minor, rex_error *err);
 
-/* FileReadResponse */
-#define REX_ID_FILE_READ_RESPONSE_OUTPUT 1U
-#define REX_PRESENCE_FILE_READ_RESPONSE_OUTPUT 0U
-#define REX_SINCE_FILE_READ_RESPONSE_OUTPUT 0U
-#define REX_ID_FILE_READ_RESPONSE_LINES_RETURNED 2U
-#define REX_PRESENCE_FILE_READ_RESPONSE_LINES_RETURNED 0U
-#define REX_SINCE_FILE_READ_RESPONSE_LINES_RETURNED 0U
-#define REX_ID_FILE_READ_RESPONSE_TOTAL_LINES 3U
-#define REX_PRESENCE_FILE_READ_RESPONSE_TOTAL_LINES 1U
-#define REX_SINCE_FILE_READ_RESPONSE_TOTAL_LINES 0U
-#define REX_ID_FILE_READ_RESPONSE_EOF 4U
-#define REX_PRESENCE_FILE_READ_RESPONSE_EOF 0U
-#define REX_SINCE_FILE_READ_RESPONSE_EOF 0U
-typedef struct rex_wire_FileReadResponse {
-    rex_str output;
-    rex_u64 lines_returned;
-    rex_bool has_total_lines;
-    rex_u64 total_lines;
-    rex_bool eof;
-} rex_wire_FileReadResponse;
-rex_result rex_wire_FileReadResponse_decode(rex_view bytes, rex_wire_FileReadResponse *out, rex_arena *arena, rex_u16 minor, rex_error *err);
-rex_size rex_wire_FileReadResponse_size(const rex_wire_FileReadResponse *value, rex_u16 minor);
-rex_result rex_wire_FileReadResponse_write(rex_buf *out, const rex_wire_FileReadResponse *value, rex_u16 minor, rex_error *err);
-
-/* FileWriteRequest */
-#define REX_ID_FILE_WRITE_REQUEST_PATH 1U
-#define REX_PRESENCE_FILE_WRITE_REQUEST_PATH 0U
-#define REX_SINCE_FILE_WRITE_REQUEST_PATH 0U
-#define REX_ID_FILE_WRITE_REQUEST_CONTENT 2U
-#define REX_PRESENCE_FILE_WRITE_REQUEST_CONTENT 0U
-#define REX_SINCE_FILE_WRITE_REQUEST_CONTENT 0U
-#define REX_ID_FILE_WRITE_REQUEST_MAX_BYTES 3U
-#define REX_PRESENCE_FILE_WRITE_REQUEST_MAX_BYTES 0U
-#define REX_SINCE_FILE_WRITE_REQUEST_MAX_BYTES 0U
-typedef struct rex_wire_FileWriteRequest {
-    rex_str path;
-    rex_str content;
-    rex_u64 max_bytes;
-} rex_wire_FileWriteRequest;
-rex_result rex_wire_FileWriteRequest_decode(rex_view bytes, rex_wire_FileWriteRequest *out, rex_arena *arena, rex_u16 minor, rex_error *err);
-rex_size rex_wire_FileWriteRequest_size(const rex_wire_FileWriteRequest *value, rex_u16 minor);
-rex_result rex_wire_FileWriteRequest_write(rex_buf *out, const rex_wire_FileWriteRequest *value, rex_u16 minor, rex_error *err);
-
 /* FileWriteResponse */
 #define REX_ID_FILE_WRITE_RESPONSE_CREATED 1U
 #define REX_PRESENCE_FILE_WRITE_RESPONSE_CREATED 0U
@@ -1237,26 +1194,6 @@ rex_result rex_wire_ImageReadRequest_decode(rex_view bytes, rex_wire_ImageReadRe
 rex_size rex_wire_ImageReadRequest_size(const rex_wire_ImageReadRequest *value, rex_u16 minor);
 rex_result rex_wire_ImageReadRequest_write(rex_buf *out, const rex_wire_ImageReadRequest *value, rex_u16 minor, rex_error *err);
 
-/* ImageReadResponse */
-#define REX_ID_IMAGE_READ_RESPONSE_MIME_TYPE 3U
-#define REX_PRESENCE_IMAGE_READ_RESPONSE_MIME_TYPE 0U
-#define REX_SINCE_IMAGE_READ_RESPONSE_MIME_TYPE 0U
-#define REX_ID_IMAGE_READ_RESPONSE_BYTES 4U
-#define REX_PRESENCE_IMAGE_READ_RESPONSE_BYTES 0U
-#define REX_SINCE_IMAGE_READ_RESPONSE_BYTES 0U
-#define REX_ID_IMAGE_READ_RESPONSE_DETAIL 2U
-#define REX_PRESENCE_IMAGE_READ_RESPONSE_DETAIL 1U
-#define REX_SINCE_IMAGE_READ_RESPONSE_DETAIL 0U
-typedef struct rex_wire_ImageReadResponse {
-    rex_str mime_type;
-    rex_blob bytes;
-    rex_bool has_detail;
-    rex_str detail;
-} rex_wire_ImageReadResponse;
-rex_result rex_wire_ImageReadResponse_decode(rex_view bytes, rex_wire_ImageReadResponse *out, rex_arena *arena, rex_u16 minor, rex_error *err);
-rex_size rex_wire_ImageReadResponse_size(const rex_wire_ImageReadResponse *value, rex_u16 minor);
-rex_result rex_wire_ImageReadResponse_write(rex_buf *out, const rex_wire_ImageReadResponse *value, rex_u16 minor, rex_error *err);
-
 /* TransferMode */
 typedef rex_u32 rex_wire_TransferMode;
 #define REX_WIRE_TRANSFER_MODE_EXACT 1U
@@ -1305,6 +1242,14 @@ rex_result rex_wire_Root_decode(rex_view bytes, rex_wire_Root *out, rex_arena *a
 rex_size rex_wire_Root_size(const rex_wire_Root *value, rex_u16 minor);
 rex_result rex_wire_Root_write(rex_buf *out, const rex_wire_Root *value, rex_u16 minor, rex_error *err);
 
+/* TransferDestinationSymlinkMode */
+typedef rex_u32 rex_wire_TransferDestinationSymlinkMode;
+#define REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW 1U
+#define REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_REPLACE 2U
+rex_result rex_wire_TransferDestinationSymlinkMode_decode(rex_view bytes, rex_wire_TransferDestinationSymlinkMode *out, rex_arena *arena, rex_u16 minor, rex_error *err);
+rex_size rex_wire_TransferDestinationSymlinkMode_size(const rex_wire_TransferDestinationSymlinkMode *value, rex_u16 minor);
+rex_result rex_wire_TransferDestinationSymlinkMode_write(rex_buf *out, const rex_wire_TransferDestinationSymlinkMode *value, rex_u16 minor, rex_error *err);
+
 /* ImportOpen */
 #define REX_ID_IMPORT_OPEN_TRANSFER_ID 1U
 #define REX_PRESENCE_IMPORT_OPEN_TRANSFER_ID 0U
@@ -1330,6 +1275,9 @@ rex_result rex_wire_Root_write(rex_buf *out, const rex_wire_Root *value, rex_u16
 #define REX_ID_IMPORT_OPEN_COMPRESSION 8U
 #define REX_PRESENCE_IMPORT_OPEN_COMPRESSION 0U
 #define REX_SINCE_IMPORT_OPEN_COMPRESSION 0U
+#define REX_ID_IMPORT_OPEN_DESTINATION_SYMLINK_MODE 9U
+#define REX_PRESENCE_IMPORT_OPEN_DESTINATION_SYMLINK_MODE 1U
+#define REX_SINCE_IMPORT_OPEN_DESTINATION_SYMLINK_MODE 1U
 typedef struct rex_wire_ImportOpen {
     rex_str transfer_id;
     rex_str destination;
@@ -1339,6 +1287,8 @@ typedef struct rex_wire_ImportOpen {
     rex_vec roots;
     rex_str source_endpoint_id;
     rex_wire_TransferCompression compression;
+    rex_bool has_destination_symlink_mode;
+    rex_wire_TransferDestinationSymlinkMode destination_symlink_mode;
 } rex_wire_ImportOpen;
 rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, rex_arena *arena, rex_u16 minor, rex_error *err);
 rex_size rex_wire_ImportOpen_size(const rex_wire_ImportOpen *value, rex_u16 minor);

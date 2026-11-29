@@ -14,9 +14,8 @@ pub(super) async fn serve_read(
     timeout: Duration,
 ) {
     let mut guard = stream.abort_guard();
-    // Like an ordinary RPC, the operation deadline ends when its result is
-    // determined. Sending an already-prepared image must not cancel half a
-    // data frame and then try to replace it with a timeout reply.
+    // Prepare the image under the request deadline. A stalled send resets
+    // the response stream through its abort guard, including a partial frame.
     let preparation = async {
         remote_exec_host::image::read_image_local(state, request)
             .await
@@ -28,6 +27,7 @@ pub(super) async fn serve_read(
     };
     match result {
         Ok(image) => {
+            stream.set_write_idle_timeout(timeout);
             let sent = tokio::select! {
                 _ = cancel.cancelled() => return,
                 result = remote_exec_mux::image::write_image_response(&mut stream, image) => result,

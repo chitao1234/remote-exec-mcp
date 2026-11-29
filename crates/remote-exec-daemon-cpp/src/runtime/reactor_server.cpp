@@ -600,7 +600,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             return;
         finished = true;
         cancel_timer();
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_DEBUG,
             "server",
             "reverse broker candidate scan ended; reconnect scheduled"
@@ -680,13 +680,15 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
     metadata_.capabilities = reactor_capabilities(config_);
     sandbox_.enabled = config_.sandbox_configured;
     if (sandbox_.enabled) {
-        sandbox_.compiled = compile_filesystem_sandbox(config_.sandbox);
+        sandbox_.compiled =
+            compile_filesystem_sandbox(config_.sandbox, config_.posix_filename_encoding);
     }
 
     const PathResolutionContext paths(
         config_.default_workdir,
         config_.windows_posix_root,
-        sandbox_.active()
+        sandbox_.active(),
+        config_.posix_filename_encoding
     );
     const ExecRequestContext exec_request(
         paths,
@@ -839,7 +841,7 @@ void ReactorServer::run() {
                 if (!failure)
                     failure = cause;
             }
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_ERROR,
                 "server",
                 LogMessageBuilder("event loop failed")
@@ -853,7 +855,7 @@ void ReactorServer::run() {
             try {
                 stop_shard(shard);
             } catch (...) {
-                log_message(
+                REMOTE_EXEC_CPP_LOG(
                     LOG_ERROR,
                     "server",
                     LogMessageBuilder("failed event loop cleanup failed")
@@ -1014,7 +1016,7 @@ void ReactorServer::reverse_candidate_failed(
 ) {
     const auto level =
         reverse_diagnostics_.at(candidate).failed(platform::monotonic_ms(), reason, rejected);
-    log_message(
+    REMOTE_EXEC_CPP_LOG(
         level,
         "server",
         LogMessageBuilder("reverse broker candidate failed")
@@ -1028,7 +1030,7 @@ void ReactorServer::reverse_candidate_failed(
 void ReactorServer::reverse_candidate_activated(std::size_t candidate, const std::string& address) {
     const auto recovery = reverse_diagnostics_.at(candidate).activated(platform::monotonic_ms());
     if (recovery.recovered)
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             LOG_INFO,
             "server",
             LogMessageBuilder("reverse broker candidate recovered")
@@ -1039,7 +1041,7 @@ void ReactorServer::reverse_candidate_activated(std::size_t candidate, const std
         );
     else {
         const bool changed = selected_reverse_candidate_ != candidate;
-        log_message(
+        REMOTE_EXEC_CPP_LOG(
             changed ? LOG_INFO : LOG_DEBUG,
             "server",
             LogMessageBuilder(
@@ -1109,14 +1111,18 @@ void ReactorServer::accept_ready() {
             if (accept_connection_aborted_error(error)) {
                 continue;
             }
-            log_message(LOG_WARN, "server", socket_error_message("accept", error));
+            REMOTE_EXEC_CPP_LOG(LOG_WARN, "server", socket_error_message("accept", error));
             return;
         }
 
         if (!prepare_mux_socket(accepted)) {
-            const auto reason = socket_error_message("preparing accepted mux socket");
+            const int error = last_socket_error();
             close_socket(accepted);
-            log_message(LOG_WARN, "server", reason);
+            REMOTE_EXEC_CPP_LOG(
+                LOG_WARN,
+                "server",
+                socket_error_message("preparing accepted mux socket", error)
+            );
             continue;
         }
 
@@ -1129,7 +1135,7 @@ void ReactorServer::accept_ready() {
             }
         } catch (...) {
             // The factory owns accepted through UniqueSocket, including failure.
-            log_message(
+            REMOTE_EXEC_CPP_LOG(
                 LOG_WARN,
                 "server",
                 "client stream setup failed: " + exception_message(std::current_exception())

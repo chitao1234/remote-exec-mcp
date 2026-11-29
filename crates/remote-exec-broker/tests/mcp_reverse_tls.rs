@@ -26,6 +26,80 @@ fn certificates(root: &std::path::Path, broker_id: Option<&str>) -> TestCerts {
 }
 
 #[tokio::test]
+async fn broker_routes_tls_and_plain_reverse_targets_and_rejects_wrong_listener_before_ack() {
+    use remote_exec_proto::handshake::protocol_preface;
+    use remote_exec_proto::id_tlv::value;
+    use remote_exec_proto::reverse::ReverseRegistration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let root = tempfile::tempdir().unwrap();
+    let certs = certificates(root.path(), Some(BROKER_ID));
+    let mut broker = RustReverseBroker::spawn_with_extra_config(
+        &root.path().join("broker"),
+        BROKER_ID,
+        Some(DAEMON_ID),
+        Some(&certs),
+        r#"
+[reverse_listeners.legacy]
+listen = "127.0.0.1:0"
+transport = "http"
+allow_insecure_http = true
+max_connections = 2
+
+[targets.legacy]
+base_url = "reverse://"
+allow_insecure_http = true
+"#,
+    )
+    .await;
+    let plain_addr = broker.listener_addr("legacy");
+    assert_ne!(broker.addr, plain_addr);
+    let mut tls_daemon = RustReverseDaemon::spawn(
+        &root.path().join("tls-daemon"),
+        broker.addr,
+        &[],
+        Some(BROKER_ID),
+        Some(&certs),
+        5000,
+    );
+    let mut plain_daemon = RustReverseDaemon::spawn_for_target(
+        &root.path().join("plain-daemon"),
+        ("legacy", "00000000-0000-4000-8000-0000000000b3"),
+        plain_addr,
+        &[],
+        None,
+        None,
+        5000,
+    );
+    broker.assert_exec("reverse-tls").await;
+    broker.assert_exec_on("legacy", "reverse-plain").await;
+
+    let mut peer = tokio::net::TcpStream::connect(plain_addr).await.unwrap();
+    let registration =
+        ReverseRegistration::new(DEFAULT_TEST_TARGET.into(), "other-instance".into());
+    let payload = value::encode(&registration, 0).unwrap();
+    let mut wire = protocol_preface().to_vec();
+    wire.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    wire.extend_from_slice(&payload);
+    peer.write_all(&wire).await.unwrap();
+    let mut byte = [0; 1];
+    support::assert_stream_closed(
+        tokio::time::timeout(Duration::from_secs(5), peer.read(&mut byte))
+            .await
+            .unwrap(),
+        "plain reverse registration on behalf of a TLS target",
+    );
+    broker.assert_exec("reverse-tls-after-rejection").await;
+    broker
+        .assert_exec_on("legacy", "reverse-plain-after-rejection")
+        .await;
+
+    broker.shutdown().await;
+    tls_daemon.shutdown().await;
+    plain_daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn rust_reverse_mtls_executes_and_reconnects_with_optional_identity_pins() {
     for pin_identity in [false, true] {
         let root = tempfile::tempdir().unwrap();

@@ -12,8 +12,8 @@ project_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
 revision=$(git -C "$project_dir" rev-parse --short=12 HEAD 2>/dev/null || :)
 build_date=$(date -u +%Y%m%d)
 case "$revision" in
-    ''|*[!0-9a-fA-F]*) metadata="+$build_date" ;;
-    *) metadata="+g$revision.$build_date" ;;
+    ''|*[!0-9a-fA-F]*) metadata="+cpp.$build_date" ;;
+    *) metadata="+cpp.g$revision.$build_date" ;;
 esac
 
 mkdir -p "$(dirname -- "$output")"
