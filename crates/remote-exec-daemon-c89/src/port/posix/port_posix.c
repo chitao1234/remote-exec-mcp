@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _POSIX_C_SOURCE 200112L
 
 #include "rex/rex_buf.h"
 #include "rex/rex_port.h"
@@ -9,12 +9,12 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -241,12 +241,12 @@ rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
 
 rex_u64 rex_port_now_ms(rex_port *port)
 {
-    struct timespec ts;
+    struct timeval tv;
 
     REX_UNUSED(port);
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+    if (gettimeofday(&tv, NULL) != 0)
         return 0U;
-    return (rex_u64)ts.tv_sec * 1000U + (rex_u64)(ts.tv_nsec / 1000000L);
+    return (rex_u64)tv.tv_sec * 1000U + (rex_u64)(tv.tv_usec / 1000);
 }
 
 void rex_port_set_log_level(rex_port *port, rex_log_level level)
@@ -467,30 +467,19 @@ static void *reader_main(void *argument)
         int ready;
 
         while (block == NULL && !proc_is_stopping(proc)) {
-            struct timespec delay;
             if (proc_output_paused(proc)) {
-                delay.tv_sec = 0;
-                delay.tv_nsec = 1000000L;
-                nanosleep(&delay, NULL);
+                poll(NULL, 0, 1);
                 continue;
             }
             block = rex_block_acquire(proc->port->blocks);
-            if (block == NULL) {
-                delay.tv_sec = 0;
-                delay.tv_nsec = 1000000L;
-                nanosleep(&delay, NULL);
-            }
+            if (block == NULL)
+                poll(NULL, 0, 1);
         }
         if (block == NULL)
             break;
         if (proc_output_paused(proc)) {
             rex_block_release(proc->port->blocks, block);
-            {
-                struct timespec delay;
-                delay.tv_sec = 0;
-                delay.tv_nsec = 1000000L;
-                nanosleep(&delay, NULL);
-            }
+            poll(NULL, 0, 1);
             continue;
         }
         if (!finish_selected && proc_output_finish(proc)) {

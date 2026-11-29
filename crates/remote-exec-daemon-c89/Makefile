@@ -38,7 +38,7 @@ POSIX_BACKEND_SRCS = src/port/posix/port_posix.c src/core/mutex_posix.c $(NET_PO
 FAKE_BACKEND_SRCS = src/port/fake/port_fake.c src/core/mutex_fake.c $(NET_POSIX_SRCS)
 OS2_BACKEND_SRCS = src/port/os2/port_os2.c src/port/os2/encoding_os2.c src/core/mutex_os2.c $(NET_OS2_SRCS)
 
-POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread -MMD -MP
+POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200112L -pthread -MMD -MP
 POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(COMMON_SRCS) $(POSIX_BACKEND_SRCS))
 POSIX_BIN = $(BUILD_DIR)/remote-exec-daemon-c89
 
@@ -46,7 +46,7 @@ FAKE_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -MMD -MP
 FAKE_OBJS = $(patsubst %.c,$(BUILD_DIR)/fake/%.o,$(COMMON_SRCS) $(FAKE_BACKEND_SRCS))
 FAKE_BIN = $(BUILD_DIR)/remote-exec-daemon-c89-fake
 
-WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread -DREX_PORT_TEST -MMD -MP
+WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200112L -pthread -DREX_PORT_TEST -MMD -MP
 WIRE_TEST_SRCS = tests/test_wire.c src/core/error.c src/core/buf.c $(WIRE_SRCS)
 WIRE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(WIRE_TEST_SRCS))
 WIRE_TEST_BIN = $(BUILD_DIR)/test-wire
@@ -208,7 +208,7 @@ SUPERVISOR_HOST_TEST_OBJS = \
 SUPERVISOR_HOST_TEST_BIN = $(BUILD_DIR)/test-supervisor
 
 NET_TEST_CFLAGS = \
-	-std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200809L -pthread -DREX_NET_TEST
+	-std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200112L -pthread -DREX_NET_TEST
 NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/net/net_posix.c
 NET_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/net-test/%.o,$(NET_TEST_SRCS))
 NET_TEST_BIN = $(BUILD_DIR)/test-net

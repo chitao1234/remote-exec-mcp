@@ -1,9 +1,9 @@
-#define _POSIX_C_SOURCE 200809L
+#define _POSIX_C_SOURCE 200112L
 
+#include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 #include <unistd.h>
 
 #include "rex/rex_port.h"
@@ -25,12 +25,9 @@ typedef struct {
 static void *poster(void *argument)
 {
     post_context *context = (post_context *)argument;
-    struct timespec delay;
     rex_event event;
 
-    delay.tv_sec = 0;
-    delay.tv_nsec = 10000000L;
-    nanosleep(&delay, NULL);
+    poll(NULL, 0, 10);
     memset(&event, 0, sizeof(event));
     event.type = REX_EVENT_OUTPUT;
     event.token = 42U;
@@ -94,11 +91,7 @@ static void test_eof_once(void)
 
 static void sleep_ms(long ms)
 {
-    struct timespec delay;
-
-    delay.tv_sec = ms / 1000L;
-    delay.tv_nsec = (ms % 1000L) * 1000000L;
-    nanosleep(&delay, NULL);
+    poll(NULL, 0, (int)ms);
 }
 
 static void test_detached_stdin_release(void)
