@@ -169,6 +169,16 @@ struct rex_transfer {
 #endif
 };
 
+static int rt_receives_input(const rex_transfer *transfer)
+{
+    /* A queued success can still be replaced by the peer's failure or the
+       request timeout until that terminal frame has actually been sent. */
+    return transfer->phase == RT_PHASE_WAIT_ACCEPT
+        || transfer->phase == RT_PHASE_STREAM
+        || (transfer->phase == RT_PHASE_FINISHING
+            && transfer->outcome == RT_OUTCOME_COMPLETE);
+}
+
 static rex_str rt_str(const char *value)
 {
     rex_str text;
@@ -2471,8 +2481,7 @@ rex_result rex_transfer_process(
     if (transfer == NULL || input == NULL)
         return REX_ERR_INVALID;
     rex_error_clear(err);
-    while (processed < max_frames && (transfer->phase == RT_PHASE_WAIT_ACCEPT
-        || transfer->phase == RT_PHASE_STREAM)) {
+    while (processed < max_frames && rt_receives_input(transfer)) {
         rex_message_kind kind;
         rex_view body;
         rex_size consumed = 0U;
@@ -2612,10 +2621,7 @@ rex_result rex_transfer_expire(
     REX_UNUSED(err);
     if (transfer == NULL)
         return REX_ERR_INVALID;
-    if (transfer->phase != RT_PHASE_WAIT_ACCEPT
-        && transfer->phase != RT_PHASE_STREAM
-        && !(transfer->phase == RT_PHASE_FINISHING
-            && transfer->outcome == RT_OUTCOME_COMPLETE))
+    if (!rt_receives_input(transfer))
         return REX_OK;
     if (transfer->deadline_ms != 0U && now >= transfer->deadline_ms) {
         rt_fail(

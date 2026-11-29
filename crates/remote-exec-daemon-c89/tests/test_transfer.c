@@ -158,8 +158,6 @@ static void test_completion_delivery(void)
 {
     rex_transfer transfer;
     test_io io;
-    rex_buf input;
-    rex_view empty;
 
     memset(&transfer, 0, sizeof(transfer));
     memset(&io, 0, sizeof(io));
@@ -169,17 +167,11 @@ static void test_completion_delivery(void)
     transfer.io.ctx = &io;
     transfer.io.send = send_frame;
     rex_buf_init(&transfer.pending_body);
-    rex_buf_init(&input);
     rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED);
     CHECK(!rex_transfer_finished(&transfer));
     CHECK(!rex_transfer_failed(&transfer));
     CHECK(rex_transfer_flush(&transfer, 65536U, 1U, NULL) == REX_OK);
     CHECK(io.sent == 0U);
-    empty.data = NULL;
-    empty.len = 0U;
-    CHECK(rex_envelope_encode(&input, REX_MSG_TRANSFER_COMPLETE, empty, NULL) == REX_OK);
-    CHECK(rex_transfer_process(&transfer, &input, 4U, 2U, NULL) == REX_OK);
-    CHECK(input.len != 0U);
     io.blocked = 0;
     CHECK(rex_transfer_flush(&transfer, 65536U, 3U, NULL) == REX_OK);
     CHECK(io.sent == 1U);
@@ -189,7 +181,53 @@ static void test_completion_delivery(void)
     rex_transfer_abort(&transfer);
     CHECK(transfer.outcome == RT_OUTCOME_COMPLETE);
     rex_buf_free(&transfer.pending_body);
-    rex_buf_free(&input);
+}
+
+static void test_peer_failure_during_completion(void)
+{
+    unsigned importing;
+
+    for (importing = 0U; importing < 2U; ++importing) {
+        rex_transfer transfer;
+        test_io io;
+        rex_wire_Error error;
+        rex_buf body;
+        rex_buf input;
+        rex_view view;
+
+        memset(&transfer, 0, sizeof(transfer));
+        memset(&io, 0, sizeof(io));
+        memset(&error, 0, sizeof(error));
+        transfer.side = importing ? RT_SIDE_IMPORT : RT_SIDE_EXPORT;
+        transfer.phase = RT_PHASE_STREAM;
+        transfer.io.ctx = &io;
+        transfer.io.send = send_frame;
+        rex_buf_init(&transfer.pending_body);
+        rex_buf_init(&body);
+        rex_buf_init(&input);
+        rt_queue_complete(&transfer, 0U, 0U, 0U, 0U,
+            REX_WIRE_DESTINATION_STATE_MERGED);
+        error.kind = rt_str("internal");
+        error.code = rt_str("internal_error");
+        error.message = rt_str("peer failed");
+        CHECK(rex_wire_Error_write(&body, &error, 0U, NULL) == REX_OK);
+        view.data = body.data;
+        view.len = body.len;
+        CHECK(rex_envelope_encode(&input, REX_MSG_ERROR, view, NULL) == REX_OK);
+        CHECK(rex_transfer_process(&transfer, &input, 4U, 1U, NULL) == REX_OK);
+        CHECK(input.len == 0U);
+        CHECK(rex_transfer_failed(&transfer));
+        CHECK(rex_transfer_flush(&transfer, 65536U, 2U, NULL) == REX_OK);
+        CHECK(rex_transfer_finished(&transfer));
+        CHECK(rex_transfer_failed(&transfer));
+        /* Import replies with its partial snapshot; Export stops sending. */
+        CHECK(io.sent == importing);
+        if (importing)
+            CHECK(io.kind == REX_MSG_ERROR);
+        rex_buf_free(&transfer.pending_body);
+        rex_buf_free(&body);
+        rex_buf_free(&input);
+    }
 }
 
 static void test_completion_timeout(void)
@@ -235,6 +273,7 @@ int main(void)
     test_unsendable_error();
     test_import_peer_error_encoding_failure();
     test_completion_delivery();
+    test_peer_failure_during_completion();
     test_completion_timeout();
     puts("transfer tests passed");
     return 0;
