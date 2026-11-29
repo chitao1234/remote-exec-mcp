@@ -3,6 +3,8 @@
 
 #include <stddef.h>
 
+#include "rex/rex_platform.h"
+
 typedef unsigned char      rex_u8;
 typedef unsigned short     rex_u16;
 typedef unsigned int       rex_u32;

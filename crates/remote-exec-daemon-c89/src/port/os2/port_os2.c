@@ -1,3 +1,5 @@
+#include "rex/rex_platform.h"
+
 #include <io.h>
 #include <process.h>
 #include <signal.h>
@@ -69,13 +71,13 @@ static void port_log_pid(
 
 static void spawn_watchdog(void *argument)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     EXCEPTIONREGISTRATIONRECORD crash_record;
 #endif
     spawn_watch *watch = (spawn_watch *)argument;
     APIRET rc = DosWaitEventSem(watch->done, watch->timeout_ms);
 
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     rex_crash_install(&crash_record);
 #endif
 
@@ -83,7 +85,7 @@ static void spawn_watchdog(void *argument)
         watch->timed_out = 1;
         kill_process_tree(watch->pid);
     }
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&crash_record);
 #endif
     _endthread();
@@ -1756,7 +1758,7 @@ static rex_bool write_stdin_pipe(rex_proc *proc, const void *data, ULONG len)
 
 static void reader_main(void *argument)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     EXCEPTIONREGISTRATIONRECORD crash_record;
 #endif
     rex_proc *proc = (rex_proc *)argument;
@@ -1766,7 +1768,7 @@ static void reader_main(void *argument)
     rex_bool finish_snapshot = REX_FALSE;
     rex_size finish_remaining = 0U;
 
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     rex_crash_install(&crash_record);
 #endif
     for (;;) {
@@ -1946,7 +1948,7 @@ static void reader_main(void *argument)
     }
     close_handle(&proc->output_read);
     worker_done(proc);
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&crash_record);
 #endif
     _endthread();
@@ -1954,12 +1956,12 @@ static void reader_main(void *argument)
 
 static void writer_main(void *argument)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     EXCEPTIONREGISTRATIONRECORD crash_record;
 #endif
     rex_proc *proc = (rex_proc *)argument;
 
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     rex_crash_install(&crash_record);
 #endif
 
@@ -2007,7 +2009,7 @@ static void writer_main(void *argument)
         }
     }
     worker_done(proc);
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&crash_record);
 #endif
     _endthread();
@@ -2066,7 +2068,7 @@ static void wait_detach(rex_wait *wait)
 
 static void waiter_main(void *argument)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     EXCEPTIONREGISTRATIONRECORD crash_record;
 #endif
     rex_wait *wait = (rex_wait *)argument;
@@ -2079,7 +2081,7 @@ static void waiter_main(void *argument)
     rex_bool free_here = REX_FALSE;
     rex_event event;
 
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     rex_crash_install(&crash_record);
 #endif
 
@@ -2131,7 +2133,7 @@ static void waiter_main(void *argument)
         close_mutex(wait->mutex);
         free(wait);
     }
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&crash_record);
 #endif
     _endthread();

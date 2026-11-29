@@ -1,7 +1,9 @@
 #include <stdio.h>
 #include <string.h>
 
-#if defined(__WATCOMC__)
+#include "rex/rex_platform.h"
+
+#if defined(REX_PLATFORM_OS2)
 #define INCL_DOS
 #define INCL_DOSERRORS
 #define INCL_DOSEXCEPTIONS
@@ -148,7 +150,7 @@ static int program_main(int argc, char **argv)
 int main(int argc, char **argv)
 {
     int result;
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     APIRET dos_error_rc;
     /* Unregister before this frame returns to CRT process teardown. */
     EXCEPTIONREGISTRATIONRECORD record;
@@ -165,7 +167,7 @@ int main(int argc, char **argv)
     rex_crash_install(&record);
 #endif
     result = program_main(argc, argv);
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&record);
 #endif
     return result;

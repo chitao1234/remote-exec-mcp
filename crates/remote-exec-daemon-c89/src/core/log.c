@@ -5,7 +5,9 @@
 #include <string.h>
 #include <time.h>
 
-#if defined(__WATCOMC__)
+#include "rex/rex_platform.h"
+
+#if defined(REX_PLATFORM_OS2)
 #define INCL_DOS
 #define INCL_DOSERRORS
 #include <os2.h>
@@ -153,7 +155,7 @@ void rex_log_apiret(rex_log_line *line, unsigned long rc)
 
 static void log_timestamp(char *out, rex_size capacity)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     DATETIME now;
     memset(&now, 0, sizeof(now));
     if (DosGetDateTime(&now) != NO_ERROR) {

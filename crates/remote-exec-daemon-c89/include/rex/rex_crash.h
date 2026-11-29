@@ -1,7 +1,9 @@
 #ifndef REX_CRASH_H
 #define REX_CRASH_H
 
-#if defined(__WATCOMC__)
+#include "rex/rex_platform.h"
+
+#if defined(REX_PLATFORM_OS2)
 #define INCL_DOSEXCEPTIONS
 #include <os2.h>
 /* Installs a per-thread exception handler that writes the faulting module

@@ -8,7 +8,7 @@
 #include "rex/rex_fs.h"
 #include "rex/rex_wire.h"
 
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
 #include "rex/rex_encoding.h"
 #endif
 
@@ -164,7 +164,7 @@ struct rex_transfer {
     rex_size pending_len;
     rex_buf pending_body;
 
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     rex_encoding *encoding;
 #endif
 };
@@ -217,7 +217,7 @@ static void rt_set_deadline(rex_transfer *transfer, rex_u64 now)
 
 static int rt_path_absolute(const char *path)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     if (path[0] == '\\')
         return 1;
     return path[0] != '\0' && path[1] == ':'
@@ -229,7 +229,7 @@ static int rt_path_absolute(const char *path)
 
 static char rt_separator(void)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     return '\\';
 #else
     return '/';
@@ -239,7 +239,7 @@ static char rt_separator(void)
 static int rt_is_separator(char value)
 {
     return value == '/'
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
         || value == '\\'
 #endif
         ;
@@ -271,7 +271,7 @@ static rex_result rt_local_to_utf8(
 {
     REX_UNUSED(transfer);
     *out = NULL;
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     {
         rex_buf carry;
         rex_buf text;
@@ -337,7 +337,7 @@ static rex_result rt_utf8_to_local(
         rex_error_set(err, REX_ERR_INVALID, "transfer path is not valid UTF-8");
         return REX_ERR_INVALID;
     }
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     return rex_encoding_input(text, out, err);
 #else
     *out = (char *)malloc(strlen(text) + 1U);
@@ -361,7 +361,7 @@ static int rt_component_valid(const char *name, int is_root_name)
         return 0;
     if (strchr(name, '/') != NULL)
         return 0;
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     if (strchr(name, '\\') != NULL)
         return 0;
     for (index = 0U; index < length; ++index) {
@@ -380,7 +380,7 @@ static int rt_component_valid(const char *name, int is_root_name)
 
 static int rt_reserved_name(const char *name)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     char stem[5];
     rex_size index = 0U;
 
@@ -925,7 +925,7 @@ static rex_result rt_export_process_accept(
         }
         for (pos = 0U; pos < length; ++pos) {
             if (plans[index].data[pos] == '/'
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
                 || plans[index].data[pos] == '\\'
 #endif
                 ) {
@@ -1561,7 +1561,7 @@ static rex_result rt_ensure_dir(rex_transfer *transfer, const char *path)
         return REX_ERR_NOMEM;
     strcpy(parent, path);
     slash = strrchr(parent, rt_separator());
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     {
         char *other = strrchr(parent, '/');
         if (other != NULL && (slash == NULL || other > slash))
@@ -1669,7 +1669,7 @@ static rex_result rt_import_ensure_parent(rex_transfer *transfer, const char *pa
         return REX_ERR_NOMEM;
     strcpy(parent, path);
     slash = strrchr(parent, rt_separator());
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     {
         char *other = strrchr(parent, '/');
         if (other != NULL && (slash == NULL || other > slash))
@@ -2707,7 +2707,7 @@ void rex_transfer_free(rex_transfer *transfer)
     free(transfer->tmp_path);
     rex_buf_free(&transfer->pending_body);
     rex_arena_reset(&transfer->arena);
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     if (transfer->encoding != NULL)
         rex_encoding_destroy(transfer->encoding);
 #endif
@@ -2804,7 +2804,7 @@ rex_result rex_transfer_export_open(
         daemon_id,
         instance
     );
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     rex_error_clear(&error);
     if (rex_encoding_create(&transfer->encoding, &error) != REX_OK) {
         rex_transfer_free(transfer);
@@ -2990,7 +2990,7 @@ rex_result rex_transfer_export_open(
             if (meta.kind == REX_FS_KIND_SYMLINK
                 && open->symlink_mode == REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE) {
                 char *slash = strrchr(source_local, rt_separator());
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
                 char *other = strrchr(source_local, '/');
                 if (other != NULL && (slash == NULL || other > slash))
                     slash = other;
@@ -3295,7 +3295,7 @@ rex_result rex_transfer_import_open(
         rex_transfer_free(transfer);
         return REX_ERR_NOMEM;
     }
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     rex_error_clear(&error);
     if (rex_encoding_create(&transfer->encoding, &error) != REX_OK) {
         rex_transfer_free(transfer);
@@ -3540,7 +3540,7 @@ rex_result rex_transfer_import_open(
             name_utf8[leaf_len] = '\0';
         }
         if (!rt_component_valid(name_utf8, 1)
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
             || rt_reserved_name(name_utf8)
 #endif
             ) {

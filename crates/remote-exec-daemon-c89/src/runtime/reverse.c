@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(__WATCOMC__)
+#if defined(REX_PLATFORM_POSIX)
 #include <unistd.h>
 #endif
 
@@ -278,7 +278,7 @@ static rex_bool str_equal(rex_str value, const char *expected)
 
 static const char *host_arch(void)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     return "i386";
 #else
     return (sizeof(void *) == 8U) ? "x86_64" : "i386";
@@ -287,13 +287,13 @@ static const char *host_arch(void)
 
 static const char *host_platform(void)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     return "os2";
-#elif defined(__linux__)
+#elif defined(REX_PLATFORM_LINUX)
     return "linux";
-#elif defined(__APPLE__)
+#elif defined(REX_PLATFORM_MACOS)
     return "macos";
-#elif defined(__FreeBSD__)
+#elif defined(REX_PLATFORM_FREEBSD)
     return "freebsd";
 #else
     return "posix";
@@ -302,7 +302,7 @@ static const char *host_platform(void)
 
 static void fill_hostname(daemon_state *daemon)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     const char *name = getenv("HOSTNAME");
     if (name != NULL && name[0] != '\0')
         snprintf(daemon->hostname, sizeof(daemon->hostname), "%s", name);

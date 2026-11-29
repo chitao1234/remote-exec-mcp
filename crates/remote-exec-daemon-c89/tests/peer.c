@@ -17,7 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__WATCOMC__)
+#include "rex/rex_platform.h"
+
+#if defined(REX_PLATFORM_OS2)
 #define INCL_DOS
 #include <direct.h>
 #include <process.h>
@@ -163,7 +165,7 @@ static int utf8_valid(const rex_buf *buffer)
 /* Picks a UTF-8 probe the active OS/2 codepage can represent. */
 static int select_utf8_probe(char *out, rex_size capacity)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     static const char *const candidates[] = {
         "\xc3\xa9",
         "\xe4\xb8\xad",
@@ -2259,7 +2261,7 @@ static void test_workdir_slash(peer *self)
 
 static void test_encoding_api(peer *self)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     rex_encoding *encoding = NULL;
     rex_error error;
     char *ascii = NULL;
@@ -3232,7 +3234,7 @@ static int prepare_directory(const char *path)
 
 static int write_config_shell(peer *self, const char *path)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     REX_UNUSED(self);
     REX_UNUSED(path);
     return 1;
@@ -4832,7 +4834,7 @@ static int peer_read_text(const char *path, char *out, rex_size capacity)
 
 static void test_fs_case_equal(peer *self)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     CHECK_INT(
         self,
         "os2 name case",
@@ -5130,7 +5132,7 @@ done:
     rex_arena_reset(&roots_arena);
 }
 
-#if !defined(__WATCOMC__)
+#if !defined(REX_PLATFORM_OS2)
 static int transfer_has_warning(
     const rex_wire_TransferComplete *complete,
     const char *code
@@ -5331,7 +5333,7 @@ static void test_transfer_overwrite_modes(peer *self)
 
 static void test_transfer_symlink_modes(peer *self)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     REX_UNUSED(self);
     printf("SKIP transfer symlink modes (OS/2 has no symlink support)\n");
 #else
@@ -5466,7 +5468,7 @@ cleanup:
 
 static void test_transfer_special_files(peer *self)
 {
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     REX_UNUSED(self);
 #else
     char source[PEER_PATH_BYTES];
@@ -6378,7 +6380,7 @@ static int emit_raw_bytes(void)
 
 static void test_spawn_watchdog(peer *self)
 {
-#if defined(__WATCOMC__) && defined(REX_OS2_TEST)
+#if defined(REX_PLATFORM_OS2) && defined(REX_OS2_TEST)
     rex_spawn_req request;
     rex_proc *proc = (rex_proc *)1;
     rex_error error;
@@ -6402,7 +6404,7 @@ static void test_spawn_watchdog(peer *self)
 #endif
 }
 
-#if defined(__WATCOMC__) && defined(REX_OS2_TEST)
+#if defined(REX_PLATFORM_OS2) && defined(REX_OS2_TEST)
 static void reuse_tid_thread(void *argument)
 {
     REX_UNUSED(argument);
@@ -6413,7 +6415,7 @@ static void reuse_tid_thread(void *argument)
 
 static void test_release_after_worker_exit(peer *self)
 {
-#if defined(__WATCOMC__) && defined(REX_OS2_TEST)
+#if defined(REX_PLATFORM_OS2) && defined(REX_OS2_TEST)
     rex_error error;
     rex_port *port = NULL;
     rex_block_pool pool;
@@ -6487,7 +6489,7 @@ static void test_release_after_worker_exit(peer *self)
 
 static void test_release_running_child(peer *self)
 {
-#if defined(__WATCOMC__) && defined(REX_OS2_TEST)
+#if defined(REX_PLATFORM_OS2) && defined(REX_OS2_TEST)
     rex_error error;
     rex_port *port = NULL;
     rex_block_pool pool;
@@ -7163,13 +7165,13 @@ static int program_main(int argc, char **argv)
 int main(int argc, char **argv)
 {
     int result;
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     /* --exit/--bytes helpers also return through CRT process teardown. */
     EXCEPTIONREGISTRATIONRECORD record;
     rex_crash_install(&record);
 #endif
     result = program_main(argc, argv);
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&record);
 #endif
     return result;

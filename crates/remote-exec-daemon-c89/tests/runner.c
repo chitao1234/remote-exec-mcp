@@ -7,11 +7,13 @@
  * tail is printed when a test fails.
  */
 
+#include "rex/rex_platform.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
 #include <direct.h>
 #define runner_mkdir(path) mkdir(path)
 #else
@@ -271,7 +273,7 @@ static int prepare_log_dir(
 
     if (temp == NULL || temp[0] == '\0')
         temp = getenv("TEMP");
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
     if (temp == NULL || temp[0] == '\0') {
         out[0] = '\0';
         return 0;

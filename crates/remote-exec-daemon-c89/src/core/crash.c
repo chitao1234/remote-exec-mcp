@@ -1,6 +1,6 @@
 #include "rex/rex_types.h"
 
-#if defined(__WATCOMC__)
+#if defined(REX_PLATFORM_OS2)
 
 #include <fcntl.h>
 #include <io.h>

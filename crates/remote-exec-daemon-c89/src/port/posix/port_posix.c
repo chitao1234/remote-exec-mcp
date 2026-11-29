@@ -228,7 +228,7 @@ rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
         rex_error_set(err, REX_ERR_INVALID, "invalid self path buffer");
         return REX_ERR_INVALID;
     }
-#if defined(__linux__)
+#if defined(REX_PLATFORM_LINUX)
     {
         ssize_t length = readlink("/proc/self/exe", path, capacity - 1U);
         if (length > 0 && (rex_size)length < capacity) {
