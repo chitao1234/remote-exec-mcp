@@ -98,6 +98,7 @@ typedef struct {
     char request_workdir[PEER_PATH_BYTES];
     char config_shell[PEER_PATH_BYTES];
     char utf8_probe[8];
+    char daemon_instance[17];
     peer_environment environment;
     const char *case_name;
     unsigned failures;
@@ -3422,6 +3423,14 @@ static int receive_registration(peer *self)
         free(payload);
         goto done;
     }
+    if (registration.daemon_instance_id.len == 16U) {
+        memcpy(
+            self->daemon_instance,
+            registration.daemon_instance_id.data,
+            16U
+        );
+        self->daemon_instance[16] = '\0';
+    }
     rex_arena_reset(&arena);
     free(payload);
     ok = 1;
@@ -3627,6 +3636,51 @@ done:
     return ok;
 }
 
+static void reset_peer_streams(peer *self)
+{
+    unsigned index;
+
+    for (index = 0U; index < PEER_MAX_STREAMS; ++index)
+        rex_buf_free(&self->streams[index].input);
+    memset(self->streams, 0, sizeof(self->streams));
+    for (index = 0U; index < PEER_MAX_STREAMS; ++index)
+        rex_buf_init(&self->streams[index].input);
+}
+
+static int reconnect_daemon(
+    peer *self,
+    char *connection_id,
+    rex_size connection_capacity
+)
+{
+    rex_u32 control_id = 0U;
+
+    if (self->mux != NULL) {
+        rex_yamux_destroy(self->mux);
+        self->mux = NULL;
+    }
+    reset_peer_streams(self);
+    if (!accept_daemon(self))
+        return 0;
+    if (!receive_registration(self))
+        return 0;
+    if (!send_registration_ack(self))
+        return 0;
+    self->mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
+    if (self->mux == NULL) {
+        NOTE("cannot create the reconnect yamux client");
+        return 0;
+    }
+    if (!handshake_control(
+            self,
+            &control_id,
+            connection_id,
+            connection_capacity
+        ))
+        return 0;
+    return 1;
+}
+
 static void close_peer(peer *self, const char *config_path)
 {
     unsigned index;
@@ -3698,19 +3752,27 @@ static void test_session_limit(peer *self)
         REX_FALSE,
         "exec_session_limit_exceeded"
     );
-    /* The open sessions stay alive for the peer-close shutdown check. */
+    for (index = 0U; index < opened; ++index)
+        (void)exec_release(self, ids[index]);
 }
 
 static void test_peer_close(peer *self)
 {
-    rex_event event;
-    rex_u64 deadline;
-    int exited = 0;
+    char command[PEER_PATH_BYTES * 2U];
+    char connection_id[PEER_MAX_ID];
+    char old_instance[17];
+    rex_u32 first_stream = 0U;
+    rex_u32 stream = 0U;
+    char session_id[PEER_MAX_ID];
+    char opened_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
 
     if (self->daemon_exited) {
         CHECK_INT(
             self,
-            "daemon exit after peer close",
+            "daemon exit before reconnect",
             0,
             self->daemon_exit_code
         );
@@ -3720,31 +3782,63 @@ static void test_peer_close(peer *self)
         FAIL(self, "peer close needs an open connection");
         return;
     }
+    snprintf(
+        command,
+        sizeof(command),
+        "%s --bytes %u",
+        self->environment.self_command,
+        (unsigned)PEER_RESUME_BYTES
+    );
+    if (!open_exec(self, command, &first_stream, session_id, sizeof(session_id)))
+        return;
+    if (!send_takeover(self, first_stream))
+        return;
+    memcpy(old_instance, self->daemon_instance, sizeof(old_instance));
     rex_net_close(self->net);
     self->net = NULL;
-    deadline = now_ms(self) + 10000U;
-    while (now_ms(self) < deadline) {
-        if (rex_port_wait_event(self->port, &event, 100U) > 0) {
-            if (event.type == REX_EVENT_OUTPUT && event.block != NULL)
-                append_log(self, event.block->data, event.block->len);
-            if (event.block != NULL)
-                rex_block_release(&self->blocks, event.block);
-            if (event.type == REX_EVENT_EXIT && event.proc == self->daemon) {
-                exited = 1;
-                self->daemon_exited = 1;
-                self->daemon_exit_code = event.code;
-                CHECK_INT(
-                    self,
-                    "daemon exit after peer close",
-                    0,
-                    event.code
-                );
-                break;
-            }
-        }
+    if (!reconnect_daemon(self, connection_id, sizeof(connection_id)))
+        return;
+    CHECK_INT(
+        self,
+        "daemon instance survives reconnect",
+        1,
+        memcmp(old_instance, self->daemon_instance, sizeof(old_instance)) == 0
+    );
+    if (!resume_exec(
+            self,
+            session_id,
+            0U,
+            &stream,
+            opened_id,
+            sizeof(opened_id)
+        ))
+        return;
+    CHECK_TEXT(self, "reconnect resume session id", session_id, opened_id);
+    rex_buf_init(&output);
+    if (read_exec_result(
+            self,
+            stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        CHECK_INT(
+            self,
+            "reconnect output length",
+            (long)PEER_RESUME_BYTES,
+            (long)output.len
+        );
+        check_pattern_range(
+            self,
+            "reconnect replay",
+            (const rex_u8 *)output.data,
+            output.len,
+            0U
+        );
+        exec_release_committed(self, session_id, terminal.final_offset);
     }
-    CHECK_INT(self, "daemon stopped after peer close", 1, exited);
-    self->daemon_exited = 1;
+    rex_buf_free(&output);
 }
 
 static int emit_bytes(int count)

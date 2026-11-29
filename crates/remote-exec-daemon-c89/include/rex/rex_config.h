@@ -28,6 +28,7 @@ typedef struct {
     rex_u32 spawn_timeout_ms;
     rex_u32 abandon_timeout_ms;
     rex_u32 replay_window_bytes;
+    rex_u32 broker_disconnect_ttl_seconds;
     rex_u32 max_envelope_bytes;
     rex_log_level log_level;
 } rex_config;

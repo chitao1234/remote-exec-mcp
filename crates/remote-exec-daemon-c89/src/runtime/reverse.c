@@ -44,6 +44,10 @@ enum {
 #define REVERSE_PORT_BUDGET 64U
 #define REVERSE_OUTPUT_QUANTUM (64U * 1024U)
 #define REVERSE_HANDSHAKE_TIMEOUT_MS 10000U
+#define REVERSE_CONNECT_TIMEOUT_MS 5000U
+#define REVERSE_REGISTRATION_TIMEOUT_MS 5000U
+#define REVERSE_RECONNECT_MIN_MS 250U
+#define REVERSE_RECONNECT_MAX_MS 10000U
 /* Root exit can leave descendants writing to the pipe; drain them for a
    bounded window before selecting the finite tail. */
 #define REVERSE_OUTPUT_DRAIN_MS 3000U
@@ -114,6 +118,7 @@ struct exec_session {
     rex_proc *proc;
     rex_u64 offset;
     rex_u64 started_ms;
+    rex_u64 detached_since_ms;
     char id[32];
     int opened;
     int takeover;
@@ -394,7 +399,8 @@ static void remove_session_ex(
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
         exec_stream *stream = &state->link->streams[index];
         if (stream->id != 0U && stream->session == session) {
-            rex_yamux_reset_stream(state->link->mux, stream->id, NULL);
+            if (state->link->mux != NULL)
+                rex_yamux_reset_stream(state->link->mux, stream->id, NULL);
             clear_stream(stream);
         }
     }
@@ -789,7 +795,7 @@ static rex_result recv_exact(rex_net *net, void *data, rex_size len, rex_error *
             bytes + offset,
             len - offset,
             &got,
-            5000U,
+            REVERSE_REGISTRATION_TIMEOUT_MS,
             err
         );
         if (result == REX_ERR_TIMEOUT) {
@@ -1154,6 +1160,7 @@ static rex_result handle_exec_open(
         session->takeover = 1;
         session->replay_sent = 0;
         session->terminal.delivered = 0;
+        session->detached_since_ms = 0U;
         session->output.sent_offset = from_offset;
         session->output.queued_bytes = session->offset - from_offset;
         session->output.drain_deadline_ms = 0U;
@@ -2195,6 +2202,54 @@ static rex_result expire_retires(
     return REX_OK;
 }
 
+static void begin_bounded_abandon(
+    reverse_context *state,
+    exec_session *session,
+    rex_u64 now
+)
+{
+    session->phase = EXEC_PHASE_RETIRING;
+    session->retire.count = 0U;
+    session->detached_since_ms = 0U;
+    session->retire.deadline_ms = now
+        + (rex_u64)state->daemon->core->config.abandon_timeout_ms;
+    session->output.drain_deadline_ms = 0U;
+    release_output(session);
+    if (session->output.paused) {
+        session->output.paused = 0;
+        if (session->proc != NULL)
+            rex_proc_set_output_paused(session->proc, REX_FALSE);
+    }
+    log_session_event(state, REX_LOG_INFO, "session retention expired", session);
+    if (session->proc != NULL)
+        rex_proc_kill(session->proc);
+}
+
+static void expire_retention(reverse_context *state, rex_u64 now)
+{
+    exec_session *session = state->broker->sessions;
+    rex_u64 ttl_ms =
+        (rex_u64)state->daemon->core->config.broker_disconnect_ttl_seconds * 1000U;
+
+    while (session != NULL) {
+        exec_session *next = session->next;
+
+        if (session_retiring(session) || session->detached_since_ms == 0U
+            || now - session->detached_since_ms < ttl_ms) {
+            session = next;
+            continue;
+        }
+        if (session->phase == EXEC_PHASE_RUNNING
+            || session->phase == EXEC_PHASE_STOPPING) {
+            begin_bounded_abandon(state, session, now);
+        } else {
+            log_session_event(state, REX_LOG_INFO, "session retention retired", session);
+            remove_session_preserving_process(state, session);
+        }
+        session = next;
+    }
+}
+
 static rex_result expire_output_drains(
     reverse_context *state,
     rex_u64 now
@@ -2272,6 +2327,7 @@ static rex_result expire_timers(
         if (result != REX_OK)
             return result;
     }
+    expire_retention(state, now);
     return expire_output_drains(state, now);
 }
 
@@ -2605,14 +2661,222 @@ static void shutdown_sessions(reverse_context *state)
     state->broker->sessions = NULL;
 }
 
+static void link_init(link_state *link)
+{
+    unsigned index;
+
+    memset(link, 0, sizeof(*link));
+    rex_buf_init(&link->control_input);
+    rex_buf_init(&link->tx);
+    rex_arena_init(&link->arena);
+    for (index = 0U; index < REVERSE_MAX_STREAMS; ++index)
+        rex_buf_init(&link->streams[index].input);
+}
+
+static void link_teardown(link_state *link)
+{
+    unsigned index;
+
+    if (link->mux != NULL) {
+        rex_yamux_destroy(link->mux);
+        link->mux = NULL;
+    }
+    if (link->net != NULL) {
+        rex_net_close(link->net);
+        link->net = NULL;
+    }
+    for (index = 0U; index < REVERSE_MAX_STREAMS; ++index)
+        clear_stream(&link->streams[index]);
+    rex_arena_reset(&link->arena);
+    rex_buf_free(&link->control_input);
+    rex_buf_init(&link->control_input);
+    rex_buf_free(&link->tx);
+    rex_buf_init(&link->tx);
+    link->state = REVERSE_WAIT_HELLO;
+    link->control_id = 0U;
+    link->tx_offset = 0U;
+    link->handshake_deadline_ms = 0U;
+    link->connection[0] = '\0';
+}
+
+static void detach_sessions(reverse_context *state, rex_u64 now)
+{
+    exec_session *session;
+
+    for (session = state->broker->sessions; session != NULL; session = session->next) {
+        session->stream_id = 0U;
+        session->opened = 0;
+        session->takeover = 0;
+        session->replay_sent = 0;
+        session->terminal.delivered = 0;
+        session->retire.count = 0U;
+        if (!session_retiring(session) && session->detached_since_ms == 0U)
+            session->detached_since_ms = now;
+        log_session_event(state, REX_LOG_DEBUG, "session detached", session);
+    }
+}
+
+static rex_result wait_backoff(
+    rex_core *core,
+    reverse_context *state,
+    rex_u32 delay_ms,
+    rex_error *err
+)
+{
+    rex_u64 deadline = rex_port_now_ms(core->port) + (rex_u64)delay_ms;
+
+    while (!core->stopping && !rex_port_stop_requested(core->port)) {
+        rex_u64 now = rex_port_now_ms(core->port);
+        rex_u32 wait_ms;
+        rex_event event;
+        rex_result result;
+
+        if (now >= deadline)
+            return REX_OK;
+        result = process_port_events(core, state, err);
+        if (result != REX_OK)
+            return result;
+        result = expire_timers(state, now, err);
+        if (result != REX_OK)
+            return result;
+        wait_ms = (deadline - now > REVERSE_WAIT_IDLE)
+            ? REVERSE_WAIT_IDLE
+            : (rex_u32)(deadline - now);
+        memset(&event, 0, sizeof(event));
+        if (rex_port_wait_event(core->port, &event, wait_ms)) {
+            result = handle_port_event(core, state, &event, err);
+            if (result != REX_OK)
+                return result;
+        }
+    }
+    return REX_OK;
+}
+
+static rex_result connect_link(
+    rex_core *core,
+    reverse_context *state,
+    rex_error *err
+)
+{
+    rex_result result;
+
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_INFO, "reverse", "connecting");
+        rex_log_str(&line, "broker", core->config.reverse_broker_host);
+        rex_log_uint(&line, "port", core->config.reverse_broker_port);
+        rex_log_str(&line, "target", core->config.target);
+        rex_log_flush(core->port, &line);
+    }
+    result = rex_net_connect(
+        core->config.reverse_broker_host,
+        core->config.reverse_broker_port,
+        REVERSE_CONNECT_TIMEOUT_MS,
+        &state->link->net,
+        err
+    );
+    if (result != REX_OK)
+        return result;
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_INFO, "reverse", "connected");
+        rex_log_flush(core->port, &line);
+    }
+    result = send_registration(core, state, err);
+    if (result != REX_OK)
+        return result;
+    result = recv_registration_ack(state, err);
+    if (result != REX_OK)
+        return result;
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_INFO, "reverse", "registered");
+        rex_log_str(&line, "target", core->config.target);
+        rex_log_str(&line, "instance", state->daemon->instance);
+        rex_log_flush(core->port, &line);
+    }
+    state->link->handshake_deadline_ms = rex_port_now_ms(core->port)
+        + REVERSE_HANDSHAKE_TIMEOUT_MS;
+    result = rex_net_set_nonblocking(state->link->net, err);
+    if (result != REX_OK)
+        return result;
+    state->link->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
+    if (state->link->mux == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "yamux allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    return REX_OK;
+}
+
+static rex_result run_link_loop(
+    rex_core *core,
+    reverse_context *state,
+    rex_error *err
+)
+{
+    rex_result result = REX_OK;
+
+    for (;;) {
+        rex_bool got_input = REX_FALSE;
+        rex_bool peer_closed = REX_FALSE;
+        rex_bool made_progress = REX_FALSE;
+        unsigned processed = 0U;
+        rex_event event;
+
+        if (core->stopping || rex_port_stop_requested(core->port))
+            return REX_OK;
+        result = process_port_events(core, state, err);
+        if (result != REX_OK)
+            return result;
+        result = expire_timers(state, rex_port_now_ms(core->port), err);
+        if (result != REX_OK)
+            return result;
+        result = flush_sessions(state, &made_progress, err);
+        if (result != REX_OK)
+            return result;
+        result = pump_transport(state, err);
+        if (result != REX_OK)
+            return result;
+        result = process_yamux_events(core, state, &processed, err);
+        if (result != REX_OK)
+            return result;
+        if (processed == REVERSE_EVENT_BUDGET)
+            continue;
+        result = poll_net(state, &got_input, &peer_closed, err);
+        if (result != REX_OK)
+            return result;
+        if (peer_closed)
+            return REX_OK;
+        if (got_input)
+            continue;
+        result = pump_transport(state, err);
+        if (result != REX_OK)
+            return result;
+        if (made_progress)
+            continue;
+        memset(&event, 0, sizeof(event));
+        if (rex_port_wait_event(core->port, &event, wait_timeout_ms(state))) {
+            result = handle_port_event(core, state, &event, err);
+            if (result != REX_OK)
+                return result;
+        }
+    }
+}
+
+static rex_u32 next_backoff(rex_u32 backoff)
+{
+    if (backoff >= REVERSE_RECONNECT_MAX_MS / 2U)
+        return REVERSE_RECONNECT_MAX_MS;
+    return backoff * 2U;
+}
+
 rex_result rex_reverse_run(rex_core *core, rex_error *err)
 {
     reverse_context state;
     daemon_state daemon;
     link_state link;
-    rex_result result;
-    rex_bool running;
-    unsigned index;
+    rex_result result = REX_OK;
+    rex_u32 backoff = REVERSE_RECONNECT_MIN_MS;
 
     if (core == NULL || core->port == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid reverse core");
@@ -2628,12 +2892,10 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
         return REX_ERR_INVALID;
     }
     memset(&daemon, 0, sizeof(daemon));
-    memset(&link, 0, sizeof(link));
     state.daemon = &daemon;
     state.broker = &daemon.broker;
     state.link = &link;
     daemon.broker.max_open_sessions = core->config.max_open_sessions;
-    daemon.broker.active_link = &link;
     daemon.core = core;
     daemon.send_capacity = REVERSE_OUTPUT_QUANTUM;
     daemon.send_buffer = (char *)malloc(daemon.send_capacity);
@@ -2643,145 +2905,55 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
     }
     fill_hostname(&daemon);
     make_instance(&daemon);
-    make_connection(&daemon, &link);
-    rex_buf_init(&link.control_input);
-    rex_buf_init(&link.tx);
-    rex_arena_init(&link.arena);
-    for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
-        rex_buf_init(&link.streams[index].input);
-    }
+    link_init(&link);
 
-    {
-        rex_log_line line;
-        rex_log_begin(&line, REX_LOG_INFO, "reverse", "connecting");
-        rex_log_str(&line, "broker", core->config.reverse_broker_host);
-        rex_log_uint(&line, "port", core->config.reverse_broker_port);
-        rex_log_str(&line, "target", core->config.target);
-        rex_log_flush(core->port, &line);
-    }
-    result = rex_net_connect(
-        core->config.reverse_broker_host,
-        core->config.reverse_broker_port,
-        5000U,
-        &state.link->net,
-        err
-    );
-    if (result != REX_OK) {
-        rex_log_line line;
-        rex_log_begin(&line, REX_LOG_ERROR, "reverse", "connect failed");
-        rex_log_str(&line, "broker", core->config.reverse_broker_host);
-        rex_log_uint(&line, "port", core->config.reverse_broker_port);
-        rex_log_result(&line, result);
-        rex_log_str(&line, "message", err->message);
-        rex_log_flush(core->port, &line);
-        core->stop_reason = "error";
-        goto done;
-    }
-    {
-        rex_log_line line;
-        rex_log_begin(&line, REX_LOG_INFO, "reverse", "connected");
-        rex_log_flush(core->port, &line);
-    }
-    result = send_registration(core, &state, err);
-    if (result != REX_OK) {
-        rex_log_line line;
-        rex_log_begin(&line, REX_LOG_ERROR, "reverse", "registration send failed");
-        rex_log_result(&line, result);
-        rex_log_str(&line, "message", err->message);
-        rex_log_flush(core->port, &line);
-        core->stop_reason = "error";
-        goto done;
-    }
-    result = recv_registration_ack(&state, err);
-    if (result != REX_OK) {
-        rex_log_line line;
-        rex_log_begin(&line, REX_LOG_ERROR, "reverse", "registration rejected");
-        rex_log_result(&line, result);
-        rex_log_str(&line, "message", err->message);
-        rex_log_flush(core->port, &line);
-        core->stop_reason = "error";
-        goto done;
-    }
-    {
-        rex_log_line line;
-        rex_log_begin(&line, REX_LOG_INFO, "reverse", "registered");
-        rex_log_str(&line, "target", core->config.target);
-        rex_log_str(&line, "instance", state.daemon->instance);
-        rex_log_flush(core->port, &line);
-    }
-    state.link->handshake_deadline_ms = rex_port_now_ms(core->port)
-        + REVERSE_HANDSHAKE_TIMEOUT_MS;
-    result = rex_net_set_nonblocking(state.link->net, err);
-    if (result != REX_OK)
-        goto done;
-    state.link->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
-    if (state.link->mux == NULL) {
-        result = REX_ERR_NOMEM;
-        goto done;
-    }
-
-    running = REX_TRUE;
-    while (running) {
-        rex_bool got_input = REX_FALSE;
-        rex_bool peer_closed = REX_FALSE;
-        rex_bool made_progress = REX_FALSE;
-        unsigned processed = 0U;
-        rex_event event;
-
+    for (;;) {
         if (core->stopping || rex_port_stop_requested(core->port)) {
             core->stop_reason = "signal";
-            {
-                rex_log_line line;
-                rex_log_begin(&line, REX_LOG_INFO, "reverse", "stop requested");
-                rex_log_str(&line, "reason", "signal");
-                rex_log_flush(core->port, &line);
-            }
             break;
         }
-        result = process_port_events(core, &state, err);
-        if (result != REX_OK)
-            break;
-        result = expire_timers(&state, rex_port_now_ms(core->port), err);
-        if (result != REX_OK)
-            break;
-        result = flush_sessions(&state, &made_progress, err);
-        if (result != REX_OK)
-            break;
-        result = pump_transport(&state, err);
-        if (result != REX_OK)
-            break;
-        result = process_yamux_events(core, &state, &processed, err);
-        if (result != REX_OK)
-            break;
-        if (processed == REVERSE_EVENT_BUDGET)
-            continue;
-        result = poll_net(&state, &got_input, &peer_closed, err);
-        if (result != REX_OK)
-            break;
-        if (peer_closed) {
-            core->stop_reason = "peer_closed";
-            {
-                rex_log_line line;
-                rex_log_begin(&line, REX_LOG_INFO, "reverse", "peer closed");
-                rex_log_flush(core->port, &line);
-            }
-            result = REX_OK;
-            break;
-        }
-        if (got_input)
-            continue;
-        result = pump_transport(&state, err);
-        if (result != REX_OK)
-            break;
-        if (made_progress)
-            continue;
-        memset(&event, 0, sizeof(event));
-        if (rex_port_wait_event(core->port, &event, wait_timeout_ms(&state))) {
-            result = handle_port_event(core, &state, &event, err);
+        make_connection(&daemon, &link);
+        result = connect_link(core, &state, err);
+        if (result != REX_OK) {
+            rex_log_line line;
+            rex_log_begin(&line, REX_LOG_WARN, "reverse", "link attempt failed");
+            rex_log_result(&line, result);
+            rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+            rex_log_uint(&line, "backoff_ms", backoff);
+            rex_log_flush(core->port, &line);
+            link_teardown(&link);
+            daemon.broker.active_link = NULL;
+            result = wait_backoff(core, &state, backoff, err);
             if (result != REX_OK)
                 break;
+            if (core->stopping || rex_port_stop_requested(core->port)) {
+                core->stop_reason = "signal";
+                break;
+            }
+            backoff = next_backoff(backoff);
             continue;
         }
+        daemon.broker.active_link = &link;
+        result = run_link_loop(core, &state, err);
+        if (link.state == REVERSE_DONE)
+            backoff = REVERSE_RECONNECT_MIN_MS;
+        if (core->stopping || rex_port_stop_requested(core->port)) {
+            core->stop_reason = "signal";
+            break;
+        }
+        {
+            rex_log_line line;
+            rex_log_begin(&line, REX_LOG_INFO, "reverse", "link lost");
+            rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+            rex_log_flush(core->port, &line);
+        }
+        detach_sessions(&state, rex_port_now_ms(core->port));
+        link_teardown(&link);
+        daemon.broker.active_link = NULL;
+        result = wait_backoff(core, &state, backoff, err);
+        if (result != REX_OK)
+            break;
+        backoff = next_backoff(backoff);
     }
 
     if (result != REX_OK && core->stop_reason[0] == 'n') {
@@ -2795,18 +2967,10 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
     if (core->stop_reason[0] == 'n')
         core->stop_reason = "shutdown";
 
-done:
+    if (link.mux != NULL)
+        drain_transport(&state, 200U);
     shutdown_sessions(&state);
-    drain_transport(&state, 200U);
-    if (state.link->mux != NULL)
-        rex_yamux_destroy(state.link->mux);
-    if (state.link->net != NULL)
-        rex_net_close(state.link->net);
-    rex_arena_reset(&state.link->arena);
-    rex_buf_free(&state.link->control_input);
-    rex_buf_free(&state.link->tx);
-    for (index = 0U; index < REVERSE_MAX_STREAMS; ++index)
-        rex_buf_free(&state.link->streams[index].input);
+    link_teardown(&link);
     free(daemon.send_buffer);
     return result;
 }
