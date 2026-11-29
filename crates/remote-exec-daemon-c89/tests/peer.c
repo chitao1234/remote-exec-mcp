@@ -6807,6 +6807,10 @@ static void test_abandon_duplicate(peer *self)
         return;
     if (!exec_abandon_open(self, session_id, &first))
         return;
+    /* Ending request input must preserve a release that is still waiting
+       for source cleanup, as well as an already queued reply. */
+    if (!peer_finish(self, first))
+        return;
     if (!exec_abandon_open(self, session_id, &second))
         return;
     (void)read_released(self, first);

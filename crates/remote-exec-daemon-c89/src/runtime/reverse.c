@@ -28,6 +28,7 @@ typedef enum {
     REVERSE_STREAM_UNKNOWN = 1,
     REVERSE_STREAM_EXEC,
     REVERSE_STREAM_REQUEST,
+    REVERSE_STREAM_RELEASE_WAIT,
     REVERSE_STREAM_INPUT,
     REVERSE_STREAM_TRANSFER,
     REVERSE_STREAM_REPLY
@@ -111,8 +112,6 @@ typedef struct {
 
 typedef struct {
     exec_retirement_phase phase;
-    rex_u32 streams[REVERSE_MAX_STREAMS];
-    unsigned count;
     rex_u64 deadline_ms;
 } exec_retire;
 
@@ -515,7 +514,9 @@ static void remove_session(
 
 static void abandon_session(reverse_context *state, exec_session *session)
 {
-    if (session == NULL)
+    /* Losing an attachment must not replace accepted retirement work or its
+       deadline; release waiters still depend on that cleanup completing. */
+    if (session == NULL || session_retiring(session))
         return;
     if (session->proc != NULL) {
         rex_proc_kill(session->proc);
@@ -1881,24 +1882,29 @@ static rex_result finish_session_retire(
     rex_error *err
 )
 {
-    rex_u32 ids[REVERSE_MAX_STREAMS];
-    unsigned count = session->retire.count;
+    exec_stream *waiters[REVERSE_MAX_STREAMS];
+    unsigned count = 0U;
     unsigned index;
     rex_result result = REX_OK;
 
-    if (count > REVERSE_MAX_STREAMS)
-        count = REVERSE_MAX_STREAMS;
-    for (index = 0U; index < count; ++index)
-        ids[index] = session->retire.streams[index];
+    /* The link owns requests; the session owns accepted cleanup. Unlink its
+       waiters before remove_session resets the remaining source streams.
+       These fixed-table slots stay valid throughout this synchronous turn. */
+    for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
+        exec_stream *stream = &state->link->streams[index];
+
+        if (stream->id != 0U && stream->role == REVERSE_STREAM_RELEASE_WAIT
+            && stream->session == session) {
+            stream->session = NULL;
+            waiters[count++] = stream;
+        }
+    }
     log_session_event(state, REX_LOG_DEBUG, reason, session);
     remove_session(state, session, EXEC_DISPOSE_RETIRED);
     for (index = 0U; index < count; ++index) {
-        exec_stream *stream = find_stream(state, ids[index]);
-        if (stream == NULL)
-            continue;
         result = send_exec_control_reply(
             state,
-            stream,
+            waiters[index],
             REX_MSG_EXEC_RELEASED,
             err
         );
@@ -2005,34 +2011,12 @@ static rex_result handle_exec_release(
             err
         );
     }
+    stream->role = REVERSE_STREAM_RELEASE_WAIT;
+    stream->session = session;
     if (session_retiring(session)) {
-        if (session->retire.count >= REVERSE_MAX_STREAMS) {
-            rex_arena_reset(&state->link->arena);
-            return finish_stream_error(
-                state,
-                stream,
-                "resource_exhausted",
-                "too_many_pending_releases",
-                "too many pending releases",
-                err
-            );
-        }
-        session->retire.streams[session->retire.count++] = stream->id;
         rex_arena_reset(&state->link->arena);
         return REX_OK;
     }
-    if (session->retire.count >= REVERSE_MAX_STREAMS) {
-        rex_arena_reset(&state->link->arena);
-        return finish_stream_error(
-            state,
-            stream,
-            "resource_exhausted",
-            "too_many_pending_releases",
-            "too many pending releases",
-            err
-        );
-    }
-    session->retire.streams[session->retire.count++] = stream->id;
     finish_now = (session->source_phase == EXEC_SOURCE_TERMINAL
         || session->source_phase == EXEC_SOURCE_EXITED
         || session_orphaned(session));
@@ -2298,7 +2282,8 @@ static rex_result process_stream_input(
             rex_buf_consume(&stream->input, consumed);
             continue;
         }
-        if (stream->role == REVERSE_STREAM_REQUEST)
+        if (stream->role == REVERSE_STREAM_REQUEST
+            || stream->role == REVERSE_STREAM_RELEASE_WAIT)
             return REX_OK;
 
         {
@@ -2395,7 +2380,8 @@ static rex_result process_stream_input(
             if (stream->id == 0U || stream->role == REVERSE_STREAM_REPLY)
                 return REX_OK;
             rex_buf_consume(&stream->input, consumed);
-            if (stream->role == REVERSE_STREAM_REQUEST)
+            if (stream->role == REVERSE_STREAM_REQUEST
+                || stream->role == REVERSE_STREAM_RELEASE_WAIT)
                 return REX_OK;
         }
     }
@@ -2474,7 +2460,8 @@ static rex_result process_stream_closed(
     rex_error *err
 )
 {
-    if (stream->role == REVERSE_STREAM_REPLY)
+    if (stream->role == REVERSE_STREAM_REPLY
+        || stream->role == REVERSE_STREAM_RELEASE_WAIT)
         return REX_OK;
     if (stream->role == REVERSE_STREAM_INPUT)
         return finish_input_stream(state, stream, err);
@@ -2871,7 +2858,6 @@ static void begin_bounded_abandon(
 )
 {
     session->retire.phase = EXEC_RETIRE_ABANDONING;
-    session->retire.count = 0U;
     session->detached_since_ms = 0U;
     session->retire.deadline_ms = now
         + (rex_u64)state->daemon->core->config.abandon_timeout_ms;
@@ -3082,7 +3068,8 @@ static rex_result handle_stream_event(
                 result = REX_OK;
             return result;
         }
-        if (stream->role == REVERSE_STREAM_REPLY)
+        if (stream->role == REVERSE_STREAM_REPLY
+            || stream->role == REVERSE_STREAM_RELEASE_WAIT)
             return rex_yamux_consume_stream(state->link->mux, stream->id, event->len, err);
         result = append_input(
             core,
@@ -3427,7 +3414,6 @@ static void detach_sessions(reverse_context *state, rex_u64 now)
 
     for (session = state->broker->sessions; session != NULL; session = session->next) {
         reset_session_attachment(session, 0U);
-        session->retire.count = 0U;
         if (!session_retiring(session) && session->detached_since_ms == 0U)
             session->detached_since_ms = now;
         log_session_event(state, REX_LOG_DEBUG, "session detached", session);
