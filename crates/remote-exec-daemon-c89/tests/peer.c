@@ -4235,42 +4235,93 @@ done:
     release_connection_peer(&candidate);
 }
 
-static int peer_transfer(
+static void transfer_capture_error(
     peer *self,
-    const char *source,
+    rex_buf *body,
+    char *code,
+    rex_size capacity
+)
+{
+    rex_arena arena;
+    rex_wire_Error error;
+    int decoded;
+
+    if (code == NULL || capacity == 0U) {
+        dump_wire_error(self, __FILE__, __LINE__, "transfer", view_of(body->data, body->len));
+        return;
+    }
+    rex_arena_init(&arena);
+    memset(&error, 0, sizeof(error));
+    decoded = rex_wire_Error_decode(
+        view_of(body->data, body->len),
+        &error,
+        &arena,
+        0U,
+        NULL
+    ) == REX_OK;
+    if (!decoded) {
+        rex_arena_reset(&arena);
+        dump_wire_error(self, __FILE__, __LINE__, "transfer", view_of(body->data, body->len));
+        return;
+    }
+    if (error.code.len < capacity) {
+        memcpy(code, error.code.data, error.code.len);
+        code[error.code.len] = '\0';
+    } else {
+        FAIL(self, "transfer error code is too long");
+    }
+    rex_arena_reset(&arena);
+}
+
+static int peer_transfer_full(
+    peer *self,
+    const char *const *sources,
+    unsigned source_count,
     const char *destination,
     rex_wire_TransferMode mode,
     rex_wire_TransferOverwrite overwrite,
     rex_wire_TransferSymlinkMode symlink_mode,
-    const char *exclude,
-    rex_wire_TransferComplete *complete
+    const char *const *excludes,
+    unsigned exclude_count,
+    rex_bool create_parent,
+    rex_wire_TransferComplete *complete,
+    rex_arena *complete_arena,
+    char *error_code,
+    rex_size error_capacity
 )
 {
     rex_wire_ExportOpen export_open;
     rex_wire_Roots roots;
     rex_wire_ImportOpen import_open;
-    rex_str source_items[1];
-    rex_str exclude_items[1];
+    rex_str source_items[4];
+    rex_str exclude_items[4];
     rex_arena arena;
     rex_buf body;
     rex_message_kind kind = REX_MSG_ERROR;
     rex_u32 source_stream = 0U;
     rex_u32 destination_stream = 0U;
+    rex_wire_TransferWarning *source_warnings = NULL;
+    rex_size source_warning_count = 0U;
+    unsigned index;
     int ok = 0;
 
-    source_items[0] = str_of(source);
+    if (source_count == 0U || source_count > 4U || exclude_count > 4U) {
+        FAIL(self, "invalid transfer source or exclude count");
+        return 0;
+    }
+    if (error_code != NULL && error_capacity > 0U)
+        error_code[0] = '\0';
+    for (index = 0U; index < source_count; ++index)
+        source_items[index] = str_of(sources[index]);
+    for (index = 0U; index < exclude_count; ++index)
+        exclude_items[index] = str_of(excludes[index]);
     memset(&export_open, 0, sizeof(export_open));
     export_open.transfer_id = str_of("peer-transfer");
     export_open.sources.items = source_items;
-    export_open.sources.count = 1U;
+    export_open.sources.count = source_count;
     export_open.symlink_mode = symlink_mode;
-    export_open.exclude.items = NULL;
-    export_open.exclude.count = 0U;
-    if (exclude != NULL) {
-        exclude_items[0] = str_of(exclude);
-        export_open.exclude.items = exclude_items;
-        export_open.exclude.count = 1U;
-    }
+    export_open.exclude.items = (exclude_count != 0U) ? exclude_items : NULL;
+    export_open.exclude.count = exclude_count;
     export_open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
     if (!peer_open_stream(self, &source_stream))
         return 0;
@@ -4289,7 +4340,9 @@ static int peer_transfer(
     }
     if (kind != REX_MSG_ROOTS) {
         if (kind == REX_MSG_ERROR)
-            dump_wire_error(self, __FILE__, __LINE__, "transfer export", view_of(body.data, body.len));
+            transfer_capture_error(self, &body, error_code, error_capacity);
+        else
+            FAIL(self, "expected transfer roots");
         rex_buf_free(&body);
         return 0;
     }
@@ -4309,7 +4362,7 @@ static int peer_transfer(
     import_open.destination = str_of(destination);
     import_open.mode = mode;
     import_open.overwrite = overwrite;
-    import_open.create_parent = REX_TRUE;
+    import_open.create_parent = create_parent;
     import_open.roots = roots.roots;
     import_open.source_endpoint_id = roots.source_endpoint_id;
     import_open.compression = roots.compression;
@@ -4330,7 +4383,9 @@ static int peer_transfer(
     }
     if (kind != REX_MSG_TRANSFER_ACCEPT) {
         if (kind == REX_MSG_ERROR)
-            dump_wire_error(self, __FILE__, __LINE__, "transfer import", view_of(body.data, body.len));
+            transfer_capture_error(self, &body, error_code, error_capacity);
+        else
+            FAIL(self, "expected transfer accept");
         rex_buf_free(&body);
         goto done;
     }
@@ -4347,9 +4402,26 @@ static int peer_transfer(
             goto done;
         }
         if (kind == REX_MSG_ERROR) {
-            dump_wire_error(self, __FILE__, __LINE__, "transfer export relay", view_of(body.data, body.len));
+            transfer_capture_error(self, &body, error_code, error_capacity);
             rex_buf_free(&body);
             goto done;
+        }
+        if (kind == REX_MSG_TRANSFER_COMPLETE) {
+            rex_wire_TransferComplete source_complete;
+
+            memset(&source_complete, 0, sizeof(source_complete));
+            if (rex_wire_TransferComplete_decode(
+                    view_of(body.data, body.len),
+                    &source_complete,
+                    &arena,
+                    0U,
+                    NULL
+                )
+                == REX_OK) {
+                source_warnings = (rex_wire_TransferWarning *)
+                    source_complete.warnings.items;
+                source_warning_count = source_complete.warnings.count;
+            }
         }
         if (!peer_send(self, destination_stream, kind, &body)) {
             rex_buf_free(&body);
@@ -4366,7 +4438,7 @@ static int peer_transfer(
         goto done;
     }
     if (kind == REX_MSG_ERROR) {
-        dump_wire_error(self, __FILE__, __LINE__, "transfer destination", view_of(body.data, body.len));
+        transfer_capture_error(self, &body, error_code, error_capacity);
         rex_buf_free(&body);
         goto done;
     }
@@ -4376,20 +4448,78 @@ static int peer_transfer(
         goto done;
     }
     if (complete != NULL) {
-        rex_arena complete_arena;
+        rex_arena local_arena;
+        rex_arena *arena_ptr = complete_arena;
 
-        rex_arena_init(&complete_arena);
+        if (arena_ptr == NULL) {
+            rex_arena_init(&local_arena);
+            arena_ptr = &local_arena;
+        }
         memset(complete, 0, sizeof(*complete));
         if (rex_wire_TransferComplete_decode(
                 view_of(body.data, body.len),
                 complete,
-                &complete_arena,
+                arena_ptr,
                 0U,
                 NULL
             )
             != REX_OK)
             FAIL(self, "cannot decode TransferComplete");
-        rex_arena_reset(&complete_arena);
+        if (complete_arena != NULL && source_warning_count != 0U) {
+            rex_size total = complete->warnings.count + source_warning_count;
+            rex_wire_TransferWarning *items = (rex_wire_TransferWarning *)
+                rex_arena_alloc(
+                    complete_arena,
+                    total * sizeof(rex_wire_TransferWarning),
+                    1U,
+                    NULL
+                );
+
+            if (items != NULL) {
+                rex_size source_index;
+                rex_size destination_count = complete->warnings.count;
+
+                memset(items, 0, total * sizeof(rex_wire_TransferWarning));
+                if (destination_count != 0U)
+                    memcpy(
+                        items,
+                        complete->warnings.items,
+                        destination_count * sizeof(rex_wire_TransferWarning)
+                    );
+                for (source_index = 0U; source_index < source_warning_count;
+                    ++source_index) {
+                    rex_wire_TransferWarning *target = &items[
+                        destination_count + source_index
+                    ];
+                    rex_wire_TransferWarning *origin = &source_warnings[source_index];
+                    char *code = (char *)rex_arena_alloc(
+                        complete_arena,
+                        origin->code.len + 1U,
+                        1U,
+                        NULL
+                    );
+                    char *message = (char *)rex_arena_alloc(
+                        complete_arena,
+                        origin->message.len + 1U,
+                        1U,
+                        NULL
+                    );
+
+                    if (code == NULL || message == NULL)
+                        break;
+                    memcpy(code, origin->code.data, origin->code.len);
+                    code[origin->code.len] = '\0';
+                    memcpy(message, origin->message.data, origin->message.len);
+                    message[origin->message.len] = '\0';
+                    target->code = str_of(code);
+                    target->message = str_of(message);
+                }
+                complete->warnings.items = items;
+                complete->warnings.count = destination_count + source_index;
+            }
+        }
+        if (complete_arena == NULL)
+            rex_arena_reset(&local_arena);
     }
     rex_buf_free(&body);
     ok = 1;
@@ -4397,6 +4527,41 @@ static int peer_transfer(
 done:
     rex_arena_reset(&arena);
     return ok;
+}
+
+static int peer_transfer(
+    peer *self,
+    const char *source,
+    const char *destination,
+    rex_wire_TransferMode mode,
+    rex_wire_TransferOverwrite overwrite,
+    rex_wire_TransferSymlinkMode symlink_mode,
+    const char *exclude,
+    rex_wire_TransferComplete *complete
+)
+{
+    const char *sources[1];
+    const char *excludes[1];
+
+    sources[0] = source;
+    if (exclude != NULL)
+        excludes[0] = exclude;
+    return peer_transfer_full(
+        self,
+        sources,
+        1U,
+        destination,
+        mode,
+        overwrite,
+        symlink_mode,
+        (exclude != NULL) ? excludes : NULL,
+        (exclude != NULL) ? 1U : 0U,
+        REX_TRUE,
+        complete,
+        NULL,
+        NULL,
+        0U
+    );
 }
 
 static void peer_write_text(const char *path, const char *text)
@@ -4720,6 +4885,695 @@ done:
     rex_arena_reset(&reply_arena);
     rex_arena_reset(&accept_arena);
     rex_arena_reset(&roots_arena);
+}
+
+#if !defined(__WATCOMC__)
+static int transfer_has_warning(
+    const rex_wire_TransferComplete *complete,
+    const char *code
+)
+{
+    rex_wire_TransferWarning *items =
+        (rex_wire_TransferWarning *)complete->warnings.items;
+    rex_size length = strlen(code);
+    rex_size index;
+
+    for (index = 0U; index < complete->warnings.count; ++index) {
+        if (items[index].code.len == length
+            && memcmp(items[index].code.data, code, length) == 0)
+            return 1;
+    }
+    return 0;
+}
+#endif
+
+static void test_transfer_overwrite_modes(peer *self)
+{
+    char source[PEER_PATH_BYTES];
+    char destination[PEER_PATH_BYTES];
+    char source_dir[PEER_PATH_BYTES];
+    char destination_dir[PEER_PATH_BYTES];
+    char file[PEER_PATH_BYTES];
+    char text[64];
+    char error_code[64];
+    char separator = self->environment.os2 ? '\\' : '/';
+    const char *single[1];
+    rex_wire_TransferComplete complete;
+
+    if (!build_path(
+            self->request_workdir,
+            "transfer-overwrite-source.txt",
+            separator,
+            source,
+            sizeof(source)
+        )
+        || !build_path(
+            self->request_workdir,
+            "transfer-overwrite-destination.txt",
+            separator,
+            destination,
+            sizeof(destination)
+        )) {
+        FAIL(self, "cannot build overwrite paths");
+        return;
+    }
+    remove(source);
+    remove(destination);
+    peer_write_text(source, "new");
+    peer_write_text(destination, "old");
+    single[0] = source;
+    error_code[0] = '\0';
+    CHECK_INT(
+        self,
+        "overwrite fail rejected",
+        0,
+        peer_transfer_full(
+            self,
+            single,
+            1U,
+            destination,
+            REX_WIRE_TRANSFER_MODE_EXACT,
+            REX_WIRE_TRANSFER_OVERWRITE_FAIL,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            NULL,
+            0U,
+            REX_FALSE,
+            NULL,
+            NULL,
+            error_code,
+            sizeof(error_code)
+        )
+    );
+    CHECK_TEXT(self, "overwrite fail code", "transfer_destination_exists", error_code);
+    CHECK_INT(
+        self,
+        "overwrite fail keeps destination",
+        1,
+        peer_read_text(destination, text, sizeof(text))
+    );
+    CHECK_TEXT(self, "overwrite fail text", "old", text);
+
+    CHECK_INT(
+        self,
+        "overwrite merge accepted",
+        1,
+        peer_transfer_full(
+            self,
+            single,
+            1U,
+            destination,
+            REX_WIRE_TRANSFER_MODE_EXACT,
+            REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            NULL,
+            0U,
+            REX_FALSE,
+            NULL,
+            NULL,
+            NULL,
+            0U
+        )
+    );
+    CHECK_INT(
+        self,
+        "overwrite merge read",
+        1,
+        peer_read_text(destination, text, sizeof(text))
+    );
+    CHECK_TEXT(self, "overwrite merge text", "new", text);
+
+    if (!build_path(
+            self->request_workdir,
+            "transfer-replace-source-dir",
+            separator,
+            source_dir,
+            sizeof(source_dir)
+        )
+        || !build_path(
+            self->request_workdir,
+            "transfer-replace-destination-dir",
+            separator,
+            destination_dir,
+            sizeof(destination_dir)
+        ))
+        return;
+    if (build_path(source_dir, "kept.txt", separator, file, sizeof(file)))
+        remove(file);
+    if (build_path(destination_dir, "stale.txt", separator, file, sizeof(file)))
+        remove(file);
+    peer_rmdir(source_dir);
+    peer_rmdir(destination_dir);
+    if (peer_mkdir(source_dir) != 0 || peer_mkdir(destination_dir) != 0) {
+        FAIL(self, "cannot create replace directories");
+        return;
+    }
+    if (build_path(source_dir, "kept.txt", separator, file, sizeof(file)))
+        peer_write_text(file, "kept");
+    if (build_path(destination_dir, "stale.txt", separator, file, sizeof(file)))
+        peer_write_text(file, "stale");
+    single[0] = source_dir;
+    CHECK_INT(
+        self,
+        "overwrite replace accepted",
+        1,
+        peer_transfer_full(
+            self,
+            single,
+            1U,
+            destination_dir,
+            REX_WIRE_TRANSFER_MODE_EXACT,
+            REX_WIRE_TRANSFER_OVERWRITE_REPLACE,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            NULL,
+            0U,
+            REX_FALSE,
+            &complete,
+            NULL,
+            NULL,
+            0U
+        )
+    );
+    CHECK_INT(
+        self,
+        "overwrite replace state",
+        REX_WIRE_DESTINATION_STATE_REPLACED,
+        complete.destination_state
+    );
+    if (build_path(destination_dir, "kept.txt", separator, file, sizeof(file))) {
+        CHECK_INT(
+            self,
+            "overwrite replace kept",
+            1,
+            peer_read_text(file, text, sizeof(text))
+        );
+        CHECK_TEXT(self, "overwrite replace kept text", "kept", text);
+        remove(file);
+    }
+    if (build_path(destination_dir, "stale.txt", separator, file, sizeof(file))) {
+        FILE *stale = fopen(file, "rb");
+
+        CHECK_INT(self, "overwrite replace stale absent", 0, stale != NULL);
+        if (stale != NULL) {
+            fclose(stale);
+            remove(file);
+        }
+    }
+    if (build_path(source_dir, "kept.txt", separator, file, sizeof(file)))
+        remove(file);
+    peer_rmdir(source_dir);
+    peer_rmdir(destination_dir);
+    remove(source);
+    remove(destination);
+}
+
+static void test_transfer_special_files(peer *self)
+{
+#if defined(__WATCOMC__)
+    REX_UNUSED(self);
+#else
+    char source[PEER_PATH_BYTES];
+    char destination[PEER_PATH_BYTES];
+    char source_dir[PEER_PATH_BYTES];
+    char destination_dir[PEER_PATH_BYTES];
+    char file[PEER_PATH_BYTES];
+    char text[64];
+    char error_code[64];
+    char separator = '/';
+    const char *single[1];
+    rex_wire_TransferComplete complete;
+    rex_arena complete_arena;
+
+    if (!build_path(
+            self->request_workdir,
+            "transfer-special-root.fifo",
+            separator,
+            source,
+            sizeof(source)
+        )
+        || !build_path(
+            self->request_workdir,
+            "transfer-special-root-destination",
+            separator,
+            destination,
+            sizeof(destination)
+        )) {
+        FAIL(self, "cannot build special root paths");
+        return;
+    }
+    remove(source);
+    if (mkfifo(source, 0600) != 0) {
+        FAIL(self, "cannot create special root fifo");
+        return;
+    }
+    single[0] = source;
+    error_code[0] = '\0';
+    CHECK_INT(
+        self,
+        "special root rejected",
+        0,
+        peer_transfer_full(
+            self,
+            single,
+            1U,
+            destination,
+            REX_WIRE_TRANSFER_MODE_EXACT,
+            REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            NULL,
+            0U,
+            REX_TRUE,
+            NULL,
+            NULL,
+            error_code,
+            sizeof(error_code)
+        )
+    );
+    CHECK_TEXT(
+        self,
+        "special root code",
+        "transfer_source_unsupported",
+        error_code
+    );
+    remove(source);
+
+    if (!build_path(
+            self->request_workdir,
+            "transfer-special-source-dir",
+            separator,
+            source_dir,
+            sizeof(source_dir)
+        )
+        || !build_path(
+            self->request_workdir,
+            "transfer-special-destination-dir",
+            separator,
+            destination_dir,
+            sizeof(destination_dir)
+        ))
+        return;
+    if (build_path(source_dir, "regular.txt", separator, file, sizeof(file)))
+        remove(file);
+    if (build_path(source_dir, "skip.fifo", separator, file, sizeof(file)))
+        remove(file);
+    peer_rmdir(source_dir);
+    if (peer_mkdir(source_dir) != 0) {
+        FAIL(self, "cannot create special source directory");
+        return;
+    }
+    if (build_path(source_dir, "regular.txt", separator, file, sizeof(file)))
+        peer_write_text(file, "regular");
+    if (build_path(source_dir, "skip.fifo", separator, file, sizeof(file))
+        && mkfifo(file, 0600) != 0) {
+        FAIL(self, "cannot create skipped fifo");
+        return;
+    }
+    single[0] = source_dir;
+    rex_arena_init(&complete_arena);
+    CHECK_INT(
+        self,
+        "special child accepted",
+        1,
+        peer_transfer_full(
+            self,
+            single,
+            1U,
+            destination_dir,
+            REX_WIRE_TRANSFER_MODE_EXACT,
+            REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            NULL,
+            0U,
+            REX_TRUE,
+            &complete,
+            &complete_arena,
+            NULL,
+            0U
+        )
+    );
+    CHECK_INT(self, "special child files", 1, (long)complete.files);
+    CHECK_INT(
+        self,
+        "special child warning",
+        1,
+        transfer_has_warning(&complete, "transfer_skipped_unsupported_entry")
+    );
+    if (build_path(destination_dir, "regular.txt", separator, file, sizeof(file))) {
+        CHECK_INT(
+            self,
+            "special child regular",
+            1,
+            peer_read_text(file, text, sizeof(text))
+        );
+        CHECK_TEXT(self, "special child regular text", "regular", text);
+        remove(file);
+    }
+    if (build_path(destination_dir, "skip.fifo", separator, file, sizeof(file))) {
+        FILE *fifo = fopen(file, "rb");
+
+        CHECK_INT(self, "special child fifo absent", 0, fifo != NULL);
+        if (fifo != NULL) {
+            fclose(fifo);
+            remove(file);
+        }
+    }
+    rex_arena_reset(&complete_arena);
+    peer_rmdir(destination_dir);
+    if (build_path(source_dir, "regular.txt", separator, file, sizeof(file)))
+        remove(file);
+    if (build_path(source_dir, "skip.fifo", separator, file, sizeof(file)))
+        remove(file);
+    peer_rmdir(source_dir);
+#endif
+}
+
+static void test_transfer_multi_root_and_parents(peer *self)
+{
+    char source_a[PEER_PATH_BYTES];
+    char source_b[PEER_PATH_BYTES];
+    char destination[PEER_PATH_BYTES];
+    char missing[PEER_PATH_BYTES];
+    char missing_parent[PEER_PATH_BYTES];
+    char missing_child[PEER_PATH_BYTES];
+    char created[PEER_PATH_BYTES];
+    char created_parent[PEER_PATH_BYTES];
+    char created_child[PEER_PATH_BYTES];
+    char file[PEER_PATH_BYTES];
+    char text[64];
+    char error_code[64];
+    char separator = self->environment.os2 ? '\\' : '/';
+    const char *single[1];
+    const char *sources[2];
+    rex_wire_TransferComplete complete;
+    rex_arena complete_arena;
+
+    if (!build_path(
+            self->request_workdir,
+            "transfer-multi-a.txt",
+            separator,
+            source_a,
+            sizeof(source_a)
+        )
+        || !build_path(
+            self->request_workdir,
+            "transfer-multi-b.txt",
+            separator,
+            source_b,
+            sizeof(source_b)
+        )
+        || !build_path(
+            self->request_workdir,
+            "transfer-multi-destination",
+            separator,
+            destination,
+            sizeof(destination)
+        )
+        || !build_path(
+            self->request_workdir,
+            "transfer-missing-parent",
+            separator,
+            missing_parent,
+            sizeof(missing_parent)
+        )
+        || !build_path(missing_parent, "child", separator, missing_child, sizeof(missing_child))
+        || !build_path(missing_child, "file.txt", separator, missing, sizeof(missing))
+        || !build_path(
+            self->request_workdir,
+            "transfer-created-parent",
+            separator,
+            created_parent,
+            sizeof(created_parent)
+        )
+        || !build_path(created_parent, "child", separator, created_child, sizeof(created_child))
+        || !build_path(created_child, "file.txt", separator, created, sizeof(created))) {
+        FAIL(self, "cannot build multi-root paths");
+        return;
+    }
+    peer_write_text(source_a, "a");
+    peer_write_text(source_b, "b");
+    remove(missing);
+    peer_rmdir(missing_child);
+    peer_rmdir(missing_parent);
+    single[0] = source_a;
+    error_code[0] = '\0';
+    CHECK_INT(
+        self,
+        "missing parent rejected",
+        0,
+        peer_transfer_full(
+            self,
+            single,
+            1U,
+            missing,
+            REX_WIRE_TRANSFER_MODE_EXACT,
+            REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            NULL,
+            0U,
+            REX_FALSE,
+            NULL,
+            NULL,
+            error_code,
+            sizeof(error_code)
+        )
+    );
+    CHECK_TEXT(self, "missing parent code", "transfer_parent_missing", error_code);
+
+    remove(created);
+    peer_rmdir(created_child);
+    peer_rmdir(created_parent);
+    CHECK_INT(
+        self,
+        "created parent accepted",
+        1,
+        peer_transfer_full(
+            self,
+            single,
+            1U,
+            created,
+            REX_WIRE_TRANSFER_MODE_EXACT,
+            REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            NULL,
+            0U,
+            REX_TRUE,
+            NULL,
+            NULL,
+            NULL,
+            0U
+        )
+    );
+    CHECK_INT(self, "created parent read", 1, peer_read_text(created, text, sizeof(text)));
+    CHECK_TEXT(self, "created parent text", "a", text);
+    remove(created);
+    peer_rmdir(created_child);
+    peer_rmdir(created_parent);
+
+    if (build_path(destination, "transfer-multi-a.txt", separator, file, sizeof(file)))
+        remove(file);
+    if (build_path(destination, "transfer-multi-b.txt", separator, file, sizeof(file)))
+        remove(file);
+    peer_rmdir(destination);
+    if (peer_mkdir(destination) != 0) {
+        FAIL(self, "cannot create multi-root destination");
+        return;
+    }
+    sources[0] = source_a;
+    sources[1] = source_b;
+    rex_arena_init(&complete_arena);
+    CHECK_INT(
+        self,
+        "multi-root accepted",
+        1,
+        peer_transfer_full(
+            self,
+            sources,
+            2U,
+            destination,
+            REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY,
+            REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            NULL,
+            0U,
+            REX_TRUE,
+            &complete,
+            &complete_arena,
+            NULL,
+            0U
+        )
+    );
+    CHECK_INT(self, "multi-root files", 2, (long)complete.files);
+    CHECK_INT(self, "multi-root committed", 2, (long)complete.committed_roots.count);
+    if (build_path(destination, "transfer-multi-a.txt", separator, file, sizeof(file))) {
+        CHECK_INT(self, "multi-root a read", 1, peer_read_text(file, text, sizeof(text)));
+        CHECK_TEXT(self, "multi-root a text", "a", text);
+        remove(file);
+    }
+    if (build_path(destination, "transfer-multi-b.txt", separator, file, sizeof(file))) {
+        CHECK_INT(self, "multi-root b read", 1, peer_read_text(file, text, sizeof(text)));
+        CHECK_TEXT(self, "multi-root b text", "b", text);
+        remove(file);
+    }
+    rex_arena_reset(&complete_arena);
+    peer_rmdir(destination);
+    remove(source_a);
+    remove(source_b);
+}
+
+static void peer_write_pattern(const char *path, rex_size length);
+
+static void test_transfer_direct_abort(peer *self)
+{
+    enum { DIRECT_ABORT_BYTES = 4U * 1024U * 1024U };
+    char source[PEER_PATH_BYTES];
+    char separator = self->environment.os2 ? '\\' : '/';
+    rex_wire_ExportOpen export_open;
+    rex_wire_Roots roots;
+    rex_wire_TransferAccept accept;
+    rex_str source_items[1];
+    rex_str plan_items[1];
+    rex_arena arena;
+    rex_buf body;
+    rex_message_kind kind = REX_MSG_ERROR;
+    rex_u32 stream = 0U;
+    rex_u32 exec_stream = 0U;
+    char connection_id[PEER_MAX_ID];
+    char session_id[PEER_MAX_ID];
+    char error_code[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+
+    if (!self->direct)
+        return;
+    if (!build_path(
+            self->request_workdir,
+            "transfer-direct-abort.bin",
+            separator,
+            source,
+            sizeof(source)
+        )) {
+        FAIL(self, "cannot build direct abort path");
+        return;
+    }
+    remove(source);
+    peer_write_pattern(source, DIRECT_ABORT_BYTES);
+    rex_arena_init(&arena);
+    memset(&roots, 0, sizeof(roots));
+    source_items[0] = str_of(source);
+    memset(&export_open, 0, sizeof(export_open));
+    export_open.transfer_id = str_of("peer-transfer");
+    export_open.sources.items = source_items;
+    export_open.sources.count = 1U;
+    export_open.symlink_mode = REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE;
+    export_open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    if (!peer_open_stream(self, &stream))
+        goto done;
+    rex_buf_init(&body);
+    if (rex_wire_ExportOpen_write(&body, &export_open, 0U, NULL) != REX_OK
+        || !peer_send(self, stream, REX_MSG_EXPORT_OPEN, &body)) {
+        FAIL(self, "cannot send direct abort ExportOpen");
+        rex_buf_free(&body);
+        goto done;
+    }
+    rex_buf_free(&body);
+    rex_buf_init(&body);
+    if (!peer_read(self, stream, &kind, &body, PEER_EXEC_TIMEOUT_MS)) {
+        rex_buf_free(&body);
+        goto done;
+    }
+    if (kind != REX_MSG_ROOTS) {
+        if (kind == REX_MSG_ERROR)
+            dump_wire_error(self, __FILE__, __LINE__, "direct abort export", view_of(body.data, body.len));
+        rex_buf_free(&body);
+        goto done;
+    }
+    if (rex_wire_Roots_decode(view_of(body.data, body.len), &roots, &arena, 0U, NULL)
+        != REX_OK) {
+        rex_buf_free(&body);
+        FAIL(self, "cannot decode direct abort roots");
+        goto done;
+    }
+    rex_buf_free(&body);
+    memset(&accept, 0, sizeof(accept));
+    plan_items[0] = ((rex_wire_Root *)roots.roots.items)[0].name;
+    accept.destination_mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    accept.resolved_destination = str_of(source);
+    accept.root_plan.items = plan_items;
+    accept.root_plan.count = 1U;
+    accept.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    rex_buf_init(&body);
+    if (rex_wire_TransferAccept_write(&body, &accept, 0U, NULL) != REX_OK
+        || !peer_send(self, stream, REX_MSG_TRANSFER_ACCEPT, &body)) {
+        FAIL(self, "cannot send direct abort accept");
+        rex_buf_free(&body);
+        goto done;
+    }
+    rex_buf_free(&body);
+    for (;;) {
+        rex_buf_init(&body);
+        if (!peer_read(self, stream, &kind, &body, PEER_EXEC_TIMEOUT_MS)) {
+            rex_buf_free(&body);
+            goto done;
+        }
+        if (kind == REX_MSG_ERROR) {
+            dump_wire_error(self, __FILE__, __LINE__, "direct abort relay", view_of(body.data, body.len));
+            rex_buf_free(&body);
+            goto done;
+        }
+        if (kind == REX_MSG_RAW_DATA) {
+            CHECK_INT(self, "direct abort saw data", 1, body.len != 0U);
+            rex_buf_free(&body);
+            break;
+        }
+        rex_buf_free(&body);
+    }
+    if (self->mux != NULL) {
+        rex_yamux_destroy(self->mux);
+        self->mux = NULL;
+    }
+    if (self->net != NULL) {
+        rex_net_close(self->net);
+        self->net = NULL;
+    }
+    reset_peer_streams(self);
+    peer_sleep(self, 6000U);
+    if (!reconnect_daemon(self, connection_id, sizeof(connection_id)))
+        goto done;
+    if (!open_exec(
+            self,
+            "printf direct-transfer-recovered",
+            &exec_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        goto done;
+    rex_buf_init(&output);
+    if (read_exec_result(
+            self,
+            exec_stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        CHECK_INT(
+            self,
+            "direct transfer abort output length",
+            (long)strlen("direct-transfer-recovered"),
+            (long)output.len
+        );
+        CHECK_INT(
+            self,
+            "direct transfer abort output",
+            0,
+            memcmp(output.data, "direct-transfer-recovered", output.len)
+        );
+        CHECK_EXIT(self, "direct transfer abort exit", &terminal, 0);
+    }
+    rex_buf_free(&output);
+
+done:
+    rex_arena_reset(&arena);
+    remove(source);
 }
 
 static void test_transfer_file(peer *self)
@@ -5528,6 +6382,10 @@ static const peer_case peer_cases[] = {
     { "transfer directory exclude", test_transfer_directory_exclude },
     { "transfer huge file", test_transfer_large_file },
     { "transfer relative rejected", test_transfer_relative_rejected },
+    { "transfer overwrite modes", test_transfer_overwrite_modes },
+    { "transfer special files", test_transfer_special_files },
+    { "transfer multi root and parents", test_transfer_multi_root_and_parents },
+    { "transfer direct abort", test_transfer_direct_abort },
     { "peer close", test_peer_close },
     { "direct retention", test_direct_retention },
     { "direct rotation", test_direct_rotation }
