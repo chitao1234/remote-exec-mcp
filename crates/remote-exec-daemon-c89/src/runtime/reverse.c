@@ -119,6 +119,7 @@ struct exec_session {
     rex_u64 offset;
     rex_u64 started_ms;
     rex_u64 detached_since_ms;
+    char owner_broker_id[64];
     char id[32];
     int opened;
     int takeover;
@@ -161,6 +162,7 @@ struct link_state {
     rex_buf control_input;
     rex_arena arena;
     char connection[17];
+    char broker_id[64];
     rex_buf tx;
     rex_size tx_offset;
     rex_u64 handshake_deadline_ms;
@@ -356,6 +358,51 @@ static exec_session *find_session_by_id(reverse_context *state, rex_str id)
             return session;
     }
     return NULL;
+}
+
+static int broker_allowed(const rex_config *config, rex_str broker_id)
+{
+    const char *list = config->allowed_brokers;
+
+    if (config->expected_broker_id[0] != '\0'
+        && !str_equal(broker_id, config->expected_broker_id))
+        return 0;
+    if (list[0] == '\0')
+        return 1;
+    while (*list != '\0') {
+        const char *end;
+        rex_size length;
+
+        while (*list == ' ' || *list == '\t' || *list == ',')
+            ++list;
+        end = list;
+        while (*end != '\0' && *end != ',')
+            ++end;
+        while (end > list && (end[-1] == ' ' || end[-1] == '\t'))
+            --end;
+        length = (rex_size)(end - list);
+        if (length == broker_id.len && (length == 0U || memcmp(list, broker_id.data, length) == 0))
+            return 1;
+        list = end;
+        while (*list == ' ' || *list == '\t')
+            ++list;
+        if (*list == ',')
+            ++list;
+    }
+    return 0;
+}
+
+static int session_owned_by_link(const reverse_context *state, const exec_session *session)
+{
+    return session->owner_broker_id[0] == '\0'
+        || strcmp(session->owner_broker_id, state->link->broker_id) == 0;
+}
+
+static exec_session *find_owned_session(reverse_context *state, rex_str id)
+{
+    exec_session *session = find_session_by_id(state, id);
+
+    return (session != NULL && session_owned_by_link(state, session)) ? session : NULL;
 }
 
 static unsigned session_count(reverse_context *state)
@@ -942,6 +989,17 @@ static rex_result handle_hello(
         rex_error_set(err, REX_ERR_INVALID, "no compatible protocol minor");
         return REX_ERR_INVALID;
     }
+    if (!broker_allowed(&core->config, hello.broker_id)) {
+        rex_error_set(err, REX_ERR_INVALID, "broker identity is not allowed");
+        return REX_ERR_INVALID;
+    }
+    if (hello.broker_id.len >= sizeof(state->link->broker_id)) {
+        rex_error_set(err, REX_ERR_INVALID, "broker identity is too long");
+        return REX_ERR_INVALID;
+    }
+    if (hello.broker_id.len != 0U)
+        memcpy(state->link->broker_id, hello.broker_id.data, hello.broker_id.len);
+    state->link->broker_id[hello.broker_id.len] = '\0';
     result = build_welcome(core, state, &welcome, err);
     if (result == REX_OK) {
         result = send_message(state, state->link->control_id, REX_MSG_WELCOME, &welcome, err);
@@ -1121,7 +1179,7 @@ static rex_result handle_exec_open(
         rex_u64 from_offset;
         exec_stream *previous;
 
-        session = find_session_by_id(state, attach->daemon_session_id);
+        session = find_owned_session(state, attach->daemon_session_id);
         if (session == NULL || session->phase == EXEC_PHASE_ORPHANED) {
             rex_arena_reset(&state->link->arena);
             return finish_stream_error(
@@ -1233,6 +1291,12 @@ static rex_result handle_exec_open(
         );
     }
     session->proc = proc;
+    snprintf(
+        session->owner_broker_id,
+        sizeof(session->owner_broker_id),
+        "%s",
+        state->link->broker_id
+    );
     stream->deadline_ms = rex_port_now_ms(core->port) + core->config.request_timeout_ms;
     stream->role = REVERSE_STREAM_EXEC;
     stream->session = session;
@@ -1336,7 +1400,7 @@ static rex_result handle_exec_release(
             err
         );
     }
-    session = find_session_by_id(state, release.daemon_session_id);
+    session = find_owned_session(state, release.daemon_session_id);
     if (session == NULL) {
         stream->role = REVERSE_STREAM_REQUEST;
         rex_arena_reset(&state->link->arena);
@@ -1460,7 +1524,7 @@ static rex_result handle_exec_stop(
             err
         );
     }
-    session = find_session_by_id(state, stop.daemon_session_id);
+    session = find_owned_session(state, stop.daemon_session_id);
     if (session == NULL) {
         rex_arena_reset(&state->link->arena);
         return finish_stream_error(
@@ -1523,7 +1587,7 @@ static rex_result handle_exec_write_start(
             err
         );
     }
-    session = find_session_by_id(state, start.daemon_session_id);
+    session = find_owned_session(state, start.daemon_session_id);
     if (session == NULL || session->proc == NULL || session_retiring(session)
         || session->phase == EXEC_PHASE_ORPHANED) {
         rex_arena_reset(&state->link->arena);
@@ -2697,6 +2761,7 @@ static void link_teardown(link_state *link)
     link->tx_offset = 0U;
     link->handshake_deadline_ms = 0U;
     link->connection[0] = '\0';
+    link->broker_id[0] = '\0';
 }
 
 static void detach_sessions(reverse_context *state, rex_u64 now)

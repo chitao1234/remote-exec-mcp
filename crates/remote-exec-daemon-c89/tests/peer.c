@@ -3143,6 +3143,8 @@ static int write_config(
     fprintf(file, "reverse_broker_port = %u\n", (unsigned)port);
     fprintf(file, "reverse_transport = http\n");
     fprintf(file, "reverse_allow_insecure_http = true\n");
+    fprintf(file, "expected_broker_id = c89-peer\n");
+    fprintf(file, "allowed_brokers = c89-other, c89-peer\n");
     fprintf(file, "default_shell = %s\n", self->config_shell);
     fprintf(file, "workdir = %s\n", self->config_workdir);
     fprintf(file, "max_open_sessions = 8\n");

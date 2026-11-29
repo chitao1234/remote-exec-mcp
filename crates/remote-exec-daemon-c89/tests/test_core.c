@@ -186,6 +186,9 @@ static void test_config(void)
     fprintf(file, "workdir = /peer/work\n");
     fprintf(file, "default_shell = /bin/sh\n");
     fprintf(file, "log_level = trace\n");
+    fprintf(file, "broker_disconnect_ttl_seconds = 120\n");
+    fprintf(file, "expected_broker_id = broker-a\n");
+    fprintf(file, "allowed_brokers = broker-a, broker-b\n");
     CHECK(fclose(file) == 0);
 
     rex_error_clear(&err);
@@ -193,6 +196,9 @@ static void test_config(void)
     CHECK(strcmp(config.workdir, "/peer/work") == 0);
     CHECK(strcmp(config.default_shell, "/bin/sh") == 0);
     CHECK(config.log_level == REX_LOG_TRACE);
+    CHECK(config.broker_disconnect_ttl_seconds == 120U);
+    CHECK(strcmp(config.expected_broker_id, "broker-a") == 0);
+    CHECK(strcmp(config.allowed_brokers, "broker-a, broker-b") == 0);
 
     file = fopen(path, "w");
     CHECK(file != NULL);
@@ -212,6 +218,7 @@ static void test_config(void)
     CHECK(config_load_fails("reverse_broker_port = 70000\n"));
     CHECK(config_load_fails("request_timeout_ms = 0\n"));
     CHECK(config_load_fails("max_open_sessions = 0\n"));
+    CHECK(config_load_fails("broker_disconnect_ttl_seconds = 0\n"));
     CHECK(config_load_fails("max_envelope_bytes = 4095\n"));
     CHECK(config_load_fails("log_level = loud\n"));
     CHECK(config_load_fails("reverse_allow_insecure_http = maybe\n"));

@@ -254,6 +254,18 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                 break;
             }
             config->broker_disconnect_ttl_seconds = number;
+        } else if (strcmp(key, "expected_broker_id") == 0) {
+            rex_strlcpy(
+                config->expected_broker_id,
+                value,
+                sizeof(config->expected_broker_id)
+            );
+        } else if (strcmp(key, "allowed_brokers") == 0) {
+            rex_strlcpy(
+                config->allowed_brokers,
+                value,
+                sizeof(config->allowed_brokers)
+            );
         } else if (strcmp(key, "max_envelope_bytes") == 0) {
             if (!rex_parse_u32(value, &number) || number < 4096U) {
                 rex_error_set(err, REX_ERR_INVALID, "invalid max_envelope_bytes");
