@@ -1534,6 +1534,32 @@ static int read_error_code(
     rex_size capacity
 );
 
+static int exec_release_abandon_error(
+    peer *self,
+    const char *session_id,
+    const char *expected_code
+)
+{
+    rex_wire_ExecRelease release;
+    rex_buf body;
+    rex_u32 stream_id = 0U;
+    char code[PEER_MAX_ID];
+    int ok = 0;
+
+    memset(&release, 0, sizeof(release));
+    release.daemon_session_id = str_of(session_id);
+    release.mode.kind = REX_WIRE_EXEC_RELEASE_MODE_KIND_ABANDON;
+    release.mode.value.as_abandon = REX_WIRE_EXEC_CLOSE_CAUSE_ABANDONED;
+    rex_buf_init(&body);
+    if (rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK
+        && peer_open_stream(self, &stream_id)
+        && peer_send(self, stream_id, REX_MSG_EXEC_RELEASE, &body)
+        && read_error_code(self, stream_id, code, sizeof(code)))
+        ok = CHECK_TEXT(self, "abandon release error", expected_code, code);
+    rex_buf_free(&body);
+    return ok;
+}
+
 static int exec_abandon_open(
     peer *self,
     const char *session_id,
@@ -3284,7 +3310,8 @@ static int write_config(
     }
     fprintf(file, "reverse_transport = http\n");
     fprintf(file, "reverse_allow_insecure_http = true\n");
-    fprintf(file, "expected_broker_id = c89-peer\n");
+    if (!self->direct)
+        fprintf(file, "expected_broker_id = c89-peer\n");
     fprintf(file, "allowed_brokers = c89-other, c89-peer\n");
     fprintf(file, "default_shell = %s\n", self->config_shell);
     fprintf(file, "workdir = %s\n", self->config_workdir);
@@ -3702,9 +3729,10 @@ static int reject_empty_broker_id(peer *self)
     return 0;
 }
 
-static int handshake_control(
+static int handshake_control_as(
     peer *self,
     rex_u32 *control_id,
+    const char *broker_id,
     char *connection_id,
     rex_size connection_capacity
 )
@@ -3722,7 +3750,7 @@ static int handshake_control(
     rex_buf_init(&body);
     if (!peer_open_stream(self, control_id))
         goto done;
-    if (!send_hello_with_broker_id(self, *control_id, "c89-peer"))
+    if (!send_hello_with_broker_id(self, *control_id, broker_id))
         goto done;
 
     rex_buf_clear(&body);
@@ -3879,6 +3907,22 @@ static int handshake_control(
 done:
     rex_buf_free(&body);
     return ok;
+}
+
+static int handshake_control(
+    peer *self,
+    rex_u32 *control_id,
+    char *connection_id,
+    rex_size connection_capacity
+)
+{
+    return handshake_control_as(
+        self,
+        control_id,
+        "c89-peer",
+        connection_id,
+        connection_capacity
+    );
 }
 
 static void reset_peer_streams(peer *self)
@@ -4181,7 +4225,9 @@ static void test_direct_rotation(peer *self)
 {
     peer candidate;
     peer empty_identity;
+    peer foreign_owner;
     char connection_id[PEER_MAX_ID];
+    char foreign_connection_id[PEER_MAX_ID];
     char command[PEER_PATH_BYTES * 2U];
     rex_u32 first_stream = 0U;
     rex_u32 stream = 0U;
@@ -4222,6 +4268,31 @@ static void test_direct_rotation(peer *self)
     );
 done_empty_identity:
     release_connection_peer(&empty_identity);
+
+    init_connection_peer(&foreign_owner, self);
+    if (!connect_daemon(&foreign_owner))
+        goto done_foreign_owner;
+    foreign_owner.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
+    if (foreign_owner.mux == NULL) {
+        NOTE("cannot create foreign-owner yamux client");
+        goto done_foreign_owner;
+    }
+    if (!handshake_control_as(
+            &foreign_owner,
+            &control_id,
+            "c89-other",
+            foreign_connection_id,
+            sizeof(foreign_connection_id)
+        ))
+        goto done_foreign_owner;
+    CHECK_INT(
+        self,
+        "foreign broker release rejected",
+        1,
+        exec_release_abandon_error(&foreign_owner, session_id, "unauthorized")
+    );
+done_foreign_owner:
+    release_connection_peer(&foreign_owner);
 
     init_connection_peer(&candidate, self);
     if (!connect_daemon(&candidate))

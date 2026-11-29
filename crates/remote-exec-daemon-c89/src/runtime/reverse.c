@@ -1794,7 +1794,7 @@ static rex_result handle_exec_release(
             err
         );
     }
-    session = find_owned_session(state, release.daemon_session_id);
+    session = find_session_by_id(state, release.daemon_session_id);
     if (session == NULL) {
         stream->role = REVERSE_STREAM_REQUEST;
         rex_arena_reset(&state->link->arena);
@@ -1802,6 +1802,17 @@ static rex_result handle_exec_release(
             state,
             stream,
             REX_MSG_EXEC_RELEASED,
+            err
+        );
+    }
+    if (!session_owned_by_link(state, session)) {
+        rex_arena_reset(&state->link->arena);
+        return finish_stream_error(
+            state,
+            stream,
+            "permission_denied",
+            "unauthorized",
+            "session belongs to another broker",
             err
         );
     }
