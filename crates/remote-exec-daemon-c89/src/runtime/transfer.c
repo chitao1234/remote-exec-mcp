@@ -2613,7 +2613,9 @@ rex_result rex_transfer_expire(
     if (transfer == NULL)
         return REX_ERR_INVALID;
     if (transfer->phase != RT_PHASE_WAIT_ACCEPT
-        && transfer->phase != RT_PHASE_STREAM)
+        && transfer->phase != RT_PHASE_STREAM
+        && !(transfer->phase == RT_PHASE_FINISHING
+            && transfer->outcome == RT_OUTCOME_COMPLETE))
         return REX_OK;
     if (transfer->deadline_ms != 0U && now >= transfer->deadline_ms) {
         rt_fail(

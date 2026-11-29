@@ -192,12 +192,50 @@ static void test_completion_delivery(void)
     rex_buf_free(&input);
 }
 
+static void test_completion_timeout(void)
+{
+    rex_transfer transfer;
+    test_io io;
+    rex_wire_Error error;
+    rex_arena arena;
+    rex_view body;
+
+    memset(&transfer, 0, sizeof(transfer));
+    memset(&io, 0, sizeof(io));
+    transfer.side = RT_SIDE_IMPORT;
+    transfer.phase = RT_PHASE_STREAM;
+    transfer.io.ctx = &io;
+    transfer.io.send = send_frame;
+    transfer.deadline_ms = 100U;
+    rex_buf_init(&transfer.pending_body);
+    rt_queue_complete(&transfer, 0U, 0U, 0U, 0U, REX_WIRE_DESTINATION_STATE_MERGED);
+    CHECK(rex_transfer_expire(&transfer, 99U, NULL) == REX_OK);
+    CHECK(!rex_transfer_failed(&transfer));
+    CHECK(rex_transfer_expire(&transfer, 100U, NULL) == REX_OK);
+    CHECK(rex_transfer_failed(&transfer));
+    CHECK(!rex_transfer_finished(&transfer));
+    rex_arena_init(&arena);
+    body.data = transfer.pending_body.data;
+    body.len = transfer.pending_body.len;
+    CHECK(rex_wire_Error_decode(body, &error, &arena, 0U, NULL) == REX_OK);
+    CHECK(error.code.len == strlen("request_timeout"));
+    CHECK(memcmp(error.code.data, "request_timeout", error.code.len) == 0);
+    rex_arena_reset(&arena);
+    CHECK(rex_transfer_flush(&transfer, 65536U, 100U, NULL) == REX_OK);
+    CHECK(io.sent == 1U);
+    CHECK(io.kind == REX_MSG_ERROR);
+    CHECK(rex_transfer_finished(&transfer));
+    CHECK(rex_transfer_failed(&transfer));
+    rex_buf_free(&transfer.pending_body);
+}
+
 int main(void)
 {
     test_error_delivery();
     test_unsendable_error();
     test_import_peer_error_encoding_failure();
     test_completion_delivery();
+    test_completion_timeout();
     puts("transfer tests passed");
     return 0;
 }
