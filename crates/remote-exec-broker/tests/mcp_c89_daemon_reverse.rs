@@ -576,6 +576,82 @@ async fn c89_transfer_rejects_relative_paths() {
 
 #[tokio::test]
 #[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_transfer_skips_special_files() {
+    let deployment = Deployment::spawn().await;
+    let root = deployment._tempdir.path();
+    let fifo = root.join("transfer-source.fifo");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let fifo_destination = root.join("transfer-fifo-destination");
+    let fifo_result = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": fifo.display().to_string()},
+                "destination": {"target": TARGET, "path": fifo_destination.display().to_string()},
+                "overwrite": "merge",
+                "destination_mode": "exact",
+                "create_parent": true
+            }),
+        )
+        .await
+        .expect("transfer_files fifo root");
+    assert!(fifo_result.is_error, "{}", fifo_result.text_output());
+    assert_eq!(
+        fifo_result.structured_content["error"]["code"],
+        "transfer_source_unsupported",
+        "{}",
+        fifo_result.text_output()
+    );
+
+    let source_dir = root.join("transfer-special-source");
+    let destination_dir = root.join("transfer-special-destination");
+    std::fs::create_dir_all(&source_dir).expect("create special source");
+    std::fs::write(source_dir.join("regular.txt"), b"regular").expect("write regular");
+    let status = std::process::Command::new("mkfifo")
+        .arg(source_dir.join("skip.fifo"))
+        .status()
+        .expect("run mkfifo in directory");
+    assert!(status.success(), "mkfifo in directory failed");
+    let directory_result = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": source_dir.display().to_string()},
+                "destination": {"target": TARGET, "path": destination_dir.display().to_string()},
+                "overwrite": "merge",
+                "destination_mode": "exact",
+                "create_parent": true
+            }),
+        )
+        .await
+        .expect("transfer_files special directory");
+    assert!(
+        !directory_result.is_error,
+        "{}",
+        directory_result.text_output()
+    );
+    assert!(destination_dir.join("regular.txt").exists());
+    assert!(!destination_dir.join("skip.fifo").exists());
+    assert!(
+        directory_result.structured_content["warnings"]
+            .as_array()
+            .is_some_and(|warnings| warnings
+                .iter()
+                .any(|warning| { warning["code"] == "transfer_skipped_unsupported_entry" })),
+        "{}",
+        directory_result.text_output()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
 async fn c89_transfer_multi_root_and_parents() {
     let deployment = Deployment::spawn().await;
     let root = deployment._tempdir.path();

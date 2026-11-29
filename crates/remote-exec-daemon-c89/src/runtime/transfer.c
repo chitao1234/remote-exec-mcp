@@ -3007,6 +3007,22 @@ rex_result rex_transfer_export_open(
             );
             break;
         }
+        if (kind != REX_FS_KIND_FILE
+            && kind != REX_FS_KIND_DIRECTORY
+            && kind != REX_FS_KIND_SYMLINK) {
+            free(parent);
+            free(name_utf8);
+            free(source_utf8);
+            free(source_local);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_source_unsupported",
+                "transfer source root is an unsupported file type",
+                0
+            );
+            break;
+        }
         {
             char *canonical_utf8 = NULL;
 
