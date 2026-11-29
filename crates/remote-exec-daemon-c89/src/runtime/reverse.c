@@ -42,8 +42,6 @@ enum {
 #define REVERSE_WAIT_BUSY 1U
 #define REVERSE_WAIT_IDLE 10U
 #define REVERSE_PORT_BUDGET 64U
-#define REVERSE_OUTPUT_HIGH (512U * 1024U)
-#define REVERSE_OUTPUT_LOW (128U * 1024U)
 #define REVERSE_OUTPUT_QUANTUM (64U * 1024U)
 #define REVERSE_HANDSHAKE_TIMEOUT_MS 10000U
 /* Root exit can leave descendants writing to the pipe; drain them for a
@@ -78,8 +76,12 @@ typedef struct {
 } exec_process_exit;
 
 typedef struct {
-    rex_block *head;
-    rex_block *tail;
+    char *data;
+    rex_size capacity;
+    rex_size start;
+    rex_size used;
+    rex_u64 earliest_offset;
+    rex_u64 sent_offset;
     rex_u64 queued_bytes;
     rex_u64 drain_deadline_ms;
     int paused;
@@ -165,6 +167,8 @@ typedef struct {
     char hostname[64];
     rex_wire_InstanceId instance_id;
     unsigned long session_counter;
+    char *send_buffer;
+    rex_size send_capacity;
     broker_state broker;
 } daemon_state;
 
@@ -358,17 +362,15 @@ static unsigned session_count(reverse_context *state)
     return count;
 }
 
-static void release_pending_blocks(reverse_context *state, exec_session *session)
+static void release_output(exec_session *session)
 {
-    rex_block *block = session->output.head;
-
-    while (block != NULL) {
-        rex_block *next = block->next;
-        rex_block_release(&state->daemon->core->blocks, block);
-        block = next;
-    }
-    session->output.head = NULL;
-    session->output.tail = NULL;
+    free(session->output.data);
+    session->output.data = NULL;
+    session->output.capacity = 0U;
+    session->output.start = 0U;
+    session->output.used = 0U;
+    session->output.earliest_offset = 0U;
+    session->output.sent_offset = 0U;
     session->output.queued_bytes = 0U;
 }
 
@@ -398,7 +400,7 @@ static void remove_session_ex(
     if (state->broker->flush_cursor == session)
         state->broker->flush_cursor = session->next;
     log_session_event(state, REX_LOG_DEBUG, "session removed", session);
-    release_pending_blocks(state, session);
+    release_output(session);
     if (session->proc != NULL) {
         if (terminate_process)
             rex_proc_release(session->proc);
@@ -434,31 +436,24 @@ static void abandon_session(reverse_context *state, exec_session *session)
     session->phase = EXEC_PHASE_ORPHANED;
     session->output.drain_deadline_ms = 0U;
     session->output.paused = 0;
-    release_pending_blocks(state, session);
+    release_output(session);
 }
 
-static rex_size output_high_water(const rex_core *core)
+static rex_size output_high_water(const exec_session *session)
 {
-    rex_size stride = core->blocks.stride;
-    rex_size pool = (rex_size)core->blocks.count * stride;
-    rex_size high = REVERSE_OUTPUT_HIGH;
+    rex_size high = session->output.capacity / 2U;
 
-    if (pool != 0U && high > pool / 2U)
-        high = pool / 2U;
-    if (high < stride * 2U)
-        high = stride * 2U;
+    if (high == 0U)
+        high = 1U;
     return high;
 }
 
-static rex_size output_low_water(const rex_core *core)
+static rex_size output_low_water(const exec_session *session)
 {
-    rex_size high = output_high_water(core);
-    rex_size low = high / 4U;
+    rex_size low = session->output.capacity / 4U;
 
-    if (low < core->blocks.stride)
-        low = core->blocks.stride;
-    if (low >= high)
-        low = (high > 0U) ? high - 1U : 0U;
+    if (low == 0U)
+        low = 1U;
     return low;
 }
 
@@ -467,60 +462,86 @@ static void update_backpressure(reverse_context *state, exec_session *session)
     rex_size high;
     rex_size low;
 
+    REX_UNUSED(state);
     if (session->proc == NULL || session->phase == EXEC_PHASE_ORPHANED
         || session->phase == EXEC_PHASE_RETIRING)
         return;
-    high = output_high_water(state->daemon->core);
-    low = output_low_water(state->daemon->core);
-    if (!session->output.paused && session->output.queued_bytes >= high) {
+    high = output_high_water(session);
+    low = output_low_water(session);
+    if (!session->output.paused && session->output.queued_bytes >= (rex_u64)high) {
         session->output.paused = 1;
         rex_proc_set_output_paused(session->proc, REX_TRUE);
-    } else if (session->output.paused && session->output.queued_bytes <= low) {
+    } else if (session->output.paused && session->output.queued_bytes <= (rex_u64)low) {
         session->output.paused = 0;
         rex_proc_set_output_paused(session->proc, REX_FALSE);
     }
 }
 
-static void output_enqueue(
-    reverse_context *state,
-    exec_session *session,
-    rex_block *block
-)
+static void replay_append(exec_session *session, const rex_u8 *data, rex_size len)
 {
-    block->next = NULL;
-    if (session->output.tail != NULL)
-        session->output.tail->next = block;
-    else
-        session->output.head = block;
-    session->output.tail = block;
-    session->output.queued_bytes += (rex_u64)block->len;
-    update_backpressure(state, session);
+    exec_output *output = &session->output;
+    rex_size original = len;
+    rex_size drop;
+    rex_size write;
+    rex_size first;
+
+    if (output->data == NULL || output->capacity == 0U || data == NULL || len == 0U)
+        return;
+    if (len > output->capacity) {
+        data += len - output->capacity;
+        len = output->capacity;
+        output->start = 0U;
+        output->used = 0U;
+        output->earliest_offset =
+            session->offset + (rex_u64)(original - output->capacity);
+    } else if (output->used + len > output->capacity) {
+        drop = output->used + len - output->capacity;
+        output->start = (output->start + drop) % output->capacity;
+        output->used -= drop;
+        output->earliest_offset += (rex_u64)drop;
+    }
+    write = (output->start + output->used) % output->capacity;
+    first = output->capacity - write;
+    if (first > len)
+        first = len;
+    memcpy(output->data + write, data, first);
+    if (len > first)
+        memcpy(output->data, data + first, len - first);
+    output->used += len;
+    session->offset += (rex_u64)original;
+    output->queued_bytes = session->offset - output->sent_offset;
 }
 
-static void output_consume(reverse_context *state, exec_session *session, rex_size chunk)
+static rex_size replay_read(
+    const exec_session *session,
+    rex_u64 from_offset,
+    char *out,
+    rex_size len
+)
 {
-    rex_block *block = session->output.head;
+    const exec_output *output = &session->output;
+    rex_size physical;
+    rex_size first;
+    rex_size available;
 
-    if (block == NULL || chunk == 0U)
-        return;
-    session->offset += chunk;
-    if (block->len >= chunk)
-        block->len -= chunk;
-    else
-        block->len = 0U;
-    if (session->output.queued_bytes >= (rex_u64)chunk)
-        session->output.queued_bytes -= (rex_u64)chunk;
-    else
-        session->output.queued_bytes = 0U;
-    if (block->len == 0U) {
-        session->output.head = block->next;
-        if (session->output.head == NULL)
-            session->output.tail = NULL;
-        rex_block_release(&state->daemon->core->blocks, block);
-    } else {
-        memmove(block->data, block->data + chunk, block->len);
-    }
-    update_backpressure(state, session);
+    if (output->data == NULL || output->capacity == 0U
+        || from_offset < output->earliest_offset
+        || from_offset >= session->offset)
+        return 0U;
+    available = (rex_size)(session->offset - from_offset);
+    if (available < len)
+        len = available;
+    if (len == 0U)
+        return 0U;
+    physical = (output->start + (rex_size)(from_offset - output->earliest_offset))
+        % output->capacity;
+    first = output->capacity - physical;
+    if (first > len)
+        first = len;
+    memcpy(out, output->data + physical, first);
+    if (len > first)
+        memcpy(out + first, output->data, len - first);
+    return len;
 }
 
 static rex_bool evict_abandoned(reverse_context *state)
@@ -556,6 +577,13 @@ static exec_session *create_session(
     session = (exec_session *)calloc(1U, sizeof(*session));
     if (session == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "exec session allocation failed");
+        return NULL;
+    }
+    session->output.capacity = core->config.replay_window_bytes;
+    session->output.data = (char *)malloc(session->output.capacity);
+    if (session->output.data == NULL) {
+        free(session);
+        rex_error_set(err, REX_ERR_NOMEM, "exec replay allocation failed");
         return NULL;
     }
     counter = ++state->daemon->session_counter;
@@ -1327,7 +1355,7 @@ static rex_result handle_exec_release(
     session->phase = EXEC_PHASE_RETIRING;
     session->retire.deadline_ms = 0U;
     session->output.drain_deadline_ms = 0U;
-    release_pending_blocks(state, session);
+    release_output(session);
     if (session->output.paused) {
         session->output.paused = 0;
         if (session->proc != NULL)
@@ -1802,6 +1830,8 @@ static rex_result send_session_output(
     *made_progress = REX_FALSE;
     if (session_output_closed(session))
         return REX_OK;
+    if (state->link->mux == NULL || session->stream_id == 0U)
+        return REX_OK;
     if (!session->opened) {
         result = send_exec_opened(state, session, err);
         if (result == REX_ERR_AGAIN)
@@ -1818,7 +1848,7 @@ static rex_result send_session_output(
         rex_buf body;
 
         memset(&replay, 0, sizeof(replay));
-        replay.earliest_offset = 0U;
+        replay.earliest_offset = session->output.earliest_offset;
         replay.total_bytes = session->offset;
         rex_buf_init(&body);
         result = rex_wire_ReplayInfo_write(&body, &replay, 0U, err);
@@ -1832,10 +1862,9 @@ static rex_result send_session_output(
         session->replay_sent = 1;
         *made_progress = REX_TRUE;
     }
-    while (session->output.head != NULL && budget != 0U) {
-        rex_block *block = session->output.head;
-        rex_size remaining;
+    while (session->output.sent_offset < session->offset && budget != 0U) {
         rex_size chunk;
+        rex_size copied;
         rex_u32 window;
         rex_wire_ExecOutputChunk text;
         rex_buf body;
@@ -1844,21 +1873,61 @@ static rex_result send_session_output(
             abandon_session(state, session);
             break;
         }
+        if (session->output.sent_offset < session->output.earliest_offset) {
+            rex_wire_GapInfo gap;
+
+            memset(&gap, 0, sizeof(gap));
+            gap.from_offset = session->output.sent_offset;
+            gap.to_offset = session->output.earliest_offset;
+            gap.reason = REX_WIRE_GAP_REASON_REPLAY_OVERFLOW;
+            rex_buf_init(&body);
+            result = rex_wire_GapInfo_write(&body, &gap, 0U, err);
+            if (result == REX_OK)
+                result = send_message(
+                    state,
+                    session->stream_id,
+                    REX_MSG_EXEC_GAP,
+                    &body,
+                    err
+                );
+            rex_buf_free(&body);
+            if (result == REX_ERR_AGAIN) {
+                result = REX_OK;
+                break;
+            }
+            if (result != REX_OK)
+                return result;
+            session->output.sent_offset = session->output.earliest_offset;
+            session->output.queued_bytes =
+                session->offset - session->output.sent_offset;
+            update_backpressure(state, session);
+            *made_progress = REX_TRUE;
+            continue;
+        }
         window = rex_yamux_send_window(state->link->mux, session->stream_id);
         if (window <= REVERSE_OUTPUT_WINDOW_MARGIN)
             break;
-        remaining = block->len;
-        chunk = window - REVERSE_OUTPUT_WINDOW_MARGIN;
-        if (chunk > remaining)
-            chunk = remaining;
+        chunk = (rex_size)(session->offset - session->output.sent_offset);
+        if (chunk > window - REVERSE_OUTPUT_WINDOW_MARGIN)
+            chunk = window - REVERSE_OUTPUT_WINDOW_MARGIN;
         if (chunk > budget)
             chunk = budget;
+        if (chunk > state->daemon->send_capacity)
+            chunk = state->daemon->send_capacity;
         if (chunk == 0U)
             break;
+        copied = replay_read(
+            session,
+            session->output.sent_offset,
+            state->daemon->send_buffer,
+            chunk
+        );
+        if (copied == 0U)
+            break;
         memset(&text, 0, sizeof(text));
-        text.from_offset = session->offset;
-        text.text.data = (char *)block->data;
-        text.text.len = chunk;
+        text.from_offset = session->output.sent_offset;
+        text.text.data = state->daemon->send_buffer;
+        text.text.len = copied;
         rex_buf_init(&body);
         result = rex_wire_ExecOutputChunk_write(&body, &text, 0U, err);
         if (result == REX_OK)
@@ -1876,11 +1945,15 @@ static rex_result send_session_output(
         }
         if (result != REX_OK)
             return result;
-        output_consume(state, session, chunk);
-        budget -= chunk;
+        session->output.sent_offset += (rex_u64)copied;
+        session->output.queued_bytes =
+            session->offset - session->output.sent_offset;
+        budget -= copied;
+        update_backpressure(state, session);
         *made_progress = REX_TRUE;
     }
-    if (session->output.head == NULL && !session_output_closed(session)) {
+    if (session->output.sent_offset == session->offset
+        && !session_output_closed(session)) {
         result = send_terminal(state, session, err);
         if (result != REX_OK)
             return result;
@@ -1942,7 +2015,9 @@ static rex_result handle_port_event(
             rex_block_release(&state->daemon->core->blocks, event->block);
             break;
         }
-        output_enqueue(state, session, event->block);
+        replay_append(session, event->block->data, event->block->len);
+        rex_block_release(&state->daemon->core->blocks, event->block);
+        update_backpressure(state, session);
         break;
     case REX_EVENT_OUTPUT_EOF:
         if (session->output_end == EXEC_OUTPUT_OPEN)
@@ -2417,7 +2492,7 @@ static void shutdown_sessions(reverse_context *state)
     while (session != NULL) {
         exec_session *next = session->next;
         log_session_event(state, REX_LOG_DEBUG, "shutdown release start", session);
-        release_pending_blocks(state, session);
+        release_output(session);
         if (session->proc != NULL)
             rex_proc_release(session->proc);
         log_session_event(state, REX_LOG_DEBUG, "shutdown release done", session);
@@ -2457,6 +2532,12 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
     daemon.broker.max_open_sessions = core->config.max_open_sessions;
     daemon.broker.active_link = &link;
     daemon.core = core;
+    daemon.send_capacity = REVERSE_OUTPUT_QUANTUM;
+    daemon.send_buffer = (char *)malloc(daemon.send_capacity);
+    if (daemon.send_buffer == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "exec send buffer allocation failed");
+        return REX_ERR_NOMEM;
+    }
     fill_hostname(&daemon);
     make_instance(&daemon);
     make_connection(&daemon, &link);
@@ -2623,5 +2704,6 @@ done:
     rex_buf_free(&state.link->tx);
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index)
         rex_buf_free(&state.link->streams[index].input);
+    free(daemon.send_buffer);
     return result;
 }
