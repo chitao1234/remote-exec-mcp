@@ -12,7 +12,6 @@
 #define INCL_DOS
 #define INCL_DOSERRORS
 #define INCL_DOSFILEMGR
-#define INCL_DOSMEMMGR
 #define INCL_DOSMODULEMGR
 #define INCL_DOSEXCEPTIONS
 #include <os2.h>
@@ -20,15 +19,12 @@
 #include "rex/rex_crash.h"
 
 #define CRASH_WORKER_STACK 65536U
-#define CRASH_MEM_LIMIT (8U * 1024U * 1024U)
 
 static int crash_file = -1;
-static int crash_mem_file = -1;
 static int crash_file_tried;
 static volatile int crash_busy;
 static volatile int crash_write_failed;
 static ULONG crash_pid;
-static char crash_mem_path[CCHMAXPATH];
 
 static HEV crash_event;
 static int crash_thread_ready;
@@ -128,20 +124,8 @@ static void crash_open(void)
         temp,
         (unsigned long)(crash_pid & 0xFFFFU)
     );
-    snprintf(
-        crash_mem_path,
-        sizeof(crash_mem_path),
-        "%s\\C89MEM%04lX.BIN",
-        temp,
-        (unsigned long)(crash_pid & 0xFFFFU)
-    );
     crash_file = open(
         path,
-        O_CREAT | O_WRONLY | O_TRUNC | O_BINARY,
-        0666
-    );
-    crash_mem_file = open(
-        crash_mem_path,
         O_CREAT | O_WRONLY | O_TRUNC | O_BINARY,
         0666
     );
@@ -176,66 +160,6 @@ static void crash_stack(PCONTEXTRECORD context)
             break;
         frame = previous;
     }
-}
-
-/* Runs on a healthy thread stack, so both the query and the writes are
-   safe even when the faulting thread has exhausted its own stack. */
-static void crash_dump_memory(
-    PEXCEPTIONREPORTRECORD report,
-    PCONTEXTRECORD context
-)
-{
-    ULONG guard;
-    ULONG size = 0U;
-    ULONG flags = 0U;
-    APIRET rc;
-    const char *start;
-    ULONG written = 0U;
-
-    if (report == NULL || context == NULL)
-        return;
-    if (report->ExceptionNum != XCPT_GUARD_PAGE_VIOLATION)
-        return;
-    guard = report->ExceptionInfo[1];
-    if ((guard & 0xFFFU) != 0U)
-        return;
-    if (context->ctx_RegEsp <= guard
-        || context->ctx_RegEsp - guard > 0x10000U)
-        return;
-    start = (const char *)(guard + 0x1000U);
-    rc = DosQueryMem((PVOID)start, &size, &flags);
-    if (rc != NO_ERROR || (flags & PAG_COMMIT) == 0U || size == 0U)
-        size = 64U * 1024U;
-    if (size > CRASH_MEM_LIMIT)
-        size = CRASH_MEM_LIMIT;
-    crash_put("memory query rc=");
-    crash_hex(rc, 8);
-    crash_put(" flags=");
-    crash_hex(flags, 8);
-    crash_put(" size=");
-    crash_hex(size, 8);
-    crash_put("\n");
-    if (crash_mem_file < 0)
-        return;
-    while (written < size) {
-        ULONG chunk = size - written;
-        int rc_write;
-        if (chunk > 65536U)
-            chunk = 65536U;
-        rc_write = write(
-            crash_mem_file,
-            start + written,
-            (int)chunk
-        );
-        if (rc_write <= 0)
-            break;
-        written += (ULONG)rc_write;
-    }
-    crash_put("memory dumped bytes=");
-    crash_hex(written, 8);
-    crash_put(" path=");
-    crash_put(crash_mem_path);
-    crash_put("\n");
 }
 
 static void crash_report_write_failure(void)
@@ -303,7 +227,6 @@ static void crash_write_all(
         crash_put("\n");
     }
     crash_stack(context);
-    crash_dump_memory(report, context);
     crash_put("--- end ---\n");
 }
 
@@ -328,8 +251,9 @@ static void crash_worker(void *argument)
 
 static int crash_is_fatal(ULONG number)
 {
-    /* A guard page fault can be normal OS/2 stack growth. Leave it to the
-       system rather than parking the thread before its stack can grow. */
+    /* XCPT_GUARD_PAGE_VIOLATION is intentionally not listed: OS/2 uses it
+       to grow sparse stacks. XCPT_UNABLE_TO_GROW_STACK is the later,
+       distinct fatal condition. */
     switch (number) {
     case XCPT_ACCESS_VIOLATION:
     case XCPT_ILLEGAL_INSTRUCTION:
