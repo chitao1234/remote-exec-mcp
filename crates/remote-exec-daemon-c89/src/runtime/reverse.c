@@ -150,6 +150,7 @@ typedef struct {
     exec_session *sessions;
     exec_session *flush_cursor;
     unsigned max_open_sessions;
+    char current_connection_id[17];
     link_state *active_link;
     link_state *candidate_link;
 } broker_state;
@@ -162,6 +163,7 @@ struct link_state {
     rex_buf control_input;
     rex_arena arena;
     char connection[17];
+    char observed_connection[17];
     char broker_id[64];
     rex_buf tx;
     rex_size tx_offset;
@@ -953,6 +955,15 @@ static rex_result recv_registration_ack(reverse_context *state, rex_error *err)
     return result;
 }
 
+static void link_teardown(link_state *link);
+static void detach_sessions(reverse_context *state, rex_u64 now);
+
+static int link_is_candidate(const reverse_context *state)
+{
+    return state->daemon->core->config.connection_mode == REX_CONNECTION_DIRECT
+        && state->broker->candidate_link == state->link;
+}
+
 static rex_result handle_hello(
     rex_core *core,
     reverse_context *state,
@@ -1000,6 +1011,14 @@ static rex_result handle_hello(
     if (hello.broker_id.len != 0U)
         memcpy(state->link->broker_id, hello.broker_id.data, hello.broker_id.len);
     state->link->broker_id[hello.broker_id.len] = '\0';
+    if (core->config.connection_mode == REX_CONNECTION_DIRECT) {
+        snprintf(
+            state->link->observed_connection,
+            sizeof(state->link->observed_connection),
+            "%s",
+            state->broker->current_connection_id
+        );
+    }
     result = build_welcome(core, state, &welcome, err);
     if (result == REX_OK) {
         result = send_message(state, state->link->control_id, REX_MSG_WELCOME, &welcome, err);
@@ -1017,6 +1036,7 @@ static rex_result handle_hello(
 }
 
 static rex_result handle_activate(
+    rex_core *core,
     reverse_context *state,
     rex_view body,
     rex_error *err
@@ -1024,8 +1044,10 @@ static rex_result handle_activate(
 {
     rex_wire_Activate activate;
     rex_wire_Activated activated;
+    link_state *previous;
     rex_buf reply;
     rex_result result;
+    int direct = core->config.connection_mode == REX_CONNECTION_DIRECT;
 
     rex_arena_reset(&state->link->arena);
     memset(&activate, 0, sizeof(activate));
@@ -1035,6 +1057,27 @@ static rex_result handle_activate(
     if (!str_equal(activate.connection_id, state->link->connection)) {
         rex_error_set(err, REX_ERR_INVALID, "activation connection id mismatch");
         return REX_ERR_INVALID;
+    }
+    if (direct && state->broker->candidate_link != state->link) {
+        rex_error_set(err, REX_ERR_INVALID, "activation is not for a candidate link");
+        return REX_ERR_INVALID;
+    }
+    if (direct
+        && strcmp(
+            state->link->observed_connection,
+            state->broker->current_connection_id
+        ) != 0) {
+        rex_error_set(err, REX_ERR_INVALID, "candidate observed a stale active connection");
+        return REX_ERR_INVALID;
+    }
+    previous = (direct && state->broker->active_link != state->link)
+        ? state->broker->active_link
+        : NULL;
+    if (previous != NULL) {
+        detach_sessions(state, rex_port_now_ms(core->port));
+        state->broker->active_link = NULL;
+        state->broker->current_connection_id[0] = '\0';
+        link_teardown(previous);
     }
     memset(&activated, 0, sizeof(activated));
     activated.connection_id = str_of(state->link->connection);
@@ -1046,6 +1089,16 @@ static rex_result handle_activate(
     rex_arena_reset(&state->link->arena);
     if (result == REX_OK) {
         rex_log_line line;
+        if (direct) {
+            state->broker->active_link = state->link;
+            state->broker->candidate_link = NULL;
+            snprintf(
+                state->broker->current_connection_id,
+                sizeof(state->broker->current_connection_id),
+                "%s",
+                state->link->connection
+            );
+        }
         rex_log_begin(&line, REX_LOG_INFO, "reverse", "ready");
         rex_log_str(&line, "connection", state->link->connection);
         rex_log_flush(state->daemon->core->port, &line);
@@ -1082,7 +1135,7 @@ static rex_result process_control(
         if (kind == REX_MSG_HELLO && state->link->state == REVERSE_WAIT_HELLO) {
             result = handle_hello(core, state, body, err);
         } else if (kind == REX_MSG_ACTIVATE && state->link->state == REVERSE_WAIT_ACTIVATE) {
-            result = handle_activate(state, body, err);
+            result = handle_activate(core, state, body, err);
         } else if (kind == REX_MSG_ERROR) {
             rex_error_set(err, REX_ERR_INVALID, "peer rejected the handshake");
             result = REX_ERR_INVALID;
@@ -2429,12 +2482,22 @@ static rex_result handle_stream_event(
     if (event->type == REX_YAMUX_EV_STREAM_OPENED) {
         if (state->link->control_id == 0U && state->link->state == REVERSE_WAIT_HELLO) {
             state->link->control_id = event->stream_id;
+        } else if (link_is_candidate(state)) {
+            result = rex_yamux_reset_stream(state->link->mux, event->stream_id, err);
+            if (result == REX_ERR_INVALID)
+                result = REX_OK;
         } else if (open_stream(state, event->stream_id) == NULL) {
             result = rex_yamux_reset_stream(state->link->mux, event->stream_id, err);
         }
         return result;
     }
     if (event->type == REX_YAMUX_EV_STREAM_DATA) {
+        if (event->stream_id != state->link->control_id && link_is_candidate(state)) {
+            result = rex_yamux_reset_stream(state->link->mux, event->stream_id, err);
+            if (result == REX_ERR_INVALID)
+                result = REX_OK;
+            return result;
+        }
         if (event->stream_id == state->link->control_id) {
             result = append_input(
                 core,
@@ -2935,7 +2998,7 @@ static rex_u32 next_backoff(rex_u32 backoff)
     return backoff * 2U;
 }
 
-rex_result rex_reverse_run(rex_core *core, rex_error *err)
+static rex_result run_reverse(rex_core *core, rex_error *err)
 {
     reverse_context state;
     daemon_state daemon;
@@ -2943,14 +3006,6 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
     rex_result result = REX_OK;
     rex_u32 backoff = REVERSE_RECONNECT_MIN_MS;
 
-    if (core == NULL || core->port == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid reverse core");
-        return REX_ERR_INVALID;
-    }
-    if (core->config.daemon_id[0] == '\0' || core->config.target[0] == '\0') {
-        rex_error_set(err, REX_ERR_INVALID, "target and daemon_id are required");
-        return REX_ERR_INVALID;
-    }
     if (core->config.reverse_broker_host[0] == '\0'
         || core->config.reverse_broker_port == 0U) {
         rex_error_set(err, REX_ERR_INVALID, "reverse broker address is required");
@@ -3038,4 +3093,327 @@ rex_result rex_reverse_run(rex_core *core, rex_error *err)
     link_teardown(&link);
     free(daemon.send_buffer);
     return result;
+}
+
+static void drop_active_link(reverse_context *state)
+{
+    link_state *active = state->broker->active_link;
+
+    if (active == NULL)
+        return;
+    detach_sessions(state, rex_port_now_ms(state->daemon->core->port));
+    link_teardown(active);
+    state->broker->active_link = NULL;
+    state->broker->current_connection_id[0] = '\0';
+}
+
+static void drop_candidate_link(reverse_context *state)
+{
+    link_state *candidate = state->broker->candidate_link;
+
+    if (candidate == NULL)
+        return;
+    link_teardown(candidate);
+    state->broker->candidate_link = NULL;
+}
+
+static void direct_process_link(
+    rex_core *core,
+    reverse_context *state,
+    link_state *link,
+    rex_bool *made_progress,
+    rex_bool *lost
+)
+{
+    rex_bool got_input = REX_FALSE;
+    rex_bool peer_closed = REX_FALSE;
+    unsigned processed = 0U;
+    rex_error link_error;
+    rex_result result;
+
+    *made_progress = REX_FALSE;
+    *lost = REX_FALSE;
+    rex_error_clear(&link_error);
+    state->link = link;
+    result = pump_transport(state, &link_error);
+    if (result != REX_OK)
+        goto failed;
+    result = process_yamux_events(core, state, &processed, &link_error);
+    if (result != REX_OK)
+        goto failed;
+    if (processed == REVERSE_EVENT_BUDGET) {
+        *made_progress = REX_TRUE;
+        return;
+    }
+    result = poll_net(state, &got_input, &peer_closed, &link_error);
+    if (result != REX_OK)
+        goto failed;
+    if (peer_closed) {
+        *lost = REX_TRUE;
+        return;
+    }
+    if (got_input) {
+        *made_progress = REX_TRUE;
+        return;
+    }
+    result = pump_transport(state, &link_error);
+    if (result != REX_OK)
+        goto failed;
+    return;
+
+failed:
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_WARN, "direct", "link transport failed");
+        rex_log_str(&line, "connection", link->connection);
+        rex_log_result(&line, result);
+        rex_log_str(&line, "message", link_error.message);
+        rex_log_flush(core->port, &line);
+    }
+    *lost = REX_TRUE;
+}
+
+static rex_result run_direct(rex_core *core, rex_error *err)
+{
+    reverse_context state;
+    daemon_state daemon;
+    link_state links[2];
+    link_state idle;
+    rex_net *listener = NULL;
+    rex_u16 bound_port = 0U;
+    rex_result result = REX_OK;
+
+    if (core->config.listen_host[0] == '\0' || core->config.listen_port == 0U) {
+        rex_error_set(err, REX_ERR_INVALID, "listen_host and listen_port are required");
+        return REX_ERR_INVALID;
+    }
+    memset(&daemon, 0, sizeof(daemon));
+    state.daemon = &daemon;
+    state.broker = &daemon.broker;
+    state.link = &idle;
+    daemon.broker.max_open_sessions = core->config.max_open_sessions;
+    daemon.core = core;
+    daemon.send_capacity = REVERSE_OUTPUT_QUANTUM;
+    daemon.send_buffer = (char *)malloc(daemon.send_capacity);
+    if (daemon.send_buffer == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "exec send buffer allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    fill_hostname(&daemon);
+    make_instance(&daemon);
+    link_init(&links[0]);
+    link_init(&links[1]);
+    link_init(&idle);
+
+    result = rex_net_listen(
+        core->config.listen_host,
+        core->config.listen_port,
+        &listener,
+        &bound_port,
+        err
+    );
+    if (result != REX_OK) {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_ERROR, "direct", "listen failed");
+        rex_log_str(&line, "host", core->config.listen_host);
+        rex_log_uint(&line, "port", core->config.listen_port);
+        rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+        rex_log_flush(core->port, &line);
+        goto done;
+    }
+    {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_INFO, "direct", "listening");
+        rex_log_str(&line, "host", core->config.listen_host);
+        rex_log_uint(&line, "port", bound_port);
+        rex_log_flush(core->port, &line);
+    }
+
+    for (;;) {
+        rex_bool made_progress = REX_FALSE;
+        rex_bool lost = REX_FALSE;
+        rex_u64 now;
+
+        if (core->stopping || rex_port_stop_requested(core->port)) {
+            core->stop_reason = "signal";
+            break;
+        }
+        now = rex_port_now_ms(core->port);
+
+        {
+            unsigned accepted = 0U;
+
+            while (accepted < 4U) {
+                rex_net *net = NULL;
+                link_state *slot;
+
+                result = rex_net_accept(listener, 0U, &net, err);
+                if (result == REX_ERR_TIMEOUT) {
+                    result = REX_OK;
+                    break;
+                }
+                if (result != REX_OK) {
+                    rex_log_line line;
+                    rex_log_begin(&line, REX_LOG_ERROR, "direct", "accept failed");
+                    rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+                    rex_log_flush(core->port, &line);
+                    break;
+                }
+                ++accepted;
+                if (daemon.broker.candidate_link != NULL) {
+                    rex_log_line line;
+                    rex_log_begin(&line, REX_LOG_WARN, "direct", "extra connection closed");
+                    rex_log_flush(core->port, &line);
+                    rex_net_close(net);
+                    continue;
+                }
+                slot = (daemon.broker.active_link == &links[0])
+                    ? &links[1]
+                    : &links[0];
+                link_init(slot);
+                make_connection(&daemon, slot);
+                slot->net = net;
+                slot->handshake_deadline_ms = now + REVERSE_HANDSHAKE_TIMEOUT_MS;
+                state.link = slot;
+                result = rex_net_set_nonblocking(slot->net, err);
+                if (result == REX_OK)
+                    slot->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
+                if (result != REX_OK || slot->mux == NULL) {
+                    rex_log_line line;
+                    rex_log_begin(&line, REX_LOG_WARN, "direct", "candidate setup failed");
+                    rex_log_str(
+                        &line,
+                        "message",
+                        (err != NULL) ? err->message : ""
+                    );
+                    rex_log_flush(core->port, &line);
+                    link_teardown(slot);
+                    result = REX_OK;
+                } else {
+                    rex_log_line line;
+
+                    daemon.broker.candidate_link = slot;
+                    rex_log_begin(&line, REX_LOG_INFO, "direct", "candidate accepted");
+                    rex_log_str(&line, "connection", slot->connection);
+                    rex_log_flush(core->port, &line);
+                }
+            }
+        }
+        if (result != REX_OK)
+            break;
+
+        state.link = (daemon.broker.active_link != NULL)
+            ? daemon.broker.active_link
+            : &idle;
+        result = process_port_events(core, &state, err);
+        if (result != REX_OK)
+            break;
+        result = expire_timers(&state, rex_port_now_ms(core->port), err);
+        if (result != REX_OK)
+            break;
+        result = flush_sessions(&state, &made_progress, err);
+        if (result != REX_OK)
+            break;
+
+        if (daemon.broker.candidate_link != NULL
+            && daemon.broker.candidate_link->handshake_deadline_ms != 0U
+            && rex_port_now_ms(core->port)
+                >= daemon.broker.candidate_link->handshake_deadline_ms) {
+            rex_log_line line;
+            rex_log_begin(&line, REX_LOG_WARN, "direct", "candidate timed out");
+            rex_log_str(
+                &line,
+                "connection",
+                daemon.broker.candidate_link->connection
+            );
+            rex_log_flush(core->port, &line);
+            drop_candidate_link(&state);
+        }
+
+        if (daemon.broker.active_link != NULL) {
+            link_state *active = daemon.broker.active_link;
+            direct_process_link(core, &state, active, &made_progress, &lost);
+            if (lost) {
+                rex_log_line line;
+                rex_log_begin(&line, REX_LOG_INFO, "direct", "active link lost");
+                rex_log_str(&line, "connection", active->connection);
+                rex_log_flush(core->port, &line);
+                if (daemon.broker.active_link == active)
+                    drop_active_link(&state);
+                else
+                    link_teardown(active);
+            }
+        }
+
+        if (daemon.broker.candidate_link != NULL) {
+            link_state *candidate = daemon.broker.candidate_link;
+            direct_process_link(core, &state, candidate, &made_progress, &lost);
+            if (lost) {
+                rex_log_line line;
+                rex_log_begin(&line, REX_LOG_INFO, "direct", "candidate link lost");
+                rex_log_str(&line, "connection", candidate->connection);
+                rex_log_flush(core->port, &line);
+                if (daemon.broker.candidate_link == candidate)
+                    drop_candidate_link(&state);
+                else
+                    link_teardown(candidate);
+            }
+        }
+
+        if (made_progress)
+            continue;
+        {
+            rex_event event;
+
+            state.link = (daemon.broker.active_link != NULL)
+                ? daemon.broker.active_link
+                : &idle;
+            memset(&event, 0, sizeof(event));
+            if (rex_port_wait_event(core->port, &event, REVERSE_WAIT_ACTIVE)) {
+                result = handle_port_event(core, &state, &event, err);
+                if (result != REX_OK)
+                    break;
+            }
+        }
+    }
+
+    if (result != REX_OK && core->stop_reason[0] == 'n') {
+        rex_log_line line;
+        core->stop_reason = "error";
+        rex_log_begin(&line, REX_LOG_ERROR, "direct", "loop failed");
+        rex_log_result(&line, result);
+        rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+        rex_log_flush(core->port, &line);
+    }
+    if (core->stop_reason[0] == 'n')
+        core->stop_reason = "shutdown";
+
+done:
+    if (listener != NULL)
+        rex_net_close(listener);
+    if (daemon.broker.active_link != NULL && daemon.broker.active_link->mux != NULL) {
+        state.link = daemon.broker.active_link;
+        drain_transport(&state, 200U);
+    }
+    shutdown_sessions(&state);
+    link_teardown(&links[0]);
+    link_teardown(&links[1]);
+    link_teardown(&idle);
+    free(daemon.send_buffer);
+    return result;
+}
+
+rex_result rex_reverse_run(rex_core *core, rex_error *err)
+{
+    if (core == NULL || core->port == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid reverse core");
+        return REX_ERR_INVALID;
+    }
+    if (core->config.daemon_id[0] == '\0' || core->config.target[0] == '\0') {
+        rex_error_set(err, REX_ERR_INVALID, "target and daemon_id are required");
+        return REX_ERR_INVALID;
+    }
+    if (core->config.connection_mode == REX_CONNECTION_DIRECT)
+        return run_direct(core, err);
+    return run_reverse(core, err);
 }

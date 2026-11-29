@@ -94,6 +94,8 @@ void rex_config_defaults(rex_config *config)
         sizeof(config->reverse_broker_host)
     );
     config->reverse_broker_port = 0U;
+    config->listen_host[0] = '\0';
+    config->listen_port = 0U;
     config->connection_mode = REX_CONNECTION_REVERSE;
     config->reverse_transport = REX_TRANSPORT_HTTP;
     config->reverse_allow_insecure_http = REX_FALSE;
@@ -188,13 +190,37 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                 break;
             }
             config->reverse_broker_port = (rex_u16)number;
+        } else if (strcmp(key, "listen_host") == 0) {
+            if (!rex_copy_string(
+                    config->listen_host,
+                    sizeof(config->listen_host),
+                    value
+                )) {
+                rex_error_set(err, REX_ERR_INVALID, "listen_host is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+        } else if (strcmp(key, "listen_port") == 0) {
+            if (!rex_parse_u32(value, &number) || number == 0U || number > 65535U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid listen_port");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->listen_port = (rex_u16)number;
         } else if (strcmp(key, "connection_mode") == 0) {
-            if (strcmp(value, "reverse") != 0) {
-                rex_error_set(err, REX_ERR_UNSUPPORTED, "only reverse mode is supported");
+            if (strcmp(value, "reverse") == 0) {
+                config->connection_mode = REX_CONNECTION_REVERSE;
+            } else if (strcmp(value, "direct") == 0) {
+                config->connection_mode = REX_CONNECTION_DIRECT;
+            } else {
+                rex_error_set(
+                    err,
+                    REX_ERR_UNSUPPORTED,
+                    "connection_mode must be reverse or direct"
+                );
                 result = REX_ERR_UNSUPPORTED;
                 break;
             }
-            config->connection_mode = REX_CONNECTION_REVERSE;
         } else if (strcmp(key, "reverse_transport") == 0) {
             if (strcmp(value, "http") != 0) {
                 rex_error_set(err, REX_ERR_UNSUPPORTED, "only http reverse transport is supported");

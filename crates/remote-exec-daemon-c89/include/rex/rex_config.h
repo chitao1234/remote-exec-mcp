@@ -6,7 +6,8 @@
 #include "rex/rex_log.h"
 
 typedef enum {
-    REX_CONNECTION_REVERSE = 0
+    REX_CONNECTION_REVERSE = 0,
+    REX_CONNECTION_DIRECT
 } rex_connection_mode;
 
 typedef enum {
@@ -20,6 +21,8 @@ typedef struct {
     char workdir[512];
     char reverse_broker_host[128];
     rex_u16 reverse_broker_port;
+    char listen_host[128];
+    rex_u16 listen_port;
     rex_connection_mode connection_mode;
     rex_transport_mode reverse_transport;
     rex_bool reverse_allow_insecure_http;

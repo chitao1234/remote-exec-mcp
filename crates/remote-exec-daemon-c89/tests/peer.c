@@ -99,6 +99,10 @@ typedef struct {
     char config_shell[PEER_PATH_BYTES];
     char utf8_probe[8];
     char daemon_instance[17];
+    char connection_id[PEER_MAX_ID];
+    int direct;
+    char listen_host[PEER_MAX_ID];
+    rex_u16 listen_port;
     peer_environment environment;
     const char *case_name;
     unsigned failures;
@@ -3138,9 +3142,15 @@ static int write_config(
     }
     fprintf(file, "target = %s\n", PEER_TARGET);
     fprintf(file, "daemon_id = %s\n", PEER_DAEMON_ID);
-    fprintf(file, "connection_mode = reverse\n");
-    fprintf(file, "reverse_broker_host = 127.0.0.1\n");
-    fprintf(file, "reverse_broker_port = %u\n", (unsigned)port);
+    if (self->direct) {
+        fprintf(file, "connection_mode = direct\n");
+        fprintf(file, "listen_host = %s\n", self->listen_host);
+        fprintf(file, "listen_port = %u\n", (unsigned)port);
+    } else {
+        fprintf(file, "connection_mode = reverse\n");
+        fprintf(file, "reverse_broker_host = 127.0.0.1\n");
+        fprintf(file, "reverse_broker_port = %u\n", (unsigned)port);
+    }
     fprintf(file, "reverse_transport = http\n");
     fprintf(file, "reverse_allow_insecure_http = true\n");
     fprintf(file, "expected_broker_id = c89-peer\n");
@@ -3204,6 +3214,46 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
         }
     }
     return 1;
+}
+
+static int connect_daemon(peer *self)
+{
+    rex_u64 deadline = now_ms(self) + PEER_HANDSHAKE_TIMEOUT_MS;
+
+    for (;;) {
+        rex_error error;
+        rex_result result;
+
+        rex_error_clear(&error);
+        result = rex_net_connect(
+            self->listen_host,
+            self->listen_port,
+            250U,
+            &self->net,
+            &error
+        );
+        if (result == REX_OK)
+            return 1;
+        if (now_ms(self) >= deadline) {
+            failf_at(
+                self,
+                __FILE__,
+                __LINE__,
+                "daemon did not accept a direct connection: %s",
+                error.message
+            );
+            return 0;
+        }
+        if (self->daemon_exited) {
+            failf_at(
+                self,
+                __FILE__,
+                __LINE__,
+                "daemon exited before accepting a direct connection"
+            );
+            return 0;
+        }
+    }
 }
 
 static int accept_daemon(peer *self)
@@ -3662,12 +3712,17 @@ static int reconnect_daemon(
         self->mux = NULL;
     }
     reset_peer_streams(self);
-    if (!accept_daemon(self))
-        return 0;
-    if (!receive_registration(self))
-        return 0;
-    if (!send_registration_ack(self))
-        return 0;
+    if (self->direct) {
+        if (!connect_daemon(self))
+            return 0;
+    } else {
+        if (!accept_daemon(self))
+            return 0;
+        if (!receive_registration(self))
+            return 0;
+        if (!send_registration_ack(self))
+            return 0;
+    }
     self->mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
     if (self->mux == NULL) {
         NOTE("cannot create the reconnect yamux client");
@@ -3680,6 +3735,12 @@ static int reconnect_daemon(
             connection_capacity
         ))
         return 0;
+    snprintf(
+        self->connection_id,
+        sizeof(self->connection_id),
+        "%s",
+        connection_id
+    );
     return 1;
 }
 
@@ -3841,6 +3902,138 @@ static void test_peer_close(peer *self)
         exec_release_committed(self, session_id, terminal.final_offset);
     }
     rex_buf_free(&output);
+}
+
+static void init_connection_peer(peer *target, peer *source)
+{
+    unsigned index;
+
+    memset(target, 0, sizeof(*target));
+    target->port = source->port;
+    target->blocks = source->blocks;
+    target->environment = source->environment;
+    target->direct = source->direct;
+    target->case_name = source->case_name;
+    snprintf(
+        target->listen_host,
+        sizeof(target->listen_host),
+        "%s",
+        source->listen_host
+    );
+    target->listen_port = source->listen_port;
+    rex_buf_init(&target->daemon_log);
+    for (index = 0U; index < PEER_MAX_STREAMS; ++index)
+        rex_buf_init(&target->streams[index].input);
+}
+
+static void release_connection_peer(peer *target)
+{
+    unsigned index;
+
+    if (target->mux != NULL)
+        rex_yamux_destroy(target->mux);
+    target->mux = NULL;
+    if (target->net != NULL)
+        rex_net_close(target->net);
+    target->net = NULL;
+    for (index = 0U; index < PEER_MAX_STREAMS; ++index)
+        rex_buf_free(&target->streams[index].input);
+    rex_buf_free(&target->daemon_log);
+}
+
+static void test_direct_rotation(peer *self)
+{
+    peer candidate;
+    char connection_id[PEER_MAX_ID];
+    char command[PEER_PATH_BYTES * 2U];
+    rex_u32 first_stream = 0U;
+    rex_u32 stream = 0U;
+    rex_u32 control_id = 0U;
+    char session_id[PEER_MAX_ID];
+    char opened_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    if (!self->direct)
+        return;
+    snprintf(
+        command,
+        sizeof(command),
+        "%s --bytes %u",
+        self->environment.self_command,
+        (unsigned)PEER_RESUME_BYTES
+    );
+    if (!open_exec(self, command, &first_stream, session_id, sizeof(session_id)))
+        return;
+    if (!send_takeover(self, first_stream))
+        return;
+
+    init_connection_peer(&candidate, self);
+    if (!connect_daemon(&candidate))
+        goto done;
+    candidate.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
+    if (candidate.mux == NULL) {
+        NOTE("cannot create the rotation yamux client");
+        goto done;
+    }
+    if (!handshake_control(
+            &candidate,
+            &control_id,
+            connection_id,
+            sizeof(connection_id)
+        ))
+        goto done;
+    CHECK_INT(
+        self,
+        "rotation uses a new connection",
+        1,
+        strcmp(connection_id, self->connection_id) != 0
+    );
+    if (!resume_exec(
+            &candidate,
+            session_id,
+            0U,
+            &stream,
+            opened_id,
+            sizeof(opened_id)
+        ))
+        goto done;
+    CHECK_TEXT(self, "rotation resume session id", session_id, opened_id);
+    rex_buf_init(&output);
+    if (read_exec_result(
+            &candidate,
+            stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        CHECK_INT(
+            self,
+            "rotation output length",
+            (long)PEER_RESUME_BYTES,
+            (long)output.len
+        );
+        check_pattern_range(
+            self,
+            "rotation replay",
+            (const rex_u8 *)output.data,
+            output.len,
+            0U
+        );
+        exec_release_committed(&candidate, session_id, terminal.final_offset);
+    }
+    rex_buf_free(&output);
+    snprintf(
+        self->connection_id,
+        sizeof(self->connection_id),
+        "%s",
+        connection_id
+    );
+
+done:
+    release_connection_peer(&candidate);
 }
 
 static int emit_bytes(int count)
@@ -4361,7 +4554,8 @@ static const peer_case peer_cases[] = {
     { "spawn watchdog", test_spawn_watchdog },
     { "release after worker exit", test_release_after_worker_exit },
     { "release running child", test_release_running_child },
-    { "peer close", test_peer_close }
+    { "peer close", test_peer_close },
+    { "direct rotation", test_direct_rotation }
 };
 
 static int program_main(int argc, char **argv)
@@ -4389,6 +4583,8 @@ static int program_main(int argc, char **argv)
         return emit_raw_bytes();
     memset(&self, 0, sizeof(self));
     self.case_name = "setup";
+    if (argc == 2 && strcmp(argv[1], "--direct") == 0)
+        self.direct = 1;
     rex_buf_init(&self.daemon_log);
     for (index = 0U; index < PEER_MAX_STREAMS; ++index)
         rex_buf_init(&self.streams[index].input);
@@ -4509,14 +4705,41 @@ static int program_main(int argc, char **argv)
     {
         rex_error error;
         rex_error_clear(&error);
-        if (rex_net_listen(
-                NULL,
-                0U,
-                &self.listener,
-                &port,
-                &error
-            )
-            != REX_OK) {
+        if (self.direct) {
+            rex_net *probe = NULL;
+
+            snprintf(
+                self.listen_host,
+                sizeof(self.listen_host),
+                "%s",
+                "127.0.0.1"
+            );
+            if (rex_net_listen(
+                    self.listen_host,
+                    0U,
+                    &probe,
+                    &port,
+                    &error
+                )
+                != REX_OK) {
+                fprintf(
+                    stderr,
+                    "FAIL: cannot reserve a direct port: %s\n",
+                    error.message
+                );
+                close_peer(&self, NULL);
+                return 1;
+            }
+            rex_net_close(probe);
+            self.listen_port = port;
+        } else if (rex_net_listen(
+                       NULL,
+                       0U,
+                       &self.listener,
+                       &port,
+                       &error
+                   )
+                   != REX_OK) {
             fprintf(
                 stderr,
                 "FAIL: cannot listen on loopback: %s\n",
@@ -4526,15 +4749,38 @@ static int program_main(int argc, char **argv)
             return 1;
         }
     }
-    if (!write_config(&self, config_path, port)
-        || !start_daemon(&self, directory, config_path)
-        || !accept_daemon(&self)
-        || !receive_registration(&self)
-        || !send_registration_ack(&self)) {
-        if (self.failures == 0U)
-            NOTE("reverse registration setup failed");
+    if (!write_config(&self, config_path, port)) {
+        NOTE("cannot write the peer daemon config");
         close_peer(&self, config_path);
         return 1;
+    }
+    if (!start_daemon(&self, directory, config_path)) {
+        NOTE("cannot start the peer daemon");
+        close_peer(&self, config_path);
+        return 1;
+    }
+    if (self.direct) {
+        if (!connect_daemon(&self)) {
+            NOTE("cannot connect to the direct daemon");
+            close_peer(&self, config_path);
+            return 1;
+        }
+    } else {
+        if (!accept_daemon(&self)) {
+            NOTE("cannot accept the reverse daemon");
+            close_peer(&self, config_path);
+            return 1;
+        }
+        if (!receive_registration(&self)) {
+            NOTE("cannot receive daemon registration");
+            close_peer(&self, config_path);
+            return 1;
+        }
+        if (!send_registration_ack(&self)) {
+            NOTE("cannot acknowledge daemon registration");
+            close_peer(&self, config_path);
+            return 1;
+        }
     }
 
     self.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
@@ -4552,6 +4798,12 @@ static int program_main(int argc, char **argv)
         close_peer(&self, config_path);
         return 1;
     }
+    snprintf(
+        self.connection_id,
+        sizeof(self.connection_id),
+        "%s",
+        connection_id
+    );
 
     {
         unsigned case_index;
