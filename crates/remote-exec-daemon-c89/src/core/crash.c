@@ -36,7 +36,9 @@ static void crash_write(const char *text, ULONG length)
 {
     int written;
 
-    if (crash_file < 0 || text == NULL || length == 0U) {
+    if (length == 0U)
+        return;
+    if (crash_file < 0 || text == NULL) {
         crash_write_failed = 1;
         return;
     }
