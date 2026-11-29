@@ -951,10 +951,8 @@ static rex_result flush_transfers(
                     now,
                     err
                 );
-                if (result != REX_OK) {
-                    transfer_finish_slot(state, index, 0);
-                    continue;
-                }
+                if (result != REX_OK)
+                    return result;
             }
         }
         result = rex_transfer_flush(
@@ -963,10 +961,8 @@ static rex_result flush_transfers(
             now,
             err
         );
-        if (result != REX_OK) {
-            transfer_finish_slot(state, index, 0);
-            continue;
-        }
+        if (result != REX_OK)
+            return result;
         if (rex_transfer_finished(transfer)) {
             transfer_finish_slot(state, index, 1);
             *made_progress = REX_TRUE;
@@ -1060,12 +1056,30 @@ static rex_result handle_transfer_open(
     if (result != REX_OK || transfer == NULL) {
         if (transfer != NULL)
             rex_transfer_free(transfer);
+        if (result == REX_ERR_INVALID) {
+            return finish_stream_error(
+                state,
+                stream,
+                "invalid_input",
+                "bad_request",
+                "invalid transfer open",
+                err
+            );
+        }
+        if (result == REX_OK) {
+            result = REX_ERR_INTERNAL;
+            rex_error_set(err, result, "transfer open returned no state");
+        } else if (err == NULL || err->message[0] == '\0') {
+            rex_error_set(err, result, "transfer initialization failed");
+        }
         return finish_stream_error(
             state,
             stream,
-            "invalid_input",
-            "bad_request",
-            "invalid transfer open",
+            "internal",
+            "internal_error",
+            (err != NULL && err->message[0] != '\0')
+                ? err->message
+                : "transfer initialization failed",
             err
         );
     }
@@ -1830,6 +1844,8 @@ static rex_result handle_exec_release(
             );
         }
         if (!session->terminal.present
+            || session->terminal.value.outcome.kind
+                != REX_WIRE_SOURCE_OUTCOME_KIND_EXITED
             || session->terminal.value.final_offset != release.mode.value.as_committed) {
             rex_arena_reset(&state->link->arena);
             return finish_stream_error(

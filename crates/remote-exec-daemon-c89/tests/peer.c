@@ -4470,6 +4470,51 @@ static void transfer_capture_error(
     rex_arena_reset(&arena);
 }
 
+static int transfer_open_error(
+    peer *self,
+    rex_message_kind kind,
+    const char *expected_code
+)
+{
+    rex_u32 stream_id = 0U;
+    rex_u8 malformed = 0xFFU;
+    rex_buf body;
+    char code[PEER_MAX_ID];
+    int ok;
+
+    if (!peer_open_stream(self, &stream_id))
+        return 0;
+    rex_buf_init(&body);
+    if (rex_buf_append(&body, &malformed, 1U, NULL) != REX_OK
+        || !peer_send(self, stream_id, kind, &body)) {
+        FAIL(self, "cannot send malformed transfer open");
+        rex_buf_free(&body);
+        return 0;
+    }
+    rex_buf_free(&body);
+    ok = read_error_code(self, stream_id, code, sizeof(code))
+        && CHECK_TEXT(self, "malformed transfer open error", expected_code, code);
+    if (ok)
+        read_stream_close(self, stream_id, PEER_EXEC_TIMEOUT_MS);
+    return ok;
+}
+
+static void test_transfer_malformed_open(peer *self)
+{
+    CHECK_INT(
+        self,
+        "malformed ExportOpen rejected",
+        1,
+        transfer_open_error(self, REX_MSG_EXPORT_OPEN, "bad_request")
+    );
+    CHECK_INT(
+        self,
+        "malformed ImportOpen rejected",
+        1,
+        transfer_open_error(self, REX_MSG_IMPORT_OPEN, "bad_request")
+    );
+}
+
 static int peer_transfer_full(
     peer *self,
     const char *const *sources,
@@ -6676,6 +6721,7 @@ static const peer_case peer_cases[] = {
     { "release after worker exit", test_release_after_worker_exit },
     { "release running child", test_release_running_child },
     { "fs case equal", test_fs_case_equal },
+    { "transfer malformed open", test_transfer_malformed_open },
     { "transfer destination error partial", test_transfer_destination_error_partial },
     { "transfer file", test_transfer_file },
     { "transfer directory exclude", test_transfer_directory_exclude },
