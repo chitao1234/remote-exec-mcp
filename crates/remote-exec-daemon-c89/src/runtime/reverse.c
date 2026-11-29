@@ -929,6 +929,27 @@ static void transfer_abort_by_pointer(reverse_context *state, rex_transfer *tran
     rex_transfer_free(transfer);
 }
 
+static rex_result transfer_stream_failed(
+    reverse_context *state,
+    rex_u32 stream_id,
+    rex_transfer *transfer,
+    rex_error *err
+)
+{
+    rex_log_line line;
+    rex_result result;
+
+    rex_log_begin(&line, REX_LOG_WARN, "transfer", "stream failed");
+    rex_log_uint(&line, "stream", stream_id);
+    rex_log_str(&line, "message", err != NULL ? err->message : "");
+    rex_log_flush(state->daemon->core->port, &line);
+    /* An operation/encoding/send failure ends this transfer. If even RST
+       cannot be queued, leave connection teardown to the link owner. */
+    result = rex_yamux_reset_stream(state->link->mux, stream_id, err);
+    transfer_abort_by_pointer(state, transfer);
+    return result;
+}
+
 static rex_result flush_transfers(
     reverse_context *state,
     rex_bool *made_progress,
@@ -947,6 +968,13 @@ static rex_result flush_transfers(
 
         if (transfer == NULL)
             continue;
+        /* Input removes a reset mux stream before its RESET event is
+           dispatched. Do not send pending transfer frames in that gap. */
+        if (!rex_yamux_has_stream(link->mux, link->transfers[index].stream_id)) {
+            transfer_finish_slot(state, index, 0);
+            *made_progress = REX_TRUE;
+            continue;
+        }
         {
             exec_stream *stream = link_find_stream(
                 link,
@@ -961,8 +989,14 @@ static rex_result flush_transfers(
                     now,
                     err
                 );
-                if (result != REX_OK)
-                    return result;
+                if (result != REX_OK) {
+                    result = transfer_stream_failed(state,
+                        link->transfers[index].stream_id, transfer, err);
+                    if (result != REX_OK)
+                        return result;
+                    *made_progress = REX_TRUE;
+                    continue;
+                }
             }
         }
         result = rex_transfer_flush(
@@ -971,8 +1005,14 @@ static rex_result flush_transfers(
             now,
             err
         );
-        if (result != REX_OK)
-            return result;
+        if (result != REX_OK) {
+            result = transfer_stream_failed(state,
+                link->transfers[index].stream_id, transfer, err);
+            if (result != REX_OK)
+                return result;
+            *made_progress = REX_TRUE;
+            continue;
+        }
         if (rex_transfer_finished(transfer)) {
             transfer_finish_slot(state, index, 1);
             *made_progress = REX_TRUE;
@@ -2109,7 +2149,6 @@ static rex_result process_stream_input(
         if (stream->id == 0U)
             return REX_OK;
         if (stream->role == REVERSE_STREAM_TRANSFER) {
-            rex_size before = stream->input.len;
             rex_result result = rex_transfer_process(
                 stream->transfer,
                 &stream->input,
@@ -2119,9 +2158,7 @@ static rex_result process_stream_input(
             );
 
             if (result != REX_OK)
-                return result;
-            if (stream->input.len == before)
-                return REX_OK;
+                return transfer_stream_failed(state, stream->id, stream->transfer, err);
             return REX_OK;
         }
         if (stream->role == REVERSE_STREAM_INPUT) {

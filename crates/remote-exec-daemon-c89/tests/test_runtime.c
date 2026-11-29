@@ -309,12 +309,98 @@ static void test_capture_failed_release(void)
     fixture_close(&fixture);
 }
 
+static rex_result fail_transfer_send(
+    void *ctx,
+    rex_u32 stream_id,
+    rex_message_kind kind,
+    const void *data,
+    rex_size len,
+    rex_error *err
+)
+{
+    REX_UNUSED(ctx);
+    REX_UNUSED(stream_id);
+    REX_UNUSED(kind);
+    REX_UNUSED(data);
+    REX_UNUSED(len);
+    rex_error_set(err, REX_ERR_NOMEM, "injected transfer send failure");
+    return REX_ERR_NOMEM;
+}
+
+static void test_transfer_stream_isolation(void)
+{
+    runtime_fixture fixture;
+    rex_transfer_io io;
+    rex_transfer_limits limits;
+    rex_wire_ExportOpen open;
+    rex_yamux_header header;
+    rex_u8 wire[REX_YAMUX_HEADER_LEN];
+    rex_u32 id;
+    exec_stream *stream;
+    rex_bool progress;
+    unsigned processed;
+    unsigned reset;
+
+    for (reset = 0U; reset < 2U; ++reset) {
+        fixture_open(&fixture);
+        fixture.link.state = REVERSE_DONE;
+        CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+        stream = open_stream(&fixture.state, id);
+        CHECK(stream != NULL);
+        io.ctx = &fixture.link;
+        io.send = reset ? transfer_send_link : fail_transfer_send;
+        io.window = transfer_window_link;
+        io.consume = transfer_consume_link;
+        memset(&limits, 0, sizeof(limits));
+        limits.max_path_bytes = 512U;
+        limits.max_entries = 64U;
+        memset(&open, 0, sizeof(open));
+        open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+        /* No paths queues an Error frame, still pending when RST arrives. */
+        CHECK(rex_transfer_export_open(&stream->transfer, &io, id,
+            "daemon", "instance", &open, &limits, NULL) == REX_OK);
+        stream->role = REVERSE_STREAM_TRANSFER;
+        fixture.link.transfers[0].transfer = stream->transfer;
+        fixture.link.transfers[0].stream_id = id;
+        fixture.link.transfer_count = 1U;
+        if (reset) {
+            memset(&header, 0, sizeof(header));
+            header.type = REX_YAMUX_DATA;
+            header.flags = REX_YAMUX_FLAG_RST;
+            header.stream_id = id;
+            rex_yamux_encode_header(wire, &header);
+            CHECK(rex_yamux_input(fixture.link.mux, wire, sizeof(wire), NULL) == REX_OK);
+            CHECK(!rex_yamux_has_stream(fixture.link.mux, id));
+        }
+        progress = REX_FALSE;
+        CHECK(flush_transfers(&fixture.state, &progress, NULL) == REX_OK);
+        CHECK(progress);
+        CHECK(fixture.link.transfer_count == 0U);
+        CHECK(fixture.link.transfers[0].transfer == NULL);
+        CHECK(find_stream(&fixture.state, id) == NULL);
+        CHECK(!rex_yamux_has_stream(fixture.link.mux, id));
+        /* Dispatch the delayed RESET after cleanup; it must be harmless. */
+        CHECK(process_yamux_events(&fixture.core, &fixture.state,
+            &processed, NULL) == REX_OK);
+        CHECK(!rex_yamux_failed(fixture.link.mux));
+        CHECK(!rex_yamux_closed(fixture.link.mux));
+        CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+        stream = open_stream(&fixture.state, id);
+        CHECK(stream != NULL);
+        CHECK(send_exec_control_reply(&fixture.state, stream,
+            REX_MSG_EXEC_RELEASED, NULL) == REX_OK);
+        check_response(&fixture, id, REX_MSG_EXEC_RELEASED);
+        fixture_close(&fixture);
+    }
+}
+
 int main(void)
 {
     test_capture_event_order();
     test_abandoned_source_late_events();
     test_cleanup_survives_detach();
     test_capture_failed_release();
+    test_transfer_stream_isolation();
     puts("runtime tests passed");
     return 0;
 }
