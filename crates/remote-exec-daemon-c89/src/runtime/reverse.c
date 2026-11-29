@@ -1013,6 +1013,7 @@ static rex_result flush_transfers(
     unsigned index;
     rex_u64 now = rex_port_now_ms(state->daemon->core->port);
 
+    *made_progress = REX_FALSE;
     if (link == NULL)
         return REX_OK;
     for (index = 0U; index < REVERSE_MAX_TRANSFERS; ++index) {
@@ -1035,6 +1036,8 @@ static rex_result flush_transfers(
             );
 
             if (stream != NULL && stream->input.len != 0U) {
+                rex_size before = stream->input.len;
+
                 result = rex_transfer_process(
                     transfer,
                     &stream->input,
@@ -1050,6 +1053,8 @@ static rex_result flush_transfers(
                     *made_progress = REX_TRUE;
                     continue;
                 }
+                if (stream->input.len < before)
+                    *made_progress = REX_TRUE;
             }
         }
         result = rex_transfer_flush(
@@ -3149,8 +3154,13 @@ static rex_result process_yamux_events(
     return REX_OK;
 }
 
-static rex_result flush_tx(reverse_context *state, rex_error *err)
+static rex_result flush_tx(
+    reverse_context *state,
+    rex_bool *made_progress,
+    rex_error *err
+)
 {
+    *made_progress = REX_FALSE;
     while (state->link->tx_offset < state->link->tx.len) {
         rex_size sent = 0U;
         rex_result result;
@@ -3185,6 +3195,8 @@ static rex_result flush_tx(reverse_context *state, rex_error *err)
             return result;
         }
         state->link->tx_offset += sent;
+        if (sent != 0U)
+            *made_progress = REX_TRUE;
     }
     if (state->link->tx_offset == state->link->tx.len) {
         rex_buf_clear(&state->link->tx);
@@ -3193,10 +3205,15 @@ static rex_result flush_tx(reverse_context *state, rex_error *err)
     return REX_OK;
 }
 
-static rex_result fill_tx(reverse_context *state, rex_error *err)
+static rex_result fill_tx(
+    reverse_context *state,
+    rex_bool *made_progress,
+    rex_error *err
+)
 {
     rex_yamux_frame frame;
 
+    *made_progress = REX_FALSE;
     /* tx.len is the append end and tx_offset the unsent start. Compact
        only after half the capacity is consumed; if the tail is short and
        the prefix is small, leave the frame queued for flush_tx to drain. */
@@ -3236,26 +3253,41 @@ static rex_result fill_tx(reverse_context *state, rex_error *err)
         rex_yamux_frame_release(&frame);
         if (result != REX_OK)
             return result;
+        *made_progress = REX_TRUE;
     }
     return REX_OK;
 }
 
-static rex_result pump_transport(reverse_context *state, rex_error *err)
+static rex_result pump_transport(
+    reverse_context *state,
+    rex_bool *made_progress,
+    rex_error *err
+)
 {
-    rex_result result = flush_tx(state, err);
+    rex_bool step_progress;
+    rex_result result;
 
+    /* Accepted bytes or dequeued frames warrant another turn. Merely having
+       pending output does not: a blocked socket must still reach the wait. */
+    *made_progress = REX_FALSE;
+    result = flush_tx(state, &step_progress, err);
     if (result != REX_OK)
         return result;
+    *made_progress |= step_progress;
     result = flush_control_reply(state, err);
     if (result != REX_OK)
         return result;
     result = process_control(state->daemon->core, state, err);
     if (result != REX_OK)
         return result;
-    result = fill_tx(state, err);
+    result = fill_tx(state, &step_progress, err);
     if (result != REX_OK)
         return result;
-    return flush_tx(state, err);
+    *made_progress |= step_progress;
+    result = flush_tx(state, &step_progress, err);
+    if (result == REX_OK)
+        *made_progress |= step_progress;
+    return result;
 }
 
 static rex_result poll_net(
@@ -3321,7 +3353,8 @@ static void drain_transport(reverse_context *state, rex_u32 timeout_ms)
     rex_error_clear(&drain_error);
     while (rex_port_now_ms(state->daemon->core->port) < deadline) {
         rex_event event;
-        rex_result result = pump_transport(state, &drain_error);
+        rex_bool progress;
+        rex_result result = pump_transport(state, &progress, &drain_error);
         if (result != REX_OK)
             break;
         if (state->link->tx.len == state->link->tx_offset)
@@ -3524,6 +3557,7 @@ static rex_result run_link_loop(
         rex_bool got_input = REX_FALSE;
         rex_bool peer_closed = REX_FALSE;
         rex_bool made_progress = REX_FALSE;
+        rex_bool step_progress;
         unsigned processed = 0U;
         rex_event event;
 
@@ -3538,18 +3572,23 @@ static rex_result run_link_loop(
         result = flush_replies(state, err);
         if (result != REX_OK)
             return result;
-        result = flush_sessions(state, &made_progress, err);
+        result = flush_sessions(state, &step_progress, err);
         if (result != REX_OK)
             return result;
-        result = flush_transfers(state, &made_progress, err);
+        made_progress |= step_progress;
+        result = flush_transfers(state, &step_progress, err);
         if (result != REX_OK)
             return result;
-        result = pump_transport(state, err);
+        made_progress |= step_progress;
+        result = pump_transport(state, &step_progress, err);
         if (result != REX_OK)
             return result;
+        made_progress |= step_progress;
         result = process_yamux_events(core, state, &processed, err);
         if (result != REX_OK)
             return result;
+        if (processed != 0U)
+            made_progress = REX_TRUE;
         if (processed == REVERSE_EVENT_BUDGET)
             continue;
         result = poll_net(state, &got_input, &peer_closed, err);
@@ -3559,9 +3598,10 @@ static rex_result run_link_loop(
             return REX_OK;
         if (got_input)
             continue;
-        result = pump_transport(state, err);
+        result = pump_transport(state, &step_progress, err);
         if (result != REX_OK)
             return result;
+        made_progress |= step_progress;
         if (made_progress)
             continue;
         memset(&event, 0, sizeof(event));
@@ -3708,6 +3748,7 @@ static void direct_process_link(
 {
     rex_bool got_input = REX_FALSE;
     rex_bool peer_closed = REX_FALSE;
+    rex_bool step_progress;
     unsigned processed = 0U;
     rex_error link_error;
     rex_result result;
@@ -3716,12 +3757,15 @@ static void direct_process_link(
     *lost = REX_FALSE;
     rex_error_clear(&link_error);
     state->link = link;
-    result = pump_transport(state, &link_error);
+    result = pump_transport(state, &step_progress, &link_error);
     if (result != REX_OK)
         goto failed;
+    *made_progress |= step_progress;
     result = process_yamux_events(core, state, &processed, &link_error);
     if (result != REX_OK)
         goto failed;
+    if (processed != 0U)
+        *made_progress = REX_TRUE;
     if (processed == REVERSE_EVENT_BUDGET) {
         *made_progress = REX_TRUE;
         return;
@@ -3737,9 +3781,10 @@ static void direct_process_link(
         *made_progress = REX_TRUE;
         return;
     }
-    result = pump_transport(state, &link_error);
+    result = pump_transport(state, &step_progress, &link_error);
     if (result != REX_OK)
         goto failed;
+    *made_progress |= step_progress;
     return;
 
 failed:
@@ -3812,6 +3857,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 
     for (;;) {
         rex_bool made_progress = REX_FALSE;
+        rex_bool step_progress;
         rex_bool lost = REX_FALSE;
         rex_u64 now;
 
@@ -3895,12 +3941,14 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         result = flush_replies(&state, err);
         if (result != REX_OK)
             break;
-        result = flush_sessions(&state, &made_progress, err);
+        result = flush_sessions(&state, &step_progress, err);
         if (result != REX_OK)
             break;
-        result = flush_transfers(&state, &made_progress, err);
+        made_progress |= step_progress;
+        result = flush_transfers(&state, &step_progress, err);
         if (result != REX_OK)
             break;
+        made_progress |= step_progress;
 
         if (daemon.broker.candidate_link != NULL
             && daemon.broker.candidate_link->handshake_deadline_ms != 0U
@@ -3919,7 +3967,8 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 
         if (daemon.broker.active_link != NULL) {
             link_state *active = daemon.broker.active_link;
-            direct_process_link(core, &state, active, &made_progress, &lost);
+            direct_process_link(core, &state, active, &step_progress, &lost);
+            made_progress |= step_progress;
             if (lost) {
                 rex_log_line line;
                 rex_log_begin(&line, REX_LOG_INFO, "direct", "active link lost");
@@ -3934,7 +3983,8 @@ static rex_result run_direct(rex_core *core, rex_error *err)
 
         if (daemon.broker.candidate_link != NULL) {
             link_state *candidate = daemon.broker.candidate_link;
-            direct_process_link(core, &state, candidate, &made_progress, &lost);
+            direct_process_link(core, &state, candidate, &step_progress, &lost);
+            made_progress |= step_progress;
             if (lost) {
                 rex_log_line line;
                 rex_log_begin(&line, REX_LOG_INFO, "direct", "candidate link lost");
