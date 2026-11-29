@@ -162,7 +162,9 @@ static char *rt_alloc(rex_transfer *transfer, rex_size size)
     rex_error error;
 
     rex_error_clear(&error);
-    return (char *)rex_arena_alloc(&transfer->arena, size, 1U, &error);
+    /* Arena allocations also hold struct arrays, so keep them maximally
+       aligned rather than only byte-aligned. */
+    return (char *)rex_arena_alloc(&transfer->arena, size, 8U, &error);
 }
 
 static char *rt_strdup(rex_transfer *transfer, const char *value)
@@ -1777,6 +1779,7 @@ static rex_result rt_import_root_start(
     rt_root *root;
     rex_fs_meta meta;
     rex_fs_error fs_error;
+    rex_result result;
     unsigned index = start->root_index;
 
     if (index >= transfer->root_count)
@@ -1842,8 +1845,10 @@ static rex_result rt_import_root_start(
             "transfer_destination_unsupported",
             "transfer destination root is a symlink"
         );
-    if (rt_import_ensure_parent(transfer, root->local_path) != REX_OK
-        || transfer->phase == RT_PHASE_FAILED)
+    result = rt_import_ensure_parent(transfer, root->local_path);
+    if (result != REX_OK)
+        return result;
+    if (transfer->phase == RT_PHASE_FAILED)
         return REX_OK;
     return REX_OK;
 }
@@ -1997,8 +2002,10 @@ static rex_result rt_import_begin_entry(
     result = rt_import_build_full_path(transfer, &entry->rel_path, &path);
     if (result != REX_OK)
         return result;
-    if (rt_import_ensure_parent(transfer, path) != REX_OK
-        || transfer->phase == RT_PHASE_FAILED)
+    result = rt_import_ensure_parent(transfer, path);
+    if (result != REX_OK)
+        return result;
+    if (transfer->phase == RT_PHASE_FAILED)
         return REX_OK;
     rex_fs_error_clear(&fs_error);
     result = rex_fs_lstat(path, &meta, &fs_error);
@@ -2827,8 +2834,10 @@ rex_result rex_transfer_export_open(
             return REX_OK;
         }
         copy = (char *)malloc(patterns[index].len + 1U);
-        if (copy == NULL)
+        if (copy == NULL) {
+            rex_transfer_free(transfer);
             return REX_ERR_NOMEM;
+        }
         memcpy(copy, patterns[index].data, patterns[index].len);
         copy[patterns[index].len] = '\0';
         if (!rt_exclude_pattern_valid(copy)) {
@@ -2875,8 +2884,10 @@ rex_result rex_transfer_export_open(
             break;
         }
         source_utf8 = (char *)malloc(sources[index].len + 1U);
-        if (source_utf8 == NULL)
+        if (source_utf8 == NULL) {
+            rex_transfer_free(transfer);
             return REX_ERR_NOMEM;
+        }
         memcpy(source_utf8, sources[index].data, sources[index].len);
         source_utf8[sources[index].len] = '\0';
         if (!rt_path_absolute(source_utf8)) {
@@ -2955,6 +2966,7 @@ rex_result rex_transfer_export_open(
                 if (parent == NULL) {
                     free(source_utf8);
                     free(source_local);
+                    rex_transfer_free(transfer);
                     return REX_ERR_NOMEM;
                 }
                 memcpy(parent, source_local, (rex_size)(slash - source_local));
@@ -3105,6 +3117,7 @@ rex_result rex_transfer_export_open(
         transfer->roots[index].kind = kind;
         if (transfer->roots[index].local_path == NULL) {
             free(parent);
+            rex_transfer_free(transfer);
             return REX_ERR_NOMEM;
         }
         strcpy(transfer->roots[index].local_path, transfer->tmp_path);
@@ -3282,8 +3295,10 @@ rex_result rex_transfer_import_open(
         return REX_OK;
     }
     destination_utf8 = (char *)malloc(open->destination.len + 1U);
-    if (destination_utf8 == NULL)
+    if (destination_utf8 == NULL) {
+        rex_transfer_free(transfer);
         return REX_ERR_NOMEM;
+    }
     memcpy(destination_utf8, open->destination.data, open->destination.len);
     destination_utf8[open->destination.len] = '\0';
     if (!rt_path_absolute(destination_utf8)) {
@@ -3348,6 +3363,7 @@ rex_result rex_transfer_import_open(
         destination_local = (char *)malloc(strlen(resolved) + 1U);
         if (destination_local == NULL) {
             free(destination_utf8);
+            rex_transfer_free(transfer);
             return REX_ERR_NOMEM;
         }
         strcpy(destination_local, resolved);
@@ -3457,6 +3473,7 @@ rex_result rex_transfer_import_open(
         name_utf8 = (char *)malloc(roots[index].name.len + 1U);
         if (name_utf8 == NULL) {
             free(destination_utf8);
+            rex_transfer_free(transfer);
             return REX_ERR_NOMEM;
         }
         memcpy(name_utf8, roots[index].name.data, roots[index].name.len);
@@ -3469,6 +3486,7 @@ rex_result rex_transfer_import_open(
             name_utf8 = (char *)malloc(leaf_len + 1U);
             if (name_utf8 == NULL) {
                 free(destination_utf8);
+                rex_transfer_free(transfer);
                 return REX_ERR_NOMEM;
             }
             memcpy(name_utf8, leaf, leaf_len);
@@ -3525,6 +3543,7 @@ rex_result rex_transfer_import_open(
             free(name_utf8);
             free(name_local);
             free(destination_utf8);
+            rex_transfer_free(transfer);
             return REX_ERR_NOMEM;
         }
         if (transfer->dest_mode == REX_WIRE_TRANSFER_MODE_EXACT) {
@@ -3563,10 +3582,10 @@ rex_result rex_transfer_import_open(
         transfer->roots[index].local_path = root_path;
         transfer->roots[index].name_utf8 = (char *)malloc(strlen(name_utf8) + 1U);
         if (transfer->roots[index].name_utf8 == NULL) {
-            free(root_path);
             free(name_utf8);
             free(name_local);
             free(destination_utf8);
+            rex_transfer_free(transfer);
             return REX_ERR_NOMEM;
         }
         strcpy(transfer->roots[index].name_utf8, name_utf8);
@@ -3593,6 +3612,7 @@ rex_result rex_transfer_import_open(
         endpoint = (char *)malloc(endpoint_len);
         if (endpoint == NULL) {
             free(destination_utf8);
+            rex_transfer_free(transfer);
             return REX_ERR_NOMEM;
         }
         snprintf(endpoint, endpoint_len, "%s/%s", daemon_id, instance);
@@ -3638,6 +3658,7 @@ rex_result rex_transfer_import_open(
                 if (source_utf8 == NULL) {
                     free(endpoint);
                     free(destination_utf8);
+                    rex_transfer_free(transfer);
                     return REX_ERR_NOMEM;
                 }
                 memcpy(
@@ -3704,8 +3725,17 @@ rex_result rex_transfer_import_open(
         free(endpoint);
     }
     if (!transfer->create_parent) {
-        if (rt_import_ensure_parent(transfer, destination_local) != REX_OK
-            || transfer->phase == RT_PHASE_FAILED) {
+        rex_result parent_result = rt_import_ensure_parent(
+            transfer,
+            destination_local
+        );
+
+        if (parent_result != REX_OK) {
+            free(destination_utf8);
+            rex_transfer_free(transfer);
+            return parent_result;
+        }
+        if (transfer->phase == RT_PHASE_FAILED) {
             *out = transfer;
             return REX_OK;
         }
@@ -3752,6 +3782,7 @@ rex_result rex_transfer_import_open(
             resolved_utf8 = (char *)malloc(strlen(destination_utf8) + 1U);
             if (resolved_utf8 == NULL) {
                 free(destination_utf8);
+                rex_transfer_free(transfer);
                 return REX_ERR_NOMEM;
             }
             strcpy(resolved_utf8, destination_utf8);

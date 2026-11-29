@@ -1616,7 +1616,6 @@ static rex_result handle_exec_open(
         session->detached_since_ms = 0U;
         session->output.sent_offset = from_offset;
         session->output.queued_bytes = session->offset - from_offset;
-        session->output.drain_deadline_ms = 0U;
         stream->role = REVERSE_STREAM_EXEC;
         stream->session = session;
         stream->deadline_ms = rex_port_now_ms(core->port) + core->config.request_timeout_ms;

@@ -191,6 +191,8 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         log_posix_failure(__FILE__, __LINE__, "signal(SIGTERM)", errno, 0UL);
     if (signal(SIGINT, stop_handler) == SIG_ERR)
         log_posix_failure(__FILE__, __LINE__, "signal(SIGINT)", errno, 0UL);
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        log_posix_failure(__FILE__, __LINE__, "signal(SIGPIPE)", errno, 0UL);
     *out = port;
     return REX_OK;
 }

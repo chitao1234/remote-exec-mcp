@@ -2756,6 +2756,61 @@ static void test_resume_terminal_replay(peer *self)
     rex_buf_free(&tail);
 }
 
+static void test_resume_preserves_output_drain(peer *self)
+{
+    rex_u32 first_stream = 0U;
+    rex_u32 stream = 0U;
+    char session_id[PEER_MAX_ID];
+    char opened_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+    rex_u64 started;
+    rex_u64 elapsed;
+
+    if (self->environment.os2)
+        return;
+    started = now_ms(self);
+    if (!open_exec(
+            self,
+            "(sleep 5; printf c89-resume-too-late) & printf c89-resume-early",
+            &first_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, first_stream))
+        return;
+    peer_sleep(self, 500U);
+    if (!resume_exec(
+            self,
+            session_id,
+            0U,
+            &stream,
+            opened_id,
+            sizeof(opened_id)
+        ))
+        return;
+    CHECK_TEXT(self, "resume drain session id", session_id, opened_id);
+    rex_buf_init(&output);
+    if (read_exec_result(
+            self,
+            stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        elapsed = now_ms(self) - started;
+        CHECK_CONTAINS(self, "resume drain early", &output, "c89-resume-early");
+        CHECK_EXCLUDES(self, "resume drain late", &output, "c89-resume-too-late");
+        CHECK_INT(self, "resume drain waited", 1, elapsed >= 2500U);
+        CHECK_INT(self, "resume drain finished", 1, elapsed < 4500U);
+        exec_release_committed(self, session_id, terminal.final_offset);
+    }
+    rex_buf_free(&output);
+}
+
 static void test_exec_nonzero_exit(peer *self)
 {
     rex_u32 stream_id = 0U;
@@ -4235,6 +4290,77 @@ done:
     release_connection_peer(&candidate);
 }
 
+static void test_direct_output_disconnect(peer *self)
+{
+    rex_u32 stream = 0U;
+    rex_u32 recovered_stream = 0U;
+    char connection_id[PEER_MAX_ID];
+    char session_id[PEER_MAX_ID];
+    char recovered_id[PEER_MAX_ID];
+    char error_code[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+
+    if (!self->direct || self->environment.os2)
+        return;
+    if (!open_exec(
+            self,
+            "yes direct-sigpipe",
+            &stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, stream))
+        return;
+    peer_sleep(self, 1000U);
+    if (self->mux != NULL) {
+        rex_yamux_destroy(self->mux);
+        self->mux = NULL;
+    }
+    if (self->net != NULL) {
+        rex_net_close(self->net);
+        self->net = NULL;
+    }
+    reset_peer_streams(self);
+    peer_sleep(self, 1000U);
+    if (!reconnect_daemon(self, connection_id, sizeof(connection_id)))
+        return;
+    (void)exec_release(self, session_id);
+    if (!open_exec(
+            self,
+            "printf direct-sigpipe-recovered",
+            &recovered_stream,
+            recovered_id,
+            sizeof(recovered_id)
+        ))
+        return;
+    rex_buf_init(&output);
+    if (read_exec_result(
+            self,
+            recovered_stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        CHECK_INT(
+            self,
+            "direct sigpipe output length",
+            (long)strlen("direct-sigpipe-recovered"),
+            (long)output.len
+        );
+        CHECK_INT(
+            self,
+            "direct sigpipe output",
+            0,
+            memcmp(output.data, "direct-sigpipe-recovered", output.len)
+        );
+        CHECK_EXIT(self, "direct sigpipe exit", &terminal, 0);
+    }
+    rex_buf_free(&output);
+}
+
 static void transfer_capture_error(
     peer *self,
     rex_buf *body,
@@ -4471,7 +4597,7 @@ static int peer_transfer_full(
                 rex_arena_alloc(
                     complete_arena,
                     total * sizeof(rex_wire_TransferWarning),
-                    1U,
+                    8U,
                     NULL
                 );
 
@@ -5217,6 +5343,12 @@ static void test_transfer_special_files(peer *self)
         1,
         transfer_has_warning(&complete, "transfer_skipped_unsupported_entry")
     );
+    CHECK_INT(
+        self,
+        "special warning alignment",
+        0,
+        (rex_size)(void *)complete.warnings.items % 8U
+    );
     if (build_path(destination_dir, "regular.txt", separator, file, sizeof(file))) {
         CHECK_INT(
             self,
@@ -5403,6 +5535,12 @@ static void test_transfer_multi_root_and_parents(peer *self)
     );
     CHECK_INT(self, "multi-root files", 2, (long)complete.files);
     CHECK_INT(self, "multi-root committed", 2, (long)complete.committed_roots.count);
+    CHECK_INT(
+        self,
+        "multi-root committed alignment",
+        0,
+        (rex_size)(void *)complete.committed_roots.items % 8U
+    );
     if (build_path(destination, "transfer-multi-a.txt", separator, file, sizeof(file))) {
         CHECK_INT(self, "multi-root a read", 1, peer_read_text(file, text, sizeof(text)));
         CHECK_TEXT(self, "multi-root a text", "a", text);
@@ -6372,6 +6510,7 @@ static const peer_case peer_cases[] = {
     { "resume rejected", test_resume_rejected },
     { "resume replay", test_resume_replay },
     { "resume terminal replay", test_resume_terminal_replay },
+    { "resume output drain", test_resume_preserves_output_drain },
     { "session limit", test_session_limit },
     { "spawn watchdog", test_spawn_watchdog },
     { "release after worker exit", test_release_after_worker_exit },
@@ -6386,6 +6525,7 @@ static const peer_case peer_cases[] = {
     { "transfer special files", test_transfer_special_files },
     { "transfer multi root and parents", test_transfer_multi_root_and_parents },
     { "transfer direct abort", test_transfer_direct_abort },
+    { "direct output disconnect", test_direct_output_disconnect },
     { "peer close", test_peer_close },
     { "direct retention", test_direct_retention },
     { "direct rotation", test_direct_rotation }

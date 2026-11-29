@@ -2,6 +2,7 @@
 
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -156,8 +157,16 @@ int main(void)
     post_context context;
     pthread_t thread;
     rex_event event;
+    struct sigaction action;
 
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    CHECK(sigaction(SIGPIPE, &action, NULL) == 0);
     CHECK(rex_port_open(&port, &err) == REX_OK);
+    memset(&action, 0, sizeof(action));
+    CHECK(sigaction(SIGPIPE, NULL, &action) == 0);
+    CHECK(action.sa_handler == SIG_IGN);
     context.port = port;
     CHECK(pthread_create(&thread, NULL, poster, &context) == 0);
     memset(&event, 0, sizeof(event));
