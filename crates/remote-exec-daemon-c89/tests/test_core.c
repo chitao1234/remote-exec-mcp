@@ -189,6 +189,10 @@ static void test_config(void)
     fprintf(file, "broker_disconnect_ttl_seconds = 120\n");
     fprintf(file, "expected_broker_id = broker-a\n");
     fprintf(file, "allowed_brokers = broker-a, broker-b\n");
+    fprintf(file, "transfer_max_archive_bytes = 1048576\n");
+    fprintf(file, "transfer_max_entry_bytes = 524288\n");
+    fprintf(file, "transfer_max_entries = 12345\n");
+    fprintf(file, "transfer_max_path_bytes = 4096\n");
     CHECK(fclose(file) == 0);
 
     rex_error_clear(&err);
@@ -199,6 +203,10 @@ static void test_config(void)
     CHECK(config.broker_disconnect_ttl_seconds == 120U);
     CHECK(strcmp(config.expected_broker_id, "broker-a") == 0);
     CHECK(strcmp(config.allowed_brokers, "broker-a, broker-b") == 0);
+    CHECK(config.transfer_max_archive_bytes == 1048576U);
+    CHECK(config.transfer_max_entry_bytes == 524288U);
+    CHECK(config.transfer_max_entries == 12345U);
+    CHECK(config.transfer_max_path_bytes == 4096U);
 
     file = fopen(path, "w");
     CHECK(file != NULL);
@@ -219,6 +227,10 @@ static void test_config(void)
     CHECK(config_load_fails("request_timeout_ms = 0\n"));
     CHECK(config_load_fails("max_open_sessions = 0\n"));
     CHECK(config_load_fails("broker_disconnect_ttl_seconds = 0\n"));
+    CHECK(config_load_fails("transfer_max_entries = 0\n"));
+    CHECK(config_load_fails(
+        "transfer_max_archive_bytes = 1024\ntransfer_max_entry_bytes = 2048\n"
+    ));
     CHECK(config_load_fails("max_envelope_bytes = 4095\n"));
     CHECK(config_load_fails("log_level = loud\n"));
     CHECK(config_load_fails("reverse_allow_insecure_http = maybe\n"));

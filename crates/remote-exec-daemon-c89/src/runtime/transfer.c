@@ -1,0 +1,3765 @@
+#include "rex/rex_transfer.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "rex/rex_envelope.h"
+#include "rex/rex_fs.h"
+#include "rex/rex_wire.h"
+
+#if defined(__WATCOMC__)
+#include "rex/rex_encoding.h"
+#endif
+
+#define RT_CHUNK_BYTES (64U * 1024U)
+#define RT_MAX_ROOTS 64U
+#define RT_MAX_DEPTH 64U
+#define RT_MAX_WARNINGS 32U
+#define RT_MAX_EXCLUDES 64U
+#define RT_PLAN_BYTES (64U * 1024U)
+#define RT_WINDOW_MARGIN 64U
+
+enum {
+    RT_PHASE_FREE = 0,
+    RT_PHASE_WAIT_ACCEPT,
+    RT_PHASE_STREAM,
+    RT_PHASE_FAILED,
+    RT_PHASE_DONE
+};
+
+enum {
+    RT_SIDE_EXPORT = 0,
+    RT_SIDE_IMPORT
+};
+
+enum {
+    RT_AFTER_NONE = 0,
+    RT_AFTER_DIR_END,
+    RT_AFTER_DIR_PUSH,
+    RT_AFTER_FILE_OPEN,
+    RT_AFTER_FILE_END,
+    RT_AFTER_SYMLINK_END
+};
+
+typedef struct {
+    char *local_path;
+    char *name_utf8;
+    char *name_local;
+    char *source_path_utf8;
+    int kind;
+    int started;
+} rt_root;
+
+typedef struct {
+    rex_fs_dir *dir;
+    rex_size path_len;
+    rex_size rel_len;
+    unsigned root_index;
+    rex_u64 canonical_hash;
+} rt_dir_frame;
+
+typedef struct {
+    const char *code;
+    char *message;
+} rt_warning;
+
+typedef struct {
+    char *path;
+    rex_u32 mode;
+} rt_dir_mode;
+
+struct rex_transfer {
+    rex_transfer_io io;
+    rex_u32 stream_id;
+    int side;
+    int phase;
+    int symlink_mode;
+    int after_send;
+    int finish_pending;
+    rex_transfer_limits limits;
+    rex_arena arena;
+    rex_u64 deadline_ms;
+
+    char *source_endpoint_id;
+    rt_root roots[RT_MAX_ROOTS];
+    unsigned root_count;
+    char *root_plan[RT_MAX_ROOTS];
+    unsigned root_plan_count;
+
+    char *path_buf;
+    char *rel_buf;
+    rex_size path_cap;
+    char *tmp_path;
+    char *current_rel;
+
+    unsigned next_root;
+    int root_node_pending;
+    unsigned pending_root;
+    unsigned depth;
+    rt_dir_frame frames[RT_MAX_DEPTH];
+    rex_fs_file *file;
+    char *chunk;
+    rex_u64 file_size;
+    rex_u64 file_sent;
+    rex_u32 file_mode;
+    int file_has_mode;
+
+    char *destination_local;
+    int destination_existed;
+    int destination_changed;
+    int overwrite;
+    int dest_mode;
+    int create_parent;
+    unsigned current_root;
+    int current_root_set;
+    rex_fs_file *import_file;
+    rex_u64 current_size;
+    rex_u64 current_written;
+    int current_kind;
+    int current_has_mode;
+    rex_u32 current_mode;
+    rt_dir_mode *dir_modes;
+    unsigned dir_mode_count;
+    unsigned dir_mode_capacity;
+    char *committed[RT_MAX_ROOTS];
+    unsigned committed_count;
+
+    rex_u64 entries;
+    rex_u64 files;
+    rex_u64 dirs;
+    rex_u64 bytes;
+
+    rt_warning warnings[RT_MAX_WARNINGS];
+    unsigned warning_count;
+    unsigned warning_omitted;
+
+    int pending_active;
+    rex_message_kind pending_kind;
+    const void *pending_data;
+    rex_size pending_len;
+    rex_buf pending_body;
+
+    char *excludes[RT_MAX_EXCLUDES];
+    unsigned exclude_count;
+
+#if defined(__WATCOMC__)
+    rex_encoding *encoding;
+#endif
+};
+
+static rex_str rt_str(const char *value)
+{
+    rex_str text;
+
+    text.data = (char *)value;
+    text.len = strlen(value);
+    return text;
+}
+
+static char *rt_alloc(rex_transfer *transfer, rex_size size)
+{
+    rex_error error;
+
+    rex_error_clear(&error);
+    return (char *)rex_arena_alloc(&transfer->arena, size, 1U, &error);
+}
+
+static char *rt_strdup(rex_transfer *transfer, const char *value)
+{
+    rex_size length = strlen(value);
+    char *copy = rt_alloc(transfer, length + 1U);
+
+    if (copy == NULL)
+        return NULL;
+    memcpy(copy, value, length + 1U);
+    return copy;
+}
+
+static void rt_set_deadline(rex_transfer *transfer, rex_u64 now)
+{
+    if (transfer->limits.request_timeout_ms != 0U)
+        transfer->deadline_ms = now + transfer->limits.request_timeout_ms;
+}
+
+static int rt_path_absolute(const char *path)
+{
+#if defined(__WATCOMC__)
+    if (path[0] == '\\')
+        return 1;
+    return path[0] != '\0' && path[1] == ':'
+        && (path[2] == '\\' || path[2] == '/');
+#else
+    return path[0] == '/';
+#endif
+}
+
+static char rt_separator(void)
+{
+#if defined(__WATCOMC__)
+    return '\\';
+#else
+    return '/';
+#endif
+}
+
+static int rt_is_separator(char value)
+{
+    return value == '/'
+#if defined(__WATCOMC__)
+        || value == '\\'
+#endif
+        ;
+}
+
+static const char *rt_leaf(const char *path, rex_size *length)
+{
+    const char *leaf;
+    rex_size len;
+
+    len = strlen(path);
+    while (len > 1U && rt_is_separator(path[len - 1U]))
+        --len;
+    leaf = path;
+    if (len != 0U)
+        leaf = path + len;
+    while (leaf > path && !rt_is_separator(leaf[-1]))
+        --leaf;
+    *length = (rex_size)((path + len) - leaf);
+    return leaf;
+}
+
+static rex_result rt_local_to_utf8(
+    rex_transfer *transfer,
+    const char *local,
+    char **out,
+    rex_error *err
+)
+{
+    REX_UNUSED(transfer);
+    *out = NULL;
+#if defined(__WATCOMC__)
+    {
+        rex_buf carry;
+        rex_buf text;
+        rex_bool fallback = REX_FALSE;
+        rex_result result;
+
+        rex_buf_init(&carry);
+        rex_buf_init(&text);
+        result = rex_encoding_output(
+            transfer->encoding,
+            local,
+            strlen(local),
+            &carry,
+            &text,
+            REX_TRUE,
+            &fallback,
+            err
+        );
+        if (result == REX_OK && (fallback
+                || !rex_wire_utf8_valid(text.data, text.len))) {
+            rex_error_set(err, REX_ERR_INVALID, "transfer path is not valid UTF-8");
+            result = REX_ERR_INVALID;
+        }
+        if (result == REX_OK) {
+            *out = (char *)malloc(text.len + 1U);
+            if (*out == NULL) {
+                rex_error_set(err, REX_ERR_NOMEM, "transfer path allocation failed");
+                result = REX_ERR_NOMEM;
+            } else {
+                memcpy(*out, text.data, text.len);
+                (*out)[text.len] = '\0';
+            }
+        }
+        rex_buf_free(&carry);
+        rex_buf_free(&text);
+        return result;
+    }
+#else
+    if (!rex_wire_utf8_valid((const rex_u8 *)local, strlen(local))) {
+        rex_error_set(err, REX_ERR_INVALID, "transfer path is not valid UTF-8");
+        return REX_ERR_INVALID;
+    }
+    *out = (char *)malloc(strlen(local) + 1U);
+    if (*out == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "transfer path allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    strcpy(*out, local);
+    return REX_OK;
+#endif
+}
+
+static rex_result rt_utf8_to_local(
+    rex_transfer *transfer,
+    const char *text,
+    char **out,
+    rex_error *err
+)
+{
+    REX_UNUSED(transfer);
+    *out = NULL;
+    if (!rex_wire_utf8_valid((const rex_u8 *)text, strlen(text))) {
+        rex_error_set(err, REX_ERR_INVALID, "transfer path is not valid UTF-8");
+        return REX_ERR_INVALID;
+    }
+#if defined(__WATCOMC__)
+    return rex_encoding_input(text, out, err);
+#else
+    *out = (char *)malloc(strlen(text) + 1U);
+    if (*out == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "transfer path allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    strcpy(*out, text);
+    return REX_OK;
+#endif
+}
+
+static int rt_path_overlap(const char *left, const char *right)
+{
+    rex_size left_len = strlen(left);
+    rex_size right_len = strlen(right);
+    rex_size common;
+    rex_size index;
+
+    while (left_len > 1U && rt_is_separator(left[left_len - 1U]))
+        --left_len;
+    while (right_len > 1U && rt_is_separator(right[right_len - 1U]))
+        --right_len;
+    if (left_len > right_len) {
+        const char *tmp = left;
+        rex_size tmp_len = left_len;
+
+        left = right;
+        left_len = right_len;
+        right = tmp;
+        right_len = tmp_len;
+    }
+    common = left_len;
+    for (index = 0U; index < common; ++index) {
+        char a = left[index];
+        char b = right[index];
+
+        if (a == '/')
+            a = rt_separator();
+        if (b == '/')
+            b = rt_separator();
+#if defined(__WATCOMC__)
+        if (a >= 'A' && a <= 'Z')
+            a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z')
+            b = (char)(b - 'A' + 'a');
+#endif
+        if (a != b)
+            return 0;
+    }
+    if (left_len == right_len)
+        return 1;
+    return rt_is_separator(right[left_len]);
+}
+
+static int rt_component_valid(const char *name, int is_root_name)
+{
+    rex_size length = strlen(name);
+    rex_size index;
+
+    if (length == 0U || length > 255U)
+        return 0;
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return 0;
+    if (strchr(name, '/') != NULL)
+        return 0;
+#if defined(__WATCOMC__)
+    if (strchr(name, '\\') != NULL)
+        return 0;
+    for (index = 0U; index < length; ++index) {
+        char value = name[index];
+        if (value < 32 || strchr("\\<>:\"|?*", value) != NULL)
+            return 0;
+    }
+    if (name[length - 1U] == '.' || name[length - 1U] == ' ')
+        return 0;
+#else
+    REX_UNUSED(index);
+#endif
+    REX_UNUSED(is_root_name);
+    return 1;
+}
+
+static int rt_reserved_name(const char *name)
+{
+#if defined(__WATCOMC__)
+    char stem[5];
+    rex_size index = 0U;
+
+    while (name[index] != '\0' && name[index] != '.' && index < 4U) {
+        char value = name[index];
+        if (value >= 'a' && value <= 'z')
+            value = (char)(value - 'a' + 'A');
+        stem[index] = value;
+        ++index;
+    }
+    stem[index] = '\0';
+    if (strcmp(stem, "CON") == 0 || strcmp(stem, "PRN") == 0
+        || strcmp(stem, "AUX") == 0 || strcmp(stem, "NUL") == 0)
+        return 1;
+    if ((strncmp(stem, "COM", 3U) == 0 || strncmp(stem, "LPT", 3U) == 0)
+        && stem[3] >= '1' && stem[3] <= '9' && stem[4] == '\0')
+        return 1;
+#else
+    REX_UNUSED(name);
+#endif
+    return 0;
+}
+
+static void rt_warn(
+    rex_transfer *transfer,
+    const char *code,
+    const char *message
+)
+{
+    if (transfer->warning_count < RT_MAX_WARNINGS) {
+        char *copy = rt_strdup(transfer, message);
+
+        if (copy != NULL) {
+            transfer->warnings[transfer->warning_count].code = code;
+            transfer->warnings[transfer->warning_count].message = copy;
+            ++transfer->warning_count;
+            return;
+        }
+    }
+    ++transfer->warning_omitted;
+}
+
+static void rt_close_file(rex_transfer *transfer)
+{
+    if (transfer->file != NULL) {
+        rex_fs_close_file(transfer->file);
+        transfer->file = NULL;
+    }
+    if (transfer->import_file != NULL) {
+        rex_fs_close_file(transfer->import_file);
+        transfer->import_file = NULL;
+    }
+}
+
+static void rt_close_dirs(rex_transfer *transfer)
+{
+    while (transfer->depth > 0U) {
+        --transfer->depth;
+        if (transfer->frames[transfer->depth].dir != NULL)
+            rex_fs_close_dir(transfer->frames[transfer->depth].dir);
+        transfer->frames[transfer->depth].dir = NULL;
+    }
+}
+
+static void rt_queue_raw(rex_transfer *transfer, const void *data, rex_size len)
+{
+    transfer->pending_active = 1;
+    transfer->pending_kind = REX_MSG_RAW_DATA;
+    transfer->pending_data = data;
+    transfer->pending_len = len;
+}
+
+static void rt_build_committed(rex_transfer *transfer, rex_wire_TransferComplete *complete)
+{
+    rex_size count = transfer->committed_count;
+    rex_str *items;
+    unsigned index;
+
+    if (count == 0U) {
+        complete->committed_roots.items = NULL;
+        complete->committed_roots.count = 0U;
+        return;
+    }
+    items = (rex_str *)rt_alloc(transfer, count * sizeof(rex_str));
+    if (items == NULL) {
+        complete->committed_roots.items = NULL;
+        complete->committed_roots.count = 0U;
+        return;
+    }
+    for (index = 0U; index < count; ++index)
+        items[index] = rt_str(transfer->committed[index]);
+    complete->committed_roots.items = items;
+    complete->committed_roots.count = count;
+}
+
+static void rt_build_warnings(rex_transfer *transfer, rex_wire_TransferComplete *complete)
+{
+    unsigned total = transfer->warning_count
+        + ((transfer->warning_omitted != 0U) ? 1U : 0U);
+    rex_wire_TransferWarning *items;
+    unsigned index;
+
+    if (total == 0U) {
+        complete->warnings.items = NULL;
+        complete->warnings.count = 0U;
+        return;
+    }
+    items = (rex_wire_TransferWarning *)rt_alloc(
+        transfer,
+        total * sizeof(rex_wire_TransferWarning)
+    );
+    if (items == NULL) {
+        complete->warnings.items = NULL;
+        complete->warnings.count = 0U;
+        return;
+    }
+    memset(items, 0, total * sizeof(rex_wire_TransferWarning));
+    for (index = 0U; index < transfer->warning_count; ++index) {
+        items[index].code = rt_str(transfer->warnings[index].code);
+        items[index].message = rt_str(transfer->warnings[index].message);
+    }
+    if (transfer->warning_omitted != 0U) {
+        char *text = rt_alloc(transfer, 96U);
+
+        if (text != NULL) {
+            snprintf(
+                text,
+                96U,
+                "Omitted %u additional transfer warnings.",
+                transfer->warning_omitted
+            );
+            items[total - 1U].code = rt_str("transfer_warnings_omitted");
+            items[total - 1U].message = rt_str(text);
+        } else {
+            complete->warnings.count = transfer->warning_count;
+            return;
+        }
+    }
+    complete->warnings.items = items;
+    complete->warnings.count = total;
+}
+
+static void rt_import_partial(rex_transfer *transfer, rex_wire_TransferComplete *partial)
+{
+    memset(partial, 0, sizeof(*partial));
+    partial->entries = transfer->entries;
+    partial->files = transfer->files;
+    partial->directories = transfer->dirs;
+    partial->bytes = transfer->bytes;
+    partial->destination_state = transfer->destination_changed
+        ? REX_WIRE_DESTINATION_STATE_PARTIAL
+        : REX_WIRE_DESTINATION_STATE_UNCHANGED;
+    rt_build_committed(transfer, partial);
+    rt_build_warnings(transfer, partial);
+}
+
+static void rt_fail(
+    rex_transfer *transfer,
+    const char *kind,
+    const char *code,
+    const char *message,
+    int with_partial
+)
+{
+    rex_wire_Error error;
+    rex_result result;
+
+    if (transfer->phase == RT_PHASE_DONE || transfer->phase == RT_PHASE_FAILED)
+        return;
+    rt_close_file(transfer);
+    transfer->pending_active = 0;
+    transfer->pending_data = NULL;
+    transfer->pending_len = 0U;
+    transfer->after_send = RT_AFTER_NONE;
+    memset(&error, 0, sizeof(error));
+    error.kind = rt_str(kind);
+    error.code = rt_str(code);
+    error.message = rt_str(message);
+    error.retryable = REX_FALSE;
+    if (with_partial && transfer->side == RT_SIDE_IMPORT) {
+        rex_wire_TransferComplete partial;
+
+        rt_import_partial(transfer, &partial);
+        error.has_transfer = REX_TRUE;
+        error.transfer.outcome.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT;
+        error.transfer.outcome.value.as_snapshot = partial;
+        error.transfer.has_cleanup_error = REX_FALSE;
+    }
+    rex_buf_clear(&transfer->pending_body);
+    result = rex_wire_Error_write(&transfer->pending_body, &error, 0U, NULL);
+    if (result != REX_OK) {
+        transfer->phase = RT_PHASE_DONE;
+        return;
+    }
+    transfer->pending_active = 1;
+    transfer->pending_kind = REX_MSG_ERROR;
+    transfer->pending_data = NULL;
+    transfer->pending_len = transfer->pending_body.len;
+    transfer->phase = RT_PHASE_FAILED;
+    transfer->finish_pending = 0;
+}
+
+static rex_result rt_flush_pending(rex_transfer *transfer, rex_error *err)
+{
+    const void *data;
+    rex_result result;
+
+    if (!transfer->pending_active)
+        return REX_OK;
+    data = (transfer->pending_data != NULL)
+        ? transfer->pending_data
+        : transfer->pending_body.data;
+    result = transfer->io.send(
+        transfer->io.ctx,
+        transfer->stream_id,
+        transfer->pending_kind,
+        data,
+        transfer->pending_len,
+        err
+    );
+    if (result == REX_ERR_AGAIN)
+        return REX_OK;
+    if (result != REX_OK)
+        return result;
+    transfer->pending_active = 0;
+    transfer->pending_data = NULL;
+    transfer->pending_len = 0U;
+    if (transfer->finish_pending) {
+        transfer->finish_pending = 0;
+        transfer->phase = RT_PHASE_DONE;
+    } else if (transfer->phase == RT_PHASE_FAILED) {
+        transfer->phase = RT_PHASE_DONE;
+    }
+    return REX_OK;
+}
+
+static rex_result rt_queue_error_message(
+    rex_transfer *transfer,
+    const char *kind,
+    const char *code,
+    const char *message,
+    int with_partial
+)
+{
+    rt_fail(transfer, kind, code, message, with_partial);
+    return REX_OK;
+}
+
+static void rt_queue_complete(
+    rex_transfer *transfer,
+    rex_u64 entries,
+    rex_u64 files,
+    rex_u64 directories,
+    rex_u64 bytes,
+    rex_u32 state
+)
+{
+    rex_wire_TransferComplete complete;
+
+    memset(&complete, 0, sizeof(complete));
+    complete.entries = entries;
+    complete.files = files;
+    complete.directories = directories;
+    complete.bytes = bytes;
+    complete.destination_state = state;
+    rt_build_committed(transfer, &complete);
+    rt_build_warnings(transfer, &complete);
+    rex_buf_clear(&transfer->pending_body);
+    if (rex_wire_TransferComplete_write(
+            &transfer->pending_body,
+            &complete,
+            0U,
+            NULL
+        ) != REX_OK) {
+        rt_fail(
+            transfer,
+            "internal",
+            "internal_error",
+            "cannot encode transfer completion",
+            transfer->side == RT_SIDE_IMPORT
+        );
+        return;
+    }
+    transfer->pending_active = 1;
+    transfer->pending_kind = REX_MSG_TRANSFER_COMPLETE;
+    transfer->pending_data = NULL;
+    transfer->pending_len = transfer->pending_body.len;
+    transfer->finish_pending = 1;
+}
+
+static int rt_exclude_match_one(const char *pattern, const char *path)
+{
+    const char *p = pattern;
+    const char *s = path;
+
+    while (*p != '\0') {
+        if (*p == '*') {
+            int double_star = (p[1] == '*');
+
+            if (double_star)
+                ++p;
+            while (*p == '*')
+                ++p;
+            if (*p == '\0')
+                return 1;
+            while (*s != '\0') {
+                if (rt_exclude_match_one(p, s))
+                    return 1;
+                if (!double_star && *s == '/')
+                    break;
+                ++s;
+            }
+            return 0;
+        }
+        if (*p == '?') {
+            if (*s == '\0' || *s == '/')
+                return 0;
+            ++p;
+            ++s;
+            continue;
+        }
+        if (*p == '[') {
+            const char *close = strchr(p + 1, ']');
+            int negate = 0;
+            int matched = 0;
+            const char *cursor;
+
+            if (close == NULL)
+                return 0;
+            cursor = p + 1;
+            if (*cursor == '!' || *cursor == '^') {
+                negate = 1;
+                ++cursor;
+            }
+            if (*s == '\0' || *s == '/')
+                return 0;
+            while (cursor < close) {
+                if (cursor + 2 < close && cursor[1] == '-') {
+                    if (*s >= cursor[0] && *s <= cursor[2])
+                        matched = 1;
+                    cursor += 3;
+                } else {
+                    if (*s == *cursor)
+                        matched = 1;
+                    ++cursor;
+                }
+            }
+            if (matched == negate)
+                return 0;
+            p = close + 1;
+            ++s;
+            continue;
+        }
+        if (*p == '\\' && p[1] != '\0')
+            ++p;
+        if (*p != *s)
+            return 0;
+        ++p;
+        ++s;
+    }
+    return *s == '\0';
+}
+
+static int rt_exclude_pattern_valid(const char *pattern)
+{
+    const char *cursor = pattern;
+
+    while (*cursor != '\0') {
+        if (*cursor == '{' || *cursor == '}')
+            return 0;
+        if (*cursor == '[') {
+            const char *close = strchr(cursor + 1, ']');
+
+            if (close == NULL || (cursor[1] == '[' && cursor[2] == ':'))
+                return 0;
+            cursor = close + 1;
+            continue;
+        }
+        if (*cursor == '\\') {
+            if (cursor[1] == '\0')
+                return 0;
+            cursor += 2;
+            continue;
+        }
+        ++cursor;
+    }
+    return 1;
+}
+
+static int rt_excluded(
+    rex_transfer *transfer,
+    const char *rel,
+    int directory
+)
+{
+    unsigned index;
+
+    if (rel[0] == '\0')
+        return 0;
+    for (index = 0U; index < transfer->exclude_count; ++index) {
+        if (rt_exclude_match_one(transfer->excludes[index], rel))
+            return 1;
+        if (directory) {
+            rex_size length = strlen(rel);
+            char *with_slash = (char *)malloc(length + 2U);
+
+            if (with_slash != NULL) {
+                memcpy(with_slash, rel, length);
+                with_slash[length] = '/';
+                with_slash[length + 1U] = '\0';
+                if (rt_exclude_match_one(transfer->excludes[index], with_slash)) {
+                    free(with_slash);
+                    return 1;
+                }
+                free(with_slash);
+            }
+        }
+    }
+    return 0;
+}
+
+static rex_result rt_read_meta(
+    rex_transfer *transfer,
+    const char *path,
+    int follow,
+    rex_fs_meta *meta
+)
+{
+    rex_fs_error error;
+
+    REX_UNUSED(transfer);
+
+    rex_fs_error_clear(&error);
+    if (follow)
+        return rex_fs_stat(path, meta, &error);
+    return rex_fs_lstat(path, meta, &error);
+}
+
+static rex_result rt_source_failure(
+    rex_transfer *transfer,
+    const char *code,
+    const char *message
+)
+{
+    return rt_queue_error_message(transfer, "invalid_input", code, message, 0);
+}
+
+static rex_result rt_destination_failure(
+    rex_transfer *transfer,
+    const char *kind,
+    const char *code,
+    const char *message
+)
+{
+    return rt_queue_error_message(transfer, kind, code, message, 1);
+}
+
+static rex_result rt_export_process_accept(
+    rex_transfer *transfer,
+    rex_message_kind kind,
+    rex_view body,
+    rex_error *err
+)
+{
+    rex_wire_TransferAccept accept;
+    rex_arena arena;
+    rex_result result;
+    unsigned index;
+
+    if (kind == REX_MSG_ERROR) {
+        transfer->phase = RT_PHASE_DONE;
+        return REX_OK;
+    }
+    if (kind != REX_MSG_TRANSFER_ACCEPT) {
+        return rt_source_failure(
+            transfer,
+            "bad_request",
+            "expected transfer accept"
+        );
+    }
+    rex_arena_init(&arena);
+    memset(&accept, 0, sizeof(accept));
+    result = rex_wire_TransferAccept_decode(body, &accept, &arena, 0U, err);
+    if (result != REX_OK) {
+        rex_arena_reset(&arena);
+        return rt_source_failure(
+            transfer,
+            "bad_request",
+            "invalid transfer accept"
+        );
+    }
+    if (accept.compression != REX_WIRE_TRANSFER_COMPRESSION_NONE) {
+        rex_arena_reset(&arena);
+        return rt_source_failure(
+            transfer,
+            "transfer_compression_unsupported",
+            "this daemon does not support transfer compression"
+        );
+    }
+    if (accept.root_plan.count != transfer->root_count) {
+        rex_arena_reset(&arena);
+        return rt_source_failure(
+            transfer,
+            "bad_request",
+            "transfer root plan does not match source roots"
+        );
+    }
+    transfer->root_plan_count = (unsigned)accept.root_plan.count;
+    for (index = 0U; index < transfer->root_plan_count; ++index) {
+        rex_str *plans = (rex_str *)accept.root_plan.items;
+        char *copy;
+        rex_size length;
+        rex_size pos;
+
+        if (plans[index].len == 0U || plans[index].len > transfer->limits.max_path_bytes
+            || !rex_wire_utf8_valid(
+                (const rex_u8 *)plans[index].data,
+                plans[index].len
+            )) {
+            rex_arena_reset(&arena);
+            return rt_source_failure(
+                transfer,
+                "bad_request",
+                "invalid transfer root plan name"
+            );
+        }
+        length = plans[index].len;
+        if ((length == 1U && plans[index].data[0] == '.')
+            || (length == 2U && plans[index].data[0] == '.'
+                && plans[index].data[1] == '.')) {
+            rex_arena_reset(&arena);
+            return rt_source_failure(
+                transfer,
+                "bad_request",
+                "invalid transfer root plan name"
+            );
+        }
+        for (pos = 0U; pos < length; ++pos) {
+            if (plans[index].data[pos] == '/'
+#if defined(__WATCOMC__)
+                || plans[index].data[pos] == '\\'
+#endif
+                ) {
+                rex_arena_reset(&arena);
+                return rt_source_failure(
+                    transfer,
+                    "bad_request",
+                    "invalid transfer root plan name"
+                );
+            }
+        }
+        copy = rt_alloc(transfer, length + 1U);
+        if (copy == NULL) {
+            rex_arena_reset(&arena);
+            return REX_ERR_NOMEM;
+        }
+        memcpy(copy, plans[index].data, length);
+        copy[length] = '\0';
+        transfer->root_plan[index] = copy;
+    }
+    rex_arena_reset(&arena);
+    transfer->phase = RT_PHASE_STREAM;
+    transfer->next_root = 0U;
+    transfer->root_node_pending = 0;
+    return REX_OK;
+}
+
+static rex_result rt_export_send_entry(
+    rex_transfer *transfer,
+    unsigned root_index,
+    const char *rel,
+    int kind,
+    rex_u64 size,
+    int has_mode,
+    rex_u32 mode,
+    const char *symlink_target
+)
+{
+    rex_wire_EntryStart entry;
+
+    memset(&entry, 0, sizeof(entry));
+    entry.root_index = root_index;
+    entry.rel_path = rt_str(rel);
+    entry.kind = (rex_u32)kind;
+    entry.size = size;
+    entry.has_mode = has_mode ? REX_TRUE : REX_FALSE;
+    entry.mode = mode;
+    entry.has_symlink_target = (symlink_target != NULL) ? REX_TRUE : REX_FALSE;
+    if (symlink_target != NULL)
+        entry.symlink_target = rt_str(symlink_target);
+    rex_buf_clear(&transfer->pending_body);
+    if (rex_wire_EntryStart_write(&transfer->pending_body, &entry, 0U, NULL) != REX_OK)
+        return REX_ERR_INTERNAL;
+    transfer->pending_active = 1;
+    transfer->pending_kind = REX_MSG_ENTRY_START;
+    transfer->pending_data = NULL;
+    transfer->pending_len = transfer->pending_body.len;
+    ++transfer->entries;
+    return REX_OK;
+}
+
+static rex_result rt_export_push_dir(
+    rex_transfer *transfer,
+    unsigned root_index,
+    const char *path,
+    const char *rel
+)
+{
+    rex_fs_dir *dir = NULL;
+    rex_fs_error fs_error;
+    char canonical[4096];
+    rex_u64 hash = REX_U64_C(1469598103934665603);
+    const char *cursor;
+    unsigned index;
+
+    if (transfer->depth >= RT_MAX_DEPTH)
+        return rt_source_failure(
+            transfer,
+            "transfer_source_unsupported",
+            "transfer source directory depth exceeded"
+        );
+    rex_fs_error_clear(&fs_error);
+    if (rex_fs_opendir(path, &dir, &fs_error) != REX_OK) {
+        return rt_source_failure(
+            transfer,
+            "internal_error",
+            "cannot open transfer source directory"
+        );
+    }
+    rex_fs_error_clear(&fs_error);
+    if (rex_fs_realpath(path, canonical, sizeof(canonical), &fs_error) == REX_OK) {
+        for (cursor = canonical; *cursor != '\0'; ++cursor) {
+            hash ^= (rex_u8)*cursor;
+            hash *= REX_U64_C(1099511628211);
+        }
+        for (index = 0U; index < transfer->depth; ++index) {
+            if (transfer->frames[index].canonical_hash == hash) {
+                rex_fs_close_dir(dir);
+                return rt_source_failure(
+                    transfer,
+                    "transfer_source_unsupported",
+                    "transfer source contains a symlink cycle"
+                );
+            }
+        }
+    }
+    transfer->frames[transfer->depth].dir = dir;
+    transfer->frames[transfer->depth].path_len = strlen(path);
+    transfer->frames[transfer->depth].rel_len = strlen(rel);
+    transfer->frames[transfer->depth].root_index = root_index;
+    transfer->frames[transfer->depth].canonical_hash = hash;
+    ++transfer->depth;
+    return REX_OK;
+}
+
+static rex_result rt_export_node(
+    rex_transfer *transfer,
+    unsigned root_index,
+    const char *path,
+    const char *rel,
+    const rex_fs_meta *initial_meta,
+    int is_root
+)
+{
+    rex_fs_meta meta = *initial_meta;
+    rex_fs_error fs_error;
+    rex_result result;
+
+    REX_UNUSED(path);
+
+    if (rel[0] != '\0' && rt_excluded(transfer, rel, meta.kind == REX_FS_KIND_DIRECTORY))
+        return REX_OK;
+    if (meta.kind == REX_FS_KIND_SYMLINK) {
+        /* Symlinks are handled by the caller with the configured policy. */
+        return REX_OK;
+    }
+    if (meta.kind == REX_FS_KIND_DIRECTORY) {
+        result = rt_export_send_entry(
+            transfer,
+            root_index,
+            rel,
+            REX_WIRE_ENTRY_KIND_DIRECTORY,
+            0U,
+            meta.mode != 0U,
+            meta.mode,
+            NULL
+        );
+        if (result != REX_OK)
+            return result;
+        transfer->pending_root = root_index;
+        transfer->after_send = RT_AFTER_DIR_END;
+        return REX_OK;
+    }
+    if (meta.kind == REX_FS_KIND_FILE) {
+        result = rt_export_send_entry(
+            transfer,
+            root_index,
+            rel,
+            REX_WIRE_ENTRY_KIND_FILE,
+            meta.size,
+            meta.mode != 0U,
+            meta.mode,
+            NULL
+        );
+        if (result != REX_OK)
+            return result;
+        transfer->file_size = meta.size;
+        transfer->file_sent = 0U;
+        transfer->file_mode = meta.mode;
+        transfer->file_has_mode = meta.mode != 0U;
+        transfer->after_send = RT_AFTER_FILE_OPEN;
+        return REX_OK;
+    }
+    rex_fs_error_clear(&fs_error);
+    rt_warn(
+        transfer,
+        "transfer_skipped_unsupported_entry",
+        "Skipped unsupported transfer source entry."
+    );
+    REX_UNUSED(is_root);
+    return REX_OK;
+}
+
+static rex_result rt_export_symlink(
+    rex_transfer *transfer,
+    unsigned root_index,
+    const char *path,
+    const char *rel,
+    const rex_fs_meta *meta,
+    int symlink_mode
+)
+{
+    rex_fs_meta followed;
+    rex_result result;
+
+    if (symlink_mode == REX_WIRE_TRANSFER_SYMLINK_MODE_SKIP) {
+        rt_warn(
+            transfer,
+            "transfer_skipped_symlink",
+            "Skipped symlink transfer source entry."
+        );
+        return REX_OK;
+    }
+    if (symlink_mode == REX_WIRE_TRANSFER_SYMLINK_MODE_FOLLOW) {
+        if (rt_read_meta(transfer, path, 1, &followed) != REX_OK
+            || (followed.kind != REX_FS_KIND_FILE
+                && followed.kind != REX_FS_KIND_DIRECTORY)) {
+            rt_warn(
+                transfer,
+                "transfer_skipped_unsupported_entry",
+                "Skipped unsupported transfer source symlink."
+            );
+            return REX_OK;
+        }
+        return rt_export_node(transfer, root_index, path, rel, &followed, 0);
+    }
+    {
+        char target[4096];
+        rex_fs_error fs_error;
+        char *target_utf8 = NULL;
+        rex_error error;
+
+        rex_fs_error_clear(&fs_error);
+        rex_error_clear(&error);
+        if (rex_fs_readlink(path, target, sizeof(target), &fs_error) != REX_OK)
+            return rt_source_failure(
+                transfer,
+                "transfer_source_unsupported",
+                "cannot read transfer source symlink"
+            );
+        if (rt_local_to_utf8(transfer, target, &target_utf8, &error) != REX_OK) {
+            free(target_utf8);
+            return rt_source_failure(
+                transfer,
+                "transfer_source_unsupported",
+                "transfer source symlink target is not valid UTF-8"
+            );
+        }
+        result = rt_export_send_entry(
+            transfer,
+            root_index,
+            rel,
+            REX_WIRE_ENTRY_KIND_SYMLINK,
+            0U,
+            meta->mode != 0U,
+            meta->mode,
+            target_utf8
+        );
+        free(target_utf8);
+        if (result == REX_OK)
+            transfer->after_send = RT_AFTER_SYMLINK_END;
+        return result;
+    }
+}
+
+static rex_result rt_export_after_send(rex_transfer *transfer)
+{
+    int after = transfer->after_send;
+
+    transfer->after_send = RT_AFTER_NONE;
+    if (after == RT_AFTER_DIR_END) {
+        rex_wire_EntryEnd end;
+
+        memset(&end, 0, sizeof(end));
+        rex_buf_clear(&transfer->pending_body);
+        if (rex_wire_EntryEnd_write(&transfer->pending_body, &end, 0U, NULL) != REX_OK)
+            return REX_ERR_INTERNAL;
+        transfer->pending_active = 1;
+        transfer->pending_kind = REX_MSG_ENTRY_END;
+        transfer->pending_data = NULL;
+        transfer->pending_len = transfer->pending_body.len;
+        transfer->after_send = RT_AFTER_DIR_PUSH;
+        return REX_OK;
+    }
+    if (after == RT_AFTER_DIR_PUSH) {
+        return rt_export_push_dir(
+            transfer,
+            transfer->pending_root,
+            transfer->path_buf,
+            transfer->rel_buf
+        );
+    }
+    if (after == RT_AFTER_SYMLINK_END) {
+        rex_wire_EntryEnd end;
+
+        memset(&end, 0, sizeof(end));
+        rex_buf_clear(&transfer->pending_body);
+        if (rex_wire_EntryEnd_write(&transfer->pending_body, &end, 0U, NULL) != REX_OK)
+            return REX_ERR_INTERNAL;
+        transfer->pending_active = 1;
+        transfer->pending_kind = REX_MSG_ENTRY_END;
+        transfer->pending_data = NULL;
+        transfer->pending_len = transfer->pending_body.len;
+        return REX_OK;
+    }
+    if (after == RT_AFTER_FILE_OPEN) {
+        rex_fs_error fs_error;
+        rex_fs_file *file = NULL;
+
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_open_read(transfer->path_buf, &file, &fs_error) != REX_OK) {
+            char message[512];
+
+            snprintf(
+                message,
+                sizeof(message),
+                "cannot open transfer source file (reason=%d native=%d path=%s)",
+                (int)fs_error.reason,
+                fs_error.native,
+                transfer->path_buf
+            );
+            return rt_source_failure(
+                transfer,
+                "transfer_source_missing",
+                message
+            );
+        }
+        transfer->file = file;
+        return REX_OK;
+    }
+    if (after == RT_AFTER_FILE_END) {
+        rex_fs_close_file(transfer->file);
+        transfer->file = NULL;
+        {
+            rex_wire_EntryEnd end;
+
+            memset(&end, 0, sizeof(end));
+            rex_buf_clear(&transfer->pending_body);
+            if (rex_wire_EntryEnd_write(&transfer->pending_body, &end, 0U, NULL) != REX_OK)
+                return REX_ERR_INTERNAL;
+            transfer->pending_active = 1;
+            transfer->pending_kind = REX_MSG_ENTRY_END;
+            transfer->pending_data = NULL;
+            transfer->pending_len = transfer->pending_body.len;
+        }
+        return REX_OK;
+    }
+    return REX_OK;
+}
+
+static rex_result rt_export_read_chunk(rex_transfer *transfer, rex_error *err)
+{
+    rex_size remaining = (rex_size)(transfer->file_size - transfer->file_sent);
+    rex_size wanted;
+    rex_size got = 0U;
+    rex_fs_error fs_error;
+    rex_u32 window;
+    rex_u32 available;
+    unsigned char *buffer;
+
+    if (transfer->bytes > transfer->limits.max_archive_bytes)
+        return rt_source_failure(
+            transfer,
+            "transfer_limit_exceeded",
+            "transfer exceeds max_archive_bytes"
+        );
+    if (remaining == 0U) {
+        unsigned char extra;
+        rex_size extra_got = 0U;
+
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_read(transfer->file, &extra, 1U, &extra_got, &fs_error) == REX_OK
+            && extra_got != 0U) {
+            return rt_source_failure(
+                transfer,
+                "transfer_failed",
+                "transfer source file changed while reading"
+            );
+        }
+        transfer->after_send = RT_AFTER_FILE_END;
+        return rt_export_after_send(transfer);
+    }
+    window = transfer->io.window(transfer->io.ctx, transfer->stream_id);
+    if (window <= RT_WINDOW_MARGIN)
+        return REX_OK;
+    available = window - RT_WINDOW_MARGIN;
+    wanted = RT_CHUNK_BYTES;
+    if (wanted > remaining)
+        wanted = remaining;
+    if (wanted > available)
+        wanted = available;
+    if (wanted == 0U)
+        return REX_OK;
+    buffer = (unsigned char *)transfer->chunk;
+    rex_fs_error_clear(&fs_error);
+    if (rex_fs_read(transfer->file, buffer, wanted, &got, &fs_error) != REX_OK
+        || got == 0U) {
+        return rt_source_failure(
+            transfer,
+            "internal_error",
+            "cannot read transfer source file"
+        );
+    }
+    if (got > transfer->limits.max_archive_bytes - transfer->bytes) {
+        return rt_source_failure(
+            transfer,
+            "transfer_limit_exceeded",
+            "transfer exceeds max_archive_bytes"
+        );
+    }
+    transfer->bytes += got;
+    transfer->file_sent += got;
+    rt_queue_raw(transfer, buffer, got);
+    REX_UNUSED(err);
+    return REX_OK;
+}
+
+static rex_result rt_export_write_root_start(rex_transfer *transfer, unsigned index)
+{
+    rex_wire_RootStart start;
+
+    memset(&start, 0, sizeof(start));
+    start.root_index = index;
+    start.name = rt_str(transfer->root_plan[index]);
+    rex_buf_clear(&transfer->pending_body);
+    if (rex_wire_RootStart_write(&transfer->pending_body, &start, 0U, NULL) != REX_OK)
+        return REX_ERR_INTERNAL;
+    transfer->pending_active = 1;
+    transfer->pending_kind = REX_MSG_ROOT_START;
+    transfer->pending_data = NULL;
+    transfer->pending_len = transfer->pending_body.len;
+    return REX_OK;
+}
+
+static rex_result rt_export_step(rex_transfer *transfer, rex_error *err)
+{
+    rex_fs_meta meta;
+    rex_fs_error fs_error;
+
+    REX_UNUSED(err);
+    if (transfer->file != NULL) {
+        if (transfer->after_send == RT_AFTER_NONE)
+            return rt_export_read_chunk(transfer, err);
+        return REX_OK;
+    }
+    if (transfer->depth > 0U) {
+        rt_dir_frame *frame = &transfer->frames[transfer->depth - 1U];
+        char name[512];
+        int has_entry = 0;
+        char *name_utf8 = NULL;
+        rex_error text_error;
+
+        transfer->path_buf[frame->path_len] = '\0';
+        transfer->rel_buf[frame->rel_len] = '\0';
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_readdir(
+                frame->dir,
+                name,
+                sizeof(name),
+                &meta,
+                &has_entry,
+                &fs_error
+            ) != REX_OK) {
+            return rt_source_failure(
+                transfer,
+                "internal_error",
+                "cannot read transfer source directory"
+            );
+        }
+        if (!has_entry) {
+            rex_fs_close_dir(frame->dir);
+            frame->dir = NULL;
+            --transfer->depth;
+            if (transfer->depth == 0U) {
+                transfer->path_buf[0] = '\0';
+                transfer->rel_buf[0] = '\0';
+            } else {
+                rt_dir_frame *parent = &transfer->frames[transfer->depth - 1U];
+                transfer->path_buf[parent->path_len] = '\0';
+                transfer->rel_buf[parent->rel_len] = '\0';
+            }
+            return REX_OK;
+        }
+        rex_error_clear(&text_error);
+        if (rt_local_to_utf8(transfer, name, &name_utf8, &text_error) != REX_OK) {
+            free(name_utf8);
+            return rt_source_failure(
+                transfer,
+                "transfer_source_unsupported",
+                "transfer source name is not valid UTF-8"
+            );
+        }
+        if (frame->path_len + strlen(name) + 2U > transfer->path_cap
+            || frame->rel_len + strlen(name_utf8) + 2U > transfer->path_cap) {
+            free(name_utf8);
+            return rt_source_failure(
+                transfer,
+                "transfer_limit_exceeded",
+                "transfer source path exceeds max_path_bytes"
+            );
+        }
+        transfer->path_buf[frame->path_len] = '\0';
+        if (frame->path_len != 0U
+            && !rt_is_separator(transfer->path_buf[frame->path_len - 1U]))
+            strcat(transfer->path_buf, "/");
+        strcat(transfer->path_buf, name);
+        transfer->rel_buf[frame->rel_len] = '\0';
+        if (frame->rel_len != 0U)
+            strcat(transfer->rel_buf, "/");
+        strcat(transfer->rel_buf, name_utf8);
+        free(name_utf8);
+        if (rt_excluded(
+                transfer,
+                transfer->rel_buf,
+                meta.kind == REX_FS_KIND_DIRECTORY
+            ))
+            return REX_OK;
+        if (meta.kind == REX_FS_KIND_SYMLINK) {
+            int symlink_mode = 0;
+
+            /* The symlink mode is stored in current_rel temporarily?  It is
+               kept in the transfer's limit-independent field. */
+            symlink_mode = transfer->symlink_mode;
+            return rt_export_symlink(
+                transfer,
+                frame->root_index,
+                transfer->path_buf,
+                transfer->rel_buf,
+                &meta,
+                symlink_mode
+            );
+        }
+        return rt_export_node(
+            transfer,
+            frame->root_index,
+            transfer->path_buf,
+            transfer->rel_buf,
+            &meta,
+            0
+        );
+    }
+    if (transfer->root_node_pending) {
+        unsigned index = transfer->next_root - 1U;
+        rt_root *root;
+
+        if (index >= transfer->root_count)
+            return REX_ERR_INTERNAL;
+        root = &transfer->roots[index];
+        transfer->root_node_pending = 0;
+        transfer->path_buf[0] = '\0';
+        transfer->rel_buf[0] = '\0';
+        if (strlen(root->local_path) + 1U > transfer->path_cap)
+            return rt_source_failure(
+                transfer,
+                "transfer_limit_exceeded",
+                "transfer source path exceeds max_path_bytes"
+            );
+        strcpy(transfer->path_buf, root->local_path);
+        rex_fs_error_clear(&fs_error);
+        if (rt_read_meta(transfer, root->local_path, 0, &meta) != REX_OK)
+            return rt_source_failure(
+                transfer,
+                "transfer_source_missing",
+                "cannot inspect transfer source root"
+            );
+        if (meta.kind == REX_FS_KIND_SYMLINK)
+            return rt_export_symlink(
+                transfer,
+                index,
+                transfer->path_buf,
+                transfer->rel_buf,
+                &meta,
+                transfer->symlink_mode
+            );
+        return rt_export_node(
+            transfer,
+            index,
+            transfer->path_buf,
+            transfer->rel_buf,
+            &meta,
+            1
+        );
+    }
+    if (transfer->next_root < transfer->root_count) {
+        unsigned index = transfer->next_root;
+        rex_result result;
+
+        ++transfer->next_root;
+        result = rt_export_write_root_start(transfer, index);
+        if (result != REX_OK)
+            return result;
+        transfer->current_root = index;
+        transfer->root_node_pending = 1;
+        return REX_OK;
+    }
+    if (!transfer->finish_pending && transfer->phase == RT_PHASE_STREAM) {
+        rex_u64 files = 0U;
+        rex_u64 dirs = 0U;
+
+        REX_UNUSED(files);
+        REX_UNUSED(dirs);
+        rt_queue_complete(
+            transfer,
+            transfer->entries,
+            0U,
+            0U,
+            transfer->bytes,
+            REX_WIRE_DESTINATION_STATE_MERGED
+        );
+    }
+    return REX_OK;
+}
+
+/* Import-side helpers. */
+static rex_result rt_ensure_dir(rex_transfer *transfer, const char *path)
+{
+    rex_fs_meta meta;
+    rex_fs_error fs_error;
+    char *parent;
+    char *slash;
+    rex_result result;
+
+    rex_fs_error_clear(&fs_error);
+    result = rex_fs_lstat(path, &meta, &fs_error);
+    if (result == REX_OK) {
+        if (meta.kind == REX_FS_KIND_DIRECTORY)
+            return REX_OK;
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "transfer destination parent is not a directory"
+        );
+    }
+    if (fs_error.reason != REX_FS_REASON_NOT_FOUND)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "cannot inspect transfer destination parent"
+        );
+    parent = (char *)malloc(transfer->path_cap);
+    if (parent == NULL)
+        return REX_ERR_NOMEM;
+    strcpy(parent, path);
+    slash = strrchr(parent, rt_separator());
+#if defined(__WATCOMC__)
+    {
+        char *other = strrchr(parent, '/');
+        if (other != NULL && (slash == NULL || other > slash))
+            slash = other;
+    }
+#endif
+    if (slash == NULL || slash == parent) {
+        free(parent);
+        return rt_destination_failure(
+            transfer,
+            "not_found",
+            "transfer_parent_missing",
+            "transfer destination parent is missing"
+        );
+    }
+    *slash = '\0';
+    result = rt_ensure_dir(transfer, parent);
+    free(parent);
+    if (result != REX_OK)
+        return result;
+    rex_fs_error_clear(&fs_error);
+    if (rex_fs_mkdir(path, 0777U, &fs_error) != REX_OK
+        && fs_error.reason != REX_FS_REASON_EXISTS)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "cannot create transfer destination directory"
+        );
+    return REX_OK;
+}
+
+static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
+{
+    rex_fs_meta meta;
+    rex_fs_error fs_error;
+
+    rex_fs_error_clear(&fs_error);
+    if (rex_fs_lstat(path, &meta, &fs_error) != REX_OK) {
+        if (fs_error.reason == REX_FS_REASON_NOT_FOUND)
+            return REX_OK;
+        return REX_ERR_IO;
+    }
+    if (meta.kind == REX_FS_KIND_DIRECTORY) {
+        rex_fs_dir *dir = NULL;
+        char name[512];
+        int has_entry = 0;
+
+        if (rex_fs_opendir(path, &dir, &fs_error) != REX_OK)
+            return REX_ERR_IO;
+        for (;;) {
+            char *child;
+            rex_fs_meta child_meta;
+            rex_result result;
+
+            rex_fs_error_clear(&fs_error);
+            if (rex_fs_readdir(
+                    dir,
+                    name,
+                    sizeof(name),
+                    &child_meta,
+                    &has_entry,
+                    &fs_error
+                ) != REX_OK) {
+                rex_fs_close_dir(dir);
+                return REX_ERR_IO;
+            }
+            if (!has_entry)
+                break;
+            child = (char *)malloc(transfer->path_cap);
+            if (child == NULL) {
+                rex_fs_close_dir(dir);
+                return REX_ERR_NOMEM;
+            }
+            snprintf(child, transfer->path_cap, "%s%c%s", path, rt_separator(), name);
+            result = rt_remove_tree(transfer, child);
+            free(child);
+            if (result != REX_OK) {
+                rex_fs_close_dir(dir);
+                return result;
+            }
+        }
+        rex_fs_close_dir(dir);
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_rmdir(path, &fs_error) != REX_OK)
+            return REX_ERR_IO;
+        return REX_OK;
+    }
+    rex_fs_error_clear(&fs_error);
+    if (rex_fs_unlink(path, &fs_error) != REX_OK)
+        return REX_ERR_IO;
+    return REX_OK;
+}
+
+static rex_result rt_import_ensure_parent(rex_transfer *transfer, const char *path)
+{
+    char *parent;
+    char *slash;
+    rex_fs_meta meta;
+    rex_fs_error fs_error;
+    rex_result result;
+
+    parent = (char *)malloc(transfer->path_cap);
+    if (parent == NULL)
+        return REX_ERR_NOMEM;
+    strcpy(parent, path);
+    slash = strrchr(parent, rt_separator());
+#if defined(__WATCOMC__)
+    {
+        char *other = strrchr(parent, '/');
+        if (other != NULL && (slash == NULL || other > slash))
+            slash = other;
+    }
+#endif
+    if (slash == NULL || slash == parent) {
+        free(parent);
+        return REX_OK;
+    }
+    *slash = '\0';
+    rex_fs_error_clear(&fs_error);
+    result = rex_fs_lstat(parent, &meta, &fs_error);
+    if (result == REX_OK) {
+        free(parent);
+        if (meta.kind != REX_FS_KIND_DIRECTORY)
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "transfer destination parent is not a directory"
+            );
+        return REX_OK;
+    }
+    if (fs_error.reason != REX_FS_REASON_NOT_FOUND) {
+        free(parent);
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "cannot inspect transfer destination parent"
+        );
+    }
+    if (!transfer->create_parent) {
+        free(parent);
+        return rt_destination_failure(
+            transfer,
+            "not_found",
+            "transfer_parent_missing",
+            "transfer destination parent is missing"
+        );
+    }
+    result = rt_ensure_dir(transfer, parent);
+    free(parent);
+    return result;
+}
+
+static rex_result rt_import_commit_root(rex_transfer *transfer, unsigned index)
+{
+    char *utf8 = NULL;
+    rex_error error;
+    unsigned pos;
+
+    if (transfer->committed_count >= RT_MAX_ROOTS)
+        return REX_OK;
+    rex_error_clear(&error);
+    if (rt_local_to_utf8(transfer, transfer->roots[index].local_path, &utf8, &error)
+        != REX_OK) {
+        free(utf8);
+        return REX_ERR_INVALID;
+    }
+    for (pos = 0U; pos < transfer->committed_count; ++pos) {
+        if (strcmp(transfer->committed[pos], utf8) == 0) {
+            free(utf8);
+            return REX_OK;
+        }
+    }
+    transfer->committed[transfer->committed_count] = rt_strdup(transfer, utf8);
+    free(utf8);
+    if (transfer->committed[transfer->committed_count] == NULL)
+        return REX_ERR_NOMEM;
+    ++transfer->committed_count;
+    return REX_OK;
+}
+
+static rex_result rt_import_apply_modes(rex_transfer *transfer)
+{
+    unsigned index = transfer->dir_mode_count;
+
+    while (index > 0U) {
+        rex_fs_error fs_error;
+        rex_fs_meta meta;
+
+        --index;
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_lstat(transfer->dir_modes[index].path, &meta, &fs_error) == REX_OK
+            && rex_fs_chmod(
+                transfer->dir_modes[index].path,
+                transfer->dir_modes[index].mode,
+                &fs_error
+            ) != REX_OK) {
+            rt_warn(
+                transfer,
+                "transfer_directory_mode_cleanup_failed",
+                "Failed to restore a transfer destination directory mode."
+            );
+        }
+        free(transfer->dir_modes[index].path);
+        transfer->dir_modes[index].path = NULL;
+    }
+    transfer->dir_mode_count = 0U;
+    return REX_OK;
+}
+
+static rex_result rt_import_record_dir_mode(
+    rex_transfer *transfer,
+    const char *path,
+    int has_mode,
+    rex_u32 mode
+)
+{
+    if (!has_mode)
+        return REX_OK;
+    if (transfer->dir_mode_count == transfer->dir_mode_capacity) {
+        unsigned next = transfer->dir_mode_capacity == 0U
+            ? 16U
+            : transfer->dir_mode_capacity * 2U;
+        rt_dir_mode *items = (rt_dir_mode *)realloc(
+            transfer->dir_modes,
+            next * sizeof(rt_dir_mode)
+        );
+
+        if (items == NULL)
+            return REX_ERR_NOMEM;
+        transfer->dir_modes = items;
+        transfer->dir_mode_capacity = next;
+    }
+    transfer->dir_modes[transfer->dir_mode_count].path = (char *)malloc(strlen(path) + 1U);
+    if (transfer->dir_modes[transfer->dir_mode_count].path == NULL)
+        return REX_ERR_NOMEM;
+    strcpy(transfer->dir_modes[transfer->dir_mode_count].path, path);
+    transfer->dir_modes[transfer->dir_mode_count].mode = mode;
+    ++transfer->dir_mode_count;
+    return REX_OK;
+}
+
+static rex_result rt_import_root_start(
+    rex_transfer *transfer,
+    const rex_wire_RootStart *start
+)
+{
+    rt_root *root;
+    rex_fs_meta meta;
+    rex_fs_error fs_error;
+    unsigned index = start->root_index;
+
+    if (index >= transfer->root_count)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer root index is invalid"
+        );
+    root = &transfer->roots[index];
+    if (root->started)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer root started twice"
+        );
+    if (transfer->import_file != NULL)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer root changed during an open entry"
+        );
+    if (start->name.len != strlen(transfer->root_plan[index])
+        || memcmp(transfer->root_plan[index], start->name.data, start->name.len) != 0)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer root name does not match the plan"
+        );
+    if (transfer->current_root_set
+        && transfer->overwrite != REX_WIRE_TRANSFER_OVERWRITE_REPLACE) {
+        rex_result committed = rt_import_commit_root(
+            transfer,
+            transfer->current_root
+        );
+
+        if (committed != REX_OK)
+            return committed;
+    }
+    transfer->current_root = index;
+    transfer->current_root_set = 1;
+    root->started = 1;
+    if (transfer->overwrite == REX_WIRE_TRANSFER_OVERWRITE_REPLACE) {
+        rex_result removed = rt_remove_tree(transfer, root->local_path);
+
+        if (removed != REX_OK)
+            return rt_destination_failure(
+                transfer,
+                "internal",
+                "internal_error",
+                "cannot replace transfer destination root"
+            );
+    }
+    rex_fs_error_clear(&fs_error);
+    if (rex_fs_lstat(root->local_path, &meta, &fs_error) == REX_OK
+        && meta.kind == REX_FS_KIND_SYMLINK)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "transfer destination root is a symlink"
+        );
+    if (rt_import_ensure_parent(transfer, root->local_path) != REX_OK
+        || transfer->phase == RT_PHASE_FAILED)
+        return REX_OK;
+    return REX_OK;
+}
+
+static rex_result rt_import_build_full_path(
+    rex_transfer *transfer,
+    const rex_str *rel_utf8,
+    char **out
+)
+{
+    const char *cursor;
+    rex_size root_len;
+    rex_size length;
+
+    root_len = strlen(transfer->roots[transfer->current_root].local_path);
+    if (root_len + 2U > transfer->path_cap)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "transfer destination path is too long"
+        );
+    strcpy(transfer->path_buf, transfer->roots[transfer->current_root].local_path);
+    length = root_len;
+    cursor = rel_utf8->data;
+    if (rel_utf8->len == 0U) {
+        *out = transfer->path_buf;
+        return REX_OK;
+    }
+    if (!rex_wire_utf8_valid((const rex_u8 *)rel_utf8->data, rel_utf8->len))
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer entry path is not valid UTF-8"
+        );
+    while (cursor < rel_utf8->data + rel_utf8->len) {
+        const char *end = cursor;
+        char *local = NULL;
+        rex_error error;
+        rex_size part;
+
+        while (end < rel_utf8->data + rel_utf8->len && *end != '/')
+            ++end;
+        part = (rex_size)(end - cursor);
+        if (part == 0U)
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "transfer entry path has an empty component"
+            );
+        {
+            char *component = (char *)malloc(part + 1U);
+
+            if (component == NULL)
+                return REX_ERR_NOMEM;
+            memcpy(component, cursor, part);
+            component[part] = '\0';
+            if (!rt_component_valid(component, 0) || rt_reserved_name(component)) {
+                free(component);
+                return rt_destination_failure(
+                    transfer,
+                    "invalid_input",
+                    "transfer_destination_unsupported",
+                    "transfer destination cannot represent an entry name"
+                );
+            }
+            rex_error_clear(&error);
+            if (rt_utf8_to_local(transfer, component, &local, &error) != REX_OK) {
+                free(component);
+                free(local);
+                return rt_destination_failure(
+                    transfer,
+                    "invalid_input",
+                    "transfer_destination_unsupported",
+                    "transfer destination name is not representable"
+                );
+            }
+            free(component);
+        }
+        if (length + strlen(local) + 2U > transfer->path_cap) {
+            free(local);
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "transfer destination path is too long"
+            );
+        }
+        if (length != 0U && !rt_is_separator(transfer->path_buf[length - 1U]))
+            transfer->path_buf[length++] = rt_separator();
+        strcpy(transfer->path_buf + length, local);
+        length += strlen(local);
+        free(local);
+        cursor = end;
+        if (cursor < rel_utf8->data + rel_utf8->len && *cursor == '/')
+            ++cursor;
+    }
+    *out = transfer->path_buf;
+    return REX_OK;
+}
+
+static rex_result rt_import_begin_entry(
+    rex_transfer *transfer,
+    const rex_wire_EntryStart *entry
+)
+{
+    char *path = NULL;
+    rex_fs_meta meta;
+    rex_fs_error fs_error;
+    rex_result result;
+
+    if (!transfer->current_root_set
+        || entry->root_index != transfer->current_root)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer entry referenced an unknown root"
+        );
+    if (transfer->import_file != NULL || transfer->current_kind != 0)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer entry already open"
+        );
+    if (entry->size > transfer->limits.max_entry_bytes)
+        return rt_destination_failure(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer entry exceeds max_entry_bytes"
+        );
+    if (entry->rel_path.len > transfer->limits.max_path_bytes)
+        return rt_destination_failure(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer entry path exceeds max_path_bytes"
+        );
+    if (entry->kind == REX_WIRE_ENTRY_KIND_SYMLINK
+        && !entry->has_symlink_target)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer symlink entry is missing a target"
+        );
+    result = rt_import_build_full_path(transfer, &entry->rel_path, &path);
+    if (result != REX_OK)
+        return result;
+    if (rt_import_ensure_parent(transfer, path) != REX_OK
+        || transfer->phase == RT_PHASE_FAILED)
+        return REX_OK;
+    rex_fs_error_clear(&fs_error);
+    result = rex_fs_lstat(path, &meta, &fs_error);
+    if (result == REX_OK) {
+        if (transfer->overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL)
+            return rt_destination_failure(
+                transfer,
+                "conflict",
+                "transfer_destination_exists",
+                "transfer destination entry already exists"
+            );
+        if ((meta.kind == REX_FS_KIND_DIRECTORY
+                && entry->kind != REX_WIRE_ENTRY_KIND_DIRECTORY)
+            || (meta.kind != REX_FS_KIND_DIRECTORY
+                && entry->kind == REX_WIRE_ENTRY_KIND_DIRECTORY)
+            || meta.kind == REX_FS_KIND_SYMLINK
+            || entry->kind == REX_WIRE_ENTRY_KIND_SYMLINK) {
+            if (meta.kind == REX_FS_KIND_DIRECTORY
+                && transfer->overwrite != REX_WIRE_TRANSFER_OVERWRITE_REPLACE)
+                return rt_destination_failure(
+                    transfer,
+                    "conflict",
+                    "transfer_destination_exists",
+                    "transfer destination entry conflicts with a directory"
+                );
+            if (rt_remove_tree(transfer, path) != REX_OK)
+                return rt_destination_failure(
+                    transfer,
+                    "internal",
+                    "internal_error",
+                    "cannot replace transfer destination entry"
+                );
+            transfer->destination_changed = 1;
+        }
+    } else if (fs_error.reason != REX_FS_REASON_NOT_FOUND) {
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "cannot inspect transfer destination entry"
+        );
+    }
+    transfer->current_kind = (int)entry->kind;
+    transfer->current_size = entry->size;
+    transfer->current_written = 0U;
+    transfer->current_has_mode = entry->has_mode ? 1 : 0;
+    transfer->current_mode = entry->mode;
+    if (entry->kind == REX_WIRE_ENTRY_KIND_DIRECTORY) {
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_mkdir(path, 0777U, &fs_error) != REX_OK
+            && fs_error.reason != REX_FS_REASON_EXISTS)
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "cannot create transfer destination directory"
+            );
+        transfer->destination_changed = 1;
+    } else if (entry->kind == REX_WIRE_ENTRY_KIND_FILE) {
+        rex_fs_file *file = NULL;
+
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_open_write(path, &file, &fs_error) != REX_OK)
+            return rt_destination_failure(
+                transfer,
+                "internal",
+                "internal_error",
+                "cannot create transfer destination file"
+            );
+        transfer->import_file = file;
+        transfer->destination_changed = 1;
+    } else {
+        char *target = NULL;
+        char *wire_target = NULL;
+        rex_error error;
+
+        wire_target = (char *)malloc(entry->symlink_target.len + 1U);
+        if (wire_target == NULL)
+            return REX_ERR_NOMEM;
+        memcpy(
+            wire_target,
+            entry->symlink_target.data,
+            entry->symlink_target.len
+        );
+        wire_target[entry->symlink_target.len] = '\0';
+        rex_error_clear(&error);
+        if (rt_utf8_to_local(transfer, wire_target, &target, &error) != REX_OK) {
+            free(wire_target);
+            free(target);
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "transfer symlink target is not representable"
+            );
+        }
+        free(wire_target);
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_symlink(target, path, &fs_error) != REX_OK) {
+            free(target);
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "transfer destination symlink is not supported"
+            );
+        }
+        free(target);
+        transfer->destination_changed = 1;
+    }
+    return REX_OK;
+}
+
+static rex_result rt_import_write_data(
+    rex_transfer *transfer,
+    rex_view body
+)
+{
+    rex_size offset = 0U;
+
+    if (transfer->import_file == NULL
+        || transfer->current_kind != REX_WIRE_ENTRY_KIND_FILE)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer data arrived without a file entry"
+        );
+    if (transfer->current_written > transfer->current_size
+        || body.len > transfer->current_size - transfer->current_written)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer entry received more bytes than declared"
+        );
+    if (transfer->bytes > transfer->limits.max_archive_bytes
+        || body.len > transfer->limits.max_archive_bytes - transfer->bytes)
+        return rt_destination_failure(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer exceeds max_archive_bytes"
+        );
+    while (offset < body.len) {
+        rex_size written = 0U;
+        rex_fs_error fs_error;
+
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_write(
+                transfer->import_file,
+                body.data + offset,
+                body.len - offset,
+                &written,
+                &fs_error
+            ) != REX_OK || written == 0U)
+            return rt_destination_failure(
+                transfer,
+                "internal",
+                "internal_error",
+                "cannot write transfer destination file"
+            );
+        offset += written;
+    }
+    transfer->current_written += body.len;
+    transfer->bytes += body.len;
+    return REX_OK;
+}
+
+static rex_result rt_import_end_entry(rex_transfer *transfer)
+{
+    if (transfer->current_kind == 0)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer entry ended without starting"
+        );
+    if (transfer->current_kind == REX_WIRE_ENTRY_KIND_FILE) {
+        if (transfer->current_written != transfer->current_size) {
+            rex_fs_close_file(transfer->import_file);
+            transfer->import_file = NULL;
+            transfer->current_kind = 0;
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "transfer file ended at the wrong size"
+            );
+        }
+        rex_fs_close_file(transfer->import_file);
+        transfer->import_file = NULL;
+        if (transfer->current_has_mode) {
+            rex_fs_error fs_error;
+
+            rex_fs_error_clear(&fs_error);
+            if (rex_fs_chmod(
+                    transfer->path_buf,
+                    transfer->current_mode,
+                    &fs_error
+                ) != REX_OK)
+                rt_warn(
+                    transfer,
+                    "transfer_mode_cleanup_failed",
+                    "Failed to set a transfer destination file mode."
+                );
+        }
+        ++transfer->files;
+        ++transfer->entries;
+    } else if (transfer->current_kind == REX_WIRE_ENTRY_KIND_DIRECTORY) {
+        if (rt_import_record_dir_mode(
+                transfer,
+                transfer->path_buf,
+                transfer->current_has_mode,
+                transfer->current_mode
+            ) != REX_OK)
+            return REX_ERR_NOMEM;
+        ++transfer->dirs;
+        ++transfer->entries;
+    } else {
+        ++transfer->files;
+        ++transfer->entries;
+    }
+    transfer->current_kind = 0;
+    transfer->current_size = 0U;
+    transfer->current_written = 0U;
+    return REX_OK;
+}
+
+static rex_result rt_import_finish(rex_transfer *transfer)
+{
+    unsigned index;
+
+    if (transfer->phase == RT_PHASE_FAILED)
+        return REX_OK;
+
+    if (transfer->current_kind != 0)
+        return rt_destination_failure(
+            transfer,
+            "invalid_input",
+            "bad_request",
+            "transfer ended during an open entry"
+        );
+    for (index = 0U; index < transfer->root_count; ++index) {
+        if (!transfer->roots[index].started)
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "transfer ended before all roots arrived"
+            );
+    }
+    if (transfer->overwrite == REX_WIRE_TRANSFER_OVERWRITE_REPLACE) {
+        for (index = 0U; index < transfer->root_count; ++index) {
+            if (rt_import_commit_root(transfer, index) != REX_OK)
+                return REX_ERR_NOMEM;
+        }
+    } else if (transfer->current_root_set) {
+        if (rt_import_commit_root(transfer, transfer->current_root) != REX_OK)
+            return REX_ERR_NOMEM;
+    }
+    if (transfer->phase == RT_PHASE_FAILED)
+        return REX_OK;
+    if (rt_import_apply_modes(transfer) != REX_OK)
+        return REX_ERR_NOMEM;
+    {
+        rex_u32 state = !transfer->destination_existed
+            ? REX_WIRE_DESTINATION_STATE_CREATED
+            : (transfer->overwrite == REX_WIRE_TRANSFER_OVERWRITE_REPLACE
+                ? REX_WIRE_DESTINATION_STATE_REPLACED
+                : REX_WIRE_DESTINATION_STATE_MERGED);
+
+        rt_queue_complete(
+            transfer,
+            transfer->entries,
+            transfer->files,
+            transfer->dirs,
+            transfer->bytes,
+            state
+        );
+    }
+    return REX_OK;
+}
+
+static rex_result rt_import_frame(
+    rex_transfer *transfer,
+    rex_message_kind kind,
+    rex_view body,
+    rex_error *err
+)
+{
+    rex_arena arena;
+    rex_result result = REX_OK;
+
+    if (kind == REX_MSG_ERROR) {
+        transfer->phase = RT_PHASE_DONE;
+        return REX_OK;
+    }
+    if (kind == REX_MSG_ROOT_START) {
+        rex_wire_RootStart start;
+
+        rex_arena_init(&arena);
+        memset(&start, 0, sizeof(start));
+        result = rex_wire_RootStart_decode(body, &start, &arena, 0U, err);
+        if (result != REX_OK)
+            result = rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "invalid transfer root start"
+            );
+        else
+            result = rt_import_root_start(transfer, &start);
+        rex_arena_reset(&arena);
+        return result;
+    }
+    if (kind == REX_MSG_ENTRY_START) {
+        rex_wire_EntryStart entry;
+
+        rex_arena_init(&arena);
+        memset(&entry, 0, sizeof(entry));
+        result = rex_wire_EntryStart_decode(body, &entry, &arena, 0U, err);
+        if (result != REX_OK)
+            result = rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "invalid transfer entry start"
+            );
+        else
+            result = rt_import_begin_entry(transfer, &entry);
+        rex_arena_reset(&arena);
+        return result;
+    }
+    if (kind == REX_MSG_RAW_DATA) {
+        return rt_import_write_data(transfer, body);
+    }
+    if (kind == REX_MSG_ENTRY_END) {
+        rex_wire_EntryEnd end;
+
+        rex_arena_init(&arena);
+        memset(&end, 0, sizeof(end));
+        result = rex_wire_EntryEnd_decode(body, &end, &arena, 0U, err);
+        rex_arena_reset(&arena);
+        if (result != REX_OK)
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "invalid transfer entry end"
+            );
+        return rt_import_end_entry(transfer);
+    }
+    if (kind == REX_MSG_TRANSFER_COMPLETE) {
+        rex_wire_TransferComplete complete;
+
+        rex_arena_init(&arena);
+        memset(&complete, 0, sizeof(complete));
+        result = rex_wire_TransferComplete_decode(body, &complete, &arena, 0U, err);
+        rex_arena_reset(&arena);
+        if (result != REX_OK)
+            return rt_destination_failure(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "invalid transfer completion"
+            );
+        return rt_import_finish(transfer);
+    }
+    return rt_destination_failure(
+        transfer,
+        "invalid_input",
+        "bad_request",
+        "unexpected transfer frame"
+    );
+}
+
+rex_result rex_transfer_process(
+    rex_transfer *transfer,
+    rex_buf *input,
+    unsigned max_frames,
+    rex_u64 now,
+    rex_error *err
+)
+{
+    unsigned processed = 0U;
+
+    if (transfer == NULL || input == NULL)
+        return REX_ERR_INVALID;
+    rex_error_clear(err);
+    while (processed < max_frames && transfer->phase != RT_PHASE_DONE
+        && transfer->phase != RT_PHASE_FAILED) {
+        rex_message_kind kind;
+        rex_view body;
+        rex_size consumed = 0U;
+        rex_envelope_status status;
+        rex_result result;
+        rex_view input_view;
+
+        input_view.data = (const rex_u8 *)input->data;
+        input_view.len = input->len;
+        status = rex_envelope_decode_limited(
+            input_view,
+            transfer->limits.max_envelope_bytes,
+            &kind,
+            &body,
+            &consumed,
+            err
+        );
+        if (status == REX_ENVELOPE_TRUNCATED)
+            return REX_OK;
+        if (status != REX_ENVELOPE_OK) {
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "invalid transfer envelope",
+                transfer->side == RT_SIDE_IMPORT
+            );
+            return REX_OK;
+        }
+        if (transfer->side == RT_SIDE_EXPORT) {
+            if (transfer->phase == RT_PHASE_WAIT_ACCEPT) {
+                result = rt_export_process_accept(transfer, kind, body, err);
+            } else if (kind == REX_MSG_ERROR) {
+                transfer->phase = RT_PHASE_DONE;
+                result = REX_OK;
+            } else {
+                result = rt_source_failure(
+                    transfer,
+                    "bad_request",
+                    "unexpected transfer source message"
+                );
+            }
+        } else {
+            result = rt_import_frame(transfer, kind, body, err);
+        }
+        if (result != REX_OK)
+            return result;
+        rex_buf_consume(input, consumed);
+        if (transfer->io.consume != NULL) {
+            result = transfer->io.consume(
+                transfer->io.ctx,
+                transfer->stream_id,
+                consumed,
+                err
+            );
+            if (result == REX_ERR_INVALID)
+                result = REX_OK;
+            if (result != REX_OK)
+                return result;
+        }
+        rt_set_deadline(transfer, now);
+        ++processed;
+    }
+    return REX_OK;
+}
+
+rex_result rex_transfer_flush(
+    rex_transfer *transfer,
+    rex_size budget,
+    rex_u64 now,
+    rex_error *err
+)
+{
+    rex_result result;
+    rex_size used = 0U;
+
+    if (transfer == NULL)
+        return REX_ERR_INVALID;
+    rex_error_clear(err);
+    while (transfer->phase != RT_PHASE_DONE) {
+        rex_size before;
+
+        if (transfer->pending_active) {
+            rex_size length = transfer->pending_len;
+            rex_result sent = rt_flush_pending(transfer, err);
+
+            if (sent != REX_OK)
+                return sent;
+            if (transfer->pending_active)
+                return REX_OK;
+            used += length;
+            if (transfer->phase == RT_PHASE_DONE)
+                break;
+            if (transfer->after_send != RT_AFTER_NONE) {
+                result = rt_export_after_send(transfer);
+                if (result != REX_OK)
+                    return result;
+                continue;
+            }
+            if (used >= budget)
+                break;
+            continue;
+        }
+        if (transfer->phase == RT_PHASE_FAILED) {
+            transfer->phase = RT_PHASE_DONE;
+            break;
+        }
+        if (transfer->phase != RT_PHASE_STREAM)
+            break;
+        if (transfer->side == RT_SIDE_IMPORT)
+            break;
+        before = transfer->bytes;
+        result = rt_export_step(transfer, err);
+        if (result != REX_OK)
+            return result;
+        rt_set_deadline(transfer, now);
+        if (transfer->pending_active)
+            continue;
+        if (transfer->phase == RT_PHASE_DONE)
+            break;
+        if (transfer->bytes == before && transfer->depth == 0U
+            && transfer->next_root >= transfer->root_count)
+            break;
+        if (used >= budget)
+            break;
+    }
+    return REX_OK;
+}
+
+rex_result rex_transfer_expire(
+    rex_transfer *transfer,
+    rex_u64 now,
+    rex_error *err
+)
+{
+    REX_UNUSED(err);
+    if (transfer == NULL)
+        return REX_ERR_INVALID;
+    if (transfer->phase != RT_PHASE_WAIT_ACCEPT
+        && transfer->phase != RT_PHASE_STREAM)
+        return REX_OK;
+    if (transfer->deadline_ms != 0U && now >= transfer->deadline_ms) {
+        rt_fail(
+            transfer,
+            "timeout",
+            "request_timeout",
+            "transfer timed out",
+            transfer->side == RT_SIDE_IMPORT
+        );
+    }
+    return REX_OK;
+}
+
+void rex_transfer_touch(rex_transfer *transfer, rex_u64 now)
+{
+    if (transfer != NULL)
+        rt_set_deadline(transfer, now);
+}
+
+int rex_transfer_finished(const rex_transfer *transfer)
+{
+    return transfer != NULL && transfer->phase == RT_PHASE_DONE;
+}
+
+int rex_transfer_failed(const rex_transfer *transfer)
+{
+    return transfer != NULL && transfer->phase == RT_PHASE_FAILED;
+}
+
+void rex_transfer_abort(rex_transfer *transfer)
+{
+    if (transfer == NULL)
+        return;
+    rt_close_file(transfer);
+    rt_close_dirs(transfer);
+    rt_import_apply_modes(transfer);
+    if (transfer->dir_modes != NULL) {
+        unsigned index;
+
+        for (index = 0U; index < transfer->dir_mode_count; ++index)
+            free(transfer->dir_modes[index].path);
+        free(transfer->dir_modes);
+        transfer->dir_modes = NULL;
+        transfer->dir_mode_count = 0U;
+        transfer->dir_mode_capacity = 0U;
+    }
+    transfer->phase = RT_PHASE_DONE;
+    transfer->pending_active = 0;
+    transfer->pending_data = NULL;
+    transfer->pending_len = 0U;
+}
+
+void rex_transfer_free(rex_transfer *transfer)
+{
+    unsigned index;
+
+    if (transfer == NULL)
+        return;
+    rex_transfer_abort(transfer);
+    for (index = 0U; index < transfer->root_count; ++index) {
+        free(transfer->roots[index].local_path);
+        free(transfer->roots[index].name_utf8);
+        free(transfer->roots[index].name_local);
+        free(transfer->roots[index].source_path_utf8);
+    }
+    for (index = 0U; index < transfer->exclude_count; ++index)
+        free(transfer->excludes[index]);
+    free(transfer->source_endpoint_id);
+    free(transfer->destination_local);
+    free(transfer->path_buf);
+    free(transfer->rel_buf);
+    free(transfer->tmp_path);
+    free(transfer->current_rel);
+    free(transfer->chunk);
+    rex_buf_free(&transfer->pending_body);
+    rex_arena_reset(&transfer->arena);
+#if defined(__WATCOMC__)
+    if (transfer->encoding != NULL)
+        rex_encoding_destroy(transfer->encoding);
+#endif
+    free(transfer);
+}
+
+/* -------- open preparation -------- */
+
+static rex_result rt_root_metadata(
+    rex_transfer *transfer,
+    const char *local_path,
+    int symlink_mode,
+    int *kind,
+    rex_u64 *size,
+    rex_u32 *mode
+)
+{
+    rex_fs_meta meta;
+
+    if (rt_read_meta(transfer, local_path, 0, &meta) != REX_OK)
+        return rt_source_failure(
+            transfer,
+            "transfer_source_missing",
+            "transfer source path is missing"
+        );
+    if (meta.kind == REX_FS_KIND_SYMLINK && symlink_mode == REX_WIRE_TRANSFER_SYMLINK_MODE_FOLLOW) {
+        if (rt_read_meta(transfer, local_path, 1, &meta) != REX_OK)
+            return rt_source_failure(
+                transfer,
+                "transfer_source_unsupported",
+                "cannot follow transfer source symlink"
+            );
+    }
+    *kind = (int)meta.kind;
+    *size = meta.size;
+    *mode = meta.mode;
+    return REX_OK;
+}
+
+rex_result rex_transfer_export_open(
+    rex_transfer **out,
+    const rex_transfer_io *io,
+    rex_u32 stream_id,
+    const char *daemon_id,
+    const char *instance,
+    const rex_wire_ExportOpen *open,
+    const rex_transfer_limits *limits,
+    rex_error *err
+)
+{
+    rex_transfer *transfer;
+    rex_error error;
+    unsigned index;
+    rex_size plan_bytes = 0U;
+    rex_size endpoint_len;
+
+    if (out == NULL || io == NULL || open == NULL || limits == NULL)
+        return REX_ERR_INVALID;
+    *out = NULL;
+    rex_error_clear(err);
+    transfer = (rex_transfer *)calloc(1U, sizeof(*transfer));
+    if (transfer == NULL)
+        return REX_ERR_NOMEM;
+    transfer->io = *io;
+    transfer->stream_id = stream_id;
+    transfer->side = RT_SIDE_EXPORT;
+    transfer->phase = RT_PHASE_WAIT_ACCEPT;
+    transfer->limits = *limits;
+    transfer->overwrite = REX_WIRE_TRANSFER_OVERWRITE_MERGE;
+    rex_arena_init(&transfer->arena);
+    rex_buf_init(&transfer->pending_body);
+    transfer->path_cap = (rex_size)limits->max_path_bytes + 1U;
+    if (transfer->path_cap < 512U)
+        transfer->path_cap = 512U;
+    transfer->path_buf = (char *)malloc(transfer->path_cap);
+    transfer->rel_buf = (char *)malloc(transfer->path_cap);
+    transfer->tmp_path = (char *)malloc(transfer->path_cap);
+    transfer->chunk = (char *)malloc(RT_CHUNK_BYTES);
+    if (transfer->path_buf == NULL || transfer->rel_buf == NULL
+        || transfer->tmp_path == NULL || transfer->chunk == NULL) {
+        rex_transfer_free(transfer);
+        return REX_ERR_NOMEM;
+    }
+    endpoint_len = strlen(daemon_id) + strlen(instance) + 2U;
+    transfer->source_endpoint_id = (char *)malloc(endpoint_len);
+    if (transfer->source_endpoint_id == NULL) {
+        rex_transfer_free(transfer);
+        return REX_ERR_NOMEM;
+    }
+    snprintf(
+        transfer->source_endpoint_id,
+        endpoint_len,
+        "%s/%s",
+        daemon_id,
+        instance
+    );
+#if defined(__WATCOMC__)
+    rex_error_clear(&error);
+    if (rex_encoding_create(&transfer->encoding, &error) != REX_OK) {
+        rex_transfer_free(transfer);
+        rex_error_set(err, REX_ERR_UNSUPPORTED, "cannot initialize transfer encoding");
+        return REX_ERR_UNSUPPORTED;
+    }
+#endif
+    if (open->compression != REX_WIRE_TRANSFER_COMPRESSION_NONE) {
+        rt_fail(
+            transfer,
+            "unsupported",
+            "transfer_compression_unsupported",
+            "this daemon does not support transfer compression",
+            0
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    if (open->sources.count == 0U
+        || open->sources.count > RT_MAX_ROOTS
+        || open->sources.count > limits->max_entries) {
+        char message[128];
+
+        snprintf(
+            message,
+            sizeof(message),
+            "transfer source count %lu exceeds the limit (roots=%u entries=%lu)",
+            (unsigned long)open->sources.count,
+            (unsigned)RT_MAX_ROOTS,
+            (unsigned long)limits->max_entries
+        );
+        rt_fail(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            message,
+            0
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    if (open->exclude.count > RT_MAX_EXCLUDES) {
+        rt_fail(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer exclude count exceeds the limit",
+            0
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    transfer->exclude_count = (unsigned)open->exclude.count;
+    for (index = 0U; index < transfer->exclude_count; ++index) {
+        rex_str *patterns = (rex_str *)open->exclude.items;
+        char *copy;
+
+        if (patterns[index].len == 0U
+            || patterns[index].len > limits->max_path_bytes
+            || !rex_wire_utf8_valid(
+                (const rex_u8 *)patterns[index].data,
+                patterns[index].len
+            )) {
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_failed",
+                "invalid transfer exclude pattern",
+                0
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        copy = (char *)malloc(patterns[index].len + 1U);
+        if (copy == NULL)
+            return REX_ERR_NOMEM;
+        memcpy(copy, patterns[index].data, patterns[index].len);
+        copy[patterns[index].len] = '\0';
+        if (!rt_exclude_pattern_valid(copy)) {
+            free(copy);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_failed",
+                "unsupported transfer exclude pattern",
+                0
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        transfer->excludes[index] = copy;
+        plan_bytes += patterns[index].len;
+    }
+    transfer->root_count = (unsigned)open->sources.count;
+    for (index = 0U; index < transfer->root_count; ++index) {
+        rex_str *sources = (rex_str *)open->sources.items;
+        char *source_utf8;
+        char *source_local = NULL;
+        char *name_utf8 = NULL;
+        char *parent = NULL;
+        rex_size leaf_len;
+        const char *leaf;
+        rex_fs_meta meta;
+        rex_fs_error fs_error;
+        int kind = REX_FS_KIND_OTHER;
+        rex_u64 size;
+        rex_u32 mode;
+
+        if (!rex_wire_utf8_valid(
+                (const rex_u8 *)sources[index].data,
+                sources[index].len
+            )) {
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_source_unsupported",
+                "transfer source path is not valid UTF-8",
+                0
+            );
+            break;
+        }
+        source_utf8 = (char *)malloc(sources[index].len + 1U);
+        if (source_utf8 == NULL)
+            return REX_ERR_NOMEM;
+        memcpy(source_utf8, sources[index].data, sources[index].len);
+        source_utf8[sources[index].len] = '\0';
+        if (!rt_path_absolute(source_utf8)) {
+            free(source_utf8);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_path_not_absolute",
+                "transfer source path is not absolute",
+                0
+            );
+            break;
+        }
+        if (strlen(source_utf8) > limits->max_path_bytes) {
+            free(source_utf8);
+            rt_fail(
+                transfer,
+                "resource_exhausted",
+                "transfer_limit_exceeded",
+                "transfer source path exceeds max_path_bytes",
+                0
+            );
+            break;
+        }
+        plan_bytes += sources[index].len;
+        rex_error_clear(&error);
+        if (rt_utf8_to_local(transfer, source_utf8, &source_local, &error) != REX_OK) {
+            free(source_utf8);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_source_unsupported",
+                "transfer source path cannot be represented",
+                0
+            );
+            break;
+        }
+        {
+            char resolved[4096];
+            rex_size cap = sizeof(resolved);
+
+            rex_fs_error_clear(&fs_error);
+            if (rex_fs_lstat(source_local, &meta, &fs_error) != REX_OK) {
+                free(source_utf8);
+                free(source_local);
+                rt_fail(
+                    transfer,
+                    "not_found",
+                    "transfer_source_missing",
+                    "transfer source path is missing",
+                    0
+                );
+                break;
+            }
+            if (meta.kind == REX_FS_KIND_SYMLINK
+                && open->symlink_mode == REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE) {
+                char *slash = strrchr(source_local, rt_separator());
+#if defined(__WATCOMC__)
+                char *other = strrchr(source_local, '/');
+                if (other != NULL && (slash == NULL || other > slash))
+                    slash = other;
+#endif
+                if (slash == NULL || slash == source_local) {
+                    free(source_utf8);
+                    free(source_local);
+                    rt_fail(
+                        transfer,
+                        "invalid_input",
+                        "transfer_source_unsupported",
+                        "cannot resolve transfer source symlink",
+                        0
+                    );
+                    break;
+                }
+                parent = (char *)malloc((rex_size)(slash - source_local) + 1U);
+                if (parent == NULL) {
+                    free(source_utf8);
+                    free(source_local);
+                    return REX_ERR_NOMEM;
+                }
+                memcpy(parent, source_local, (rex_size)(slash - source_local));
+                parent[(rex_size)(slash - source_local)] = '\0';
+                rex_fs_error_clear(&fs_error);
+                if (rex_fs_realpath(parent, resolved, cap, &fs_error) != REX_OK) {
+                    free(parent);
+                    free(source_utf8);
+                    free(source_local);
+                    rt_fail(
+                        transfer,
+                        "not_found",
+                        "transfer_source_missing",
+                        "cannot resolve transfer source symlink parent",
+                        0
+                    );
+                    break;
+                }
+                snprintf(
+                    transfer->tmp_path,
+                    transfer->path_cap,
+                    "%s%c%s",
+                    resolved,
+                    rt_separator(),
+                    slash + 1
+                );
+            } else {
+                rex_fs_error_clear(&fs_error);
+                if (rex_fs_realpath(source_local, resolved, cap, &fs_error) != REX_OK) {
+                    free(source_utf8);
+                    free(source_local);
+                    rt_fail(
+                        transfer,
+                        "not_found",
+                        "transfer_source_missing",
+                        "cannot resolve transfer source path",
+                        0
+                    );
+                    break;
+                }
+                snprintf(transfer->tmp_path, transfer->path_cap, "%s", resolved);
+            }
+        }
+        leaf = rt_leaf(transfer->tmp_path, &leaf_len);
+        if (leaf_len == 0U || leaf_len > limits->max_path_bytes) {
+            free(parent);
+            free(source_utf8);
+            free(source_local);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_source_unsupported",
+                "transfer source root name is invalid",
+                0
+            );
+            break;
+        }
+        rex_error_clear(&error);
+        if (rt_local_to_utf8(transfer, leaf, &name_utf8, &error) != REX_OK) {
+            free(parent);
+            free(source_utf8);
+            free(source_local);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_source_unsupported",
+                "transfer source root name is not valid UTF-8",
+                0
+            );
+            break;
+        }
+        if (rt_root_metadata(
+                transfer,
+                source_local,
+                open->symlink_mode,
+                &kind,
+                &size,
+                &mode
+            ) != REX_OK) {
+            free(parent);
+            free(name_utf8);
+            free(source_utf8);
+            free(source_local);
+            break;
+        }
+        if (kind == REX_FS_KIND_SYMLINK
+            && open->symlink_mode == REX_WIRE_TRANSFER_SYMLINK_MODE_SKIP) {
+            free(parent);
+            free(name_utf8);
+            free(source_utf8);
+            free(source_local);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_source_unsupported",
+                "transfer source symlink was skipped by policy",
+                0
+            );
+            break;
+        }
+        {
+            char *canonical_utf8 = NULL;
+
+            rex_error_clear(&error);
+            if (rt_local_to_utf8(
+                    transfer,
+                    transfer->tmp_path,
+                    &canonical_utf8,
+                    &error
+                ) != REX_OK) {
+                free(parent);
+                free(name_utf8);
+                free(source_utf8);
+                free(source_local);
+                free(canonical_utf8);
+                rt_fail(
+                    transfer,
+                    "invalid_input",
+                    "transfer_source_unsupported",
+                    "transfer source path is not valid UTF-8",
+                    0
+                );
+                break;
+            }
+            free(source_utf8);
+            source_utf8 = canonical_utf8;
+        }
+        transfer->roots[index].local_path = (char *)malloc(strlen(transfer->tmp_path) + 1U);
+        transfer->roots[index].name_utf8 = name_utf8;
+        transfer->roots[index].name_local = source_local;
+        transfer->roots[index].source_path_utf8 = source_utf8;
+        transfer->roots[index].kind = kind;
+        if (transfer->roots[index].local_path == NULL) {
+            free(parent);
+            return REX_ERR_NOMEM;
+        }
+        strcpy(transfer->roots[index].local_path, transfer->tmp_path);
+        free(parent);
+        REX_UNUSED(size);
+        REX_UNUSED(mode);
+    }
+    if (transfer->phase == RT_PHASE_WAIT_ACCEPT) {
+        rex_wire_Roots roots;
+        rex_wire_Root *items;
+        rex_result result;
+
+        if (plan_bytes > RT_PLAN_BYTES) {
+            rt_fail(
+                transfer,
+                "resource_exhausted",
+                "transfer_limit_exceeded",
+                "transfer source paths exceed the plan limit",
+                0
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        items = (rex_wire_Root *)rt_alloc(
+            transfer,
+            transfer->root_count * sizeof(rex_wire_Root)
+        );
+        if (items == NULL) {
+            rex_transfer_free(transfer);
+            return REX_ERR_NOMEM;
+        }
+        memset(items, 0, transfer->root_count * sizeof(rex_wire_Root));
+        for (index = 0U; index < transfer->root_count; ++index) {
+            items[index].name = rt_str(transfer->roots[index].name_utf8);
+            items[index].kind = (rex_u32)(
+                transfer->roots[index].kind == REX_FS_KIND_DIRECTORY
+                    ? REX_WIRE_ROOT_KIND_DIRECTORY
+                    : transfer->roots[index].kind == REX_FS_KIND_SYMLINK
+                        ? REX_WIRE_ROOT_KIND_SYMLINK
+                        : REX_WIRE_ROOT_KIND_FILE
+            );
+            items[index].has_source_path = REX_TRUE;
+            items[index].source_path = rt_str(transfer->roots[index].source_path_utf8);
+        }
+        memset(&roots, 0, sizeof(roots));
+        roots.source_endpoint_id = rt_str(transfer->source_endpoint_id);
+        roots.roots.items = items;
+        roots.roots.count = transfer->root_count;
+        roots.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+        rex_buf_clear(&transfer->pending_body);
+        result = rex_wire_Roots_write(&transfer->pending_body, &roots, 0U, err);
+        if (result != REX_OK) {
+            rex_transfer_free(transfer);
+            return result;
+        }
+        transfer->pending_active = 1;
+        transfer->pending_kind = REX_MSG_ROOTS;
+        transfer->pending_data = NULL;
+        transfer->pending_len = transfer->pending_body.len;
+    }
+    *out = transfer;
+    return REX_OK;
+}
+
+static int rt_root_name_duplicate(
+    rex_transfer *transfer,
+    const char *name,
+    unsigned index
+)
+{
+    unsigned other;
+
+    for (other = 0U; other < index; ++other) {
+        if (transfer->root_plan[other] != NULL
+            && strcmp(transfer->root_plan[other], name) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+rex_result rex_transfer_import_open(
+    rex_transfer **out,
+    const rex_transfer_io *io,
+    rex_u32 stream_id,
+    const char *daemon_id,
+    const char *instance,
+    const rex_wire_ImportOpen *open,
+    const rex_transfer_limits *limits,
+    rex_error *err
+)
+{
+    rex_transfer *transfer;
+    rex_error error;
+    char *destination_utf8 = NULL;
+    char *destination_local = NULL;
+    rex_fs_meta destination_meta;
+    rex_fs_error fs_error;
+    int destination_exists = 0;
+    int destination_is_dir = 0;
+    unsigned index;
+    rex_size plan_bytes = 0U;
+    char *endpoint = NULL;
+
+    if (out == NULL || io == NULL || open == NULL || limits == NULL)
+        return REX_ERR_INVALID;
+    *out = NULL;
+    rex_error_clear(err);
+    transfer = (rex_transfer *)calloc(1U, sizeof(*transfer));
+    if (transfer == NULL)
+        return REX_ERR_NOMEM;
+    transfer->io = *io;
+    transfer->stream_id = stream_id;
+    transfer->side = RT_SIDE_IMPORT;
+    transfer->phase = RT_PHASE_STREAM;
+    transfer->limits = *limits;
+    transfer->overwrite = (int)open->overwrite;
+    transfer->create_parent = open->create_parent ? 1 : 0;
+    rex_arena_init(&transfer->arena);
+    rex_buf_init(&transfer->pending_body);
+    transfer->path_cap = (rex_size)limits->max_path_bytes + 1U;
+    if (transfer->path_cap < 512U)
+        transfer->path_cap = 512U;
+    transfer->path_buf = (char *)malloc(transfer->path_cap);
+    transfer->rel_buf = (char *)malloc(transfer->path_cap);
+    transfer->tmp_path = (char *)malloc(transfer->path_cap);
+    if (transfer->path_buf == NULL || transfer->rel_buf == NULL
+        || transfer->tmp_path == NULL) {
+        rex_transfer_free(transfer);
+        return REX_ERR_NOMEM;
+    }
+#if defined(__WATCOMC__)
+    rex_error_clear(&error);
+    if (rex_encoding_create(&transfer->encoding, &error) != REX_OK) {
+        rex_transfer_free(transfer);
+        rex_error_set(err, REX_ERR_UNSUPPORTED, "cannot initialize transfer encoding");
+        return REX_ERR_UNSUPPORTED;
+    }
+#endif
+    if (open->compression != REX_WIRE_TRANSFER_COMPRESSION_NONE) {
+        rt_fail(
+            transfer,
+            "unsupported",
+            "transfer_compression_unsupported",
+            "this daemon does not support transfer compression",
+            1
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    if (open->roots.count == 0U
+        || open->roots.count > RT_MAX_ROOTS
+        || open->roots.count > limits->max_entries) {
+        rt_fail(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer root count exceeds the limit",
+            1
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    if (!rex_wire_utf8_valid(
+            (const rex_u8 *)open->destination.data,
+            open->destination.len
+        )) {
+        rt_fail(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "transfer destination path is not valid UTF-8",
+            1
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    destination_utf8 = (char *)malloc(open->destination.len + 1U);
+    if (destination_utf8 == NULL)
+        return REX_ERR_NOMEM;
+    memcpy(destination_utf8, open->destination.data, open->destination.len);
+    destination_utf8[open->destination.len] = '\0';
+    if (!rt_path_absolute(destination_utf8)) {
+        free(destination_utf8);
+        rt_fail(
+            transfer,
+            "invalid_input",
+            "transfer_path_not_absolute",
+            "transfer destination path is not absolute",
+            1
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    if (strlen(destination_utf8) > limits->max_path_bytes) {
+        free(destination_utf8);
+        rt_fail(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer destination path exceeds max_path_bytes",
+            1
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    rex_error_clear(&error);
+    if (rt_utf8_to_local(transfer, destination_utf8, &destination_local, &error) != REX_OK) {
+        free(destination_utf8);
+        rt_fail(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "transfer destination path cannot be represented",
+            1
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    {
+        char resolved[4096];
+        rex_fs_error_clear(&fs_error);
+        if (rex_fs_resolve_absolute(
+                destination_local,
+                resolved,
+                sizeof(resolved),
+                &fs_error
+            ) != REX_OK) {
+            free(destination_utf8);
+            free(destination_local);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "cannot resolve transfer destination path",
+                1
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        free(destination_local);
+        destination_local = (char *)malloc(strlen(resolved) + 1U);
+        if (destination_local == NULL) {
+            free(destination_utf8);
+            return REX_ERR_NOMEM;
+        }
+        strcpy(destination_local, resolved);
+    }
+    transfer->destination_local = destination_local;
+    rex_fs_error_clear(&fs_error);
+    if (rex_fs_lstat(destination_local, &destination_meta, &fs_error) == REX_OK) {
+        destination_exists = 1;
+        destination_is_dir = destination_meta.kind == REX_FS_KIND_DIRECTORY;
+    } else if (fs_error.reason != REX_FS_REASON_NOT_FOUND) {
+        free(destination_utf8);
+        rt_fail(
+            transfer,
+            "invalid_input",
+            "transfer_destination_unsupported",
+            "cannot inspect transfer destination",
+            1
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    transfer->destination_existed = destination_exists;
+    if (open->mode == REX_WIRE_TRANSFER_MODE_EXACT) {
+        if (open->roots.count != 1U) {
+            free(destination_utf8);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "exact transfer requires one source root",
+                1
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        transfer->dest_mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    } else if (open->mode == REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY) {
+        if (destination_exists && !destination_is_dir) {
+            free(destination_utf8);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "into_directory destination must be a directory",
+                1
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        transfer->dest_mode = REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY;
+    } else {
+        if (destination_is_dir || open->roots.count > 1U) {
+            transfer->dest_mode = REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY;
+        } else {
+            if (open->roots.count != 1U) {
+                free(destination_utf8);
+                rt_fail(
+                    transfer,
+                    "invalid_input",
+                    "bad_request",
+                    "auto transfer requires one root unless the destination is a directory",
+                    1
+                );
+                *out = transfer;
+                return REX_OK;
+            }
+            transfer->dest_mode = REX_WIRE_TRANSFER_MODE_EXACT;
+        }
+    }
+    transfer->root_count = (unsigned)open->roots.count;
+    for (index = 0U; index < transfer->root_count; ++index) {
+        rex_wire_Root *roots = (rex_wire_Root *)open->roots.items;
+        char *name_utf8 = NULL;
+        char *name_local = NULL;
+        char *root_path = NULL;
+        rex_size length;
+
+        if (roots[index].kind == REX_WIRE_ROOT_KIND_MULTIPLE) {
+            free(destination_utf8);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "bad_request",
+                "multiple root kind is not valid in an import",
+                1
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        if (!rex_wire_utf8_valid(
+                (const rex_u8 *)roots[index].name.data,
+                roots[index].name.len
+            )
+            || roots[index].name.len == 0U
+            || roots[index].name.len > limits->max_path_bytes) {
+            free(destination_utf8);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "transfer root name is invalid",
+                1
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        name_utf8 = (char *)malloc(roots[index].name.len + 1U);
+        if (name_utf8 == NULL) {
+            free(destination_utf8);
+            return REX_ERR_NOMEM;
+        }
+        memcpy(name_utf8, roots[index].name.data, roots[index].name.len);
+        name_utf8[roots[index].name.len] = '\0';
+        if (transfer->dest_mode == REX_WIRE_TRANSFER_MODE_EXACT) {
+            rex_size leaf_len;
+            const char *leaf = rt_leaf(destination_utf8, &leaf_len);
+
+            free(name_utf8);
+            name_utf8 = (char *)malloc(leaf_len + 1U);
+            if (name_utf8 == NULL) {
+                free(destination_utf8);
+                return REX_ERR_NOMEM;
+            }
+            memcpy(name_utf8, leaf, leaf_len);
+            name_utf8[leaf_len] = '\0';
+        }
+        if (!rt_component_valid(name_utf8, 1)
+#if defined(__WATCOMC__)
+            || rt_reserved_name(name_utf8)
+#endif
+            ) {
+            free(name_utf8);
+            free(destination_utf8);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "transfer root name cannot be represented",
+                1
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        if (rt_root_name_duplicate(transfer, name_utf8, index)) {
+            free(name_utf8);
+            free(destination_utf8);
+            rt_fail(
+                transfer,
+                "conflict",
+                "transfer_destination_exists",
+                "duplicate transfer source root",
+                1
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        plan_bytes += strlen(name_utf8);
+        rex_error_clear(&error);
+        if (rt_utf8_to_local(transfer, name_utf8, &name_local, &error) != REX_OK) {
+            free(name_utf8);
+            free(destination_utf8);
+            rt_fail(
+                transfer,
+                "invalid_input",
+                "transfer_destination_unsupported",
+                "transfer root name cannot be represented",
+                1
+            );
+            *out = transfer;
+            return REX_OK;
+        }
+        length = strlen(destination_local) + strlen(name_local) + 3U;
+        root_path = (char *)malloc(length);
+        if (root_path == NULL) {
+            free(name_utf8);
+            free(name_local);
+            free(destination_utf8);
+            return REX_ERR_NOMEM;
+        }
+        if (transfer->dest_mode == REX_WIRE_TRANSFER_MODE_EXACT) {
+            snprintf(root_path, length, "%s", destination_local);
+        } else {
+            snprintf(
+                root_path,
+                length,
+                "%s%c%s",
+                destination_local,
+                rt_separator(),
+                name_local
+            );
+        }
+        if (index > 0U) {
+            unsigned other;
+
+            for (other = 0U; other < index; ++other) {
+                if (rt_path_overlap(root_path, transfer->roots[other].local_path)) {
+                    free(root_path);
+                    free(name_utf8);
+                    free(name_local);
+                    free(destination_utf8);
+                    rt_fail(
+                        transfer,
+                        "conflict",
+                        "transfer_destination_exists",
+                        "transfer destination roots overlap",
+                        1
+                    );
+                    *out = transfer;
+                    return REX_OK;
+                }
+            }
+        }
+        transfer->roots[index].local_path = root_path;
+        transfer->roots[index].name_utf8 = (char *)malloc(strlen(name_utf8) + 1U);
+        if (transfer->roots[index].name_utf8 == NULL) {
+            free(root_path);
+            free(name_utf8);
+            free(name_local);
+            free(destination_utf8);
+            return REX_ERR_NOMEM;
+        }
+        strcpy(transfer->roots[index].name_utf8, name_utf8);
+        transfer->roots[index].name_local = name_local;
+        transfer->root_plan[index] = transfer->roots[index].name_utf8;
+        free(name_utf8);
+    }
+    if (plan_bytes > RT_PLAN_BYTES) {
+        free(destination_utf8);
+        rt_fail(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer root names exceed the plan limit",
+            1
+        );
+        *out = transfer;
+        return REX_OK;
+    }
+    /* Same-instance source/destination overlap. */
+    {
+        rex_size endpoint_len = strlen(daemon_id) + strlen(instance) + 2U;
+
+        endpoint = (char *)malloc(endpoint_len);
+        if (endpoint == NULL) {
+            free(destination_utf8);
+            return REX_ERR_NOMEM;
+        }
+        snprintf(endpoint, endpoint_len, "%s/%s", daemon_id, instance);
+        if (open->source_endpoint_id.len == strlen(endpoint)
+            && memcmp(open->source_endpoint_id.data, endpoint, strlen(endpoint)) == 0) {
+            for (index = 0U; index < transfer->root_count; ++index) {
+                rex_wire_Root *roots = (rex_wire_Root *)open->roots.items;
+                char *source_local = NULL;
+                unsigned other;
+
+                char *source_utf8 = NULL;
+
+                if (!roots[index].has_source_path) {
+                    free(endpoint);
+                    free(destination_utf8);
+                    rt_fail(
+                        transfer,
+                        "invalid_input",
+                        "bad_request",
+                        "same-instance transfer source path is missing",
+                        1
+                    );
+                    *out = transfer;
+                    return REX_OK;
+                }
+                if (!rex_wire_utf8_valid(
+                        (const rex_u8 *)roots[index].source_path.data,
+                        roots[index].source_path.len
+                    )) {
+                    free(endpoint);
+                    free(destination_utf8);
+                    rt_fail(
+                        transfer,
+                        "invalid_input",
+                        "transfer_source_unsupported",
+                        "same-instance transfer source path is not valid UTF-8",
+                        1
+                    );
+                    *out = transfer;
+                    return REX_OK;
+                }
+                source_utf8 = (char *)malloc(roots[index].source_path.len + 1U);
+                if (source_utf8 == NULL) {
+                    free(endpoint);
+                    free(destination_utf8);
+                    return REX_ERR_NOMEM;
+                }
+                memcpy(
+                    source_utf8,
+                    roots[index].source_path.data,
+                    roots[index].source_path.len
+                );
+                source_utf8[roots[index].source_path.len] = '\0';
+                if (!rt_path_absolute(source_utf8)) {
+                    free(source_utf8);
+                    free(endpoint);
+                    free(destination_utf8);
+                    rt_fail(
+                        transfer,
+                        "invalid_input",
+                        "transfer_path_not_absolute",
+                        "same-instance transfer source path is not absolute",
+                        1
+                    );
+                    *out = transfer;
+                    return REX_OK;
+                }
+                rex_error_clear(&error);
+                if (rt_utf8_to_local(
+                        transfer,
+                        source_utf8,
+                        &source_local,
+                        &error
+                    ) != REX_OK) {
+                    free(source_utf8);
+                    free(source_local);
+                    free(endpoint);
+                    free(destination_utf8);
+                    rt_fail(
+                        transfer,
+                        "invalid_input",
+                        "transfer_destination_unsupported",
+                        "same-instance transfer source path cannot be represented",
+                        1
+                    );
+                    *out = transfer;
+                    return REX_OK;
+                }
+                free(source_utf8);
+                for (other = 0U; other < transfer->root_count; ++other) {
+                    if (rt_path_overlap(source_local, transfer->roots[other].local_path)) {
+                        free(source_local);
+                        free(endpoint);
+                        free(destination_utf8);
+                        rt_fail(
+                            transfer,
+                            "conflict",
+                            "transfer_destination_exists",
+                            "transfer source and destination roots overlap",
+                            1
+                        );
+                        *out = transfer;
+                        return REX_OK;
+                    }
+                }
+                free(source_local);
+            }
+        }
+        free(endpoint);
+    }
+    if (!transfer->create_parent) {
+        if (rt_import_ensure_parent(transfer, destination_local) != REX_OK
+            || transfer->phase == RT_PHASE_FAILED) {
+            *out = transfer;
+            return REX_OK;
+        }
+    }
+    /* Parent creation is deferred to the first root/entry when create_parent. */
+    {
+        rex_wire_TransferAccept accept;
+        rex_str *plan;
+        char *resolved_utf8 = NULL;
+        rex_result result;
+
+        plan = (rex_str *)rt_alloc(
+            transfer,
+            transfer->root_count * sizeof(rex_str)
+        );
+        if (plan == NULL) {
+            free(destination_utf8);
+            rex_transfer_free(transfer);
+            return REX_ERR_NOMEM;
+        }
+        for (index = 0U; index < transfer->root_count; ++index)
+            plan[index] = rt_str(transfer->root_plan[index]);
+        if (transfer->root_count == 1U) {
+            rex_error_clear(&error);
+            if (rt_local_to_utf8(
+                    transfer,
+                    transfer->roots[0].local_path,
+                    &resolved_utf8,
+                    &error
+                ) != REX_OK) {
+                free(resolved_utf8);
+                free(destination_utf8);
+                rt_fail(
+                    transfer,
+                    "invalid_input",
+                    "transfer_destination_unsupported",
+                    "transfer destination path is not valid UTF-8",
+                    1
+                );
+                *out = transfer;
+                return REX_OK;
+            }
+        } else {
+            resolved_utf8 = (char *)malloc(strlen(destination_utf8) + 1U);
+            if (resolved_utf8 == NULL) {
+                free(destination_utf8);
+                return REX_ERR_NOMEM;
+            }
+            strcpy(resolved_utf8, destination_utf8);
+        }
+        memset(&accept, 0, sizeof(accept));
+        accept.destination_mode = (rex_u32)transfer->dest_mode;
+        accept.resolved_destination = rt_str(resolved_utf8);
+        accept.root_plan.items = plan;
+        accept.root_plan.count = transfer->root_count;
+        accept.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+        rex_buf_clear(&transfer->pending_body);
+        result = rex_wire_TransferAccept_write(
+            &transfer->pending_body,
+            &accept,
+            0U,
+            err
+        );
+        free(resolved_utf8);
+        if (result != REX_OK) {
+            free(destination_utf8);
+            rex_transfer_free(transfer);
+            return result;
+        }
+        transfer->pending_active = 1;
+        transfer->pending_kind = REX_MSG_TRANSFER_ACCEPT;
+        transfer->pending_data = NULL;
+        transfer->pending_len = transfer->pending_body.len;
+    }
+    free(destination_utf8);
+    *out = transfer;
+    return REX_OK;
+}

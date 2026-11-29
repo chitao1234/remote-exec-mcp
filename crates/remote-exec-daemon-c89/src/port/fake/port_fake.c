@@ -197,6 +197,16 @@ void rex_proc_kill(rex_proc *proc)
     REX_UNUSED(proc);
 }
 
+void rex_proc_finish_output(rex_proc *proc)
+{
+    REX_UNUSED(proc);
+}
+
+void rex_proc_release_retired(rex_proc *proc)
+{
+    REX_UNUSED(proc);
+}
+
 void rex_proc_release(rex_proc *proc)
 {
     REX_UNUSED(proc);

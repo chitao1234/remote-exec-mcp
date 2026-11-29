@@ -59,6 +59,27 @@ static rex_bool rex_parse_u32(const char *text, rex_u32 *out)
     return REX_TRUE;
 }
 
+static rex_bool rex_parse_u64(const char *text, rex_u64 *out)
+{
+    rex_u64 value = 0U;
+    const char *cursor;
+
+    if (text == NULL || out == NULL || *text == '\0')
+        return REX_FALSE;
+    for (cursor = text; *cursor != '\0'; ++cursor) {
+        rex_u64 digit;
+
+        if (*cursor < '0' || *cursor > '9')
+            return REX_FALSE;
+        digit = (rex_u64)(*cursor - '0');
+        if (value > (~(rex_u64)0U - digit) / 10U)
+            return REX_FALSE;
+        value = value * 10U + digit;
+    }
+    *out = value;
+    return REX_TRUE;
+}
+
 static rex_bool rex_parse_bool(const char *text, rex_bool *out)
 {
     if (strcmp(text, "true") == 0 || strcmp(text, "1") == 0) {
@@ -105,6 +126,10 @@ void rex_config_defaults(rex_config *config)
     config->abandon_timeout_ms = 5000U;
     config->replay_window_bytes = 262144U;
     config->broker_disconnect_ttl_seconds = 3600U;
+    config->transfer_max_archive_bytes = REX_U64_C(536870912);
+    config->transfer_max_entry_bytes = REX_U64_C(536870912);
+    config->transfer_max_entries = REX_U64_C(1000000);
+    config->transfer_max_path_bytes = REX_U64_C(32768);
     config->max_envelope_bytes = 1048576U;
     config->log_level = REX_LOG_INFO;
 }
@@ -292,6 +317,42 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                 value,
                 sizeof(config->allowed_brokers)
             );
+        } else if (strcmp(key, "transfer_max_archive_bytes") == 0) {
+            rex_u64 number64;
+
+            if (!rex_parse_u64(value, &number64) || number64 == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid transfer_max_archive_bytes");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->transfer_max_archive_bytes = number64;
+        } else if (strcmp(key, "transfer_max_entry_bytes") == 0) {
+            rex_u64 number64;
+
+            if (!rex_parse_u64(value, &number64) || number64 == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid transfer_max_entry_bytes");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->transfer_max_entry_bytes = number64;
+        } else if (strcmp(key, "transfer_max_entries") == 0) {
+            rex_u64 number64;
+
+            if (!rex_parse_u64(value, &number64) || number64 == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid transfer_max_entries");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->transfer_max_entries = number64;
+        } else if (strcmp(key, "transfer_max_path_bytes") == 0) {
+            rex_u64 number64;
+
+            if (!rex_parse_u64(value, &number64) || number64 == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid transfer_max_path_bytes");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->transfer_max_path_bytes = number64;
         } else if (strcmp(key, "max_envelope_bytes") == 0) {
             if (!rex_parse_u32(value, &number) || number < 4096U) {
                 rex_error_set(err, REX_ERR_INVALID, "invalid max_envelope_bytes");
@@ -314,6 +375,11 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
         || config->spawn_timeout_ms == 0U || config->abandon_timeout_ms == 0U
         || config->replay_window_bytes == 0U
         || config->broker_disconnect_ttl_seconds == 0U
+        || config->transfer_max_archive_bytes == 0U
+        || config->transfer_max_entry_bytes == 0U
+        || config->transfer_max_entries == 0U
+        || config->transfer_max_path_bytes == 0U
+        || config->transfer_max_entry_bytes > config->transfer_max_archive_bytes
         || config->max_envelope_bytes < 4096U) {
         rex_error_set(err, REX_ERR_INVALID, "invalid config limits");
         return REX_ERR_INVALID;

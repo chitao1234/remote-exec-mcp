@@ -13,6 +13,7 @@
 #include "rex/rex_net.h"
 #include "rex/rex_port.h"
 #include "rex/rex_yamux.h"
+#include "rex/rex_transfer.h"
 #include "rex/generated/contract.h"
 #include "rex/generated/messages.h"
 #include "rex/generated/wire_types.h"
@@ -28,10 +29,14 @@ enum {
     REVERSE_STREAM_UNKNOWN,
     REVERSE_STREAM_EXEC,
     REVERSE_STREAM_REQUEST,
-    REVERSE_STREAM_INPUT
+    REVERSE_STREAM_INPUT,
+    REVERSE_STREAM_TRANSFER
 };
 
 #define REVERSE_MAX_STREAMS 32
+#define REVERSE_MAX_TRANSFERS 4U
+#define REVERSE_TRANSFER_FLUSH_BYTES (256U * 1024U)
+#define REVERSE_TRANSFER_FRAMES_PER_TURN 4U
 #define REVERSE_OUTPUT_WINDOW_MARGIN 64U
 #define REVERSE_TX_LIMIT (4U * 1024U * 1024U)
 #define REVERSE_TX_MAX_FRAME (REX_YAMUX_HEADER_LEN + REX_YAMUX_MAX_FRAME_DATA)
@@ -109,6 +114,7 @@ typedef struct {
     int input_rejected;
     rex_u64 deadline_ms;
     exec_session *session;
+    rex_transfer *transfer;
 } exec_stream;
 
 struct exec_session {
@@ -169,6 +175,11 @@ struct link_state {
     rex_size tx_offset;
     rex_u64 handshake_deadline_ms;
     exec_stream streams[REVERSE_MAX_STREAMS];
+    struct {
+        rex_transfer *transfer;
+        rex_u32 stream_id;
+    } transfers[REVERSE_MAX_TRANSFERS];
+    unsigned transfer_count;
 };
 
 typedef struct {
@@ -338,6 +349,7 @@ static void clear_stream(exec_stream *stream)
     stream->input_rejected = 0;
     stream->deadline_ms = 0U;
     stream->session = NULL;
+    stream->transfer = NULL;
 }
 
 static exec_session *find_session_by_token(reverse_context *state, rex_u64 token)
@@ -765,6 +777,330 @@ static rex_result finish_stream_error(
     return finish_stream_reply(state, stream, result, err);
 }
 
+
+static rex_result transfer_send_link(
+    void *ctx,
+    rex_u32 stream_id,
+    rex_message_kind kind,
+    const void *data,
+    rex_size len,
+    rex_error *err
+)
+{
+    link_state *link = (link_state *)ctx;
+    rex_buf envelope;
+    rex_size expected;
+    rex_size accepted = 0U;
+    rex_result result;
+
+    if (link == NULL || link->mux == NULL) {
+        rex_error_set(err, REX_ERR_CLOSED, "transfer link is closed");
+        return REX_ERR_CLOSED;
+    }
+    rex_buf_init(&envelope);
+    result = rex_envelope_encode(&envelope, kind, view_of(data, len), err);
+    expected = envelope.len;
+    if (result == REX_OK) {
+        result = rex_yamux_write_stream(
+            link->mux,
+            stream_id,
+            envelope.data,
+            envelope.len,
+            &accepted,
+            err
+        );
+        if (result == REX_OK && accepted != expected) {
+            rex_error_set(err, REX_ERR_IO, "yamux accepted a partial transfer message");
+            result = REX_ERR_IO;
+        }
+    }
+    rex_buf_free(&envelope);
+    return result;
+}
+
+static rex_u32 transfer_window_link(void *ctx, rex_u32 stream_id)
+{
+    link_state *link = (link_state *)ctx;
+
+    if (link == NULL || link->mux == NULL)
+        return 0U;
+    return rex_yamux_send_window(link->mux, stream_id);
+}
+
+static rex_result transfer_consume_link(
+    void *ctx,
+    rex_u32 stream_id,
+    rex_size len,
+    rex_error *err
+)
+{
+    link_state *link = (link_state *)ctx;
+    rex_result result;
+
+    if (link == NULL || link->mux == NULL)
+        return REX_OK;
+    result = rex_yamux_consume_stream(link->mux, stream_id, len, err);
+    if (result == REX_ERR_INVALID)
+        return REX_OK;
+    return result;
+}
+
+static exec_stream *link_find_stream(link_state *link, rex_u32 stream_id)
+{
+    unsigned index;
+
+    if (link == NULL || stream_id == 0U)
+        return NULL;
+    for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
+        if (link->streams[index].id == stream_id)
+            return &link->streams[index];
+    }
+    return NULL;
+}
+
+static void transfer_abort_slots(link_state *link)
+{
+    unsigned index;
+
+    if (link == NULL)
+        return;
+    for (index = 0U; index < REVERSE_MAX_TRANSFERS; ++index) {
+        if (link->transfers[index].transfer != NULL) {
+            rex_transfer_abort(link->transfers[index].transfer);
+            rex_transfer_free(link->transfers[index].transfer);
+        }
+        link->transfers[index].transfer = NULL;
+        link->transfers[index].stream_id = 0U;
+    }
+    link->transfer_count = 0U;
+}
+
+static void transfer_finish_slot(
+    reverse_context *state,
+    unsigned slot,
+    int finish_stream
+)
+{
+    link_state *link = state->link;
+    rex_transfer *transfer = link->transfers[slot].transfer;
+    rex_u32 stream_id = link->transfers[slot].stream_id;
+
+    if (transfer == NULL)
+        return;
+    if (finish_stream && link->mux != NULL && stream_id != 0U)
+        (void)rex_yamux_finish_stream(link->mux, stream_id, NULL);
+    {
+        exec_stream *stream = link_find_stream(link, stream_id);
+
+        if (stream != NULL)
+            clear_stream(stream);
+    }
+    rex_transfer_free(transfer);
+    link->transfers[slot].transfer = NULL;
+    link->transfers[slot].stream_id = 0U;
+    if (link->transfer_count > 0U)
+        --link->transfer_count;
+}
+
+static void transfer_abort_by_pointer(reverse_context *state, rex_transfer *transfer)
+{
+    link_state *link = state->link;
+    unsigned index;
+
+    if (transfer == NULL)
+        return;
+    for (index = 0U; index < REVERSE_MAX_TRANSFERS; ++index) {
+        if (link->transfers[index].transfer == transfer) {
+            transfer_finish_slot(state, index, 0);
+            return;
+        }
+    }
+    rex_transfer_abort(transfer);
+    rex_transfer_free(transfer);
+}
+
+static rex_result flush_transfers(
+    reverse_context *state,
+    rex_bool *made_progress,
+    rex_error *err
+)
+{
+    link_state *link = state->link;
+    unsigned index;
+    rex_u64 now = rex_port_now_ms(state->daemon->core->port);
+
+    if (link == NULL)
+        return REX_OK;
+    for (index = 0U; index < REVERSE_MAX_TRANSFERS; ++index) {
+        rex_transfer *transfer = link->transfers[index].transfer;
+        rex_result result;
+
+        if (transfer == NULL)
+            continue;
+        {
+            exec_stream *stream = link_find_stream(
+                link,
+                link->transfers[index].stream_id
+            );
+
+            if (stream != NULL && stream->input.len != 0U) {
+                result = rex_transfer_process(
+                    transfer,
+                    &stream->input,
+                    REVERSE_TRANSFER_FRAMES_PER_TURN,
+                    now,
+                    err
+                );
+                if (result != REX_OK) {
+                    transfer_finish_slot(state, index, 0);
+                    continue;
+                }
+            }
+        }
+        result = rex_transfer_flush(
+            transfer,
+            REVERSE_TRANSFER_FLUSH_BYTES,
+            now,
+            err
+        );
+        if (result != REX_OK) {
+            transfer_finish_slot(state, index, 0);
+            continue;
+        }
+        if (rex_transfer_finished(transfer)) {
+            transfer_finish_slot(state, index, 1);
+            *made_progress = REX_TRUE;
+        }
+    }
+    return REX_OK;
+}
+
+static rex_result handle_transfer_open(
+    rex_core *core,
+    reverse_context *state,
+    exec_stream *stream,
+    rex_view body,
+    int importing,
+    rex_error *err
+)
+{
+    rex_transfer_limits limits;
+    rex_transfer_io io;
+    rex_transfer *transfer = NULL;
+    rex_result result;
+    unsigned slot;
+    unsigned index;
+
+    if (state->link->transfer_count >= REVERSE_MAX_TRANSFERS)
+        return finish_stream_error(
+            state,
+            stream,
+            "unavailable",
+            "busy",
+            "transfer capacity reached",
+            err
+        );
+    limits.max_archive_bytes = core->config.transfer_max_archive_bytes;
+    limits.max_entry_bytes = core->config.transfer_max_entry_bytes;
+    limits.max_entries = core->config.transfer_max_entries;
+    limits.max_path_bytes = core->config.transfer_max_path_bytes;
+    limits.max_envelope_bytes = core->config.max_envelope_bytes;
+    limits.request_timeout_ms = core->config.request_timeout_ms;
+    io.ctx = state->link;
+    io.send = transfer_send_link;
+    io.window = transfer_window_link;
+    io.consume = transfer_consume_link;
+    rex_arena_reset(&state->link->arena);
+    if (importing) {
+        rex_wire_ImportOpen open;
+
+        memset(&open, 0, sizeof(open));
+        result = rex_wire_ImportOpen_decode(
+            body,
+            &open,
+            &state->link->arena,
+            0U,
+            err
+        );
+        if (result == REX_OK)
+            result = rex_transfer_import_open(
+                &transfer,
+                &io,
+                stream->id,
+                core->config.daemon_id,
+                state->daemon->instance,
+                &open,
+                &limits,
+                err
+            );
+    } else {
+        rex_wire_ExportOpen open;
+
+        memset(&open, 0, sizeof(open));
+        result = rex_wire_ExportOpen_decode(
+            body,
+            &open,
+            &state->link->arena,
+            0U,
+            err
+        );
+        if (result == REX_OK)
+            result = rex_transfer_export_open(
+                &transfer,
+                &io,
+                stream->id,
+                core->config.daemon_id,
+                state->daemon->instance,
+                &open,
+                &limits,
+                err
+            );
+    }
+    rex_arena_reset(&state->link->arena);
+    if (result != REX_OK || transfer == NULL) {
+        if (transfer != NULL)
+            rex_transfer_free(transfer);
+        return finish_stream_error(
+            state,
+            stream,
+            "invalid_input",
+            "bad_request",
+            "invalid transfer open",
+            err
+        );
+    }
+    for (slot = 0U; slot < REVERSE_MAX_TRANSFERS; ++slot) {
+        if (state->link->transfers[slot].transfer == NULL)
+            break;
+    }
+    if (slot == REVERSE_MAX_TRANSFERS) {
+        rex_transfer_free(transfer);
+        return finish_stream_error(
+            state,
+            stream,
+            "unavailable",
+            "busy",
+            "transfer capacity reached",
+            err
+        );
+    }
+    state->link->transfers[slot].transfer = transfer;
+    state->link->transfers[slot].stream_id = stream->id;
+    ++state->link->transfer_count;
+    stream->role = REVERSE_STREAM_TRANSFER;
+    stream->transfer = transfer;
+    stream->deadline_ms = rex_port_now_ms(core->port)
+        + core->config.request_timeout_ms;
+    rex_transfer_touch(transfer, rex_port_now_ms(core->port));
+    for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
+        if (state->link->streams[index].id == stream->id) {
+            state->link->streams[index].transfer = transfer;
+            break;
+        }
+    }
+    return REX_OK;
+}
+
 static rex_result build_welcome(
     rex_core *core,
     reverse_context *state,
@@ -806,7 +1142,7 @@ static rex_result build_welcome(
     welcome.metadata.capabilities.supports_port_forward = REX_FALSE;
     welcome.metadata.capabilities.supports_file_tools = REX_FALSE;
     welcome.metadata.capabilities.has_supports_transfer = REX_TRUE;
-    welcome.metadata.capabilities.supports_transfer = REX_FALSE;
+    welcome.metadata.capabilities.supports_transfer = REX_TRUE;
     welcome.metadata.supports_image_read = REX_FALSE;
     welcome.metadata.supports_transcript_sink = REX_FALSE;
     welcome.metadata.supports_transfer_compression = REX_FALSE;
@@ -1743,6 +2079,22 @@ static rex_result process_stream_input(
     for (;;) {
         if (stream->id == 0U)
             return REX_OK;
+        if (stream->role == REVERSE_STREAM_TRANSFER) {
+            rex_size before = stream->input.len;
+            rex_result result = rex_transfer_process(
+                stream->transfer,
+                &stream->input,
+                REVERSE_TRANSFER_FRAMES_PER_TURN,
+                rex_port_now_ms(core->port),
+                err
+            );
+
+            if (result != REX_OK)
+                return result;
+            if (stream->input.len == before)
+                return REX_OK;
+            return REX_OK;
+        }
         if (stream->role == REVERSE_STREAM_INPUT) {
             rex_message_kind kind;
             rex_view body;
@@ -1829,6 +2181,28 @@ static rex_result process_stream_input(
                         return result;
                 } else if (kind == REX_MSG_EXEC_WRITE_START) {
                     result = handle_exec_write_start(state, stream, body, err);
+                    if (result != REX_OK)
+                        return result;
+                } else if (kind == REX_MSG_EXPORT_OPEN) {
+                    result = handle_transfer_open(
+                        core,
+                        state,
+                        stream,
+                        body,
+                        0,
+                        err
+                    );
+                    if (result != REX_OK)
+                        return result;
+                } else if (kind == REX_MSG_IMPORT_OPEN) {
+                    result = handle_transfer_open(
+                        core,
+                        state,
+                        stream,
+                        body,
+                        1,
+                        err
+                    );
                     if (result != REX_OK)
                         return result;
                 } else {
@@ -1941,6 +2315,10 @@ static rex_result process_stream_closed(
 {
     if (stream->role == REVERSE_STREAM_INPUT)
         return finish_input_stream(state, stream, err);
+    if (stream->role == REVERSE_STREAM_TRANSFER) {
+        transfer_abort_by_pointer(state, stream->transfer);
+        return REX_OK;
+    }
     clear_stream(stream);
     return REX_OK;
 }
@@ -2445,6 +2823,14 @@ static rex_result expire_timers(
         if (result != REX_OK)
             return result;
     }
+    for (index = 0U; index < REVERSE_MAX_TRANSFERS; ++index) {
+        rex_transfer *transfer = state->link->transfers[index].transfer;
+
+        if (transfer == NULL)
+            continue;
+        if (rex_transfer_expire(transfer, now, err) != REX_OK)
+            return REX_ERR_INTERNAL;
+    }
     {
         rex_result result = expire_retires(state, now, err);
         if (result != REX_OK)
@@ -2561,6 +2947,10 @@ static rex_result handle_stream_event(
         stream = find_stream(state, event->stream_id);
         if (stream != NULL) {
             if (event->type == REX_YAMUX_EV_STREAM_RESET) {
+                if (stream->role == REVERSE_STREAM_TRANSFER) {
+                    transfer_abort_by_pointer(state, stream->transfer);
+                    return REX_OK;
+                }
                 if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL)
                     abandon_session(state, stream->session);
                 clear_stream(stream);
@@ -2750,6 +3140,8 @@ static rex_u32 wait_timeout_ms(reverse_context *state)
         return REVERSE_WAIT_ACTIVE;
     if (state->broker->sessions != NULL)
         return REVERSE_WAIT_ACTIVE;
+    if (state->link->transfer_count != 0U)
+        return REVERSE_WAIT_ACTIVE;
     return REVERSE_WAIT_IDLE;
 }
 
@@ -2822,6 +3214,7 @@ static void link_invalidate(link_state *link)
 {
     unsigned index;
 
+    transfer_abort_slots(link);
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index)
         clear_stream(&link->streams[index]);
     rex_arena_reset(&link->arena);
@@ -2976,6 +3369,9 @@ static rex_result run_link_loop(
         if (result != REX_OK)
             return result;
         result = flush_sessions(state, &made_progress, err);
+        if (result != REX_OK)
+            return result;
+        result = flush_transfers(state, &made_progress, err);
         if (result != REX_OK)
             return result;
         result = pump_transport(state, err);
@@ -3328,6 +3724,9 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         if (result != REX_OK)
             break;
         result = flush_sessions(&state, &made_progress, err);
+        if (result != REX_OK)
+            break;
+        result = flush_transfers(&state, &made_progress, err);
         if (result != REX_OK)
             break;
 

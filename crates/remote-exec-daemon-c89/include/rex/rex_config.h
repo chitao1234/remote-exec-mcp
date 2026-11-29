@@ -32,6 +32,10 @@ typedef struct {
     rex_u32 abandon_timeout_ms;
     rex_u32 replay_window_bytes;
     rex_u32 broker_disconnect_ttl_seconds;
+    rex_u64 transfer_max_archive_bytes;
+    rex_u64 transfer_max_entry_bytes;
+    rex_u64 transfer_max_entries;
+    rex_u64 transfer_max_path_bytes;
     char expected_broker_id[64];
     char allowed_brokers[256];
     rex_u32 max_envelope_bytes;

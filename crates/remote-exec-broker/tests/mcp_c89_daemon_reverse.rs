@@ -306,27 +306,7 @@ async fn c89_reverse_target_becomes_healthy() {
         .iter()
         .find(|target| target["name"] == TARGET)
         .unwrap();
-    assert_eq!(target["daemon_info"]["supports_transfer"], false);
-
-    let result = deployment
-        .broker
-        .call_tool(
-            "transfer_files",
-            &json!({
-                "source": {"target": TARGET, "path": "/source"},
-                "destination": {"target": "local", "path": deployment._tempdir.path().join("destination")},
-                "create_parent": false,
-            }),
-        )
-        .await
-        .unwrap();
-    assert!(result.is_error, "{}", result.text_output());
-    let error = &result.structured_content["error"];
-    assert_eq!(error["code"], "transfer_source_unsupported", "{error}");
-    assert_eq!(
-        error["details"]["reason"], "transfer_not_supported",
-        "{error}"
-    );
+    assert_eq!(target["daemon_info"]["supports_transfer"], true);
 }
 
 #[cfg(target_os = "linux")]
@@ -376,6 +356,310 @@ async fn c89_exec_reports_nonzero_exit_and_large_output() {
     assert_eq!(large["status"], "exited", "{large}");
     assert_eq!(large["exit_code"], 0, "{large}");
     assert!(large["total_bytes"].as_u64().unwrap() >= 300_000, "{large}");
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_transfer_roundtrip() {
+    let deployment = Deployment::spawn().await;
+    let source = deployment._tempdir.path().join("transfer-source.txt");
+    let destination = deployment._tempdir.path().join("transfer-destination.txt");
+    std::fs::write(&source, b"c89 transfer payload").expect("write transfer source");
+    let result = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": source.display().to_string()},
+                "destination": {"target": TARGET, "path": destination.display().to_string()},
+                "overwrite": "fail",
+                "destination_mode": "exact",
+                "create_parent": true
+            }),
+        )
+        .await
+        .expect("transfer_files");
+    if result.is_error {
+        eprintln!("broker log:\n{}", deployment.broker.logs());
+    }
+    assert!(!result.is_error, "{}", result.text_output());
+    assert_eq!(
+        std::fs::read_to_string(&destination).expect("read transfer destination"),
+        "c89 transfer payload"
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_transfer_directory_and_exclude() {
+    let deployment = Deployment::spawn().await;
+    let root = deployment._tempdir.path();
+    let source = root.join("transfer-source-dir");
+    let destination = root.join("transfer-destination-dir");
+    std::fs::create_dir_all(source.join("sub")).expect("create source dir");
+    std::fs::write(source.join("keep.txt"), b"keep").expect("write keep");
+    std::fs::write(source.join("skip.log"), b"skip").expect("write skip");
+    std::fs::write(source.join("sub/keep.txt"), b"nested").expect("write nested");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("keep.txt", source.join("link.txt")).expect("create symlink");
+
+    let result = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": source.display().to_string()},
+                "destination": {"target": TARGET, "path": destination.display().to_string()},
+                "exclude": ["*.log"],
+                "overwrite": "merge",
+                "destination_mode": "auto",
+                "symlink_mode": "preserve",
+                "create_parent": true
+            }),
+        )
+        .await
+        .expect("transfer_files");
+    if result.is_error {
+        eprintln!("broker log:\n{}", deployment.broker.logs());
+    }
+    assert!(!result.is_error, "{}", result.text_output());
+    assert_eq!(
+        std::fs::read_to_string(destination.join("keep.txt")).expect("read keep"),
+        "keep"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("sub/keep.txt")).expect("read nested"),
+        "nested"
+    );
+    assert!(!destination.join("skip.log").exists());
+    #[cfg(unix)]
+    assert_eq!(
+        std::fs::read_link(destination.join("link.txt")).expect("read symlink"),
+        std::path::PathBuf::from("keep.txt")
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_transfer_overwrite_modes() {
+    let deployment = Deployment::spawn().await;
+    let root = deployment._tempdir.path();
+    let source = root.join("overwrite-source.txt");
+    let destination = root.join("overwrite-destination.txt");
+    std::fs::write(&source, b"new").expect("write source");
+    std::fs::write(&destination, b"old").expect("write destination");
+
+    let failed = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": source.display().to_string()},
+                "destination": {"target": TARGET, "path": destination.display().to_string()},
+                "overwrite": "fail",
+                "destination_mode": "exact",
+                "create_parent": false
+            }),
+        )
+        .await
+        .expect("transfer_files fail");
+    assert!(failed.is_error, "{}", failed.text_output());
+    assert_eq!(
+        failed.structured_content["error"]["code"],
+        "transfer_destination_exists"
+    );
+
+    let merged = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": source.display().to_string()},
+                "destination": {"target": TARGET, "path": destination.display().to_string()},
+                "overwrite": "merge",
+                "destination_mode": "exact",
+                "create_parent": false
+            }),
+        )
+        .await
+        .expect("transfer_files merge");
+    assert!(!merged.is_error, "{}", merged.text_output());
+    assert_eq!(std::fs::read(&destination).expect("read merged"), b"new");
+
+    let source_dir = root.join("replace-source-dir");
+    let destination_dir = root.join("replace-destination-dir");
+    std::fs::create_dir_all(&source_dir).expect("create replace source");
+    std::fs::write(source_dir.join("kept.txt"), b"kept").expect("write replace source");
+    std::fs::create_dir_all(&destination_dir).expect("create replace destination");
+    std::fs::write(destination_dir.join("stale.txt"), b"stale").expect("write stale");
+    let replaced = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": source_dir.display().to_string()},
+                "destination": {"target": TARGET, "path": destination_dir.display().to_string()},
+                "overwrite": "replace",
+                "destination_mode": "exact",
+                "create_parent": false
+            }),
+        )
+        .await
+        .expect("transfer_files replace");
+    assert!(!replaced.is_error, "{}", replaced.text_output());
+    assert!(destination_dir.join("kept.txt").exists());
+    assert!(!destination_dir.join("stale.txt").exists());
+    assert_eq!(
+        replaced.structured_content["destination_state"],
+        "replaced",
+        "{}",
+        replaced.text_output()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_transfer_rejects_relative_paths() {
+    let deployment = Deployment::spawn().await;
+    let destination = deployment._tempdir.path().join("relative-destination.txt");
+
+    let result = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": "relative-source.txt"},
+                "destination": {"target": TARGET, "path": destination.display().to_string()},
+                "overwrite": "merge",
+                "destination_mode": "exact",
+                "create_parent": true
+            }),
+        )
+        .await
+        .expect("transfer_files relative");
+    assert!(result.is_error, "{}", result.text_output());
+    assert_eq!(
+        result.structured_content["error"]["code"],
+        "transfer_path_not_absolute",
+        "{}",
+        result.text_output()
+    );
+
+    let source = deployment._tempdir.path().join("relative-source.txt");
+    std::fs::write(&source, b"x").expect("write source");
+    let result = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": source.display().to_string()},
+                "destination": {"target": TARGET, "path": "relative-destination.txt"},
+                "overwrite": "merge",
+                "destination_mode": "exact",
+                "create_parent": true
+            }),
+        )
+        .await
+        .expect("transfer_files relative destination");
+    assert!(result.is_error, "{}", result.text_output());
+    assert_eq!(
+        result.structured_content["error"]["code"],
+        "transfer_path_not_absolute",
+        "{}",
+        result.text_output()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_transfer_multi_root_and_parents() {
+    let deployment = Deployment::spawn().await;
+    let root = deployment._tempdir.path();
+    let source_a = root.join("multi-a.txt");
+    let source_b = root.join("multi-b.txt");
+    let destination = root.join("multi-destination");
+    let missing_parent_destination = root.join("missing-parent/child/file.txt");
+    std::fs::write(&source_a, b"a").expect("write a");
+    std::fs::write(&source_b, b"b").expect("write b");
+    std::fs::create_dir_all(&destination).expect("create destination");
+
+    let missing_parent = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": source_a.display().to_string()},
+                "destination": {"target": TARGET, "path": missing_parent_destination.display().to_string()},
+                "overwrite": "merge",
+                "destination_mode": "exact",
+                "create_parent": false
+            }),
+        )
+        .await
+        .expect("transfer_files missing parent");
+    assert!(missing_parent.is_error, "{}", missing_parent.text_output());
+    assert_eq!(
+        missing_parent.structured_content["error"]["code"],
+        "transfer_parent_missing",
+        "{}",
+        missing_parent.text_output()
+    );
+
+    let created_parent_destination = root.join("created-parent/child/file.txt");
+    let created_parent = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "source": {"target": TARGET, "path": source_a.display().to_string()},
+                "destination": {"target": TARGET, "path": created_parent_destination.display().to_string()},
+                "overwrite": "merge",
+                "destination_mode": "exact",
+                "create_parent": true
+            }),
+        )
+        .await
+        .expect("transfer_files create parent");
+    assert!(!created_parent.is_error, "{}", created_parent.text_output());
+    assert_eq!(
+        std::fs::read_to_string(&created_parent_destination).expect("read created parent file"),
+        "a"
+    );
+
+    let multi = deployment
+        .broker
+        .call_tool(
+            "transfer_files",
+            &json!({
+                "sources": [
+                    {"target": TARGET, "path": source_a.display().to_string()},
+                    {"target": TARGET, "path": source_b.display().to_string()}
+                ],
+                "destination": {"target": TARGET, "path": destination.display().to_string()},
+                "overwrite": "merge",
+                "destination_mode": "into_directory",
+                "create_parent": true
+            }),
+        )
+        .await
+        .expect("transfer_files multi");
+    assert!(!multi.is_error, "{}", multi.text_output());
+    assert_eq!(
+        std::fs::read_to_string(destination.join("multi-a.txt")).expect("read a"),
+        "a"
+    );
+    assert_eq!(
+        std::fs::read_to_string(destination.join("multi-b.txt")).expect("read b"),
+        "b"
+    );
+    assert_eq!(multi.structured_content["source_type"], "multiple");
+    assert_eq!(multi.structured_content["files_copied"].as_u64(), Some(2));
+    assert_eq!(
+        multi.structured_content["committed_paths"]
+            .as_array()
+            .map(Vec::len),
+        Some(2)
+    );
 }
 
 #[tokio::test]

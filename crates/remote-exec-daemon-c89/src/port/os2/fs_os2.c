@@ -1,0 +1,490 @@
+#define INCL_DOS
+#define INCL_DOSERRORS
+#include <os2.h>
+
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "rex/rex_fs.h"
+
+struct rex_fs_file {
+    FILE *file;
+};
+
+struct rex_fs_dir {
+    HDIR hdir;
+    FILEFINDBUF3 buffer;
+    ULONG count;
+    int first;
+    char *spec;
+};
+
+void rex_fs_error_clear(rex_fs_error *err)
+{
+    if (err == NULL)
+        return;
+    err->reason = REX_FS_REASON_NONE;
+    err->native = 0;
+}
+
+static void fs_error_set(rex_fs_error *err, rex_fs_reason reason, int native)
+{
+    if (err == NULL)
+        return;
+    err->reason = reason;
+    err->native = native;
+}
+
+static rex_fs_reason reason_from_os2(APIRET rc)
+{
+    switch (rc) {
+    case ERROR_FILE_NOT_FOUND:
+    case ERROR_PATH_NOT_FOUND:
+        return REX_FS_REASON_NOT_FOUND;
+    case ERROR_ACCESS_DENIED:
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_INVALID_ACCESS:
+        return REX_FS_REASON_DENIED;
+    case ERROR_FILE_EXISTS:
+    case ERROR_ALREADY_EXISTS:
+        return REX_FS_REASON_EXISTS;
+    case ERROR_BUFFER_OVERFLOW:
+    case ERROR_FILENAME_EXCED_RANGE:
+        return REX_FS_REASON_NAME_TOO_LONG;
+    case ERROR_NOT_ENOUGH_MEMORY:
+        return REX_FS_REASON_NOMEM;
+    case ERROR_INVALID_NAME:
+        return REX_FS_REASON_INVALID;
+    case ERROR_DIR_NOT_EMPTY:
+        return REX_FS_REASON_OTHER;
+    default:
+        return REX_FS_REASON_OTHER;
+    }
+}
+
+static rex_result result_from_reason(rex_fs_reason reason)
+{
+    switch (reason) {
+    case REX_FS_REASON_NOMEM:
+        return REX_ERR_NOMEM;
+    case REX_FS_REASON_UNSUPPORTED:
+        return REX_ERR_UNSUPPORTED;
+    case REX_FS_REASON_INVALID:
+        return REX_ERR_INVALID;
+    default:
+        return REX_ERR_IO;
+    }
+}
+
+static rex_fs_reason reason_from_errno(int value)
+{
+    switch (value) {
+    case ENOENT:
+        return REX_FS_REASON_NOT_FOUND;
+    case EEXIST:
+        return REX_FS_REASON_EXISTS;
+    case EACCES:
+    case EPERM:
+        return REX_FS_REASON_DENIED;
+    case ENOTDIR:
+        return REX_FS_REASON_NOT_DIRECTORY;
+    case EISDIR:
+        return REX_FS_REASON_IS_DIRECTORY;
+    case ENAMETOOLONG:
+        return REX_FS_REASON_NAME_TOO_LONG;
+    case ENOSPC:
+        return REX_FS_REASON_NO_SPACE;
+    case ENOMEM:
+        return REX_FS_REASON_NOMEM;
+    case EINVAL:
+        return REX_FS_REASON_INVALID;
+    default:
+        return REX_FS_REASON_OTHER;
+    }
+}
+
+static rex_result fail_errno(rex_fs_error *err, int value)
+{
+    rex_fs_reason reason = reason_from_errno(value);
+
+    fs_error_set(err, reason, value);
+    return result_from_reason(reason);
+}
+
+static rex_result fail_os2(rex_fs_error *err, APIRET rc)
+{
+    rex_fs_reason reason = reason_from_os2(rc);
+
+    fs_error_set(err, reason, (int)rc);
+    return result_from_reason(reason);
+}
+
+static void fill_meta(const FILESTATUS3 *st, rex_fs_meta *out)
+{
+    out->size = (rex_u64)st->cbFile;
+    out->mode = 0U;
+    out->kind = (st->attrFile & FILE_DIRECTORY)
+        ? REX_FS_KIND_DIRECTORY
+        : REX_FS_KIND_FILE;
+}
+
+static rex_result query_path(
+    const char *path,
+    rex_fs_meta *out,
+    rex_fs_error *err
+)
+{
+    FILESTATUS3 status;
+    APIRET rc;
+
+    rex_fs_error_clear(err);
+    if (path == NULL || out == NULL)
+        return REX_ERR_INVALID;
+    memset(&status, 0, sizeof(status));
+    rc = DosQueryPathInfo((PSZ)path, FIL_STANDARD, &status, sizeof(status));
+    if (rc != NO_ERROR)
+        return fail_os2(err, rc);
+    fill_meta(&status, out);
+    return REX_OK;
+}
+
+rex_result rex_fs_lstat(const char *path, rex_fs_meta *out, rex_fs_error *err)
+{
+    return query_path(path, out, err);
+}
+
+rex_result rex_fs_stat(const char *path, rex_fs_meta *out, rex_fs_error *err)
+{
+    return query_path(path, out, err);
+}
+
+rex_result rex_fs_realpath(
+    const char *path,
+    char *out,
+    rex_size capacity,
+    rex_fs_error *err
+)
+{
+    rex_fs_error_clear(err);
+    if (path == NULL || out == NULL || capacity == 0U)
+        return REX_ERR_INVALID;
+    if (_fullpath(out, path, capacity) == NULL) {
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        return REX_ERR_IO;
+    }
+    return REX_OK;
+}
+
+rex_result rex_fs_resolve_absolute(
+    const char *path,
+    char *out,
+    rex_size capacity,
+    rex_fs_error *err
+)
+{
+    rex_fs_error_clear(err);
+    if (path == NULL || out == NULL || capacity == 0U)
+        return REX_ERR_INVALID;
+    if (!(path[0] == '\\' || (path[0] != '\0' && path[1] == ':'))) {
+        fs_error_set(err, REX_FS_REASON_INVALID, 0);
+        return REX_ERR_INVALID;
+    }
+    if (_fullpath(out, path, capacity) == NULL) {
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        return REX_ERR_IO;
+    }
+    return REX_OK;
+}
+
+rex_result rex_fs_open_read(
+    const char *path,
+    rex_fs_file **out,
+    rex_fs_error *err
+)
+{
+    rex_fs_file *file;
+    FILE *handle;
+
+    rex_fs_error_clear(err);
+    if (path == NULL || out == NULL)
+        return REX_ERR_INVALID;
+    *out = NULL;
+    handle = fopen(path, "rb");
+    if (handle == NULL)
+        return fail_errno(err, errno);
+    file = (rex_fs_file *)calloc(1U, sizeof(*file));
+    if (file == NULL) {
+        fclose(handle);
+        fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+        return REX_ERR_NOMEM;
+    }
+    file->file = handle;
+    *out = file;
+    return REX_OK;
+}
+
+rex_result rex_fs_open_write(
+    const char *path,
+    rex_fs_file **out,
+    rex_fs_error *err
+)
+{
+    rex_fs_file *file;
+    FILE *handle;
+
+    rex_fs_error_clear(err);
+    if (path == NULL || out == NULL)
+        return REX_ERR_INVALID;
+    *out = NULL;
+    handle = fopen(path, "wb");
+    if (handle == NULL)
+        return fail_errno(err, errno);
+    file = (rex_fs_file *)calloc(1U, sizeof(*file));
+    if (file == NULL) {
+        fclose(handle);
+        fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+        return REX_ERR_NOMEM;
+    }
+    file->file = handle;
+    *out = file;
+    return REX_OK;
+}
+
+rex_result rex_fs_read(
+    rex_fs_file *file,
+    void *data,
+    rex_size capacity,
+    rex_size *got,
+    rex_fs_error *err
+)
+{
+    size_t read;
+
+    rex_fs_error_clear(err);
+    if (file == NULL || got == NULL || (data == NULL && capacity != 0U))
+        return REX_ERR_INVALID;
+    *got = 0U;
+    read = fread(data, 1U, capacity, file->file);
+    if (read == 0U && ferror(file->file)) {
+        fs_error_set(err, REX_FS_REASON_OTHER, errno);
+        return REX_ERR_IO;
+    }
+    *got = (rex_size)read;
+    return REX_OK;
+}
+
+rex_result rex_fs_write(
+    rex_fs_file *file,
+    const void *data,
+    rex_size len,
+    rex_size *written,
+    rex_fs_error *err
+)
+{
+    size_t wrote;
+
+    rex_fs_error_clear(err);
+    if (file == NULL || written == NULL || (data == NULL && len != 0U))
+        return REX_ERR_INVALID;
+    *written = 0U;
+    wrote = fwrite(data, 1U, len, file->file);
+    if (wrote == 0U && ferror(file->file)) {
+        fs_error_set(err, REX_FS_REASON_OTHER, errno);
+        return REX_ERR_IO;
+    }
+    *written = (rex_size)wrote;
+    return REX_OK;
+}
+
+void rex_fs_close_file(rex_fs_file *file)
+{
+    if (file == NULL)
+        return;
+    fclose(file->file);
+    free(file);
+}
+
+rex_result rex_fs_mkdir(const char *path, rex_u32 mode, rex_fs_error *err)
+{
+    APIRET rc;
+
+    REX_UNUSED(mode);
+    rex_fs_error_clear(err);
+    if (path == NULL)
+        return REX_ERR_INVALID;
+    rc = DosCreateDir((PSZ)path, NULL);
+    if (rc != NO_ERROR)
+        return fail_os2(err, rc);
+    return REX_OK;
+}
+
+rex_result rex_fs_rmdir(const char *path, rex_fs_error *err)
+{
+    APIRET rc;
+
+    rex_fs_error_clear(err);
+    if (path == NULL)
+        return REX_ERR_INVALID;
+    rc = DosDeleteDir((PSZ)path);
+    if (rc != NO_ERROR)
+        return fail_os2(err, rc);
+    return REX_OK;
+}
+
+rex_result rex_fs_unlink(const char *path, rex_fs_error *err)
+{
+    APIRET rc;
+
+    rex_fs_error_clear(err);
+    if (path == NULL)
+        return REX_ERR_INVALID;
+    rc = DosDelete((PSZ)path);
+    if (rc != NO_ERROR)
+        return fail_os2(err, rc);
+    return REX_OK;
+}
+
+rex_result rex_fs_readlink(
+    const char *path,
+    char *out,
+    rex_size capacity,
+    rex_fs_error *err
+)
+{
+    REX_UNUSED(path);
+    REX_UNUSED(out);
+    REX_UNUSED(capacity);
+    rex_fs_error_clear(err);
+    fs_error_set(err, REX_FS_REASON_UNSUPPORTED, 0);
+    return REX_ERR_UNSUPPORTED;
+}
+
+rex_result rex_fs_symlink(
+    const char *target,
+    const char *path,
+    rex_fs_error *err
+)
+{
+    REX_UNUSED(target);
+    REX_UNUSED(path);
+    rex_fs_error_clear(err);
+    fs_error_set(err, REX_FS_REASON_UNSUPPORTED, 0);
+    return REX_ERR_UNSUPPORTED;
+}
+
+rex_result rex_fs_chmod(const char *path, rex_u32 mode, rex_fs_error *err)
+{
+    REX_UNUSED(path);
+    REX_UNUSED(mode);
+    rex_fs_error_clear(err);
+    return REX_OK;
+}
+
+rex_result rex_fs_opendir(
+    const char *path,
+    rex_fs_dir **out,
+    rex_fs_error *err
+)
+{
+    rex_fs_dir *dir;
+    rex_size length;
+    rex_size capacity;
+
+    rex_fs_error_clear(err);
+    if (path == NULL || out == NULL)
+        return REX_ERR_INVALID;
+    *out = NULL;
+    length = strlen(path);
+    capacity = length + 3U;
+    dir = (rex_fs_dir *)calloc(1U, sizeof(*dir));
+    if (dir == NULL) {
+        fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+        return REX_ERR_NOMEM;
+    }
+    dir->spec = (char *)malloc(capacity);
+    if (dir->spec == NULL) {
+        free(dir);
+        fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+        return REX_ERR_NOMEM;
+    }
+    memcpy(dir->spec, path, length);
+    if (length == 0U || (path[length - 1U] != '\\' && path[length - 1U] != '/')) {
+        dir->spec[length++] = '\\';
+    }
+    dir->spec[length++] = '*';
+    dir->spec[length] = '\0';
+    dir->hdir = (HDIR)0xFFFF;
+    dir->first = 1;
+    *out = dir;
+    return REX_OK;
+}
+
+rex_result rex_fs_readdir(
+    rex_fs_dir *dir,
+    char *name,
+    rex_size capacity,
+    rex_fs_meta *meta,
+    int *has_entry,
+    rex_fs_error *err
+)
+{
+    APIRET rc;
+
+    rex_fs_error_clear(err);
+    if (dir == NULL || name == NULL || meta == NULL || has_entry == NULL)
+        return REX_ERR_INVALID;
+    *has_entry = 0;
+    memset(&dir->buffer, 0, sizeof(dir->buffer));
+    dir->count = 1U;
+    if (dir->first) {
+        rc = DosFindFirst(
+            dir->spec,
+            &dir->hdir,
+            FILE_READONLY | FILE_HIDDEN | FILE_SYSTEM | FILE_DIRECTORY | FILE_ARCHIVED,
+            &dir->buffer,
+            sizeof(dir->buffer),
+            &dir->count,
+            FIL_STANDARD
+        );
+        dir->first = 0;
+    } else {
+        dir->count = 1U;
+        rc = DosFindNext(
+            dir->hdir,
+            &dir->buffer,
+            sizeof(dir->buffer),
+            &dir->count
+        );
+    }
+    if (rc == ERROR_NO_MORE_FILES || dir->count == 0U)
+        return REX_OK;
+    if (rc != NO_ERROR)
+        return fail_os2(err, rc);
+    if ((rex_size)dir->buffer.cchName + 1U > capacity) {
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        return REX_ERR_IO;
+    }
+    memcpy(name, dir->buffer.achName, (rex_size)dir->buffer.cchName);
+    name[dir->buffer.cchName] = '\0';
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
+        return rex_fs_readdir(dir, name, capacity, meta, has_entry, err);
+    meta->size = (rex_u64)dir->buffer.cbFile;
+    meta->mode = 0U;
+    meta->kind = (dir->buffer.attrFile & FILE_DIRECTORY)
+        ? REX_FS_KIND_DIRECTORY
+        : REX_FS_KIND_FILE;
+    *has_entry = 1;
+    return REX_OK;
+}
+
+void rex_fs_close_dir(rex_fs_dir *dir)
+{
+    if (dir == NULL)
+        return;
+    if (dir->hdir != (HDIR)0 && dir->hdir != (HDIR)0xFFFF)
+        DosFindClose(dir->hdir);
+    free(dir->spec);
+    free(dir);
+}

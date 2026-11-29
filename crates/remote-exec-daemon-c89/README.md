@@ -25,6 +25,7 @@ Configuration: `config/daemon-c89.example.ini`.
 
 ## Scope
 
-Reverse mode, exec only, plain TCP. No TLS, PTY, replay, transfer, or sandbox.
+Reverse and direct modes, exec with replay/resume, and file transfer. Plain TCP.
+No TLS, PTY, forwarding, apply_patch, transcript, or sandbox.
 
 Optional OS/2 debugger: `make supervisor`; see `tools/supervisor/README.md`.
