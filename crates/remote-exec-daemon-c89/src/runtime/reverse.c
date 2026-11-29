@@ -3288,7 +3288,7 @@ static rex_result wait_backoff(
 {
     rex_u64 deadline = rex_port_now_ms(core->port) + (rex_u64)delay_ms;
 
-    while (!core->stopping && !rex_port_stop_requested(core->port)) {
+    while (!core->stop_requested && !rex_port_stop_requested(core->port)) {
         rex_u64 now = rex_port_now_ms(core->port);
         rex_u32 wait_ms;
         rex_event event;
@@ -3386,7 +3386,7 @@ static rex_result run_link_loop(
         unsigned processed = 0U;
         rex_event event;
 
-        if (core->stopping || rex_port_stop_requested(core->port))
+        if (core->stop_requested || rex_port_stop_requested(core->port))
             return REX_OK;
         result = process_port_events(core, state, err);
         if (result != REX_OK)
@@ -3466,7 +3466,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
     link_init(&link);
 
     for (;;) {
-        if (core->stopping || rex_port_stop_requested(core->port)) {
+        if (core->stop_requested || rex_port_stop_requested(core->port)) {
             core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
@@ -3484,7 +3484,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
             result = wait_backoff(core, &state, backoff, err);
             if (result != REX_OK)
                 break;
-            if (core->stopping || rex_port_stop_requested(core->port)) {
+            if (core->stop_requested || rex_port_stop_requested(core->port)) {
                 core->stop_reason = REX_STOP_SIGNAL;
                 break;
             }
@@ -3495,7 +3495,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
         result = run_link_loop(core, &state, err);
         if (link.state == REVERSE_DONE)
             backoff = REVERSE_RECONNECT_MIN_MS;
-        if (core->stopping || rex_port_stop_requested(core->port)) {
+        if (core->stop_requested || rex_port_stop_requested(core->port)) {
             core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
@@ -3672,7 +3672,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         rex_bool lost = REX_FALSE;
         rex_u64 now;
 
-        if (core->stopping || rex_port_stop_requested(core->port)) {
+        if (core->stop_requested || rex_port_stop_requested(core->port)) {
             core->stop_reason = REX_STOP_SIGNAL;
             break;
         }

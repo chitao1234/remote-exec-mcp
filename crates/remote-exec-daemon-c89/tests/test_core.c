@@ -96,6 +96,7 @@ static void test_stop_reason_names(void)
     CHECK(strcmp(rex_stop_reason_name(REX_STOP_SHUTDOWN), "shutdown") == 0);
     CHECK(strcmp(rex_stop_reason_name(REX_STOP_COMPLETED), "completed") == 0);
     CHECK(strcmp(rex_stop_reason_name(REX_STOP_ERROR), "error") == 0);
+    CHECK(strcmp(rex_stop_reason_name((rex_stop_reason)99), "invalid") == 0);
 }
 
 static void test_fake_events(void)

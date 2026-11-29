@@ -17,8 +17,9 @@ const char *rex_stop_reason_name(rex_stop_reason reason)
     case REX_STOP_ERROR:
         return "error";
     case REX_STOP_NONE:
-    default:
         return "none";
+    default:
+        return "invalid";
     }
 }
 
@@ -39,7 +40,7 @@ rex_result rex_core_init(
     memset(core, 0, sizeof(*core));
     core->port = port;
     core->config = *config;
-    core->stopping = REX_FALSE;
+    core->stop_requested = REX_FALSE;
     core->stop_reason = REX_STOP_NONE;
 
     if (config->max_open_sessions >= 64U)
@@ -70,7 +71,18 @@ void rex_core_shutdown(rex_core *core)
 void rex_core_request_stop(rex_core *core)
 {
     if (core != NULL)
-        core->stopping = REX_TRUE;
+        core->stop_requested = REX_TRUE;
+}
+
+static void self_test_failed(rex_core *core, rex_result result, const rex_error *err)
+{
+    rex_log_line line;
+
+    core->stop_reason = REX_STOP_ERROR;
+    rex_log_begin(&line, REX_LOG_ERROR, "self_test", "failed");
+    rex_log_result(&line, result);
+    rex_log_str(&line, "message", (err != NULL) ? err->message : "");
+    rex_log_flush(core->port, &line);
 }
 
 static int self_test_contains(const rex_buf *output, const char *marker)
@@ -123,8 +135,10 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = 10000U;
     result = rex_spawn(core->port, &request, 1U, &proc, err);
-    if (result != REX_OK)
+    if (result != REX_OK) {
+        self_test_failed(core, result, err);
         return result;
+    }
     rex_buf_init(&output);
     deadline = rex_port_now_ms(core->port) + 10000U;
     for (;;) {
@@ -183,12 +197,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         }
     }
     if (result != REX_OK) {
-        rex_log_line line;
-        core->stop_reason = REX_STOP_ERROR;
-        rex_log_begin(&line, REX_LOG_ERROR, "self_test", "failed");
-        rex_log_result(&line, result);
-        rex_log_str(&line, "message", (err != NULL) ? err->message : "");
-        rex_log_flush(core->port, &line);
+        self_test_failed(core, result, err);
         rex_proc_kill(proc);
     } else {
         rex_log_line line;

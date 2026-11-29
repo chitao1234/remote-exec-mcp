@@ -17,7 +17,7 @@ typedef struct {
     rex_port *port;
     rex_config config;
     rex_block_pool blocks;
-    rex_bool stopping;
+    rex_bool stop_requested;
     rex_stop_reason stop_reason;
     rex_u64 started_ms;
 } rex_core;
