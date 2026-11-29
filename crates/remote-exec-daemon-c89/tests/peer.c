@@ -5967,6 +5967,95 @@ static void test_transfer_large_file(peer *self)
     remove(destination);
 }
 
+static void test_transfer_nested_large(peer *self)
+{
+    enum { NESTED_LARGE = 1024U * 1024U };
+    char source_dir[PEER_PATH_BYTES];
+    char source_sub[PEER_PATH_BYTES];
+    char source_file[PEER_PATH_BYTES];
+    char destination_dir[PEER_PATH_BYTES];
+    char destination_sub[PEER_PATH_BYTES];
+    char destination_file[PEER_PATH_BYTES];
+    rex_wire_TransferComplete complete;
+    char separator = self->environment.os2 ? '\\' : '/';
+
+    if (!build_path(
+            self->request_workdir,
+            "transfer-nested-source",
+            separator,
+            source_dir,
+            sizeof(source_dir)
+        )
+        || !build_path(source_dir, "sub", separator, source_sub, sizeof(source_sub))
+        || !build_path(
+            source_sub,
+            "large.bin",
+            separator,
+            source_file,
+            sizeof(source_file)
+        )
+        || !build_path(
+            self->request_workdir,
+            "transfer-nested-destination",
+            separator,
+            destination_dir,
+            sizeof(destination_dir)
+        )
+        || !build_path(
+            destination_dir,
+            "sub",
+            separator,
+            destination_sub,
+            sizeof(destination_sub)
+        )
+        || !build_path(
+            destination_sub,
+            "large.bin",
+            separator,
+            destination_file,
+            sizeof(destination_file)
+        )) {
+        FAIL(self, "cannot build nested large paths");
+        return;
+    }
+    remove(source_file);
+    remove(destination_file);
+    peer_rmdir(source_sub);
+    peer_rmdir(source_dir);
+    peer_rmdir(destination_sub);
+    peer_rmdir(destination_dir);
+    if (peer_mkdir(source_dir) != 0 || peer_mkdir(source_sub) != 0) {
+        FAIL(self, "cannot create nested large source");
+        return;
+    }
+    peer_write_pattern(source_file, NESTED_LARGE);
+    if (!peer_transfer(
+            self,
+            source_dir,
+            destination_dir,
+            REX_WIRE_TRANSFER_MODE_EXACT,
+            REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+            REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+            NULL,
+            &complete
+        ))
+        return;
+    CHECK_INT(self, "transfer nested large files", 1, (long)complete.files);
+    CHECK_INT(self, "transfer nested large bytes", NESTED_LARGE, (long)complete.bytes);
+    CHECK_INT(
+        self,
+        "transfer nested large content",
+        1,
+        peer_check_pattern_file(destination_file, NESTED_LARGE)
+    );
+    remove(source_file);
+    remove(destination_file);
+    peer_rmdir(source_sub);
+    peer_rmdir(source_dir);
+    peer_rmdir(destination_sub);
+    peer_rmdir(destination_dir);
+}
+
 static void test_transfer_relative_rejected(peer *self)
 {
     rex_wire_ExportOpen open;
@@ -6520,6 +6609,7 @@ static const peer_case peer_cases[] = {
     { "transfer file", test_transfer_file },
     { "transfer directory exclude", test_transfer_directory_exclude },
     { "transfer huge file", test_transfer_large_file },
+    { "transfer nested large", test_transfer_nested_large },
     { "transfer relative rejected", test_transfer_relative_rejected },
     { "transfer overwrite modes", test_transfer_overwrite_modes },
     { "transfer special files", test_transfer_special_files },

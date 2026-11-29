@@ -5,6 +5,23 @@
 
 #include "rex/rex_buf.h"
 
+const char *rex_stop_reason_name(rex_stop_reason reason)
+{
+    switch (reason) {
+    case REX_STOP_SIGNAL:
+        return "signal";
+    case REX_STOP_SHUTDOWN:
+        return "shutdown";
+    case REX_STOP_COMPLETED:
+        return "completed";
+    case REX_STOP_ERROR:
+        return "error";
+    case REX_STOP_NONE:
+    default:
+        return "none";
+    }
+}
+
 rex_result rex_core_init(
     rex_core *core,
     rex_port *port,
@@ -23,7 +40,7 @@ rex_result rex_core_init(
     core->port = port;
     core->config = *config;
     core->stopping = REX_FALSE;
-    core->stop_reason = "none";
+    core->stop_reason = REX_STOP_NONE;
 
     if (config->max_open_sessions >= 64U)
         block_count = 256U;
@@ -90,7 +107,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     }
     port_name = rex_port_name(core->port);
     if (strcmp(port_name, "fake") == 0) {
-        core->stop_reason = "completed";
+        core->stop_reason = REX_STOP_COMPLETED;
         {
             rex_log_line line;
             rex_log_begin(&line, REX_LOG_INFO, "self_test", "skipped");
@@ -167,7 +184,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     }
     if (result != REX_OK) {
         rex_log_line line;
-        core->stop_reason = "error";
+        core->stop_reason = REX_STOP_ERROR;
         rex_log_begin(&line, REX_LOG_ERROR, "self_test", "failed");
         rex_log_result(&line, result);
         rex_log_str(&line, "message", (err != NULL) ? err->message : "");
@@ -175,7 +192,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         rex_proc_kill(proc);
     } else {
         rex_log_line line;
-        core->stop_reason = "completed";
+        core->stop_reason = REX_STOP_COMPLETED;
         rex_log_begin(&line, REX_LOG_INFO, "self_test", "passed");
         rex_log_flush(core->port, &line);
     }

@@ -113,13 +113,13 @@ static int program_main(int argc, char **argv)
 
     if (run) {
         result = rex_reverse_run(&core, &err);
-        if (result != REX_OK && core.stop_reason[0] == 'n') {
+        if (result != REX_OK && core.stop_reason == REX_STOP_NONE) {
             rex_log_line line;
             rex_log_begin(&line, REX_LOG_ERROR, "reverse", "run failed");
             rex_log_result(&line, result);
             rex_log_str(&line, "message", err.message);
             rex_log_flush(port, &line);
-            core.stop_reason = "error";
+            core.stop_reason = REX_STOP_ERROR;
         }
     }
     if (self_test)
@@ -131,7 +131,7 @@ static int program_main(int argc, char **argv)
         rex_log_str(
             &line,
             "reason",
-            (core.stop_reason != NULL) ? core.stop_reason : "unknown"
+            rex_stop_reason_name(core.stop_reason)
         );
         rex_log_uint(
             &line,

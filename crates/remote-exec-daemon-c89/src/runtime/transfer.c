@@ -1314,11 +1314,16 @@ static rex_result rt_export_write_root_start(rex_transfer *transfer, unsigned in
     return REX_OK;
 }
 
-static rex_result rt_export_step(rex_transfer *transfer, rex_error *err)
+static rex_result rt_export_step(
+    rex_transfer *transfer,
+    int *progress,
+    rex_error *err
+)
 {
     rex_fs_meta meta;
     rex_fs_error fs_error;
 
+    *progress = 0;
     REX_UNUSED(err);
     if (transfer->file != NULL) {
         if (transfer->after_send == RT_AFTER_NONE)
@@ -1349,6 +1354,7 @@ static rex_result rt_export_step(rex_transfer *transfer, rex_error *err)
                 "cannot read transfer source directory"
             );
         }
+        *progress = 1;
         if (!has_entry) {
             rex_fs_close_dir(frame->dir);
             frame->dir = NULL;
@@ -1429,6 +1435,7 @@ static rex_result rt_export_step(rex_transfer *transfer, rex_error *err)
             return REX_ERR_INTERNAL;
         root = &transfer->roots[index];
         transfer->root_node_pending = 0;
+        *progress = 1;
         transfer->path_buf[0] = '\0';
         transfer->rel_buf[0] = '\0';
         if (strlen(root->local_path) + 1U > transfer->path_cap)
@@ -1471,6 +1478,7 @@ static rex_result rt_export_step(rex_transfer *transfer, rex_error *err)
         result = rt_export_write_root_start(transfer, index);
         if (result != REX_OK)
             return result;
+        *progress = 1;
         transfer->current_root = index;
         transfer->root_node_pending = 1;
         return REX_OK;
@@ -1489,6 +1497,7 @@ static rex_result rt_export_step(rex_transfer *transfer, rex_error *err)
             transfer->bytes,
             REX_WIRE_DESTINATION_STATE_MERGED
         );
+        *progress = 1;
     }
     return REX_OK;
 }
@@ -2527,6 +2536,7 @@ rex_result rex_transfer_flush(
     rex_error_clear(err);
     while (transfer->phase != RT_PHASE_DONE) {
         rex_size before;
+        int progress = 0;
 
         if (transfer->pending_active) {
             rex_size length = transfer->pending_len;
@@ -2558,7 +2568,7 @@ rex_result rex_transfer_flush(
         if (transfer->side == RT_SIDE_IMPORT)
             break;
         before = transfer->bytes;
-        result = rt_export_step(transfer, err);
+        result = rt_export_step(transfer, &progress, err);
         if (result != REX_OK)
             return result;
         rt_set_deadline(transfer, now);
@@ -2566,8 +2576,7 @@ rex_result rex_transfer_flush(
             continue;
         if (transfer->phase == RT_PHASE_DONE)
             break;
-        if (transfer->bytes == before && transfer->depth == 0U
-            && transfer->next_root >= transfer->root_count)
+        if (transfer->bytes == before && !progress)
             break;
         if (used >= budget)
             break;

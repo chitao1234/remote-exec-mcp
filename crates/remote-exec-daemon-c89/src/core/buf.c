@@ -3,10 +3,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+static rex_size buf_offset(const rex_buf *buf)
+{
+    if (buf->base == NULL || buf->data == NULL)
+        return 0U;
+    return (rex_size)(buf->data - buf->base);
+}
+
 void rex_buf_init(rex_buf *buf)
 {
     if (buf == NULL)
         return;
+    buf->base = NULL;
     buf->data = NULL;
     buf->len = 0;
     buf->cap = 0;
@@ -16,7 +24,8 @@ void rex_buf_free(rex_buf *buf)
 {
     if (buf == NULL)
         return;
-    free(buf->data);
+    free(buf->base);
+    buf->base = NULL;
     buf->data = NULL;
     buf->len = 0;
     buf->cap = 0;
@@ -24,19 +33,28 @@ void rex_buf_free(rex_buf *buf)
 
 rex_result rex_buf_reserve(rex_buf *buf, rex_size cap, rex_error *err)
 {
+    rex_size offset;
     rex_u8 *next;
 
     if (buf == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "buffer is null");
         return REX_ERR_INVALID;
     }
+    offset = buf_offset(buf);
+    if (offset != 0U && cap > buf->cap - offset) {
+        if (buf->len != 0U)
+            memmove(buf->base, buf->data, buf->len);
+        buf->data = buf->base;
+        offset = 0U;
+    }
     if (cap <= buf->cap)
         return REX_OK;
-    next = (rex_u8 *)realloc(buf->data, cap);
+    next = (rex_u8 *)realloc(buf->base, cap);
     if (next == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "buffer allocation failed");
         return REX_ERR_NOMEM;
     }
+    buf->base = next;
     buf->data = next;
     buf->cap = cap;
     return REX_OK;
@@ -74,17 +92,20 @@ void rex_buf_consume(rex_buf *buf, rex_size len)
     if (buf == NULL || len == 0U)
         return;
     if (len >= buf->len) {
+        buf->data = buf->base;
         buf->len = 0;
         return;
     }
-    memmove(buf->data, buf->data + len, buf->len - len);
+    buf->data += len;
     buf->len -= len;
 }
 
 void rex_buf_clear(rex_buf *buf)
 {
-    if (buf != NULL)
+    if (buf != NULL) {
+        buf->data = buf->base;
         buf->len = 0;
+    }
 }
 
 rex_size rex_strlcpy(char *dst, const char *src, rex_size cap)

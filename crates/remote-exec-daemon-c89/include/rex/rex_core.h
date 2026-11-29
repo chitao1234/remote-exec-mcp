@@ -5,14 +5,24 @@
 #include "rex/rex_config.h"
 #include "rex/rex_port.h"
 
+typedef enum {
+    REX_STOP_NONE = 0,
+    REX_STOP_SIGNAL,
+    REX_STOP_SHUTDOWN,
+    REX_STOP_COMPLETED,
+    REX_STOP_ERROR
+} rex_stop_reason;
+
 typedef struct {
     rex_port *port;
     rex_config config;
     rex_block_pool blocks;
     rex_bool stopping;
-    const char *stop_reason;
+    rex_stop_reason stop_reason;
     rex_u64 started_ms;
 } rex_core;
+
+const char *rex_stop_reason_name(rex_stop_reason reason);
 
 rex_result rex_core_init(
     rex_core *core,

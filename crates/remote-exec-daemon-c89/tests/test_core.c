@@ -3,6 +3,7 @@
 
 #include "rex/rex_block.h"
 #include "rex/rex_config.h"
+#include "rex/rex_core.h"
 #include "rex/rex_port.h"
 #include "rex/rex_wire.h"
 
@@ -66,6 +67,35 @@ static void test_buf_reuse(void)
     CHECK(buf.len == 0U);
     CHECK(buf.cap <= 2048U);
     rex_buf_free(&buf);
+}
+
+static void test_buf_consume(void)
+{
+    rex_buf buf;
+
+    rex_buf_init(&buf);
+    CHECK(rex_buf_append(&buf, "abcdef", 6U, NULL) == REX_OK);
+    rex_buf_consume(&buf, 2U);
+    CHECK(buf.len == 4U);
+    CHECK(memcmp(buf.data, "cdef", 4U) == 0);
+    CHECK(rex_buf_append(&buf, "gh", 2U, NULL) == REX_OK);
+    CHECK(buf.len == 6U);
+    CHECK(memcmp(buf.data, "cdefgh", 6U) == 0);
+    rex_buf_consume(&buf, 6U);
+    CHECK(buf.len == 0U);
+    CHECK(rex_buf_append(&buf, "xy", 2U, NULL) == REX_OK);
+    CHECK(buf.len == 2U);
+    CHECK(memcmp(buf.data, "xy", 2U) == 0);
+    rex_buf_free(&buf);
+}
+
+static void test_stop_reason_names(void)
+{
+    CHECK(strcmp(rex_stop_reason_name(REX_STOP_NONE), "none") == 0);
+    CHECK(strcmp(rex_stop_reason_name(REX_STOP_SIGNAL), "signal") == 0);
+    CHECK(strcmp(rex_stop_reason_name(REX_STOP_SHUTDOWN), "shutdown") == 0);
+    CHECK(strcmp(rex_stop_reason_name(REX_STOP_COMPLETED), "completed") == 0);
+    CHECK(strcmp(rex_stop_reason_name(REX_STOP_ERROR), "error") == 0);
 }
 
 static void test_fake_events(void)
@@ -242,6 +272,8 @@ int main(void)
     test_block_pool();
     test_arena();
     test_buf_reuse();
+    test_buf_consume();
+    test_stop_reason_names();
     test_fake_events();
     test_config();
     if (failures != 0) {

@@ -3440,7 +3440,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
 
     for (;;) {
         if (core->stopping || rex_port_stop_requested(core->port)) {
-            core->stop_reason = "signal";
+            core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
         make_connection(&daemon, &link);
@@ -3458,7 +3458,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
             if (result != REX_OK)
                 break;
             if (core->stopping || rex_port_stop_requested(core->port)) {
-                core->stop_reason = "signal";
+                core->stop_reason = REX_STOP_SIGNAL;
                 break;
             }
             backoff = next_backoff(backoff);
@@ -3469,7 +3469,7 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
         if (link.state == REVERSE_DONE)
             backoff = REVERSE_RECONNECT_MIN_MS;
         if (core->stopping || rex_port_stop_requested(core->port)) {
-            core->stop_reason = "signal";
+            core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
         {
@@ -3487,16 +3487,16 @@ static rex_result run_reverse(rex_core *core, rex_error *err)
         backoff = next_backoff(backoff);
     }
 
-    if (result != REX_OK && core->stop_reason[0] == 'n') {
+    if (result != REX_OK && core->stop_reason == REX_STOP_NONE) {
         rex_log_line line;
-        core->stop_reason = "error";
+        core->stop_reason = REX_STOP_ERROR;
         rex_log_begin(&line, REX_LOG_ERROR, "reverse", "loop failed");
         rex_log_result(&line, result);
         rex_log_str(&line, "message", (err != NULL) ? err->message : "");
         rex_log_flush(core->port, &line);
     }
-    if (core->stop_reason[0] == 'n')
-        core->stop_reason = "shutdown";
+    if (core->stop_reason == REX_STOP_NONE)
+        core->stop_reason = REX_STOP_SHUTDOWN;
 
     if (link.mux != NULL)
         drain_transport(&state, 200U);
@@ -3646,7 +3646,7 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         rex_u64 now;
 
         if (core->stopping || rex_port_stop_requested(core->port)) {
-            core->stop_reason = "signal";
+            core->stop_reason = REX_STOP_SIGNAL;
             break;
         }
         now = rex_port_now_ms(core->port);
@@ -3791,16 +3791,16 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         }
     }
 
-    if (result != REX_OK && core->stop_reason[0] == 'n') {
+    if (result != REX_OK && core->stop_reason == REX_STOP_NONE) {
         rex_log_line line;
-        core->stop_reason = "error";
+        core->stop_reason = REX_STOP_ERROR;
         rex_log_begin(&line, REX_LOG_ERROR, "direct", "loop failed");
         rex_log_result(&line, result);
         rex_log_str(&line, "message", (err != NULL) ? err->message : "");
         rex_log_flush(core->port, &line);
     }
-    if (core->stop_reason[0] == 'n')
-        core->stop_reason = "shutdown";
+    if (core->stop_reason == REX_STOP_NONE)
+        core->stop_reason = REX_STOP_SHUTDOWN;
 
 done:
     if (listener != NULL)

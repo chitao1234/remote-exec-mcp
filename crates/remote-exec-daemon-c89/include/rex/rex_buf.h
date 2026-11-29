@@ -4,6 +4,7 @@
 #include "rex/rex_error.h"
 
 typedef struct {
+    rex_u8 *base;
     rex_u8 *data;
     rex_size len;
     rex_size cap;

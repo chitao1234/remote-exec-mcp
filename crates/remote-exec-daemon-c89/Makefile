@@ -70,6 +70,7 @@ CORE_TEST_SRCS = \
 	src/core/mutex_fake.c \
 	src/core/log.c \
 	src/core/config.c \
+	src/core/core.c \
 	src/wire/wire.c \
 	src/port/fake/port_fake.c
 
@@ -132,6 +133,7 @@ OS2_TEST_CORE_SRCS = \
 	src/core/mutex_fake.c \
 	src/core/log.c \
 	src/core/config.c \
+	src/core/core.c \
 	src/wire/wire.c \
 	src/port/fake/port_fake.c
 OS2_TEST_WIRE_SRCS = \
