@@ -99,7 +99,12 @@ rex_yamux_header_result rex_yamux_decode_header(
 void rex_yamux_encode_header(rex_u8 out[REX_YAMUX_HEADER_LEN], const rex_yamux_header *header);
 
 rex_result rex_yamux_input(rex_yamux *connection, const rex_u8 *data, rex_size len, rex_error *err);
+/* Input may be retained while bounded control output drains. Do not read more
+   network bytes while blocked; next_frame resumes retained input itself. */
+rex_bool rex_yamux_input_blocked(const rex_yamux *connection);
 rex_result rex_yamux_open_stream(rex_yamux *connection, rex_u32 *stream_id, rex_error *err);
+/* AGAIN accepts no bytes. Retry after window/output progress; a write that
+   cannot ever fit max_output_bytes is INVALID rather than retryable. */
 rex_result rex_yamux_write_stream(
     rex_yamux *connection,
     rex_u32 stream_id,
@@ -108,6 +113,8 @@ rex_result rex_yamux_write_stream(
     rex_size *accepted,
     rex_error *err
 );
+/* OK accepts ownership of FIN/RST, including under DATA backpressure. Headers
+   use bounded storage separate from the DATA byte limit and preserve order. */
 rex_result rex_yamux_finish_stream(rex_yamux *connection, rex_u32 stream_id, rex_error *err);
 rex_result rex_yamux_reset_stream(rex_yamux *connection, rex_u32 stream_id, rex_error *err);
 rex_result rex_yamux_consume_stream(

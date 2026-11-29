@@ -32,7 +32,8 @@ rex_result rex_net_accept(
 );
 rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err);
 rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err);
-/* Returns REX_ERR_AGAIN when the socket would block; *sent may still be > 0. */
+/* Progress returns REX_OK with *sent > 0, possibly less than len.
+   REX_ERR_AGAIN means the socket would block and *sent == 0. */
 rex_result rex_net_send_partial(
     rex_net *net,
     const void *data,

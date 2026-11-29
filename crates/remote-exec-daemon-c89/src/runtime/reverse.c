@@ -29,7 +29,8 @@ typedef enum {
     REVERSE_STREAM_EXEC,
     REVERSE_STREAM_REQUEST,
     REVERSE_STREAM_INPUT,
-    REVERSE_STREAM_TRANSFER
+    REVERSE_STREAM_TRANSFER,
+    REVERSE_STREAM_REPLY
 } reverse_stream_role;
 
 #define REVERSE_MAX_STREAMS 32
@@ -195,6 +196,8 @@ struct link_state {
     rex_u32 control_id;
     reverse_link_phase state;
     rex_buf control_input;
+    rex_buf control_reply;
+    rex_message_kind control_reply_kind;
     rex_arena arena;
     char connection[17];
     char observed_connection[17];
@@ -738,9 +741,78 @@ static rex_result send_message(
     return write_envelope_stream(state, stream_id, kind, body, err);
 }
 
-static rex_result send_wire_error(
+/* A reply owns its encoded bytes until mux accepts them. Requests have
+   already executed; retry delivery, never the operation that produced it. */
+static rex_result flush_reply(reverse_context *state, exec_stream *stream, rex_error *err)
+{
+    rex_size accepted = 0U;
+    rex_result result;
+
+    if (!rex_yamux_has_stream(state->link->mux, stream->id)) {
+        clear_stream(stream);
+        return REX_OK;
+    }
+    result = rex_yamux_write_stream(state->link->mux, stream->id,
+        stream->input.data, stream->input.len, &accepted, err);
+    if (result == REX_ERR_AGAIN)
+        return REX_OK;
+    if (result != REX_OK)
+        return result;
+    if (accepted != stream->input.len) {
+        rex_error_set(err, REX_ERR_IO, "yamux accepted a partial reply");
+        return REX_ERR_IO;
+    }
+    result = rex_yamux_finish_stream(state->link->mux, stream->id, err);
+    clear_stream(stream);
+    return result;
+}
+
+static rex_result finish_reply_body(
     reverse_context *state,
-    rex_u32 stream_id,
+    exec_stream *stream,
+    rex_message_kind kind,
+    const rex_buf *body,
+    rex_error *err
+)
+{
+    rex_buf envelope;
+    rex_result result;
+
+    rex_buf_init(&envelope);
+    result = rex_envelope_encode(&envelope, kind, view_of(body->data, body->len), err);
+    if (result != REX_OK) {
+        rex_buf_free(&envelope);
+        return result;
+    }
+    /* The handler has finished reading the request. Reuse its buffer slot
+       for the reply; process_stream_input must not consume it as input. */
+    rex_buf_free(&stream->input);
+    stream->input = envelope;
+    stream->role = REVERSE_STREAM_REPLY;
+    stream->session = NULL;
+    stream->deadline_ms = rex_port_now_ms(state->daemon->core->port)
+        + state->daemon->core->config.request_timeout_ms;
+    return flush_reply(state, stream, err);
+}
+
+static rex_result flush_replies(reverse_context *state, rex_error *err)
+{
+    unsigned index;
+
+    for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
+        exec_stream *stream = &state->link->streams[index];
+        if (stream->id != 0U && stream->role == REVERSE_STREAM_REPLY) {
+            rex_result result = flush_reply(state, stream, err);
+            if (result != REX_OK)
+                return result;
+        }
+    }
+    return REX_OK;
+}
+
+static rex_result finish_stream_error(
+    reverse_context *state,
+    exec_stream *stream,
     const char *kind,
     const char *code,
     const char *message,
@@ -759,44 +831,9 @@ static rex_result send_wire_error(
     rex_buf_init(&body);
     result = rex_wire_Error_write(&body, &error, 0U, err);
     if (result == REX_OK)
-        result = send_message(state, stream_id, REX_MSG_ERROR, &body, err);
+        result = finish_reply_body(state, stream, REX_MSG_ERROR, &body, err);
     rex_buf_free(&body);
     return result;
-}
-
-static rex_result finish_stream_reply(
-    reverse_context *state,
-    exec_stream *stream,
-    rex_result send_result,
-    rex_error *err
-)
-{
-    rex_result result = send_result;
-
-    if (result == REX_ERR_AGAIN) {
-        rex_yamux_reset_stream(state->link->mux, stream->id, NULL);
-        result = REX_OK;
-    } else if (result == REX_OK) {
-        result = rex_yamux_finish_stream(state->link->mux, stream->id, err);
-        if (result == REX_ERR_INVALID || result == REX_ERR_AGAIN)
-            result = REX_OK;
-    }
-    clear_stream(stream);
-    return result;
-}
-
-static rex_result finish_stream_error(
-    reverse_context *state,
-    exec_stream *stream,
-    const char *kind,
-    const char *code,
-    const char *message,
-    rex_error *err
-)
-{
-    rex_result result = send_wire_error(state, stream->id, kind, code, message, err);
-
-    return finish_stream_reply(state, stream, result, err);
 }
 
 
@@ -897,20 +934,22 @@ static void transfer_abort_slots(link_state *link)
     link->transfer_count = 0U;
 }
 
-static void transfer_finish_slot(
+static rex_result transfer_finish_slot(
     reverse_context *state,
     unsigned slot,
-    int finish_stream
+    int finish_stream,
+    rex_error *err
 )
 {
     link_state *link = state->link;
     rex_transfer *transfer = link->transfers[slot].transfer;
     rex_u32 stream_id = link->transfers[slot].stream_id;
+    rex_result result = REX_OK;
 
     if (transfer == NULL)
-        return;
+        return REX_OK;
     if (finish_stream && link->mux != NULL && stream_id != 0U)
-        (void)rex_yamux_finish_stream(link->mux, stream_id, NULL);
+        result = rex_yamux_finish_stream(link->mux, stream_id, err);
     {
         exec_stream *stream = link_find_stream(link, stream_id);
 
@@ -922,6 +961,7 @@ static void transfer_finish_slot(
     link->transfers[slot].stream_id = 0U;
     if (link->transfer_count > 0U)
         --link->transfer_count;
+    return result;
 }
 
 static void transfer_abort_by_pointer(reverse_context *state, rex_transfer *transfer)
@@ -933,7 +973,7 @@ static void transfer_abort_by_pointer(reverse_context *state, rex_transfer *tran
         return;
     for (index = 0U; index < REVERSE_MAX_TRANSFERS; ++index) {
         if (link->transfers[index].transfer == transfer) {
-            transfer_finish_slot(state, index, 0);
+            (void)transfer_finish_slot(state, index, 0, NULL);
             return;
         }
     }
@@ -983,7 +1023,7 @@ static rex_result flush_transfers(
         /* Input removes a reset mux stream before its RESET event is
            dispatched. Do not send pending transfer frames in that gap. */
         if (!rex_yamux_has_stream(link->mux, link->transfers[index].stream_id)) {
-            transfer_finish_slot(state, index, 0);
+            (void)transfer_finish_slot(state, index, 0, NULL);
             *made_progress = REX_TRUE;
             continue;
         }
@@ -1026,7 +1066,9 @@ static rex_result flush_transfers(
             continue;
         }
         if (rex_transfer_finished(transfer)) {
-            transfer_finish_slot(state, index, 1);
+            result = transfer_finish_slot(state, index, 1, err);
+            if (result != REX_OK)
+                return result;
             *made_progress = REX_TRUE;
         }
     }
@@ -1377,6 +1419,77 @@ static int link_is_candidate(const reverse_context *state)
         && state->broker->candidate_link == state->link;
 }
 
+static rex_result flush_control_reply(reverse_context *state, rex_error *err)
+{
+    link_state *link = state->link;
+    link_state *previous = NULL;
+    rex_result result;
+    rex_size accepted = 0U;
+    rex_message_kind kind = link->control_reply_kind;
+    int direct = state->daemon->core->config.connection_mode == REX_CONNECTION_DIRECT;
+
+    if (kind == 0)
+        return REX_OK;
+    /* A candidate may have waited while the old active connection changed. */
+    if (kind == REX_MSG_ACTIVATED && direct) {
+        if (state->broker->candidate_link != link
+            || strcmp(link->observed_connection, active_connection_id(state->broker)) != 0) {
+            rex_error_set(err, REX_ERR_INVALID, "candidate activation became stale");
+            return REX_ERR_INVALID;
+        }
+        previous = state->broker->active_link;
+    }
+    result = rex_yamux_write_stream(link->mux, link->control_id,
+        link->control_reply.data, link->control_reply.len, &accepted, err);
+    if (result == REX_ERR_AGAIN)
+        return REX_OK;
+    if (result != REX_OK)
+        return result;
+    if (accepted != link->control_reply.len) {
+        rex_error_set(err, REX_ERR_IO, "yamux accepted a partial control reply");
+        return REX_ERR_IO;
+    }
+    rex_buf_free(&link->control_reply);
+    link->control_reply_kind = 0;
+    if (kind == REX_MSG_WELCOME) {
+        link->state = REVERSE_WAIT_ACTIVATE;
+    } else {
+        /* Commit the handover exactly once, after accepting Activated. */
+        if (previous != NULL && previous != link) {
+            detach_sessions(state, rex_port_now_ms(state->daemon->core->port));
+            state->broker->active_link = NULL;
+            link_teardown(previous);
+        }
+        if (direct) {
+            state->broker->active_link = link;
+            state->broker->candidate_link = NULL;
+        }
+        link->state = REVERSE_DONE;
+        {
+            rex_log_line line;
+            rex_log_begin(&line, REX_LOG_INFO, "reverse", "ready");
+            rex_log_str(&line, "connection", link->connection);
+            rex_log_flush(state->daemon->core->port, &line);
+        }
+    }
+    return REX_OK;
+}
+
+static rex_result queue_control_reply(
+    reverse_context *state,
+    rex_message_kind kind,
+    const rex_buf *body,
+    rex_error *err
+)
+{
+    rex_result result = rex_envelope_encode(&state->link->control_reply,
+        kind, view_of(body->data, body->len), err);
+    if (result != REX_OK)
+        return result;
+    state->link->control_reply_kind = kind;
+    return flush_control_reply(state, err);
+}
+
 static rex_result handle_hello(
     rex_core *core,
     reverse_context *state,
@@ -1437,17 +1550,10 @@ static rex_result handle_hello(
     }
     result = build_welcome(core, state, &welcome, err);
     if (result == REX_OK) {
-        result = send_message(state, state->link->control_id, REX_MSG_WELCOME, &welcome, err);
+        result = queue_control_reply(state, REX_MSG_WELCOME, &welcome, err);
         rex_buf_free(&welcome);
     }
     rex_arena_reset(&state->link->arena);
-    if (result == REX_OK) {
-        rex_log_line line;
-        rex_log_begin(&line, REX_LOG_DEBUG, "reverse", "hello accepted");
-        rex_log_str(&line, "connection", state->link->connection);
-        rex_log_flush(core->port, &line);
-        state->link->state = REVERSE_WAIT_ACTIVATE;
-    }
     return result;
 }
 
@@ -1460,7 +1566,6 @@ static rex_result handle_activate(
 {
     rex_wire_Activate activate;
     rex_wire_Activated activated;
-    link_state *previous;
     rex_buf reply;
     rex_result result;
     int direct = core->config.connection_mode == REX_CONNECTION_DIRECT;
@@ -1486,35 +1591,14 @@ static rex_result handle_activate(
         rex_error_set(err, REX_ERR_INVALID, "candidate observed a stale active connection");
         return REX_ERR_INVALID;
     }
-    previous = (direct && state->broker->active_link != state->link)
-        ? state->broker->active_link
-        : NULL;
-    if (previous != NULL) {
-        detach_sessions(state, rex_port_now_ms(core->port));
-        state->broker->active_link = NULL;
-        link_invalidate(previous);
-    }
     memset(&activated, 0, sizeof(activated));
     activated.connection_id = str_of(state->link->connection);
     rex_buf_init(&reply);
     result = rex_wire_Activated_write(&reply, &activated, 0U, err);
     if (result == REX_OK)
-        result = send_message(state, state->link->control_id, REX_MSG_ACTIVATED, &reply, err);
+        result = queue_control_reply(state, REX_MSG_ACTIVATED, &reply, err);
     rex_buf_free(&reply);
     rex_arena_reset(&state->link->arena);
-    if (result == REX_OK) {
-        rex_log_line line;
-        if (direct) {
-            state->broker->active_link = state->link;
-            state->broker->candidate_link = NULL;
-        }
-        rex_log_begin(&line, REX_LOG_INFO, "reverse", "ready");
-        rex_log_str(&line, "connection", state->link->connection);
-        rex_log_flush(state->daemon->core->port, &line);
-        state->link->state = REVERSE_DONE;
-    }
-    if (previous != NULL)
-        link_close(previous);
     return result;
 }
 
@@ -1531,6 +1615,8 @@ static rex_result process_control(
         rex_envelope_status status;
         rex_result result;
 
+        if (state->link->control_reply_kind != 0)
+            return REX_OK;
         status = rex_envelope_decode_limited(
             view_of(state->link->control_input.data, state->link->control_input.len),
             core->config.max_envelope_bytes,
@@ -1580,7 +1666,7 @@ static rex_result send_exec_opened(reverse_context *state, exec_session *session
 
 static rex_result send_exec_response(
     reverse_context *state,
-    rex_u32 stream_id,
+    exec_stream *stream,
     const char *session_id,
     rex_error *err
 )
@@ -1597,7 +1683,7 @@ static rex_result send_exec_response(
     rex_buf_init(&body);
     result = rex_wire_ExecControlResponse_write(&body, &response, 0U, err);
     if (result == REX_OK)
-        result = send_message(state, stream_id, REX_MSG_EXEC_WRITE_RESPONSE, &body, err);
+        result = finish_reply_body(state, stream, REX_MSG_EXEC_WRITE_RESPONSE, &body, err);
     rex_buf_free(&body);
     return result;
 }
@@ -1783,9 +1869,9 @@ static rex_result send_exec_control_reply(
     rex_result result;
 
     rex_buf_init(&reply);
-    result = send_message(state, stream->id, kind, &reply, err);
+    result = finish_reply_body(state, stream, kind, &reply, err);
     rex_buf_free(&reply);
-    return finish_stream_reply(state, stream, result, err);
+    return result;
 }
 
 static rex_result finish_session_retire(
@@ -2155,7 +2241,7 @@ static rex_result process_stream_input(
     rex_result result = REX_OK;
 
     for (;;) {
-        if (stream->id == 0U)
+        if (stream->id == 0U || stream->role == REVERSE_STREAM_REPLY)
             return REX_OK;
         if (stream->role == REVERSE_STREAM_TRANSFER) {
             rex_result result = rex_transfer_process(
@@ -2306,7 +2392,7 @@ static rex_result process_stream_input(
                     );
                 }
             }
-            if (stream->id == 0U)
+            if (stream->id == 0U || stream->role == REVERSE_STREAM_REPLY)
                 return REX_OK;
             rex_buf_consume(&stream->input, consumed);
             if (stream->role == REVERSE_STREAM_REQUEST)
@@ -2378,8 +2464,8 @@ static rex_result finish_input_stream(
         }
         rex_proc_interrupt(session->proc);
     }
-    result = send_exec_response(state, stream->id, session->id, err);
-    return finish_stream_reply(state, stream, result, err);
+    result = send_exec_response(state, stream, session->id, err);
+    return result;
 }
 
 static rex_result process_stream_closed(
@@ -2388,6 +2474,8 @@ static rex_result process_stream_closed(
     rex_error *err
 )
 {
+    if (stream->role == REVERSE_STREAM_REPLY)
+        return REX_OK;
     if (stream->role == REVERSE_STREAM_INPUT)
         return finish_input_stream(state, stream, err);
     if (stream->role == REVERSE_STREAM_TRANSFER) {
@@ -2601,6 +2689,8 @@ static rex_result send_session_output(
         );
         if (copied == 0U) {
             result = send_read_failure(state, session, err);
+            if (result == REX_ERR_AGAIN)
+                return REX_OK;
             if (result != REX_OK)
                 return result;
             break;
@@ -2869,7 +2959,10 @@ static rex_result expire_timers(
 
         if (stream->id == 0U || stream->deadline_ms == 0U || now < stream->deadline_ms)
             continue;
-        if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL
+        if (stream->role == REVERSE_STREAM_REPLY) {
+            result = rex_yamux_reset_stream(state->link->mux, stream->id, err);
+            clear_stream(stream);
+        } else if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL
             && !stream->session->attachment.takeover) {
             abandon_session(state, stream->session);
             result = finish_stream_error(
@@ -2989,6 +3082,8 @@ static rex_result handle_stream_event(
                 result = REX_OK;
             return result;
         }
+        if (stream->role == REVERSE_STREAM_REPLY)
+            return rex_yamux_consume_stream(state->link->mux, stream->id, event->len, err);
         result = append_input(
             core,
             &stream->input,
@@ -3132,8 +3227,14 @@ static rex_result fill_tx(reverse_context *state, rex_error *err)
                 break;
             }
         }
-        if (!rex_yamux_next_frame(state->link->mux, &frame))
+        if (!rex_yamux_next_frame(state->link->mux, &frame)) {
+            if (rex_yamux_failed(state->link->mux)) {
+                rex_error_set(err, REX_ERR_CLOSED,
+                    rex_yamux_last_error(state->link->mux));
+                return REX_ERR_CLOSED;
+            }
             break;
+        }
         frame_size = (rex_size)REX_YAMUX_HEADER_LEN + frame.body_len;
         result = rex_buf_reserve(&state->link->tx, state->link->tx.len + frame_size, err);
         if (result == REX_OK)
@@ -3158,6 +3259,12 @@ static rex_result pump_transport(reverse_context *state, rex_error *err)
 
     if (result != REX_OK)
         return result;
+    result = flush_control_reply(state, err);
+    if (result != REX_OK)
+        return result;
+    result = process_control(state->daemon->core, state, err);
+    if (result != REX_OK)
+        return result;
     result = fill_tx(state, err);
     if (result != REX_OK)
         return result;
@@ -3176,7 +3283,8 @@ static rex_result poll_net(
 
     *got_input = REX_FALSE;
     *peer_closed = REX_FALSE;
-    while (total < REVERSE_INPUT_BUDGET) {
+    while (total < REVERSE_INPUT_BUDGET
+        && !rex_yamux_input_blocked(state->link->mux)) {
         rex_size got = 0U;
         rex_result result = rex_net_recv(
             state->link->net,
@@ -3265,6 +3373,7 @@ static void link_init(link_state *link)
 
     memset(link, 0, sizeof(*link));
     rex_buf_init(&link->control_input);
+    rex_buf_init(&link->control_reply);
     rex_buf_init(&link->tx);
     rex_arena_init(&link->arena);
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index)
@@ -3293,6 +3402,9 @@ static void link_invalidate(link_state *link)
     rex_arena_reset(&link->arena);
     rex_buf_free(&link->control_input);
     rex_buf_init(&link->control_input);
+    rex_buf_free(&link->control_reply);
+    rex_buf_init(&link->control_reply);
+    link->control_reply_kind = 0;
     rex_buf_free(&link->tx);
     rex_buf_init(&link->tx);
     link->state = REVERSE_WAIT_HELLO;
@@ -3435,6 +3547,9 @@ static rex_result run_link_loop(
         if (result != REX_OK)
             return result;
         result = expire_timers(state, rex_port_now_ms(core->port), err);
+        if (result != REX_OK)
+            return result;
+        result = flush_replies(state, err);
         if (result != REX_OK)
             return result;
         result = flush_sessions(state, &made_progress, err);
@@ -3789,6 +3904,9 @@ static rex_result run_direct(rex_core *core, rex_error *err)
         if (result != REX_OK)
             break;
         result = expire_timers(&state, rex_port_now_ms(core->port), err);
+        if (result != REX_OK)
+            break;
+        result = flush_replies(&state, err);
         if (result != REX_OK)
             break;
         result = flush_sessions(&state, &made_progress, err);

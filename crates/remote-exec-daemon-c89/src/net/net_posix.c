@@ -382,8 +382,10 @@ rex_result rex_net_send_partial(
         break;
     }
     if (written < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK)
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            rex_error_set(err, REX_ERR_AGAIN, "socket send would block");
             return REX_ERR_AGAIN;
+        }
         net_fail(err, "socket send failed");
         return REX_ERR_IO;
     }

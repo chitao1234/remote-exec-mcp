@@ -444,8 +444,10 @@ rex_result rex_net_send_partial(
         code = sock_errno();
         if (code == SOCEINTR)
             continue;
-        if (code == SOCEWOULDBLOCK)
+        if (code == SOCEWOULDBLOCK) {
+            rex_error_set(err, REX_ERR_AGAIN, "socket send would block");
             return REX_ERR_AGAIN;
+        }
         net_fail(err, "socket send failed", code);
         return REX_ERR_IO;
     }
