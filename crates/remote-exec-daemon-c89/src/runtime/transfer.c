@@ -23,9 +23,17 @@
 typedef enum {
     RT_PHASE_WAIT_ACCEPT = 0,
     RT_PHASE_STREAM,
-    RT_PHASE_FAILED,
-    RT_PHASE_DONE
+    RT_PHASE_FINISHING,
+    RT_PHASE_DONE,
+    RT_PHASE_UNSENDABLE
 } rt_phase;
+
+typedef enum {
+    RT_OUTCOME_NONE = 0,
+    RT_OUTCOME_COMPLETE,
+    RT_OUTCOME_FAILED,
+    RT_OUTCOME_ABORTED
+} rt_outcome;
 
 typedef enum {
     RT_SIDE_EXPORT = 0,
@@ -123,7 +131,7 @@ struct rex_transfer {
     rt_side side;
     rt_phase phase;
     rt_after_send after_send;
-    int finish_pending;
+    rt_outcome outcome;
     rex_transfer_limits limits;
     rex_arena arena;
     rex_u64 deadline_ms;
@@ -535,13 +543,17 @@ static void rt_fail(
     rex_wire_Error error;
     rex_result result;
 
-    if (transfer->phase == RT_PHASE_DONE || transfer->phase == RT_PHASE_FAILED)
+    if (transfer->outcome == RT_OUTCOME_FAILED
+        || transfer->phase == RT_PHASE_DONE
+        || transfer->phase == RT_PHASE_UNSENDABLE)
         return;
     rt_close_file(transfer);
     transfer->pending_active = 0;
     transfer->pending_data = NULL;
     transfer->pending_len = 0U;
     transfer->after_send = RT_AFTER_NONE;
+    transfer->outcome = RT_OUTCOME_FAILED;
+    transfer->phase = RT_PHASE_FINISHING;
     memset(&error, 0, sizeof(error));
     error.kind = rt_str(kind);
     error.code = rt_str(code);
@@ -559,15 +571,13 @@ static void rt_fail(
     rex_buf_clear(&transfer->pending_body);
     result = rex_wire_Error_write(&transfer->pending_body, &error, 0U, NULL);
     if (result != REX_OK) {
-        transfer->phase = RT_PHASE_DONE;
+        transfer->phase = RT_PHASE_UNSENDABLE;
         return;
     }
     transfer->pending_active = 1;
     transfer->pending_kind = REX_MSG_ERROR;
     transfer->pending_data = NULL;
     transfer->pending_len = transfer->pending_body.len;
-    transfer->phase = RT_PHASE_FAILED;
-    transfer->finish_pending = 0;
 }
 
 static rex_result rt_flush_pending(rex_transfer *transfer, rex_error *err)
@@ -595,12 +605,8 @@ static rex_result rt_flush_pending(rex_transfer *transfer, rex_error *err)
     transfer->pending_active = 0;
     transfer->pending_data = NULL;
     transfer->pending_len = 0U;
-    if (transfer->finish_pending) {
-        transfer->finish_pending = 0;
+    if (transfer->phase == RT_PHASE_FINISHING)
         transfer->phase = RT_PHASE_DONE;
-    } else if (transfer->phase == RT_PHASE_FAILED) {
-        transfer->phase = RT_PHASE_DONE;
-    }
     return REX_OK;
 }
 
@@ -655,7 +661,8 @@ static void rt_queue_complete(
     transfer->pending_kind = REX_MSG_TRANSFER_COMPLETE;
     transfer->pending_data = NULL;
     transfer->pending_len = transfer->pending_body.len;
-    transfer->finish_pending = 1;
+    transfer->outcome = RT_OUTCOME_COMPLETE;
+    transfer->phase = RT_PHASE_FINISHING;
 }
 
 static int rt_exclude_match_one(const char *pattern, const char *path)
@@ -838,6 +845,7 @@ static rex_result rt_export_process_accept(
     unsigned index;
 
     if (kind == REX_MSG_ERROR) {
+        transfer->outcome = RT_OUTCOME_FAILED;
         transfer->phase = RT_PHASE_DONE;
         return REX_OK;
     }
@@ -1496,12 +1504,7 @@ static rex_result rt_export_step(
         transfer->work.export.root_node_pending = 1;
         return REX_OK;
     }
-    if (!transfer->finish_pending && transfer->phase == RT_PHASE_STREAM) {
-        rex_u64 files = 0U;
-        rex_u64 dirs = 0U;
-
-        REX_UNUSED(files);
-        REX_UNUSED(dirs);
+    if (transfer->phase == RT_PHASE_STREAM) {
         rt_queue_complete(
             transfer,
             transfer->entries,
@@ -1872,7 +1875,7 @@ static rex_result rt_import_root_start(
     result = rt_import_ensure_parent(transfer, root->local_path);
     if (result != REX_OK)
         return result;
-    if (transfer->phase == RT_PHASE_FAILED)
+    if (transfer->outcome == RT_OUTCOME_FAILED)
         return REX_OK;
     return REX_OK;
 }
@@ -2029,7 +2032,7 @@ static rex_result rt_import_begin_entry(
     result = rt_import_ensure_parent(transfer, path);
     if (result != REX_OK)
         return result;
-    if (transfer->phase == RT_PHASE_FAILED)
+    if (transfer->outcome == RT_OUTCOME_FAILED)
         return REX_OK;
     rex_fs_error_clear(&fs_error);
     result = rex_fs_lstat(path, &meta, &fs_error);
@@ -2263,7 +2266,7 @@ static rex_result rt_import_finish(rex_transfer *transfer)
 {
     unsigned index;
 
-    if (transfer->phase == RT_PHASE_FAILED)
+    if (transfer->outcome == RT_OUTCOME_FAILED)
         return REX_OK;
 
     if (transfer->work.import.current_kind != 0)
@@ -2291,7 +2294,7 @@ static rex_result rt_import_finish(rex_transfer *transfer)
         if (rt_import_commit_root(transfer, transfer->work.import.current_root) != REX_OK)
             return REX_ERR_NOMEM;
     }
-    if (transfer->phase == RT_PHASE_FAILED)
+    if (transfer->outcome == RT_OUTCOME_FAILED)
         return REX_OK;
     if (rt_import_apply_modes(transfer) != REX_OK)
         return REX_ERR_NOMEM;
@@ -2325,7 +2328,7 @@ static rex_result rt_import_peer_error(
     rex_wire_TransferComplete partial;
     rex_result result;
 
-    if (transfer->phase == RT_PHASE_DONE || transfer->phase == RT_PHASE_FAILED)
+    if (transfer->phase == RT_PHASE_DONE || transfer->outcome == RT_OUTCOME_FAILED)
         return REX_OK;
     rex_arena_init(&arena);
     memset(&error, 0, sizeof(error));
@@ -2344,6 +2347,8 @@ static rex_result rt_import_peer_error(
     transfer->pending_data = NULL;
     transfer->pending_len = 0U;
     transfer->after_send = RT_AFTER_NONE;
+    transfer->outcome = RT_OUTCOME_FAILED;
+    transfer->phase = RT_PHASE_FINISHING;
     rt_import_partial(transfer, &partial);
     error.has_transfer = REX_TRUE;
     error.transfer.outcome.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT;
@@ -2352,15 +2357,13 @@ static rex_result rt_import_peer_error(
     result = rex_wire_Error_write(&transfer->pending_body, &error, 0U, NULL);
     rex_arena_reset(&arena);
     if (result != REX_OK) {
-        transfer->phase = RT_PHASE_DONE;
+        transfer->phase = RT_PHASE_UNSENDABLE;
         return REX_OK;
     }
     transfer->pending_active = 1;
     transfer->pending_kind = REX_MSG_ERROR;
     transfer->pending_data = NULL;
     transfer->pending_len = transfer->pending_body.len;
-    transfer->phase = RT_PHASE_FAILED;
-    transfer->finish_pending = 0;
     return REX_OK;
 }
 
@@ -2468,8 +2471,8 @@ rex_result rex_transfer_process(
     if (transfer == NULL || input == NULL)
         return REX_ERR_INVALID;
     rex_error_clear(err);
-    while (processed < max_frames && transfer->phase != RT_PHASE_DONE
-        && transfer->phase != RT_PHASE_FAILED) {
+    while (processed < max_frames && (transfer->phase == RT_PHASE_WAIT_ACCEPT
+        || transfer->phase == RT_PHASE_STREAM)) {
         rex_message_kind kind;
         rex_view body;
         rex_size consumed = 0U;
@@ -2503,6 +2506,7 @@ rex_result rex_transfer_process(
             if (transfer->phase == RT_PHASE_WAIT_ACCEPT) {
                 result = rt_export_process_accept(transfer, kind, body, err);
             } else if (kind == REX_MSG_ERROR) {
+                transfer->outcome = RT_OUTCOME_FAILED;
                 transfer->phase = RT_PHASE_DONE;
                 result = REX_OK;
             } else {
@@ -2553,6 +2557,10 @@ rex_result rex_transfer_flush(
         rex_size before;
         int progress = 0;
 
+        if (transfer->phase == RT_PHASE_UNSENDABLE) {
+            rex_error_set(err, REX_ERR_NOMEM, "cannot encode transfer error");
+            return REX_ERR_NOMEM;
+        }
         if (transfer->pending_active) {
             rex_size length = transfer->pending_len;
             rex_result sent = rt_flush_pending(transfer, err);
@@ -2573,10 +2581,6 @@ rex_result rex_transfer_flush(
             if (used >= budget)
                 break;
             continue;
-        }
-        if (transfer->phase == RT_PHASE_FAILED) {
-            transfer->phase = RT_PHASE_DONE;
-            break;
         }
         if (transfer->phase != RT_PHASE_STREAM)
             break;
@@ -2636,7 +2640,7 @@ int rex_transfer_finished(const rex_transfer *transfer)
 
 int rex_transfer_failed(const rex_transfer *transfer)
 {
-    return transfer != NULL && transfer->phase == RT_PHASE_FAILED;
+    return transfer != NULL && transfer->outcome == RT_OUTCOME_FAILED;
 }
 
 void rex_transfer_abort(rex_transfer *transfer)
@@ -2660,6 +2664,8 @@ void rex_transfer_abort(rex_transfer *transfer)
         transfer->work.import.dir_mode_count = 0U;
         transfer->work.import.dir_mode_capacity = 0U;
     }
+    if (transfer->outcome == RT_OUTCOME_NONE)
+        transfer->outcome = RT_OUTCOME_ABORTED;
     transfer->phase = RT_PHASE_DONE;
     transfer->pending_active = 0;
     transfer->pending_data = NULL;
@@ -3767,7 +3773,7 @@ rex_result rex_transfer_import_open(
             rex_transfer_free(transfer);
             return parent_result;
         }
-        if (transfer->phase == RT_PHASE_FAILED) {
+        if (transfer->outcome == RT_OUTCOME_FAILED) {
             *out = transfer;
             return REX_OK;
         }
