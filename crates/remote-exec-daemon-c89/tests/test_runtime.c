@@ -57,7 +57,6 @@ typedef struct {
     rex_core core;
     daemon_state daemon;
     link_state link;
-    reverse_context state;
 } runtime_fixture;
 
 static rex_buf captured;
@@ -65,6 +64,7 @@ static rex_size send_allowance;
 static rex_size send_chunk;
 static unsigned send_calls;
 static unsigned recv_calls;
+static rex_bool recv_eof;
 static runtime_fixture *wait_fixture;
 static unsigned wait_calls;
 
@@ -108,7 +108,7 @@ static rex_result quiet_recv(
     /* Bound failures too: a regression must fail instead of spinning. */
     CHECK(++recv_calls < 128U);
     *got = 0U;
-    return REX_ERR_TIMEOUT;
+    return recv_eof ? REX_OK : REX_ERR_TIMEOUT;
 }
 
 static int observe_wait(rex_port *port, rex_event *event, rex_u32 timeout_ms)
@@ -131,6 +131,7 @@ static void fixture_open(runtime_fixture *fixture)
     send_allowance = REX_SIZE_MAX;
     send_chunk = 16384U;
     send_calls = recv_calls = wait_calls = 0U;
+    recv_eof = REX_FALSE;
     wait_fixture = NULL;
     rex_config_defaults(&config);
     config.replay_window_bytes = 4096U;
@@ -140,9 +141,7 @@ static void fixture_open(runtime_fixture *fixture)
     CHECK(rex_core_init(&fixture->core, port, &config, NULL) == REX_OK);
     fixture->daemon.core = &fixture->core;
     fixture->daemon.broker.max_open_sessions = config.max_open_sessions;
-    fixture->state.daemon = &fixture->daemon;
-    fixture->state.broker = &fixture->daemon.broker;
-    fixture->state.link = &fixture->link;
+    fixture->daemon.broker.active_link = &fixture->link;
     link_init(&fixture->link);
     fixture->link.mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
     CHECK(fixture->link.mux != NULL);
@@ -153,7 +152,7 @@ static void fixture_close(runtime_fixture *fixture)
     rex_port *port = fixture->core.port;
 
     while (fixture->daemon.broker.sessions != NULL)
-        remove_session(&fixture->state, fixture->daemon.broker.sessions,
+        remove_session(&fixture->daemon, fixture->daemon.broker.sessions,
             EXEC_DISPOSE_RETIRED);
     link_teardown(&fixture->link);
     free(fixture->daemon.send_buffer);
@@ -165,7 +164,7 @@ static void fixture_close(runtime_fixture *fixture)
 
 static exec_session *fixture_session(runtime_fixture *fixture)
 {
-    exec_session *session = create_session(&fixture->core, &fixture->state, 0U, NULL);
+    exec_session *session = create_session(&fixture->daemon, 0U, NULL);
 
     CHECK(session != NULL);
     return session;
@@ -185,7 +184,7 @@ static void post_event(
     event.token = token;
     event.code = code;
     CHECK(rex_port_post_event(fixture->core.port, &event, NULL) == REX_OK);
-    CHECK(process_port_events(&fixture->core, &fixture->state, NULL) == REX_OK);
+    CHECK(process_port_events(&fixture->daemon, NULL) == REX_OK);
 }
 
 static void post_output(runtime_fixture *fixture, rex_u64 token, const char *data)
@@ -202,7 +201,7 @@ static void post_output(runtime_fixture *fixture, rex_u64 token, const char *dat
     event.token = token;
     event.block = block;
     CHECK(rex_port_post_event(fixture->core.port, &event, NULL) == REX_OK);
-    CHECK(process_port_events(&fixture->core, &fixture->state, NULL) == REX_OK);
+    CHECK(process_port_events(&fixture->daemon, NULL) == REX_OK);
 }
 
 static unsigned free_blocks(const runtime_fixture *fixture)
@@ -273,7 +272,7 @@ static void test_abandoned_source_late_events(void)
         post_output(&fixture, session->token, "saved");
         if (exited)
             post_event(&fixture, session->token, REX_EVENT_EXIT, 0);
-        abandon_session(&fixture.state, session);
+        abandon_session(&fixture.daemon, session);
         CHECK(session_orphaned(session));
         CHECK(session->source_phase == (exited ? EXEC_SOURCE_EXITED : EXEC_SOURCE_RUNNING));
         CHECK(session->output.data == NULL);
@@ -285,8 +284,8 @@ static void test_abandoned_source_late_events(void)
         CHECK(session_orphaned(session));
         CHECK(session->offset == 5U);
         CHECK(free_blocks(&fixture) == fixture.core.blocks.count);
-        detach_sessions(&fixture.state, 100U);
-        expire_retention(&fixture.state, 100U
+        detach_sessions(&fixture.daemon, 100U);
+        expire_retention(&fixture.daemon, 100U
             + (rex_u64)fixture.core.config.broker_disconnect_ttl_seconds * 1000U);
         CHECK(fixture.daemon.broker.sessions == NULL);
         fixture_close(&fixture);
@@ -318,9 +317,9 @@ static void test_cleanup_survives_detach(void)
         completed->attachment.terminal_sent = 1;
         retiring = fixture_session(&fixture);
         token = retiring->token;
-        begin_bounded_abandon(&fixture.state, retiring, 100U);
+        begin_bounded_abandon(&fixture.daemon, retiring, 100U);
         deadline = retiring->retire.deadline_ms;
-        detach_sessions(&fixture.state, 101U);
+        detach_sessions(&fixture.daemon, 101U);
         CHECK(retiring->retire.deadline_ms == deadline);
         CHECK(session_retiring(retiring));
         CHECK(!completed->attachment.terminal_sent);
@@ -336,11 +335,11 @@ static void test_cleanup_survives_detach(void)
         if (exit_first) {
             post_event(&fixture, token, REX_EVENT_EXIT, 0);
         } else {
-            CHECK(expire_retires(&fixture.state, deadline - 1U, NULL) == REX_OK);
-            CHECK(find_session_by_token(&fixture.state, token) == retiring);
-            CHECK(expire_retires(&fixture.state, deadline, NULL) == REX_OK);
+            CHECK(expire_retires(&fixture.daemon, deadline - 1U, NULL) == REX_OK);
+            CHECK(find_session_by_token(&fixture.daemon.broker, token) == retiring);
+            CHECK(expire_retires(&fixture.daemon, deadline, NULL) == REX_OK);
         }
-        CHECK(find_session_by_token(&fixture.state, token) == NULL);
+        CHECK(find_session_by_token(&fixture.daemon.broker, token) == NULL);
         post_output(&fixture, token, "after removal");
         CHECK(free_blocks(&fixture) == fixture.core.blocks.count);
         fixture_close(&fixture);
@@ -355,7 +354,7 @@ static rex_u32 issue_release(runtime_fixture *fixture, exec_session *session, in
     exec_stream *stream;
 
     CHECK(rex_yamux_open_stream(fixture->link.mux, &id, NULL) == REX_OK);
-    stream = open_stream(&fixture->state, id);
+    stream = open_stream(&fixture->link, id);
     CHECK(stream != NULL);
     memset(&release, 0, sizeof(release));
     release.daemon_session_id = str_of(session->id);
@@ -369,7 +368,7 @@ static rex_u32 issue_release(runtime_fixture *fixture, exec_session *session, in
     CHECK(rex_wire_ExecRelease_write(&body, &release, 0U, NULL) == REX_OK);
     CHECK(rex_envelope_encode(&stream->input, REX_MSG_EXEC_RELEASE,
         view_of(body.data, body.len), NULL) == REX_OK);
-    CHECK(process_stream_input(&fixture->core, &fixture->state, stream, NULL) == REX_OK);
+    CHECK(process_stream_input(&fixture->daemon, &fixture->link, stream, NULL) == REX_OK);
     rex_buf_free(&body);
     return id;
 }
@@ -472,7 +471,7 @@ static void test_transfer_stream_isolation(void)
         fixture_open(&fixture);
         fixture.link.state = REVERSE_DONE;
         CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
-        stream = open_stream(&fixture.state, id);
+        stream = open_stream(&fixture.link, id);
         CHECK(stream != NULL);
         io.ctx = &fixture.link;
         io.send = reset ? transfer_send_link : fail_transfer_send;
@@ -500,21 +499,21 @@ static void test_transfer_stream_isolation(void)
             CHECK(!rex_yamux_has_stream(fixture.link.mux, id));
         }
         progress = REX_FALSE;
-        CHECK(flush_transfers(&fixture.state, &progress, NULL) == REX_OK);
+        CHECK(flush_transfers(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
         CHECK(progress);
         CHECK(fixture.link.transfer_count == 0U);
         CHECK(fixture.link.transfers[0].transfer == NULL);
-        CHECK(find_stream(&fixture.state, id) == NULL);
+        CHECK(find_stream(&fixture.link, id) == NULL);
         CHECK(!rex_yamux_has_stream(fixture.link.mux, id));
         /* Dispatch the delayed RESET after cleanup; it must be harmless. */
-        CHECK(process_yamux_events(&fixture.core, &fixture.state,
+        CHECK(process_yamux_events(&fixture.daemon, &fixture.link,
             &processed, NULL) == REX_OK);
         CHECK(!rex_yamux_failed(fixture.link.mux));
         CHECK(!rex_yamux_closed(fixture.link.mux));
         CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
-        stream = open_stream(&fixture.state, id);
+        stream = open_stream(&fixture.link, id);
         CHECK(stream != NULL);
-        CHECK(send_exec_control_reply(&fixture.state, stream,
+        CHECK(send_exec_control_reply(&fixture.daemon, &fixture.link, stream,
             REX_MSG_EXEC_RELEASED, NULL) == REX_OK);
         check_response(&fixture, id, REX_MSG_EXEC_RELEASED);
         fixture_close(&fixture);
@@ -595,7 +594,7 @@ static void test_release_fin_then_reply_backpressure(void)
     second = issue_release(&fixture, session, 1);
     CHECK(kill_calls == 1U && retired_calls == 0U);
     CHECK(session->retire.deadline_ms == deadline);
-    stream = find_stream(&fixture.state, first);
+    stream = find_stream(&fixture.link, first);
     CHECK(stream != NULL && stream->input.len == 0U);
     CHECK(stream->role == REVERSE_STREAM_RELEASE_WAIT && stream->session == session);
     rex_yamux_discard_output(fixture.link.mux);
@@ -604,21 +603,21 @@ static void test_release_fin_then_reply_backpressure(void)
         &accepted, NULL) == REX_OK);
     rex_yamux_discard_output(fixture.link.mux);
     peer_stream_close(&fixture, first, REX_YAMUX_FLAG_FIN);
-    CHECK(process_yamux_events(&fixture.core, &fixture.state, &processed, NULL) == REX_OK);
-    CHECK(find_stream(&fixture.state, first) == stream);
+    CHECK(process_yamux_events(&fixture.daemon, &fixture.link, &processed, NULL) == REX_OK);
+    CHECK(find_stream(&fixture.link, first) == stream);
     CHECK(session_retiring(session) && retired_calls == 0U);
     CHECK(rex_yamux_output_bytes(fixture.link.mux) == 0U);
     post_event(&fixture, token, REX_EVENT_EXIT, 0);
     CHECK(fixture.daemon.broker.sessions == NULL);
     CHECK(kill_calls == 1U && retired_calls == 1U);
     CHECK(stream->role == REVERSE_STREAM_REPLY && stream->session == NULL);
-    CHECK(find_stream(&fixture.state, second) == NULL);
+    CHECK(find_stream(&fixture.link, second) == NULL);
     check_response(&fixture, second, REX_MSG_EXEC_RELEASED);
-    CHECK(flush_replies(&fixture.state, NULL) == REX_OK);
+    CHECK(flush_replies(&fixture.link, NULL) == REX_OK);
     CHECK(stream->role == REVERSE_STREAM_REPLY);
     restore_window(&fixture, first);
-    CHECK(flush_replies(&fixture.state, NULL) == REX_OK);
-    CHECK(find_stream(&fixture.state, first) == NULL);
+    CHECK(flush_replies(&fixture.link, NULL) == REX_OK);
+    CHECK(find_stream(&fixture.link, first) == NULL);
     CHECK(!rex_yamux_has_stream(fixture.link.mux, first));
     check_response(&fixture, first, REX_MSG_EXEC_RELEASED);
     CHECK(kill_calls == 1U && retired_calls == 1U);
@@ -640,18 +639,18 @@ static void test_cancelled_releases_do_not_exhaust_waiters(void)
     kill_calls = retired_calls = 0U;
     for (index = 0U; index < 2U * REVERSE_MAX_STREAMS; ++index) {
         id = issue_release(&fixture, session, 1);
-        CHECK(find_stream(&fixture.state, id) != NULL);
+        CHECK(find_stream(&fixture.link, id) != NULL);
         rex_yamux_discard_output(fixture.link.mux);
         peer_stream_close(&fixture, id, REX_YAMUX_FLAG_RST);
-        CHECK(process_yamux_events(&fixture.core, &fixture.state, &processed, NULL) == REX_OK);
-        CHECK(find_stream(&fixture.state, id) == NULL);
+        CHECK(process_yamux_events(&fixture.daemon, &fixture.link, &processed, NULL) == REX_OK);
+        CHECK(find_stream(&fixture.link, id) == NULL);
         CHECK(session_retiring(session));
         CHECK(rex_yamux_stream_count(fixture.link.mux) == 0U);
     }
     id = issue_release(&fixture, session, 1);
-    CHECK(find_stream(&fixture.state, id) != NULL);
+    CHECK(find_stream(&fixture.link, id) != NULL);
     CHECK(kill_calls == 1U && retired_calls == 0U);
-    CHECK(expire_retires(&fixture.state, session->retire.deadline_ms, NULL) == REX_OK);
+    CHECK(expire_retires(&fixture.daemon, session->retire.deadline_ms, NULL) == REX_OK);
     CHECK(fixture.daemon.broker.sessions == NULL);
     CHECK(kill_calls == 1U && retired_calls == 1U);
     check_response(&fixture, id, REX_MSG_EXEC_RELEASED);
@@ -675,12 +674,12 @@ static void test_release_reset_before_event_dispatch(void)
     rex_yamux_discard_output(fixture.link.mux);
     peer_stream_close(&fixture, id, REX_YAMUX_FLAG_RST);
     CHECK(!rex_yamux_has_stream(fixture.link.mux, id));
-    CHECK(find_stream(&fixture.state, id) != NULL);
+    CHECK(find_stream(&fixture.link, id) != NULL);
     post_event(&fixture, token, REX_EVENT_EXIT, 0);
     CHECK(fixture.daemon.broker.sessions == NULL);
-    CHECK(find_stream(&fixture.state, id) == NULL);
+    CHECK(find_stream(&fixture.link, id) == NULL);
     CHECK(rex_yamux_output_bytes(fixture.link.mux) == 0U);
-    CHECK(process_yamux_events(&fixture.core, &fixture.state, &processed, NULL) == REX_OK);
+    CHECK(process_yamux_events(&fixture.daemon, &fixture.link, &processed, NULL) == REX_OK);
     CHECK(!rex_yamux_failed(fixture.link.mux));
     fixture_close(&fixture);
 }
@@ -702,7 +701,7 @@ static void test_release_waiter_does_not_survive_link(void)
     token = session->token;
     old_id = issue_release(&fixture, session, 1);
     deadline = session->retire.deadline_ms;
-    detach_sessions(&fixture.state, 101U);
+    detach_sessions(&fixture.daemon, 101U);
     link_teardown(&fixture.link);
     CHECK(session_retiring(session));
     CHECK(session->retire.deadline_ms == deadline);
@@ -712,12 +711,12 @@ static void test_release_waiter_does_not_survive_link(void)
     CHECK(fixture.link.mux != NULL);
     CHECK(rex_yamux_open_stream(fixture.link.mux, &new_id, NULL) == REX_OK);
     CHECK(old_id == new_id);
-    unrelated = open_stream(&fixture.state, new_id);
+    unrelated = open_stream(&fixture.link, new_id);
     CHECK(unrelated != NULL);
     rex_yamux_discard_output(fixture.link.mux);
     post_event(&fixture, token, REX_EVENT_EXIT, 0);
     CHECK(fixture.daemon.broker.sessions == NULL);
-    CHECK(find_stream(&fixture.state, new_id) == unrelated);
+    CHECK(find_stream(&fixture.link, new_id) == unrelated);
     CHECK(unrelated->role == REVERSE_STREAM_UNKNOWN);
     CHECK(rex_yamux_has_stream(fixture.link.mux, new_id));
     CHECK(rex_yamux_output_bytes(fixture.link.mux) == 0U);
@@ -741,7 +740,7 @@ static void test_release_source_reset_keeps_cleanup(void)
     session->proc = (rex_proc *)(void *)&fixture;
     token = session->token;
     CHECK(rex_yamux_open_stream(fixture.link.mux, &source_id, NULL) == REX_OK);
-    source = open_stream(&fixture.state, source_id);
+    source = open_stream(&fixture.link, source_id);
     CHECK(source != NULL);
     source->role = REVERSE_STREAM_EXEC;
     source->session = session;
@@ -752,8 +751,8 @@ static void test_release_source_reset_keeps_cleanup(void)
     deadline = session->retire.deadline_ms;
     rex_yamux_discard_output(fixture.link.mux);
     peer_stream_close(&fixture, source_id, REX_YAMUX_FLAG_RST);
-    CHECK(process_yamux_events(&fixture.core, &fixture.state, &processed, NULL) == REX_OK);
-    CHECK(find_stream(&fixture.state, source_id) == NULL);
+    CHECK(process_yamux_events(&fixture.daemon, &fixture.link, &processed, NULL) == REX_OK);
+    CHECK(find_stream(&fixture.link, source_id) == NULL);
     CHECK(session_retiring(session));
     CHECK(session->retire.deadline_ms == deadline);
     CHECK(kill_calls == 1U && retired_calls == 0U);
@@ -782,7 +781,7 @@ static void test_reply_retries_do_not_repeat_operation(void)
         fixture_open(&fixture);
         fixture.link.state = REVERSE_DONE;
         id = blocked_stream(&fixture);
-        stream = open_stream(&fixture.state, id);
+        stream = open_stream(&fixture.link, id);
         CHECK(stream != NULL);
         session = fixture_session(&fixture);
         session->proc = (rex_proc *)(void *)&fixture;
@@ -811,7 +810,7 @@ static void test_reply_retries_do_not_repeat_operation(void)
             NULL) == REX_OK);
         rex_buf_free(&body);
         kill_calls = retired_calls = 0U;
-        CHECK(process_stream_input(&fixture.core, &fixture.state, stream, NULL) == REX_OK);
+        CHECK(process_stream_input(&fixture.daemon, &fixture.link, stream, NULL) == REX_OK);
         CHECK(stream->role == REVERSE_STREAM_REPLY);
         CHECK(kill_calls == (releasing ? 0U : 1U));
         CHECK(retired_calls == releasing);
@@ -820,22 +819,22 @@ static void test_reply_retries_do_not_repeat_operation(void)
         pending_len = stream->input.len;
         CHECK(pending_len != 0U);
         /* A peer FIN ends request input, not ownership of the pending reply. */
-        CHECK(process_stream_closed(&fixture.state, stream, NULL) == REX_OK);
+        CHECK(process_stream_closed(&fixture.daemon, &fixture.link, stream, NULL) == REX_OK);
         memset(&event, 0, sizeof(event));
         event.type = REX_YAMUX_EV_STREAM_DATA;
         event.stream_id = id;
         event.data = (rex_u8 *)"ignored";
         event.len = 7U;
-        CHECK(handle_stream_event(&fixture.core, &fixture.state, &event, NULL) == REX_OK);
+        CHECK(handle_stream_event(&fixture.daemon, &fixture.link, &event, NULL) == REX_OK);
         CHECK(stream->input.len == pending_len);
         for (index = 0U; index < 4U; ++index) {
-            CHECK(flush_replies(&fixture.state, NULL) == REX_OK);
-            CHECK(process_stream_input(&fixture.core, &fixture.state, stream, NULL) == REX_OK);
+            CHECK(flush_replies(&fixture.link, NULL) == REX_OK);
+            CHECK(process_stream_input(&fixture.daemon, &fixture.link, stream, NULL) == REX_OK);
             CHECK(stream->role == REVERSE_STREAM_REPLY);
         }
         restore_window(&fixture, id);
-        CHECK(flush_replies(&fixture.state, NULL) == REX_OK);
-        CHECK(find_stream(&fixture.state, id) == NULL);
+        CHECK(flush_replies(&fixture.link, NULL) == REX_OK);
+        CHECK(find_stream(&fixture.link, id) == NULL);
         CHECK(kill_calls == (releasing ? 0U : 1U));
         CHECK(retired_calls == releasing);
         check_response(&fixture, id, releasing ? REX_MSG_EXEC_RELEASED : REX_MSG_EXEC_STOPPED);
@@ -856,13 +855,13 @@ static void test_reply_expiry(void)
     fixture_open(&fixture);
     fixture.link.state = REVERSE_DONE;
     id = blocked_stream(&fixture);
-    stream = open_stream(&fixture.state, id);
-    CHECK(send_exec_control_reply(&fixture.state, stream, REX_MSG_EXEC_RELEASED, NULL) == REX_OK);
+    stream = open_stream(&fixture.link, id);
+    CHECK(send_exec_control_reply(&fixture.daemon, &fixture.link, stream, REX_MSG_EXEC_RELEASED, NULL) == REX_OK);
     deadline = stream->deadline_ms;
-    CHECK(expire_timers(&fixture.state, deadline - 1U, NULL) == REX_OK);
+    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, deadline - 1U, NULL) == REX_OK);
     CHECK(stream->role == REVERSE_STREAM_REPLY);
-    CHECK(expire_timers(&fixture.state, deadline, NULL) == REX_OK);
-    CHECK(find_stream(&fixture.state, id) == NULL);
+    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, deadline, NULL) == REX_OK);
+    CHECK(find_stream(&fixture.link, id) == NULL);
     CHECK(!rex_yamux_failed(fixture.link.mux));
     CHECK(rex_yamux_next_frame(fixture.link.mux, &frame));
     CHECK(rex_yamux_decode_header(frame.header, sizeof(frame.header), 128U,
@@ -884,7 +883,7 @@ static void test_input_reply_backpressure(void)
     fixture_open(&fixture);
     fixture.link.state = REVERSE_DONE;
     id = blocked_stream(&fixture);
-    stream = open_stream(&fixture.state, id);
+    stream = open_stream(&fixture.link, id);
     CHECK(stream != NULL);
     session = fixture_session(&fixture);
     session->proc = (rex_proc *)(void *)&fixture;
@@ -894,17 +893,17 @@ static void test_input_reply_backpressure(void)
     stream->interrupt_len = 2U;
     memcpy(stream->interrupt_data, "^C", 2U);
     interrupt_calls = 0U;
-    CHECK(process_stream_closed(&fixture.state, stream, NULL) == REX_OK);
+    CHECK(process_stream_closed(&fixture.daemon, &fixture.link, stream, NULL) == REX_OK);
     CHECK(stream->role == REVERSE_STREAM_REPLY);
     CHECK(interrupt_calls == 1U);
     for (index = 0U; index < 4U; ++index) {
-        CHECK(process_stream_closed(&fixture.state, stream, NULL) == REX_OK);
-        CHECK(flush_replies(&fixture.state, NULL) == REX_OK);
+        CHECK(process_stream_closed(&fixture.daemon, &fixture.link, stream, NULL) == REX_OK);
+        CHECK(flush_replies(&fixture.link, NULL) == REX_OK);
     }
     CHECK(interrupt_calls == 1U);
     restore_window(&fixture, id);
-    CHECK(flush_replies(&fixture.state, NULL) == REX_OK);
-    CHECK(find_stream(&fixture.state, id) == NULL);
+    CHECK(flush_replies(&fixture.link, NULL) == REX_OK);
+    CHECK(find_stream(&fixture.link, id) == NULL);
     CHECK(interrupt_calls == 1U);
     check_response(&fixture, id, REX_MSG_EXEC_WRITE_RESPONSE);
     fixture_close(&fixture);
@@ -936,7 +935,7 @@ static void test_terminal_fin_on_full_queue(void)
     memset(data, 'x', sizeof(data));
     CHECK(rex_yamux_write_stream(fixture.link.mux, id, data,
         sizeof(data) - length - 2U - REX_YAMUX_HEADER_LEN, &accepted, NULL) == REX_OK);
-    CHECK(send_terminal(&fixture.state, session, NULL) == REX_OK);
+    CHECK(send_terminal(&fixture.daemon, &fixture.link, session, NULL) == REX_OK);
     CHECK(session->attachment.terminal_sent);
     CHECK(!rex_yamux_failed(fixture.link.mux));
     CHECK(rex_yamux_next_frame(fixture.link.mux, &frame));
@@ -984,16 +983,16 @@ static void test_activate_reply_backpressure(void)
     CHECK(rex_envelope_encode(&fixture.link.control_input, REX_MSG_ACTIVATE,
         view_of(body.data, body.len), NULL) == REX_OK);
     rex_buf_free(&body);
-    CHECK(process_control(&fixture.core, &fixture.state, NULL) == REX_OK);
+    CHECK(process_control(&fixture.daemon, &fixture.link, NULL) == REX_OK);
     CHECK(fixture.link.control_input.len == 0U);
     for (index = 0U; index < 4U; ++index) {
-        CHECK(flush_control_reply(&fixture.state, NULL) == REX_OK);
+        CHECK(flush_control_reply(&fixture.daemon, &fixture.link, NULL) == REX_OK);
         CHECK(fixture.daemon.broker.active_link == &previous);
         CHECK(previous.state == REVERSE_DONE);
         CHECK(session->attachment.opened);
     }
     restore_window(&fixture, id);
-    CHECK(flush_control_reply(&fixture.state, NULL) == REX_OK);
+    CHECK(flush_control_reply(&fixture.daemon, &fixture.link, NULL) == REX_OK);
     CHECK(fixture.link.control_reply_kind == 0);
     CHECK(fixture.link.state == REVERSE_DONE);
     CHECK(fixture.daemon.broker.active_link == &fixture.link);
@@ -1002,7 +1001,7 @@ static void test_activate_reply_backpressure(void)
     CHECK(session->detached_since_ms != 0U);
     check_response(&fixture, id, REX_MSG_ACTIVATED);
     session->attachment.opened = 1;
-    CHECK(flush_control_reply(&fixture.state, NULL) == REX_OK);
+    CHECK(flush_control_reply(&fixture.daemon, &fixture.link, NULL) == REX_OK);
     CHECK(session->attachment.opened);
     link_teardown(&previous);
     fixture_close(&fixture);
@@ -1011,7 +1010,7 @@ static void test_activate_reply_backpressure(void)
 static void run_until_wait(runtime_fixture *fixture)
 {
     wait_fixture = fixture;
-    CHECK(run_link_loop(&fixture->core, &fixture->state, NULL) == REX_OK);
+    CHECK(run_link_loop(&fixture->daemon, &fixture->link, NULL) == REX_OK);
     CHECK(wait_calls == 1U);
     wait_fixture = NULL;
     fixture->core.stop_requested = REX_FALSE;
@@ -1046,19 +1045,19 @@ static void test_transport_partial_progress(void)
     fixture.link.state = REVERSE_DONE;
     CHECK(rex_buf_append(&fixture.link.tx, "abcdef", 6U, NULL) == REX_OK);
     send_allowance = 2U;
-    CHECK(pump_transport(&fixture.state, &progress, NULL) == REX_OK);
+    CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
     CHECK(progress && fixture.link.tx_offset == 2U);
     CHECK(captured.len == 2U && memcmp(captured.data, "ab", 2U) == 0);
-    CHECK(pump_transport(&fixture.state, &progress, NULL) == REX_OK);
+    CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
     CHECK(!progress && fixture.link.tx_offset == 2U);
     run_until_wait(&fixture);
     CHECK(recv_calls == 1U);
     CHECK(fixture.link.tx.len - fixture.link.tx_offset == 4U);
     send_allowance = REX_SIZE_MAX;
-    CHECK(pump_transport(&fixture.state, &progress, NULL) == REX_OK);
+    CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
     CHECK(progress && fixture.link.tx.len == 0U && fixture.link.tx_offset == 0U);
     CHECK(captured.len == 6U && memcmp(captured.data, "abcdef", 6U) == 0);
-    CHECK(pump_transport(&fixture.state, &progress, NULL) == REX_OK);
+    CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
     CHECK(!progress && captured.len == 6U);
     fixture_close(&fixture);
 }
@@ -1092,17 +1091,17 @@ static void test_exec_continues_without_input(void)
         replay_append(session, (const rex_u8 *)fixture.daemon.send_buffer,
             REVERSE_OUTPUT_QUANTUM);
         if (direct) {
-            CHECK(flush_sessions(&fixture.state, &progress, NULL) == REX_OK);
+            CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
             CHECK(progress && session->attachment.sent_offset < session->offset);
-            direct_process_link(&fixture.core, &fixture.state, &fixture.link,
+            direct_process_link(&fixture.daemon, &fixture.link,
                 &progress, &lost);
             CHECK(progress && !lost);
-            CHECK(flush_sessions(&fixture.state, &progress, NULL) == REX_OK);
+            CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
             CHECK(progress);
-            direct_process_link(&fixture.core, &fixture.state, &fixture.link,
+            direct_process_link(&fixture.daemon, &fixture.link,
                 &progress, &lost);
             CHECK(progress && !lost);
-            direct_process_link(&fixture.core, &fixture.state, &fixture.link,
+            direct_process_link(&fixture.daemon, &fixture.link,
                 &progress, &lost);
             CHECK(!progress && !lost);
         } else {
@@ -1125,15 +1124,15 @@ static void test_window_event_requests_next_turn(void)
     fixture_open(&fixture);
     fixture.link.state = REVERSE_DONE;
     id = blocked_stream(&fixture);
-    direct_process_link(&fixture.core, &fixture.state, &fixture.link,
+    direct_process_link(&fixture.daemon, &fixture.link,
         &progress, &lost);
     CHECK(!progress && !lost);
     restore_window(&fixture, id);
     /* No socket input: the already queued writable event is the only work. */
-    direct_process_link(&fixture.core, &fixture.state, &fixture.link,
+    direct_process_link(&fixture.daemon, &fixture.link,
         &progress, &lost);
     CHECK(progress && !lost && captured.len == 0U);
-    direct_process_link(&fixture.core, &fixture.state, &fixture.link,
+    direct_process_link(&fixture.daemon, &fixture.link,
         &progress, &lost);
     CHECK(!progress && !lost);
     fixture_close(&fixture);
@@ -1157,20 +1156,20 @@ static void test_transport_releases_reply_capacity(void)
     fixture.link.state = REVERSE_DONE;
     filler = blocked_stream(&fixture);
     restore_window(&fixture, filler);
-    CHECK(process_yamux_events(&fixture.core, &fixture.state,
+    CHECK(process_yamux_events(&fixture.daemon, &fixture.link,
         &processed, NULL) == REX_OK);
     CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
     rex_yamux_discard_output(fixture.link.mux);
     memset(data, 'x', sizeof(data));
     CHECK(rex_yamux_write_stream(fixture.link.mux, filler, data, sizeof(data),
         &accepted, NULL) == REX_OK);
-    stream = open_stream(&fixture.state, id);
+    stream = open_stream(&fixture.link, id);
     CHECK(stream != NULL);
-    CHECK(send_exec_control_reply(&fixture.state, stream,
+    CHECK(send_exec_control_reply(&fixture.daemon, &fixture.link, stream,
         REX_MSG_EXEC_RELEASED, NULL) == REX_OK);
     CHECK(stream->role == REVERSE_STREAM_REPLY);
     run_until_wait(&fixture);
-    CHECK(find_stream(&fixture.state, id) == NULL);
+    CHECK(find_stream(&fixture.link, id) == NULL);
     CHECK(fixture.link.tx.len == 0U);
     rex_buf_init(&response);
     captured_stream(id, &response);
@@ -1212,7 +1211,7 @@ static exec_stream *progress_transfer_stream(runtime_fixture *fixture)
     CHECK(fixture->link.mux != NULL);
     CHECK(rex_yamux_open_stream(fixture->link.mux, &id, NULL) == REX_OK);
     rex_yamux_discard_output(fixture->link.mux);
-    stream = open_stream(&fixture->state, id);
+    stream = open_stream(&fixture->link, id);
     CHECK(stream != NULL);
     return stream;
 }
@@ -1251,10 +1250,10 @@ static void test_export_continues_without_input(void)
     open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
     rex_buf_init(&body);
     CHECK(rex_wire_ExportOpen_write(&body, &open, 0U, NULL) == REX_OK);
-    CHECK(handle_transfer_open(&fixture.core, &fixture.state, stream,
+    CHECK(handle_transfer_open(&fixture.daemon, &fixture.link, stream,
         view_of(body.data, body.len), 0, NULL) == REX_OK);
     CHECK(stream->transfer != NULL && !rex_transfer_failed(stream->transfer));
-    CHECK(flush_transfers(&fixture.state, &progress, NULL) == REX_OK);
+    CHECK(flush_transfers(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
     rex_yamux_discard_output(fixture.link.mux);
     rex_buf_clear(&body);
     memset(&accept, 0, sizeof(accept));
@@ -1267,7 +1266,7 @@ static void test_export_continues_without_input(void)
     CHECK(rex_wire_TransferAccept_write(&body, &accept, 0U, NULL) == REX_OK);
     CHECK(rex_envelope_encode(&stream->input, REX_MSG_TRANSFER_ACCEPT,
         view_of(body.data, body.len), NULL) == REX_OK);
-    CHECK(process_stream_input(&fixture.core, &fixture.state, stream, NULL) == REX_OK);
+    CHECK(process_stream_input(&fixture.daemon, &fixture.link, stream, NULL) == REX_OK);
     run_until_wait(&fixture);
     CHECK(fixture.link.transfer_count == 0U);
     rex_buf_init(&output);
@@ -1330,10 +1329,10 @@ static void test_cached_import_continues_without_input(void)
     open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
     rex_buf_init(&body);
     CHECK(rex_wire_ImportOpen_write(&body, &open, 0U, NULL) == REX_OK);
-    CHECK(handle_transfer_open(&fixture.core, &fixture.state, stream,
+    CHECK(handle_transfer_open(&fixture.daemon, &fixture.link, stream,
         view_of(body.data, body.len), 1, NULL) == REX_OK);
     CHECK(stream->transfer != NULL && !rex_transfer_failed(stream->transfer));
-    CHECK(flush_transfers(&fixture.state, &progress, NULL) == REX_OK);
+    CHECK(flush_transfers(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
     rex_yamux_discard_output(fixture.link.mux);
     rex_buf_clear(&body);
     memset(&start, 0, sizeof(start));
@@ -1364,7 +1363,7 @@ static void test_cached_import_continues_without_input(void)
     CHECK(rex_wire_EntryEnd_write(&body, &end, 0U, NULL) == REX_OK);
     CHECK(rex_envelope_encode(&stream->input, REX_MSG_ENTRY_END,
         view_of(body.data, body.len), NULL) == REX_OK);
-    CHECK(process_stream_input(&fixture.core, &fixture.state, stream, NULL) == REX_OK);
+    CHECK(process_stream_input(&fixture.daemon, &fixture.link, stream, NULL) == REX_OK);
     CHECK(!rex_transfer_failed(stream->transfer));
     file = fopen(path, "rb");
     CHECK(file != NULL);
@@ -1374,6 +1373,248 @@ static void test_cached_import_continues_without_input(void)
     rex_buf_free(&body);
     fixture_close(&fixture);
     CHECK(remove(path) == 0);
+}
+
+static void candidate_open(runtime_fixture *fixture, link_state *candidate)
+{
+    link_init(candidate);
+    candidate->mux = rex_yamux_create(REX_YAMUX_MODE_CLIENT, NULL, NULL);
+    CHECK(candidate->mux != NULL);
+    fixture->core.config.connection_mode = REX_CONNECTION_DIRECT;
+    fixture->daemon.broker.candidate_link = candidate;
+}
+
+static void test_retire_after_candidate_turn(void)
+{
+    runtime_fixture fixture;
+    link_state candidate;
+    exec_session *session;
+    exec_stream *unrelated;
+    rex_u64 token;
+    rex_u32 release_id;
+    rex_u32 candidate_id;
+    rex_bool progress;
+    rex_bool lost;
+    unsigned mode;
+
+    /* Complete with the old active present, with only a candidate, and
+       after the candidate replaced the old link and reused its stream ID. */
+    for (mode = 0U; mode < 3U; ++mode) {
+        fixture_open(&fixture);
+        fixture.link.state = REVERSE_DONE;
+        session = fixture_session(&fixture);
+        session->proc = (rex_proc *)(void *)&fixture;
+        token = session->token;
+        retired_calls = 0U;
+        release_id = issue_release(&fixture, session, 1);
+        rex_yamux_discard_output(fixture.link.mux);
+        candidate_open(&fixture, &candidate);
+        CHECK(rex_yamux_open_stream(candidate.mux, &candidate_id, NULL) == REX_OK);
+        CHECK(candidate_id == release_id);
+        unrelated = open_stream(&candidate, candidate_id);
+        CHECK(unrelated != NULL);
+        rex_yamux_discard_output(candidate.mux);
+        direct_process_link(&fixture.daemon, &candidate, &progress, &lost);
+        CHECK(!progress && !lost);
+        if (mode != 0U)
+            disconnect_link(&fixture.daemon, &fixture.link);
+        if (mode == 2U) {
+            fixture.daemon.broker.candidate_link = NULL;
+            fixture.daemon.broker.active_link = &candidate;
+            candidate.state = REVERSE_DONE;
+        }
+        post_event(&fixture, token, REX_EVENT_EXIT, 0);
+        CHECK(fixture.daemon.broker.sessions == NULL && retired_calls == 1U);
+        CHECK(find_stream(&candidate, candidate_id) == unrelated);
+        CHECK(unrelated->role == REVERSE_STREAM_UNKNOWN && unrelated->session == NULL);
+        CHECK(rex_yamux_has_stream(candidate.mux, candidate_id));
+        CHECK(rex_yamux_output_bytes(candidate.mux) == 0U);
+        if (mode == 0U) {
+            CHECK(find_stream(&fixture.link, release_id) == NULL);
+            check_response(&fixture, release_id, REX_MSG_EXEC_RELEASED);
+        }
+        disconnect_link(&fixture.daemon, &candidate);
+        fixture_close(&fixture);
+    }
+}
+
+static void test_source_output_after_candidate_turn(void)
+{
+    runtime_fixture fixture;
+    link_state candidate;
+    exec_session *session;
+    rex_u32 source_id;
+    rex_u32 candidate_id;
+    rex_bool progress;
+    rex_bool lost;
+
+    fixture_open(&fixture);
+    fixture.link.state = REVERSE_DONE;
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &source_id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    session = fixture_session(&fixture);
+    session->attachment.stream_id = source_id;
+    session->attachment.opened = 1;
+    session->attachment.takeover = 1;
+    session->attachment.replay_sent = 1;
+    fixture.daemon.send_capacity = REVERSE_OUTPUT_QUANTUM;
+    fixture.daemon.send_buffer = (char *)malloc(REVERSE_OUTPUT_QUANTUM);
+    CHECK(fixture.daemon.send_buffer != NULL);
+    post_output(&fixture, session->token, "payload");
+    candidate_open(&fixture, &candidate);
+    CHECK(rex_yamux_open_stream(candidate.mux, &candidate_id, NULL) == REX_OK);
+    CHECK(candidate_id == source_id);
+    rex_yamux_discard_output(candidate.mux);
+    direct_process_link(&fixture.daemon, &candidate, &progress, &lost);
+    CHECK(!progress && !lost);
+    CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
+    CHECK(progress && session->attachment.sent_offset == 7U);
+    CHECK(rex_yamux_output_bytes(fixture.link.mux) != 0U);
+    CHECK(rex_yamux_output_bytes(candidate.mux) == 0U);
+    disconnect_link(&fixture.daemon, &candidate);
+    fixture_close(&fixture);
+}
+
+static void test_detached_source_maintenance(void)
+{
+    runtime_fixture fixture;
+    link_state candidate;
+    exec_session *session;
+    rex_u64 token;
+    rex_u64 deadline;
+    rex_wire_SourceTerminal terminal;
+    rex_bool progress;
+
+    fixture_open(&fixture);
+    session = fixture_session(&fixture);
+    token = session->token;
+    post_output(&fixture, token, "saved");
+    post_event(&fixture, token, REX_EVENT_EXIT, 7);
+    deadline = session->output.drain_deadline_ms;
+    CHECK(deadline != 0U);
+    candidate_open(&fixture, &candidate);
+    disconnect_link(&fixture.daemon, &fixture.link);
+    CHECK(fixture.daemon.broker.active_link == NULL);
+    CHECK(expire_session_timers(&fixture.daemon, deadline, NULL) == REX_OK);
+    CHECK(session->output.drain_deadline_ms == 0U);
+    /* Source facts can become complete without an output attachment. */
+    session->output_end = EXEC_OUTPUT_EOF;
+    CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
+    CHECK(!progress && session_has_terminal(session));
+    CHECK(session->terminal.final_offset == 5U);
+    CHECK(session->terminal.outcome.value.as_exited.value.as_code == 7);
+    terminal = session->terminal;
+    CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
+    CHECK(memcmp(&terminal, &session->terminal, sizeof(terminal)) == 0);
+    deadline = session->detached_since_ms
+        + (rex_u64)fixture.core.config.broker_disconnect_ttl_seconds * 1000U;
+    CHECK(expire_session_timers(&fixture.daemon, deadline, NULL) == REX_OK);
+    CHECK(fixture.daemon.broker.sessions == NULL);
+    CHECK(fixture.daemon.broker.candidate_link == &candidate);
+    CHECK(rex_yamux_output_bytes(candidate.mux) == 0U);
+    disconnect_link(&fixture.daemon, &candidate);
+    fixture_close(&fixture);
+}
+
+static void test_candidate_activated_then_disconnected(void)
+{
+    runtime_fixture fixture;
+    link_state candidate;
+    exec_session *session;
+    rex_wire_Activated activated;
+    rex_buf body;
+    rex_bool progress;
+    rex_bool lost;
+
+    fixture_open(&fixture);
+    fixture.link.state = REVERSE_DONE;
+    strcpy(fixture.link.connection, "previous");
+    session = fixture_session(&fixture);
+    candidate_open(&fixture, &candidate);
+    CHECK(rex_yamux_open_stream(candidate.mux, &candidate.control_id, NULL) == REX_OK);
+    rex_yamux_discard_output(candidate.mux);
+    candidate.state = REVERSE_WAIT_ACTIVATE;
+    strcpy(candidate.connection, "candidate");
+    strcpy(candidate.observed_connection, "previous");
+    memset(&activated, 0, sizeof(activated));
+    activated.connection_id = str_of("candidate");
+    rex_buf_init(&body);
+    CHECK(rex_wire_Activated_write(&body, &activated, 0U, NULL) == REX_OK);
+    CHECK(rex_envelope_encode(&candidate.control_reply, REX_MSG_ACTIVATED,
+        view_of(body.data, body.len), NULL) == REX_OK);
+    rex_buf_free(&body);
+    candidate.control_reply_kind = REX_MSG_ACTIVATED;
+    recv_eof = REX_TRUE;
+    direct_process_link(&fixture.daemon, &candidate, &progress, &lost);
+    CHECK(lost && progress);
+    CHECK(fixture.daemon.broker.active_link == &candidate);
+    CHECK(fixture.daemon.broker.candidate_link == NULL);
+    CHECK(fixture.link.mux == NULL);
+    /* The caller entered as candidate; disconnect must use its new role. */
+    disconnect_link(&fixture.daemon, &candidate);
+    CHECK(fixture.daemon.broker.active_link == NULL);
+    CHECK(fixture.daemon.broker.candidate_link == NULL);
+    CHECK(candidate.mux == NULL && session->detached_since_ms != 0U);
+    CHECK(session->attachment.stream_id == 0U);
+    CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
+    CHECK(!progress);
+    fixture_close(&fixture);
+}
+
+static void test_transfer_owner_cleanup(void)
+{
+    runtime_fixture fixture;
+    link_state other;
+    rex_transfer_io io;
+    rex_transfer_limits limits;
+    rex_wire_ExportOpen open;
+    rex_u32 id;
+    rex_u32 other_id;
+    rex_transfer *transfer;
+    exec_stream *stream;
+    rex_bool progress;
+    rex_bool lost;
+    rex_error error;
+
+    fixture_open(&fixture);
+    fixture.link.state = REVERSE_DONE;
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    memset(&io, 0, sizeof(io));
+    io.ctx = &fixture.link;
+    io.send = fail_transfer_send;
+    memset(&limits, 0, sizeof(limits));
+    limits.max_path_bytes = 512U;
+    limits.max_entries = 64U;
+    memset(&open, 0, sizeof(open));
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    CHECK(rex_transfer_export_open(&transfer, &io, id, "daemon", "instance",
+        &open, &limits, NULL) == REX_OK);
+    stream->role = REVERSE_STREAM_TRANSFER;
+    stream->transfer = transfer;
+    fixture.link.transfers[0].transfer = transfer;
+    fixture.link.transfers[0].stream_id = id;
+    fixture.link.transfer_count = 1U;
+    candidate_open(&fixture, &other);
+    CHECK(rex_yamux_open_stream(other.mux, &other_id, NULL) == REX_OK);
+    CHECK(other_id == id);
+    rex_yamux_discard_output(other.mux);
+    CHECK(transfer_abort_stream(&other, id, &error) == REX_ERR_INTERNAL);
+    CHECK(error.code == REX_ERR_INTERNAL);
+    CHECK(fixture.link.transfers[0].transfer == transfer);
+    CHECK(rex_transfer_failed(transfer));
+    direct_process_link(&fixture.daemon, &other, &progress, &lost);
+    CHECK(!progress && !lost);
+    CHECK(flush_transfers(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
+    CHECK(progress && fixture.link.transfer_count == 0U);
+    CHECK(find_stream(&fixture.link, id) == NULL);
+    CHECK(!rex_yamux_has_stream(fixture.link.mux, id));
+    CHECK(rex_yamux_has_stream(other.mux, id));
+    CHECK(rex_yamux_output_bytes(other.mux) == 0U);
+    disconnect_link(&fixture.daemon, &other);
+    fixture_close(&fixture);
 }
 
 int main(void)
@@ -1399,6 +1640,11 @@ int main(void)
     test_transport_releases_reply_capacity();
     test_export_continues_without_input();
     test_cached_import_continues_without_input();
+    test_retire_after_candidate_turn();
+    test_source_output_after_candidate_turn();
+    test_detached_source_maintenance();
+    test_candidate_activated_then_disconnected();
+    test_transfer_owner_cleanup();
     puts("runtime tests passed");
     return 0;
 }
