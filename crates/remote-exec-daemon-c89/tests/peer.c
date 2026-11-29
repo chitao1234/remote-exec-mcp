@@ -64,6 +64,7 @@
 /* Keep completed stream history across all cases, including Transfer relays. */
 #define PEER_MAX_STREAMS 160U
 #define PEER_READ_BYTES 16384U
+#define PEER_TX_BYTES (64U * 1024U)
 #define PEER_MAX_ID 96U
 #define PEER_PATH_BYTES 512U
 #define PEER_DAEMON_LOG_BYTES 8192U
@@ -98,6 +99,7 @@ typedef struct {
     rex_yamux *mux;
     peer_stream streams[PEER_MAX_STREAMS];
     rex_buf daemon_log;
+    rex_buf tx;
     char config_workdir[PEER_PATH_BYTES];
     char request_workdir[PEER_PATH_BYTES];
     char config_shell[PEER_PATH_BYTES];
@@ -571,35 +573,45 @@ static peer_stream *stream_slot(peer *self, rex_u32 id, int create)
 static int peer_flush(peer *self)
 {
     rex_yamux_frame frame;
+    rex_result result;
 
+    /* Send headers with their bodies and batch small controls. Reuse bounded
+       storage so ordinary RPCs do not pay for fragmented socket writes. */
+    rex_buf_clear(&self->tx);
+    result = rex_buf_reserve(&self->tx, PEER_TX_BYTES, NULL);
+    if (result != REX_OK)
+        goto failed;
     while (rex_yamux_next_frame(self->mux, &frame)) {
-        rex_result result = rex_net_send_all(
-            self->net,
-            frame.header,
-            REX_YAMUX_HEADER_LEN,
-            NULL
-        );
-        if (result == REX_OK)
-            result = rex_net_send_all(
-                self->net,
-                frame.body,
-                frame.body_len,
-                NULL
-            );
-        rex_yamux_frame_release(&frame);
-        if (result != REX_OK) {
-            failf_at(
-                self,
-                __FILE__,
-                __LINE__,
-                "cannot send pending yamux frame: result=%s",
-                rex_result_name(result)
-            );
-            self->transport_failed = 1;
-            return 0;
+        if (frame.body_len > PEER_TX_BYTES - REX_YAMUX_HEADER_LEN) {
+            rex_yamux_frame_release(&frame);
+            result = REX_ERR_INVALID;
+            goto failed;
         }
+        if (self->tx.len + REX_YAMUX_HEADER_LEN + frame.body_len > PEER_TX_BYTES) {
+            result = rex_net_send_all(self->net, self->tx.data, self->tx.len, NULL);
+            rex_buf_clear(&self->tx);
+        }
+        if (result == REX_OK)
+            result = rex_buf_append(&self->tx, frame.header, REX_YAMUX_HEADER_LEN, NULL);
+        if (result == REX_OK)
+            result = rex_buf_append(&self->tx, frame.body, frame.body_len, NULL);
+        rex_yamux_frame_release(&frame);
+        if (result != REX_OK)
+            goto failed;
     }
+    if (self->tx.len != 0U) {
+        result = rex_net_send_all(self->net, self->tx.data, self->tx.len, NULL);
+        if (result != REX_OK)
+            goto failed;
+    }
+    rex_buf_clear(&self->tx);
     return 1;
+
+failed:
+    failf_at(self, __FILE__, __LINE__, "cannot flush yamux output: result=%s",
+        rex_result_name(result));
+    self->transport_failed = 1;
+    return 0;
 }
 
 static int peer_events(peer *self)
@@ -1249,7 +1261,8 @@ static int send_takeover(peer *self, rex_u32 stream_id)
 
 /*
  * Collects ExecOutputChunks until the terminal message.  Returns 1 when a
- * terminal arrived; error_code is set when the daemon reports an Error.
+ * terminal arrived. A wire Error sets error_code and records a test failure;
+ * negative cases use read_error_code instead of silently skipping assertions.
  */
 static int read_exec_result_from(
     peer *self,
@@ -1411,15 +1424,19 @@ static int read_exec_result_from(
                     (unsigned long)body.len
                 );
                 dump_bytes("exec error body", body.data, body.len);
-            } else if (!copy_text(error_code, error_capacity, error.code)) {
-                failf_at(
-                    self,
-                    __FILE__,
-                    __LINE__,
-                    "exec error code length=%lu capacity=%lu",
-                    (unsigned long)error.code.len,
-                    (unsigned long)error_capacity
-                );
+            } else {
+                if (!copy_text(error_code, error_capacity, error.code)) {
+                    failf_at(
+                        self,
+                        __FILE__,
+                        __LINE__,
+                        "exec error code length=%lu capacity=%lu",
+                        (unsigned long)error.code.len,
+                        (unsigned long)error_capacity
+                    );
+                }
+                dump_wire_error(self, __FILE__, __LINE__, "expected ExecTerminal",
+                    view_of(body.data, body.len));
             }
             rex_arena_reset(&arena);
             rex_buf_free(&body);
@@ -4019,6 +4036,7 @@ static void close_peer(peer *self, const char *config_path)
     for (index = 0U; index < PEER_MAX_STREAMS; ++index)
         rex_buf_free(&self->streams[index].input);
     rex_buf_free(&self->daemon_log);
+    rex_buf_free(&self->tx);
 }
 
 typedef struct {
@@ -4162,6 +4180,7 @@ static void init_connection_peer(peer *target, peer *source)
     );
     target->listen_port = source->listen_port;
     rex_buf_init(&target->daemon_log);
+    rex_buf_init(&target->tx);
     for (index = 0U; index < PEER_MAX_STREAMS; ++index)
         rex_buf_init(&target->streams[index].input);
 }
@@ -4179,6 +4198,7 @@ static void release_connection_peer(peer *target)
     for (index = 0U; index < PEER_MAX_STREAMS; ++index)
         rex_buf_free(&target->streams[index].input);
     rex_buf_free(&target->daemon_log);
+    rex_buf_free(&target->tx);
 }
 
 static void test_direct_retention(peer *self)
@@ -4194,7 +4214,7 @@ static void test_direct_retention(peer *self)
         return;
     if (!open_exec(
             self,
-            "printf c89-retention",
+            "echo c89-retention",
             &stream,
             session_id,
             sizeof(session_id)
@@ -4214,6 +4234,8 @@ static void test_direct_retention(peer *self)
         rex_buf_free(&output);
         return;
     }
+    CHECK_CONTAINS(self, "retention source output", &output, "c89-retention");
+    CHECK_EXIT(self, "retention source exit", &terminal, 0);
     rex_buf_free(&output);
 
     rex_net_close(self->net);
@@ -4409,6 +4431,8 @@ static void test_direct_output_disconnect(peer *self)
             sizeof(recovered_id)
         ))
         return;
+    if (!send_takeover(self, recovered_stream))
+        return;
     rex_buf_init(&output);
     if (read_exec_result(
             self,
@@ -4427,8 +4451,9 @@ static void test_direct_output_disconnect(peer *self)
         CHECK_INT(
             self,
             "direct sigpipe output",
-            0,
-            memcmp(output.data, "direct-sigpipe-recovered", output.len)
+            1,
+            output.len == strlen("direct-sigpipe-recovered")
+                && memcmp(output.data, "direct-sigpipe-recovered", output.len) == 0
         );
         CHECK_EXIT(self, "direct sigpipe exit", &terminal, 0);
     }
@@ -5833,6 +5858,9 @@ static void test_transfer_direct_abort(peer *self)
     char error_code[PEER_MAX_ID];
     rex_buf output;
     rex_wire_SourceTerminal terminal;
+    const char *expected_output = self->environment.os2
+        ? "direct-transfer-recovered\r\n"
+        : "direct-transfer-recovered";
 
     if (!self->direct)
         return;
@@ -5927,16 +5955,19 @@ static void test_transfer_direct_abort(peer *self)
         self->net = NULL;
     }
     reset_peer_streams(self);
-    peer_sleep(self, 6000U);
     if (!reconnect_daemon(self, connection_id, sizeof(connection_id)))
         goto done;
     if (!open_exec(
             self,
-            "printf direct-transfer-recovered",
+            self->environment.os2
+                ? "echo direct-transfer-recovered"
+                : "printf direct-transfer-recovered",
             &exec_stream,
             session_id,
             sizeof(session_id)
         ))
+        goto done;
+    if (!send_takeover(self, exec_stream))
         goto done;
     rex_buf_init(&output);
     if (read_exec_result(
@@ -5950,14 +5981,15 @@ static void test_transfer_direct_abort(peer *self)
         CHECK_INT(
             self,
             "direct transfer abort output length",
-            (long)strlen("direct-transfer-recovered"),
+            (long)strlen(expected_output),
             (long)output.len
         );
         CHECK_INT(
             self,
             "direct transfer abort output",
-            0,
-            memcmp(output.data, "direct-transfer-recovered", output.len)
+            1,
+            output.len == strlen(expected_output)
+                && memcmp(output.data, expected_output, output.len) == 0
         );
         CHECK_EXIT(self, "direct transfer abort exit", &terminal, 0);
     }
@@ -6909,6 +6941,7 @@ static int program_main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "--direct") == 0)
         self.direct = 1;
     rex_buf_init(&self.daemon_log);
+    rex_buf_init(&self.tx);
     for (index = 0U; index < PEER_MAX_STREAMS; ++index)
         rex_buf_init(&self.streams[index].input);
 
