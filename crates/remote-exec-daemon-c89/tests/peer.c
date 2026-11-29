@@ -1152,6 +1152,68 @@ static int resume_exec(
     return read_exec_opened(self, *stream_id, opened_id, opened_capacity);
 }
 
+static int read_error_code(
+    peer *self,
+    rex_u32 stream_id,
+    char *code,
+    rex_size capacity
+);
+
+static int resume_exec_expect_error(
+    peer *self,
+    const char *session_id,
+    const char *expected_code
+)
+{
+    rex_wire_ExecOpen open;
+    rex_buf body;
+    rex_u32 stream_id = 0U;
+    char code[PEER_MAX_ID];
+    int ok;
+
+    if (!peer_open_stream(self, &stream_id))
+        return 0;
+    memset(&open, 0, sizeof(open));
+    open.kind = REX_WIRE_EXEC_OPEN_KIND_RESUME;
+    open.value.as_resume.daemon_session_id = str_of(session_id);
+    open.value.as_resume.from_offset = 0U;
+    rex_buf_init(&body);
+    if (rex_wire_ExecOpen_write(&body, &open, 0U, NULL) != REX_OK) {
+        FAIL(self, "cannot encode ExecResume");
+        rex_buf_free(&body);
+        return 0;
+    }
+    if (!peer_send(self, stream_id, REX_MSG_EXEC_OPEN, &body)) {
+        rex_buf_free(&body);
+        return 0;
+    }
+    rex_buf_free(&body);
+    ok = read_error_code(self, stream_id, code, sizeof(code));
+    if (ok)
+        ok = CHECK_TEXT(self, "resume error", expected_code, code);
+    read_stream_close(self, stream_id, PEER_EXEC_TIMEOUT_MS);
+    return ok;
+}
+
+static void peer_sleep(peer *self, rex_u32 ms)
+{
+    rex_u64 deadline = now_ms(self) + ms;
+
+    while (now_ms(self) < deadline) {
+        rex_event event;
+        rex_u64 now = now_ms(self);
+        rex_u32 step = (deadline - now > 50U) ? 50U : (rex_u32)(deadline - now);
+
+        memset(&event, 0, sizeof(event));
+        if (rex_port_wait_event(self->port, &event, step)) {
+            if (event.type == REX_EVENT_OUTPUT && event.block != NULL)
+                append_log(self, event.block->data, event.block->len);
+            if (event.block != NULL)
+                rex_block_release(&self->blocks, event.block);
+        }
+    }
+}
+
 static int send_takeover(peer *self, rex_u32 stream_id)
 {
     rex_wire_ExecTakeover takeover;
@@ -3158,6 +3220,7 @@ static int write_config(
     fprintf(file, "default_shell = %s\n", self->config_shell);
     fprintf(file, "workdir = %s\n", self->config_workdir);
     fprintf(file, "max_open_sessions = 8\n");
+    fprintf(file, "broker_disconnect_ttl_seconds = 5\n");
     fprintf(file, "request_timeout_ms = %u\n", PEER_REQUEST_TIMEOUT_MS);
     fprintf(file, "max_envelope_bytes = 1048576\n");
     fprintf(file, "log_level = info\n");
@@ -3941,6 +4004,49 @@ static void release_connection_peer(peer *target)
     rex_buf_free(&target->daemon_log);
 }
 
+static void test_direct_retention(peer *self)
+{
+    char connection_id[PEER_MAX_ID];
+    rex_u32 stream = 0U;
+    char session_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    if (!self->direct)
+        return;
+    if (!open_exec(
+            self,
+            "printf c89-retention",
+            &stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, stream))
+        return;
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    rex_buf_free(&output);
+
+    rex_net_close(self->net);
+    self->net = NULL;
+    peer_sleep(self, 6000U);
+    if (!reconnect_daemon(self, connection_id, sizeof(connection_id)))
+        return;
+    resume_exec_expect_error(self, session_id, "unknown_session");
+}
+
 static void test_direct_rotation(peer *self)
 {
     peer candidate;
@@ -4555,6 +4661,7 @@ static const peer_case peer_cases[] = {
     { "release after worker exit", test_release_after_worker_exit },
     { "release running child", test_release_running_child },
     { "peer close", test_peer_close },
+    { "direct retention", test_direct_retention },
     { "direct rotation", test_direct_rotation }
 };
 
