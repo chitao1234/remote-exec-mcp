@@ -1110,14 +1110,67 @@ static rex_result handle_exec_open(
             err
         );
     }
+    if (open.kind == REX_WIRE_EXEC_OPEN_KIND_RESUME) {
+        rex_wire_ExecResume *attach = &open.value.as_resume;
+        rex_u64 from_offset;
+        exec_stream *previous;
+
+        session = find_session_by_id(state, attach->daemon_session_id);
+        if (session == NULL || session->phase == EXEC_PHASE_ORPHANED) {
+            rex_arena_reset(&state->link->arena);
+            return finish_stream_error(
+                state,
+                stream,
+                "not_found",
+                "unknown_session",
+                "Unknown daemon session",
+                err
+            );
+        }
+        if (session_retiring(session)) {
+            rex_arena_reset(&state->link->arena);
+            return finish_stream_error(
+                state,
+                stream,
+                "conflict",
+                "exec_session_closing",
+                "exec session is closing",
+                err
+            );
+        }
+        previous = (session->stream_id != 0U && session->stream_id != stream->id)
+            ? find_stream(state, session->stream_id)
+            : NULL;
+        if (previous != NULL) {
+            rex_yamux_reset_stream(state->link->mux, previous->id, NULL);
+            clear_stream(previous);
+        }
+        from_offset = attach->from_offset;
+        if (from_offset > session->offset)
+            from_offset = session->offset;
+        rex_arena_reset(&state->link->arena);
+        session->stream_id = stream->id;
+        session->opened = 0;
+        session->takeover = 1;
+        session->replay_sent = 0;
+        session->terminal.delivered = 0;
+        session->output.sent_offset = from_offset;
+        session->output.queued_bytes = session->offset - from_offset;
+        session->output.drain_deadline_ms = 0U;
+        stream->role = REVERSE_STREAM_EXEC;
+        stream->session = session;
+        stream->deadline_ms = rex_port_now_ms(core->port) + core->config.request_timeout_ms;
+        log_session_event(state, REX_LOG_DEBUG, "session resumed", session);
+        return REX_OK;
+    }
     if (open.kind != REX_WIRE_EXEC_OPEN_KIND_START) {
         rex_arena_reset(&state->link->arena);
         return finish_stream_error(
             state,
             stream,
-            "not_found",
-            "unknown_session",
-            "exec resume is not supported",
+            "invalid_input",
+            "bad_request",
+            "unknown exec open kind",
             err
         );
     }
@@ -1799,6 +1852,38 @@ static void publish_terminal(reverse_context *state, exec_session *session)
     session->phase = EXEC_PHASE_TERMINAL;
 }
 
+static rex_result send_read_failure(
+    reverse_context *state,
+    exec_session *session,
+    rex_error *err
+)
+{
+    rex_wire_ExecReadFailure failure;
+    rex_buf body;
+    rex_result result;
+
+    memset(&failure, 0, sizeof(failure));
+    failure.error.kind = str_of("internal");
+    failure.error.code = str_of("file_read_failed");
+    failure.error.message = str_of("exec replay read failed");
+    if (session->terminal.present) {
+        failure.has_known_terminal = REX_TRUE;
+        failure.known_terminal = session->terminal.value;
+    }
+    rex_buf_init(&body);
+    result = rex_wire_ExecReadFailure_write(&body, &failure, 0U, err);
+    if (result == REX_OK)
+        result = send_message(
+            state,
+            session->stream_id,
+            REX_MSG_EXEC_READ_FAILURE,
+            &body,
+            err
+        );
+    rex_buf_free(&body);
+    return result;
+}
+
 static rex_result send_terminal(reverse_context *state, exec_session *session, rex_error *err)
 {
     rex_buf body;
@@ -1934,8 +2019,12 @@ static rex_result send_session_output(
             state->daemon->send_buffer,
             chunk
         );
-        if (copied == 0U)
+        if (copied == 0U) {
+            result = send_read_failure(state, session, err);
+            if (result != REX_OK)
+                return result;
             break;
+        }
         memset(&text, 0, sizeof(text));
         text.from_offset = session->output.sent_offset;
         text.text.data = state->daemon->send_buffer;

@@ -64,6 +64,7 @@
 #define PEER_PATH_BYTES 512U
 #define PEER_DAEMON_LOG_BYTES 8192U
 #define PEER_LARGE_BYTES 307200U
+#define PEER_RESUME_BYTES 200000U
 #define PEER_SESSION_LIMIT 8U
 
 typedef struct {
@@ -994,12 +995,9 @@ static int send_exec_open(
     return 1;
 }
 
-static int open_exec_full(
+static int read_exec_opened(
     peer *self,
-    const char *command,
-    const char *workdir,
-    const char *shell,
-    rex_u32 *stream_id,
+    rex_u32 stream_id,
     char *session_id,
     rex_size session_capacity
 )
@@ -1010,26 +1008,8 @@ static int open_exec_full(
     rex_message_kind kind = REX_MSG_ERROR;
     int ok = 0;
 
-    *stream_id = 0U;
-    session_id[0] = '\0';
-    if (!send_exec_open(
-            self,
-            command,
-            workdir,
-            shell,
-            REX_FALSE,
-            stream_id
-        ))
-        return 0;
-
     rex_buf_init(&body);
-    if (!peer_read(
-            self,
-            *stream_id,
-            &kind,
-            &body,
-            PEER_EXEC_TIMEOUT_MS
-        ))
+    if (!peer_read(self, stream_id, &kind, &body, PEER_EXEC_TIMEOUT_MS))
         goto done;
     if (kind != REX_MSG_EXEC_OPENED) {
         if (kind == REX_MSG_ERROR) {
@@ -1091,6 +1071,30 @@ done:
     return ok;
 }
 
+static int open_exec_full(
+    peer *self,
+    const char *command,
+    const char *workdir,
+    const char *shell,
+    rex_u32 *stream_id,
+    char *session_id,
+    rex_size session_capacity
+)
+{
+    *stream_id = 0U;
+    session_id[0] = '\0';
+    if (!send_exec_open(
+            self,
+            command,
+            workdir,
+            shell,
+            REX_FALSE,
+            stream_id
+        ))
+        return 0;
+    return read_exec_opened(self, *stream_id, session_id, session_capacity);
+}
+
 static int open_exec(
     peer *self,
     const char *command,
@@ -1108,6 +1112,39 @@ static int open_exec(
         session_id,
         session_capacity
     );
+}
+
+static int resume_exec(
+    peer *self,
+    const char *session_id,
+    rex_u64 from_offset,
+    rex_u32 *stream_id,
+    char *opened_id,
+    rex_size opened_capacity
+)
+{
+    rex_wire_ExecOpen open;
+    rex_buf body;
+
+    *stream_id = 0U;
+    if (!peer_open_stream(self, stream_id))
+        return 0;
+    memset(&open, 0, sizeof(open));
+    open.kind = REX_WIRE_EXEC_OPEN_KIND_RESUME;
+    open.value.as_resume.daemon_session_id = str_of(session_id);
+    open.value.as_resume.from_offset = from_offset;
+    rex_buf_init(&body);
+    if (rex_wire_ExecOpen_write(&body, &open, 0U, NULL) != REX_OK) {
+        FAIL(self, "cannot encode ExecResume");
+        rex_buf_free(&body);
+        return 0;
+    }
+    if (!peer_send(self, *stream_id, REX_MSG_EXEC_OPEN, &body)) {
+        rex_buf_free(&body);
+        return 0;
+    }
+    rex_buf_free(&body);
+    return read_exec_opened(self, *stream_id, opened_id, opened_capacity);
 }
 
 static int send_takeover(peer *self, rex_u32 stream_id)
@@ -1130,9 +1167,10 @@ static int send_takeover(peer *self, rex_u32 stream_id)
  * Collects ExecOutputChunks until the terminal message.  Returns 1 when a
  * terminal arrived; error_code is set when the daemon reports an Error.
  */
-static int read_exec_result(
+static int read_exec_result_from(
     peer *self,
     rex_u32 stream_id,
+    rex_u64 base_offset,
     rex_buf *output,
     rex_wire_SourceTerminal *terminal,
     char *error_code,
@@ -1207,14 +1245,14 @@ static int read_exec_result(
                     (unsigned long)body.len
                 );
                 dump_bytes("ExecOutputChunk body", body.data, body.len);
-            } else if (chunk.from_offset != output->len) {
+            } else if (chunk.from_offset != base_offset + output->len) {
                 failf_at(
                     self,
                     __FILE__,
                     __LINE__,
                     "output chunk offset %lu, expected %lu (chunk=%lu)",
                     (unsigned long)chunk.from_offset,
-                    (unsigned long)output->len,
+                    (unsigned long)(base_offset + output->len),
                     (unsigned long)chunk.text.len
                 );
                 dump_bytes("ExecOutputChunk body", body.data, body.len);
@@ -1264,7 +1302,7 @@ static int read_exec_result(
             CHECK_INT(
                 self,
                 "terminal final offset",
-                (long)output->len,
+                (long)(base_offset + output->len),
                 (long)terminal->final_offset
             );
             rex_arena_reset(&arena);
@@ -1318,6 +1356,25 @@ static int read_exec_result(
     }
 }
 
+static int read_exec_result(
+    peer *self,
+    rex_u32 stream_id,
+    rex_buf *output,
+    rex_wire_SourceTerminal *terminal,
+    char *error_code,
+    rex_size error_capacity
+)
+{
+    return read_exec_result_from(
+        self,
+        stream_id,
+        0U,
+        output,
+        terminal,
+        error_code,
+        error_capacity
+    );
+}
 
 static int send_control_stream(
     peer *self,
@@ -2453,6 +2510,169 @@ static void test_tty_rejected(peer *self)
 static void test_resume_rejected(peer *self)
 {
     open_resume_expect_error(self);
+}
+
+static int check_pattern_range(
+    peer *self,
+    const char *label,
+    const rex_u8 *data,
+    rex_size len,
+    rex_u64 base
+)
+{
+    static const char pattern[] = "0123456789abcdef";
+    rex_size index;
+
+    for (index = 0U; index < len; ++index) {
+        rex_u64 absolute = base + (rex_u64)index;
+
+        if (data[index] != (rex_u8)pattern[absolute % 16U]) {
+            failf_at(
+                self,
+                __FILE__,
+                __LINE__,
+                "%s pattern mismatch at offset %lu",
+                label,
+                (unsigned long)absolute
+            );
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_resume_replay(peer *self)
+{
+    char command[PEER_PATH_BYTES * 2U];
+    rex_u32 first_stream = 0U;
+    rex_u32 stream = 0U;
+    char session_id[PEER_MAX_ID];
+    char opened_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    snprintf(
+        command,
+        sizeof(command),
+        "%s --bytes %u",
+        self->environment.self_command,
+        (unsigned)PEER_RESUME_BYTES
+    );
+    if (!open_exec(self, command, &first_stream, session_id, sizeof(session_id)))
+        return;
+    if (!peer_finish(self, first_stream))
+        return;
+    if (!resume_exec(
+            self,
+            session_id,
+            0U,
+            &stream,
+            opened_id,
+            sizeof(opened_id)
+        ))
+        return;
+    CHECK_TEXT(self, "resume session id", session_id, opened_id);
+    rex_buf_init(&output);
+    if (read_exec_result(
+            self,
+            stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        CHECK_INT(
+            self,
+            "resume output length",
+            PEER_RESUME_BYTES,
+            output.len
+        );
+        check_pattern_range(
+            self,
+            "resume replay",
+            (const rex_u8 *)output.data,
+            output.len,
+            0U
+        );
+        exec_release_committed(self, session_id, terminal.final_offset);
+    }
+    rex_buf_free(&output);
+}
+
+static void test_resume_terminal_replay(peer *self)
+{
+    const rex_u64 from_offset = PEER_RESUME_BYTES / 2U;
+    char command[PEER_PATH_BYTES * 2U];
+    rex_u32 first_stream = 0U;
+    rex_u32 stream = 0U;
+    char session_id[PEER_MAX_ID];
+    char opened_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_buf tail;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    snprintf(
+        command,
+        sizeof(command),
+        "%s --bytes %u",
+        self->environment.self_command,
+        (unsigned)PEER_RESUME_BYTES
+    );
+    if (!open_exec(self, command, &first_stream, session_id, sizeof(session_id)))
+        return;
+    if (!send_takeover(self, first_stream))
+        return;
+    rex_buf_init(&output);
+    if (!read_exec_result(
+            self,
+            first_stream,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    rex_buf_free(&output);
+    if (!resume_exec(
+            self,
+            session_id,
+            from_offset,
+            &stream,
+            opened_id,
+            sizeof(opened_id)
+        ))
+        return;
+    CHECK_TEXT(self, "resume terminal session id", session_id, opened_id);
+    rex_buf_init(&tail);
+    if (read_exec_result_from(
+            self,
+            stream,
+            from_offset,
+            &tail,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        CHECK_INT(
+            self,
+            "resume terminal tail length",
+            (long)(PEER_RESUME_BYTES - from_offset),
+            (long)tail.len
+        );
+        check_pattern_range(
+            self,
+            "resume terminal replay",
+            (const rex_u8 *)tail.data,
+            tail.len,
+            from_offset
+        );
+        exec_release_committed(self, session_id, terminal.final_offset);
+    }
+    rex_buf_free(&tail);
 }
 
 static void test_exec_nonzero_exit(peer *self)
@@ -4039,6 +4259,8 @@ static const peer_case peer_cases[] = {
     { "bad workdir", test_bad_workdir },
     { "tty rejected", test_tty_rejected },
     { "resume rejected", test_resume_rejected },
+    { "resume replay", test_resume_replay },
+    { "resume terminal replay", test_resume_terminal_replay },
     { "session limit", test_session_limit },
     { "spawn watchdog", test_spawn_watchdog },
     { "release after worker exit", test_release_after_worker_exit },
