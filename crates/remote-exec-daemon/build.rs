@@ -13,8 +13,8 @@ fn main() {
     let date = build_date();
     let hash = git_hash(repository_dir);
     let version = match hash {
-        Some(hash) => format!("{}+g{hash}.{date}", env!("CARGO_PKG_VERSION")),
-        None => format!("{}+{date}", env!("CARGO_PKG_VERSION")),
+        Some(hash) => format!("{}+rust.g{hash}.{date}", env!("CARGO_PKG_VERSION")),
+        None => format!("{}+rust.{date}", env!("CARGO_PKG_VERSION")),
     };
 
     println!("cargo:rustc-env=REMOTE_EXEC_BUILD_VERSION={version}");

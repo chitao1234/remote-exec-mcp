@@ -2281,7 +2281,7 @@ mod tests {
         link.ping().await.unwrap();
         let info = link.cached_info();
         assert_eq!(info.target, "builder-a");
-        assert!(!info.identity.daemon_version.is_empty());
+        assert!(info.identity.daemon_version.contains("+rust."));
 
         let pending = link
             .start_exec(

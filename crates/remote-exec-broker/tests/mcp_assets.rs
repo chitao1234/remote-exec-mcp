@@ -214,6 +214,10 @@ async fn list_targets_includes_enabled_local_target() {
 
     assert_eq!(result.structured_content["targets"][0]["name"], "local");
     assert_eq!(result.structured_content["targets"][0]["healthy"], true);
+    let version = result.structured_content["targets"][0]["daemon_info"]["daemon_version"]
+        .as_str()
+        .expect("local daemon version should be reported through MCP");
+    assert!(version.contains("+rust."), "unexpected version: {version}");
     assert_eq!(
         result.structured_content["targets"][0]["daemon_info"]["supports_image_read"],
         true
