@@ -54,7 +54,10 @@ struct CompiledFilesystemSandbox {
     CompiledSandboxPathList write;
 };
 
-CompiledFilesystemSandbox compile_filesystem_sandbox(const FilesystemSandbox& sandbox);
+CompiledFilesystemSandbox compile_filesystem_sandbox(
+    const FilesystemSandbox& sandbox,
+    const std::string& filename_encoding = "UTF-8"
+);
 
 void authorize_path(
     const CompiledFilesystemSandbox* sandbox,

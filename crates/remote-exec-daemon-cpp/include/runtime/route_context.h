@@ -15,14 +15,16 @@ struct PathResolutionContext {
     PathResolutionContext(
         const std::string& default_workdir_value,
         const std::string& windows_posix_root_value,
-        const CompiledFilesystemSandbox* active_sandbox_value
+        const CompiledFilesystemSandbox* active_sandbox_value,
+        const std::string& filename_encoding_value = "UTF-8"
     )
         : default_workdir(default_workdir_value), windows_posix_root(windows_posix_root_value),
-          active_sandbox(active_sandbox_value) {}
+          active_sandbox(active_sandbox_value), filename_encoding(filename_encoding_value) {}
 
     const std::string& default_workdir;
     const std::string& windows_posix_root;
     const CompiledFilesystemSandbox* active_sandbox;
+    const std::string filename_encoding;
 };
 
 struct ExecRequestContext {

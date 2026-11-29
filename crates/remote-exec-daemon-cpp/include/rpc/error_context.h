@@ -6,6 +6,7 @@
 #include "core/logging.h"
 #include "core/utf8_text.h"
 #include "generated/wire_types.h"
+#include "platform/path_encoding.h"
 #include "policy/filesystem_sandbox.h"
 #include "port_forward/port_forward_error.h"
 #include "rpc/file_request_utils.h"
@@ -49,6 +50,13 @@ inline remote_exec::wire::Error rpc_failure(const std::exception_ptr& failure) {
     try {
         if (failure)
             std::rethrow_exception(failure);
+    } catch (const path_encoding::Error& error) {
+        auto result = rpc_failure("bad_request", error.what());
+        result.details.set(
+            "reason",
+            remote_exec::id_tlv::ExtensionValue::string("filename_encoding")
+        );
+        return result;
     } catch (const FileFailure& error) {
         auto result = rpc_failure(file_error_code_name(error.code), error.what());
         result.details = error.details;

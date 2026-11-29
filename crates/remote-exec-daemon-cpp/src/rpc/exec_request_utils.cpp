@@ -1,6 +1,7 @@
 #include "rpc/exec_request_utils.h"
 
 #include "exec/exec_types.h"
+#include "platform/path_encoding.h"
 #include "platform/platform.h"
 #include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
@@ -68,7 +69,7 @@ ExecStartRequestSpec prepare_exec_start_request(
     const std::string empty;
     const auto& shell_override = request.shell.has ? request.shell.value : empty;
     parsed.shell = platform::selected_shell(
-        shell_override,
+        path_encoding::to_native_path(shell_override, context.paths.filename_encoding),
         context.default_shell,
         context.paths.windows_posix_root
     );

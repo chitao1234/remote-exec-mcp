@@ -193,8 +193,13 @@ MuxRpc::MuxRpc(
       daemon_instance_id_(metadata.daemon_instance_id), hostname_(metadata.hostname),
       capabilities_(metadata.capabilities), allow_apply_patch_(config.allow_apply_patch),
       yield_time_(config.yield_time), windows_posix_root_(config.windows_posix_root),
-      paths_(config.default_workdir, config.windows_posix_root, sandbox.active()), text_decode_(),
-      patch_options_() {
+      paths_(
+          config.default_workdir,
+          config.windows_posix_root,
+          sandbox.active(),
+          config.posix_filename_encoding
+      ),
+      text_decode_(), patch_options_() {
     text_decode_.allow_encoding_autodetect =
         config.experimental_apply_patch_target_encoding_autodetect;
     patch_options_.allow_encoding_autodetect =

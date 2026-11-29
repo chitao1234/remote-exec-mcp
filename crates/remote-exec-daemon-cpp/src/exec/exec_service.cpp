@@ -98,6 +98,13 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
         outcome.error.quota.value.scope = "daemon";
         outcome.error.quota.value.resource = "sessions";
         return outcome;
+    } catch (const path_encoding::Error& ex) {
+        auto outcome = catalog_error("bad_request", ex.what());
+        outcome.error.details.set(
+            "reason",
+            remote_exec::id_tlv::ExtensionValue::string("filename_encoding")
+        );
+        return outcome;
     } catch (const SandboxError& ex) {
         REMOTE_EXEC_CPP_LOG(
             LOG_WARN,

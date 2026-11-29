@@ -15,6 +15,7 @@
 #include "core/config.h"
 #include "core/state_lock.h"
 #include "core/state_paths.h"
+#include "platform/path_encoding.h"
 #include "platform/path_utils.h"
 #include "platform/scoped_file.h"
 #include "test_contract_fixtures.h"
@@ -584,6 +585,32 @@ static void assert_yield_operation_bounds(const fs::path& root, const fs::path& 
     }
 }
 
+#if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX) && defined(REMOTE_EXEC_CPP_HAS_POSIX_ICONV)
+static void assert_filename_encoding_config(const fs::path& root, const fs::path& workdir) {
+    const auto invalid = root / "encoding-invalid.ini";
+    write_text(
+        invalid,
+        minimal_config_text(workdir) + "posix_filename_encoding = missing-codec-name\n"
+    );
+    assert_config_rejected_with(invalid, "posix_filename_encoding");
+    bool gbk_supported = false;
+    try {
+        gbk_supported = path_encoding::resolve_codeset("GBK") == "GBK";
+    } catch (const path_encoding::Error&) {
+    }
+    if (!gbk_supported)
+        return;
+    const auto native = fs::path::physical(root.string() + "/\xD6\xD0");
+    fs::create_directories(native);
+    const auto utf8 = fs::path::physical(root.string() + "/\xE4\xB8\xAD");
+    const auto path = root / "encoding-gbk.ini";
+    write_text(path, minimal_config_text(utf8) + "posix_filename_encoding = GBK\n");
+    const auto config = load_config(path.string());
+    TEST_ASSERT_EQ((config.posix_filename_encoding), ("GBK"));
+    TEST_ASSERT_EQ((config.default_workdir), (native.string()));
+}
+#endif
+
 int main() {
     TEST_SUITE("config");
     const DaemonConfig default_config = DaemonConfig();
@@ -634,6 +661,9 @@ int main() {
     fs::create_directories(default_workdir);
     fs::create_directories(spaced_workdir);
 
+#if defined(REMOTE_EXEC_CPP_PLATFORM_POSIX) && defined(REMOTE_EXEC_CPP_HAS_POSIX_ICONV)
+    assert_filename_encoding_config(root, default_workdir);
+#endif
     assert_identity_writeback_preserves_original_bytes(root, default_workdir);
     assert_bundled_example_loads(root, default_workdir);
     assert_output_config_validation(root, default_workdir);
