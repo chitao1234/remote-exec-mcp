@@ -47,6 +47,7 @@ fn daemon_binary() -> PathBuf {
 struct PauseProxy {
     addr: SocketAddr,
     paused: watch::Sender<bool>,
+    disconnect: watch::Sender<u64>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -56,70 +57,94 @@ impl PauseProxy {
             .await
             .expect("proxy listener");
         let addr = listener.local_addr().expect("proxy address");
-        let (paused, paused_rx) = watch::channel(false);
+        let (paused, _) = watch::channel(false);
+        let (disconnect, _) = watch::channel(0u64);
+        let paused_sender = paused.clone();
+        let disconnect_sender = disconnect.clone();
         let task = tokio::spawn(async move {
-            let Ok((upstream, _)) = listener.accept().await else {
-                return;
-            };
-            let Ok(downstream) = TcpStream::connect(target).await else {
-                return;
-            };
-            let (mut upstream_read, mut upstream_write) = upstream.into_split();
-            let (mut downstream_read, mut downstream_write) = downstream.into_split();
-            let mut paused_rx = paused_rx;
-            let upstream_copy = async {
-                let mut buffer = [0u8; 16384];
-                loop {
-                    while *paused_rx.borrow() {
-                        if paused_rx.changed().await.is_err() {
+            let mut disconnect_rx = disconnect_sender.subscribe();
+            loop {
+                let Ok((upstream, _)) = listener.accept().await else {
+                    return;
+                };
+                let Ok(downstream) = TcpStream::connect(target).await else {
+                    continue;
+                };
+                let (mut upstream_read, mut upstream_write) = upstream.into_split();
+                let (mut downstream_read, mut downstream_write) = downstream.into_split();
+                let mut paused_rx = paused_sender.subscribe();
+                let started = *disconnect_rx.borrow_and_update();
+                let upstream_copy = async {
+                    let mut buffer = [0u8; 16384];
+                    loop {
+                        while *paused_rx.borrow() {
+                            if paused_rx.changed().await.is_err() {
+                                return;
+                            }
+                        }
+                        tokio::select! {
+                            changed = paused_rx.changed() => {
+                                if changed.is_err() {
+                                    return;
+                                }
+                            }
+                            read = upstream_read.read(&mut buffer) => {
+                                let Ok(read) = read else { return; };
+                                if read == 0 {
+                                    let _ = downstream_write.shutdown().await;
+                                    return;
+                                }
+                                if downstream_write.write_all(&buffer[..read]).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                };
+                let downstream_copy = async {
+                    let mut buffer = [0u8; 16384];
+                    loop {
+                        let read = match downstream_read.read(&mut buffer).await {
+                            Ok(read) => read,
+                            Err(_) => return,
+                        };
+                        if read == 0 {
+                            let _ = upstream_write.shutdown().await;
+                            return;
+                        }
+                        if upstream_write.write_all(&buffer[..read]).await.is_err() {
                             return;
                         }
                     }
-                    tokio::select! {
-                        changed = paused_rx.changed() => {
-                            if changed.is_err() {
+                };
+                tokio::select! {
+                    _ = upstream_copy => {}
+                    _ = downstream_copy => {}
+                    _ = async {
+                        while *disconnect_rx.borrow() == started {
+                            if disconnect_rx.changed().await.is_err() {
                                 return;
                             }
                         }
-                        read = upstream_read.read(&mut buffer) => {
-                            let Ok(read) = read else { return; };
-                            if read == 0 {
-                                let _ = downstream_write.shutdown().await;
-                                return;
-                            }
-                            if downstream_write.write_all(&buffer[..read]).await.is_err() {
-                                return;
-                            }
-                        }
-                    }
+                    } => {}
                 }
-            };
-            let downstream_copy = async {
-                let mut buffer = [0u8; 16384];
-                loop {
-                    let read = match downstream_read.read(&mut buffer).await {
-                        Ok(read) => read,
-                        Err(_) => return,
-                    };
-                    if read == 0 {
-                        let _ = upstream_write.shutdown().await;
-                        return;
-                    }
-                    if upstream_write.write_all(&buffer[..read]).await.is_err() {
-                        return;
-                    }
-                }
-            };
-            tokio::select! {
-                _ = upstream_copy => {}
-                _ = downstream_copy => {}
             }
         });
-        Self { addr, paused, task }
+        Self {
+            addr,
+            paused,
+            disconnect,
+            task,
+        }
     }
 
     fn pause(&self) {
         let _ = self.paused.send(true);
+    }
+
+    fn disconnect(&self) {
+        let next = *self.disconnect.borrow() + 1;
+        let _ = self.disconnect.send(next);
     }
 }
 
@@ -541,6 +566,55 @@ async fn c89_exec_interrupts_a_non_pty_session() {
             .contains("interrupted"),
         "{result}"
     );
+}
+
+#[tokio::test]
+#[ignore = "requires the built C89 POSIX daemon"]
+async fn c89_resumes_exec_after_transport_reconnect() {
+    let (deployment, proxy) = Deployment::spawn_with_proxy().await;
+    let started = deployment
+        .exec("printf early; sleep 2; printf late", 250)
+        .await;
+    assert_eq!(started["status"], "running", "{started}");
+    assert!(
+        started["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("early"),
+        "{started}"
+    );
+    let session_id = started["session_id"]
+        .as_str()
+        .expect("session id")
+        .to_owned();
+
+    proxy.disconnect();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let polled = deployment
+            .broker
+            .call_tool(
+                "write_stdin",
+                &json!({"session_id": session_id, "yield_time_ms": 500}),
+            )
+            .await
+            .expect("write_stdin poll after reconnect");
+        if !polled.is_error {
+            let result = polled.structured_content;
+            if result["status"] == "exited" {
+                // The broker consumed "early" before the disconnect; a resumed
+                // stream must continue at that offset instead of replaying it.
+                assert_eq!(result["output"], "late", "{result}");
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "exec session did not resume after reconnect"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
