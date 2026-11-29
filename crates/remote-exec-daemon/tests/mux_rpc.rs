@@ -15,7 +15,7 @@ async fn mux_welcome_metadata_and_exec_round_trip() {
     assert_eq!(mux.welcome.daemon_id, DEFAULT_TEST_TARGET);
     assert_eq!(
         mux.welcome.protocol_minor,
-        remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR
+        remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR
     );
 
     assert_eq!(mux.welcome.metadata.target, DEFAULT_TEST_TARGET);

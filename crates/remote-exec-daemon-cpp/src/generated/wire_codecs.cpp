@@ -3244,6 +3244,32 @@ Json encode(const Root& value) {
     return out;
 }
 
+bool decode(const Json& value, TransferDestinationSymlinkMode* out, std::string* error) {
+    if (!value.is_string()) {
+        return fail("TransferDestinationSymlinkMode must be a string", error);
+    }
+    const std::string text = value.get<std::string>();
+    if (text == "follow") {
+        *out = TransferDestinationSymlinkMode::Follow;
+        return true;
+    }
+    if (text == "replace") {
+        *out = TransferDestinationSymlinkMode::Replace;
+        return true;
+    }
+    return fail("unknown TransferDestinationSymlinkMode value", error);
+}
+
+Json encode(TransferDestinationSymlinkMode value) {
+    switch (value) {
+    case TransferDestinationSymlinkMode::Follow:
+        return "follow";
+    case TransferDestinationSymlinkMode::Replace:
+        return "replace";
+    }
+    return "";
+}
+
 bool decode(const Json& value, ImportOpen* out, std::string* error) {
     if (!value.is_object()) {
         return fail("ImportOpen must be an object", error);
@@ -3328,6 +3354,15 @@ bool decode(const Json& value, ImportOpen* out, std::string* error) {
             return false;
         }
     }
+    {
+        const auto it = value.find("destination_symlink_mode");
+        if (it != value.end() && !it->is_null()) {
+            if (!decode(*it, &out->destination_symlink_mode.value, error)) {
+                return false;
+            }
+            out->destination_symlink_mode.has = true;
+        }
+    }
     return true;
 }
 
@@ -3344,6 +3379,9 @@ Json encode(const ImportOpen& value) {
     }
     out["source_endpoint_id"] = value.source_endpoint_id;
     out["compression"] = encode(value.compression);
+    if (value.destination_symlink_mode.has) {
+        out["destination_symlink_mode"] = encode(value.destination_symlink_mode.value);
+    }
     return out;
 }
 

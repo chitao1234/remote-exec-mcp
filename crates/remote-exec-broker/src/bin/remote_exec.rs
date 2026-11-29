@@ -14,7 +14,9 @@ use remote_exec_broker::cli::{
 };
 use remote_exec_broker::{Connection, RemoteExecClient, ToolResponse};
 use remote_exec_proto::public::{ForwardPortsInput, ListTargetsInput, TransferDestinationMode};
-use remote_exec_proto::transfer::{TransferOverwrite, TransferSymlinkMode};
+use remote_exec_proto::transfer::{
+    TransferDestinationSymlinkMode, TransferOverwrite, TransferSymlinkMode,
+};
 use serde::Serialize;
 
 const CLI_AFTER_HELP: &str = "\
@@ -476,6 +478,14 @@ struct TransferFilesArgs {
     symlink_mode: CliTransferSymlinkMode,
 
     #[arg(
+        long = "destination-symlink-mode",
+        value_enum,
+        default_value_t = CliTransferDestinationSymlinkMode::Follow,
+        help = "How to handle a symlink at the destination root."
+    )]
+    destination_symlink_mode: CliTransferDestinationSymlinkMode,
+
+    #[arg(
         short = 'p',
         long,
         default_value_t = false,
@@ -579,6 +589,21 @@ enum CliTransferSymlinkMode {
     Preserve,
     Follow,
     Skip,
+}
+
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum CliTransferDestinationSymlinkMode {
+    Follow,
+    Replace,
+}
+
+impl From<CliTransferDestinationSymlinkMode> for TransferDestinationSymlinkMode {
+    fn from(value: CliTransferDestinationSymlinkMode) -> Self {
+        match value {
+            CliTransferDestinationSymlinkMode::Follow => Self::Follow,
+            CliTransferDestinationSymlinkMode::Replace => Self::Replace,
+        }
+    }
 }
 
 impl From<CliTransferSymlinkMode> for TransferSymlinkMode {
@@ -920,6 +945,7 @@ fn transfer_files_input(
         overwrite: args.overwrite.into(),
         destination_mode: args.destination_mode.into(),
         symlink_mode: args.symlink_mode.into(),
+        destination_symlink_mode: args.destination_symlink_mode.into(),
         create_parent: args.create_parent,
     })
 }

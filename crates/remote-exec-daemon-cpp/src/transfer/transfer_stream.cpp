@@ -826,6 +826,10 @@ PreparedImport prepare_import(
         transfer_path_limit(config.transfer_limits, root.name);
     plan.roots = open.roots;
     plan.overwrite = static_cast<TransferOverwrite>(open.overwrite);
+    const remote_exec::wire::TransferDestinationSymlinkMode destination_symlink_mode =
+        open.destination_symlink_mode.has
+            ? open.destination_symlink_mode.value
+            : remote_exec::wire::TransferDestinationSymlinkMode::Replace;
     plan.create_parent = open.create_parent;
     plan.limits = config.transfer_limits;
     plan.stop = stop;
@@ -839,18 +843,58 @@ PreparedImport prepare_import(
         };
     }
 
-    const std::string destination = resolve_absolute_transfer_path(
+    std::string destination = resolve_absolute_transfer_path(
         open.destination,
         paths.windows_posix_root,
         paths.filename_encoding
     );
+    path_utils::PathMetadata destination_metadata;
+    const bool requested_destination_existed =
+        path_utils::path_metadata_no_follow(destination, &destination_metadata);
+    const bool destination_is_symlink =
+        requested_destination_existed && destination_metadata.is_symlink;
+    if (destination_is_symlink
+        && destination_symlink_mode == remote_exec::wire::TransferDestinationSymlinkMode::Follow
+        && plan.overwrite == TransferOverwrite::Fail) {
+        throw TransferFailure(
+            TransferRpcCode::DestinationExists,
+            "destination entry conflicts with an existing entry"
+        );
+    }
+    if (destination_is_symlink
+        && destination_symlink_mode == remote_exec::wire::TransferDestinationSymlinkMode::Follow) {
+        std::string followed_path;
+        if (!path_utils::resolve_followed_path(destination, &followed_path)) {
+            throw TransferFailure(
+                TransferRpcCode::DestinationUnsupported,
+                "unable to resolve destination symlink target"
+            );
+        }
+        destination = followed_path;
+        if (!path_utils::path_metadata_no_follow(destination, &destination_metadata)
+            || (!destination_metadata.is_directory && !destination_metadata.is_regular_file)) {
+            throw TransferFailure(
+                TransferRpcCode::DestinationUnsupported,
+                "destination symlink does not target a regular file or directory"
+            );
+        }
+    }
     if (plan.authorizer)
         plan.authorizer(destination);
-    path_utils::PathMetadata destination_metadata;
     const bool destination_existed =
         path_utils::path_metadata_no_follow(destination, &destination_metadata);
     const bool destination_is_dir = destination_existed && destination_metadata.is_directory;
     plan.destination_existed = destination_existed;
+
+    if (destination_is_symlink
+        && destination_symlink_mode == remote_exec::wire::TransferDestinationSymlinkMode::Follow
+        && open.mode == remote_exec::wire::TransferMode::Auto && open.roots.size() == 1U
+        && open.roots[0].kind == remote_exec::wire::RootKind::Directory && !destination_is_dir) {
+        throw TransferFailure(
+            TransferRpcCode::DestinationUnsupported,
+            "auto transfer cannot copy a directory source to a file destination"
+        );
+    }
 
     const remote_exec::wire::TransferMode requested_mode = open.mode;
     remote_exec::wire::TransferMode resolved_mode = requested_mode;
@@ -933,8 +977,8 @@ PreparedImport prepare_import(
                     "same-endpoint transfer requires an absolute source root path"
                 );
             }
-            // Both source and target positions use no-follow leaves. A target
-            // symlink will be replaced, so its referent is not a destination.
+            // Source roots retain their no-follow leaf semantics. Destination
+            // positions already reflect the selected destination link mode.
             const std::string source =
                 entry_location(native_path(root.source_path.value, paths.filename_encoding));
             for (std::size_t i = 0U; i < positions.size(); ++i) {

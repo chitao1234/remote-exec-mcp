@@ -129,6 +129,28 @@ private:
     HANDLE handle_;
 };
 
+class ScopedKernelHandle {
+public:
+    explicit ScopedKernelHandle(HANDLE handle) : handle_(handle) {}
+
+    ~ScopedKernelHandle() {
+        if (handle_ != INVALID_HANDLE_VALUE) {
+            const int saved_errno = errno;
+            const DWORD saved_error = GetLastError();
+            CloseHandle(handle_);
+            errno = saved_errno;
+            SetLastError(saved_error);
+        }
+    }
+
+    HANDLE get() const { return handle_; }
+
+    bool valid() const { return handle_ != INVALID_HANDLE_VALUE; }
+
+private:
+    HANDLE handle_;
+};
+
 } // namespace
 
 bool parse_absolute_path_prefix(const std::string& path, AbsolutePathPrefix* prefix) {
@@ -269,6 +291,77 @@ bool path_metadata(const std::string& path, PathMetadata* metadata) {
 
 bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata) {
     return path_metadata(path, metadata);
+}
+
+bool resolve_followed_path(const std::string& path, std::string* resolved) {
+    if (resolved == nullptr) {
+        errno = EINVAL;
+        return false;
+    }
+    const remote_exec_win32::NativeString native_path =
+        remote_exec_win32::native_from_utf8(path, "resolve destination symlink");
+    ScopedKernelHandle file(
+        remote_exec_win32::create_file_native(
+            native_path.c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr
+        )
+    );
+    if (!file.valid()) {
+        errno = last_error_to_errno(GetLastError());
+        return false;
+    }
+
+    typedef DWORD(WINAPI * GetFinalPathNameByHandleFn)(
+        HANDLE,
+        remote_exec_win32::NativeChar*,
+        DWORD,
+        DWORD
+    );
+    const HMODULE kernel = GetModuleHandleA("kernel32.dll");
+    GetFinalPathNameByHandleFn get_final_path = nullptr;
+    if (kernel != nullptr) {
+        get_final_path =
+            remote_exec_win32::proc_address_as<GetFinalPathNameByHandleFn>(GetProcAddress(
+                kernel,
+                remote_exec_win32::native_api_name("GetFinalPathNameByHandle").c_str()
+            ));
+    }
+    if (get_final_path == nullptr) {
+#ifdef ENOSYS
+        errno = ENOSYS;
+#else
+        errno = EINVAL;
+#endif
+        return false;
+    }
+
+    std::vector<remote_exec_win32::NativeChar> buffer(512U);
+    for (;;) {
+        const DWORD length = get_final_path(
+            file.get(),
+            &buffer[0],
+            static_cast<DWORD>(buffer.size()),
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+        );
+        if (length == 0U) {
+            const DWORD error = GetLastError();
+            errno = last_error_to_errno(error);
+            return false;
+        }
+        if (length < buffer.size()) {
+            *resolved = remote_exec_win32::utf8_from_native(
+                remote_exec_win32::NativeString(&buffer[0], length),
+                "resolve destination symlink"
+            );
+            return true;
+        }
+        buffer.resize(static_cast<std::size_t>(length) + 1U);
+    }
 }
 
 bool modified_time_ms(const std::string& path, std::uint64_t* time) {

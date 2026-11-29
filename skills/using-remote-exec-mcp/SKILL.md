@@ -250,6 +250,8 @@ on that target, then read the resulting file. `detail` does not bypass limits.
   multiple sources, preserve unrelated top-level entries.
 - Match `exclude` patterns relative to each source root with `/` separators.
 - Choose `symlink_mode` from `preserve`, `follow`, or `skip`.
+- Choose `destination_symlink_mode` from `follow` or `replace` for a symlink at
+  the destination root. The default follows the root link target.
 - Read `resolved_destination` and `resolved_destination_mode` for actual
   placement, and `destination_state` for created, merged, or replaced results.
   `committed_paths` lists destination roots that completed successfully.

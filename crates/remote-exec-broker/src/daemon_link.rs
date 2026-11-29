@@ -252,6 +252,10 @@ pub(crate) struct DaemonLink {
 }
 
 impl DaemonLink {
+    pub(crate) fn protocol_minor(&self) -> u16 {
+        self.protocol_minor
+    }
+
     #[cfg(test)]
     pub(crate) async fn connect(
         target_name: &str,

@@ -223,6 +223,9 @@ Json encode(RootKind value);
 bool decode(const Json& value, Root* out, std::string* error);
 Json encode(const Root& value);
 
+bool decode(const Json& value, TransferDestinationSymlinkMode* out, std::string* error);
+Json encode(TransferDestinationSymlinkMode value);
+
 bool decode(const Json& value, ImportOpen* out, std::string* error);
 Json encode(const ImportOpen& value);
 

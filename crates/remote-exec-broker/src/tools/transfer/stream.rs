@@ -13,7 +13,9 @@ use remote_exec_proto::generated::messages::TlvMessage;
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::public::{TransferDestinationMode, TransferEndpoint};
 use remote_exec_proto::rpc::RpcErrorCode;
-use remote_exec_proto::transfer::{TransferCompression, TransferSourceType};
+use remote_exec_proto::transfer::{
+    TransferCompression, TransferDestinationSymlinkMode, TransferSourceType,
+};
 use remote_exec_proto::wire_contract::{
     DestinationState, ExportOpen, ImportOpen, Root, RootKind, TransferAccept, TransferComplete,
     TransferMode,
@@ -81,6 +83,19 @@ pub(super) async fn execute_stream_transfer(
             }
         } => endpoints?,
     };
+    if request.destination_symlink_mode == TransferDestinationSymlinkMode::Follow
+        && destination_endpoint.link.protocol_minor()
+            < remote_exec_proto::transfer::TRANSFER_DESTINATION_SYMLINK_MODE_MINOR
+    {
+        return Err(transfer_failure(
+            RpcErrorCode::TransferDestinationUnsupported,
+            "destination",
+            "setup",
+            "destination_symlink_mode_unsupported",
+        )
+        .with_target(destination_target)
+        .into());
+    }
     let compression = if state.enable_transfer_compression
         && source_endpoint.link.supports_transfer_compression()
         && destination_endpoint.link.supports_transfer_compression()
@@ -117,6 +132,7 @@ pub(super) async fn execute_stream_transfer(
         roots: roots.roots,
         source_endpoint_id: roots.source_endpoint_id,
         compression: roots.compression,
+        destination_symlink_mode: Some(request.destination_symlink_mode),
     };
     let (mut destination, accept) = tokio::select! {
         _ = cancel.cancelled() => return Err(unconfirmed(cancelled(), None).into()),

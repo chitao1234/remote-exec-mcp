@@ -639,6 +639,10 @@ presence = "required"
 [struct.ImportOpen.fields.compression]
 id = 8
 presence = "required"
+[struct.ImportOpen.fields.destination_symlink_mode]
+id = 9
+presence = "optional"
+since_minor = 1
 
 [struct.TransferAccept]
 [struct.TransferAccept.fields.destination_mode]
@@ -843,6 +847,16 @@ id = 1
 id = 2
 [enum.TransferSymlinkMode.variants.Skip]
 id = 3
+
+[enum.TransferDestinationSymlinkMode]
+openness = "closed"
+since_minor = 1
+[enum.TransferDestinationSymlinkMode.variants.Follow]
+id = 1
+since_minor = 1
+[enum.TransferDestinationSymlinkMode.variants.Replace]
+id = 2
+since_minor = 1
 
 [enum.EntryKind]
 openness = "closed"

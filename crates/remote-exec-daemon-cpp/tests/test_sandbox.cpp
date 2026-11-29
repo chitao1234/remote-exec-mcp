@@ -819,6 +819,71 @@ void run_transfer_destination_boundary_cases() {
     TEST_ASSERT_EQ((fs::read_file_bytes(outside)), ("outside"));
     TEST_ASSERT_EQ((fs::read_file_bytes(allowed / "link")), ("replacement"));
 
+    const fs::path followed_file = root / "followed-file.txt";
+    const fs::path file_link = allowed / "file-link";
+    fs::write_file_bytes(followed_file, "before");
+    fs::create_symlink(followed_file.string(), file_link);
+    FilesystemSandbox follow_file_sandbox;
+    follow_file_sandbox.write.allow.push_back(allowed.string());
+    follow_file_sandbox.write.allow.push_back(root.string());
+    const auto follow_file_compiled = compile_filesystem_sandbox(follow_file_sandbox);
+    const PathResolutionContext follow_file_paths(root.string(), "", &follow_file_compiled);
+    request = transfer_destination(file_link, remote_exec::wire::RootKind::File);
+    request.destination_symlink_mode.has = true;
+    request.destination_symlink_mode.value =
+        remote_exec::wire::TransferDestinationSymlinkMode::Follow;
+    request.overwrite = remote_exec::wire::TransferOverwrite::Merge;
+    const auto followed_file_plan =
+        transfer_stream::prepare_import(config, follow_file_paths, request);
+    transfer_stream::ImportWriter followed_file_writer(followed_file_plan);
+    followed_file_writer.begin_root(0U, followed_file_plan.accept.root_plan[0]);
+    transfer_entry(followed_file_writer, remote_exec::wire::EntryKind::File, "", "after");
+    (void)followed_file_writer.finish();
+    TEST_ASSERT(path_utils::path_metadata_no_follow(file_link.string(), &metadata));
+    TEST_ASSERT(metadata.is_symlink);
+    TEST_ASSERT_EQ((fs::read_file_bytes(followed_file)), ("after"));
+
+    const fs::path followed_directory = root / "followed-directory";
+    const fs::path directory_link = allowed / "directory-link";
+    fs::create_directories(followed_directory);
+    fs::create_symlink(followed_directory.string(), directory_link);
+    FilesystemSandbox follow_directory_sandbox;
+    follow_directory_sandbox.write.allow.push_back(allowed.string());
+    follow_directory_sandbox.write.allow.push_back(followed_directory.string());
+    const auto follow_directory_compiled = compile_filesystem_sandbox(follow_directory_sandbox);
+    const PathResolutionContext follow_directory_paths(
+        root.string(),
+        "",
+        &follow_directory_compiled
+    );
+    request = transfer_destination(directory_link, remote_exec::wire::RootKind::Directory);
+    request.mode = remote_exec::wire::TransferMode::Auto;
+    request.destination_symlink_mode.has = true;
+    request.destination_symlink_mode.value =
+        remote_exec::wire::TransferDestinationSymlinkMode::Follow;
+    const auto followed_directory_plan =
+        transfer_stream::prepare_import(config, follow_directory_paths, request);
+    TEST_ASSERT_EQ(
+        (followed_directory_plan.accept.destination_mode),
+        (remote_exec::wire::TransferMode::IntoDirectory)
+    );
+    transfer_stream::ImportWriter followed_directory_writer(followed_directory_plan);
+    followed_directory_writer.begin_root(0U, followed_directory_plan.accept.root_plan[0]);
+    transfer_entry(followed_directory_writer, remote_exec::wire::EntryKind::Directory, "");
+    transfer_entry(
+        followed_directory_writer,
+        remote_exec::wire::EntryKind::File,
+        "child.txt",
+        "through-link"
+    );
+    (void)followed_directory_writer.finish();
+    TEST_ASSERT_EQ(
+        (fs::read_file_bytes(followed_directory / "source" / "child.txt")),
+        ("through-link")
+    );
+    TEST_ASSERT(path_utils::path_metadata_no_follow(directory_link.string(), &metadata));
+    TEST_ASSERT(metadata.is_symlink);
+
     fs::create_symlink("missing-referent", allowed / "dangling");
     request = transfer_destination(allowed / "dangling", remote_exec::wire::RootKind::File);
     request.overwrite = remote_exec::wire::TransferOverwrite::Fail;

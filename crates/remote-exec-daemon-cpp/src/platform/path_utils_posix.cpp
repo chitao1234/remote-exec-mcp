@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdexcept>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -114,6 +115,18 @@ bool path_metadata_no_follow(const std::string& path, PathMetadata* metadata) {
         return false;
     }
     fill_metadata_from_stat(metadata, st);
+    return true;
+}
+
+bool resolve_followed_path(const std::string& path, std::string* resolved) {
+    if (resolved == nullptr) {
+        errno = EINVAL;
+        return false;
+    }
+    char buffer[PATH_MAX];
+    if (realpath(path.c_str(), buffer) == nullptr)
+        return false;
+    resolved->assign(buffer);
     return true;
 }
 

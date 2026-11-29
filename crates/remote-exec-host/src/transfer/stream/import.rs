@@ -12,7 +12,7 @@ use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::transfer::{TransferCompression, TransferLimits, TransferOverwrite};
 use remote_exec_proto::wire_contract::{
     DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferAccept,
-    TransferComplete, TransferMode,
+    TransferComplete, TransferDestinationSymlinkMode, TransferMode,
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
@@ -270,10 +270,62 @@ fn prepare_plan(
     }
     let resolved = host_path(&request.destination, context.windows_posix_root.as_deref())
         .map_err(|err| TransferError::internal(err.to_string()))?;
+    let requested_destination = resolved.into_path_buf();
+    let destination_symlink_mode = request
+        .destination_symlink_mode
+        .unwrap_or(TransferDestinationSymlinkMode::Replace);
+    let requested_metadata = match fs::symlink_metadata(&requested_destination) {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(destination_path_error_at(
+                &requested_destination,
+                crate::error::io_context(
+                    error,
+                    format!(
+                        "inspecting transfer destination `{}`",
+                        requested_destination.display()
+                    ),
+                ),
+            ));
+        }
+    };
+    let destination_is_symlink = requested_metadata
+        .as_ref()
+        .is_some_and(|metadata| metadata.file_type().is_symlink());
+    if destination_is_symlink
+        && destination_symlink_mode == TransferDestinationSymlinkMode::Follow
+        && request.overwrite == TransferOverwrite::Fail
+    {
+        return Err(TransferError::destination_exists(format!(
+            "destination entry `{}` conflicts with an existing entry",
+            requested_destination.display()
+        )));
+    }
+    let destination = if destination_symlink_mode == TransferDestinationSymlinkMode::Follow
+        && destination_is_symlink
+    {
+        let followed = fs::metadata(&requested_destination).map_err(|error| {
+            TransferError::destination_unsupported(format!(
+                "destination symlink `{}` does not resolve to an existing file or directory: {error}",
+                requested_destination.display()
+            ))
+        })?;
+        if !followed.is_dir() && !followed.is_file() {
+            return Err(TransferError::destination_unsupported(format!(
+                "destination symlink `{}` does not target a regular file or directory",
+                requested_destination.display()
+            )));
+        }
+        root_location(&requested_destination, true)
+            .map_err(|error| destination_path_error_at(&requested_destination, error))?
+    } else {
+        requested_destination.clone()
+    };
     PathAuthority::for_sandbox(context.sandbox.as_ref())
         .authorize_entry_cached(
             &mut PathAuthorizationCache::default(),
-            resolved.path(),
+            &destination,
             SandboxAccess::Write,
         )
         .map_err(|error| {
@@ -283,28 +335,33 @@ fn prepare_plan(
                 error,
             )
         })?;
-    let destination = resolved.into_path_buf();
-    let destination_metadata = match fs::symlink_metadata(&destination) {
-        Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(destination_path_error_at(
-                &destination,
-                crate::error::io_context(
-                    error,
-                    format!(
-                        "inspecting transfer destination `{}`",
-                        destination.display()
-                    ),
-                ),
-            ));
-        }
+    let destination_metadata = if destination_is_symlink
+        && destination_symlink_mode == TransferDestinationSymlinkMode::Follow
+    {
+        Some(
+            fs::symlink_metadata(&destination)
+                .map_err(|error| destination_path_error_at(&destination, error))?,
+        )
+    } else {
+        requested_metadata
     };
     let destination_is_dir = destination_metadata
         .as_ref()
         .map(|metadata| metadata.is_dir())
         .unwrap_or(false);
     let destination_existed = destination_metadata.is_some();
+
+    if destination_is_symlink
+        && destination_symlink_mode == TransferDestinationSymlinkMode::Follow
+        && request.mode == TransferMode::Auto
+        && request.roots.len() == 1
+        && request.roots[0].kind == RootKind::Directory
+        && !destination_is_dir
+    {
+        return Err(TransferError::destination_unsupported(
+            "auto transfer cannot copy a directory source to a file destination",
+        ));
+    }
 
     let (destination_mode, root_paths) = resolve_destination(
         &destination,

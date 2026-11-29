@@ -30,8 +30,9 @@ pub use transcript::{
 };
 pub use transfer::{
     DestinationState, EntryEnd, EntryKind, EntryStart, ExportOpen, ImportOpen, Root, RootKind,
-    RootStart, Roots, TransferAccept, TransferComplete, TransferCompression, TransferMode,
-    TransferOverwrite, TransferSymlinkMode, TransferWarning,
+    RootStart, Roots, TransferAccept, TransferComplete, TransferCompression,
+    TransferDestinationSymlinkMode, TransferMode, TransferOverwrite, TransferSymlinkMode,
+    TransferWarning,
 };
 
 mod hex_id {

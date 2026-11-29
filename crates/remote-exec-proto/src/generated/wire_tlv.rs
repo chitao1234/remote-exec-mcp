@@ -4305,6 +4305,65 @@ impl Value for crate::wire_contract::Root {
         })
     }
 }
+impl crate::wire_contract::TransferDestinationSymlinkMode {
+    pub fn wire_value(&self) -> &'static str {
+        match self {
+            Self::Follow => "follow",
+            Self::Replace => "replace",
+        }
+    }
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "follow" => Some(Self::Follow),
+            "replace" => Some(Self::Replace),
+            _ => None,
+        }
+    }
+}
+impl Value for crate::wire_contract::TransferDestinationSymlinkMode {
+    fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
+        if _minor < 1 {
+            return Err(CodecError::UnsupportedMinor(_minor));
+        }
+        match self {
+            Self::Follow => {
+                if _minor < 1 {
+                    return Err(CodecError::UnsupportedMinor(_minor));
+                }
+                Ok(())
+            }
+            Self::Replace => {
+                if _minor < 1 {
+                    return Err(CodecError::UnsupportedMinor(_minor));
+                }
+                Ok(())
+            }
+        }
+    }
+    fn value_len(&self, _minor: u16) -> usize {
+        match self {
+            Self::Follow => 1u32.value_len(_minor),
+            Self::Replace => 2u32.value_len(_minor),
+        }
+    }
+    fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
+        match self {
+            Self::Follow => 1u32.write_value(_output, _minor),
+            Self::Replace => 2u32.write_value(_output, _minor),
+        }
+    }
+    fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
+        if _minor < 1 {
+            return Err(CodecError::UnsupportedMinor(_minor));
+        }
+        let id = u64::read_value(_bytes, _minor)?;
+        match id {
+            1 if _minor >= 1 => Ok(Self::Follow),
+            2 if _minor >= 1 => Ok(Self::Replace),
+            _ => Err(CodecError::UnknownVariant(id)),
+        }
+    }
+}
 impl Value for crate::wire_contract::ImportOpen {
     fn check_minor(&self, _minor: u16) -> Result<(), CodecError> {
         let value = &self.transfer_id;
@@ -4323,6 +4382,11 @@ impl Value for crate::wire_contract::ImportOpen {
         value.check_minor(_minor)?;
         let value = &self.compression;
         value.check_minor(_minor)?;
+        if _minor >= 1 {
+            if let Some(value) = &self.destination_symlink_mode {
+                value.check_minor(_minor)?;
+            }
+        }
         Ok(())
     }
     fn value_len(&self, _minor: u16) -> usize {
@@ -4343,6 +4407,11 @@ impl Value for crate::wire_contract::ImportOpen {
         length += field_len(7, value, _minor);
         let value = &self.compression;
         length += field_len(8, value, _minor);
+        if _minor >= 1 {
+            if let Some(value) = &self.destination_symlink_mode {
+                length += field_len(9, value, _minor);
+            }
+        }
         length
     }
     fn write_value(&self, _output: &mut Vec<u8>, _minor: u16) {
@@ -4362,6 +4431,11 @@ impl Value for crate::wire_contract::ImportOpen {
         field(_output, 7, value, _minor);
         let value = &self.compression;
         field(_output, 8, value, _minor);
+        if _minor >= 1 {
+            if let Some(value) = &self.destination_symlink_mode {
+                field(_output, 9, value, _minor);
+            }
+        }
     }
     fn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {
         let mut transfer_id = None;
@@ -4372,6 +4446,7 @@ impl Value for crate::wire_contract::ImportOpen {
         let mut roots = None;
         let mut source_endpoint_id = None;
         let mut compression = None;
+        let mut destination_symlink_mode = None;
         let mut reader = Reader::new(_bytes);
         while let Some(item) = reader.next_field()? {
             match item.id {
@@ -4423,6 +4498,12 @@ impl Value for crate::wire_contract::ImportOpen {
                     }
                     compression = Some(Value::read_value(item.payload, _minor)?);
                 }
+                9 if _minor >= 1 => {
+                    if destination_symlink_mode.is_some() {
+                        return Err(CodecError::DuplicateField(9));
+                    }
+                    destination_symlink_mode = Some(Value::read_value(item.payload, _minor)?);
+                }
                 _ => {}
             }
         }
@@ -4435,6 +4516,7 @@ impl Value for crate::wire_contract::ImportOpen {
             roots: roots.ok_or(CodecError::MissingField(6))?,
             source_endpoint_id: source_endpoint_id.ok_or(CodecError::MissingField(7))?,
             compression: compression.ok_or(CodecError::MissingField(8))?,
+            destination_symlink_mode,
         })
     }
 }

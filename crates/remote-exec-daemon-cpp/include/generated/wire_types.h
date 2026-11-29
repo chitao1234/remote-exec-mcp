@@ -741,6 +741,14 @@ struct Root {
     Optional<std::string> source_path{};
 };
 
+// How a destination root symlink is handled during import.
+enum class TransferDestinationSymlinkMode {
+    // Follow the root symlink and operate on its target.
+    Follow,
+    // Replace the root symlink itself.
+    Replace,
+};
+
 // Open an import on the destination daemon.
 struct ImportOpen {
     // Opaque transfer identifier.
@@ -759,6 +767,8 @@ struct ImportOpen {
     std::string source_endpoint_id{};
     // Compression the source will apply.
     TransferCompression compression{};
+    // How a destination root symlink is handled. Missing on protocol minor 0.
+    Optional<TransferDestinationSymlinkMode> destination_symlink_mode{};
 };
 
 // A per-process daemon instance identifier.

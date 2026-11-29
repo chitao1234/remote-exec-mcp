@@ -6621,6 +6621,76 @@ template <> struct Codec<wire::Root> {
         return true;
     }
 };
+template <> struct Codec<wire::TransferDestinationSymlinkMode> {
+    using Type = wire::TransferDestinationSymlinkMode;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        if (minor < 1U)
+            return invalid(error, "unsupported protocol minor");
+        switch (value) {
+        case Type::Follow:
+            if (minor < 1U)
+                return invalid(error, "unsupported protocol minor");
+            return true;
+        case Type::Replace:
+            if (minor < 1U)
+                return invalid(error, "unsupported protocol minor");
+            return true;
+        }
+        return invalid(error, "invalid closed enum value");
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        switch (value) {
+        case Type::Follow:
+            return varint_size(1U);
+        case Type::Replace:
+            return varint_size(2U);
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        switch (value) {
+        case Type::Follow:
+            write_uvarint(out, 1U);
+            return;
+        case Type::Replace:
+            write_uvarint(out, 2U);
+            return;
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        if (minor < 1U)
+            return invalid(error, "unsupported protocol minor");
+        std::uint64_t id;
+        if (!scalar(bytes, &id, error))
+            return false;
+        switch (id) {
+        case 1U: {
+            if (minor < 1U)
+                return invalid(error, "unsupported protocol minor");
+            *out = Type::Follow;
+            return true;
+        }
+        case 2U: {
+            if (minor < 1U)
+                return invalid(error, "unsupported protocol minor");
+            *out = Type::Replace;
+            return true;
+        }
+        default:
+            return invalid(error, "unknown closed enum value");
+        }
+    }
+};
 template <> struct Codec<wire::ImportOpen> {
     using Type = wire::ImportOpen;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
@@ -6643,6 +6713,16 @@ template <> struct Codec<wire::ImportOpen> {
             return false;
         if (!Codec<wire::TransferCompression>::check(value.compression, minor, error))
             return false;
+        if (minor >= 1U) {
+            if (value.destination_symlink_mode.has) {
+                if (!Codec<wire::TransferDestinationSymlinkMode>::check(
+                        value.destination_symlink_mode.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+            }
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -6657,6 +6737,11 @@ template <> struct Codec<wire::ImportOpen> {
         length += field_size(6U, value.roots, minor);
         length += field_size(7U, value.source_endpoint_id, minor);
         length += field_size(8U, value.compression, minor);
+        if (minor >= 1U) {
+            if (value.destination_symlink_mode.has) {
+                length += field_size(9U, value.destination_symlink_mode.value, minor);
+            }
+        }
         return length;
     }
     static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
@@ -6671,11 +6756,16 @@ template <> struct Codec<wire::ImportOpen> {
         field(out, 6U, value.roots, minor);
         field(out, 7U, value.source_endpoint_id, minor);
         field(out, 8U, value.compression, minor);
+        if (minor >= 1U) {
+            if (value.destination_symlink_mode.has) {
+                field(out, 9U, value.destination_symlink_mode.value, minor);
+            }
+        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[8] = {};
+        bool seen[9] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -6780,6 +6870,21 @@ template <> struct Codec<wire::ImportOpen> {
                         error
                     ))
                     return false;
+                break;
+            case 9U:
+                if (minor < 1U)
+                    break;
+                if (seen[8])
+                    return invalid(error, "duplicate ImportOpen.destination_symlink_mode");
+                seen[8] = true;
+                if (!Codec<wire::TransferDestinationSymlinkMode>::read(
+                        View{item.payload, item.length},
+                        &value.destination_symlink_mode.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.destination_symlink_mode.has = true;
                 break;
             default:
                 break;

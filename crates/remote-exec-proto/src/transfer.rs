@@ -90,7 +90,12 @@ wire::wire_value_mappings!(TransferSourceType {
     Multiple => "multiple",
 });
 
-pub use crate::wire_contract::{TransferOverwrite, TransferSymlinkMode};
+pub use crate::wire_contract::{
+    TransferDestinationSymlinkMode, TransferOverwrite, TransferSymlinkMode,
+};
+
+/// First compatible protocol minor carrying destination symlink behavior.
+pub const TRANSFER_DESTINATION_SYMLINK_MODE_MINOR: u16 = 1;
 
 pub use crate::wire_contract::TransferCompression;
 

@@ -32,6 +32,7 @@ fn transfer_payload(
             "target": "local",
             "path": authorized_path(destination)
         },
+        "destination_symlink_mode": "replace",
         "create_parent": create_parent
     });
     if let Some(overwrite) = overwrite {
@@ -64,11 +65,23 @@ async fn transfer_files_is_listed_for_mcp_clients() {
         .await
         .expect("list tools");
 
-    assert!(
-        tools
-            .tools
-            .iter()
-            .any(|tool| tool.name.as_ref() == "remote_transfer_files")
+    let transfer = tools
+        .tools
+        .iter()
+        .find(|tool| tool.name.as_ref() == "remote_transfer_files")
+        .expect("transfer_files tool is listed");
+    let schema = serde_json::to_value(&transfer.input_schema).unwrap();
+    assert_eq!(
+        schema["properties"]["destination_symlink_mode"]["default"],
+        "follow"
+    );
+    assert_eq!(
+        schema["$defs"]["TransferDestinationSymlinkMode"]["oneOf"][0]["const"],
+        "follow"
+    );
+    assert_eq!(
+        schema["$defs"]["TransferDestinationSymlinkMode"]["oneOf"][1]["const"],
+        "replace"
     );
     fixture.shutdown().await;
 }
@@ -139,7 +152,7 @@ async fn transfer_files_copies_local_file_and_reports_summary() {
     assert_eq!(
         result.text_output(),
         format!(
-            "Transfer complete.\nSource: file `{}` on `local`\nDestination: `{}` on `local`\nDestination state: created\nResolved destination mode: exact\nCommitted paths: {}\nFiles copied: 1\nDirectories copied: 0\nBytes copied: 6",
+            "Transfer complete.\nSource: file `{}` on `local`\nDestination: `{}` on `local`\nDestination state: created\nResolved destination mode: exact\nDestination symlink mode: replace\nCommitted paths: {}\nFiles copied: 1\nDirectories copied: 0\nBytes copied: 6",
             authorized_path(&source),
             authorized_path(&destination),
             authorized_path(&destination)
@@ -824,6 +837,71 @@ async fn transfer_files_replaces_destination_symlink_without_writing_its_referen
 
 #[cfg(unix)]
 #[tokio::test]
+async fn transfer_files_default_destination_symlink_mode_follows_file_and_directory_targets() {
+    let fixture = support::spawners::spawn_broker_local_only().await;
+    let root = local_dir(&fixture);
+    let source = root.join("source.txt");
+    std::fs::write(&source, "incoming").unwrap();
+
+    let file_target = root.join("file-target.txt");
+    let file_link = root.join("file-link");
+    std::fs::write(&file_target, "old").unwrap();
+    std::os::unix::fs::symlink(&file_target, &file_link).unwrap();
+    let file_result = fixture
+        .call_tool(
+            "transfer_files",
+            serde_json::json!({
+                "source": {"target": "local", "path": source.display().to_string()},
+                "destination": {"target": "local", "path": file_link.display().to_string()},
+                "create_parent": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        file_result.structured_content["destination_symlink_mode"],
+        "follow"
+    );
+    assert_eq!(std::fs::read(&file_target).unwrap(), b"incoming");
+    assert!(
+        std::fs::symlink_metadata(&file_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let directory_target = root.join("directory-target");
+    let directory_link = root.join("directory-link");
+    std::fs::create_dir_all(&directory_target).unwrap();
+    std::os::unix::fs::symlink(&directory_target, &directory_link).unwrap();
+    let directory_result = fixture
+        .call_tool(
+            "transfer_files",
+            serde_json::json!({
+                "source": {"target": "local", "path": source.display().to_string()},
+                "destination": {"target": "local", "path": directory_link.display().to_string()},
+                "create_parent": false
+            }),
+        )
+        .await;
+    assert_eq!(
+        directory_result.structured_content["resolved_destination_mode"],
+        "into_directory"
+    );
+    assert_eq!(
+        std::fs::read(directory_target.join("source.txt")).unwrap(),
+        b"incoming"
+    );
+    assert!(
+        std::fs::symlink_metadata(&directory_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    fixture.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn transfer_files_fail_treats_a_dangling_destination_symlink_as_existing() {
     let fixture = support::spawners::spawn_broker_local_only().await;
     let root = local_dir(&fixture);
@@ -863,19 +941,10 @@ async fn transfer_files_replaces_a_symlink_to_source_directory_as_a_leaf() {
     std::fs::create_dir_all(&tree).unwrap();
     std::fs::write(tree.join("keep.txt"), "keep").unwrap();
     std::os::unix::fs::symlink(&tree, &destination).unwrap();
-    fixture
-        .call_tool(
-            "transfer_files",
-            support::transfer::exact_transfer(
-                "local",
-                &tree,
-                "local",
-                &destination,
-                "replace",
-                false,
-            ),
-        )
-        .await;
+    let mut input =
+        support::transfer::exact_transfer("local", &tree, "local", &destination, "replace", false);
+    input["destination_symlink_mode"] = "replace".into();
+    fixture.call_tool("transfer_files", input).await;
     assert!(
         !std::fs::symlink_metadata(&destination)
             .unwrap()

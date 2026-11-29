@@ -777,6 +777,87 @@ async fn transfer_files_preserves_readonly_directory_modes_in_both_cpp_direction
 
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
+async fn transfer_files_cpp_default_destination_symlink_mode_follows_file_and_directory_targets() {
+    let fixture = CppDaemonBrokerFixture::spawn_mux().await;
+    let local = fixture.local_workdir();
+    let remote = fixture.daemon_workdir();
+
+    let file_source = local.join("file-source.txt");
+    let file_target = remote.join("file-target.txt");
+    let file_link = remote.join("file-link");
+    std::fs::write(&file_source, "file-through-link").unwrap();
+    std::fs::write(&file_target, "old").unwrap();
+    std::os::unix::fs::symlink(&file_target, &file_link).unwrap();
+    let file_result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &serde_json::json!({
+                "source": {"target": "local", "path": file_source.display().to_string()},
+                "destination": {"target": CPP_TARGET, "path": file_link.display().to_string()},
+                "create_parent": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(
+        &file_result,
+        "transfer file through C++ destination symlink",
+    );
+    assert_eq!(
+        file_result.structured_content["destination_symlink_mode"],
+        "follow"
+    );
+    assert_eq!(std::fs::read(&file_target).unwrap(), b"file-through-link");
+    assert!(
+        std::fs::symlink_metadata(&file_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    let directory_source = local.join("directory-source");
+    let directory_target = remote.join("directory-target");
+    let directory_link = remote.join("directory-link");
+    std::fs::create_dir_all(&directory_source).unwrap();
+    std::fs::write(directory_source.join("child.txt"), "directory-through-link").unwrap();
+    std::fs::create_dir_all(&directory_target).unwrap();
+    std::os::unix::fs::symlink(&directory_target, &directory_link).unwrap();
+    let directory_result = fixture
+        .client
+        .call_tool(
+            "transfer_files",
+            &serde_json::json!({
+                "source": {"target": "local", "path": directory_source.display().to_string()},
+                "destination": {"target": CPP_TARGET, "path": directory_link.display().to_string()},
+                "create_parent": false
+            }),
+        )
+        .await
+        .unwrap();
+    assert_tool_ok(
+        &directory_result,
+        "transfer directory through C++ destination symlink",
+    );
+    assert_eq!(
+        directory_result.structured_content["resolved_destination_mode"],
+        "into_directory"
+    );
+    assert_eq!(
+        std::fs::read(directory_target.join("directory-source/child.txt")).unwrap(),
+        b"directory-through-link"
+    );
+    assert!(
+        std::fs::symlink_metadata(&directory_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+#[ignore = "requires a built C++ daemon; run this target with --ignored"]
 async fn transfer_files_entry_budget_is_enforced_by_the_endpoint_that_owns_it() {
     for (source_target, destination_target, daemon_limit, local_limit) in [
         (CPP_TARGET, "local", 2, 20),
