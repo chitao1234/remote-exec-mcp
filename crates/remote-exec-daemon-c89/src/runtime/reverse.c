@@ -160,7 +160,6 @@ typedef struct {
     exec_session *sessions;
     exec_session *flush_cursor;
     unsigned max_open_sessions;
-    char current_connection_id[17];
     link_state *active_link;
     link_state *candidate_link;
 } broker_state;
@@ -185,6 +184,13 @@ struct link_state {
     } transfers[REVERSE_MAX_TRANSFERS];
     unsigned transfer_count;
 };
+
+static const char *active_connection_id(const broker_state *broker)
+{
+    return (broker->active_link != NULL)
+        ? broker->active_link->connection
+        : "";
+}
 
 typedef struct {
     rex_core *core;
@@ -1360,7 +1366,7 @@ static rex_result handle_hello(
             state->link->observed_connection,
             sizeof(state->link->observed_connection),
             "%s",
-            state->broker->current_connection_id
+            active_connection_id(state->broker)
         );
     }
     result = build_welcome(core, state, &welcome, err);
@@ -1409,7 +1415,7 @@ static rex_result handle_activate(
     if (direct
         && strcmp(
             state->link->observed_connection,
-            state->broker->current_connection_id
+            active_connection_id(state->broker)
         ) != 0) {
         rex_error_set(err, REX_ERR_INVALID, "candidate observed a stale active connection");
         return REX_ERR_INVALID;
@@ -1420,7 +1426,6 @@ static rex_result handle_activate(
     if (previous != NULL) {
         detach_sessions(state, rex_port_now_ms(core->port));
         state->broker->active_link = NULL;
-        state->broker->current_connection_id[0] = '\0';
         link_invalidate(previous);
     }
     memset(&activated, 0, sizeof(activated));
@@ -1436,12 +1441,6 @@ static rex_result handle_activate(
         if (direct) {
             state->broker->active_link = state->link;
             state->broker->candidate_link = NULL;
-            snprintf(
-                state->broker->current_connection_id,
-                sizeof(state->broker->current_connection_id),
-                "%s",
-                state->link->connection
-            );
         }
         rex_log_begin(&line, REX_LOG_INFO, "reverse", "ready");
         rex_log_str(&line, "connection", state->link->connection);
@@ -3532,7 +3531,6 @@ static void drop_active_link(reverse_context *state)
     detach_sessions(state, rex_port_now_ms(state->daemon->core->port));
     link_teardown(active);
     state->broker->active_link = NULL;
-    state->broker->current_connection_id[0] = '\0';
 }
 
 static void drop_candidate_link(reverse_context *state)
