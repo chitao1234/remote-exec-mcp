@@ -66,8 +66,9 @@ typedef enum {
 } exec_output_end;
 
 typedef struct {
-    int published;
-    rex_u64 offset;
+    int present;
+    int delivered;
+    rex_wire_SourceTerminal value;
 } exec_terminal;
 
 typedef struct {
@@ -1299,8 +1300,8 @@ static rex_result handle_exec_release(
                 err
             );
         }
-        if (!session->terminal.published
-            || session->terminal.offset != release.mode.value.as_committed) {
+        if (!session->terminal.present
+            || session->terminal.value.final_offset != release.mode.value.as_committed) {
             rex_arena_reset(&state->link->arena);
             return finish_stream_error(
                 state,
@@ -1761,55 +1762,64 @@ static rex_result process_stream_closed(
     return REX_OK;
 }
 
+static void publish_terminal(reverse_context *state, exec_session *session)
+{
+    rex_wire_SourceTerminal *terminal = &session->terminal.value;
+
+    if (session->terminal.present || session->phase != EXEC_PHASE_EXITED
+        || session->output_end == EXEC_OUTPUT_OPEN)
+        return;
+    memset(terminal, 0, sizeof(*terminal));
+    terminal->final_offset = session->offset;
+    terminal->wall_time_ms = rex_port_now_ms(state->daemon->core->port) - session->started_ms;
+    if (session->output_end == EXEC_OUTPUT_FAILED) {
+        terminal->outcome.kind = REX_WIRE_SOURCE_OUTCOME_KIND_CAPTURE_FAILED;
+        terminal->outcome.value.as_capture_failed.error.kind = str_of("internal");
+        terminal->outcome.value.as_capture_failed.error.code = str_of("exec_session_lost");
+        terminal->outcome.value.as_capture_failed.error.message =
+            str_of("exec output capture failed");
+        terminal->outcome.value.as_capture_failed.has_process_exit = REX_TRUE;
+        terminal->outcome.value.as_capture_failed.process_exit.kind =
+            REX_WIRE_PROCESS_EXIT_KIND_CODE;
+        terminal->outcome.value.as_capture_failed.process_exit.value.as_code =
+            session->exit.code;
+    } else {
+        terminal->outcome.kind = REX_WIRE_SOURCE_OUTCOME_KIND_EXITED;
+        if (session->exit.signal != 0) {
+            terminal->outcome.value.as_exited.kind = REX_WIRE_PROCESS_EXIT_KIND_SIGNAL;
+            terminal->outcome.value.as_exited.value.as_signal = session->exit.signal;
+        } else {
+            terminal->outcome.value.as_exited.kind = REX_WIRE_PROCESS_EXIT_KIND_CODE;
+            terminal->outcome.value.as_exited.value.as_code = session->exit.code;
+        }
+    }
+    session->terminal.present = 1;
+    session->terminal.delivered = 0;
+    session->output.drain_deadline_ms = 0U;
+    session->phase = EXEC_PHASE_TERMINAL;
+}
+
 static rex_result send_terminal(reverse_context *state, exec_session *session, rex_error *err)
 {
-    rex_wire_SourceTerminal terminal;
     rex_buf body;
     rex_result result;
 
-    if (session_output_closed(session)
-        || session->output_end == EXEC_OUTPUT_OPEN
-        || session->phase != EXEC_PHASE_EXITED)
+    publish_terminal(state, session);
+    if (!session->terminal.present || session->terminal.delivered)
         return REX_OK;
-    if (!rex_yamux_has_stream(state->link->mux, session->stream_id)) {
-        session->output.drain_deadline_ms = 0U;
-        session->phase = EXEC_PHASE_TERMINAL;
+    if (state->link->mux == NULL || session->stream_id == 0U)
         return REX_OK;
-    }
-    memset(&terminal, 0, sizeof(terminal));
-    terminal.final_offset = session->offset;
-    terminal.wall_time_ms = rex_port_now_ms(state->daemon->core->port) - session->started_ms;
-    if (session->output_end == EXEC_OUTPUT_FAILED) {
-        terminal.outcome.kind = REX_WIRE_SOURCE_OUTCOME_KIND_CAPTURE_FAILED;
-        terminal.outcome.value.as_capture_failed.error.kind = str_of("internal");
-        terminal.outcome.value.as_capture_failed.error.code = str_of("exec_session_lost");
-        terminal.outcome.value.as_capture_failed.error.message = str_of("exec output capture failed");
-        terminal.outcome.value.as_capture_failed.has_process_exit = REX_TRUE;
-        terminal.outcome.value.as_capture_failed.process_exit.kind =
-            REX_WIRE_PROCESS_EXIT_KIND_CODE;
-        terminal.outcome.value.as_capture_failed.process_exit.value.as_code = session->exit.code;
-    } else {
-        terminal.outcome.kind = REX_WIRE_SOURCE_OUTCOME_KIND_EXITED;
-        if (session->exit.signal != 0) {
-            terminal.outcome.value.as_exited.kind = REX_WIRE_PROCESS_EXIT_KIND_SIGNAL;
-            terminal.outcome.value.as_exited.value.as_signal = session->exit.signal;
-        } else {
-            terminal.outcome.value.as_exited.kind = REX_WIRE_PROCESS_EXIT_KIND_CODE;
-            terminal.outcome.value.as_exited.value.as_code = session->exit.code;
-        }
-    }
+    if (!rex_yamux_has_stream(state->link->mux, session->stream_id))
+        return REX_OK;
     rex_buf_init(&body);
-    result = rex_wire_SourceTerminal_write(&body, &terminal, 0U, err);
+    result = rex_wire_SourceTerminal_write(&body, &session->terminal.value, 0U, err);
     if (result == REX_OK)
         result = send_message(state, session->stream_id, REX_MSG_EXEC_TERMINAL, &body, err);
     rex_buf_free(&body);
     if (result == REX_ERR_AGAIN)
         return REX_OK;
     if (result == REX_OK) {
-        session->output.drain_deadline_ms = 0U;
-        session->terminal.published = 1;
-        session->terminal.offset = session->offset;
-        session->phase = EXEC_PHASE_TERMINAL;
+        session->terminal.delivered = 1;
         result = rex_yamux_finish_stream(state->link->mux, session->stream_id, err);
         if (result == REX_ERR_INVALID)
             result = REX_OK;
@@ -1828,8 +1838,10 @@ static rex_result send_session_output(
     rex_size budget = REVERSE_OUTPUT_QUANTUM;
 
     *made_progress = REX_FALSE;
-    if (session_output_closed(session))
+    if (session->phase == EXEC_PHASE_RETIRING
+        || session->phase == EXEC_PHASE_ORPHANED)
         return REX_OK;
+    publish_terminal(state, session);
     if (state->link->mux == NULL || session->stream_id == 0U)
         return REX_OK;
     if (!session->opened) {
@@ -1952,12 +1964,13 @@ static rex_result send_session_output(
         update_backpressure(state, session);
         *made_progress = REX_TRUE;
     }
-    if (session->output.sent_offset == session->offset
-        && !session_output_closed(session)) {
+    if (session->output.sent_offset == session->offset) {
+        int delivered = session->terminal.delivered;
+
         result = send_terminal(state, session, err);
         if (result != REX_OK)
             return result;
-        if (session_output_closed(session))
+        if (!delivered && session->terminal.delivered)
             *made_progress = REX_TRUE;
     }
     return result;
@@ -2044,6 +2057,7 @@ static rex_result handle_port_event(
     default:
         break;
     }
+    publish_terminal(state, session);
     REX_UNUSED(err);
     return REX_OK;
 }
