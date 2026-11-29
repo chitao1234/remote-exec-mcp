@@ -956,6 +956,8 @@ static rex_result recv_registration_ack(reverse_context *state, rex_error *err)
 }
 
 static void link_teardown(link_state *link);
+static void link_invalidate(link_state *link);
+static void link_close(link_state *link);
 static void detach_sessions(reverse_context *state, rex_u64 now);
 
 static int link_is_candidate(const reverse_context *state)
@@ -1077,7 +1079,7 @@ static rex_result handle_activate(
         detach_sessions(state, rex_port_now_ms(core->port));
         state->broker->active_link = NULL;
         state->broker->current_connection_id[0] = '\0';
-        link_teardown(previous);
+        link_invalidate(previous);
     }
     memset(&activated, 0, sizeof(activated));
     activated.connection_id = str_of(state->link->connection);
@@ -1104,6 +1106,8 @@ static rex_result handle_activate(
         rex_log_flush(state->daemon->core->port, &line);
         state->link->state = REVERSE_DONE;
     }
+    if (previous != NULL)
+        link_close(previous);
     return result;
 }
 
@@ -2800,10 +2804,8 @@ static void link_init(link_state *link)
         rex_buf_init(&link->streams[index].input);
 }
 
-static void link_teardown(link_state *link)
+static void link_close(link_state *link)
 {
-    unsigned index;
-
     if (link->mux != NULL) {
         rex_yamux_destroy(link->mux);
         link->mux = NULL;
@@ -2812,6 +2814,12 @@ static void link_teardown(link_state *link)
         rex_net_close(link->net);
         link->net = NULL;
     }
+}
+
+static void link_invalidate(link_state *link)
+{
+    unsigned index;
+
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index)
         clear_stream(&link->streams[index]);
     rex_arena_reset(&link->arena);
@@ -2825,6 +2833,12 @@ static void link_teardown(link_state *link)
     link->handshake_deadline_ms = 0U;
     link->connection[0] = '\0';
     link->broker_id[0] = '\0';
+}
+
+static void link_teardown(link_state *link)
+{
+    link_close(link);
+    link_invalidate(link);
 }
 
 static void detach_sessions(reverse_context *state, rex_u64 now)
