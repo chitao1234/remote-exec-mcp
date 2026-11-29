@@ -101,6 +101,7 @@ void rex_config_defaults(rex_config *config)
     config->request_timeout_ms = 300000U;
     config->spawn_timeout_ms = 15000U;
     config->abandon_timeout_ms = 5000U;
+    config->replay_window_bytes = 262144U;
     config->max_envelope_bytes = 1048576U;
     config->log_level = REX_LOG_INFO;
 }
@@ -234,6 +235,13 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                 break;
             }
             config->abandon_timeout_ms = number;
+        } else if (strcmp(key, "replay_window_bytes") == 0) {
+            if (!rex_parse_u32(value, &number) || number == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid replay_window_bytes");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->replay_window_bytes = number;
         } else if (strcmp(key, "max_envelope_bytes") == 0) {
             if (!rex_parse_u32(value, &number) || number < 4096U) {
                 rex_error_set(err, REX_ERR_INVALID, "invalid max_envelope_bytes");
@@ -254,7 +262,7 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
         return result;
     if (config->max_open_sessions == 0U || config->request_timeout_ms == 0U
         || config->spawn_timeout_ms == 0U || config->abandon_timeout_ms == 0U
-        || config->max_envelope_bytes < 4096U) {
+        || config->replay_window_bytes == 0U || config->max_envelope_bytes < 4096U) {
         rex_error_set(err, REX_ERR_INVALID, "invalid config limits");
         return REX_ERR_INVALID;
     }
