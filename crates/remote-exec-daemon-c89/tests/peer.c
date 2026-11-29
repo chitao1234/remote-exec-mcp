@@ -59,7 +59,8 @@
 #define PEER_HANDSHAKE_TIMEOUT_MS 15000U
 #define PEER_EXEC_TIMEOUT_MS 20000U
 #define PEER_SPAWN_TIMEOUT_MS 15000U
-#define PEER_MAX_STREAMS 128U
+/* Keep completed stream history across all cases, including Transfer relays. */
+#define PEER_MAX_STREAMS 160U
 #define PEER_READ_BYTES 16384U
 #define PEER_MAX_ID 96U
 #define PEER_PATH_BYTES 512U
@@ -5328,6 +5329,141 @@ static void test_transfer_overwrite_modes(peer *self)
     remove(destination);
 }
 
+static void test_transfer_symlink_modes(peer *self)
+{
+#if defined(__WATCOMC__)
+    REX_UNUSED(self);
+    printf("SKIP transfer symlink modes (OS/2 has no symlink support)\n");
+#else
+    static const rex_wire_TransferSymlinkMode modes[] = {
+        REX_WIRE_TRANSFER_SYMLINK_MODE_FOLLOW,
+        REX_WIRE_TRANSFER_SYMLINK_MODE_SKIP,
+        REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE
+    };
+    static const char *names[] = {
+        "target.txt", "real", "real/nested.txt", "file-link", "dir-link"
+    };
+    char source[PEER_PATH_BYTES];
+    char destination[PEER_PATH_BYTES];
+    char source_paths[5][PEER_PATH_BYTES];
+    char destination_paths[5][PEER_PATH_BYTES];
+    const char *sources[1];
+    unsigned index;
+    unsigned mode_index;
+
+    if (!build_path(self->request_workdir, "transfer-symlink-source", '/',
+            source, sizeof(source))
+        || !build_path(self->request_workdir, "transfer-symlink-destination", '/',
+            destination, sizeof(destination))) {
+        FAIL(self, "cannot build symlink transfer directories");
+        return;
+    }
+    for (index = 0U; index < REX_ARRAY_SIZE(names); ++index) {
+        if (!build_path(source, names[index], '/', source_paths[index],
+                sizeof(source_paths[index]))
+            || !build_path(destination, names[index], '/', destination_paths[index],
+                sizeof(destination_paths[index]))) {
+            FAIL(self, "cannot build symlink transfer paths");
+            return;
+        }
+    }
+    if (peer_mkdir(source) != 0 || peer_mkdir(source_paths[1]) != 0) {
+        FAIL(self, "cannot create symlink transfer source");
+        goto cleanup;
+    }
+    peer_write_text(source_paths[0], "file target");
+    peer_write_text(source_paths[2], "directory target");
+    if (symlink("target.txt", source_paths[3]) != 0
+        || symlink("real", source_paths[4]) != 0) {
+        FAIL(self, "cannot create transfer source symlinks");
+        goto cleanup;
+    }
+    sources[0] = source;
+    for (mode_index = 0U; mode_index < REX_ARRAY_SIZE(modes); ++mode_index) {
+        rex_wire_TransferSymlinkMode mode = modes[mode_index];
+        rex_wire_TransferComplete complete;
+        rex_arena arena;
+
+        rex_arena_init(&arena);
+        if (CHECK_INT(self, "symlink directory transfer", 1,
+                peer_transfer_full(self, sources, 1U, destination,
+                    REX_WIRE_TRANSFER_MODE_EXACT, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+                    mode, NULL, 0U, REX_TRUE, &complete, &arena, NULL, 0U))) {
+            char text[64];
+
+            CHECK_INT(self, "symlink skip warning",
+                mode == REX_WIRE_TRANSFER_SYMLINK_MODE_SKIP,
+                transfer_has_warning(&complete, "transfer_skipped_symlink"));
+            CHECK_INT(self, "symlink transfer bytes",
+                (strlen("file target") + strlen("directory target"))
+                    * (mode == REX_WIRE_TRANSFER_SYMLINK_MODE_FOLLOW ? 2U : 1U),
+                complete.bytes);
+            for (index = 3U; index < REX_ARRAY_SIZE(names); ++index) {
+                rex_fs_meta meta;
+                rex_fs_error error;
+                rex_result result = rex_fs_lstat(destination_paths[index], &meta, &error);
+
+                if (mode == REX_WIRE_TRANSFER_SYMLINK_MODE_SKIP) {
+                    CHECK_INT(self, "skipped link absent", 1, result != REX_OK);
+                    CHECK_INT(self, "skipped link missing", REX_FS_REASON_NOT_FOUND,
+                        error.reason);
+                } else if (CHECK_INT(self, "transferred link exists", REX_OK, result)) {
+                    CHECK_INT(self, "transferred link kind",
+                        mode == REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE
+                            ? REX_FS_KIND_SYMLINK
+                            : (index == 3U ? REX_FS_KIND_FILE : REX_FS_KIND_DIRECTORY),
+                        meta.kind);
+                    if (mode == REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE
+                        && CHECK_INT(self, "preserved link target readable", REX_OK,
+                            rex_fs_readlink(destination_paths[index], text, sizeof(text), NULL)))
+                        CHECK_TEXT(self, "preserved link target",
+                            index == 3U ? "target.txt" : "real", text);
+                }
+            }
+            if (mode == REX_WIRE_TRANSFER_SYMLINK_MODE_FOLLOW) {
+                char nested[PEER_PATH_BYTES];
+
+                if (CHECK_INT(self, "followed file readable", 1,
+                        peer_read_text(destination_paths[3], text, sizeof(text))))
+                    CHECK_TEXT(self, "followed file content", "file target", text);
+                if (build_path(destination_paths[4], "nested.txt", '/', nested, sizeof(nested))
+                    && CHECK_INT(self, "followed directory child readable", 1,
+                        peer_read_text(nested, text, sizeof(text))))
+                    CHECK_TEXT(self, "followed directory child content", "directory target", text);
+            }
+        }
+        rex_arena_reset(&arena);
+        /* Remove links before targets. Never descend into a preserved link. */
+        {
+            rex_fs_meta meta;
+            char nested[PEER_PATH_BYTES];
+
+            if (rex_fs_lstat(destination_paths[4], &meta, NULL) == REX_OK
+                && meta.kind == REX_FS_KIND_DIRECTORY) {
+                if (build_path(destination_paths[4], "nested.txt", '/', nested, sizeof(nested)))
+                    remove(nested);
+                peer_rmdir(destination_paths[4]);
+            } else {
+                remove(destination_paths[4]);
+            }
+        }
+        remove(destination_paths[3]);
+        remove(destination_paths[2]);
+        peer_rmdir(destination_paths[1]);
+        remove(destination_paths[0]);
+        peer_rmdir(destination);
+    }
+
+cleanup:
+    remove(source_paths[4]);
+    remove(source_paths[3]);
+    remove(source_paths[2]);
+    peer_rmdir(source_paths[1]);
+    remove(source_paths[0]);
+    peer_rmdir(source);
+#endif
+}
+
 static void test_transfer_special_files(peer *self)
 {
 #if defined(__WATCOMC__)
@@ -6729,6 +6865,7 @@ static const peer_case peer_cases[] = {
     { "transfer nested large", test_transfer_nested_large },
     { "transfer relative rejected", test_transfer_relative_rejected },
     { "transfer overwrite modes", test_transfer_overwrite_modes },
+    { "transfer symlink modes", test_transfer_symlink_modes },
     { "transfer special files", test_transfer_special_files },
     { "transfer multi root and parents", test_transfer_multi_root_and_parents },
     { "transfer direct abort", test_transfer_direct_abort },

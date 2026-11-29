@@ -2775,6 +2775,7 @@ rex_result rex_transfer_export_open(
     transfer->stream_id = stream_id;
     transfer->side = RT_SIDE_EXPORT;
     transfer->phase = RT_PHASE_WAIT_ACCEPT;
+    transfer->work.export.symlink_mode = open->symlink_mode;
     transfer->limits = *limits;
     rex_arena_init(&transfer->arena);
     rex_buf_init(&transfer->pending_body);
