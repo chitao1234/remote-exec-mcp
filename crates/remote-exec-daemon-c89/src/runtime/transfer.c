@@ -42,12 +42,22 @@ typedef enum {
 } rt_after_send;
 
 typedef struct {
+    char *source_path_utf8;
+    rex_fs_kind kind;
+} rt_export_root;
+
+typedef struct {
+    int started;
+} rt_import_root;
+
+typedef struct {
     char *local_path;
     char *name_utf8;
     char *name_local;
-    char *source_path_utf8;
-    rex_fs_kind kind;
-    int started;
+    union {
+        rt_export_root export;
+        rt_import_root import;
+    } side;
 } rt_root;
 
 typedef struct {
@@ -1804,7 +1814,7 @@ static rex_result rt_import_root_start(
             "transfer root index is invalid"
         );
     root = &transfer->roots[index];
-    if (root->started)
+    if (root->side.import.started)
         return rt_destination_failure(
             transfer,
             "invalid_input",
@@ -1838,7 +1848,7 @@ static rex_result rt_import_root_start(
     }
     transfer->work.import.current_root = index;
     transfer->work.import.current_root_set = 1;
-    root->started = 1;
+    root->side.import.started = 1;
     if (transfer->work.import.overwrite == REX_WIRE_TRANSFER_OVERWRITE_REPLACE) {
         rex_result removed = rt_remove_tree(transfer, root->local_path);
 
@@ -2264,7 +2274,7 @@ static rex_result rt_import_finish(rex_transfer *transfer)
             "transfer ended during an open entry"
         );
     for (index = 0U; index < transfer->root_count; ++index) {
-        if (!transfer->roots[index].started)
+        if (!transfer->roots[index].side.import.started)
             return rt_destination_failure(
                 transfer,
                 "invalid_input",
@@ -2667,7 +2677,8 @@ void rex_transfer_free(rex_transfer *transfer)
         free(transfer->roots[index].local_path);
         free(transfer->roots[index].name_utf8);
         free(transfer->roots[index].name_local);
-        free(transfer->roots[index].source_path_utf8);
+        if (transfer->side == RT_SIDE_EXPORT)
+            free(transfer->roots[index].side.export.source_path_utf8);
     }
     if (transfer->side == RT_SIDE_EXPORT) {
         for (index = 0U; index < transfer->work.export.exclude_count; ++index)
@@ -3132,8 +3143,8 @@ rex_result rex_transfer_export_open(
         transfer->roots[index].local_path = (char *)malloc(strlen(transfer->tmp_path) + 1U);
         transfer->roots[index].name_utf8 = name_utf8;
         transfer->roots[index].name_local = source_local;
-        transfer->roots[index].source_path_utf8 = source_utf8;
-        transfer->roots[index].kind = kind;
+        transfer->roots[index].side.export.source_path_utf8 = source_utf8;
+        transfer->roots[index].side.export.kind = kind;
         if (transfer->roots[index].local_path == NULL) {
             free(parent);
             rex_transfer_free(transfer);
@@ -3172,14 +3183,16 @@ rex_result rex_transfer_export_open(
         for (index = 0U; index < transfer->root_count; ++index) {
             items[index].name = rt_str(transfer->roots[index].name_utf8);
             items[index].kind = (rex_u32)(
-                transfer->roots[index].kind == REX_FS_KIND_DIRECTORY
+                transfer->roots[index].side.export.kind == REX_FS_KIND_DIRECTORY
                     ? REX_WIRE_ROOT_KIND_DIRECTORY
-                    : transfer->roots[index].kind == REX_FS_KIND_SYMLINK
+                    : transfer->roots[index].side.export.kind == REX_FS_KIND_SYMLINK
                         ? REX_WIRE_ROOT_KIND_SYMLINK
                         : REX_WIRE_ROOT_KIND_FILE
             );
             items[index].has_source_path = REX_TRUE;
-            items[index].source_path = rt_str(transfer->roots[index].source_path_utf8);
+            items[index].source_path = rt_str(
+                transfer->roots[index].side.export.source_path_utf8
+            );
         }
         memset(&roots, 0, sizeof(roots));
         roots.source_endpoint_id = rt_str(transfer->work.export.source_endpoint_id);
