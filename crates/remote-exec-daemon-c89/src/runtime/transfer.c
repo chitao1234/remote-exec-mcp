@@ -20,34 +20,33 @@
 #define RT_PLAN_BYTES (64U * 1024U)
 #define RT_WINDOW_MARGIN 64U
 
-enum {
-    RT_PHASE_FREE = 0,
-    RT_PHASE_WAIT_ACCEPT,
+typedef enum {
+    RT_PHASE_WAIT_ACCEPT = 0,
     RT_PHASE_STREAM,
     RT_PHASE_FAILED,
     RT_PHASE_DONE
-};
+} rt_phase;
 
-enum {
+typedef enum {
     RT_SIDE_EXPORT = 0,
     RT_SIDE_IMPORT
-};
+} rt_side;
 
-enum {
+typedef enum {
     RT_AFTER_NONE = 0,
     RT_AFTER_DIR_END,
     RT_AFTER_DIR_PUSH,
     RT_AFTER_FILE_OPEN,
     RT_AFTER_FILE_END,
     RT_AFTER_SYMLINK_END
-};
+} rt_after_send;
 
 typedef struct {
     char *local_path;
     char *name_utf8;
     char *name_local;
     char *source_path_utf8;
-    int kind;
+    rex_fs_kind kind;
     int started;
 } rt_root;
 
@@ -72,10 +71,10 @@ typedef struct {
 struct rex_transfer {
     rex_transfer_io io;
     rex_u32 stream_id;
-    int side;
-    int phase;
-    int symlink_mode;
-    int after_send;
+    rt_side side;
+    rt_phase phase;
+    rex_wire_TransferSymlinkMode symlink_mode;
+    rt_after_send after_send;
     int finish_pending;
     rex_transfer_limits limits;
     rex_arena arena;
@@ -91,8 +90,6 @@ struct rex_transfer {
     char *rel_buf;
     rex_size path_cap;
     char *tmp_path;
-    char *current_rel;
-
     unsigned next_root;
     int root_node_pending;
     unsigned pending_root;
@@ -102,21 +99,18 @@ struct rex_transfer {
     char *chunk;
     rex_u64 file_size;
     rex_u64 file_sent;
-    rex_u32 file_mode;
-    int file_has_mode;
-
     char *destination_local;
     int destination_existed;
     int destination_changed;
-    int overwrite;
-    int dest_mode;
+    rex_wire_TransferOverwrite overwrite;
+    rex_wire_TransferMode dest_mode;
     int create_parent;
     unsigned current_root;
     int current_root_set;
     rex_fs_file *import_file;
     rex_u64 current_size;
     rex_u64 current_written;
-    int current_kind;
+    rex_wire_EntryKind current_kind;
     int current_has_mode;
     rex_u32 current_mode;
     rt_dir_mode *dir_modes;
@@ -921,7 +915,7 @@ static rex_result rt_export_send_entry(
     rex_transfer *transfer,
     unsigned root_index,
     const char *rel,
-    int kind,
+    rex_wire_EntryKind kind,
     rex_u64 size,
     int has_mode,
     rex_u32 mode,
@@ -933,7 +927,7 @@ static rex_result rt_export_send_entry(
     memset(&entry, 0, sizeof(entry));
     entry.root_index = root_index;
     entry.rel_path = rt_str(rel);
-    entry.kind = (rex_u32)kind;
+    entry.kind = kind;
     entry.size = size;
     entry.has_mode = has_mode ? REX_TRUE : REX_FALSE;
     entry.mode = mode;
@@ -1058,8 +1052,6 @@ static rex_result rt_export_node(
             return result;
         transfer->file_size = meta.size;
         transfer->file_sent = 0U;
-        transfer->file_mode = meta.mode;
-        transfer->file_has_mode = meta.mode != 0U;
         transfer->after_send = RT_AFTER_FILE_OPEN;
         return REX_OK;
     }
@@ -1079,7 +1071,7 @@ static rex_result rt_export_symlink(
     const char *path,
     const char *rel,
     const rex_fs_meta *meta,
-    int symlink_mode
+    rex_wire_TransferSymlinkMode symlink_mode
 )
 {
     rex_fs_meta followed;
@@ -1147,7 +1139,7 @@ static rex_result rt_export_symlink(
 
 static rex_result rt_export_after_send(rex_transfer *transfer)
 {
-    int after = transfer->after_send;
+    rt_after_send after = transfer->after_send;
 
     transfer->after_send = RT_AFTER_NONE;
     if (after == RT_AFTER_DIR_END) {
@@ -1404,18 +1396,13 @@ static rex_result rt_export_step(
             ))
             return REX_OK;
         if (meta.kind == REX_FS_KIND_SYMLINK) {
-            int symlink_mode = 0;
-
-            /* The symlink mode is stored in current_rel temporarily?  It is
-               kept in the transfer's limit-independent field. */
-            symlink_mode = transfer->symlink_mode;
             return rt_export_symlink(
                 transfer,
                 frame->root_index,
                 transfer->path_buf,
                 transfer->rel_buf,
                 &meta,
-                symlink_mode
+                transfer->symlink_mode
             );
         }
         return rt_export_node(
@@ -1479,7 +1466,6 @@ static rex_result rt_export_step(
         if (result != REX_OK)
             return result;
         *progress = 1;
-        transfer->current_root = index;
         transfer->root_node_pending = 1;
         return REX_OK;
     }
@@ -2057,7 +2043,7 @@ static rex_result rt_import_begin_entry(
             "cannot inspect transfer destination entry"
         );
     }
-    transfer->current_kind = (int)entry->kind;
+    transfer->current_kind = entry->kind;
     transfer->current_size = entry->size;
     transfer->current_written = 0U;
     transfer->current_has_mode = entry->has_mode ? 1 : 0;
@@ -2667,7 +2653,6 @@ void rex_transfer_free(rex_transfer *transfer)
     free(transfer->path_buf);
     free(transfer->rel_buf);
     free(transfer->tmp_path);
-    free(transfer->current_rel);
     free(transfer->chunk);
     rex_buf_free(&transfer->pending_body);
     rex_arena_reset(&transfer->arena);
@@ -2683,8 +2668,8 @@ void rex_transfer_free(rex_transfer *transfer)
 static rex_result rt_root_metadata(
     rex_transfer *transfer,
     const char *local_path,
-    int symlink_mode,
-    int *kind,
+    rex_wire_TransferSymlinkMode symlink_mode,
+    rex_fs_kind *kind,
     rex_u64 *size,
     rex_u32 *mode
 )
@@ -2705,7 +2690,7 @@ static rex_result rt_root_metadata(
                 "cannot follow transfer source symlink"
             );
     }
-    *kind = (int)meta.kind;
+    *kind = meta.kind;
     *size = meta.size;
     *mode = meta.mode;
     return REX_OK;
@@ -2740,7 +2725,6 @@ rex_result rex_transfer_export_open(
     transfer->side = RT_SIDE_EXPORT;
     transfer->phase = RT_PHASE_WAIT_ACCEPT;
     transfer->limits = *limits;
-    transfer->overwrite = REX_WIRE_TRANSFER_OVERWRITE_MERGE;
     rex_arena_init(&transfer->arena);
     rex_buf_init(&transfer->pending_body);
     transfer->path_cap = (rex_size)limits->max_path_bytes + 1U;
@@ -2875,7 +2859,7 @@ rex_result rex_transfer_export_open(
         const char *leaf;
         rex_fs_meta meta;
         rex_fs_error fs_error;
-        int kind = REX_FS_KIND_OTHER;
+        rex_fs_kind kind = REX_FS_KIND_OTHER;
         rex_u64 size;
         rex_u32 mode;
 
@@ -3242,7 +3226,7 @@ rex_result rex_transfer_import_open(
     transfer->side = RT_SIDE_IMPORT;
     transfer->phase = RT_PHASE_STREAM;
     transfer->limits = *limits;
-    transfer->overwrite = (int)open->overwrite;
+    transfer->overwrite = open->overwrite;
     transfer->create_parent = open->create_parent ? 1 : 0;
     rex_arena_init(&transfer->arena);
     rex_buf_init(&transfer->pending_body);
@@ -3797,7 +3781,7 @@ rex_result rex_transfer_import_open(
             strcpy(resolved_utf8, destination_utf8);
         }
         memset(&accept, 0, sizeof(accept));
-        accept.destination_mode = (rex_u32)transfer->dest_mode;
+        accept.destination_mode = transfer->dest_mode;
         accept.resolved_destination = rt_str(resolved_utf8);
         accept.root_plan.items = plan;
         accept.root_plan.count = transfer->root_count;

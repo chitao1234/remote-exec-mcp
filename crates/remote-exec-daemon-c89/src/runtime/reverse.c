@@ -18,20 +18,19 @@
 #include "rex/generated/messages.h"
 #include "rex/generated/wire_types.h"
 
-enum {
+typedef enum {
     REVERSE_WAIT_HELLO = 0,
     REVERSE_WAIT_ACTIVATE,
     REVERSE_DONE
-};
+} reverse_link_phase;
 
-enum {
-    REVERSE_STREAM_FREE = 0,
-    REVERSE_STREAM_UNKNOWN,
+typedef enum {
+    REVERSE_STREAM_UNKNOWN = 1,
     REVERSE_STREAM_EXEC,
     REVERSE_STREAM_REQUEST,
     REVERSE_STREAM_INPUT,
     REVERSE_STREAM_TRANSFER
-};
+} reverse_stream_role;
 
 #define REVERSE_MAX_STREAMS 32
 #define REVERSE_MAX_TRANSFERS 4U
@@ -105,7 +104,7 @@ typedef struct {
 
 typedef struct {
     rex_u32 id;
-    int role;
+    reverse_stream_role role;
     rex_buf input;
     rex_u64 content_bytes;
     rex_u64 received;
@@ -165,7 +164,7 @@ struct link_state {
     rex_net *net;
     rex_yamux *mux;
     rex_u32 control_id;
-    int state;
+    reverse_link_phase state;
     rex_buf control_input;
     rex_arena arena;
     char connection[17];
@@ -342,7 +341,6 @@ static void clear_stream(exec_stream *stream)
     rex_buf_free(&stream->input);
     rex_buf_init(&stream->input);
     stream->id = 0U;
-    stream->role = REVERSE_STREAM_FREE;
     stream->content_bytes = 0U;
     stream->received = 0U;
     stream->interrupt_len = 0U;
