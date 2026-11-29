@@ -73,6 +73,11 @@ typedef enum {
     EXEC_OUTPUT_FAILED
 } exec_output_end;
 
+typedef enum {
+    EXEC_DISPOSE_TERMINATE = 0,
+    EXEC_DISPOSE_RETIRED
+} exec_disposition;
+
 typedef struct {
     int present;
     int delivered;
@@ -438,10 +443,10 @@ static void release_output(exec_session *session)
     session->output.queued_bytes = 0U;
 }
 
-static void remove_session_ex(
+static void remove_session(
     reverse_context *state,
     exec_session *session,
-    rex_bool terminate_process
+    exec_disposition disposition
 )
 {
     exec_session **link = &state->broker->sessions;
@@ -467,25 +472,12 @@ static void remove_session_ex(
     log_session_event(state, REX_LOG_DEBUG, "session removed", session);
     release_output(session);
     if (session->proc != NULL) {
-        if (terminate_process)
+        if (disposition == EXEC_DISPOSE_TERMINATE)
             rex_proc_release(session->proc);
         else
             rex_proc_release_retired(session->proc);
     }
     free(session);
-}
-
-static void remove_session_terminating(reverse_context *state, exec_session *session)
-{
-    remove_session_ex(state, session, REX_TRUE);
-}
-
-static void remove_session_preserving_process(
-    reverse_context *state,
-    exec_session *session
-)
-{
-    remove_session_ex(state, session, REX_FALSE);
 }
 
 static void abandon_session(reverse_context *state, exec_session *session)
@@ -615,7 +607,7 @@ static rex_bool evict_abandoned(reverse_context *state)
 
     for (session = state->broker->sessions; session != NULL; session = session->next) {
         if (session->phase == EXEC_PHASE_ORPHANED) {
-            remove_session_terminating(state, session);
+            remove_session(state, session, EXEC_DISPOSE_TERMINATE);
             return REX_TRUE;
         }
     }
@@ -1686,7 +1678,7 @@ static rex_result handle_exec_open(
     if (result != REX_OK) {
         int invalid = (result == REX_ERR_INVALID);
         int timed_out = (result == REX_ERR_TIMEOUT);
-        remove_session_terminating(state, session);
+        remove_session(state, session, EXEC_DISPOSE_TERMINATE);
         return finish_stream_error(
             state,
             stream,
@@ -1710,7 +1702,7 @@ static rex_result handle_exec_open(
     if (result == REX_ERR_AGAIN)
         return REX_OK;
     if (result != REX_OK) {
-        remove_session_terminating(state, session);
+        remove_session(state, session, EXEC_DISPOSE_TERMINATE);
         fail_stream(state, stream);
         return result;
     }
@@ -1751,7 +1743,7 @@ static rex_result finish_session_retire(
     for (index = 0U; index < count; ++index)
         ids[index] = session->retire.streams[index];
     log_session_event(state, REX_LOG_DEBUG, reason, session);
-    remove_session_preserving_process(state, session);
+    remove_session(state, session, EXEC_DISPOSE_RETIRED);
     for (index = 0U; index < count; ++index) {
         exec_stream *stream = find_stream(state, ids[index]);
         if (stream == NULL)
@@ -1856,7 +1848,7 @@ static rex_result handle_exec_release(
             );
         }
         log_session_event(state, REX_LOG_DEBUG, "session release", session);
-        remove_session_preserving_process(state, session);
+        remove_session(state, session, EXEC_DISPOSE_RETIRED);
         rex_arena_reset(&state->link->arena);
         return send_exec_control_reply(
             state,
@@ -2769,7 +2761,7 @@ static void expire_retention(reverse_context *state, rex_u64 now)
             begin_bounded_abandon(state, session, now);
         } else {
             log_session_event(state, REX_LOG_INFO, "session retention retired", session);
-            remove_session_preserving_process(state, session);
+            remove_session(state, session, EXEC_DISPOSE_RETIRED);
         }
         session = next;
     }
