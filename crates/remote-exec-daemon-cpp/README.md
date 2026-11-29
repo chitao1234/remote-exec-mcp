@@ -355,7 +355,13 @@ bundles need `sh` for the patch CLI test.
   uses a bounded final output drain.
 - Image support is PNG, JPEG, and WebP passthrough without resizing. Transfer
   compression is unavailable in the C++ daemon.
-- Logs go to stderr. Set `REMOTE_EXEC_LOG=debug` when investigating a failure.
+- Logs go to stderr. `REMOTE_EXEC_LOG` takes precedence over `RUST_LOG` when its
+  value is valid. An explicitly empty value disables logging. Set either
+  variable to `trace`, `debug`, `info`, `warn`, `error`, `off`, or a
+  comma-separated filter such as
+  `warn,remote_exec_daemon=debug`. C++ also accepts its
+  `remote_exec_daemon_cpp`/`daemon_cpp` target names and the legacy
+  `remote_exec_daemon_xp`/`daemon_xp` names.
 
 For session recovery, partial changes, forwarding behavior, and security
 boundaries, see the [main usage notes](../../README.md#behavior-to-know).

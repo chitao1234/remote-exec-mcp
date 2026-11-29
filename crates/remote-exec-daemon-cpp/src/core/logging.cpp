@@ -22,6 +22,7 @@
 // configs that used the XP-targeted binary name.
 static const char* const kFilterKeyFull = "remote_exec_daemon_cpp";
 static const char* const kFilterKeyShort = "daemon_cpp";
+static const char* const kFilterKeyRustDaemon = "remote_exec_daemon";
 static const char* const kFilterKeyXpFull = "remote_exec_daemon_xp";
 static const char* const kFilterKeyXpShort = "daemon_xp";
 
@@ -70,36 +71,83 @@ static std::vector<std::string> split_filters(const std::string& raw) {
     return parts;
 }
 
-static LogLevel parse_filter_value(const char* raw) {
+static bool valid_target_token(const std::string& target) {
+    if (target.empty())
+        return false;
+    bool has_segment_character = false;
+    for (std::size_t index = 0; index < target.size(); ++index) {
+        const unsigned char ch = static_cast<unsigned char>(target[index]);
+        if (std::isalnum(ch) || ch == '_') {
+            has_segment_character = true;
+            continue;
+        }
+        if (ch != ':' || !has_segment_character || index + 1U >= target.size()
+            || target[index + 1U] != ':') {
+            return false;
+        }
+        has_segment_character = false;
+        ++index;
+    }
+    return has_segment_character;
+}
+
+static bool cpp_daemon_target(const std::string& target) {
+    return target == kFilterKeyFull || target == kFilterKeyShort || target == kFilterKeyRustDaemon
+           || target == kFilterKeyXpFull || target == kFilterKeyXpShort;
+}
+
+static bool parse_filter_value(const char* raw, LogLevel* result) {
+    if (raw == nullptr)
+        return false;
+    if (raw[0] == '\0') {
+        *result = LOG_OFF;
+        return true;
+    }
+
     LogLevel default_level = LOG_INFO;
+    bool has_default_level = false;
     bool has_component_level = false;
     LogLevel component_level = LOG_INFO;
     const std::vector<std::string> parts = split_filters(raw);
 
     for (std::size_t index = 0; index < parts.size(); ++index) {
+        if (parts[index].empty())
+            continue;
         const std::string token = trim_ascii(parts[index]);
+        if (token.empty())
+            return false;
         const std::size_t equals = token.find('=');
         if (equals == std::string::npos) {
             LogLevel parsed = LOG_INFO;
             if (parse_level_token(token, &parsed)) {
                 default_level = parsed;
+                has_default_level = true;
+            } else {
+                const std::string target = lowercase_ascii(token);
+                if (!valid_target_token(target))
+                    return false;
+                if (cpp_daemon_target(target)) {
+                    component_level = LOG_TRACE;
+                    has_component_level = true;
+                }
             }
             continue;
         }
 
         const std::string key = lowercase_ascii(trim_ascii(token.substr(0, equals)));
-        const std::string value = token.substr(equals + 1);
-        if (key == kFilterKeyFull || key == kFilterKeyShort || key == kFilterKeyXpFull
-            || key == kFilterKeyXpShort) {
-            LogLevel parsed = LOG_INFO;
-            if (parse_level_token(value, &parsed)) {
-                component_level = parsed;
-                has_component_level = true;
-            }
+        const std::string value = trim_ascii(token.substr(equals + 1));
+        LogLevel parsed = LOG_INFO;
+        if (token.find('=', equals + 1) != std::string::npos || !valid_target_token(key)
+            || !parse_level_token(value, &parsed))
+            return false;
+        if (cpp_daemon_target(key)) {
+            component_level = parsed;
+            has_component_level = true;
         }
     }
 
-    return has_component_level ? component_level : default_level;
+    *result = has_component_level ? component_level : has_default_level ? default_level : LOG_OFF;
+    return true;
 }
 
 static LogLevel configured_level() {
@@ -108,12 +156,12 @@ static LogLevel configured_level() {
 
     if (!initialized) {
         const char* raw = std::getenv("REMOTE_EXEC_LOG");
-        if (raw == nullptr || raw[0] == '\0') {
-            raw = std::getenv("RUST_LOG");
-        }
-        if (raw != nullptr && raw[0] != '\0') {
-            level = parse_filter_value(raw);
-        }
+        LogLevel parsed = LOG_INFO;
+        bool parsed_filter = parse_filter_value(raw, &parsed);
+        if (!parsed_filter)
+            parsed_filter = parse_filter_value(std::getenv("RUST_LOG"), &parsed);
+        if (parsed_filter)
+            level = parsed;
         initialized = true;
     }
 
