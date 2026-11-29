@@ -390,81 +390,101 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
     });
 }
 
-void test_streamed_image_timeout_is_an_error_and_known_success_survives_backpressure() {
-    for (const bool completed : {false, true}) {
-        TransferHarness fixture;
+void test_image_stream_idle_counts_only_its_own_transport_progress() {
+    const std::size_t window = remote_exec::mux::YAMUX_INITIAL_WINDOW;
+    const unsigned long idle_ms = 500U;
+    for (const bool stalled : {false, true}) {
+        streamed_response_tests::ConnectionHarness fixture;
         auto image = image_limit_tests::png(1U, 1U);
-        if (!completed)
-            image.resize(4U * 64U * 1024U, 0x55U);
+        image.resize(3U * window, 0x55U);
         image_limit_tests::write(fixture.root / "image.png", image);
-        std::atomic<bool> observed(false);
-        std::atomic<bool> elapsed(false);
-        bool release = false;
-        std::size_t queued = 0U;
-        std::vector<std::uint8_t> result;
-        EventLoop::Timer checkpoint;
-        on_loop(fixture.loop, [&]() {
-            fixture.config.request_timeout_ms = 100U;
-            fixture.queued_bytes = [&](std::uint32_t) { return queued; };
-            fixture.send_override = [&](std::uint32_t, OwnedBytes& bytes, bool finish) {
-                if (completed) {
-                    TEST_ASSERT(finish);
-                    const auto decoded =
-                        streamed_response_tests::decode_completed_image(bytes.flatten());
-                    TEST_ASSERT_EQ((decoded.bytes), (image));
-                    if (!release) {
-                        if (!checkpoint)
-                            checkpoint = fixture.loop.add_timer(
-                                platform::monotonic_ms() + 200U,
-                                [&](EventLoop::TimerKey key) {
-                                    if (checkpoint.consume(key))
-                                        elapsed.store(true);
-                                }
-                            );
-                        return MuxSendResult::Backpressured;
-                    }
-                } else if (finish) {
-                    MessageKind kind;
-                    std::vector<std::uint8_t> body;
-                    std::size_t consumed;
-                    TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
-                    TEST_ASSERT_EQ((kind), (MessageKind::Error));
-                    TEST_ASSERT_EQ(
-                        (decode_tlv<remote_exec::wire::Error>(body).code),
-                        ("request_timeout")
-                    );
-                    observed.store(true);
-                }
-                const auto frame = bytes.flatten();
-                result.insert(result.end(), frame.begin(), frame.end());
-                queued += bytes.size();
-                bytes.clear();
-                if (completed)
-                    observed.store(true);
-                return MuxSendResult::Accepted;
-            };
-            fixture.session->on_stream_opened(3U);
-        });
-        fixture.feed(3U, MessageKind::ImageReadRequest, [&]() {
-            remote_exec::wire::ImageReadRequest request;
-            request.path = "image.png";
-            return request;
-        }());
-        if (completed) {
-            TEST_ASSERT_ATOMIC_TRUE((elapsed), (3000U));
-            on_loop(fixture.loop, [&]() {
-                TEST_ASSERT(!observed.load());
-                release = true;
-                fixture.session->on_stream_writable(3U);
-            });
+        on_loop(fixture.loop, [&]() { fixture.config.request_timeout_ms = idle_ms; });
+        const auto stream = fixture.begin_image();
+        std::vector<std::uint8_t> received;
+        fixture.hold_initial_window(stream, &received);
+        for (unsigned i = 0U; i < 4U; ++i) {
+            platform::sleep_ms(idle_ms / 3U);
+            native_ping(fixture.client, fixture.peer.get(), 714U + i);
+            if (!stalled) {
+                // Replenish exactly enough credit for another half-window.
+                const auto next = received.size() + window / 2U;
+                TEST_ASSERT(fixture.client.consume_stream(stream, window / 2U));
+                pump(fixture.client, fixture.peer.get());
+                while (received.size() < next)
+                    fixture.receive(stream, &received, false);
+            }
         }
-        TEST_ASSERT_ATOMIC_TRUE((observed), (3000U));
-        fixture.drain_work();
-        on_loop(fixture.loop, [&]() {
-            TEST_ASSERT_EQ((fixture.resets.load()), (0U));
-            checkpoint.cancel();
-        });
+        if (stalled) {
+            Event reset;
+            TEST_ASSERT(wait_event(
+                fixture.client,
+                fixture.peer.get(),
+                EventType::StreamReset,
+                stream,
+                3000U,
+                &reset
+            ));
+            native_ping(fixture.client, fixture.peer.get(), 720U);
+        } else {
+            // The image payload filled the final half-window. Release credit
+            // to receive the remainder and the authoritative terminal frame.
+            TEST_ASSERT(fixture.client.consume_stream(stream, window / 2U));
+            pump(fixture.client, fixture.peer.get());
+            Event event;
+            TEST_ASSERT(wait_event(
+                fixture.client,
+                fixture.peer.get(),
+                EventType::StreamClosed,
+                stream,
+                3000U,
+                &event
+            ));
+            for (auto it = pending_events.begin(); it != pending_events.end();) {
+                if (it->stream_id == stream && it->type == EventType::StreamData) {
+                    it->data.for_each([&](ByteView part) {
+                        received.insert(received.end(), part.data, part.data + part.size);
+                    });
+                    it = pending_events.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            TEST_ASSERT_EQ(streamed_response_tests::decode_completed_image(received).bytes, image);
+        }
     }
+}
+
+void test_file_write_idle_tracks_received_body_bytes() {
+    streamed_response_tests::ConnectionHarness fixture;
+    const unsigned long idle_ms = 500U;
+    on_loop(fixture.loop, [&]() { fixture.config.request_timeout_ms = idle_ms; });
+    std::uint32_t stream;
+    TEST_ASSERT(fixture.client.open_stream(&stream));
+
+    remote_exec::wire::FileWriteStart request;
+    request.path = "stream.txt";
+    request.content_bytes = 4U;
+    request.max_bytes = 128U;
+    send_tlv(fixture.client, fixture.peer.get(), stream, MessageKind::FileWriteStart, request);
+
+    // Deliver one RawData envelope in pieces. The stream stays active while
+    // finishing the envelope takes longer than its initial request deadline.
+    const auto frame =
+        mux_session_detail::EncodedMessage::raw_data(std::vector<std::uint8_t>{'a', 'b', 'c', 'd'})
+            .take_envelope(0U)
+            .flatten();
+    for (const auto byte : frame) {
+        platform::sleep_ms(idle_ms / 4U);
+        TEST_ASSERT(fixture.client.write_stream(stream, &byte, 1U));
+        pump(fixture.client, fixture.peer.get());
+    }
+    TEST_ASSERT(fixture.client.finish_stream(stream));
+    pump(fixture.client, fixture.peer.get());
+    MessageKind kind;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(fixture.client, fixture.peer.get(), stream, &kind, &body));
+    TEST_ASSERT_EQ(kind, MessageKind::FileWriteResponse);
+    TEST_ASSERT_EQ(test_fs::read_file_bytes(fixture.root / "stream.txt"), "abcd");
 }
 
 class CleanupObservedResponse : public MuxRpc::Result::Producer {
@@ -516,6 +536,7 @@ void run_streamed_response_tests() {
     TEST_RUN(test_backpressured_image_cancel_and_disconnect_release_the_file());
     TEST_RUN(test_image_response_uses_small_independent_fragments_and_waits_for_drain());
     TEST_RUN(test_image_response_truncation_returns_error_without_publishing_success());
-    TEST_RUN(test_streamed_image_timeout_is_an_error_and_known_success_survives_backpressure());
+    TEST_RUN(test_image_stream_idle_counts_only_its_own_transport_progress());
+    TEST_RUN(test_file_write_idle_tracks_received_body_bytes());
     TEST_RUN(test_response_source_cleanup_remains_worker_owned_when_pool_is_full());
 }

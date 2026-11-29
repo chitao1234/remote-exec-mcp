@@ -28,6 +28,67 @@ struct TransportState {
     uninitialized_reads: usize,
 }
 
+#[tokio::test(start_paused = true)]
+async fn read_idle_timer_follows_progress_inside_an_envelope() {
+    use std::time::Duration;
+    use tokio::time::{Instant, advance};
+
+    let io = ControlledIo::default();
+    let mut stream = Framed::new(io.clone());
+    let interval = Duration::from_secs(1);
+    stream.set_read_idle_timeout(Instant::now() + interval, interval);
+    let envelope = encode_frame(MessageKind::RawData, b"abc").unwrap();
+    {
+        let read = read_frame(&mut stream);
+        tokio::pin!(read);
+        assert!(futures_util::poll!(&mut read).is_pending());
+        for byte in &envelope[..envelope.len() - 1] {
+            advance(Duration::from_millis(750)).await;
+            io.feed(&[*byte]);
+            assert!(futures_util::poll!(&mut read).is_pending());
+        }
+        advance(Duration::from_millis(750)).await;
+        io.feed(&envelope[envelope.len() - 1..]);
+        assert_eq!(read.await.unwrap(), (MessageKind::RawData, b"abc".to_vec()));
+    }
+
+    let read = read_frame(&mut stream);
+    tokio::pin!(read);
+    io.feed(&envelope[..envelope.len() - 1]);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    advance(interval).await;
+    assert!(matches!(
+        read.await,
+        Err(FrameError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn write_idle_timer_tracks_short_writes_and_expires_during_a_stalled_flush() {
+    use std::time::Duration;
+    use tokio::time::advance;
+
+    let io = ControlledIo::default();
+    let mut writer = FramedWrite::new(io.clone());
+    let interval = Duration::from_secs(1);
+    writer.set_write_idle_timeout(interval);
+    let envelope = encode_frame(MessageKind::RawData, b"abc").unwrap();
+    let write = write_frame(&mut writer, MessageKind::RawData, b"abc");
+    tokio::pin!(write);
+    assert!(futures_util::poll!(&mut write).is_pending());
+    for _ in &envelope {
+        advance(Duration::from_millis(750)).await;
+        io.permit_write(1, false);
+        assert!(futures_util::poll!(&mut write).is_pending());
+    }
+    assert_eq!(&io.output(), &envelope);
+    advance(interval).await;
+    assert!(matches!(
+        write.await,
+        Err(FrameError::Io(error)) if error.kind() == io::ErrorKind::TimedOut
+    ));
+}
+
 #[test]
 fn owned_admission_preserves_rejected_data_and_split_keeps_the_payload_allocation() {
     use bytes::Bytes;

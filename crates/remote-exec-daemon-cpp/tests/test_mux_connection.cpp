@@ -5495,7 +5495,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--streamed-response-probe") {
         TEST_RUN(test_twenty_mib_image_streams_through_a_smaller_connection_budget());
         TEST_RUN(test_backpressured_image_cancel_and_disconnect_release_the_file());
-        TEST_RUN(test_streamed_image_timeout_is_an_error_and_known_success_survives_backpressure());
+        TEST_RUN(test_image_stream_idle_counts_only_its_own_transport_progress());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--handshake-control-probe") {

@@ -17,5 +17,6 @@ tracing = { workspace = true }
 yamux = { workspace = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 remote-exec-test-support = { path = "../remote-exec-test-support" }

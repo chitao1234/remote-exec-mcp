@@ -95,6 +95,7 @@ public:
     void on_stream_reset(std::uint32_t stream_id);
     void on_connection_closed();
     void on_stream_writable(std::uint32_t stream_id);
+    void on_response_written(std::uint32_t stream_id, bool fin);
     bool closed() const;
     bool hello_complete() const;
 
@@ -142,6 +143,9 @@ private:
         remote_exec::contract::MessageKind kind,
         OwnedBytes body
     );
+    void arm_rpc_timer(std::uint32_t stream_id, std::uint64_t deadline);
+    void begin_stream_idle(std::uint32_t stream_id, bool response);
+    void refresh_stream_idle(std::uint32_t stream_id, bool response);
     void on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
     void on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
     bool consume_rpc_timer(std::uint32_t stream_id, EventLoop::TimerKey fired);
@@ -249,6 +253,11 @@ private:
     };
     std::map<std::uint32_t, Reply> replies_;
     std::map<std::uint32_t, EventLoop::Timer> rpc_timers_;
+    struct StreamIdle {
+        std::uint64_t deadline;
+        bool response;
+    };
+    std::map<std::uint32_t, StreamIdle> stream_idle_;
     std::map<std::uint32_t, std::shared_ptr<ExecAttachState>> exec_attaches_;
     std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>> transcript_sinks_;
     std::map<std::uint32_t, std::shared_ptr<TransferExportState>> transfer_exports_;

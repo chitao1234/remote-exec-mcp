@@ -7,6 +7,7 @@ use remote_exec_proto::{
     wire_contract::{FileReadComplete, FileWriteStart},
 };
 use tokio::io::AsyncWrite;
+use tokio::time::{Duration, Instant};
 
 use crate::{
     FrameError, FrameRead, FrameWrite, MuxStream, RpcError, read_frame_piece, write_message,
@@ -90,6 +91,22 @@ pub async fn file_write(
         stream,
         &write_start(request),
         request.content.as_bytes(),
+    )
+    .await
+}
+
+pub async fn file_write_with_timeout(
+    stream: MuxStream,
+    request: &FileWriteRequest,
+    setup_deadline: Instant,
+    interval: Duration,
+) -> Result<FileWriteResponse, RpcError> {
+    crate::finite_input::exchange_streaming::<message::FileWriteStart, message::FileWriteResponse>(
+        stream,
+        &write_start(request),
+        request.content.as_bytes(),
+        setup_deadline,
+        interval,
     )
     .await
 }

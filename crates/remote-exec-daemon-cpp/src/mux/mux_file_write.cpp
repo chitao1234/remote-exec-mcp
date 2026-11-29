@@ -95,14 +95,7 @@ void MuxSession::dispatch_file_write(std::uint32_t stream_id, const OwnedBytes& 
     );
     const auto timeout =
         options_.config ? options_.config->request_timeout_ms : DEFAULT_REQUEST_TIMEOUT_MS;
-    const std::weak_ptr<MuxSession> weak = shared_from_this();
-    rpc_timers_[stream_id] = options_.loop->add_timer(
-        platform::monotonic_deadline_after_ms(timeout),
-        [weak, stream_id](EventLoop::TimerKey fired) {
-            if (const auto self = weak.lock())
-                self->on_rpc_timeout(stream_id, fired);
-        }
-    );
+    arm_rpc_timer(stream_id, platform::monotonic_deadline_after_ms(timeout));
     state->work = std::make_shared<FileWriteWork>(FileWriteWork::Operation::Open);
     run_file_write(stream_id);
 }
@@ -112,10 +105,13 @@ void MuxSession::append_file_write(std::uint32_t stream_id, OwnedBytes bytes) {
     if (found == streams_.end() || !found->second.file_write)
         return;
     const auto state = found->second.file_write;
+    const bool progressed = !bytes.empty();
     if (!state->input.owner()->append(std::move(bytes))) {
         fail_file_write(stream_id, write_error("bad_request", "file write input is too large"));
         return;
     }
+    if (progressed)
+        refresh_stream_idle(stream_id, false);
     process_incremental_file_write(stream_id);
 }
 
@@ -151,9 +147,11 @@ void MuxSession::process_incremental_file_write(std::uint32_t stream_id) {
         fail_file_write(stream_id, error);
         return;
     }
-    if (step == Step::End)
+    if (step == Step::End) {
+        // The accepted FIN owns the commit result independently of upload idle.
+        cancel_rpc_timer(stream_id);
         state->work = std::make_shared<FileWriteWork>(FileWriteWork::Operation::Finish);
-    else {
+    } else {
         state->work = std::make_shared<FileWriteWork>(FileWriteWork::Operation::Write);
         state->work->bytes = std::move(piece.body);
         state->work->credit = piece.wire_bytes;
@@ -235,11 +233,13 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
                     self->fail_file_write(stream_id, *work->error);
                     return;
                 }
+                if (work->operation == FileWriteWork::Operation::Open)
+                    self->begin_stream_idle(stream_id, false);
                 if (work->credit)
                     state->input.owner()->complete(work->credit);
                 state->work.reset();
                 if (work->response) {
-                    self->cancel_rpc_timer(stream_id);
+                    self->begin_stream_idle(stream_id, true);
                     self->send_stream(stream_id, std::move(*work->response), true);
                     self->streams_.erase(stream_id);
                 } else

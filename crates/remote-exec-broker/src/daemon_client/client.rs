@@ -269,7 +269,11 @@ impl DaemonClient {
         req: &ImageReadRequest,
     ) -> Result<crate::image_data::ImageData, DaemonClientError> {
         self.rpc_link()?
-            .image_read_with_timeout(req, self.request_timeout)
+            .image_read_with_timeout(
+                req,
+                tokio::time::Instant::now() + self.request_timeout,
+                self.request_timeout,
+            )
             .await
     }
 
@@ -278,7 +282,11 @@ impl DaemonClient {
         req: &FileReadRequest,
     ) -> Result<FileReadResponse, DaemonClientError> {
         self.rpc_link()?
-            .file_read_with_timeout(req, self.request_timeout)
+            .file_read_with_timeout(
+                req,
+                tokio::time::Instant::now() + self.request_timeout,
+                self.request_timeout,
+            )
             .await
     }
 
@@ -287,7 +295,11 @@ impl DaemonClient {
         req: &FileWriteRequest,
     ) -> Result<FileWriteResponse, DaemonClientError> {
         self.rpc_link()?
-            .file_write_with_timeout(req, self.request_timeout)
+            .file_write_with_timeout(
+                req,
+                tokio::time::Instant::now() + self.request_timeout,
+                self.request_timeout,
+            )
             .await
     }
 

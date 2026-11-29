@@ -22,6 +22,7 @@
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
 #include "mux/mux_forward.h"
+#include "platform/deadline.h"
 #include "platform/platform.h"
 #include "rpc/error_context.h"
 #include "rpc/mux_rpc.h"
@@ -498,6 +499,7 @@ void MuxSession::on_connection_closed() {
         }
     }
     rpc_timers_.clear();
+    stream_idle_.clear();
     while (!exec_attaches_.empty()) {
         drop_exec_attach(exec_attaches_.begin()->first);
     }
@@ -1014,19 +1016,12 @@ void MuxSession::dispatch_typed_rpc(
         return;
     }
 
-    const std::uint64_t timeout_ms =
-        static_cast<std::uint64_t>(options_.config->request_timeout_ms);
     streams_[stream_id].request_started_at_ms = platform::monotonic_ms();
-    std::weak_ptr<MuxSession> weak = shared_from_this();
-    rpc_timers_[stream_id] = options_.loop->add_timer(
-        platform::monotonic_ms() + timeout_ms,
-        [weak, stream_id](EventLoop::TimerKey fired) {
-            std::shared_ptr<MuxSession> self = weak.lock();
-            if (self) {
-                self->on_rpc_timeout(stream_id, fired);
-            }
-        }
+    arm_rpc_timer(
+        stream_id,
+        platform::monotonic_deadline_after_ms(options_.config->request_timeout_ms)
     );
+    std::weak_ptr<MuxSession> weak = shared_from_this();
 
     const auto interest = std::make_shared<ExecRequestInterest>();
     const auto lease = options_.connection_lease;
@@ -1134,9 +1129,73 @@ void MuxSession::on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey
     }
 }
 
+void MuxSession::arm_rpc_timer(std::uint32_t stream_id, std::uint64_t deadline) {
+    const std::weak_ptr<MuxSession> weak = shared_from_this();
+    rpc_timers_[stream_id] =
+        options_.loop->add_timer(deadline, [weak, stream_id](EventLoop::TimerKey fired) {
+            if (const auto self = weak.lock())
+                self->on_rpc_timeout(stream_id, fired);
+        });
+}
+
+void MuxSession::begin_stream_idle(std::uint32_t stream_id, bool response) {
+    const auto timeout =
+        options_.config ? options_.config->request_timeout_ms : DEFAULT_REQUEST_TIMEOUT_MS;
+    const auto deadline = platform::monotonic_deadline_after_ms(timeout);
+    stream_idle_[stream_id] = {deadline, response};
+    arm_rpc_timer(stream_id, deadline);
+}
+
+void MuxSession::refresh_stream_idle(std::uint32_t stream_id, bool response) {
+    const auto found = stream_idle_.find(stream_id);
+    if (found == stream_idle_.end() || found->second.response != response)
+        return;
+    const auto timeout =
+        options_.config ? options_.config->request_timeout_ms : DEFAULT_REQUEST_TIMEOUT_MS;
+    // Let the current arm wake and consult the new deadline. This keeps timer
+    // registration off the per-byte path and never counts unrelated streams.
+    found->second.deadline = platform::monotonic_deadline_after_ms(timeout);
+}
+
+void MuxSession::on_response_written(std::uint32_t stream_id, bool fin) {
+    const auto found = stream_idle_.find(stream_id);
+    if (found == stream_idle_.end() || !found->second.response)
+        return;
+    if (fin)
+        cancel_rpc_timer(stream_id);
+    else
+        refresh_stream_idle(stream_id, true);
+}
+
 void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired) {
     if (!consume_rpc_timer(stream_id, fired))
         return;
+    bool idle_write = false;
+    const auto idle = stream_idle_.find(stream_id);
+    if (idle != stream_idle_.end()) {
+        if (platform::monotonic_ms() < idle->second.deadline) {
+            arm_rpc_timer(stream_id, idle->second.deadline);
+            return;
+        }
+        const bool response = idle->second.response;
+        stream_idle_.erase(idle);
+        if (response) {
+            REMOTE_EXEC_CPP_LOG(
+                LOG_DEBUG,
+                "mux",
+                LogMessageBuilder("streamed response made no progress")
+                    .field("stream_id", stream_id)
+                    .str()
+            );
+            // A partial envelope or a committed terminal may be in flight.
+            // Reset the stream instead of attempting a second terminal reply.
+            cancel_replies(stream_id);
+            if (options_.reset)
+                options_.reset(stream_id);
+            return;
+        }
+        idle_write = true;
+    }
     const auto found_reply = replies_.find(stream_id);
     if (found_reply != replies_.end()) {
         if (log_enabled(LOG_DEBUG)) {
@@ -1209,7 +1268,8 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
         remote_exec::wire::Error error;
         error.kind = "timeout";
         error.code = "request_timeout";
-        error.message = "file write exceeded the daemon timeout";
+        error.message = idle_write ? "file write stream made no progress"
+                                   : "file write preparation exceeded the daemon timeout";
         error.retryable = true;
         fail_file_write(stream_id, error);
         return;
@@ -1238,6 +1298,7 @@ bool MuxSession::consume_rpc_timer(std::uint32_t stream_id, EventLoop::TimerKey 
 }
 
 void MuxSession::cancel_rpc_timer(std::uint32_t stream_id) {
+    stream_idle_.erase(stream_id);
     std::map<std::uint32_t, EventLoop::Timer>::iterator it = rpc_timers_.find(stream_id);
     if (it == rpc_timers_.end()) {
         return;
@@ -2118,7 +2179,9 @@ bool MuxSession::flush_replies(std::uint32_t stream_id) {
     if (result == PendingDrain::Backpressured)
         return false;
     if (result == PendingDrain::Closed || result == PendingDrain::TerminalAccepted) {
-        cancel_rpc_timer(stream_id);
+        // Transport owns an accepted terminal until the stream FIN is written.
+        if (result == PendingDrain::Closed || !stream_idle_.count(stream_id))
+            cancel_rpc_timer(stream_id);
         cancel_replies(stream_id);
         if (result == PendingDrain::TerminalAccepted && stream_id == handshake_stream_id_
             && handshake_ == Handshake::Active && options_.activated) {
@@ -2220,10 +2283,8 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
                         .str()
                 );
             }
-            // The operation result is known. Sending its terminal may wait for
-            // flow control, but that cannot turn success into a later timeout.
-            if (work->chunk.finish)
-                self->cancel_rpc_timer(stream_id);
+            if (!self->stream_idle_.count(stream_id))
+                self->begin_stream_idle(stream_id, true);
             reply.pending.emplace_back(std::move(work->chunk.bytes), work->chunk.finish);
             self->flush_replies(stream_id);
         });

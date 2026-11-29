@@ -472,7 +472,10 @@ bool MuxConnection::write_once() {
             chunk.body.consume(result.bytes);
         chunk.attempt = 0U;
         chunk.wait = 0;
-        if (chunk.header_offset == chunk.header.size() && chunk.body.empty()) {
+        const bool finished = chunk.header_offset == chunk.header.size() && chunk.body.empty();
+        if (session_ && chunk.data_stream)
+            session_->on_response_written(chunk.data_stream, finished && chunk.data_fin);
+        if (finished) {
             network_bytes_ -= chunk.size;
             output_.pop_front();
         }

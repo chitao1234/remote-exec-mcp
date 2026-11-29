@@ -1152,87 +1152,74 @@ impl DaemonLink {
         .await
     }
 
+    async fn open_read_request<M: TlvMessage>(
+        &self,
+        request: &M::Payload,
+        deadline: tokio::time::Instant,
+        idle_timeout: Duration,
+    ) -> Result<(TrackedMuxStream, remote_exec_mux::StreamAbortGuard), DaemonClientError> {
+        tokio::time::timeout_at(deadline, async {
+            let mut stream = self.open_stream().await?;
+            let abort = stream.take_abort_guard();
+            write_message::<M>(&mut stream, request)
+                .await
+                .map_err(|error| DaemonClientError::Transport(error.into()))?;
+            stream.inner.set_read_idle_timeout(deadline, idle_timeout);
+            Ok((stream, abort))
+        })
+        .await
+        .map_err(|error| DaemonClientError::RequestTimeout(error.into()))?
+    }
+
     pub(crate) async fn image_read_with_timeout(
         &self,
         request: &remote_exec_proto::rpc::ImageReadRequest,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
+        idle_timeout: Duration,
     ) -> Result<crate::image_data::ImageData, DaemonClientError> {
-        let _busy = RpcInFlight::new(&self.in_flight);
-        let (mut stream, mut abort, result) = tokio::time::timeout(timeout, async {
-            let mut stream = self.open_stream().await?;
-            let abort = stream.take_abort_guard();
-            write_message::<msg::ImageReadRequest>(&mut stream, request)
-                .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?;
-            let result = remote_exec_mux::image::read_image_response(
-                &mut stream,
-                remote_exec_host::image::MAX_IMAGE_BYTES,
-            )
-            .await;
-            Ok::<_, DaemonClientError>((
-                stream,
-                abort,
-                result
-                    .map(crate::image_data::ImageData::from)
-                    .map_err(map_rpc_error),
-            ))
-        })
+        let (mut stream, mut abort) = self
+            .open_read_request::<msg::ImageReadRequest>(request, deadline, idle_timeout)
+            .await?;
+        let result = remote_exec_mux::image::read_image_response(
+            &mut stream,
+            remote_exec_host::image::MAX_IMAGE_BYTES,
+        )
         .await
-        .map_err(|_| {
-            DaemonClientError::RequestTimeout(anyhow::anyhow!("image read RPC timed out"))
-        })??;
+        .map(crate::image_data::ImageData::from)
+        .map_err(map_streaming_error);
         finish_terminal_result(&mut abort, &mut stream, result, "image read RPC").await
     }
 
     pub(crate) async fn file_read_with_timeout(
         &self,
         request: &remote_exec_proto::rpc::FileReadRequest,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
+        idle_timeout: Duration,
     ) -> Result<remote_exec_proto::rpc::FileReadResponse, DaemonClientError> {
-        let _busy = RpcInFlight::new(&self.in_flight);
-        let (mut stream, mut abort, result) = tokio::time::timeout(timeout, async {
-            let mut stream = self
-                .handle
-                .open_stream()
-                .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?
-                .with_protocol_minor(self.protocol_minor);
-            let abort = stream.abort_guard();
-            write_message::<msg::FileReadRequest>(&mut stream, request)
-                .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?;
-            let result =
-                remote_exec_mux::file::read_file_response(&mut stream, request.max_bytes).await;
-            Ok::<_, DaemonClientError>((stream, abort, result.map_err(map_rpc_error)))
-        })
-        .await
-        .map_err(|_| {
-            DaemonClientError::RequestTimeout(anyhow::anyhow!("file read RPC timed out"))
-        })??;
+        let (mut stream, mut abort) = self
+            .open_read_request::<msg::FileReadRequest>(request, deadline, idle_timeout)
+            .await?;
+        let result = remote_exec_mux::file::read_file_response(&mut stream, request.max_bytes)
+            .await
+            .map_err(map_streaming_error);
         finish_terminal_result(&mut abort, &mut stream, result, "file read RPC").await
     }
 
     pub(crate) async fn file_write_with_timeout(
         &self,
         request: &remote_exec_proto::rpc::FileWriteRequest,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
+        idle_timeout: Duration,
     ) -> Result<remote_exec_proto::rpc::FileWriteResponse, DaemonClientError> {
         let _busy = RpcInFlight::new(&self.in_flight);
-        tokio::time::timeout(timeout, async {
-            let stream = self
-                .handle
-                .open_stream()
-                .await
-                .map_err(|error| DaemonClientError::Transport(error.into()))?
-                .with_protocol_minor(self.protocol_minor);
-            remote_exec_mux::file::file_write(stream, request)
-                .await
-                .map_err(map_rpc_error)
-        })
-        .await
-        .map_err(|_| {
-            DaemonClientError::RequestTimeout(anyhow::anyhow!("file write RPC timed out"))
-        })?
+        let stream = tokio::time::timeout_at(deadline, self.handle.open_stream())
+            .await
+            .map_err(|error| DaemonClientError::RequestTimeout(error.into()))?
+            .map_err(|error| DaemonClientError::Transport(error.into()))?
+            .with_protocol_minor(self.protocol_minor);
+        remote_exec_mux::file::file_write_with_timeout(stream, request, deadline, idle_timeout)
+            .await
+            .map_err(map_streaming_error)
     }
 
     async fn rpc_decode_with_timeout<R: Rpc, T>(
@@ -1841,7 +1828,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bounded_rpc_times_out_without_a_daemon_response() {
+    async fn file_read_times_out_before_the_first_response_byte() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (_handle, mut inbound, _state) =
             remote_exec_mux::start_server(Box::new(server_io), yamux::Config::default());
@@ -1888,14 +1875,18 @@ mod tests {
                     limit: 1,
                     max_bytes: 1024,
                 },
-                std::time::Duration::from_millis(50),
+                tokio::time::Instant::now() + Duration::from_millis(50),
+                Duration::from_millis(50),
             )
             .await;
         let error = match result {
             Ok(_) => panic!("stalled daemon must not complete the RPC"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(
+            matches!(error, DaemonClientError::RequestTimeout(_)),
+            "{error}"
+        );
     }
 
     async fn spawn_daemon() -> (
@@ -2658,6 +2649,17 @@ pub(crate) mod health_tests {
         slot.clear(&new);
         assert!(new.is_closed());
         assert!(slot.snapshot().link.is_none());
+    }
+}
+
+fn map_streaming_error(error: RpcError) -> DaemonClientError {
+    match error {
+        RpcError::Transport(remote_exec_mux::MuxError::Frame(FrameError::Io(error)))
+            if error.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            DaemonClientError::RequestTimeout(error.into())
+        }
+        error => map_rpc_error(error),
     }
 }
 
