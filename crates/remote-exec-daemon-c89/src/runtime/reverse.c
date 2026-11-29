@@ -59,13 +59,17 @@ typedef enum {
 typedef struct exec_session exec_session;
 
 typedef enum {
-    EXEC_PHASE_RUNNING = 0,
-    EXEC_PHASE_STOPPING,
-    EXEC_PHASE_EXITED,
-    EXEC_PHASE_TERMINAL,
-    EXEC_PHASE_RETIRING,
-    EXEC_PHASE_ORPHANED
-} exec_phase;
+    EXEC_SOURCE_RUNNING = 0,
+    EXEC_SOURCE_STOPPING,
+    EXEC_SOURCE_EXITED,
+    EXEC_SOURCE_TERMINAL
+} exec_source_phase;
+
+typedef enum {
+    EXEC_RETIRE_NONE = 0,
+    EXEC_RETIRE_ABANDONING,
+    EXEC_RETIRE_ABANDONED
+} exec_retirement_phase;
 
 typedef enum {
     EXEC_OUTPUT_OPEN = 0,
@@ -79,7 +83,6 @@ typedef enum {
 } exec_disposition;
 
 typedef struct {
-    int present;
     int delivered;
     rex_wire_SourceTerminal value;
 } exec_terminal;
@@ -102,6 +105,7 @@ typedef struct {
 } exec_output;
 
 typedef struct {
+    exec_retirement_phase phase;
     rex_u32 streams[REVERSE_MAX_STREAMS];
     unsigned count;
     rex_u64 deadline_ms;
@@ -136,7 +140,7 @@ struct exec_session {
     int replay_sent;
     exec_output output;
     exec_output_end output_end;
-    exec_phase phase;
+    exec_source_phase source_phase;
     exec_terminal terminal;
     exec_retire retire;
     exec_process_exit exit;
@@ -144,14 +148,23 @@ struct exec_session {
 
 static int session_output_closed(const exec_session *session)
 {
-    return session->phase == EXEC_PHASE_TERMINAL
-        || session->phase == EXEC_PHASE_RETIRING
-        || session->phase == EXEC_PHASE_ORPHANED;
+    return session->source_phase == EXEC_SOURCE_TERMINAL
+        || session->retire.phase != EXEC_RETIRE_NONE;
+}
+
+static int session_has_terminal(const exec_session *session)
+{
+    return session->source_phase == EXEC_SOURCE_TERMINAL;
 }
 
 static int session_retiring(const exec_session *session)
 {
-    return session->phase == EXEC_PHASE_RETIRING;
+    return session->retire.phase == EXEC_RETIRE_ABANDONING;
+}
+
+static int session_orphaned(const exec_session *session)
+{
+    return session->retire.phase == EXEC_RETIRE_ABANDONED;
 }
 
 typedef struct link_state link_state;
@@ -496,7 +509,7 @@ static void abandon_session(reverse_context *state, exec_session *session)
         session->proc = NULL;
     }
     log_session_event(state, REX_LOG_DEBUG, "session abandoned", session);
-    session->phase = EXEC_PHASE_ORPHANED;
+    session->retire.phase = EXEC_RETIRE_ABANDONED;
     session->output.drain_deadline_ms = 0U;
     session->output.paused = 0;
     release_output(session);
@@ -526,8 +539,7 @@ static void update_backpressure(reverse_context *state, exec_session *session)
     rex_size low;
 
     REX_UNUSED(state);
-    if (session->proc == NULL || session->phase == EXEC_PHASE_ORPHANED
-        || session->phase == EXEC_PHASE_RETIRING)
+    if (session->proc == NULL || session->retire.phase != EXEC_RETIRE_NONE)
         return;
     high = output_high_water(session);
     low = output_low_water(session);
@@ -612,7 +624,7 @@ static rex_bool evict_abandoned(reverse_context *state)
     exec_session *session;
 
     for (session = state->broker->sessions; session != NULL; session = session->next) {
-        if (session->phase == EXEC_PHASE_ORPHANED) {
+        if (session_orphaned(session)) {
             remove_session(state, session, EXEC_DISPOSE_TERMINATE);
             return REX_TRUE;
         }
@@ -656,6 +668,8 @@ static exec_session *create_session(
     if (session->token == 0U)
         session->token = 1U;
     session->started_ms = now;
+    session->source_phase = EXEC_SOURCE_RUNNING;
+    session->retire.phase = EXEC_RETIRE_NONE;
     snprintf(
         session->id,
         sizeof(session->id),
@@ -1578,7 +1592,7 @@ static rex_result handle_exec_open(
         exec_stream *previous;
 
         session = find_owned_session(state, attach->daemon_session_id);
-        if (session == NULL || session->phase == EXEC_PHASE_ORPHANED) {
+        if (session == NULL || session_orphaned(session)) {
             rex_arena_reset(&state->link->arena);
             return finish_stream_error(
                 state,
@@ -1832,7 +1846,7 @@ static rex_result handle_exec_release(
                 err
             );
         }
-        if (!session->terminal.present
+        if (!session_has_terminal(session)
             || session->terminal.value.outcome.kind
                 != REX_WIRE_SOURCE_OUTCOME_KIND_EXITED
             || session->terminal.value.final_offset != release.mode.value.as_committed) {
@@ -1884,10 +1898,10 @@ static rex_result handle_exec_release(
         );
     }
     session->retire.streams[session->retire.count++] = stream->id;
-    finish_now = (session->phase == EXEC_PHASE_TERMINAL
-        || session->phase == EXEC_PHASE_EXITED
-        || session->phase == EXEC_PHASE_ORPHANED);
-    session->phase = EXEC_PHASE_RETIRING;
+    finish_now = (session->source_phase == EXEC_SOURCE_TERMINAL
+        || session->source_phase == EXEC_SOURCE_EXITED
+        || session_orphaned(session));
+    session->retire.phase = EXEC_RETIRE_ABANDONING;
     session->retire.deadline_ms = 0U;
     session->output.drain_deadline_ms = 0U;
     release_output(session);
@@ -1947,7 +1961,7 @@ static rex_result handle_exec_stop(
         );
     }
     stream->role = REVERSE_STREAM_REQUEST;
-    if (session_retiring(session) || session->phase == EXEC_PHASE_ORPHANED) {
+    if (session_retiring(session) || session_orphaned(session)) {
         rex_arena_reset(&state->link->arena);
         return finish_stream_error(
             state,
@@ -1959,9 +1973,9 @@ static rex_result handle_exec_stop(
         );
     }
     log_session_event(state, REX_LOG_DEBUG, "session stop", session);
-    if (session->phase == EXEC_PHASE_RUNNING)
-        session->phase = EXEC_PHASE_STOPPING;
-    if (session->proc != NULL && session->phase == EXEC_PHASE_STOPPING)
+    if (session->source_phase == EXEC_SOURCE_RUNNING)
+        session->source_phase = EXEC_SOURCE_STOPPING;
+    if (session->proc != NULL && session->source_phase == EXEC_SOURCE_STOPPING)
         rex_proc_kill(session->proc);
     rex_arena_reset(&state->link->arena);
     return send_exec_control_reply(
@@ -1999,7 +2013,7 @@ static rex_result handle_exec_write_start(
     }
     session = find_owned_session(state, start.daemon_session_id);
     if (session == NULL || session->proc == NULL || session_retiring(session)
-        || session->phase == EXEC_PHASE_ORPHANED) {
+        || session_orphaned(session)) {
         rex_arena_reset(&state->link->arena);
         return finish_stream_error(
             state,
@@ -2011,7 +2025,7 @@ static rex_result handle_exec_write_start(
         );
     }
     if (start.content_bytes != 0U || start.has_pty_size) {
-        if (session->phase == EXEC_PHASE_STOPPING) {
+        if (session->source_phase == EXEC_SOURCE_STOPPING) {
             rex_arena_reset(&state->link->arena);
             return finish_stream_error(
                 state,
@@ -2022,8 +2036,8 @@ static rex_result handle_exec_write_start(
                 err
             );
         }
-        if (session->phase == EXEC_PHASE_EXITED
-            || session->phase == EXEC_PHASE_TERMINAL) {
+        if (session->source_phase == EXEC_SOURCE_EXITED
+            || session->source_phase == EXEC_SOURCE_TERMINAL) {
             rex_arena_reset(&state->link->arena);
             return finish_stream_error(
                 state,
@@ -2265,7 +2279,7 @@ static rex_result finish_input_stream(
     exec_session *session = stream->session;
 
     if (session == NULL || session->proc == NULL || session_retiring(session)
-        || session->phase == EXEC_PHASE_ORPHANED) {
+        || session_orphaned(session)) {
         return finish_stream_error(
             state,
             stream,
@@ -2275,7 +2289,7 @@ static rex_result finish_input_stream(
             err
         );
     }
-    if (session->phase == EXEC_PHASE_STOPPING && stream->content_bytes != 0U) {
+    if (session->source_phase == EXEC_SOURCE_STOPPING && stream->content_bytes != 0U) {
         return finish_stream_error(
             state,
             stream,
@@ -2342,7 +2356,8 @@ static void publish_terminal(reverse_context *state, exec_session *session)
 {
     rex_wire_SourceTerminal *terminal = &session->terminal.value;
 
-    if (session->terminal.present || session->phase != EXEC_PHASE_EXITED
+    if (session->retire.phase != EXEC_RETIRE_NONE
+        || session->source_phase != EXEC_SOURCE_EXITED
         || session->output_end == EXEC_OUTPUT_OPEN)
         return;
     memset(terminal, 0, sizeof(*terminal));
@@ -2369,10 +2384,9 @@ static void publish_terminal(reverse_context *state, exec_session *session)
             terminal->outcome.value.as_exited.value.as_code = session->exit.code;
         }
     }
-    session->terminal.present = 1;
     session->terminal.delivered = 0;
     session->output.drain_deadline_ms = 0U;
-    session->phase = EXEC_PHASE_TERMINAL;
+    session->source_phase = EXEC_SOURCE_TERMINAL;
 }
 
 static rex_result send_read_failure(
@@ -2389,7 +2403,7 @@ static rex_result send_read_failure(
     failure.error.kind = str_of("internal");
     failure.error.code = str_of("file_read_failed");
     failure.error.message = str_of("exec replay read failed");
-    if (session->terminal.present) {
+    if (session_has_terminal(session)) {
         failure.has_known_terminal = REX_TRUE;
         failure.known_terminal = session->terminal.value;
     }
@@ -2413,7 +2427,7 @@ static rex_result send_terminal(reverse_context *state, exec_session *session, r
     rex_result result;
 
     publish_terminal(state, session);
-    if (!session->terminal.present || session->terminal.delivered)
+    if (!session_has_terminal(session) || session->terminal.delivered)
         return REX_OK;
     if (state->link->mux == NULL || session->stream_id == 0U)
         return REX_OK;
@@ -2446,8 +2460,7 @@ static rex_result send_session_output(
     rex_size budget = REVERSE_OUTPUT_QUANTUM;
 
     *made_progress = REX_FALSE;
-    if (session->phase == EXEC_PHASE_RETIRING
-        || session->phase == EXEC_PHASE_ORPHANED)
+    if (session->retire.phase != EXEC_RETIRE_NONE)
         return REX_OK;
     publish_terminal(state, session);
     if (state->link->mux == NULL || session->stream_id == 0U)
@@ -2654,9 +2667,10 @@ static rex_result handle_port_event(
         session->exit.signal = event->signal;
         if (session_retiring(session))
             return finish_session_retire(state, session, "session abandoned", err);
-        if (session->phase == EXEC_PHASE_RUNNING
-            || session->phase == EXEC_PHASE_STOPPING) {
-            session->phase = EXEC_PHASE_EXITED;
+        if (session->retire.phase == EXEC_RETIRE_NONE
+            && (session->source_phase == EXEC_SOURCE_RUNNING
+                || session->source_phase == EXEC_SOURCE_STOPPING)) {
+            session->source_phase = EXEC_SOURCE_EXITED;
             if (session->output_end == EXEC_OUTPUT_OPEN)
                 session->output.drain_deadline_ms =
                     rex_port_now_ms(state->daemon->core->port) + REVERSE_OUTPUT_DRAIN_MS;
@@ -2724,7 +2738,7 @@ static void begin_bounded_abandon(
     rex_u64 now
 )
 {
-    session->phase = EXEC_PHASE_RETIRING;
+    session->retire.phase = EXEC_RETIRE_ABANDONING;
     session->retire.count = 0U;
     session->detached_since_ms = 0U;
     session->retire.deadline_ms = now
@@ -2755,8 +2769,9 @@ static void expire_retention(reverse_context *state, rex_u64 now)
             session = next;
             continue;
         }
-        if (session->phase == EXEC_PHASE_RUNNING
-            || session->phase == EXEC_PHASE_STOPPING) {
+        if (session->retire.phase == EXEC_RETIRE_NONE
+            && (session->source_phase == EXEC_SOURCE_RUNNING
+                || session->source_phase == EXEC_SOURCE_STOPPING)) {
             begin_bounded_abandon(state, session, now);
         } else {
             log_session_event(state, REX_LOG_INFO, "session retention retired", session);
@@ -2774,7 +2789,8 @@ static rex_result expire_output_drains(
     exec_session *session;
 
     for (session = state->broker->sessions; session != NULL; session = session->next) {
-        if (session->phase != EXEC_PHASE_EXITED
+        if (session->retire.phase != EXEC_RETIRE_NONE
+            || session->source_phase != EXEC_SOURCE_EXITED
             || session->output_end != EXEC_OUTPUT_OPEN
             || session->output.drain_deadline_ms == 0U
             || now < session->output.drain_deadline_ms)

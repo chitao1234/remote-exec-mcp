@@ -2,6 +2,7 @@
 # Commands run from the directory containing the runner (build/).
 self-test  ./remote-exec-daemon-c89 --self-test ../config/daemon-c89.example.ini
 core       ./test-core
+runtime    ./test-runtime
 posix-port ./test-posix-port
 wire       ./test-wire
 yamux      ./test-yamux
