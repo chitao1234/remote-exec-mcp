@@ -82,10 +82,16 @@ typedef enum {
     EXEC_DISPOSE_RETIRED
 } exec_disposition;
 
+/* Delivery belongs to the current attachment; retained source facts survive
+   detach. The cursor also controls capture backpressure while disconnected. */
 typedef struct {
-    int delivered;
-    rex_wire_SourceTerminal value;
-} exec_terminal;
+    rex_u32 stream_id;
+    int opened;
+    int takeover;
+    int replay_sent;
+    int terminal_sent;
+    rex_u64 sent_offset;
+} exec_attachment;
 
 typedef struct {
     int code;
@@ -98,8 +104,6 @@ typedef struct {
     rex_size start;
     rex_size used;
     rex_u64 earliest_offset;
-    rex_u64 sent_offset;
-    rex_u64 queued_bytes;
     rex_u64 drain_deadline_ms;
     int paused;
 } exec_output;
@@ -127,7 +131,7 @@ typedef struct {
 
 struct exec_session {
     struct exec_session *next;
-    rex_u32 stream_id;
+    exec_attachment attachment;
     rex_u64 token;
     rex_proc *proc;
     rex_u64 offset;
@@ -135,13 +139,10 @@ struct exec_session {
     rex_u64 detached_since_ms;
     char owner_broker_id[64];
     char id[32];
-    int opened;
-    int takeover;
-    int replay_sent;
     exec_output output;
     exec_output_end output_end;
     exec_source_phase source_phase;
-    exec_terminal terminal;
+    rex_wire_SourceTerminal terminal;
     exec_retire retire;
     exec_process_exit exit;
 };
@@ -165,6 +166,17 @@ static int session_retiring(const exec_session *session)
 static int session_orphaned(const exec_session *session)
 {
     return session->retire.phase == EXEC_RETIRE_ABANDONED;
+}
+
+static void reset_session_attachment(exec_session *session, rex_u32 stream_id)
+{
+    session->attachment.stream_id = stream_id;
+    session->attachment.opened = 0;
+    session->attachment.takeover = 0;
+    session->attachment.replay_sent = 0;
+    session->attachment.terminal_sent = 0;
+    /* Keep the cursor on detach: capture still applies backpressure against
+       the last delivered offset until Resume chooses a new cursor. */
 }
 
 typedef struct link_state link_state;
@@ -235,7 +247,7 @@ static void log_session_event(
         return;
     rex_log_begin(&line, level, "exec", event);
     rex_log_str(&line, "session", session->id);
-    rex_log_uint(&line, "stream", session->stream_id);
+    rex_log_uint(&line, "stream", session->attachment.stream_id);
     rex_log_flush(state->daemon->core->port, &line);
 }
 
@@ -458,8 +470,7 @@ static void release_output(exec_session *session)
     session->output.start = 0U;
     session->output.used = 0U;
     session->output.earliest_offset = 0U;
-    session->output.sent_offset = 0U;
-    session->output.queued_bytes = 0U;
+    session->attachment.sent_offset = 0U;
 }
 
 static void remove_session(
@@ -537,16 +548,18 @@ static void update_backpressure(reverse_context *state, exec_session *session)
 {
     rex_size high;
     rex_size low;
+    rex_u64 queued;
 
     REX_UNUSED(state);
     if (session->proc == NULL || session->retire.phase != EXEC_RETIRE_NONE)
         return;
     high = output_high_water(session);
     low = output_low_water(session);
-    if (!session->output.paused && session->output.queued_bytes >= (rex_u64)high) {
+    queued = session->offset - session->attachment.sent_offset;
+    if (!session->output.paused && queued >= (rex_u64)high) {
         session->output.paused = 1;
         rex_proc_set_output_paused(session->proc, REX_TRUE);
-    } else if (session->output.paused && session->output.queued_bytes <= (rex_u64)low) {
+    } else if (session->output.paused && queued <= (rex_u64)low) {
         session->output.paused = 0;
         rex_proc_set_output_paused(session->proc, REX_FALSE);
     }
@@ -584,7 +597,6 @@ static void replay_append(exec_session *session, const rex_u8 *data, rex_size le
         memcpy(output->data, data + first, len - first);
     output->used += len;
     session->offset += (rex_u64)original;
-    output->queued_bytes = session->offset - output->sent_offset;
 }
 
 static rex_size replay_read(
@@ -663,7 +675,7 @@ static exec_session *create_session(
     }
     counter = ++state->daemon->session_counter;
     now = rex_port_now_ms(core->port);
-    session->stream_id = stream_id;
+    session->attachment.stream_id = stream_id;
     session->token = now * 1000U + (counter % 1000U);
     if (session->token == 0U)
         session->token = 1U;
@@ -1561,7 +1573,7 @@ static rex_result send_exec_opened(reverse_context *state, exec_session *session
     rex_buf_init(&body);
     result = rex_wire_ExecControlResponse_write(&body, &response, 0U, err);
     if (result == REX_OK)
-        result = send_message(state, session->stream_id, REX_MSG_EXEC_OPENED, &body, err);
+        result = send_message(state, session->attachment.stream_id, REX_MSG_EXEC_OPENED, &body, err);
     rex_buf_free(&body);
     return result;
 }
@@ -1654,8 +1666,9 @@ static rex_result handle_exec_open(
                 err
             );
         }
-        previous = (session->stream_id != 0U && session->stream_id != stream->id)
-            ? find_stream(state, session->stream_id)
+        previous = (session->attachment.stream_id != 0U
+            && session->attachment.stream_id != stream->id)
+            ? find_stream(state, session->attachment.stream_id)
             : NULL;
         if (previous != NULL) {
             rex_yamux_reset_stream(state->link->mux, previous->id, NULL);
@@ -1665,14 +1678,10 @@ static rex_result handle_exec_open(
         if (from_offset > session->offset)
             from_offset = session->offset;
         rex_arena_reset(&state->link->arena);
-        session->stream_id = stream->id;
-        session->opened = 0;
-        session->takeover = 1;
-        session->replay_sent = 0;
-        session->terminal.delivered = 0;
+        reset_session_attachment(session, stream->id);
+        session->attachment.takeover = 1;
         session->detached_since_ms = 0U;
-        session->output.sent_offset = from_offset;
-        session->output.queued_bytes = session->offset - from_offset;
+        session->attachment.sent_offset = from_offset;
         stream->role = REVERSE_STREAM_EXEC;
         stream->session = session;
         stream->deadline_ms = rex_port_now_ms(core->port) + core->config.request_timeout_ms;
@@ -1759,7 +1768,7 @@ static rex_result handle_exec_open(
         fail_stream(state, stream);
         return result;
     }
-    session->opened = 1;
+    session->attachment.opened = 1;
     return REX_OK;
 }
 
@@ -1887,9 +1896,9 @@ static rex_result handle_exec_release(
             );
         }
         if (!session_has_terminal(session)
-            || session->terminal.value.outcome.kind
+            || session->terminal.outcome.kind
                 != REX_WIRE_SOURCE_OUTCOME_KIND_EXITED
-            || session->terminal.value.final_offset != release.mode.value.as_committed) {
+            || session->terminal.final_offset != release.mode.value.as_committed) {
             rex_arena_reset(&state->link->arena);
             return finish_stream_error(
                 state,
@@ -2285,7 +2294,7 @@ static rex_result process_stream_input(
                 if (kind == REX_MSG_EXEC_TAKEOVER) {
                     stream->deadline_ms = 0U;
                     if (stream->session != NULL)
-                        stream->session->takeover = 1;
+                        stream->session->attachment.takeover = 1;
                 } else if (kind != REX_MSG_EXEC_PROGRESS) {
                     return finish_stream_error(
                         state,
@@ -2391,7 +2400,7 @@ static rex_result process_stream_closed(
 
 static void publish_terminal(reverse_context *state, exec_session *session)
 {
-    rex_wire_SourceTerminal *terminal = &session->terminal.value;
+    rex_wire_SourceTerminal *terminal = &session->terminal;
 
     if (session->retire.phase != EXEC_RETIRE_NONE
         || session->source_phase != EXEC_SOURCE_EXITED
@@ -2421,7 +2430,7 @@ static void publish_terminal(reverse_context *state, exec_session *session)
             terminal->outcome.value.as_exited.value.as_code = session->exit.code;
         }
     }
-    session->terminal.delivered = 0;
+    session->attachment.terminal_sent = 0;
     session->output.drain_deadline_ms = 0U;
     session->source_phase = EXEC_SOURCE_TERMINAL;
 }
@@ -2442,14 +2451,14 @@ static rex_result send_read_failure(
     failure.error.message = str_of("exec replay read failed");
     if (session_has_terminal(session)) {
         failure.has_known_terminal = REX_TRUE;
-        failure.known_terminal = session->terminal.value;
+        failure.known_terminal = session->terminal;
     }
     rex_buf_init(&body);
     result = rex_wire_ExecReadFailure_write(&body, &failure, 0U, err);
     if (result == REX_OK)
         result = send_message(
             state,
-            session->stream_id,
+            session->attachment.stream_id,
             REX_MSG_EXEC_READ_FAILURE,
             &body,
             err
@@ -2464,22 +2473,22 @@ static rex_result send_terminal(reverse_context *state, exec_session *session, r
     rex_result result;
 
     publish_terminal(state, session);
-    if (!session_has_terminal(session) || session->terminal.delivered)
+    if (!session_has_terminal(session) || session->attachment.terminal_sent)
         return REX_OK;
-    if (state->link->mux == NULL || session->stream_id == 0U)
+    if (state->link->mux == NULL || session->attachment.stream_id == 0U)
         return REX_OK;
-    if (!rex_yamux_has_stream(state->link->mux, session->stream_id))
+    if (!rex_yamux_has_stream(state->link->mux, session->attachment.stream_id))
         return REX_OK;
     rex_buf_init(&body);
-    result = rex_wire_SourceTerminal_write(&body, &session->terminal.value, 0U, err);
+    result = rex_wire_SourceTerminal_write(&body, &session->terminal, 0U, err);
     if (result == REX_OK)
-        result = send_message(state, session->stream_id, REX_MSG_EXEC_TERMINAL, &body, err);
+        result = send_message(state, session->attachment.stream_id, REX_MSG_EXEC_TERMINAL, &body, err);
     rex_buf_free(&body);
     if (result == REX_ERR_AGAIN)
         return REX_OK;
     if (result == REX_OK) {
-        session->terminal.delivered = 1;
-        result = rex_yamux_finish_stream(state->link->mux, session->stream_id, err);
+        session->attachment.terminal_sent = 1;
+        result = rex_yamux_finish_stream(state->link->mux, session->attachment.stream_id, err);
         if (result == REX_ERR_INVALID)
             result = REX_OK;
     }
@@ -2500,20 +2509,20 @@ static rex_result send_session_output(
     if (session->retire.phase != EXEC_RETIRE_NONE)
         return REX_OK;
     publish_terminal(state, session);
-    if (state->link->mux == NULL || session->stream_id == 0U)
+    if (state->link->mux == NULL || session->attachment.stream_id == 0U)
         return REX_OK;
-    if (!session->opened) {
+    if (!session->attachment.opened) {
         result = send_exec_opened(state, session, err);
         if (result == REX_ERR_AGAIN)
             return REX_OK;
         if (result != REX_OK)
             return result;
-        session->opened = 1;
+        session->attachment.opened = 1;
         *made_progress = REX_TRUE;
     }
-    if (!session->takeover)
+    if (!session->attachment.takeover)
         return REX_OK;
-    if (!session->replay_sent) {
+    if (!session->attachment.replay_sent) {
         rex_wire_ReplayInfo replay;
         rex_buf body;
 
@@ -2523,31 +2532,31 @@ static rex_result send_session_output(
         rex_buf_init(&body);
         result = rex_wire_ReplayInfo_write(&body, &replay, 0U, err);
         if (result == REX_OK)
-            result = send_message(state, session->stream_id, REX_MSG_REPLAY_INFO, &body, err);
+            result = send_message(state, session->attachment.stream_id, REX_MSG_REPLAY_INFO, &body, err);
         rex_buf_free(&body);
         if (result == REX_ERR_AGAIN)
             return REX_OK;
         if (result != REX_OK)
             return result;
-        session->replay_sent = 1;
+        session->attachment.replay_sent = 1;
         *made_progress = REX_TRUE;
     }
-    while (session->output.sent_offset < session->offset && budget != 0U) {
+    while (session->attachment.sent_offset < session->offset && budget != 0U) {
         rex_size chunk;
         rex_size copied;
         rex_u32 window;
         rex_wire_ExecOutputChunk text;
         rex_buf body;
 
-        if (!rex_yamux_has_stream(state->link->mux, session->stream_id)) {
+        if (!rex_yamux_has_stream(state->link->mux, session->attachment.stream_id)) {
             abandon_session(state, session);
             break;
         }
-        if (session->output.sent_offset < session->output.earliest_offset) {
+        if (session->attachment.sent_offset < session->output.earliest_offset) {
             rex_wire_GapInfo gap;
 
             memset(&gap, 0, sizeof(gap));
-            gap.from_offset = session->output.sent_offset;
+            gap.from_offset = session->attachment.sent_offset;
             gap.to_offset = session->output.earliest_offset;
             gap.reason = REX_WIRE_GAP_REASON_REPLAY_OVERFLOW;
             rex_buf_init(&body);
@@ -2555,7 +2564,7 @@ static rex_result send_session_output(
             if (result == REX_OK)
                 result = send_message(
                     state,
-                    session->stream_id,
+                    session->attachment.stream_id,
                     REX_MSG_EXEC_GAP,
                     &body,
                     err
@@ -2567,17 +2576,15 @@ static rex_result send_session_output(
             }
             if (result != REX_OK)
                 return result;
-            session->output.sent_offset = session->output.earliest_offset;
-            session->output.queued_bytes =
-                session->offset - session->output.sent_offset;
+            session->attachment.sent_offset = session->output.earliest_offset;
             update_backpressure(state, session);
             *made_progress = REX_TRUE;
             continue;
         }
-        window = rex_yamux_send_window(state->link->mux, session->stream_id);
+        window = rex_yamux_send_window(state->link->mux, session->attachment.stream_id);
         if (window <= REVERSE_OUTPUT_WINDOW_MARGIN)
             break;
-        chunk = (rex_size)(session->offset - session->output.sent_offset);
+        chunk = (rex_size)(session->offset - session->attachment.sent_offset);
         if (chunk > window - REVERSE_OUTPUT_WINDOW_MARGIN)
             chunk = window - REVERSE_OUTPUT_WINDOW_MARGIN;
         if (chunk > budget)
@@ -2588,7 +2595,7 @@ static rex_result send_session_output(
             break;
         copied = replay_read(
             session,
-            session->output.sent_offset,
+            session->attachment.sent_offset,
             state->daemon->send_buffer,
             chunk
         );
@@ -2599,7 +2606,7 @@ static rex_result send_session_output(
             break;
         }
         memset(&text, 0, sizeof(text));
-        text.from_offset = session->output.sent_offset;
+        text.from_offset = session->attachment.sent_offset;
         text.text.data = state->daemon->send_buffer;
         text.text.len = copied;
         rex_buf_init(&body);
@@ -2607,7 +2614,7 @@ static rex_result send_session_output(
         if (result == REX_OK)
             result = send_message(
                 state,
-                session->stream_id,
+                session->attachment.stream_id,
                 REX_MSG_EXEC_OUTPUT_CHUNK,
                 &body,
                 err
@@ -2619,20 +2626,18 @@ static rex_result send_session_output(
         }
         if (result != REX_OK)
             return result;
-        session->output.sent_offset += (rex_u64)copied;
-        session->output.queued_bytes =
-            session->offset - session->output.sent_offset;
+        session->attachment.sent_offset += (rex_u64)copied;
         budget -= copied;
         update_backpressure(state, session);
         *made_progress = REX_TRUE;
     }
-    if (session->output.sent_offset == session->offset) {
-        int delivered = session->terminal.delivered;
+    if (session->attachment.sent_offset == session->offset) {
+        int delivered = session->attachment.terminal_sent;
 
         result = send_terminal(state, session, err);
         if (result != REX_OK)
             return result;
-        if (!delivered && session->terminal.delivered)
+        if (!delivered && session->attachment.terminal_sent)
             *made_progress = REX_TRUE;
     }
     return result;
@@ -2865,7 +2870,7 @@ static rex_result expire_timers(
         if (stream->id == 0U || stream->deadline_ms == 0U || now < stream->deadline_ms)
             continue;
         if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL
-            && !stream->session->takeover) {
+            && !stream->session->attachment.takeover) {
             abandon_session(state, stream->session);
             result = finish_stream_error(
                 state,
@@ -3309,11 +3314,7 @@ static void detach_sessions(reverse_context *state, rex_u64 now)
     exec_session *session;
 
     for (session = state->broker->sessions; session != NULL; session = session->next) {
-        session->stream_id = 0U;
-        session->opened = 0;
-        session->takeover = 0;
-        session->replay_sent = 0;
-        session->terminal.delivered = 0;
+        reset_session_attachment(session, 0U);
         session->retire.count = 0U;
         if (!session_retiring(session) && session->detached_since_ms == 0U)
             session->detached_since_ms = now;

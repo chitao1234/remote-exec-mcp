@@ -133,16 +133,16 @@ static void test_capture_event_order(void)
                 post_event(&fixture, session->token, REX_EVENT_EXIT, 7);
             }
             CHECK(session_has_terminal(session));
-            CHECK(session->terminal.value.final_offset == (exit_first ? 8U : 4U));
-            CHECK(session->terminal.value.outcome.kind == (failed
+            CHECK(session->terminal.final_offset == (exit_first ? 8U : 4U));
+            CHECK(session->terminal.outcome.kind == (failed
                 ? REX_WIRE_SOURCE_OUTCOME_KIND_CAPTURE_FAILED
                 : REX_WIRE_SOURCE_OUTCOME_KIND_EXITED));
             CHECK(session->output.drain_deadline_ms == 0U);
-            terminal = session->terminal.value;
+            terminal = session->terminal;
             post_event(&fixture, session->token, REX_EVENT_ERROR, 0);
             post_event(&fixture, session->token, REX_EVENT_EXIT, 99);
             post_output(&fixture, session->token, "late");
-            CHECK(memcmp(&terminal, &session->terminal.value, sizeof(terminal)) == 0);
+            CHECK(memcmp(&terminal, &session->terminal, sizeof(terminal)) == 0);
             CHECK(session->offset == terminal.final_offset);
             CHECK(free_blocks(&fixture) == fixture.core.blocks.count);
             fixture_close(&fixture);
@@ -195,10 +195,16 @@ static void test_cleanup_survives_detach(void)
     for (exit_first = 0U; exit_first < 2U; ++exit_first) {
         fixture_open(&fixture);
         completed = fixture_session(&fixture);
+        post_output(&fixture, completed->token, "saved output");
         post_event(&fixture, completed->token, REX_EVENT_EXIT, 0);
         post_event(&fixture, completed->token, REX_EVENT_OUTPUT_EOF, 0);
-        terminal = completed->terminal.value;
-        completed->terminal.delivered = 1;
+        terminal = completed->terminal;
+        completed->attachment.stream_id = 121U;
+        completed->attachment.opened = 1;
+        completed->attachment.takeover = 1;
+        completed->attachment.replay_sent = 1;
+        completed->attachment.sent_offset = completed->offset;
+        completed->attachment.terminal_sent = 1;
         retiring = fixture_session(&fixture);
         token = retiring->token;
         begin_bounded_abandon(&fixture.state, retiring, 100U);
@@ -209,8 +215,13 @@ static void test_cleanup_survives_detach(void)
         CHECK(retiring->retire.count == 0U);
         CHECK(retiring->retire.deadline_ms == deadline);
         CHECK(session_retiring(retiring));
-        CHECK(!completed->terminal.delivered);
-        CHECK(memcmp(&terminal, &completed->terminal.value, sizeof(terminal)) == 0);
+        CHECK(!completed->attachment.terminal_sent);
+        CHECK(completed->attachment.stream_id == 0U);
+        CHECK(!completed->attachment.opened);
+        CHECK(!completed->attachment.takeover);
+        CHECK(!completed->attachment.replay_sent);
+        CHECK(completed->attachment.sent_offset == completed->offset);
+        CHECK(memcmp(&terminal, &completed->terminal, sizeof(terminal)) == 0);
         post_event(&fixture, token, REX_EVENT_OUTPUT_EOF, 0);
         post_event(&fixture, token, REX_EVENT_ERROR, 0);
         CHECK(!session_has_terminal(retiring));
