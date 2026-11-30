@@ -369,6 +369,7 @@ static void assert_config_rejection_matrix(const fs::path& root, const fs::path&
         });
     }
 
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     const fs::path output_dir = root / "rejection-output-store";
     const char* output_limit_keys[] = {
         "exec_output_per_session_bytes",
@@ -383,6 +384,7 @@ static void assert_config_rejection_matrix(const fs::path& root, const fs::path&
             "exec_output byte and entry limits must be greater than zero",
         });
     }
+#endif
 
     for (const auto& item : cases) {
         const fs::path path = root / ("rejection-" + item.name + ".ini");
@@ -475,6 +477,7 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
               "exec_output_ttl_seconds = 19\n"
               "experimental_apply_patch_target_encoding_autodetect = true\n"
     );
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     const DaemonConfig config = load_config(path.string());
     TEST_ASSERT_EQ((config.exec_replay.dir), (replay.string()));
     TEST_ASSERT_EQ((config.exec_output_dir), (output.string()));
@@ -483,6 +486,10 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
     TEST_ASSERT_EQ((config.exec_output_total_bytes), (384UL));
     TEST_ASSERT_EQ((config.exec_output_ttl_seconds), (19UL));
     TEST_ASSERT(config.experimental_apply_patch_target_encoding_autodetect);
+#else
+    assert_config_rejected_with(path, "TRANSCRIPT_SINK=on");
+    TEST_ASSERT(!fs::exists(output));
+#endif
 
     write_text(
         path,
@@ -518,6 +525,7 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
         );
         TEST_ASSERT(config_rejected(path));
     }
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     write_text(
         path,
         minimal_config_text(default_workdir) + "exec_output_dir = "
@@ -536,6 +544,7 @@ static void assert_output_config_validation(const fs::path& root, const fs::path
     TEST_ASSERT_EQ((independent_limits.exec_output_per_session_bytes), (129UL));
     TEST_ASSERT_EQ((independent_limits.exec_output_max_entries), (3UL));
     TEST_ASSERT_EQ((independent_limits.exec_output_total_bytes), (384UL));
+#endif
     write_text(path, minimal_config_text(default_workdir) + "exec_replay_dir =\n");
     TEST_ASSERT(config_rejected(path));
 }

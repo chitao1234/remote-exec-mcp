@@ -8,6 +8,7 @@ mod image;
 mod registry;
 mod reply;
 mod rpc;
+#[cfg(feature = "transcript-sink")]
 mod transcript;
 mod transfer;
 
@@ -285,6 +286,7 @@ pub(crate) async fn serve_stream(
                         let cancel = connection_cancel.clone();
                         let forwards = forwards.clone();
                         let ownership = ownership.clone();
+                        #[cfg(feature = "transcript-sink")]
                         let registry = registry.clone();
                         let broker_id = hello.broker_id.clone();
                         requests.spawn(async move {
@@ -317,6 +319,7 @@ pub(crate) async fn serve_stream(
                                         }
                                     }
                                 }
+                                #[cfg(feature = "transcript-sink")]
                                 Ok((MessageKind::TranscriptOpen, body)) => {
                                     match message_codec::decode::<msg::TranscriptOpen>(&body, minor) {
                                         Ok(open) => { registry.start_transcript_maintenance(&state).await; guard.disarm(); transcript::serve(stream, open, state, cancel, ownership, broker_id).await; },
@@ -326,6 +329,12 @@ pub(crate) async fn serve_stream(
                                                     format!("invalid TranscriptOpen preface: {error}")), &cancel).await;
                                         }
                                     }
+                                }
+                                #[cfg(not(feature = "transcript-sink"))]
+                                Ok((MessageKind::TranscriptOpen, _)) => {
+                                    reply::reject(&mut guard, &mut stream,
+                                        &remote_exec_proto::error::Error::new(remote_exec_proto::rpc::RpcErrorCode::TranscriptSinkDisabled,
+                                            "transcript sink was not compiled into this daemon"), &cancel).await;
                                 }
                                 Ok((MessageKind::ExecOpen, body)) => {
                                     let decoded = message_codec::decode::<msg::ExecOpen>(&body, minor);

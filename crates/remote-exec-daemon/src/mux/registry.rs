@@ -11,6 +11,7 @@ use crate::ownership::{BrokerOwner, Ownership, OwnershipLimits};
 use super::forward::ForwardRegistry;
 
 pub(crate) struct MuxRegistry {
+    #[cfg(feature = "transcript-sink")]
     transcript_maintenance: tokio::sync::OnceCell<()>,
     connections: Mutex<HashMap<String, ConnectionEntry>>,
     ownership: Ownership,
@@ -58,6 +59,7 @@ impl MuxRegistry {
     ) -> Self {
         let ownership = Ownership::new(limits);
         Self {
+            #[cfg(feature = "transcript-sink")]
             transcript_maintenance: tokio::sync::OnceCell::new(),
             connections: Mutex::new(HashMap::new()),
             forwards: ForwardRegistry::new(disconnect_ttl),
@@ -73,6 +75,7 @@ impl MuxRegistry {
         self.forwards.clone()
     }
 
+    #[cfg(feature = "transcript-sink")]
     pub(crate) async fn start_transcript_maintenance(
         self: &Arc<Self>,
         state: &Arc<crate::AppState>,

@@ -51,7 +51,8 @@ async fn spawn_daemon_with_tls_pty_mode(
             dir: tempdir.path().join("exec-replay"),
             ..Default::default()
         },
-        exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+        exec_output: remote_exec_host::exec::transcript_config::TranscriptConfig {
+            enabled: cfg!(feature = "transcript-sink"),
             dir: tempdir.path().join("transcripts"),
             ..Default::default()
         },
@@ -140,7 +141,8 @@ pub async fn spawn_daemon_with_pinned_client_cert(
             dir: tempdir.path().join("exec-replay"),
             ..Default::default()
         },
-        exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+        exec_output: remote_exec_host::exec::transcript_config::TranscriptConfig {
+            enabled: cfg!(feature = "transcript-sink"),
             dir: tempdir.path().join("transcripts"),
             ..Default::default()
         },
@@ -242,7 +244,8 @@ pub async fn spawn_daemon_with_principals(
             dir: tempdir.path().join("exec-replay"),
             ..Default::default()
         },
-        exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+        exec_output: remote_exec_host::exec::transcript_config::TranscriptConfig {
+            enabled: cfg!(feature = "transcript-sink"),
             dir: tempdir.path().join("transcripts"),
             ..Default::default()
         },

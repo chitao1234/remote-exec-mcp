@@ -91,6 +91,7 @@ impl Ownership {
         }
     }
 
+    #[cfg(any(feature = "transcript-sink", test))]
     pub(crate) async fn owner_expired(&self) {
         match &self.owner {
             Some(owner) => owner.expired.cancelled().await,

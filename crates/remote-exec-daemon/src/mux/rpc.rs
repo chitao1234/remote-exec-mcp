@@ -199,11 +199,14 @@ fn encode<R: Rpc>(response: RpcResponse<R>, minor: u16) -> Result<OwnedMessage, 
         })
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(unix, feature = "transcript-sink")))]
 mod tests {
     use super::*;
+    #[cfg(feature = "transcript-sink")]
     use remote_exec_proto::generated::contract::MessageKind;
+    #[cfg(feature = "transcript-sink")]
     use remote_exec_proto::wire_contract::FileWriteStart;
+    #[cfg(feature = "transcript-sink")]
     use remote_exec_proto::wire_contract::TranscriptOpen;
 
     #[cfg(unix)]
@@ -266,6 +269,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "transcript-sink")]
     async fn ended_connection_lease_cannot_start_file_or_transcript_work() {
         let dir = tempfile::tempdir().unwrap();
         let output_dir = dir.path().join("transcripts");

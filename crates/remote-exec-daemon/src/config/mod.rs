@@ -78,8 +78,11 @@ pub struct DaemonConfig {
     pub yield_time: YieldTimeConfig,
     #[serde(default)]
     pub exec_replay: ExecReplayConfig,
-    #[serde(default)]
-    pub exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig,
+    #[serde(
+        default = "default_exec_output",
+        deserialize_with = "deserialize_exec_output"
+    )]
+    pub exec_output: remote_exec_host::exec::transcript_config::TranscriptConfig,
     #[serde(default = "default_request_timeout_ms")]
     pub request_timeout_ms: u64,
     #[serde(default)]
@@ -206,6 +209,10 @@ impl DaemonConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         self.host_runtime_config_source()
             .validate_with(Default::default())?;
+        anyhow::ensure!(
+            cfg!(feature = "transcript-sink") || !self.exec_output.enabled,
+            "exec_output.enabled requires a daemon built with the transcript-sink feature"
+        );
         self.exec_output.validate()?;
         anyhow::ensure!(
             self.exec_replay.storage != remote_exec_host::ExecReplayStorage::Memory
@@ -482,6 +489,30 @@ const fn default_broker_disconnect_ttl_seconds() -> u64 {
 
 fn default_max_forward_streams_per_broker() -> usize {
     256
+}
+
+fn deserialize_exec_output<'de, D>(
+    deserializer: D,
+) -> Result<remote_exec_host::exec::transcript_config::TranscriptConfig, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    struct Options {
+        enabled: Option<bool>,
+        #[serde(flatten)]
+        config: remote_exec_host::exec::transcript_config::TranscriptConfig,
+    }
+    let mut options = <Options as serde::Deserialize>::deserialize(deserializer)?;
+    options.config.enabled = options.enabled.unwrap_or(cfg!(feature = "transcript-sink"));
+    Ok(options.config)
+}
+
+fn default_exec_output() -> remote_exec_host::exec::transcript_config::TranscriptConfig {
+    remote_exec_host::exec::transcript_config::TranscriptConfig {
+        enabled: cfg!(feature = "transcript-sink"),
+        ..Default::default()
+    }
 }
 
 fn default_max_transcript_bytes_per_broker() -> u64 {

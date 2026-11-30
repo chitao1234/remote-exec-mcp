@@ -229,6 +229,12 @@
       "wire": "file_tools_disabled"
     },
     {
+      "kind": "unsupported",
+      "retryable": false,
+      "variant": "TranscriptSinkDisabled",
+      "wire": "transcript_sink_disabled"
+    },
+    {
       "kind": "invalid_input",
       "retryable": false,
       "variant": "InvalidDetail",

@@ -31,6 +31,16 @@ pub const CPP_TARGET: &str = "builder-cpp";
 pub const CPP_MUX_TARGET_A: &str = "builder-cpp-a";
 pub const CPP_MUX_TARGET_B: &str = "builder-cpp-b";
 
+pub const FAST_YIELD_DAEMON_CONFIG: &str = "yield_time_exec_command_default_ms = 1\n\
+yield_time_exec_command_max_ms = 5000\n\
+yield_time_exec_command_min_ms = 1\n\
+yield_time_write_stdin_poll_default_ms = 1\n\
+yield_time_write_stdin_poll_max_ms = 5000\n\
+yield_time_write_stdin_poll_min_ms = 1\n\
+yield_time_write_stdin_input_default_ms = 1\n\
+yield_time_write_stdin_input_max_ms = 5000\n\
+yield_time_write_stdin_input_min_ms = 1\n";
+
 const CPP_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const CPP_READY_POLL: Duration = Duration::from_millis(50);
 

@@ -255,7 +255,11 @@ async fn malformed_management_and_finite_prefaces_return_request_errors() {
         let error = message_codec::decode::<message::Error>(&body, 0).unwrap();
         assert_eq!(
             error.code,
-            RpcErrorCode::BadRequest.wire_value(),
+            if kind == MessageKind::TranscriptOpen && !cfg!(feature = "transcript-sink") {
+                RpcErrorCode::TranscriptSinkDisabled.wire_value()
+            } else {
+                RpcErrorCode::BadRequest.wire_value()
+            },
             "{kind:?}"
         );
         mux.assert_alive().await;

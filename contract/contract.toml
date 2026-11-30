@@ -254,6 +254,11 @@ wire = "file_tools_disabled"
 kind = "unsupported"
 
 [[error]]
+variant = "TranscriptSinkDisabled"
+wire = "transcript_sink_disabled"
+kind = "unsupported"
+
+[[error]]
 variant = "InvalidDetail"
 wire = "invalid_detail"
 kind = "invalid_input"

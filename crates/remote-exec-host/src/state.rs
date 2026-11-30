@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use futures_util::FutureExt;
 use remote_exec_proto::rpc::{DaemonIdentity, TargetCapabilities, TargetInfoResponse};
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
+#[cfg(feature = "transcript-store")]
+use tokio::sync::OnceCell;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -62,7 +64,9 @@ pub struct HostRuntimeState {
     pub(crate) sessions: crate::exec::store::SessionStore,
     pub(crate) replay_root: crate::exec::replay_root::ReplayRoot,
     pub(crate) background_tasks: BackgroundTasks,
+    #[cfg(feature = "transcript-store")]
     transcript_store: std::sync::Arc<OnceCell<crate::exec::transcript_store::TranscriptStore>>,
+    #[cfg(feature = "transcript-store")]
     transcript_config: std::sync::Arc<
         std::sync::Mutex<Option<(crate::exec::transcript_store::TranscriptConfig, u64)>>,
     >,
@@ -102,10 +106,12 @@ impl HostRuntimeState {
     }
 
     /// Configure the daemon-side transcript sink store.
+    #[cfg(feature = "transcript-store")]
     pub fn set_transcript_config(&self, config: crate::exec::transcript_store::TranscriptConfig) {
         self.set_transcript_config_with_owner_limit(config, u64::MAX);
     }
 
+    #[cfg(feature = "transcript-store")]
     pub fn set_transcript_config_with_owner_limit(
         &self,
         config: crate::exec::transcript_store::TranscriptConfig,
@@ -118,6 +124,7 @@ impl HostRuntimeState {
             Some((config, max_bytes_per_broker));
     }
 
+    #[cfg(feature = "transcript-store")]
     pub fn has_transcript_config(&self) -> bool {
         self.transcript_config
             .lock()
@@ -126,7 +133,13 @@ impl HostRuntimeState {
             .is_some_and(|(config, _)| config.enabled)
     }
 
+    #[cfg(not(feature = "transcript-store"))]
+    pub fn has_transcript_config(&self) -> bool {
+        false
+    }
+
     /// Lazily open the daemon-side transcript sink store.
+    #[cfg(feature = "transcript-store")]
     pub async fn transcript_store(
         &self,
     ) -> std::io::Result<&crate::exec::transcript_store::TranscriptStore> {
@@ -150,6 +163,7 @@ impl HostRuntimeState {
             .await
     }
 
+    #[cfg(feature = "transcript-store")]
     pub fn initialized_transcript_store(
         &self,
     ) -> Option<&crate::exec::transcript_store::TranscriptStore> {
@@ -368,7 +382,9 @@ pub fn build_runtime_state(config: HostRuntimeConfig) -> anyhow::Result<HostRunt
         sessions: crate::exec::store::SessionStore::new(max_open_sessions),
         replay_root,
         background_tasks: BackgroundTasks::default(),
+        #[cfg(feature = "transcript-store")]
         transcript_store: std::sync::Arc::new(OnceCell::new()),
+        #[cfg(feature = "transcript-store")]
         transcript_config: std::sync::Arc::new(std::sync::Mutex::new(None)),
     })
 }
@@ -408,6 +424,7 @@ mod tests {
     use super::BackgroundTasks;
 
     #[tokio::test]
+    #[cfg(feature = "transcript-store")]
     async fn disabled_transcript_store_is_not_advertised_or_initialized() {
         let root = tempfile::tempdir().unwrap();
         let state = super::build_runtime_state(crate::HostRuntimeConfig {

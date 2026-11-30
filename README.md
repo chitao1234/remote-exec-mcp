@@ -54,6 +54,12 @@ Rust builds require Rust 1.85.0 or newer:
 cargo build --workspace --release
 ```
 
+To build a Rust daemon without transcript sink support, build it separately with
+`cargo build -p remote-exec-daemon --release --no-default-features --features tls,winpty`.
+The broker still saves output locally; command execution and reconnect replay
+remain available. The [C++ guide](crates/remote-exec-daemon-cpp/README.md) covers
+the corresponding C++ build option.
+
 The Rust executables are under `target/release/`. Make them available on your
 PATH, or replace the program names below with their paths under `target/release/`.
 

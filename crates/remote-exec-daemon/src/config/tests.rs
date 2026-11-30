@@ -660,7 +660,11 @@ async fn memory_exec_replay_requires_the_daemon_output_sink_to_be_disabled() {
     )
     .await;
     assert!(
-        error.contains("requires exec_output.enabled = false"),
+        error.contains(if cfg!(feature = "transcript-sink") {
+            "requires exec_output.enabled = false"
+        } else {
+            "requires a daemon built with the transcript-sink feature"
+        }),
         "{error}"
     );
 }

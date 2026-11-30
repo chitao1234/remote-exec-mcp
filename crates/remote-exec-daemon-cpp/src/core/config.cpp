@@ -455,6 +455,11 @@ static void validate_daemon_config(const DaemonConfig& config) {
             "memory exec replay cannot be combined with the daemon exec output store"
         );
     }
+#ifndef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
+    if (!config.exec_output_dir.empty()) {
+        throw std::runtime_error("exec_output_dir requires a daemon built with TRANSCRIPT_SINK=on");
+    }
+#endif
     if (!config.exec_output_dir.empty()) {
         if (config.exec_output_per_session_bytes == 0UL || config.exec_output_max_entries == 0UL
             || config.exec_output_total_bytes == 0UL) {

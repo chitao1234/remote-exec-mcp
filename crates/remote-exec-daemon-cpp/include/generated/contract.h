@@ -696,6 +696,7 @@ constexpr ErrorSpec kErrorSpecs[] = {
     {"ExecDisabled", "exec_disabled", ErrorKind::Unsupported, false},
     {"PatchDisabled", "patch_disabled", ErrorKind::Unsupported, false},
     {"FileToolsDisabled", "file_tools_disabled", ErrorKind::Unsupported, false},
+    {"TranscriptSinkDisabled", "transcript_sink_disabled", ErrorKind::Unsupported, false},
     {"InvalidDetail", "invalid_detail", ErrorKind::InvalidInput, false},
     {"ImageMissing", "image_missing", ErrorKind::NotFound, false},
     {"ImageNotFile", "image_not_file", ErrorKind::InvalidInput, false},

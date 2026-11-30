@@ -78,7 +78,7 @@ inline void test_exec_native_lifecycle_over_mux() {
             config.daemon_id,
             1UL
         );
-        MuxService service(config, metadata, &exec, &pool, {&loop}, [](std::size_t) {}, {}, &rpc);
+        MuxService service(config, metadata, &exec, &pool, {&loop}, [](std::size_t) {}, &rpc);
         std::thread owner([&]() { loop.run(); });
         Connection client(Mode::Client);
         UniqueSocket peer(connect_mux_service(service, loop, 1U, "native-owner", client));

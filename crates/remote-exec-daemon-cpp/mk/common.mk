@@ -34,6 +34,15 @@ TEXT_ENCODING_RESOLVED := on
 else
 TEXT_ENCODING_RESOLVED := $(TEXT_ENCODING)
 endif
+# Transcript sink implementation is optional; exec replay is independent.
+TRANSCRIPT_SINK ?= off
+ifeq ($(TRANSCRIPT_SINK),on)
+COMMON_CPPFLAGS += -DREMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
+TRANSCRIPT_SINK_MUX_SRCS = $(SOURCE_PREFIX)src/mux/mux_transcript.cpp
+TRANSCRIPT_SINK_STORE_SRCS = $(SOURCE_PREFIX)src/exec/transcript_store.cpp
+else ifneq ($(TRANSCRIPT_SINK),off)
+$(error unsupported TRANSCRIPT_SINK '$(TRANSCRIPT_SINK)'; use on or off)
+endif
 OPENSSL_CANDIDATE_CPPFLAGS := $(if $(OPENSSL_ROOT),-I$(OPENSSL_ROOT)/include) $(OPENSSL_CPPFLAGS)
 OPENSSL_CANDIDATE_LDLIBS := $(if $(OPENSSL_LDLIBS),$(OPENSSL_LDLIBS),$(if $(OPENSSL_ROOT),-L$(OPENSSL_ROOT)/lib) -lssl -lcrypto)
 MBEDTLS_ROOT ?=

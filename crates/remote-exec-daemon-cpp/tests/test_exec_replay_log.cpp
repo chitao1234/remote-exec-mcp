@@ -20,7 +20,9 @@
 #include "exec/exec_replay_log.h"
 #include "exec/exec_replay_root.h"
 #include "exec/exec_types.h"
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
 #include "exec/transcript_store.h"
+#endif
 #include "generated/store_layouts.h"
 #include "platform/path_utils.h"
 #include "test_exec_wire.h"
@@ -35,7 +37,8 @@ test_fs::path make_root(const std::string& name) {
     return root;
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 namespace disk_layout = remote_exec::store_layouts::cpp_transcript;
 remote_exec::id_tlv::store::Record read_disk_record(
     const test_fs::path& path,
@@ -343,7 +346,8 @@ void test_large_replay_write_crosses_ring_and_utf8_boundaries() {
     test_fs::remove_all(root);
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_bulk_transcript_append_preserves_overlap_and_offsets() {
     const auto root = make_root("cpp-transcript-bulk-append");
     TranscriptStore::Config config;
@@ -607,7 +611,8 @@ void test_replay_final_owner_removes_unregistered_capture() {
     test_fs::remove_all(root);
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_root_lock_has_a_short_name_and_one_owner() {
     const auto root = make_root("cpp-transcript-lock");
     TranscriptStore::Config config;
@@ -950,7 +955,8 @@ void test_discard_requires_actual_file_removal_and_can_retry() {
     TEST_ASSERT(log.discard_files());
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_cleanup_tries_all_paths_and_retains_failed_entry() {
     const auto root = make_root("cpp-transcript-cleanup-errors");
     TranscriptStore::Config config;
@@ -1331,7 +1337,8 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
 
 int main() {
     TEST_SUITE("exec-replay-log");
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported()) {
         test_bulk_transcript_append_preserves_overlap_and_offsets();
         test_capture_acceptance_wakes_without_polling_and_completes_once();
@@ -1348,7 +1355,8 @@ int main() {
     test_failed_replay_write_does_not_publish_or_read_invalid_output();
 #endif
     test_discard_requires_actual_file_removal_and_can_retry();
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported()) {
         test_transcript_root_lock_has_a_short_name_and_one_owner();
         test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
