@@ -242,9 +242,16 @@ all: $(TARGET)
 
 force-build-version:
 
+ifneq ($(wildcard $(REX_BUILD_VERSION_SCRIPT)),)
 $(REX_BUILD_VERSION_HEADER): $(REX_BUILD_VERSION_SCRIPT) force-build-version
 	@mkdir -p $(dir $@)
 	@sh $(REX_BUILD_VERSION_SCRIPT) "$@"
+else
+# A standalone C89 source bundle may not include the parent Cargo workspace.
+$(REX_BUILD_VERSION_HEADER):
+	@mkdir -p $(dir $@)
+	@printf '#ifndef REX_BUILD_VERSION_H\n#define REX_BUILD_VERSION_H\n\n#define REX_BUILD_VERSION "0.0.0+c89.standalone"\n\n#endif\n' > "$@"
+endif
 
 posix: $(POSIX_BIN)
 fake: $(FAKE_BIN)
@@ -274,14 +281,14 @@ dist-os2-supervisor: supervisor supervisor-test
 $(POSIX_BIN): $(POSIX_OBJS)
 	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_OBJS)
 
-$(BUILD_DIR)/posix/%.o: %.c | $(REX_BUILD_VERSION_HEADER)
+$(BUILD_DIR)/posix/%.o: %.c $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
 
 $(FAKE_BIN): $(FAKE_OBJS)
 	$(CC) $(FAKE_CFLAGS) -o $@ $(FAKE_OBJS)
 
-$(BUILD_DIR)/fake/%.o: %.c | $(REX_BUILD_VERSION_HEADER)
+$(BUILD_DIR)/fake/%.o: %.c $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(CC) $(FAKE_CFLAGS) -c -o $@ $<
 
@@ -300,15 +307,15 @@ $(OS2_BIN): $(OS2_OBJS) $(OS2_NET_LIBS)
 	@printf 'lib os2386\n' >> $(BUILD_DIR)/os2/link.lnk
 	$(WLINK) @$(BUILD_DIR)/os2/link.lnk
 
-$(BUILD_DIR)/os2/%.o: %.c | $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_VERSION_HEADER)
+$(BUILD_DIR)/os2/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
-$(OS2_TEST_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_VERSION_HEADER)
+$(OS2_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
-$(SUPERVISOR_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+$(SUPERVISOR_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
@@ -367,7 +374,7 @@ $(OS2_TEST_WIRE_BIN): $(OS2_TEST_WIRE_OBJS)
 	@printf 'lib os2386\n' >> $@.lnk
 	$(WLINK) @$@.lnk
 
-$(OS2_YAMUX_TEST_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+$(OS2_YAMUX_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_YAMUX_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
@@ -378,7 +385,7 @@ $(OS2_TEST_YAMUX_BIN): $(OS2_TEST_YAMUX_OBJS)
 	@printf 'lib os2386\n' >> $@.lnk
 	$(WLINK) @$@.lnk
 
-$(OS2_PEER_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+$(OS2_PEER_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_PEER_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
@@ -404,7 +411,7 @@ $(OS2_DOSERROR_PROBE_BIN): $(OS2_DOSERROR_PROBE_OBJS)
 	@printf 'lib os2386\n' >> $@.lnk
 	$(WLINK) @$@.lnk
 
-$(OS2_NET_TEST_OBJ_DIR)/%.o: %.c | $(OS2TK_INCLUDE)/.stamp
+$(OS2_NET_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_NET_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
@@ -495,7 +502,7 @@ $(BUILD_DIR)/yamux-test/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(YAMUX_TEST_CFLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/test/%.o: %.c | $(REX_BUILD_VERSION_HEADER)
+$(BUILD_DIR)/test/%.o: %.c $(REX_BUILD_VERSION_HEADER)
 	@mkdir -p $(dir $@)
 	$(CC) $(WIRE_TEST_CFLAGS) -c -o $@ $<
 
@@ -506,7 +513,9 @@ test-fake: fake
 # edits rebuild every object that includes the header, so struct layout changes
 # cannot leave stale objects behind.
 REX_DEPS := $(shell find $(BUILD_DIR) -name '*.d' 2>/dev/null)
--include $(REX_DEPS)
+ifneq ($(strip $(REX_DEPS)),)
+include $(REX_DEPS)
+endif
 
 clean:
 	rm -rf $(BUILD_DIR)

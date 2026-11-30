@@ -176,6 +176,16 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         if (view.capture == REX_CAPTURE_FAILED
             || view.capture == REX_CAPTURE_CANCELLED
             || view.process == REX_PROCESS_WAIT_FAILED) {
+            rex_log_line line;
+
+            rex_log_begin(&line, REX_LOG_ERROR, "self_test", "source failure details");
+            rex_log_uint(&line, "capture", (unsigned long)view.capture);
+            rex_log_uint(&line, "process", (unsigned long)view.process);
+            rex_log_result(&line, view.result);
+            rex_log_uint(&line, "stage", (unsigned long)view.error_stage);
+            rex_log_uint(&line, "native", view.native_error);
+            rex_log_uint(&line, "next_offset", (unsigned long)view.next_offset);
+            rex_log_flush(core->port, &line);
             rex_error_set(err, REX_ERR_IO, "self-test source reported an error");
             result = REX_ERR_IO;
             break;

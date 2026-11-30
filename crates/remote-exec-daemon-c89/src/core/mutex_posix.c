@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <sys/time.h>
 #include <time.h>
 
 struct rex_mutex {
@@ -93,15 +94,17 @@ void rex_condition_destroy(rex_condition *condition)
 rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex,
     rex_u32 timeout_ms)
 {
+    struct timeval now;
     struct timespec deadline;
     int rc;
 
     if (condition == NULL || locked_mutex == NULL)
         return REX_ERR_INVALID;
-    if (clock_gettime(CLOCK_REALTIME, &deadline) != 0)
+    if (gettimeofday(&now, NULL) != 0)
         return REX_ERR_IO;
-    deadline.tv_sec += (time_t)(timeout_ms / 1000U);
-    deadline.tv_nsec += (long)(timeout_ms % 1000U) * 1000000L;
+    deadline.tv_sec = now.tv_sec + (time_t)(timeout_ms / 1000U);
+    deadline.tv_nsec = (long)now.tv_usec * 1000L
+        + (long)(timeout_ms % 1000U) * 1000000L;
     if (deadline.tv_nsec >= 1000000000L) {
         ++deadline.tv_sec;
         deadline.tv_nsec -= 1000000000L;
