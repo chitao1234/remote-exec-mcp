@@ -387,18 +387,22 @@ impl ExecView {
         cache.earliest = cache.earliest.max(earliest);
         if earliest > delivered {
             if earliest > previous {
-                cache.gap_generation = cache.gap_generation.wrapping_add(1);
-                let generation = cache.gap_generation;
                 let from_offset = delivered.max(previous);
-                if earliest > from_offset {
-                    cache.gaps.push(PendingGap {
-                        generation,
-                        info: GapInfo {
-                            from_offset,
-                            to_offset: earliest,
-                            reason: GapReason::TranscriptTrim,
-                        },
-                    });
+                let gaps = uncovered_gap_ranges(
+                    cache
+                        .gaps
+                        .iter()
+                        .map(|gap| (gap.info.from_offset, gap.info.to_offset)),
+                    from_offset,
+                    earliest,
+                    GapReason::TranscriptTrim,
+                );
+                if !gaps.is_empty() {
+                    cache.gap_generation = cache.gap_generation.wrapping_add(1);
+                    let generation = cache.gap_generation;
+                    for info in gaps {
+                        cache.gaps.push(PendingGap { generation, info });
+                    }
                 }
             }
             // A cumulative receipt may cover several queued appends. Apply its
@@ -575,12 +579,8 @@ impl ExecView {
         let rendered = cache.delta.render(
             self.transcript_path.as_deref(),
             max,
-            &cache
-                .gaps
-                .iter()
-                .filter(|gap| gap.generation > cache.reported_gap)
-                .map(|gap| gap.info.clone())
-                .collect::<Vec<_>>(),
+            &cache.gaps,
+            cache.reported_gap,
         );
         let (status, exit_code, error, wall) = projection(record.completion.as_ref());
         let fetch = ExecFetch {
@@ -589,14 +589,10 @@ impl ExecView {
             to_offset: record.captured_through,
             total_bytes: cache.total.max(record.captured_through),
             earliest_offset: cache.earliest,
-            delta_token_count: output_bytes_between(
+            delta_token_count: output_bytes_between_pending(
                 record.delivery.through_offset(),
                 record.captured_through,
-                &cache
-                    .gaps
-                    .iter()
-                    .map(|gap| gap.info.clone())
-                    .collect::<Vec<_>>(),
+                &cache.gaps,
             )
             .div_ceil(BYTES_PER_TOKEN),
             truncated: rendered.omitted > 0,
@@ -824,16 +820,17 @@ impl DeltaBuffer {
         &self,
         path: Option<&str>,
         max_output_tokens: Option<u32>,
-        gaps: &[GapInfo],
+        gaps: &[PendingGap],
+        reported_gap: u64,
     ) -> Rendered {
         let limit_tokens = u64::from(max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS as u32))
             .min(limits::MAX_PREVIEW_TOKENS);
         let budget = (limit_tokens * BYTES_PER_TOKEN) as usize;
-        if budget == 0 && gaps.is_empty() {
+        if budget == 0 && !gaps.iter().any(|gap| gap.generation > reported_gap) {
             return Rendered {
                 text: String::new(),
                 from_offset: self.start_offset,
-                omitted: output_bytes_between(self.start_offset, self.end_offset, gaps),
+                omitted: output_bytes_between_pending(self.start_offset, self.end_offset, gaps),
             };
         }
         let head_len = self.head.len().min(budget / 2);
@@ -856,7 +853,11 @@ impl DeltaBuffer {
                 text: String::from_utf8_lossy(&tail).into_owned(),
             });
         }
-        for gap in gaps {
+        for gap in gaps
+            .iter()
+            .filter(|gap| gap.generation > reported_gap)
+            .map(|gap| &gap.info)
+        {
             let from = gap.from_offset.max(self.start_offset);
             let to = gap.to_offset.min(self.end_offset);
             if to > from {
@@ -871,7 +872,7 @@ impl DeltaBuffer {
         for part in parts {
             let from = part.from().max(cursor);
             if from > cursor {
-                let bytes = output_bytes_between(cursor, from, gaps);
+                let bytes = output_bytes_between_pending(cursor, from, gaps);
                 if bytes > 0 {
                     omitted += bytes;
                     text.push_str(&omitted_marker(path, bytes, cursor, from));
@@ -896,7 +897,7 @@ impl DeltaBuffer {
             }
         }
         if cursor < self.end_offset {
-            let bytes = output_bytes_between(cursor, self.end_offset, gaps);
+            let bytes = output_bytes_between_pending(cursor, self.end_offset, gaps);
             if bytes > 0 {
                 omitted += bytes;
                 text.push_str(&omitted_marker(path, bytes, cursor, self.end_offset));
@@ -923,32 +924,67 @@ impl PreviewPart {
     }
 }
 
-fn output_bytes_between(from: u64, to: u64, gaps: &[GapInfo]) -> u64 {
-    let missing = gaps
-        .iter()
-        .map(|gap| {
-            gap.to_offset
-                .min(to)
-                .saturating_sub(gap.from_offset.max(from).min(to))
+fn output_bytes_between_pending(from: u64, to: u64, gaps: &[PendingGap]) -> u64 {
+    output_bytes_between_ranges(
+        from,
+        to,
+        gaps.iter()
+            .map(|gap| (gap.info.from_offset, gap.info.to_offset)),
+    )
+}
+
+fn output_bytes_between_ranges(from: u64, to: u64, gaps: impl Iterator<Item = (u64, u64)>) -> u64 {
+    let mut missing_ranges: Vec<_> = gaps
+        .filter_map(|(gap_from, gap_to)| {
+            let start = gap_from.max(from);
+            let end = gap_to.min(to);
+            (end > start).then_some((start, end))
         })
-        .sum::<u64>();
+        .collect();
+    missing_ranges.sort_unstable();
+    let mut missing = 0u64;
+    let mut cursor = from;
+    for (start, end) in missing_ranges {
+        if end > cursor {
+            missing = missing.saturating_add(end - start.max(cursor));
+            cursor = end;
+        }
+    }
     to.saturating_sub(from).saturating_sub(missing)
 }
 
 fn fill_gap_range(gaps: &mut Vec<GapInfo>, from: u64, to: u64, reason: GapReason) {
+    let uncovered = uncovered_gap_ranges(
+        gaps.iter().map(|gap| (gap.from_offset, gap.to_offset)),
+        from,
+        to,
+        reason,
+    );
+    gaps.extend(uncovered);
+}
+
+fn uncovered_gap_ranges(
+    gaps: impl Iterator<Item = (u64, u64)>,
+    from: u64,
+    to: u64,
+    reason: GapReason,
+) -> Vec<GapInfo> {
+    if to <= from {
+        return Vec::new();
+    }
     let mut existing: Vec<(u64, u64)> = gaps
-        .iter()
-        .filter_map(|gap| {
-            let start = gap.from_offset.max(from);
-            let end = gap.to_offset.min(to);
+        .filter_map(|(gap_from, gap_to)| {
+            let start = gap_from.max(from);
+            let end = gap_to.min(to);
             (end > start).then_some((start, end))
         })
         .collect();
     existing.sort_unstable();
     let mut cursor = from;
+    let mut uncovered = Vec::new();
     for (start, end) in existing {
         if start > cursor {
-            gaps.push(GapInfo {
+            uncovered.push(GapInfo {
                 from_offset: cursor,
                 to_offset: start,
                 reason,
@@ -957,12 +993,13 @@ fn fill_gap_range(gaps: &mut Vec<GapInfo>, from: u64, to: u64, reason: GapReason
         cursor = cursor.max(end);
     }
     if cursor < to {
-        gaps.push(GapInfo {
+        uncovered.push(GapInfo {
             from_offset: cursor,
             to_offset: to,
             reason,
         });
     }
+    uncovered
 }
 
 fn omitted_marker(path: Option<&str>, bytes: u64, from: u64, to: u64) -> String {
@@ -3224,6 +3261,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retention_adds_only_uncovered_ranges_around_an_existing_gap() {
+        let (_root, _transcripts, view, _sessions) = context().await;
+        view.append(0, "prefix").await.unwrap();
+        view.record_gap(GapInfo {
+            from_offset: 6,
+            to_offset: 100,
+            reason: GapReason::ReplayOverflow,
+        })
+        .await
+        .unwrap();
+        view.append(100, "tail").await.unwrap();
+
+        // A reopened archive can have a retention base before its first known
+        // gap. Model that state before the retained prefix advances.
+        view.cache.lock().unwrap().earliest = 0;
+        view.observe_retention(101);
+
+        let fetched = offer(&view).await;
+        assert_eq!(fetched.fetch().delta_token_count, 1);
+        assert!(fetched.fetch().text.ends_with("ail"));
+        let mut ranges: Vec<_> = view
+            .cache
+            .lock()
+            .unwrap()
+            .gaps
+            .iter()
+            .map(|gap| (gap.info.from_offset, gap.info.to_offset))
+            .collect();
+        ranges.sort_unstable();
+        assert_eq!(ranges, [(0, 6), (6, 100), (100, 101)]);
+    }
+
+    #[tokio::test]
     async fn cancelled_snapshot_does_not_consume_output_gap_or_terminal() {
         let (_root, _transcripts, view, sessions) = context().await;
         view.append(0, "pre").await.unwrap();
@@ -3667,7 +3737,7 @@ mod tests {
         delta.push(10, b"head");
         delta.push(14, &vec![b'x'; 3 * 1024 * 1024]);
         delta.push(14 + (3 * 1024 * 1024) as u64, b"tail");
-        let rendered = delta.render(Some("archive"), Some(10), &[]);
+        let rendered = delta.render(Some("archive"), Some(10), &[], 0);
         assert!(rendered.text.starts_with("head") && rendered.text.ends_with("tail"));
         assert_eq!(rendered.from_offset, 10);
         assert!(rendered.omitted > 0);
@@ -3683,19 +3753,22 @@ mod tests {
         delta.break_at_gap(3);
         delta.advance_to(100);
         delta.push(100, b"tail");
-        let gaps = [GapInfo {
-            from_offset: 3,
-            to_offset: 100,
-            reason: GapReason::ReplayOverflow,
+        let gaps = [PendingGap {
+            generation: 1,
+            info: GapInfo {
+                from_offset: 3,
+                to_offset: 100,
+                reason: GapReason::ReplayOverflow,
+            },
         }];
 
-        let empty_budget = delta.render(None, Some(0), &gaps);
+        let empty_budget = delta.render(None, Some(0), &gaps, 0);
         assert!(empty_budget.text.contains("output gap 3..100"));
         assert!(empty_budget.text.contains("3 output bytes omitted"));
         assert!(empty_budget.text.contains("4 output bytes omitted"));
         assert!(!empty_budget.text.contains("97 output bytes omitted"));
 
-        let visible_output = delta.render(None, Some(100), &gaps);
+        let visible_output = delta.render(None, Some(100), &gaps, 0);
         assert!(visible_output.text.starts_with("pre"));
         assert!(visible_output.text.contains("output gap 3..100"));
         assert!(visible_output.text.ends_with("tail"));

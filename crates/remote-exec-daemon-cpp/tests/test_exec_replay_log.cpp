@@ -856,7 +856,7 @@ void test_transcript_control_characters_survive_metadata_reopen() {
         );
         TEST_ASSERT_EQ(
             (test_fs::read_file_bytes(test_fs::path(path))),
-            ("pre\n[remote-exec: output gap 3..8; 5 bytes unavailable; missing\b\f\x01]\nEND")
+            ("pre\n[remote-exec: output gap 3..8; 5 bytes unavailable; missing%08%0C%01]\nEND")
         );
         std::string bytes;
         std::uint64_t from, total, earliest;

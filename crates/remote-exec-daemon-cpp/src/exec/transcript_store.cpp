@@ -29,10 +29,27 @@ namespace {
 
 const std::string LOG_SUFFIX(".log");
 const std::string METADATA_SUFFIX(".tlv");
+std::string marker_reason(const std::string& reason) {
+    static const char HEX[] = "0123456789ABCDEF";
+    std::string escaped;
+    for (std::string::const_iterator it = reason.begin(); it != reason.end(); ++it) {
+        const unsigned char byte = static_cast<unsigned char>(*it);
+        if ((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+            || (byte >= '0' && byte <= '9') || byte == '_' || byte == '-') {
+            escaped.push_back(static_cast<char>(byte));
+        } else {
+            escaped.push_back('%');
+            escaped.push_back(HEX[byte >> 4U]);
+            escaped.push_back(HEX[byte & 0x0fU]);
+        }
+    }
+    return escaped;
+}
+
 std::string gap_marker(const TranscriptGap& gap) {
     return "\n[remote-exec: output gap " + std::to_string(gap.from_offset) + ".."
            + std::to_string(gap.to_offset) + "; " + std::to_string(gap.to_offset - gap.from_offset)
-           + " bytes unavailable; " + gap.reason + "]\n";
+           + " bytes unavailable; " + marker_reason(gap.reason) + "]\n";
 }
 // C++ retains private string gap reasons, so its store has a distinct magic.
 // Retention age is reconstructed from file times; no process clock is persisted.
