@@ -17,6 +17,7 @@ export INCLUDE := $(WATCOM)/h
 export LIB = $(WATCOM)/lib386;$(WATCOM)/lib386/os2
 
 CORE_SRCS = \
+	src/core/source.c \
 	src/core/error.c \
 	src/core/buf.c \
 	src/core/block.c \
@@ -77,6 +78,7 @@ POSIX_PORT_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(POSIX_PORT_TEST_SR
 POSIX_PORT_TEST_BIN = $(BUILD_DIR)/test-posix-port
 
 CORE_TEST_SRCS = \
+	src/core/source.c \
 	tests/test_core.c \
 	src/core/error.c \
 	src/core/buf.c \
@@ -89,6 +91,7 @@ CORE_TEST_SRCS = \
 	src/port/fake/port_fake.c
 
 POSIX_PORT_TEST_SRCS = \
+	src/core/source.c \
 	tests/test_posix_port.c \
 	src/core/error.c \
 	src/core/buf.c \
@@ -141,6 +144,7 @@ SUPERVISOR_OS2_TEST_OBJS = \
 	$(patsubst %.c,$(SUPERVISOR_OBJ_DIR)/%.o,$(SUPERVISOR_DIR)/test_os2.c)
 SUPERVISOR_OS2_TEST_BIN = $(SUPERVISOR_BIN_DIR)/supervisor-test.exe
 OS2_TEST_CORE_SRCS = \
+	src/core/source.c \
 	tests/test_core.c \
 	src/core/error.c \
 	src/core/buf.c \
@@ -164,6 +168,7 @@ OS2_TEST_YAMUX_SRCS = \
 OS2_YAMUX_TEST_OBJ_DIR = $(BUILD_DIR)/os2-yamux-test/obj
 OS2_YAMUX_TEST_CFLAGS = $(OS2_CFLAGS) -DREX_YAMUX_TEST
 PEER_COMMON_SRCS = \
+	src/core/source.c \
 	tests/peer.c \
 	src/core/error.c \
 	src/core/buf.c \
@@ -203,6 +208,7 @@ OS2_NET_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-net.exe
 OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN) $(OS2_DOSERROR_TEST_BIN) $(OS2_DOSERROR_PROBE_BIN) $(OS2_NET_TEST_BIN)
 
 RUNNER_SRCS = \
+	src/core/source.c \
 	tests/runner.c \
 	src/core/error.c \
 	src/core/buf.c \

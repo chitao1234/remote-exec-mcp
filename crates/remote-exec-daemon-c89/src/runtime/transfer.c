@@ -2533,18 +2533,6 @@ rex_result rex_transfer_process(
         if (result != REX_OK)
             return result;
         rex_buf_consume(input, consumed);
-        if (transfer->io.consume != NULL) {
-            result = transfer->io.consume(
-                transfer->io.ctx,
-                transfer->stream_id,
-                consumed,
-                err
-            );
-            if (result == REX_ERR_INVALID)
-                result = REX_OK;
-            if (result != REX_OK)
-                return result;
-        }
         rt_set_deadline(transfer, now);
         ++processed;
     }

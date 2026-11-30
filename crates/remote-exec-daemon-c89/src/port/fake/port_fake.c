@@ -8,26 +8,17 @@ struct rex_port {
     rex_u64 now_ms;
     rex_log_level level;
     rex_block_pool *blocks;
-    rex_event *events;
-    rex_size head;
-    rex_size count;
-    rex_size capacity;
+    rex_source_queue sources;
 };
 
 struct rex_proc {
     int unused;
 };
 
-#if defined(REX_PORT_TEST)
-rex_size rex_port_test_event_capacity(const rex_port *port)
-{
-    return port != NULL ? port->capacity : 0U;
-}
-#endif
-
 rex_result rex_port_open(rex_port **out, rex_error *err)
 {
     rex_port *port;
+    rex_result result;
 
     if (out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid port output");
@@ -38,6 +29,11 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         rex_error_set(err, REX_ERR_NOMEM, "port allocation failed");
         return REX_ERR_NOMEM;
     }
+    result = rex_source_queue_init(&port->sources, err);
+    if (result != REX_OK) {
+        free(port);
+        return result;
+    }
     port->level = REX_LOG_INFO;
     *out = port;
     return REX_OK;
@@ -47,7 +43,7 @@ void rex_port_close(rex_port *port)
 {
     if (port == NULL)
         return;
-    free(port->events);
+    rex_source_queue_free(&port->sources);
     free(port);
 }
 
@@ -85,50 +81,9 @@ void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool)
         port->blocks = pool;
 }
 
-static rex_bool ensure_events(rex_port *port, rex_error *err)
+rex_source_queue *rex_port_sources(rex_port *port)
 {
-    rex_size capacity;
-    rex_event *events;
-
-    if (port->head == port->count) {
-        port->head = 0U;
-        port->count = 0U;
-    }
-    if (port->count < port->capacity)
-        return REX_TRUE;
-    if (port->head > 0U) {
-        memmove(
-            port->events,
-            port->events + port->head,
-            (port->count - port->head) * sizeof(*port->events)
-        );
-        port->count -= port->head;
-        port->head = 0U;
-        if (port->count < port->capacity)
-            return REX_TRUE;
-    }
-    capacity = (port->capacity == 0U) ? 8U : port->capacity * 2U;
-    events = (rex_event *)realloc(port->events, capacity * sizeof(*events));
-    if (events == NULL) {
-        rex_error_set(err, REX_ERR_NOMEM, "fake event allocation failed");
-        return REX_FALSE;
-    }
-    port->events = events;
-    port->capacity = capacity;
-    return REX_TRUE;
-}
-
-rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error *err)
-{
-    if (port == NULL || event == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid event post");
-        return REX_ERR_INVALID;
-    }
-    if (!ensure_events(port, err))
-        return REX_ERR_NOMEM;
-    port->events[port->count] = *event;
-    ++port->count;
-    return REX_OK;
+    return &port->sources;
 }
 
 void rex_port_wake(rex_port *port)
@@ -140,24 +95,6 @@ int rex_port_stop_requested(const rex_port *port)
 {
     REX_UNUSED(port);
     return 0;
-}
-
-void rex_proc_output_advance(rex_proc *proc, rex_u64 submitted_offset)
-{
-    REX_UNUSED(proc);
-    REX_UNUSED(submitted_offset);
-}
-
-void rex_proc_output_consumed(rex_proc *proc, rex_size len)
-{
-    REX_UNUSED(proc);
-    REX_UNUSED(len);
-}
-
-rex_bool rex_proc_output_failed(rex_proc *proc)
-{
-    REX_UNUSED(proc);
-    return REX_FALSE;
 }
 
 int rex_spawn_helper(int argc, char **argv)
@@ -226,16 +163,7 @@ void rex_proc_release(rex_proc *proc)
 
 int rex_port_poll_event(rex_port *port, rex_event *event)
 {
-    if (port == NULL || event == NULL || port->head == port->count)
-        return 0;
-    *event = port->events[port->head];
-    port->events[port->head].block = NULL;
-    ++port->head;
-    if (port->head == port->count) {
-        port->head = 0U;
-        port->count = 0U;
-    }
-    return 1;
+    return rex_source_queue_poll(&port->sources, &event->source, &event->token);
 }
 
 int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)

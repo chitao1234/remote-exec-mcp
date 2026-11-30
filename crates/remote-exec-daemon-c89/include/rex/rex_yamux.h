@@ -100,7 +100,7 @@ void rex_yamux_encode_header(rex_u8 out[REX_YAMUX_HEADER_LEN], const rex_yamux_h
 
 rex_result rex_yamux_input(rex_yamux *connection, const rex_u8 *data, rex_size len, rex_error *err);
 /* Input may be retained while bounded control output drains. Do not read more
-   network bytes while blocked; next_frame resumes retained input itself. */
+   network bytes while blocked; output progress resumes retained input. */
 rex_bool rex_yamux_input_blocked(const rex_yamux *connection);
 rex_result rex_yamux_open_stream(rex_yamux *connection, rex_u32 *stream_id, rex_error *err);
 /* AGAIN accepts no bytes. Retry after window/output progress; a write that
@@ -129,8 +129,17 @@ rex_result rex_yamux_ping(rex_yamux *connection, rex_u32 value, rex_error *err);
    rex_yamux_event_release(). */
 int rex_yamux_next_event(rex_yamux *connection, rex_yamux_event *event);
 void rex_yamux_event_release(rex_yamux_event *event);
-/* On success, frame->body is owned by the caller; release it with
-   rex_yamux_frame_release(). */
+/* Copy a wire prefix without releasing queue storage or control ownership.
+   Repeating a copy before consumption returns the same prefix. Empty output
+   returns OK with zero copied bytes. Consume only bytes accepted by the
+   transport; a partial frame retains its entire queue charge. */
+rex_result rex_yamux_copy_output(rex_yamux *connection, rex_u8 *out,
+    rex_size capacity, rex_size *copied, rex_error *err);
+rex_result rex_yamux_consume_output(rex_yamux *connection, rex_size len,
+    rex_error *err);
+/* Whole-frame consumers may instead take ownership of frame->body and
+   release it with rex_yamux_frame_release(). Do not mix these APIs with
+   partially consumed byte output: next_frame returns zero in that case. */
 int rex_yamux_next_frame(rex_yamux *connection, rex_yamux_frame *frame);
 void rex_yamux_frame_release(rex_yamux_frame *frame);
 rex_result rex_yamux_take_output(rex_yamux *connection, rex_buf *out, rex_error *err);

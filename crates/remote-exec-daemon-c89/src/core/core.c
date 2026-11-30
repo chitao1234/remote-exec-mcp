@@ -103,6 +103,10 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
 {
     rex_spawn_req request;
     rex_proc *proc = NULL;
+    rex_source *source = NULL;
+    rex_source_view view;
+    rex_u64 cursor = 0U;
+    char scratch[4096];
     rex_buf output;
     rex_event event;
     rex_result result;
@@ -134,49 +138,61 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     request.shell = shell;
     request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = 10000U;
-    result = rex_spawn(core->port, &request, 1U, &proc, err);
+    result = rex_source_open(&source, core->port, 1U, sizeof(scratch), err);
+    if (result == REX_OK) {
+        request.source = source;
+        result = rex_spawn(core->port, &request, 1U, &proc, err);
+    }
     if (result != REX_OK) {
+        rex_source_release(source);
         self_test_failed(core, result, err);
         return result;
     }
     rex_buf_init(&output);
     deadline = rex_port_now_ms(core->port) + 10000U;
     for (;;) {
+        rex_size copied;
         int got;
-        if (saw_eof && saw_exit)
+
+        do {
+            copied = rex_source_read(source, cursor, scratch, sizeof(scratch), &view);
+            if (copied != 0U) {
+                rex_size keep = copied;
+
+                if (keep > 4096U - output.len)
+                    keep = 4096U - output.len;
+                if (rex_buf_append(&output, scratch, keep, err) != REX_OK) {
+                    result = REX_ERR_NOMEM;
+                    break;
+                }
+                cursor += copied;
+                result = rex_source_submit(source, cursor);
+                if (result != REX_OK)
+                    break;
+            }
+        } while (copied != 0U);
+        if (result != REX_OK)
             break;
-        got = rex_port_wait_event(core->port, &event, 100U);
-        if (got < 0) {
-            rex_error_set(err, REX_ERR_IO, "self-test event wait failed");
+        if (view.capture == REX_CAPTURE_FAILED
+            || view.capture == REX_CAPTURE_CANCELLED
+            || view.process == REX_PROCESS_WAIT_FAILED) {
+            rex_error_set(err, REX_ERR_IO, "self-test source reported an error");
             result = REX_ERR_IO;
             break;
         }
-        if (got == 0) {
-            if (rex_port_now_ms(core->port) >= deadline) {
-                rex_error_set(err, REX_ERR_TIMEOUT, "self-test timed out");
-                result = REX_ERR_TIMEOUT;
-                break;
-            }
-            continue;
+        saw_eof = (view.capture == REX_CAPTURE_EOF);
+        saw_exit = (view.process == REX_PROCESS_EXITED);
+        exit_code = view.exit_code;
+        if (saw_eof && saw_exit)
+            break;
+        if (rex_port_now_ms(core->port) >= deadline) {
+            rex_error_set(err, REX_ERR_TIMEOUT, "self-test timed out");
+            result = REX_ERR_TIMEOUT;
+            break;
         }
-        if (event.block != NULL) {
-            if (event.type == REX_EVENT_OUTPUT
-                && output.len < 4096U
-                && rex_buf_append(&output, event.block->data, event.block->len, err)
-                    != REX_OK) {
-                rex_block_release(&core->blocks, event.block);
-                result = REX_ERR_NOMEM;
-                break;
-            }
-            rex_block_release(&core->blocks, event.block);
-        }
-        if (event.type == REX_EVENT_OUTPUT_EOF)
-            saw_eof = 1;
-        else if (event.type == REX_EVENT_EXIT) {
-            saw_exit = 1;
-            exit_code = event.code;
-        } else if (event.type == REX_EVENT_ERROR) {
-            rex_error_set(err, REX_ERR_IO, "self-test process reported an error");
+        got = rex_port_wait_event(core->port, &event, 100U);
+        if (got < 0) {
+            rex_error_set(err, REX_ERR_IO, "self-test event wait failed");
             result = REX_ERR_IO;
             break;
         }
@@ -189,9 +205,9 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
             rex_error_set(err, REX_ERR_INVALID, "self-test output EOF missing");
             result = REX_ERR_INVALID;
         } else if (!saw_exit) {
-            rex_error_set(err, REX_ERR_INVALID, "self-test exit event missing");
+            rex_error_set(err, REX_ERR_INVALID, "self-test process exit missing");
             result = REX_ERR_INVALID;
-        } else if (exit_code != 0) {
+        } else if (exit_code != 0 || view.exit_signal != 0) {
             rex_error_set(err, REX_ERR_INVALID, "self-test command failed");
             result = REX_ERR_INVALID;
         }
@@ -206,6 +222,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         rex_log_flush(core->port, &line);
     }
     rex_proc_release(proc);
+    rex_source_release(source);
     rex_buf_free(&output);
     return result;
 }

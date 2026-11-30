@@ -106,80 +106,106 @@ static void test_stop_reason_names(void)
     CHECK(strcmp(rex_stop_reason_name((rex_stop_reason)99), "invalid") == 0);
 }
 
-static void test_fake_events(void)
+static void test_sources(void)
 {
-    rex_port *port;
+    rex_port *port = NULL;
+    rex_source *source = NULL;
+    rex_source *other = NULL;
+    rex_source *queued = NULL;
+    rex_source_view view;
     rex_event event;
     rex_error err;
+    rex_size written = 0U;
+    rex_size available = 0U;
+    char bytes[16];
+    unsigned index;
 
-    CHECK(rex_port_open(&port, &err) == REX_OK);
-    memset(&event, 0, sizeof(event));
-    event.type = REX_EVENT_SPAWNED;
-    event.token = 7U;
-    CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
-    memset(&event, 0, sizeof(event));
-    CHECK(rex_port_poll_event(port, &event) == 1);
-    CHECK(event.type == REX_EVENT_SPAWNED);
-    CHECK(event.token == 7U);
-
-    memset(&event, 0, sizeof(event));
-    event.type = REX_EVENT_EXIT;
-    event.token = 9U;
-    CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
-    memset(&event, 0, sizeof(event));
+    if (rex_port_open(&port, &err) != REX_OK) {
+        CHECK(0);
+        return;
+    }
+    if (rex_source_open(&source, port, 7U, 8U, &err) != REX_OK
+        || rex_source_open(&other, port, 9U, 8U, &err) != REX_OK
+        || rex_source_open(&queued, port, 11U, 8U, &err) != REX_OK) {
+        CHECK(0);
+        rex_source_release(source);
+        rex_source_release(other);
+        rex_source_release(queued);
+        rex_port_close(port);
+        return;
+    }
+    /* Output, capture failure and exit can share one notice. The accepted
+       prefix and true process result remain available after that notice. */
+    CHECK(rex_source_write(source, "prefix", 6U, &written) == REX_OK);
+    CHECK(written == 6U);
+    rex_source_finish(source, REX_ERR_IO, REX_SOURCE_ERROR_READ, 23UL);
+    rex_source_exited(source, 17, 0, REX_OK, 0UL);
     CHECK(rex_port_wait_event(port, &event, 0U) == 1);
-    CHECK(event.type == REX_EVENT_EXIT);
-    CHECK(event.token == 9U);
+    CHECK(event.source == source && event.token == 7U);
+    CHECK(rex_port_poll_event(port, &event) == 0);
+    CHECK(rex_source_read(source, 0U, bytes, sizeof(bytes), &view) == 6U);
+    CHECK(memcmp(bytes, "prefix", 6U) == 0);
+    CHECK(view.next_offset == 6U && view.earliest_offset == 0U);
+    CHECK(view.capture == REX_CAPTURE_FAILED);
+    CHECK(view.error_stage == REX_SOURCE_ERROR_READ && view.native_error == 23UL);
+    CHECK(view.result == REX_ERR_IO);
+    CHECK(view.process == REX_PROCESS_EXITED && view.exit_code == 17);
+    CHECK(rex_source_writable(source, 8U, &available, 0U) == REX_ERR_CLOSED);
+    CHECK(available == 0U);
+    CHECK(rex_source_write(source, "ignored", 7U, &written) == REX_ERR_CLOSED);
+    CHECK(written == 0U);
+    rex_source_finish(source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
+    rex_source_exited(source, 0, 0, REX_OK, 0UL);
+    (void)rex_source_read(source, 0U, NULL, 0U, &view);
+    CHECK(view.capture == REX_CAPTURE_FAILED && view.exit_code == 17);
+    CHECK(rex_source_read(source, 0U, bytes, sizeof(bytes), &view) == 6U);
+    CHECK(memcmp(bytes, "prefix", 6U) == 0);
 
-    /* Fill the ring, consume part of it, then post again: the next post
-       must compact the unconsumed tail instead of growing or dropping it. */
-    {
-        rex_u64 token;
+    /* Reads do not return capture credit, and an older submitted offset
+       cannot grant the same space twice. */
+    CHECK(rex_source_write(other, "abcdefgh", 8U, &written) == REX_OK);
+    CHECK(written == 8U);
+    CHECK(rex_source_read(other, 0U, bytes, sizeof(bytes), &view) == 8U);
+    CHECK(rex_source_write(other, "i", 1U, &written) == REX_ERR_AGAIN);
+    CHECK(written == 0U);
+    CHECK(rex_source_writable(other, 8U, &available, 0U) == REX_ERR_AGAIN);
+    CHECK(available == 0U);
+    CHECK(rex_source_submit(other, 4U) == REX_OK);
+    CHECK(rex_source_write(other, "ijkl", 4U, &written) == REX_OK);
+    CHECK(written == 4U);
+    CHECK(rex_source_submit(other, 0U) == REX_OK);
+    CHECK(rex_source_writable(other, 8U, &available, 0U) == REX_ERR_AGAIN);
+    CHECK(available == 0U);
+    CHECK(rex_source_read(other, 4U, bytes, sizeof(bytes), &view) == 8U);
+    CHECK(memcmp(bytes, "efghijkl", 8U) == 0);
+    CHECK(view.earliest_offset == 4U && view.next_offset == 12U);
+    CHECK(rex_port_poll_event(port, &event) == 1);
+    CHECK(event.source == other && event.token == 9U);
+    CHECK(rex_port_poll_event(port, &event) == 0);
 
-        for (token = 0U; token < 8U; ++token) {
-            memset(&event, 0, sizeof(event));
-            event.token = token;
-            CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
-        }
-        for (token = 0U; token < 2U; ++token) {
-            memset(&event, 0, sizeof(event));
-            CHECK(rex_port_poll_event(port, &event) == 1);
-            CHECK(event.token == token);
-        }
-        memset(&event, 0, sizeof(event));
-        event.token = 8U;
-        CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
-        for (token = 2U; token <= 8U; ++token) {
-            memset(&event, 0, sizeof(event));
-            CHECK(rex_port_poll_event(port, &event) == 1);
-            CHECK(event.token == token);
-        }
-        CHECK(rex_port_poll_event(port, &event) == 0);
+    /* Repeated updates coalesce per source, and a polled source can queue
+       its next update without retaining an old event allocation. */
+    for (index = 0U; index < 1000U; ++index) {
+        CHECK(rex_source_submit(other, 12U + index) == REX_OK);
+        CHECK(rex_source_write(other, "x", 1U, &written) == REX_OK);
+        CHECK(written == 1U);
     }
-
-    /* Keeping a small live tail while posting must not grow the ring. */
-    {
-        rex_u64 token;
-
-        for (token = 0U; token < 3U; ++token) {
-            memset(&event, 0, sizeof(event));
-            event.token = token;
-            CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
-        }
-        for (token = 3U; token < 1003U; ++token) {
-            memset(&event, 0, sizeof(event));
-            event.token = token;
-            CHECK(rex_port_post_event(port, &event, &err) == REX_OK);
-            CHECK(rex_port_poll_event(port, &event) == 1);
-            CHECK(event.token == token - 3U);
-        }
-        CHECK(rex_port_test_event_capacity(port) <= 8U);
-        for (token = 1000U; token < 1003U; ++token) {
-            CHECK(rex_port_poll_event(port, &event) == 1);
-            CHECK(event.token == token);
-        }
-        CHECK(rex_port_poll_event(port, &event) == 0);
-    }
+    CHECK(rex_source_write(queued, "tail", 4U, &written) == REX_OK);
+    CHECK(written == 4U);
+    rex_source_finish(queued, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
+    rex_source_exited(queued, 0, 0, REX_OK, 0UL);
+    rex_source_finish(other, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
+    rex_source_exited(other, 0, 0, REX_OK, 0UL);
+    CHECK(rex_port_poll_event(port, &event) == 1);
+    CHECK(event.source == other && event.token == 9U);
+    CHECK(rex_port_poll_event(port, &event) == 1);
+    CHECK(event.source == queued && event.token == 11U);
+    CHECK(rex_port_poll_event(port, &event) == 0);
+    (void)rex_source_read(other, 0U, NULL, 0U, &view);
+    CHECK(view.capture == REX_CAPTURE_EOF && view.process == REX_PROCESS_EXITED);
+    rex_source_release(source);
+    rex_source_release(other);
+    rex_source_release(queued);
     rex_port_close(port);
 }
 
@@ -283,7 +309,7 @@ int main(void)
     test_buf_consume();
     test_build_version();
     test_stop_reason_names();
-    test_fake_events();
+    test_sources();
     test_config();
     if (failures != 0) {
         fprintf(stderr, "%d core test failure(s)\n", failures);

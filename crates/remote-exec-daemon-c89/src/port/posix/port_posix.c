@@ -64,17 +64,10 @@ static void posix_fail(rex_error *err, const char *stage)
 struct rex_port {
     rex_log_level level;
     rex_block_pool *blocks;
-    pthread_mutex_t mutex;
+    rex_source_queue sources;
     int wake_read;
     int wake_write;
     rex_bool wake_valid;
-    rex_event *events;
-    rex_size head;
-    rex_size count;
-    rex_size capacity;
-#if defined(REX_PORT_TEST)
-    unsigned fail_output_posts;
-#endif
 };
 
 static void set_nonblocking(int fd)
@@ -113,43 +106,11 @@ static void wake_byte(rex_port *port)
         log_posix_failure(__FILE__, __LINE__, "write(port wake)", errno, (unsigned long)port->wake_write);
 }
 
-static rex_bool ensure_events(rex_port *port, rex_error *err)
-{
-    rex_size capacity;
-    rex_event *events;
-
-    if (port->head == port->count) {
-        port->head = 0U;
-        port->count = 0U;
-    }
-    if (port->count < port->capacity)
-        return REX_TRUE;
-    if (port->head > 0U) {
-        memmove(
-            port->events,
-            port->events + port->head,
-            (port->count - port->head) * sizeof(*port->events)
-        );
-        port->count -= port->head;
-        port->head = 0U;
-        if (port->count < port->capacity)
-            return REX_TRUE;
-    }
-    capacity = (port->capacity == 0U) ? 8U : port->capacity * 2U;
-    events = (rex_event *)realloc(port->events, capacity * sizeof(*events));
-    if (events == NULL) {
-        rex_error_set(err, REX_ERR_NOMEM, "port event allocation failed");
-        return REX_FALSE;
-    }
-    port->events = events;
-    port->capacity = capacity;
-    return REX_TRUE;
-}
-
 rex_result rex_port_open(rex_port **out, rex_error *err)
 {
     rex_port *port;
     int pipe_fds[2];
+    rex_result result;
 
     if (out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid port output");
@@ -171,21 +132,12 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
     set_nonblocking(port->wake_write);
     set_cloexec(port->wake_read);
     set_cloexec(port->wake_write);
-    {
-        int rc = pthread_mutex_init(&port->mutex, NULL);
-        if (rc != 0) {
-            close(port->wake_read);
-            close(port->wake_write);
-            free(port);
-            snprintf(
-                posix_error_text,
-                sizeof(posix_error_text),
-                "port mutex init failed (error %d)",
-                rc
-            );
-            rex_error_set(err, REX_ERR_IO, posix_error_text);
-            return REX_ERR_IO;
-        }
+    result = rex_source_queue_init(&port->sources, err);
+    if (result != REX_OK) {
+        close(port->wake_read);
+        close(port->wake_write);
+        free(port);
+        return result;
     }
     port->wake_valid = REX_TRUE;
     port->level = REX_LOG_INFO;
@@ -204,18 +156,13 @@ void rex_port_close(rex_port *port)
 {
     if (port == NULL)
         return;
+    rex_source_queue_free(&port->sources);
     if (port->wake_valid) {
         if (close(port->wake_read) != 0)
             log_posix_failure(__FILE__, __LINE__, "close(wake_read)", errno, (unsigned long)port->wake_read);
         if (close(port->wake_write) != 0)
             log_posix_failure(__FILE__, __LINE__, "close(wake_write)", errno, (unsigned long)port->wake_write);
-        {
-            int rc = pthread_mutex_destroy(&port->mutex);
-            if (rc != 0)
-                log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy(port)", rc, 0UL);
-        }
     }
-    free(port->events);
     free(port);
 }
 
@@ -266,40 +213,10 @@ void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool)
         port->blocks = pool;
 }
 
-rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error *err)
+rex_source_queue *rex_port_sources(rex_port *port)
 {
-    if (port == NULL || event == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid event post");
-        return REX_ERR_INVALID;
-    }
-    pthread_mutex_lock(&port->mutex);
-#if defined(REX_PORT_TEST)
-    if (event->type == REX_EVENT_OUTPUT && port->fail_output_posts != 0U) {
-        --port->fail_output_posts;
-        pthread_mutex_unlock(&port->mutex);
-        rex_error_set(err, REX_ERR_NOMEM, "injected output event failure");
-        return REX_ERR_NOMEM;
-    }
-#endif
-    if (!ensure_events(port, err)) {
-        pthread_mutex_unlock(&port->mutex);
-        return REX_ERR_NOMEM;
-    }
-    port->events[port->count] = *event;
-    ++port->count;
-    pthread_mutex_unlock(&port->mutex);
-    wake_byte(port);
-    return REX_OK;
+    return port != NULL ? &port->sources : NULL;
 }
-
-#if defined(REX_PORT_TEST)
-void rex_port_test_fail_output_posts(rex_port *port, unsigned count)
-{
-    pthread_mutex_lock(&port->mutex);
-    port->fail_output_posts = count;
-    pthread_mutex_unlock(&port->mutex);
-}
-#endif
 
 void rex_port_wake(rex_port *port)
 {
@@ -316,8 +233,6 @@ typedef struct rex_wait rex_wait;
 
 struct rex_wait {
     pthread_mutex_t mutex;
-    rex_port *port;
-    rex_u64 token;
     pid_t pid;
     rex_proc *proc;
     unsigned refs;
@@ -325,7 +240,7 @@ struct rex_wait {
 
 struct rex_proc {
     rex_port *port;
-    rex_u64 token;
+    rex_source *source;
     pid_t pid;
     int stdin_fd;
     int output_fd;
@@ -341,114 +256,7 @@ struct rex_proc {
     rex_bool stdin_abort;
     rex_bool stopping;
     rex_bool output_finish;
-    rex_u32 output_window_bytes;
-    rex_u64 output_produced;
-    rex_u64 output_limit;
-    rex_u64 output_pending;
-    rex_bool capture_failed;
 };
-
-/* Only the reader produces bytes; the loop can only increase the limit.
-   Its read budget therefore remains valid until that reader posts output. */
-static rex_size proc_output_budget(rex_proc *proc, rex_size capacity)
-{
-    rex_u64 available;
-
-    pthread_mutex_lock(&proc->mutex);
-    available = proc->output_limit > proc->output_produced
-        ? proc->output_limit - proc->output_produced : 0U;
-    if (proc->output_window_bytes != 0U && available < capacity)
-        capacity = (rex_size)available;
-    pthread_mutex_unlock(&proc->mutex);
-    return capacity;
-}
-
-void rex_proc_output_advance(rex_proc *proc, rex_u64 submitted_offset)
-{
-    rex_u64 limit;
-
-    if (proc == NULL)
-        return;
-    pthread_mutex_lock(&proc->mutex);
-    if (proc->output_window_bytes != 0U) {
-        limit = submitted_offset + (rex_u64)proc->output_window_bytes;
-        if (limit < submitted_offset)
-            limit = (rex_u64)-1;
-        if (limit > proc->output_limit)
-            proc->output_limit = limit;
-    }
-    pthread_mutex_unlock(&proc->mutex);
-}
-
-void rex_proc_output_consumed(rex_proc *proc, rex_size len)
-{
-    if (proc == NULL)
-        return;
-    pthread_mutex_lock(&proc->mutex);
-    if (proc->output_pending >= (rex_u64)len)
-        proc->output_pending -= (rex_u64)len;
-    pthread_mutex_unlock(&proc->mutex);
-}
-
-rex_bool rex_proc_output_failed(rex_proc *proc)
-{
-    rex_bool failed;
-
-    if (proc == NULL)
-        return REX_FALSE;
-    pthread_mutex_lock(&proc->mutex);
-    failed = proc->capture_failed && proc->output_pending == 0U;
-    pthread_mutex_unlock(&proc->mutex);
-    return failed;
-}
-
-static rex_bool post_proc_event(
-    rex_proc *proc,
-    rex_event_type type,
-    rex_block *block,
-    rex_size len,
-    int code,
-    int signal_number,
-    rex_result result
-)
-{
-    rex_event event;
-
-    memset(&event, 0, sizeof(event));
-    event.type = type;
-    event.token = proc->token;
-    event.proc = proc;
-    event.block = block;
-    event.len = len;
-    event.code = code;
-    event.signal = signal_number;
-    event.result = result;
-    if (type == REX_EVENT_OUTPUT) {
-        pthread_mutex_lock(&proc->mutex);
-        proc->output_produced += (rex_u64)len;
-        proc->output_pending += (rex_u64)len;
-        pthread_mutex_unlock(&proc->mutex);
-    }
-    {
-        rex_result post_result = rex_port_post_event(proc->port, &event, NULL);
-        if (post_result == REX_OK)
-            return REX_TRUE;
-        log_posix_failure(__FILE__, __LINE__, "rex_port_post_event",
-            (int)post_result, (unsigned long)event.token);
-        if (type == REX_EVENT_OUTPUT || type == REX_EVENT_OUTPUT_EOF
-            || type == REX_EVENT_ERROR) {
-            pthread_mutex_lock(&proc->mutex);
-            if (type == REX_EVENT_OUTPUT)
-                proc->output_pending -= (rex_u64)len;
-            proc->capture_failed = REX_TRUE;
-            pthread_mutex_unlock(&proc->mutex);
-            rex_port_wake(proc->port);
-        }
-        if (block != NULL)
-            rex_block_release(proc->port->blocks, block);
-    }
-    return REX_FALSE;
-}
 
 static rex_bool proc_is_stopping(rex_proc *proc)
 {
@@ -506,7 +314,12 @@ static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
         do {
             ready = poll(&pfd, 1, 100);
         } while (ready < 0 && errno == EINTR);
-        if (ready <= 0)
+        if (ready < 0) {
+            log_posix_failure(__FILE__, __LINE__, "poll(stdin)", errno,
+                (unsigned long)proc->stdin_fd);
+            return 0;
+        }
+        if (ready == 0)
             continue;
         written = write(proc->stdin_fd, data + offset, len - offset);
         if (written < 0) {
@@ -514,10 +327,15 @@ static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
                 continue;
+            log_posix_failure(__FILE__, __LINE__, "write(stdin)", errno,
+                (unsigned long)proc->stdin_fd);
             return 0;
         }
-        if (written == 0)
+        if (written == 0) {
+            log_posix_failure(__FILE__, __LINE__, "write(stdin)", EIO,
+                (unsigned long)proc->stdin_fd);
             return 0;
+        }
         offset += (rex_size)written;
     }
     return 1;
@@ -526,8 +344,6 @@ static int write_batch(rex_proc *proc, const rex_u8 *data, rex_size len)
 static void *reader_main(void *argument)
 {
     rex_proc *proc = (rex_proc *)argument;
-    rex_bool eof_reported = REX_FALSE;
-    rex_bool output_failed = REX_FALSE;
     rex_bool finish_selected = REX_FALSE;
     rex_size finish_remaining = 0U;
 
@@ -536,6 +352,8 @@ static void *reader_main(void *argument)
         ssize_t count = 0;
         struct pollfd pfd;
         int ready;
+        rex_size limit = 0U;
+        rex_result writable;
 
         while (block == NULL && !proc_is_stopping(proc)) {
             block = rex_block_acquire(proc->port->blocks);
@@ -544,19 +362,44 @@ static void *reader_main(void *argument)
         }
         if (block == NULL)
             break;
+        if (proc_is_stopping(proc)) {
+            rex_block_release(proc->port->blocks, block);
+            break;
+        }
         if (!finish_selected && proc_output_finish(proc)) {
             int available = 0;
-            if (ioctl(proc->output_fd, FIONREAD, &available) == 0
-                && available > 0)
+
+            if (ioctl(proc->output_fd, FIONREAD, &available) != 0) {
+                int saved = errno;
+
+                rex_block_release(proc->port->blocks, block);
+                rex_source_finish(proc->source, REX_ERR_IO,
+                    REX_SOURCE_ERROR_READ, (unsigned long)saved);
+                break;
+            }
+            if (available > 0)
                 finish_remaining = (rex_size)available;
             finish_selected = REX_TRUE;
         }
         if (finish_selected && finish_remaining == 0U) {
             rex_block_release(proc->port->blocks, block);
-            post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
-            eof_reported = REX_TRUE;
+            rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
             break;
         }
+        /* Check before polling so source closure also stops an idle pipe.
+           Only this reader consumes capacity; submits can increase it. */
+        writable = rex_source_writable(proc->source, block->cap, &limit, 100U);
+        if (writable != REX_OK) {
+            rex_block_release(proc->port->blocks, block);
+            if (writable == REX_ERR_AGAIN)
+                continue;
+            if (writable != REX_ERR_CLOSED)
+                rex_source_finish(proc->source, writable,
+                    REX_SOURCE_ERROR_READ, 0UL);
+            break;
+        }
+        if (finish_selected && limit > finish_remaining)
+            limit = finish_remaining;
         pfd.fd = proc->output_fd;
         pfd.events = POLLIN;
         pfd.revents = 0;
@@ -570,46 +413,58 @@ static void *reader_main(void *argument)
             continue;
         }
         if (ready < 0) {
+            int saved = errno;
+
             rex_block_release(proc->port->blocks, block);
-            post_proc_event(proc, REX_EVENT_ERROR, NULL, 0U, 0, 0, REX_ERR_IO);
-            output_failed = REX_TRUE;
+            rex_source_finish(proc->source, REX_ERR_IO,
+                REX_SOURCE_ERROR_READ, (unsigned long)saved);
             break;
         }
-        {
-            rex_size limit = proc_output_budget(proc, block->cap);
-            if (limit == 0U) {
-                rex_block_release(proc->port->blocks, block);
-                poll(NULL, 0, 1);
-                continue;
-            }
-            if (finish_selected && limit > finish_remaining)
-                limit = finish_remaining;
-            do {
-                count = read(proc->output_fd, block->data, limit);
-            } while (count < 0 && errno == EINTR);
-        }
+        do {
+            count = read(proc->output_fd, block->data, limit);
+        } while (count < 0 && errno == EINTR);
         if (count > 0) {
-            block->len = (rex_size)count;
+            rex_size offset = 0U;
+
             if (finish_selected && finish_remaining >= (rex_size)count)
                 finish_remaining -= (rex_size)count;
-            if (!post_proc_event(proc, REX_EVENT_OUTPUT, block, block->len, 0, 0, REX_OK)) {
-                output_failed = REX_TRUE;
-                break;
+            while (offset < (rex_size)count && !proc_is_stopping(proc)) {
+                rex_size written = 0U;
+                rex_result result = rex_source_write(proc->source,
+                    block->data + offset, (rex_size)count - offset, &written);
+
+                offset += written;
+                if (result == REX_ERR_CLOSED)
+                    break;
+                if (result == REX_ERR_AGAIN) {
+                    poll(NULL, 0, 1);
+                    continue;
+                }
+                if (result != REX_OK || written == 0U) {
+                    rex_source_finish(proc->source,
+                        result != REX_OK ? result : REX_ERR_INTERNAL,
+                        REX_SOURCE_ERROR_READ, 0UL);
+                    break;
+                }
             }
+            /* The common source owns captured bytes; blocks are scratch. */
+            rex_block_release(proc->port->blocks, block);
+            if (offset != (rex_size)count)
+                break;
             continue;
         }
-        rex_block_release(proc->port->blocks, block);
         if (count < 0) {
-            post_proc_event(proc, REX_EVENT_ERROR, NULL, 0U, 0, 0, REX_ERR_IO);
-            output_failed = REX_TRUE;
+            int saved = errno;
+
+            rex_block_release(proc->port->blocks, block);
+            rex_source_finish(proc->source, REX_ERR_IO,
+                REX_SOURCE_ERROR_READ, (unsigned long)saved);
             break;
         }
-        post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
-        eof_reported = REX_TRUE;
+        rex_block_release(proc->port->blocks, block);
+        rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
         break;
     }
-    if (!eof_reported && !output_failed)
-        post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
     if (proc->output_fd >= 0) {
         close(proc->output_fd);
         proc->output_fd = -1;
@@ -639,19 +494,11 @@ static void *writer_main(void *argument)
         if (batch.len != 0U) {
             int ok = write_batch(proc, batch.data, batch.len);
             rex_buf_free(&batch);
-            post_proc_event(
-                proc,
-                REX_EVENT_STDIN_DONE,
-                NULL,
-                0U,
-                0,
-                0,
-                ok ? REX_OK : REX_ERR_IO
-            );
             if (!ok) {
                 pthread_mutex_lock(&proc->mutex);
                 proc->stdin_closed = REX_TRUE;
                 pthread_mutex_unlock(&proc->mutex);
+                closed = REX_TRUE;
             }
         }
         if (closed && batch.len == 0U) {
@@ -659,7 +506,6 @@ static void *writer_main(void *argument)
                 close(proc->stdin_fd);
                 proc->stdin_fd = -1;
             }
-            post_proc_event(proc, REX_EVENT_STDIN_DONE, NULL, 0U, 0, 0, REX_OK);
             break;
         }
     }
@@ -676,11 +522,9 @@ static rex_wait *wait_create(rex_proc *proc)
         free(wait);
         return NULL;
     }
-    wait->port = proc->port;
-    wait->token = proc->token;
     wait->pid = proc->pid;
     wait->proc = proc;
-    wait->refs = 2U;
+    wait->refs = 1U;
     return wait;
 }
 
@@ -691,7 +535,6 @@ static void wait_detach(rex_wait *wait)
     if (wait == NULL)
         return;
     pthread_mutex_lock(&wait->mutex);
-    wait->port = NULL;
     wait->proc = NULL;
     free_here = (--wait->refs == 0U);
     pthread_mutex_unlock(&wait->mutex);
@@ -705,39 +548,43 @@ static void *waiter_main(void *argument)
 {
     rex_wait *wait = (rex_wait *)argument;
     int status = 0;
-    int code = 1;
+    int code = 0;
     int signal_number = 0;
+    int wait_error = 0;
+    rex_result wait_result = REX_OK;
     pid_t result;
-    rex_event event;
     rex_bool free_here;
 
-    do {
+    for (;;) {
         result = waitpid(wait->pid, &status, 0);
-    } while (result < 0 && errno == EINTR);
-    if (result >= 0) {
-        if (WIFEXITED(status))
+        if (result < 0) {
+            if (errno == EINTR)
+                continue;
+            wait_error = errno;
+            wait_result = REX_ERR_IO;
+            break;
+        }
+        if (result > 0 && WIFEXITED(status)) {
             code = WEXITSTATUS(status);
-        else if (WIFSIGNALED(status)) {
+            break;
+        }
+        if (result > 0 && WIFSIGNALED(status)) {
             signal_number = WTERMSIG(status);
-            code = 0;
+            break;
         }
     }
-    memset(&event, 0, sizeof(event));
-    event.type = REX_EVENT_EXIT;
-    event.token = wait->token;
-    event.code = code;
-    event.signal = signal_number;
-    event.result = REX_OK;
 
+    /* Detach takes the same lock before releasing the process's source ref. */
     pthread_mutex_lock(&wait->mutex);
     if (wait->proc != NULL) {
-        pthread_mutex_lock(&wait->proc->mutex);
-        wait->proc->pid = 0;
-        pthread_mutex_unlock(&wait->proc->mutex);
-        event.proc = wait->proc;
+        if (wait_result == REX_OK) {
+            pthread_mutex_lock(&wait->proc->mutex);
+            wait->proc->pid = 0;
+            pthread_mutex_unlock(&wait->proc->mutex);
+        }
+        rex_source_exited(wait->proc->source, code, signal_number,
+            wait_result, (unsigned long)wait_error);
     }
-    if (wait->port != NULL)
-        (void)rex_port_post_event(wait->port, &event, NULL);
     free_here = (--wait->refs == 0U);
     pthread_mutex_unlock(&wait->mutex);
     if (free_here) {
@@ -785,6 +632,7 @@ static void proc_cancel_io(rex_proc *proc)
     proc->stdin_abort = REX_TRUE;
     pthread_cond_broadcast(&proc->cond);
     pthread_mutex_unlock(&proc->mutex);
+    rex_source_cancel(proc->source);
 }
 
 static void proc_cancel(rex_proc *proc)
@@ -801,6 +649,7 @@ static void proc_cancel(rex_proc *proc)
     pthread_cond_broadcast(&proc->cond);
     pthread_mutex_unlock(&proc->mutex);
     kill_group(pid);
+    rex_source_cancel(proc->source);
 }
 
 int rex_spawn_helper(int argc, char **argv)
@@ -944,9 +793,11 @@ rex_result rex_spawn(
     rex_proc *proc;
     int child_error = 0;
 
+    REX_UNUSED(token);
     if (out != NULL)
         *out = NULL;
-    if (port == NULL || req == NULL || req->command == NULL || out == NULL) {
+    if (port == NULL || req == NULL || req->command == NULL
+        || req->source == NULL || out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
         return REX_ERR_INVALID;
     }
@@ -1068,9 +919,7 @@ rex_result rex_spawn(
         return REX_ERR_NOMEM;
     }
     proc->port = port;
-    proc->token = token;
-    proc->output_window_bytes = req->output_window_bytes;
-    proc->output_limit = (rex_u64)req->output_window_bytes;
+    proc->source = req->source;
     proc->pid = pid;
     proc->stdin_fd = stdin_pipe[1];
     proc->output_fd = output_pipe[0];
@@ -1111,6 +960,7 @@ rex_result rex_spawn(
     }
     rex_buf_init(&proc->stdin_queue);
     set_nonblocking(proc->stdin_fd);
+    rex_source_retain(proc->source);
     proc->wait = wait_create(proc);
     if (proc->wait == NULL) {
         int status = 0;
@@ -1128,15 +978,22 @@ rex_result rex_spawn(
         pthread_cond_destroy(&proc->cond);
         pthread_mutex_destroy(&proc->mutex);
         rex_error_set(err, REX_ERR_NOMEM, "waiter allocation failed");
+        rex_source_release(proc->source);
         free(proc);
         return REX_ERR_NOMEM;
     }
     {
         pthread_t waiter;
-        int rc = pthread_create(&waiter, NULL, waiter_main, proc->wait);
+        int rc;
+
+        /* Reserve the thread's ref before it can race to completion. */
+        proc->wait->refs = 2U;
+        rc = pthread_create(&waiter, NULL, waiter_main, proc->wait);
         if (rc != 0) {
             int status = 0;
             pid_t waited;
+            /* No waiter took the reserved ref. */
+            proc->wait->refs = 1U;
             wait_detach(proc->wait);
             proc->wait = NULL;
             proc_cancel(proc);
@@ -1158,6 +1015,7 @@ rex_result rex_spawn(
                 rc
             );
             rex_error_set(err, REX_ERR_IO, posix_error_text);
+            rex_source_release(proc->source);
             free(proc);
             return REX_ERR_IO;
         }
@@ -1199,7 +1057,6 @@ rex_result rex_spawn(
     }
     proc->reader_started = REX_TRUE;
     *out = proc;
-    post_proc_event(proc, REX_EVENT_SPAWNED, NULL, 0U, 0, 0, REX_OK);
     return REX_OK;
 }
 
@@ -1305,6 +1162,7 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
     rc = pthread_mutex_destroy(&proc->mutex);
     if (rc != 0)
         log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
+    rex_source_release(proc->source);
     free(proc);
 }
 
@@ -1320,24 +1178,9 @@ void rex_proc_release_retired(rex_proc *proc)
 
 int rex_port_poll_event(rex_port *port, rex_event *event)
 {
-    int found;
-
     if (port == NULL || event == NULL)
         return 0;
-    pthread_mutex_lock(&port->mutex);
-    found = 0;
-    if (port->head != port->count) {
-        *event = port->events[port->head];
-        port->events[port->head].block = NULL;
-        ++port->head;
-        if (port->head == port->count) {
-            port->head = 0U;
-            port->count = 0U;
-        }
-        found = 1;
-    }
-    pthread_mutex_unlock(&port->mutex);
-    return found;
+    return rex_source_queue_poll(&port->sources, &event->source, &event->token);
 }
 
 int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)

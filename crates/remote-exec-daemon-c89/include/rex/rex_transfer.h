@@ -18,18 +18,11 @@ typedef rex_result (*rex_transfer_send_fn)(
     rex_error *err
 );
 typedef rex_u32 (*rex_transfer_window_fn)(void *ctx, rex_u32 stream_id);
-typedef rex_result (*rex_transfer_consume_fn)(
-    void *ctx,
-    rex_u32 stream_id,
-    rex_size len,
-    rex_error *err
-);
 
 typedef struct {
     void *ctx;
     rex_transfer_send_fn send;
     rex_transfer_window_fn window;
-    rex_transfer_consume_fn consume;
 } rex_transfer_io;
 
 typedef struct {

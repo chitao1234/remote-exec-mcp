@@ -10,6 +10,10 @@ struct rex_mutex {
     HMTX value;
 };
 
+struct rex_condition {
+    HEV value;
+};
+
 rex_result rex_mutex_init(rex_mutex **out, rex_error *err)
 {
     rex_mutex *mutex;
@@ -48,7 +52,9 @@ rex_result rex_mutex_lock(rex_mutex *mutex)
 
     if (mutex == NULL)
         return REX_ERR_INVALID;
-    rc = DosRequestMutexSem(mutex->value, SEM_INDEFINITE_WAIT);
+    do {
+        rc = DosRequestMutexSem(mutex->value, SEM_INDEFINITE_WAIT);
+    } while (rc == ERROR_INTERRUPT);
     return (rc == NO_ERROR) ? REX_OK : REX_ERR_IO;
 }
 
@@ -60,4 +66,101 @@ rex_result rex_mutex_unlock(rex_mutex *mutex)
         return REX_ERR_INVALID;
     rc = DosReleaseMutexSem(mutex->value);
     return (rc == NO_ERROR) ? REX_OK : REX_ERR_IO;
+}
+
+rex_result rex_condition_init(rex_condition **out, rex_error *err)
+{
+    rex_condition *condition;
+    APIRET rc;
+
+    if (out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid condition output");
+        return REX_ERR_INVALID;
+    }
+    *out = NULL;
+    condition = (rex_condition *)calloc(1U, sizeof(*condition));
+    if (condition == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "condition allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    rc = DosCreateEventSem(NULL, &condition->value, 0UL, FALSE);
+    if (rc != NO_ERROR) {
+        free(condition);
+        rex_error_set(err, REX_ERR_IO, "condition initialization failed");
+        return REX_ERR_IO;
+    }
+    *out = condition;
+    return REX_OK;
+}
+
+void rex_condition_destroy(rex_condition *condition)
+{
+    if (condition == NULL)
+        return;
+    DosCloseEventSem(condition->value);
+    free(condition);
+}
+
+rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex,
+    rex_u32 timeout_ms)
+{
+    APIRET rc;
+    ULONG posted = 0U;
+    ULONG remaining = (ULONG)timeout_ms;
+    ULONG started = 0U;
+    rex_bool timed = REX_FALSE;
+
+    if (condition == NULL || locked_mutex == NULL)
+        return REX_ERR_INVALID;
+    /* Reset while still owning the predicate mutex. The publisher uses that
+       mutex too, so a signal after unlock remains posted until this wait. */
+    do {
+        rc = DosResetEventSem(condition->value, &posted);
+    } while (rc == ERROR_INTERRUPT);
+    if (rc != NO_ERROR && rc != ERROR_ALREADY_RESET)
+        return REX_ERR_IO;
+    if (rex_mutex_unlock(locked_mutex) != REX_OK)
+        return REX_ERR_IO;
+    if (timeout_ms != 0U) {
+        timed = DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &started,
+            (ULONG)sizeof(started)) == NO_ERROR;
+    }
+    for (;;) {
+        rc = DosWaitEventSem(condition->value, remaining);
+        if (rc != ERROR_INTERRUPT)
+            break;
+        if (timed) {
+            ULONG now = 0U;
+            ULONG elapsed;
+
+            if (DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &now,
+                    (ULONG)sizeof(now)) != NO_ERROR) {
+                rc = ERROR_INTERRUPT;
+                break;
+            }
+            elapsed = now - started;
+            if (elapsed >= (ULONG)timeout_ms) {
+                rc = ERROR_TIMEOUT;
+                break;
+            }
+            remaining = (ULONG)timeout_ms - elapsed;
+        }
+    }
+    if (rex_mutex_lock(locked_mutex) != REX_OK)
+        return REX_ERR_IO;
+    if (rc == NO_ERROR)
+        return REX_OK;
+    return rc == ERROR_TIMEOUT ? REX_ERR_TIMEOUT : REX_ERR_IO;
+}
+
+rex_result rex_condition_signal(rex_condition *condition)
+{
+    APIRET rc;
+
+    if (condition == NULL)
+        return REX_ERR_INVALID;
+    do {
+        rc = DosPostEventSem(condition->value);
+    } while (rc == ERROR_INTERRUPT);
+    return rc == NO_ERROR || rc == ERROR_ALREADY_POSTED ? REX_OK : REX_ERR_IO;
 }

@@ -87,10 +87,14 @@ typedef struct {
     char daemon_command[PEER_PATH_BYTES];
 } peer_environment;
 
-typedef struct {
+typedef struct peer {
     rex_port *port;
     rex_block_pool blocks;
     rex_proc *daemon;
+    rex_source *daemon_source;
+    rex_u64 daemon_log_cursor;
+    struct peer *daemon_owner;
+    int daemon_capture_failed;
     int daemon_exited;
     int daemon_exit_code;
     int transport_failed;
@@ -494,22 +498,48 @@ static void append_log(peer *self, const rex_u8 *data, rex_size len)
     rex_buf_append(&self->daemon_log, data, len, NULL);
 }
 
+static void capture_daemon_log(peer *self)
+{
+    peer *owner = self->daemon_owner != NULL ? self->daemon_owner : self;
+    rex_source_view view;
+    rex_size copied;
+    char scratch[4096];
+
+    if (owner->daemon_source == NULL)
+        return;
+    do {
+        copied = rex_source_read(owner->daemon_source, owner->daemon_log_cursor,
+            scratch, sizeof(scratch), &view);
+        if (copied != 0U) {
+            append_log(owner, (const rex_u8 *)scratch, copied);
+            owner->daemon_log_cursor += copied;
+            (void)rex_source_submit(owner->daemon_source, owner->daemon_log_cursor);
+        }
+    } while (copied != 0U);
+    if (view.process == REX_PROCESS_EXITED) {
+        owner->daemon_exited = 1;
+        owner->daemon_exit_code = view.exit_code;
+    }
+    if (!owner->daemon_capture_failed && (view.capture == REX_CAPTURE_FAILED
+            || view.process == REX_PROCESS_WAIT_FAILED)) {
+        owner->daemon_capture_failed = 1;
+        FAIL(owner, "daemon log capture or wait failed");
+    }
+    if (self != owner) {
+        self->daemon_exited = owner->daemon_exited;
+        self->daemon_exit_code = owner->daemon_exit_code;
+    }
+}
+
 static void drain_port(peer *self)
 {
     rex_event event;
 
     if (self->port == NULL)
         return;
-    while (rex_port_poll_event(self->port, &event)) {
-        if (event.type == REX_EVENT_OUTPUT && event.block != NULL)
-            append_log(self, event.block->data, event.block->len);
-        if (event.type == REX_EVENT_EXIT && event.proc == self->daemon) {
-            self->daemon_exited = 1;
-            self->daemon_exit_code = event.code;
-        }
-        if (event.block != NULL)
-            rex_block_release(&self->blocks, event.block);
-    }
+    while (rex_port_poll_event(self->port, &event))
+        capture_daemon_log(self);
+    capture_daemon_log(self);
 }
 
 /* 1 = received, 0 = timeout or closed. */
@@ -1235,12 +1265,8 @@ static void peer_sleep(peer *self, rex_u32 ms)
         rex_u32 step = (deadline - now > 50U) ? 50U : (rex_u32)(deadline - now);
 
         memset(&event, 0, sizeof(event));
-        if (rex_port_wait_event(self->port, &event, step)) {
-            if (event.type == REX_EVENT_OUTPUT && event.block != NULL)
-                append_log(self, event.block->data, event.block->len);
-            if (event.block != NULL)
-                rex_block_release(&self->blocks, event.block);
-        }
+        (void)rex_port_wait_event(self->port, &event, step);
+        drain_port(self);
     }
 }
 
@@ -3373,8 +3399,18 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
     request.spawn_timeout_ms = PEER_SPAWN_TIMEOUT_MS;
     {
         rex_error error;
+        rex_result result;
+
         rex_error_clear(&error);
-        if (rex_spawn(self->port, &request, 1U, &self->daemon, &error) != REX_OK) {
+        result = rex_source_open(&self->daemon_source, self->port,
+            1U, PEER_DAEMON_LOG_BYTES, &error);
+        if (result == REX_OK) {
+            request.source = self->daemon_source;
+            result = rex_spawn(self->port, &request, 1U, &self->daemon, &error);
+        }
+        if (result != REX_OK) {
+            rex_source_release(self->daemon_source);
+            self->daemon_source = NULL;
             failf_at(
                 self,
                 __FILE__,
@@ -4040,6 +4076,8 @@ static void close_peer(peer *self, const char *config_path)
         self->daemon = NULL;
     }
     drain_port(self);
+    rex_source_release(self->daemon_source);
+    self->daemon_source = NULL;
     if (self->port != NULL) {
         rex_port_close(self->port);
         self->port = NULL;
@@ -4188,6 +4226,7 @@ static void init_connection_peer(peer *target, peer *source)
 
     memset(target, 0, sizeof(*target));
     target->port = source->port;
+    target->daemon_owner = source->daemon_owner != NULL ? source->daemon_owner : source;
     target->blocks = source->blocks;
     target->environment = source->environment;
     target->direct = source->direct;
@@ -6461,6 +6500,7 @@ static void test_spawn_watchdog(peer *self)
 #if defined(REX_PLATFORM_OS2) && defined(REX_OS2_TEST)
     rex_spawn_req request;
     rex_proc *proc = (rex_proc *)1;
+    rex_source *source = NULL;
     rex_error error;
     rex_result result;
 
@@ -6470,6 +6510,10 @@ static void test_spawn_watchdog(peer *self)
     request.workdir = self->config_workdir;
     request.spawn_timeout_ms = 1000U;
     rex_error_clear(&error);
+    result = rex_source_open(&source, self->port, 0U, 4096U, &error);
+    if (!CHECK_INT(self, "watchdog source", REX_OK, result))
+        return;
+    request.source = source;
     rex_port_test_fail_watchdog(1);
     result = rex_spawn(self->port, &request, 0U, &proc, &error);
     rex_port_test_fail_watchdog(0);
@@ -6477,6 +6521,7 @@ static void test_spawn_watchdog(peer *self)
     (void)CHECK_INT(self, "watchdog failure output", 1, proc == NULL);
     if (proc != NULL)
         rex_proc_release(proc);
+    rex_source_release(source);
 #else
     REX_UNUSED(self);
 #endif
@@ -6499,6 +6544,8 @@ static void test_release_after_worker_exit(peer *self)
     rex_block_pool pool;
     rex_spawn_req request;
     rex_proc *proc = NULL;
+    rex_source *source = NULL;
+    rex_source_view view;
     rex_event event;
     rex_u64 start;
     rex_u64 elapsed;
@@ -6524,24 +6571,27 @@ static void test_release_after_worker_exit(peer *self)
     request.command = "exit 0";
     request.workdir = self->config_workdir;
     request.spawn_timeout_ms = 5000U;
-    result = rex_spawn(port, &request, 1U, &proc, &error);
+    result = rex_source_open(&source, port, 1U, 4096U, &error);
+    if (result == REX_OK) {
+        request.source = source;
+        result = rex_spawn(port, &request, 1U, &proc, &error);
+    }
     (void)CHECK_INT(self, "reuse spawn", REX_OK, result);
     if (result != REX_OK) {
+        rex_source_release(source);
         rex_port_close(port);
         rex_block_pool_free(&pool);
         return;
     }
     for (index = 0U; index < 100U && !exited; ++index) {
-        if (rex_port_wait_event(port, &event, 100U) == 1) {
-            if (event.type == REX_EVENT_EXIT)
-                exited = 1;
-            if (event.block != NULL)
-                rex_block_release(&pool, event.block);
-        }
+        (void)rex_port_wait_event(port, &event, 100U);
+        (void)rex_source_read(source, 0U, NULL, 0U, &view);
+        exited = view.process == REX_PROCESS_EXITED;
     }
     (void)CHECK_INT(self, "reuse exit", 1, exited);
     if (!exited) {
         rex_proc_release(proc);
+        rex_source_release(source);
         rex_port_close(port);
         rex_block_pool_free(&pool);
         return;
@@ -6558,6 +6608,7 @@ static void test_release_after_worker_exit(peer *self)
         1,
         elapsed < 700U
     );
+    rex_source_release(source);
     rex_port_close(port);
     rex_block_pool_free(&pool);
 #else
@@ -6573,6 +6624,7 @@ static void test_release_running_child(peer *self)
     rex_block_pool pool;
     rex_spawn_req request;
     rex_proc *proc = NULL;
+    rex_source *source = NULL;
     rex_u64 start;
     rex_u64 elapsed;
     rex_result result;
@@ -6594,9 +6646,14 @@ static void test_release_running_child(peer *self)
     request.command = "ping -n 5 127.0.0.1 >nul";
     request.workdir = self->config_workdir;
     request.spawn_timeout_ms = 5000U;
-    result = rex_spawn(port, &request, 1U, &proc, &error);
+    result = rex_source_open(&source, port, 1U, 4096U, &error);
+    if (result == REX_OK) {
+        request.source = source;
+        result = rex_spawn(port, &request, 1U, &proc, &error);
+    }
     (void)CHECK_INT(self, "running child spawn", REX_OK, result);
     if (result != REX_OK) {
+        rex_source_release(source);
         rex_port_close(port);
         rex_block_pool_free(&pool);
         return;
@@ -6611,6 +6668,7 @@ static void test_release_running_child(peer *self)
         1,
         elapsed < 1000U
     );
+    rex_source_release(source);
     rex_port_close(port);
     rex_block_pool_free(&pool);
 #else
@@ -6899,6 +6957,27 @@ static void test_abandon_duplicate(peer *self)
 }
 
 
+static int native_capture_state(
+    peer *self,
+    const rex_source_view *view,
+    int *eof,
+    int *exited
+)
+{
+    if (view->capture == REX_CAPTURE_FAILED || view->capture == REX_CAPTURE_CANCELLED
+        || view->process == REX_PROCESS_WAIT_FAILED) {
+        FAIL(self, "native source capture or wait failed");
+        return 0;
+    }
+    *eof = view->capture == REX_CAPTURE_EOF;
+    if (view->process == REX_PROCESS_EXITED && !*exited) {
+        *exited = 1;
+        return CHECK_INT(self, "native capture child exit", 0, view->exit_code)
+            && CHECK_INT(self, "native capture child signal", 0, view->exit_signal);
+    }
+    return 1;
+}
+
 static void test_native_capture_window(peer *self)
 {
     static const rex_u32 windows[] = {31U, 4097U, 262144U};
@@ -6909,13 +6988,17 @@ static void test_native_capture_window(peer *self)
         rex_block_pool pool;
         rex_spawn_req request;
         rex_proc *proc = NULL;
+        rex_source *source = NULL;
+        rex_source_view view;
         rex_event event;
         rex_error error;
+        rex_result result;
         rex_u64 deadline;
         rex_u64 received = 0U;
         rex_u32 window = windows[test];
         rex_u32 total = window * 2U + 17U;
         char command[PEER_PATH_BYTES * 2U];
+        char scratch[4096];
         int eof = 0;
         int exited = 0;
         int valid = 1;
@@ -6936,70 +7019,66 @@ static void test_native_capture_window(peer *self)
         memset(&request, 0, sizeof(request));
         request.shell = self->environment.shell;
         request.command = command;
-        request.output_window_bytes = window;
         request.spawn_timeout_ms = 5000U;
-        if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
+        result = rex_source_open(&source, port, 1U, window, &error);
+        if (result == REX_OK) {
+            request.source = source;
+            result = rex_spawn(port, &request, 1U, &proc, &error);
+        }
+        if (result != REX_OK) {
             FAIL(self, "capture window spawn");
+            rex_source_release(source);
             rex_port_close(port);
             rex_block_pool_free(&pool);
             return;
         }
         deadline = rex_port_now_ms(port) + 5000U;
-        while (rex_port_now_ms(port) < deadline && (!eof || !exited)) {
-            if (!rex_port_wait_event(port, &event, 20U))
-                continue;
-            if (event.type == REX_EVENT_OUTPUT) {
-                rex_size index;
-                static const char pattern[] = "0123456789abcdef";
-                for (index = 0U; index < event.block->len; ++index) {
-                    if (event.block->data[index] != (rex_u8)pattern[(received + index) % 16U])
-                        valid = 0;
-                }
-                received += event.block->len;
-                rex_proc_output_consumed(proc, event.block->len);
-                rex_block_release(&pool, event.block);
-                if (first_window) {
-                    (void)CHECK_INT(self, "capture stays in window", 1, received <= window);
-                    if (received == window) {
-                        rex_u64 blocked_until = rex_port_now_ms(port) + 50U;
-                        /* Dequeueing and returning every block must not admit
-                           another byte. Replaying an older cursor must not
-                           grant credit twice either. */
-                        rex_proc_output_advance(proc, 0U);
-                        while (rex_port_now_ms(port) < blocked_until) {
-                            if (!rex_port_wait_event(port, &event, 5U))
-                                continue;
-                            if (event.type == REX_EVENT_OUTPUT) {
-                                FAIL(self, "capture produced beyond its window");
-                                rex_proc_output_consumed(proc, event.block->len);
-                                rex_block_release(&pool, event.block);
-                                valid = 0;
-                            } else if (event.type == REX_EVENT_EXIT) {
-                                exited = 1;
-                            } else if (event.type == REX_EVENT_OUTPUT_EOF) {
-                                eof = 1;
-                            }
-                        }
-                        first_window = 0;
-                        rex_proc_output_advance(proc, received);
-                    }
-                } else {
-                    rex_proc_output_advance(proc, received);
-                }
-            } else if (event.type == REX_EVENT_OUTPUT_EOF) {
-                eof = 1;
-            } else if (event.type == REX_EVENT_EXIT) {
-                exited = 1;
-            } else if (event.type == REX_EVENT_ERROR) {
-                FAIL(self, "capture window reader error");
-                break;
+        while (rex_port_now_ms(port) < deadline && valid) {
+            rex_size copied = rex_source_read(source, received, scratch, sizeof(scratch), &view);
+            rex_size index;
+            static const char pattern[] = "0123456789abcdef";
+
+            valid = native_capture_state(self, &view, &eof, &exited);
+            for (index = 0U; index < copied; ++index) {
+                if (scratch[index] != pattern[(received + index) % 16U])
+                    valid = 0;
             }
+            received += copied;
+            if (first_window) {
+                valid = CHECK_INT(self, "capture stays in window", 1,
+                    received <= window) && valid;
+                if (received == window) {
+                    rex_u64 blocked_until = rex_port_now_ms(port) + 50U;
+
+                    /* Reading and resubmitting an old cursor cannot return
+                       space. Only the later submission of received can. */
+                    (void)rex_source_submit(source, 0U);
+                    while (rex_port_now_ms(port) < blocked_until && valid) {
+                        (void)rex_port_wait_event(port, &event, 5U);
+                        (void)rex_source_read(source, received, NULL, 0U, &view);
+                        valid = native_capture_state(self, &view, &eof, &exited);
+                        if (view.next_offset != received || eof) {
+                            FAIL(self, "capture advanced beyond its unsubmitted window");
+                            valid = 0;
+                        }
+                    }
+                    first_window = 0;
+                    (void)rex_source_submit(source, received);
+                }
+            } else if (copied != 0U) {
+                (void)rex_source_submit(source, received);
+            }
+            if (eof && exited && received == view.next_offset)
+                break;
+            if (copied == 0U)
+                (void)rex_port_wait_event(port, &event, 20U);
         }
         (void)CHECK_INT(self, "capture window exact bytes", total, (long)received);
         (void)CHECK_INT(self, "capture window output pattern", 1, valid);
         (void)CHECK_INT(self, "capture window EOF", 1, eof);
         (void)CHECK_INT(self, "capture window EXIT", 1, exited);
         rex_proc_release(proc);
+        rex_source_release(source);
         rex_port_close(port);
         rex_block_pool_free(&pool);
     }
@@ -7024,6 +7103,9 @@ static void test_native_capture_encoding_window(peer *self)
     rex_block_pool pool;
     rex_spawn_req request;
     rex_proc *proc = NULL;
+    rex_source *source = NULL;
+    rex_source_view view;
+    char scratch[4096];
     rex_event event;
     rex_error error;
     rex_result result;
@@ -7105,70 +7187,55 @@ static void test_native_capture_encoding_window(peer *self)
     memset(&request, 0, sizeof(request));
     request.shell = self->environment.shell;
     request.command = command;
-    request.output_window_bytes = window;
     request.spawn_timeout_ms = 5000U;
-    if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
+    result = rex_source_open(&source, port, 1U, window, &error);
+    if (result == REX_OK) {
+        request.source = source;
+        result = rex_spawn(port, &request, 1U, &proc, &error);
+    }
+    if (result != REX_OK) {
         failf_at(self, __FILE__, __LINE__, "capture encoding spawn failed: %s (%s)",
             error.message, rex_result_name(error.code));
         goto done;
     }
     deadline = rex_port_now_ms(port) + 5000U;
-    while (rex_port_now_ms(port) < deadline && (!eof || !exited) && valid) {
-        if (!rex_port_wait_event(port, &event, 20U))
-            continue;
-        if (event.type == REX_EVENT_OUTPUT) {
-            rex_size length = event.block->len;
+    while (rex_port_now_ms(port) < deadline && valid) {
+        rex_size length = rex_source_read(source, output.len, scratch, sizeof(scratch), &view);
 
+        valid = native_capture_state(self, &view, &eof, &exited);
+        if (length != 0U) {
             valid = CHECK_INT(self, "encoded capture stays in byte window", 1,
-                output.len <= ceiling && length <= ceiling - output.len);
-            if (rex_buf_append(&output, event.block->data, length, &error) != REX_OK) {
+                output.len <= ceiling && length <= ceiling - output.len) && valid;
+            if (rex_buf_append(&output, scratch, length, &error) != REX_OK) {
                 FAIL(self, "capture encoding output allocation");
                 valid = 0;
             }
-            rex_proc_output_consumed(proc, length);
-            rex_block_release(&pool, event.block);
             if (valid && output.len == ceiling && output.len < expected.len) {
                 if (blocked_windows < 3U) {
                     rex_u64 blocked_until = rex_port_now_ms(port) + 20U;
 
-                    /* Returning pool blocks and replaying an older submitted
-                       cursor cannot spend this encoded-byte window twice. */
-                    rex_proc_output_advance(proc, output.len - window);
-                    while (rex_port_now_ms(port) < blocked_until) {
-                        if (!rex_port_wait_event(port, &event, 5U))
-                            continue;
-                        if (event.type == REX_EVENT_OUTPUT) {
-                            FAIL(self, "encoded capture exceeded exhausted credit");
-                            rex_proc_output_consumed(proc, event.block->len);
-                            rex_block_release(&pool, event.block);
-                            valid = 0;
-                        } else if (event.type == REX_EVENT_EXIT) {
-                            exited = 1;
-                        } else if (event.type == REX_EVENT_OUTPUT_EOF) {
-                            FAIL(self, "encoded capture ended before reference bytes");
-                            eof = 1;
-                            valid = 0;
-                        } else if (event.type == REX_EVENT_ERROR) {
-                            FAIL(self, "encoded capture failed while credit exhausted");
+                    (void)rex_source_submit(source, output.len - window);
+                    while (rex_port_now_ms(port) < blocked_until && valid) {
+                        (void)rex_port_wait_event(port, &event, 5U);
+                        (void)rex_source_read(source, output.len, NULL, 0U, &view);
+                        valid = native_capture_state(self, &view, &eof, &exited);
+                        if (view.next_offset != output.len || eof) {
+                            FAIL(self, "encoded capture advanced beyond unsubmitted bytes");
                             valid = 0;
                         }
                     }
                     ++blocked_windows;
                 }
                 if (valid) {
-                    rex_proc_output_advance(proc, output.len);
+                    (void)rex_source_submit(source, output.len);
                     ceiling = output.len + window;
                 }
             }
-        } else if (event.type == REX_EVENT_OUTPUT_EOF) {
-            eof = 1;
-        } else if (event.type == REX_EVENT_EXIT) {
-            exited = 1;
-            (void)CHECK_INT(self, "capture encoding child exit", 0, event.code);
-        } else if (event.type == REX_EVENT_ERROR) {
-            FAIL(self, "capture encoding reader error");
-            valid = 0;
         }
+        if (eof && exited && output.len == view.next_offset)
+            break;
+        if (length == 0U)
+            (void)rex_port_wait_event(port, &event, 20U);
     }
     (void)CHECK_INT(self, "encoded capture checked exhausted windows", 3,
         blocked_windows);
@@ -7183,13 +7250,9 @@ static void test_native_capture_encoding_window(peer *self)
 done:
     if (proc != NULL)
         rex_proc_release(proc);
-    if (port != NULL) {
-        while (rex_port_poll_event(port, &event)) {
-            if (event.block != NULL && pool_ready)
-                rex_block_release(&pool, event.block);
-        }
+    rex_source_release(source);
+    if (port != NULL)
         rex_port_close(port);
-    }
     if (pool_ready)
         rex_block_pool_free(&pool);
     rex_encoding_destroy(encoding);
@@ -7214,12 +7277,16 @@ static void test_native_capture_release_exhausted(peer *self)
         rex_block_pool pool;
         rex_spawn_req request;
         rex_proc *proc = NULL;
+        rex_source *source = NULL;
+        rex_source_view view;
         rex_event event;
         rex_error error;
+        rex_result result;
         rex_u64 deadline;
         rex_u64 started;
         rex_size received = 0U;
         rex_u32 window = test == 0U ? 31U : 17U;
+        char scratch[64];
         int valid = 1;
         char command[PEER_PATH_BYTES * 2U];
 
@@ -7238,108 +7305,193 @@ static void test_native_capture_release_exhausted(peer *self)
         memset(&request, 0, sizeof(request));
         request.shell = self->environment.shell;
         request.command = command;
-        request.output_window_bytes = window;
         request.spawn_timeout_ms = 5000U;
-        if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
+        result = rex_source_open(&source, port, 1U, window, &error);
+        if (result == REX_OK) {
+            request.source = source;
+            result = rex_spawn(port, &request, 1U, &proc, &error);
+        }
+        if (result != REX_OK) {
             failf_at(self, __FILE__, __LINE__, "exhausted capture release spawn failed: %s (%s)",
                 error.message, rex_result_name(error.code));
+            rex_source_release(source);
             rex_port_close(port);
             rex_block_pool_free(&pool);
             return;
         }
         deadline = rex_port_now_ms(port) + 5000U;
         while (rex_port_now_ms(port) < deadline && received < window && valid) {
-            if (!rex_port_wait_event(port, &event, 20U))
-                continue;
-            if (event.type == REX_EVENT_OUTPUT) {
-                received += event.block->len;
-                rex_proc_output_consumed(proc, event.block->len);
-                rex_block_release(&pool, event.block);
-            } else if (event.type == REX_EVENT_OUTPUT_EOF || event.type == REX_EVENT_ERROR) {
+            rex_size copied = rex_source_read(source, received, scratch, sizeof(scratch), &view);
+
+            received += copied;
+            if (view.capture != REX_CAPTURE_OPEN
+                || view.process == REX_PROCESS_WAIT_FAILED) {
                 FAIL(self, "capture ended before release window was exhausted");
                 valid = 0;
             }
+            if (copied == 0U)
+                (void)rex_port_wait_event(port, &event, 20U);
         }
         (void)CHECK_INT(self, "release capture exhausted exact credit", window,
             (long)received);
         deadline = rex_port_now_ms(port) + 50U;
-        while (rex_port_now_ms(port) < deadline) {
-            if (!rex_port_wait_event(port, &event, 5U))
-                continue;
-            if (event.type == REX_EVENT_OUTPUT) {
-                FAIL(self, "release capture produced without more credit");
-                rex_proc_output_consumed(proc, event.block->len);
-                rex_block_release(&pool, event.block);
-            } else if (event.type == REX_EVENT_OUTPUT_EOF || event.type == REX_EVENT_ERROR) {
-                FAIL(self, "release capture stopped while credit was exhausted");
+        while (rex_port_now_ms(port) < deadline && valid) {
+            (void)rex_port_wait_event(port, &event, 5U);
+            (void)rex_source_read(source, received, NULL, 0U, &view);
+            if (view.next_offset != received || view.capture != REX_CAPTURE_OPEN) {
+                FAIL(self, "release capture advanced while credit was exhausted");
+                valid = 0;
             }
         }
-        /* No advance: release must cancel a reader waiting for credit,
-           including OS/2's partially submitted conversion buffer. */
+        /* No submit: release must stop a reader waiting for ring space,
+           including OS/2's partially accepted conversion buffer. */
         started = rex_port_now_ms(port);
         rex_proc_release(proc);
         (void)CHECK_INT(self, "release exhausted capture under 1000ms", 1,
             rex_port_now_ms(port) - started < 1000U);
-        while (rex_port_poll_event(port, &event)) {
-            if (event.block != NULL)
-                rex_block_release(&pool, event.block);
-        }
+        rex_source_release(source);
         rex_port_close(port);
         rex_block_pool_free(&pool);
     }
 }
 
-static void test_native_capture_post_failure(peer *self)
+static void test_native_pipe_identity(peer *self)
 {
-#if defined(REX_OS2_TEST)
-    rex_port *port = NULL;
+#if defined(REX_PLATFORM_OS2)
+    rex_port *ports[2] = {NULL, NULL};
+    rex_proc *procs[2] = {NULL, NULL};
+    rex_source *sources[2] = {NULL, NULL};
     rex_block_pool pool;
     rex_spawn_req request;
-    rex_proc *proc = NULL;
     rex_error error;
-    rex_event event;
-    rex_u64 deadline;
+    unsigned iteration;
+    unsigned slot;
     char command[PEER_PATH_BYTES * 2U];
-    unsigned outputs = 0U;
 
-    if (rex_port_open(&port, &error) != REX_OK) {
-        FAIL(self, "capture failure port");
-        return;
-    }
     if (rex_block_pool_init(&pool, 16384U, 8U, &error) != REX_OK) {
-        FAIL(self, "capture failure pool");
-        rex_port_close(port);
+        FAIL(self, "pipe identity pool");
         return;
     }
-    rex_port_set_block_pool(port, &pool);
-    rex_port_test_fail_output_posts(port, 1U);
-    snprintf(command, sizeof(command), "%s --bytes 32768", self->environment.self_command);
-    memset(&request, 0, sizeof(request));
-    request.shell = self->environment.shell;
-    request.command = command;
-    request.output_window_bytes = 262144U;
-    request.spawn_timeout_ms = 5000U;
-    if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
-        FAIL(self, "capture failure spawn");
-    } else {
-        deadline = rex_port_now_ms(port) + 5000U;
-        while (rex_port_now_ms(port) < deadline && !rex_proc_output_failed(proc)) {
-            if (rex_port_wait_event(port, &event, 20U) && event.type == REX_EVENT_OUTPUT) {
-                ++outputs;
-                rex_proc_output_consumed(proc, event.block->len);
-                rex_block_release(&pool, event.block);
-            }
+    snprintf(command, sizeof(command), "%s --bytes 1048576",
+        self->environment.self_command);
+    for (iteration = 0U; iteration < 8U; ++iteration) {
+        rex_source_view view;
+        rex_event event;
+        rex_result result;
+        rex_u64 deadline;
+        rex_size copied = 0U;
+        char prefix[31];
+
+        slot = iteration % 2U;
+        result = rex_port_open(&ports[slot], &error);
+        if (result == REX_OK) {
+            rex_port_set_block_pool(ports[slot], &pool);
+            result = rex_source_open(&sources[slot], ports[slot], 1U,
+                sizeof(prefix), &error);
         }
-        (void)CHECK_INT(self, "capture post failure survives missing event", 1,
-            rex_proc_output_failed(proc));
-        (void)CHECK_INT(self, "capture stops after refused output", 0, outputs);
-        rex_proc_release(proc);
+        if (result == REX_OK) {
+            memset(&request, 0, sizeof(request));
+            request.shell = self->environment.shell;
+            request.command = command;
+            request.source = sources[slot];
+            request.spawn_timeout_ms = 5000U;
+            result = rex_spawn(ports[slot], &request, 1U, &procs[slot], &error);
+        }
+        if (result != REX_OK) {
+            failf_at(self, __FILE__, __LINE__, "pipe identity spawn %u failed: %s (%s)",
+                iteration, error.message, rex_result_name(result));
+            break;
+        }
+        deadline = rex_port_now_ms(ports[slot]) + 5000U;
+        do {
+            copied = rex_source_read(sources[slot], 0U, prefix, sizeof(prefix), &view);
+            if (copied == sizeof(prefix) || view.capture != REX_CAPTURE_OPEN)
+                break;
+            (void)rex_port_wait_event(ports[slot], &event, 20U);
+        } while (rex_port_now_ms(ports[slot]) < deadline);
+        if (!CHECK_INT(self, "pipe identity child holds output client", sizeof(prefix), copied))
+            break;
+        if (!CHECK_INT(self, "pipe identity child remains running", REX_PROCESS_RUNNING,
+                view.process))
+            break;
+        /* The same token is used by every new port. Start its child while
+           the preceding child still owns its pipe clients, then immediately
+           retire that port. No allocator address or reaper timing is assumed. */
+        if (iteration != 0U) {
+            unsigned previous = 1U - slot;
+
+            rex_proc_release(procs[previous]);
+            procs[previous] = NULL;
+            rex_source_release(sources[previous]);
+            sources[previous] = NULL;
+            rex_port_close(ports[previous]);
+            ports[previous] = NULL;
+        }
     }
-    rex_port_close(port);
+    (void)CHECK_INT(self, "pipe identity repeated port spawns", 8, iteration);
+    for (slot = 0U; slot < 2U; ++slot) {
+        if (procs[slot] != NULL)
+            rex_proc_release(procs[slot]);
+        rex_source_release(sources[slot]);
+        if (ports[slot] != NULL)
+            rex_port_close(ports[slot]);
+    }
     rex_block_pool_free(&pool);
 #else
     REX_UNUSED(self);
 #endif
+}
+
+static void test_capture_failure_notice(peer *self)
+{
+    rex_port *port = NULL;
+    rex_source *source = NULL;
+    rex_source_view view;
+    rex_event event;
+    rex_error error;
+    rex_size written = 0U;
+    char prefix[16];
+    unsigned with_prefix;
+
+    if (rex_port_open(&port, &error) != REX_OK) {
+        FAIL(self, "capture failure notice port");
+        return;
+    }
+    for (with_prefix = 0U; with_prefix < 2U; ++with_prefix) {
+        if (rex_source_open(&source, port, 11U, sizeof(prefix), &error) != REX_OK) {
+            FAIL(self, "capture failure notice source");
+            break;
+        }
+        if (with_prefix) {
+            (void)CHECK_INT(self, "failure prefix accepted", REX_OK,
+                rex_source_write(source, "accepted-prefix", 15U, &written));
+            (void)CHECK_INT(self, "failure prefix size", 15, written);
+        }
+        rex_source_finish(source, REX_ERR_IO, REX_SOURCE_ERROR_READ, 23UL);
+        rex_source_exited(source, 49, 0, REX_OK, 0UL);
+        (void)CHECK_INT(self, "failure ready notice", 1,
+            rex_port_wait_event(port, &event, 100U));
+        (void)CHECK_INT(self, "failure notice identity", 1,
+            event.source == source && event.token == 11U);
+        (void)CHECK_INT(self, "failure and exit notice coalesce", 0,
+            rex_port_poll_event(port, &event));
+        (void)CHECK_INT(self, "failure retained prefix", with_prefix ? 15 : 0,
+            rex_source_read(source, 0U, prefix, sizeof(prefix), &view));
+        if (with_prefix)
+            (void)CHECK_INT(self, "failure prefix bytes", 0,
+                memcmp(prefix, "accepted-prefix", 15U));
+        (void)CHECK_INT(self, "capture failure snapshot", REX_CAPTURE_FAILED, view.capture);
+        (void)CHECK_INT(self, "capture failure stage", REX_SOURCE_ERROR_READ, view.error_stage);
+        (void)CHECK_INT(self, "capture failure native error", 23, view.native_error);
+        (void)CHECK_INT(self, "capture failure preserves exit", 49, view.exit_code);
+        rex_source_finish(source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
+        (void)rex_source_read(source, 0U, NULL, 0U, &view);
+        (void)CHECK_INT(self, "capture failure immutable", REX_CAPTURE_FAILED, view.capture);
+        rex_source_release(source);
+        source = NULL;
+    }
+    rex_source_release(source);
+    rex_port_close(port);
 }
 
 static const peer_case peer_cases[] = {
@@ -7366,7 +7518,8 @@ static const peer_case peer_cases[] = {
     { "native capture window", test_native_capture_window },
     { "native capture encoding window", test_native_capture_encoding_window },
     { "native capture release exhausted", test_native_capture_release_exhausted },
-    { "native capture post failure", test_native_capture_post_failure },
+    { "native pipe identity", test_native_pipe_identity },
+    { "capture failure notice", test_capture_failure_notice },
     { "two sessions", test_two_sessions },
     { "committed release", test_committed_release },
     { "committed before terminal", test_committed_before_terminal },

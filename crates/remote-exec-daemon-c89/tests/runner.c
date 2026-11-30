@@ -402,9 +402,43 @@ static void print_outcome(const runner_outcome *outcome)
     fflush(stdout);
 }
 
+static rex_result capture_log(
+    rex_source *source,
+    rex_u64 *cursor,
+    FILE **log,
+    rex_source_view *view,
+    rex_size budget
+)
+{
+    char scratch[4096];
+    rex_size copied;
+    rex_size used = 0U;
+
+    do {
+        rex_size capacity = sizeof(scratch);
+
+        if (capacity > budget - used)
+            capacity = budget - used;
+        copied = rex_source_read(source, *cursor, scratch, capacity, view);
+        if (copied != 0U) {
+            rex_result result;
+
+            if (*log != NULL && fwrite(scratch, 1U, copied, *log) != copied) {
+                fclose(*log);
+                *log = NULL;
+            }
+            *cursor += copied;
+            used += copied;
+            result = rex_source_submit(source, *cursor);
+            if (result != REX_OK)
+                return result;
+        }
+    } while (copied != 0U && used < budget);
+    return REX_OK;
+}
+
 static void run_one(
     rex_port *port,
-    rex_block_pool *pool,
     const runner_test *test,
     const char *log_path,
     int *logs_enabled,
@@ -413,6 +447,9 @@ static void run_one(
 {
     rex_spawn_req request;
     rex_proc *proc = NULL;
+    rex_source *source = NULL;
+    rex_source_view view;
+    rex_u64 cursor = 0U;
     rex_error error;
     rex_event event;
     rex_result result;
@@ -422,7 +459,6 @@ static void run_one(
     rex_u64 deadline;
     rex_u64 exit_ms = 0U;
     int finished = 0;
-    int saw_eof = 0;
 
     memset(outcome, 0, sizeof(*outcome));
     outcome->name = test->name;
@@ -444,11 +480,16 @@ static void run_one(
     request.spawn_timeout_ms = 10000U;
     rex_error_clear(&error);
     start_ms = rex_port_now_ms(port);
-    result = rex_spawn(port, &request, 1U, &proc, &error);
+    result = rex_source_open(&source, port, 1U, 256U * 1024U, &error);
+    if (result == REX_OK) {
+        request.source = source;
+        result = rex_spawn(port, &request, 1U, &proc, &error);
+    }
     if (result != REX_OK) {
         outcome->error = result;
         end_ms = rex_port_now_ms(port);
         outcome->duration_ms = (unsigned long)(end_ms - start_ms);
+        rex_source_release(source);
         if (log != NULL)
             fclose(log);
         return;
@@ -460,6 +501,27 @@ static void run_one(
         rex_u64 now = rex_port_now_ms(port);
         int got;
 
+        result = capture_log(source, &cursor, &log, &view, 64U * 1024U);
+        if (result != REX_OK) {
+            outcome->error = result;
+            break;
+        }
+        if (view.process == REX_PROCESS_EXITED && !finished) {
+            finished = 1;
+            exit_ms = now;
+            outcome->exit_code = view.exit_code;
+            outcome->exit_signal = view.exit_signal;
+        }
+        if (view.capture == REX_CAPTURE_FAILED
+            || view.capture == REX_CAPTURE_CANCELLED
+            || view.process == REX_PROCESS_WAIT_FAILED) {
+            outcome->error = view.result != REX_OK ? view.result : REX_ERR_IO;
+            /* Capture failure freezes the accepted prefix. Drain all of it
+               before release can discard the ring, even across the budget. */
+            if (view.capture == REX_CAPTURE_FAILED && cursor < view.next_offset)
+                continue;
+            break;
+        }
         if (!finished) {
             if (rex_port_stop_requested(port)) {
                 outcome->interrupted = 1;
@@ -476,68 +538,32 @@ static void run_one(
                     break;
                 }
             }
-        } else if (saw_eof || now >= exit_ms + RUNNER_OUTPUT_GRACE_MS) {
+        } else if ((view.capture == REX_CAPTURE_EOF && cursor == view.next_offset)
+            || now >= exit_ms + RUNNER_OUTPUT_GRACE_MS) {
             break;
         }
 
+        if (cursor < view.next_offset)
+            continue;
         got = rex_port_wait_event(port, &event, RUNNER_POLL_MS);
         if (got < 0) {
             outcome->error = REX_ERR_IO;
             break;
         }
-        if (got == 0)
-            continue;
-        if (event.block != NULL) {
-            if (log != NULL
-                && fwrite(
-                       event.block->data,
-                       1U,
-                       event.block->len,
-                       log
-                   )
-                    != event.block->len) {
-                fclose(log);
-                log = NULL;
-            }
-            rex_block_release(pool, event.block);
-        }
-        if (event.type == REX_EVENT_OUTPUT_EOF) {
-            saw_eof = 1;
-        } else if (event.type == REX_EVENT_EXIT) {
-            if (!finished) {
-                finished = 1;
-                exit_ms = rex_port_now_ms(port);
-                outcome->exit_code = event.code;
-                outcome->exit_signal = event.signal;
-            }
-        } else if (event.type == REX_EVENT_ERROR && outcome->error == REX_OK) {
-            outcome->error = event.result;
-            break;
-        }
     }
 
     rex_proc_release(proc);
-    while (rex_port_poll_event(port, &event)) {
-        if (event.block != NULL) {
-            if (log != NULL
-                && fwrite(
-                       event.block->data,
-                       1U,
-                       event.block->len,
-                       log
-                   )
-                    != event.block->len) {
-                fclose(log);
-                log = NULL;
-            }
-            rex_block_release(pool, event.block);
-        }
-        if (event.type == REX_EVENT_EXIT && !finished) {
-            finished = 1;
-            outcome->exit_code = event.code;
-            outcome->exit_signal = event.signal;
-        }
+    result = capture_log(source, &cursor, &log, &view, REX_SIZE_MAX);
+    if (result != REX_OK && outcome->error == REX_OK)
+        outcome->error = result;
+    if (!finished && view.process == REX_PROCESS_EXITED) {
+        outcome->exit_code = view.exit_code;
+        outcome->exit_signal = view.exit_signal;
     }
+    if (outcome->error == REX_OK && (view.capture == REX_CAPTURE_FAILED
+            || view.process == REX_PROCESS_WAIT_FAILED))
+        outcome->error = view.result != REX_OK ? view.result : REX_ERR_IO;
+    rex_source_release(source);
     end_ms = rex_port_now_ms(port);
     outcome->duration_ms = (unsigned long)(end_ms - start_ms);
     if (log != NULL && fclose(log) != 0) {
@@ -656,7 +682,7 @@ int main(int argc, char **argv)
                 logs_enabled = 0;
             }
         }
-        run_one(port, &pool, test, log_path, &logs_enabled, &outcome);
+        run_one(port, test, log_path, &logs_enabled, &outcome);
         print_outcome(&outcome);
         if (outcome.interrupted)
             interrupted = 1;

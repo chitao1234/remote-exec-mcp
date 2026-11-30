@@ -57,6 +57,7 @@ struct rex_yamux {
     rex_size frame_head;
     rex_size frame_count;
     rex_size frame_cap;
+    rex_size frame_offset;
     rex_size queued_output_bytes;
     unsigned transient_controls;
     rex_bool input_blocked;
@@ -1232,44 +1233,196 @@ void rex_yamux_event_release(rex_yamux_event *event)
     event->len = 0U;
 }
 
+static void resume_output_input(rex_yamux *connection)
+{
+    if (connection->input_blocked
+        && connection->transient_controls < YAMUX_TRANSIENT_CONTROLS
+        && connection->pending_head == connection->pending_count)
+        process_input(connection);
+}
+
+static void release_head_frame(rex_yamux *connection, rex_yamux_frame *out)
+{
+    rex_yamux_queued_frame *frame = &connection->frames[connection->frame_head];
+
+    if (out != NULL) {
+        memcpy(out->header, frame->header, REX_YAMUX_HEADER_LEN);
+        out->body = frame->body;
+        out->body_len = frame->body_len;
+    } else {
+        free(frame->body);
+    }
+    connection->queued_output_bytes -= (rex_size)REX_YAMUX_HEADER_LEN + frame->body_len;
+    if (frame->body_len == 0U) {
+        if (frame->owner_slot != 0U) {
+            rex_yamux_stream_state *owner = &connection->streams[frame->owner_slot - 1U];
+            --owner->queued_controls;
+            if (owner->slot_state == YAMUX_SLOT_DRAINING && owner->queued_controls == 0U) {
+                owner->slot_state = YAMUX_SLOT_FREE;
+                --connection->stream_used;
+            }
+        } else {
+            --connection->transient_controls;
+        }
+    }
+    frame->body = NULL;
+    frame->body_len = 0U;
+    connection->frame_offset = 0U;
+    ++connection->frame_head;
+    if (connection->frame_head == connection->frame_count) {
+        connection->frame_head = 0U;
+        connection->frame_count = 0U;
+    }
+}
+
+static rex_result freeze_pending_updates(rex_yamux *connection, rex_error *err)
+{
+    while (connection->pending_head < connection->pending_count) {
+        rex_yamux_pending_update *pending = &connection->pending[connection->pending_head];
+        rex_yamux_stream_state *owner = find_control_owner(connection, pending->id);
+        rex_yamux_queued_frame *frame;
+        rex_yamux_header header;
+
+        /* One frozen credit per stream is enough. Later credit stays in its
+           coalescing pending entry until the existing control leaves. */
+        if (owner == NULL) {
+            rex_error_set(err, REX_ERR_INTERNAL, "yamux pending credit has no stream owner");
+            return REX_ERR_INTERNAL;
+        }
+        if (owner->queued_controls != 0U)
+            break;
+        if (!ensure_frames(connection, err))
+            return REX_ERR_NOMEM;
+        frame = &connection->frames[connection->frame_count];
+        memset(frame, 0, sizeof(*frame));
+        header.version = REX_YAMUX_VERSION;
+        header.type = (rex_u8)REX_YAMUX_WINDOW_UPDATE;
+        header.flags = 0U;
+        header.stream_id = pending->id;
+        header.length = pending->delta;
+        rex_yamux_encode_header(frame->header, &header);
+        frame->owner_slot = (rex_u32)(owner - connection->streams) + 1U;
+        ++owner->queued_controls;
+        ++connection->frame_count;
+        connection->queued_output_bytes += REX_YAMUX_HEADER_LEN;
+        ++connection->pending_head;
+    }
+    if (connection->pending_head == connection->pending_count) {
+        connection->pending_head = 0U;
+        connection->pending_count = 0U;
+    }
+    return REX_OK;
+}
+
+rex_result rex_yamux_copy_output(
+    rex_yamux *connection,
+    rex_u8 *out,
+    rex_size capacity,
+    rex_size *copied,
+    rex_error *err
+)
+{
+    rex_size index;
+    rex_size offset;
+    rex_size total = 0U;
+    rex_result result;
+
+    if (copied != NULL)
+        *copied = 0U;
+    if (connection == NULL || copied == NULL || (out == NULL && capacity != 0U)) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid yamux output copy");
+        return REX_ERR_INVALID;
+    }
+    if (connection->failed) {
+        rex_error_set(err, REX_ERR_CLOSED, "yamux connection failed");
+        return REX_ERR_CLOSED;
+    }
+    if (capacity == 0U)
+        return REX_OK;
+    /* A copied credit must become an immutable queued header: neither later
+       consumption nor stream removal may change a staged wire prefix. */
+    result = freeze_pending_updates(connection, err);
+    if (result != REX_OK)
+        return result;
+    resume_output_input(connection);
+    if (connection->failed) {
+        rex_error_set(err, REX_ERR_CLOSED, connection->last_error);
+        return REX_ERR_CLOSED;
+    }
+    offset = connection->frame_offset;
+    for (index = connection->frame_head;
+         index < connection->frame_count && total < capacity; ++index) {
+        const rex_yamux_queued_frame *frame = &connection->frames[index];
+        rex_size count;
+
+        if (offset < REX_YAMUX_HEADER_LEN) {
+            count = REX_YAMUX_HEADER_LEN - offset;
+            if (count > capacity - total)
+                count = capacity - total;
+            memcpy(out + total, frame->header + offset, count);
+            total += count;
+            offset += count;
+        }
+        if (offset >= REX_YAMUX_HEADER_LEN && total < capacity) {
+            rex_size body_offset = offset - REX_YAMUX_HEADER_LEN;
+
+            count = frame->body_len - body_offset;
+            if (count > capacity - total)
+                count = capacity - total;
+            if (count != 0U)
+                memcpy(out + total, frame->body + body_offset, count);
+            total += count;
+        }
+        offset = 0U;
+    }
+    *copied = total;
+    return REX_OK;
+}
+
+rex_result rex_yamux_consume_output(rex_yamux *connection, rex_size len, rex_error *err)
+{
+    if (connection == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid yamux output consumption");
+        return REX_ERR_INVALID;
+    }
+    if (connection->failed) {
+        rex_error_set(err, REX_ERR_CLOSED, "yamux connection failed");
+        return REX_ERR_CLOSED;
+    }
+    if (len > connection->queued_output_bytes - connection->frame_offset) {
+        rex_error_set(err, REX_ERR_INVALID, "yamux output consumption exceeds queued bytes");
+        return REX_ERR_INVALID;
+    }
+    while (len != 0U) {
+        const rex_yamux_queued_frame *frame = &connection->frames[connection->frame_head];
+        rex_size remaining = (rex_size)REX_YAMUX_HEADER_LEN + frame->body_len
+            - connection->frame_offset;
+
+        if (len < remaining) {
+            connection->frame_offset += len;
+            break;
+        }
+        len -= remaining;
+        release_head_frame(connection, NULL);
+    }
+    resume_output_input(connection);
+    if (connection->failed) {
+        rex_error_set(err, REX_ERR_CLOSED, connection->last_error);
+        return REX_ERR_CLOSED;
+    }
+    return REX_OK;
+}
+
 int rex_yamux_next_frame(rex_yamux *connection, rex_yamux_frame *frame)
 {
     rex_yamux_header header;
     rex_yamux_pending_update pending;
 
-    if (connection == NULL || frame == NULL)
+    if (connection == NULL || frame == NULL || connection->frame_offset != 0U)
         return 0;
-    if (connection->input_blocked
-        && connection->transient_controls < YAMUX_TRANSIENT_CONTROLS
-        && connection->pending_head == connection->pending_count)
-        process_input(connection);
+    resume_output_input(connection);
     if (connection->frame_head < connection->frame_count) {
-        rex_u32 owner_slot = connection->frames[connection->frame_head].owner_slot;
-
-        memcpy(frame->header, connection->frames[connection->frame_head].header,
-            REX_YAMUX_HEADER_LEN);
-        frame->body = connection->frames[connection->frame_head].body;
-        frame->body_len = connection->frames[connection->frame_head].body_len;
-        connection->frames[connection->frame_head].body = NULL;
-        connection->frames[connection->frame_head].body_len = 0U;
-        ++connection->frame_head;
-        connection->queued_output_bytes -= (rex_size)REX_YAMUX_HEADER_LEN + frame->body_len;
-        if (frame->body_len == 0U) {
-            if (owner_slot != 0U) {
-                rex_yamux_stream_state *owner = &connection->streams[owner_slot - 1U];
-                --owner->queued_controls;
-                if (owner->slot_state == YAMUX_SLOT_DRAINING && owner->queued_controls == 0U) {
-                    owner->slot_state = YAMUX_SLOT_FREE;
-                    --connection->stream_used;
-                }
-            } else {
-                --connection->transient_controls;
-            }
-        }
-        if (connection->frame_head == connection->frame_count) {
-            connection->frame_head = 0U;
-            connection->frame_count = 0U;
-        }
+        release_head_frame(connection, frame);
         return 1;
     }
     if (connection->pending_head < connection->pending_count) {
@@ -1307,6 +1460,10 @@ rex_result rex_yamux_take_output(rex_yamux *connection, rex_buf *out, rex_error 
 
     if (connection == NULL || out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid yamux output request");
+        return REX_ERR_INVALID;
+    }
+    if (connection->frame_offset != 0U) {
+        rex_error_set(err, REX_ERR_INVALID, "yamux output frame is partially consumed");
         return REX_ERR_INVALID;
     }
     while (rex_yamux_next_frame(connection, &frame)) {
@@ -1377,6 +1534,7 @@ void rex_yamux_discard_output(rex_yamux *connection)
         free(connection->frames[index].body);
     connection->frame_head = 0U;
     connection->frame_count = 0U;
+    connection->frame_offset = 0U;
     connection->pending_head = 0U;
     connection->pending_count = 0U;
     connection->queued_output_bytes = 0U;
