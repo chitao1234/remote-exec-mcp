@@ -72,6 +72,9 @@ struct rex_port {
     rex_size head;
     rex_size count;
     rex_size capacity;
+#if defined(REX_PORT_TEST)
+    unsigned fail_output_posts;
+#endif
 };
 
 static void set_nonblocking(int fd)
@@ -270,6 +273,14 @@ rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error
         return REX_ERR_INVALID;
     }
     pthread_mutex_lock(&port->mutex);
+#if defined(REX_PORT_TEST)
+    if (event->type == REX_EVENT_OUTPUT && port->fail_output_posts != 0U) {
+        --port->fail_output_posts;
+        pthread_mutex_unlock(&port->mutex);
+        rex_error_set(err, REX_ERR_NOMEM, "injected output event failure");
+        return REX_ERR_NOMEM;
+    }
+#endif
     if (!ensure_events(port, err)) {
         pthread_mutex_unlock(&port->mutex);
         return REX_ERR_NOMEM;
@@ -280,6 +291,15 @@ rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error
     wake_byte(port);
     return REX_OK;
 }
+
+#if defined(REX_PORT_TEST)
+void rex_port_test_fail_output_posts(rex_port *port, unsigned count)
+{
+    pthread_mutex_lock(&port->mutex);
+    port->fail_output_posts = count;
+    pthread_mutex_unlock(&port->mutex);
+}
+#endif
 
 void rex_port_wake(rex_port *port)
 {
@@ -320,31 +340,69 @@ struct rex_proc {
     rex_bool stdin_closed;
     rex_bool stdin_abort;
     rex_bool stopping;
-    rex_bool output_paused;
     rex_bool output_finish;
+    rex_u32 output_window_bytes;
+    rex_u64 output_produced;
+    rex_u64 output_limit;
+    rex_u64 output_pending;
+    rex_bool capture_failed;
 };
 
-static rex_bool proc_output_paused(rex_proc *proc)
+/* Only the reader produces bytes; the loop can only increase the limit.
+   Its read budget therefore remains valid until that reader posts output. */
+static rex_size proc_output_budget(rex_proc *proc, rex_size capacity)
 {
-    rex_bool paused;
+    rex_u64 available;
 
     pthread_mutex_lock(&proc->mutex);
-    paused = proc->output_paused;
+    available = proc->output_limit > proc->output_produced
+        ? proc->output_limit - proc->output_produced : 0U;
+    if (proc->output_window_bytes != 0U && available < capacity)
+        capacity = (rex_size)available;
     pthread_mutex_unlock(&proc->mutex);
-    return paused;
+    return capacity;
 }
 
-void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused)
+void rex_proc_output_advance(rex_proc *proc, rex_u64 submitted_offset)
+{
+    rex_u64 limit;
+
+    if (proc == NULL)
+        return;
+    pthread_mutex_lock(&proc->mutex);
+    if (proc->output_window_bytes != 0U) {
+        limit = submitted_offset + (rex_u64)proc->output_window_bytes;
+        if (limit < submitted_offset)
+            limit = (rex_u64)-1;
+        if (limit > proc->output_limit)
+            proc->output_limit = limit;
+    }
+    pthread_mutex_unlock(&proc->mutex);
+}
+
+void rex_proc_output_consumed(rex_proc *proc, rex_size len)
 {
     if (proc == NULL)
         return;
     pthread_mutex_lock(&proc->mutex);
-    proc->output_paused = paused;
+    if (proc->output_pending >= (rex_u64)len)
+        proc->output_pending -= (rex_u64)len;
     pthread_mutex_unlock(&proc->mutex);
 }
 
+rex_bool rex_proc_output_failed(rex_proc *proc)
+{
+    rex_bool failed;
 
-static void post_proc_event(
+    if (proc == NULL)
+        return REX_FALSE;
+    pthread_mutex_lock(&proc->mutex);
+    failed = proc->capture_failed && proc->output_pending == 0U;
+    pthread_mutex_unlock(&proc->mutex);
+    return failed;
+}
+
+static rex_bool post_proc_event(
     rex_proc *proc,
     rex_event_type type,
     rex_block *block,
@@ -365,20 +423,31 @@ static void post_proc_event(
     event.code = code;
     event.signal = signal_number;
     event.result = result;
+    if (type == REX_EVENT_OUTPUT) {
+        pthread_mutex_lock(&proc->mutex);
+        proc->output_produced += (rex_u64)len;
+        proc->output_pending += (rex_u64)len;
+        pthread_mutex_unlock(&proc->mutex);
+    }
     {
         rex_result post_result = rex_port_post_event(proc->port, &event, NULL);
-        if (post_result != REX_OK) {
-            log_posix_failure(
-                __FILE__,
-                __LINE__,
-                "rex_port_post_event",
-                (int)post_result,
-                (unsigned long)event.token
-            );
-            if (block != NULL)
-                rex_block_release(proc->port->blocks, block);
+        if (post_result == REX_OK)
+            return REX_TRUE;
+        log_posix_failure(__FILE__, __LINE__, "rex_port_post_event",
+            (int)post_result, (unsigned long)event.token);
+        if (type == REX_EVENT_OUTPUT || type == REX_EVENT_OUTPUT_EOF
+            || type == REX_EVENT_ERROR) {
+            pthread_mutex_lock(&proc->mutex);
+            if (type == REX_EVENT_OUTPUT)
+                proc->output_pending -= (rex_u64)len;
+            proc->capture_failed = REX_TRUE;
+            pthread_mutex_unlock(&proc->mutex);
+            rex_port_wake(proc->port);
         }
+        if (block != NULL)
+            rex_block_release(proc->port->blocks, block);
     }
+    return REX_FALSE;
 }
 
 static rex_bool proc_is_stopping(rex_proc *proc)
@@ -469,21 +538,12 @@ static void *reader_main(void *argument)
         int ready;
 
         while (block == NULL && !proc_is_stopping(proc)) {
-            if (proc_output_paused(proc)) {
-                poll(NULL, 0, 1);
-                continue;
-            }
             block = rex_block_acquire(proc->port->blocks);
             if (block == NULL)
                 poll(NULL, 0, 1);
         }
         if (block == NULL)
             break;
-        if (proc_output_paused(proc)) {
-            rex_block_release(proc->port->blocks, block);
-            poll(NULL, 0, 1);
-            continue;
-        }
         if (!finish_selected && proc_output_finish(proc)) {
             int available = 0;
             if (ioctl(proc->output_fd, FIONREAD, &available) == 0
@@ -516,7 +576,12 @@ static void *reader_main(void *argument)
             break;
         }
         {
-            rex_size limit = block->cap;
+            rex_size limit = proc_output_budget(proc, block->cap);
+            if (limit == 0U) {
+                rex_block_release(proc->port->blocks, block);
+                poll(NULL, 0, 1);
+                continue;
+            }
             if (finish_selected && limit > finish_remaining)
                 limit = finish_remaining;
             do {
@@ -527,7 +592,10 @@ static void *reader_main(void *argument)
             block->len = (rex_size)count;
             if (finish_selected && finish_remaining >= (rex_size)count)
                 finish_remaining -= (rex_size)count;
-            post_proc_event(proc, REX_EVENT_OUTPUT, block, block->len, 0, 0, REX_OK);
+            if (!post_proc_event(proc, REX_EVENT_OUTPUT, block, block->len, 0, 0, REX_OK)) {
+                output_failed = REX_TRUE;
+                break;
+            }
             continue;
         }
         rex_block_release(proc->port->blocks, block);
@@ -1001,6 +1069,8 @@ rex_result rex_spawn(
     }
     proc->port = port;
     proc->token = token;
+    proc->output_window_bytes = req->output_window_bytes;
+    proc->output_limit = (rex_u64)req->output_window_bytes;
     proc->pid = pid;
     proc->stdin_fd = stdin_pipe[1];
     proc->output_fd = output_pipe[0];

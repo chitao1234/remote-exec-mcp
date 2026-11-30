@@ -6415,11 +6415,35 @@ static int emit_bytes(int count)
     return 0;
 }
 
-static int emit_raw_bytes(void)
+static int emit_raw_bytes(const char *hex)
 {
     unsigned pass;
     unsigned value;
 
+    if (hex != NULL) {
+        unsigned char bytes[8];
+        size_t length = strlen(hex);
+        size_t index;
+
+        if (length == 0U || (length & 1U) != 0U || length > sizeof(bytes) * 2U)
+            return 1;
+        for (index = 0U; index < length; index += 2U) {
+            char pair[3];
+            char *end;
+
+            memcpy(pair, hex + index, 2U);
+            pair[2] = '\0';
+            value = (unsigned)strtoul(pair, &end, 16);
+            if (end != pair + 2U || value > 255U)
+                return 1;
+            bytes[index / 2U] = (unsigned char)value;
+        }
+        for (pass = 0U; pass < 64U; ++pass) {
+            if (fwrite(bytes, 1U, length / 2U, stdout) != length / 2U)
+                return 1;
+        }
+        return fflush(stdout) == 0 ? 0 : 1;
+    }
     fputs("c89-raw-start\n", stdout);
     for (pass = 0U; pass < 4U; ++pass) {
         for (value = 0x80U; value <= 0xFFU; ++value) {
@@ -6874,6 +6898,450 @@ static void test_abandon_duplicate(peer *self)
     (void)exec_stop_unknown(self, session_id);
 }
 
+
+static void test_native_capture_window(peer *self)
+{
+    static const rex_u32 windows[] = {31U, 4097U, 262144U};
+    unsigned test;
+
+    for (test = 0U; test < REX_ARRAY_SIZE(windows); ++test) {
+        rex_port *port = NULL;
+        rex_block_pool pool;
+        rex_spawn_req request;
+        rex_proc *proc = NULL;
+        rex_event event;
+        rex_error error;
+        rex_u64 deadline;
+        rex_u64 received = 0U;
+        rex_u32 window = windows[test];
+        rex_u32 total = window * 2U + 17U;
+        char command[PEER_PATH_BYTES * 2U];
+        int eof = 0;
+        int exited = 0;
+        int valid = 1;
+        int first_window = 1;
+
+        if (rex_port_open(&port, &error) != REX_OK) {
+            FAIL(self, "capture window port");
+            return;
+        }
+        if (rex_block_pool_init(&pool, 16384U, 32U, &error) != REX_OK) {
+            FAIL(self, "capture window pool");
+            rex_port_close(port);
+            return;
+        }
+        rex_port_set_block_pool(port, &pool);
+        snprintf(command, sizeof(command), "%s --bytes %lu",
+            self->environment.self_command, (unsigned long)total);
+        memset(&request, 0, sizeof(request));
+        request.shell = self->environment.shell;
+        request.command = command;
+        request.output_window_bytes = window;
+        request.spawn_timeout_ms = 5000U;
+        if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
+            FAIL(self, "capture window spawn");
+            rex_port_close(port);
+            rex_block_pool_free(&pool);
+            return;
+        }
+        deadline = rex_port_now_ms(port) + 5000U;
+        while (rex_port_now_ms(port) < deadline && (!eof || !exited)) {
+            if (!rex_port_wait_event(port, &event, 20U))
+                continue;
+            if (event.type == REX_EVENT_OUTPUT) {
+                rex_size index;
+                static const char pattern[] = "0123456789abcdef";
+                for (index = 0U; index < event.block->len; ++index) {
+                    if (event.block->data[index] != (rex_u8)pattern[(received + index) % 16U])
+                        valid = 0;
+                }
+                received += event.block->len;
+                rex_proc_output_consumed(proc, event.block->len);
+                rex_block_release(&pool, event.block);
+                if (first_window) {
+                    (void)CHECK_INT(self, "capture stays in window", 1, received <= window);
+                    if (received == window) {
+                        rex_u64 blocked_until = rex_port_now_ms(port) + 50U;
+                        /* Dequeueing and returning every block must not admit
+                           another byte. Replaying an older cursor must not
+                           grant credit twice either. */
+                        rex_proc_output_advance(proc, 0U);
+                        while (rex_port_now_ms(port) < blocked_until) {
+                            if (!rex_port_wait_event(port, &event, 5U))
+                                continue;
+                            if (event.type == REX_EVENT_OUTPUT) {
+                                FAIL(self, "capture produced beyond its window");
+                                rex_proc_output_consumed(proc, event.block->len);
+                                rex_block_release(&pool, event.block);
+                                valid = 0;
+                            } else if (event.type == REX_EVENT_EXIT) {
+                                exited = 1;
+                            } else if (event.type == REX_EVENT_OUTPUT_EOF) {
+                                eof = 1;
+                            }
+                        }
+                        first_window = 0;
+                        rex_proc_output_advance(proc, received);
+                    }
+                } else {
+                    rex_proc_output_advance(proc, received);
+                }
+            } else if (event.type == REX_EVENT_OUTPUT_EOF) {
+                eof = 1;
+            } else if (event.type == REX_EVENT_EXIT) {
+                exited = 1;
+            } else if (event.type == REX_EVENT_ERROR) {
+                FAIL(self, "capture window reader error");
+                break;
+            }
+        }
+        (void)CHECK_INT(self, "capture window exact bytes", total, (long)received);
+        (void)CHECK_INT(self, "capture window output pattern", 1, valid);
+        (void)CHECK_INT(self, "capture window EOF", 1, eof);
+        (void)CHECK_INT(self, "capture window EXIT", 1, exited);
+        rex_proc_release(proc);
+        rex_port_close(port);
+        rex_block_pool_free(&pool);
+    }
+}
+
+static void test_native_capture_encoding_window(peer *self)
+{
+#if defined(REX_PLATFORM_OS2)
+    static const char *const candidates[] = {
+        "\xe4\xb8\xad", "\xd0\xaf", "\xce\xa9", "\xc3\xa9"
+    };
+    const rex_u32 window = 17U;
+    rex_encoding *encoding = NULL;
+    char *converted = NULL;
+    const char *probe = NULL;
+    char hex[17];
+    rex_buf raw;
+    rex_buf carry;
+    rex_buf expected;
+    rex_buf output;
+    rex_port *port = NULL;
+    rex_block_pool pool;
+    rex_spawn_req request;
+    rex_proc *proc = NULL;
+    rex_event event;
+    rex_error error;
+    rex_result result;
+    rex_u64 deadline;
+    rex_size ceiling = window;
+    rex_size converted_len = 0U;
+    unsigned pass;
+    unsigned index;
+    unsigned blocked_windows = 0U;
+    rex_bool fallback = REX_FALSE;
+    int pool_ready = 0;
+    int eof = 0;
+    int exited = 0;
+    int valid = 1;
+    char command[PEER_PATH_BYTES * 2U];
+
+    rex_buf_init(&raw);
+    rex_buf_init(&carry);
+    rex_buf_init(&expected);
+    rex_buf_init(&output);
+    /* Arbitrary high bytes can select different fallback codepages for
+       different read boundaries. Use valid primary-codepage input so the
+       reference checks capture credit without depending on that heuristic. */
+    for (index = 0U; index < REX_ARRAY_SIZE(candidates); ++index) {
+        result = rex_encoding_input(candidates[index], &converted, &error);
+        if (result == REX_OK) {
+            converted_len = strlen(converted);
+            if (converted_len != 0U && converted_len <= 8U
+                && converted_len < strlen(candidates[index])) {
+                probe = candidates[index];
+                break;
+            }
+        }
+        free(converted);
+        converted = NULL;
+    }
+    if (probe == NULL) {
+        printf("SKIP native capture encoding window (no expanding codepage probe)\n");
+        goto done;
+    }
+    for (index = 0U; index < converted_len; ++index)
+        snprintf(hex + index * 2U, sizeof(hex) - index * 2U,
+            "%02x", (unsigned)(unsigned char)converted[index]);
+    result = REX_OK;
+    for (pass = 0U; pass < 64U && result == REX_OK; ++pass)
+        result = rex_buf_append(&raw, converted, converted_len, &error);
+    if (result == REX_OK)
+        result = rex_encoding_create(&encoding, &error);
+    if (result == REX_OK) {
+        result = rex_encoding_output(
+            encoding, raw.data, raw.len, &carry, &expected, REX_TRUE, &fallback, &error
+        );
+    }
+    if (!CHECK_INT(self, "capture encoding reference", REX_OK, result))
+        goto done;
+    if (!CHECK_INT(self, "capture reference uses primary codepage", 0, fallback)
+        || !CHECK_INT(self, "capture reference expands", 1, expected.len > raw.len)
+        || !CHECK_INT(self, "capture reference probe size", 64U * (long)strlen(probe),
+            (long)expected.len))
+        goto done;
+    for (pass = 0U; pass < 64U; ++pass) {
+        if (memcmp(expected.data + pass * strlen(probe), probe, strlen(probe)) != 0)
+            valid = 0;
+    }
+    if (!CHECK_INT(self, "capture reference probe bytes", 1, valid))
+        goto done;
+    if (rex_port_open(&port, &error) != REX_OK) {
+        FAIL(self, "capture encoding port");
+        goto done;
+    }
+    if (rex_block_pool_init(&pool, 16384U, 8U, &error) != REX_OK) {
+        FAIL(self, "capture encoding pool");
+        goto done;
+    }
+    pool_ready = 1;
+    rex_port_set_block_pool(port, &pool);
+    snprintf(command, sizeof(command), "%s --raw-bytes %s",
+        self->environment.self_command, hex);
+    memset(&request, 0, sizeof(request));
+    request.shell = self->environment.shell;
+    request.command = command;
+    request.output_window_bytes = window;
+    request.spawn_timeout_ms = 5000U;
+    if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
+        failf_at(self, __FILE__, __LINE__, "capture encoding spawn failed: %s (%s)",
+            error.message, rex_result_name(error.code));
+        goto done;
+    }
+    deadline = rex_port_now_ms(port) + 5000U;
+    while (rex_port_now_ms(port) < deadline && (!eof || !exited) && valid) {
+        if (!rex_port_wait_event(port, &event, 20U))
+            continue;
+        if (event.type == REX_EVENT_OUTPUT) {
+            rex_size length = event.block->len;
+
+            valid = CHECK_INT(self, "encoded capture stays in byte window", 1,
+                output.len <= ceiling && length <= ceiling - output.len);
+            if (rex_buf_append(&output, event.block->data, length, &error) != REX_OK) {
+                FAIL(self, "capture encoding output allocation");
+                valid = 0;
+            }
+            rex_proc_output_consumed(proc, length);
+            rex_block_release(&pool, event.block);
+            if (valid && output.len == ceiling && output.len < expected.len) {
+                if (blocked_windows < 3U) {
+                    rex_u64 blocked_until = rex_port_now_ms(port) + 20U;
+
+                    /* Returning pool blocks and replaying an older submitted
+                       cursor cannot spend this encoded-byte window twice. */
+                    rex_proc_output_advance(proc, output.len - window);
+                    while (rex_port_now_ms(port) < blocked_until) {
+                        if (!rex_port_wait_event(port, &event, 5U))
+                            continue;
+                        if (event.type == REX_EVENT_OUTPUT) {
+                            FAIL(self, "encoded capture exceeded exhausted credit");
+                            rex_proc_output_consumed(proc, event.block->len);
+                            rex_block_release(&pool, event.block);
+                            valid = 0;
+                        } else if (event.type == REX_EVENT_EXIT) {
+                            exited = 1;
+                        } else if (event.type == REX_EVENT_OUTPUT_EOF) {
+                            FAIL(self, "encoded capture ended before reference bytes");
+                            eof = 1;
+                            valid = 0;
+                        } else if (event.type == REX_EVENT_ERROR) {
+                            FAIL(self, "encoded capture failed while credit exhausted");
+                            valid = 0;
+                        }
+                    }
+                    ++blocked_windows;
+                }
+                if (valid) {
+                    rex_proc_output_advance(proc, output.len);
+                    ceiling = output.len + window;
+                }
+            }
+        } else if (event.type == REX_EVENT_OUTPUT_EOF) {
+            eof = 1;
+        } else if (event.type == REX_EVENT_EXIT) {
+            exited = 1;
+            (void)CHECK_INT(self, "capture encoding child exit", 0, event.code);
+        } else if (event.type == REX_EVENT_ERROR) {
+            FAIL(self, "capture encoding reader error");
+            valid = 0;
+        }
+    }
+    (void)CHECK_INT(self, "encoded capture checked exhausted windows", 3,
+        blocked_windows);
+    (void)CHECK_INT(self, "encoded capture exact size", (long)expected.len,
+        (long)output.len);
+    (void)CHECK_INT(self, "encoded capture exact bytes", 1,
+        output.len == expected.len
+            && memcmp(output.data, expected.data, expected.len) == 0);
+    (void)CHECK_INT(self, "encoded capture EOF", 1, eof);
+    (void)CHECK_INT(self, "encoded capture EXIT", 1, exited);
+
+done:
+    if (proc != NULL)
+        rex_proc_release(proc);
+    if (port != NULL) {
+        while (rex_port_poll_event(port, &event)) {
+            if (event.block != NULL && pool_ready)
+                rex_block_release(&pool, event.block);
+        }
+        rex_port_close(port);
+    }
+    if (pool_ready)
+        rex_block_pool_free(&pool);
+    rex_encoding_destroy(encoding);
+    free(converted);
+    rex_buf_free(&raw);
+    rex_buf_free(&carry);
+    rex_buf_free(&expected);
+    rex_buf_free(&output);
+#else
+    REX_UNUSED(self);
+    printf("SKIP native capture encoding window (OS/2 only)\n");
+#endif
+}
+
+static void test_native_capture_release_exhausted(peer *self)
+{
+    unsigned test;
+    unsigned count = self->environment.os2 ? 2U : 1U;
+
+    for (test = 0U; test < count; ++test) {
+        rex_port *port = NULL;
+        rex_block_pool pool;
+        rex_spawn_req request;
+        rex_proc *proc = NULL;
+        rex_event event;
+        rex_error error;
+        rex_u64 deadline;
+        rex_u64 started;
+        rex_size received = 0U;
+        rex_u32 window = test == 0U ? 31U : 17U;
+        int valid = 1;
+        char command[PEER_PATH_BYTES * 2U];
+
+        if (rex_port_open(&port, &error) != REX_OK) {
+            FAIL(self, "exhausted capture release port");
+            return;
+        }
+        if (rex_block_pool_init(&pool, 16384U, 8U, &error) != REX_OK) {
+            FAIL(self, "exhausted capture release pool");
+            rex_port_close(port);
+            return;
+        }
+        rex_port_set_block_pool(port, &pool);
+        snprintf(command, sizeof(command), "%s %s", self->environment.self_command,
+            test == 0U ? "--bytes 1048576" : "--raw-bytes");
+        memset(&request, 0, sizeof(request));
+        request.shell = self->environment.shell;
+        request.command = command;
+        request.output_window_bytes = window;
+        request.spawn_timeout_ms = 5000U;
+        if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
+            failf_at(self, __FILE__, __LINE__, "exhausted capture release spawn failed: %s (%s)",
+                error.message, rex_result_name(error.code));
+            rex_port_close(port);
+            rex_block_pool_free(&pool);
+            return;
+        }
+        deadline = rex_port_now_ms(port) + 5000U;
+        while (rex_port_now_ms(port) < deadline && received < window && valid) {
+            if (!rex_port_wait_event(port, &event, 20U))
+                continue;
+            if (event.type == REX_EVENT_OUTPUT) {
+                received += event.block->len;
+                rex_proc_output_consumed(proc, event.block->len);
+                rex_block_release(&pool, event.block);
+            } else if (event.type == REX_EVENT_OUTPUT_EOF || event.type == REX_EVENT_ERROR) {
+                FAIL(self, "capture ended before release window was exhausted");
+                valid = 0;
+            }
+        }
+        (void)CHECK_INT(self, "release capture exhausted exact credit", window,
+            (long)received);
+        deadline = rex_port_now_ms(port) + 50U;
+        while (rex_port_now_ms(port) < deadline) {
+            if (!rex_port_wait_event(port, &event, 5U))
+                continue;
+            if (event.type == REX_EVENT_OUTPUT) {
+                FAIL(self, "release capture produced without more credit");
+                rex_proc_output_consumed(proc, event.block->len);
+                rex_block_release(&pool, event.block);
+            } else if (event.type == REX_EVENT_OUTPUT_EOF || event.type == REX_EVENT_ERROR) {
+                FAIL(self, "release capture stopped while credit was exhausted");
+            }
+        }
+        /* No advance: release must cancel a reader waiting for credit,
+           including OS/2's partially submitted conversion buffer. */
+        started = rex_port_now_ms(port);
+        rex_proc_release(proc);
+        (void)CHECK_INT(self, "release exhausted capture under 1000ms", 1,
+            rex_port_now_ms(port) - started < 1000U);
+        while (rex_port_poll_event(port, &event)) {
+            if (event.block != NULL)
+                rex_block_release(&pool, event.block);
+        }
+        rex_port_close(port);
+        rex_block_pool_free(&pool);
+    }
+}
+
+static void test_native_capture_post_failure(peer *self)
+{
+#if defined(REX_OS2_TEST)
+    rex_port *port = NULL;
+    rex_block_pool pool;
+    rex_spawn_req request;
+    rex_proc *proc = NULL;
+    rex_error error;
+    rex_event event;
+    rex_u64 deadline;
+    char command[PEER_PATH_BYTES * 2U];
+    unsigned outputs = 0U;
+
+    if (rex_port_open(&port, &error) != REX_OK) {
+        FAIL(self, "capture failure port");
+        return;
+    }
+    if (rex_block_pool_init(&pool, 16384U, 8U, &error) != REX_OK) {
+        FAIL(self, "capture failure pool");
+        rex_port_close(port);
+        return;
+    }
+    rex_port_set_block_pool(port, &pool);
+    rex_port_test_fail_output_posts(port, 1U);
+    snprintf(command, sizeof(command), "%s --bytes 32768", self->environment.self_command);
+    memset(&request, 0, sizeof(request));
+    request.shell = self->environment.shell;
+    request.command = command;
+    request.output_window_bytes = 262144U;
+    request.spawn_timeout_ms = 5000U;
+    if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
+        FAIL(self, "capture failure spawn");
+    } else {
+        deadline = rex_port_now_ms(port) + 5000U;
+        while (rex_port_now_ms(port) < deadline && !rex_proc_output_failed(proc)) {
+            if (rex_port_wait_event(port, &event, 20U) && event.type == REX_EVENT_OUTPUT) {
+                ++outputs;
+                rex_proc_output_consumed(proc, event.block->len);
+                rex_block_release(&pool, event.block);
+            }
+        }
+        (void)CHECK_INT(self, "capture post failure survives missing event", 1,
+            rex_proc_output_failed(proc));
+        (void)CHECK_INT(self, "capture stops after refused output", 0, outputs);
+        rex_proc_release(proc);
+    }
+    rex_port_close(port);
+    rex_block_pool_free(&pool);
+#else
+    REX_UNUSED(self);
+#endif
+}
+
 static const peer_case peer_cases[] = {
     { "exec output and exit", test_exec_output_and_exit },
     { "config workdir", test_config_workdir },
@@ -6895,6 +7363,10 @@ static const peer_case peer_cases[] = {
     { "takeover timeout", test_takeover_timeout },
     { "input timeout", test_input_timeout },
     { "large output", test_large_output },
+    { "native capture window", test_native_capture_window },
+    { "native capture encoding window", test_native_capture_encoding_window },
+    { "native capture release exhausted", test_native_capture_release_exhausted },
+    { "native capture post failure", test_native_capture_post_failure },
     { "two sessions", test_two_sessions },
     { "committed release", test_committed_release },
     { "committed before terminal", test_committed_before_terminal },
@@ -6957,7 +7429,9 @@ static int program_main(int argc, char **argv)
     if (argc == 3 && strcmp(argv[1], "--bytes") == 0)
         return emit_bytes(atoi(argv[2]));
     if (argc == 2 && strcmp(argv[1], "--raw-bytes") == 0)
-        return emit_raw_bytes();
+        return emit_raw_bytes(NULL);
+    if (argc == 3 && strcmp(argv[1], "--raw-bytes") == 0)
+        return emit_raw_bytes(argv[2]);
     memset(&self, 0, sizeof(self));
     self.case_name = "setup";
     if (argc == 2 && strcmp(argv[1], "--direct") == 0)

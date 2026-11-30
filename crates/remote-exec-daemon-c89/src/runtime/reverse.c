@@ -108,7 +108,6 @@ typedef struct {
     rex_size used;
     rex_u64 earliest_offset;
     rex_u64 drain_deadline_ms;
-    int paused;
 } exec_output;
 
 typedef struct {
@@ -527,46 +526,7 @@ static void abandon_session(daemon_state *daemon, exec_session *session)
     log_session_event(daemon, REX_LOG_DEBUG, "session abandoned", session);
     session->retire.phase = EXEC_RETIRE_ABANDONED;
     session->output.drain_deadline_ms = 0U;
-    session->output.paused = 0;
     release_output(session);
-}
-
-static rex_size output_high_water(const exec_session *session)
-{
-    rex_size high = session->output.capacity / 2U;
-
-    if (high == 0U)
-        high = 1U;
-    return high;
-}
-
-static rex_size output_low_water(const exec_session *session)
-{
-    rex_size low = session->output.capacity / 4U;
-
-    if (low == 0U)
-        low = 1U;
-    return low;
-}
-
-static void update_backpressure(exec_session *session)
-{
-    rex_size high;
-    rex_size low;
-    rex_u64 queued;
-
-    if (session->proc == NULL || session->retire.phase != EXEC_RETIRE_NONE)
-        return;
-    high = output_high_water(session);
-    low = output_low_water(session);
-    queued = session->offset - session->attachment.sent_offset;
-    if (!session->output.paused && queued >= (rex_u64)high) {
-        session->output.paused = 1;
-        rex_proc_set_output_paused(session->proc, REX_TRUE);
-    } else if (session->output.paused && queued <= (rex_u64)low) {
-        session->output.paused = 0;
-        rex_proc_set_output_paused(session->proc, REX_FALSE);
-    }
 }
 
 static void replay_append(exec_session *session, const rex_u8 *data, rex_size len)
@@ -1801,6 +1761,7 @@ static rex_result handle_exec_open(
         session->attachment.takeover = 1;
         session->detached_since_ms = 0U;
         session->attachment.sent_offset = from_offset;
+        rex_proc_output_advance(session->proc, from_offset);
         stream->role = REVERSE_STREAM_EXEC;
         stream->session = session;
         stream->deadline_ms = rex_port_now_ms(core->port) + core->config.request_timeout_ms;
@@ -1857,6 +1818,7 @@ static rex_result handle_exec_open(
         ? request->workdir.data
         : (core->config.workdir[0] != '\0' ? core->config.workdir : NULL);
     spawn.spawn_timeout_ms = core->config.spawn_timeout_ms;
+    spawn.output_window_bytes = core->config.replay_window_bytes;
     result = rex_spawn(core->port, &spawn, session->token, &proc, err);
     rex_arena_reset(&link->arena);
     if (result != REX_OK) {
@@ -2071,11 +2033,6 @@ static rex_result handle_exec_release(
     session->retire.deadline_ms = 0U;
     session->output.drain_deadline_ms = 0U;
     release_output(session);
-    if (session->output.paused) {
-        session->output.paused = 0;
-        if (session->proc != NULL)
-            rex_proc_set_output_paused(session->proc, REX_FALSE);
-    }
     log_session_event(daemon, REX_LOG_DEBUG, "session abandon", session);
     if (finish_now) {
         rex_arena_reset(&link->arena);
@@ -2547,8 +2504,13 @@ static void publish_terminal(daemon_state *daemon, exec_session *session)
     rex_wire_SourceTerminal *terminal = &session->terminal;
 
     if (session->retire.phase != EXEC_RETIRE_NONE
-        || session->source_phase != EXEC_SOURCE_EXITED
-        || session->output_end == EXEC_OUTPUT_OPEN)
+        || session->source_phase != EXEC_SOURCE_EXITED)
+        return;
+    if (rex_proc_output_failed(session->proc)) {
+        session->output_end = EXEC_OUTPUT_FAILED;
+        session->output.drain_deadline_ms = 0U;
+    }
+    if (session->output_end == EXEC_OUTPUT_OPEN)
         return;
     memset(terminal, 0, sizeof(*terminal));
     terminal->final_offset = session->offset;
@@ -2560,10 +2522,17 @@ static void publish_terminal(daemon_state *daemon, exec_session *session)
         terminal->outcome.value.as_capture_failed.error.message =
             str_of("exec output capture failed");
         terminal->outcome.value.as_capture_failed.has_process_exit = REX_TRUE;
-        terminal->outcome.value.as_capture_failed.process_exit.kind =
-            REX_WIRE_PROCESS_EXIT_KIND_CODE;
-        terminal->outcome.value.as_capture_failed.process_exit.value.as_code =
-            session->exit.code;
+        if (session->exit.signal != 0) {
+            terminal->outcome.value.as_capture_failed.process_exit.kind =
+                REX_WIRE_PROCESS_EXIT_KIND_SIGNAL;
+            terminal->outcome.value.as_capture_failed.process_exit.value.as_signal =
+                session->exit.signal;
+        } else {
+            terminal->outcome.value.as_capture_failed.process_exit.kind =
+                REX_WIRE_PROCESS_EXIT_KIND_CODE;
+            terminal->outcome.value.as_capture_failed.process_exit.value.as_code =
+                session->exit.code;
+        }
     } else {
         terminal->outcome.kind = REX_WIRE_SOURCE_OUTCOME_KIND_EXITED;
         if (session->exit.signal != 0) {
@@ -2722,7 +2691,6 @@ static rex_result send_session_output(
             if (result != REX_OK)
                 return result;
             session->attachment.sent_offset = session->output.earliest_offset;
-            update_backpressure( session);
             *made_progress = REX_TRUE;
             continue;
         }
@@ -2774,8 +2742,8 @@ static rex_result send_session_output(
         if (result != REX_OK)
             return result;
         session->attachment.sent_offset += (rex_u64)copied;
+        rex_proc_output_advance(session->proc, session->attachment.sent_offset);
         budget -= copied;
-        update_backpressure( session);
         *made_progress = REX_TRUE;
     }
     if (session->attachment.sent_offset == session->offset) {
@@ -2837,13 +2805,13 @@ static rex_result handle_port_event(
     case REX_EVENT_SPAWNED:
         break;
     case REX_EVENT_OUTPUT:
+        rex_proc_output_consumed(session->proc, event->block->len);
         if (session_output_closed(session)) {
             rex_block_release(&daemon->core->blocks, event->block);
             break;
         }
         replay_append(session, event->block->data, event->block->len);
         rex_block_release(&daemon->core->blocks, event->block);
-        update_backpressure( session);
         break;
     case REX_EVENT_OUTPUT_EOF:
         if (session->output_end == EXEC_OUTPUT_OPEN)
@@ -2933,11 +2901,6 @@ static void begin_bounded_abandon(
         + (rex_u64)daemon->core->config.abandon_timeout_ms;
     session->output.drain_deadline_ms = 0U;
     release_output(session);
-    if (session->output.paused) {
-        session->output.paused = 0;
-        if (session->proc != NULL)
-            rex_proc_set_output_paused(session->proc, REX_FALSE);
-    }
     log_session_event(daemon, REX_LOG_INFO, "session retention expired", session);
     if (session->proc != NULL)
         rex_proc_kill(session->proc);
@@ -2977,6 +2940,7 @@ static rex_result expire_output_drains(
     exec_session *session;
 
     for (session = daemon->broker.sessions; session != NULL; session = session->next) {
+        publish_terminal(daemon, session);
         if (session->retire.phase != EXEC_RETIRE_NONE
             || session->source_phase != EXEC_SOURCE_EXITED
             || session->output_end != EXEC_OUTPUT_OPEN
@@ -2984,11 +2948,6 @@ static rex_result expire_output_drains(
             || now < session->output.drain_deadline_ms)
             continue;
         session->output.drain_deadline_ms = 0U;
-        if (session->output.paused) {
-            session->output.paused = 0;
-            if (session->proc != NULL)
-                rex_proc_set_output_paused(session->proc, REX_FALSE);
-        }
         if (session->proc != NULL)
             rex_proc_finish_output(session->proc);
         log_session_event(daemon, REX_LOG_DEBUG, "session output drained", session);

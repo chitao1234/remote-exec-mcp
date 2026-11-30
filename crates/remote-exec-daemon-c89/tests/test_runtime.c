@@ -7,18 +7,21 @@
 static unsigned kill_calls;
 static unsigned retired_calls;
 static unsigned interrupt_calls;
+static rex_bool failed_capture;
 static void count_kill(rex_proc *proc);
 static void count_retired(rex_proc *proc);
 static void count_interrupt(rex_proc *proc);
 static rex_result capture_send(rex_net *, const void *, rex_size, rex_size *, rex_error *);
 static rex_result quiet_recv(rex_net *, void *, rex_size, rex_size *, rex_u32, rex_error *);
 static int observe_wait(rex_port *, rex_event *, rex_u32);
+static rex_bool capture_failed(rex_proc *);
 #define rex_proc_kill count_kill
 #define rex_proc_release_retired count_retired
 #define rex_proc_interrupt count_interrupt
 #define rex_net_send_partial capture_send
 #define rex_net_recv quiet_recv
 #define rex_port_wait_event observe_wait
+#define rex_proc_output_failed capture_failed
 #include "../src/runtime/reverse.c"
 #undef rex_proc_kill
 #undef rex_proc_release_retired
@@ -26,6 +29,12 @@ static int observe_wait(rex_port *, rex_event *, rex_u32);
 #undef rex_net_send_partial
 #undef rex_net_recv
 #undef rex_port_wait_event
+#undef rex_proc_output_failed
+
+static rex_bool capture_failed(rex_proc *proc)
+{
+    return proc != NULL && failed_capture;
+}
 
 static void count_kill(rex_proc *proc)
 {
@@ -132,6 +141,7 @@ static void fixture_open(runtime_fixture *fixture)
     send_chunk = 16384U;
     send_calls = recv_calls = wait_calls = 0U;
     recv_eof = REX_FALSE;
+    failed_capture = REX_FALSE;
     wait_fixture = NULL;
     rex_config_defaults(&config);
     config.replay_window_bytes = 4096U;
@@ -1684,6 +1694,53 @@ static void test_protocol_minor_negotiation(void)
     }
 }
 
+static void test_failed_capture_without_error_event(void)
+{
+    runtime_fixture fixture;
+    exec_session *session;
+    rex_wire_SourceTerminal terminal;
+    rex_event event;
+    unsigned attached;
+
+    for (attached = 0U; attached < 4U; ++attached) {
+        fixture_open(&fixture);
+        session = fixture_session(&fixture);
+        session->proc = (rex_proc *)(void *)&fixture;
+        post_output(&fixture, session->token, "accepted prefix");
+        memset(&event, 0, sizeof(event));
+        event.type = REX_EVENT_EXIT;
+        event.token = session->token;
+        event.signal = attached >= 2U ? 9 : 0;
+        CHECK(rex_port_post_event(fixture.core.port, &event, NULL) == REX_OK);
+        CHECK(process_port_events(&fixture.daemon, NULL) == REX_OK);
+        CHECK(!session_has_terminal(session));
+        if (!(attached % 2U))
+            disconnect_link(&fixture.daemon, &fixture.link);
+        /* The backend's failed post cannot allocate an ERROR or EOF event.
+           Source maintenance must still publish CaptureFailed, never Exited. */
+        failed_capture = REX_TRUE;
+        CHECK(expire_session_timers(&fixture.daemon, 100U, NULL) == REX_OK);
+        CHECK(session_has_terminal(session));
+        CHECK(session->terminal.final_offset == strlen("accepted prefix"));
+        CHECK(session->terminal.outcome.kind == REX_WIRE_SOURCE_OUTCOME_KIND_CAPTURE_FAILED);
+        CHECK(session->terminal.outcome.value.as_capture_failed.has_process_exit);
+        if (event.signal != 0) {
+            CHECK(session->terminal.outcome.value.as_capture_failed.process_exit.kind
+                == REX_WIRE_PROCESS_EXIT_KIND_SIGNAL);
+            CHECK(session->terminal.outcome.value.as_capture_failed.process_exit.value.as_signal == 9);
+        } else {
+            CHECK(session->terminal.outcome.value.as_capture_failed.process_exit.kind
+                == REX_WIRE_PROCESS_EXIT_KIND_CODE);
+            CHECK(session->terminal.outcome.value.as_capture_failed.process_exit.value.as_code == 0);
+        }
+        terminal = session->terminal;
+        post_event(&fixture, session->token, REX_EVENT_OUTPUT_EOF, 0);
+        post_event(&fixture, session->token, REX_EVENT_EXIT, 5);
+        CHECK(memcmp(&terminal, &session->terminal, sizeof(terminal)) == 0);
+        fixture_close(&fixture);
+    }
+}
+
 int main(void)
 {
     test_capture_event_order();
@@ -1713,6 +1770,7 @@ int main(void)
     test_candidate_activated_then_disconnected();
     test_transfer_owner_cleanup();
     test_protocol_minor_negotiation();
+    test_failed_capture_without_error_event();
     puts("runtime tests passed");
     return 0;
 }

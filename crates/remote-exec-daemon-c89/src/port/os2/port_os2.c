@@ -114,6 +114,9 @@ struct rex_port {
     rex_size count;
     rex_size capacity;
     rex_u32 spawn_sequence;
+#if defined(REX_OS2_TEST)
+    unsigned fail_output_posts;
+#endif
 };
 
 typedef struct rex_wait rex_wait;
@@ -150,8 +153,14 @@ struct rex_proc {
     rex_bool stdin_closed;
     rex_bool stdin_abort;
     rex_bool stopping;
-    rex_bool output_paused;
     rex_bool output_finish;
+    /* Produced bytes include queued events; the reader owns production and
+       the loop advances the limit after submitting output to the peer. */
+    rex_u64 output_produced;
+    rex_u64 output_limit;
+    rex_u64 output_pending;
+    rex_u32 output_window_bytes;
+    rex_bool capture_failed;
 };
 
 static int os2_expected_failure(const char *api, APIRET rc)
@@ -365,7 +374,7 @@ static void reap_pid(PID pid)
     }
 }
 
-static void post_proc_event(
+static rex_bool post_proc_event(
     rex_proc *proc,
     rex_event_type type,
     rex_block *block,
@@ -376,6 +385,20 @@ static void post_proc_event(
 )
 {
     rex_event event;
+    APIRET rc;
+
+    if (type == REX_EVENT_OUTPUT) {
+        rc = DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT);
+        if (rc != NO_ERROR) {
+            log_os2_failure(__FILE__, __LINE__, "DosRequestMutexSem", rc, 0UL);
+            if (block != NULL)
+                rex_block_release(proc->port->blocks, block);
+            return REX_FALSE;
+        }
+        proc->output_produced += (rex_u64)len;
+        proc->output_pending += (rex_u64)len;
+        release_mutex(proc->mutex);
+    }
 
     memset(&event, 0, sizeof(event));
     event.type = type;
@@ -398,8 +421,27 @@ static void post_proc_event(
             );
             if (block != NULL)
                 rex_block_release(proc->port->blocks, block);
+            if (type == REX_EVENT_OUTPUT || type == REX_EVENT_OUTPUT_EOF
+                || type == REX_EVENT_ERROR) {
+                rc = DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT);
+                if (rc == NO_ERROR) {
+                    if (type == REX_EVENT_OUTPUT) {
+                        if (proc->output_pending >= (rex_u64)len)
+                            proc->output_pending -= (rex_u64)len;
+                        else
+                            proc->output_pending = 0U;
+                    }
+                    proc->capture_failed = REX_TRUE;
+                    release_mutex(proc->mutex);
+                } else {
+                    log_os2_failure(__FILE__, __LINE__, "DosRequestMutexSem", rc, 0UL);
+                }
+                rex_port_wake(proc->port);
+            }
+            return REX_FALSE;
         }
     }
+    return REX_TRUE;
 }
 
 static rex_bool proc_stopping(rex_proc *proc)
@@ -1587,6 +1629,14 @@ rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error
         rex_error_set(err, REX_ERR_IO, port_error_text);
         return REX_ERR_IO;
     }
+#if defined(REX_OS2_TEST)
+    if (event->type == REX_EVENT_OUTPUT && port->fail_output_posts != 0U) {
+        --port->fail_output_posts;
+        release_mutex(port->mutex);
+        rex_error_set(err, REX_ERR_NOMEM, "injected output event allocation failure");
+        return REX_ERR_NOMEM;
+    }
+#endif
     if (!ensure_events(port, err)) {
         release_mutex(port->mutex);
         return REX_ERR_NOMEM;
@@ -1597,6 +1647,18 @@ rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error
     post_event(port->wake);
     return REX_OK;
 }
+
+#if defined(REX_OS2_TEST)
+void rex_port_test_fail_output_posts(rex_port *port, unsigned count)
+{
+    if (port == NULL)
+        return;
+    if (DosRequestMutexSem(port->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+        port->fail_output_posts = count;
+        release_mutex(port->mutex);
+    }
+}
+#endif
 
 void rex_port_wake(rex_port *port)
 {
@@ -1610,25 +1672,79 @@ int rex_port_stop_requested(const rex_port *port)
     return rex_stop_flag != 0;
 }
 
-static rex_bool proc_output_paused(rex_proc *proc)
+void rex_proc_output_advance(rex_proc *proc, rex_u64 submitted_offset)
 {
-    rex_bool paused = REX_FALSE;
+    rex_u64 limit;
 
-    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
-        paused = proc->output_paused;
-        release_mutex(proc->mutex);
+    if (proc == NULL)
+        return;
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
+        return;
+    if (proc->output_window_bytes != 0U) {
+        if (submitted_offset > (rex_u64)-1 - proc->output_window_bytes)
+            limit = (rex_u64)-1;
+        else
+            limit = submitted_offset + proc->output_window_bytes;
+        if (limit > proc->output_limit)
+            proc->output_limit = limit;
     }
-    return paused;
+    release_mutex(proc->mutex);
 }
 
-void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused)
+void rex_proc_output_consumed(rex_proc *proc, rex_size len)
 {
     if (proc == NULL)
         return;
-    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
-        proc->output_paused = paused;
-        release_mutex(proc->mutex);
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
+        return;
+    if (proc->output_pending >= (rex_u64)len)
+        proc->output_pending -= (rex_u64)len;
+    else
+        proc->output_pending = 0U;
+    release_mutex(proc->mutex);
+}
+
+rex_bool rex_proc_output_failed(rex_proc *proc)
+{
+    rex_bool failed;
+
+    if (proc == NULL)
+        return REX_FALSE;
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
+        return REX_FALSE;
+    failed = proc->capture_failed && proc->output_pending == 0U;
+    release_mutex(proc->mutex);
+    return failed;
+}
+
+static rex_bool proc_capture_failed(rex_proc *proc)
+{
+    rex_bool failed;
+
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
+        return REX_TRUE;
+    failed = proc->capture_failed;
+    release_mutex(proc->mutex);
+    return failed;
+}
+
+static rex_size proc_output_budget(rex_proc *proc, rex_size capacity)
+{
+    rex_u64 available;
+
+    if (DosRequestMutexSem(proc->mutex, SEM_INDEFINITE_WAIT) != NO_ERROR)
+        return 0U;
+    if (proc->output_window_bytes != 0U) {
+        if (proc->output_limit <= proc->output_produced)
+            capacity = 0U;
+        else {
+            available = proc->output_limit - proc->output_produced;
+            if (available < (rex_u64)capacity)
+                capacity = (rex_size)available;
+        }
     }
+    release_mutex(proc->mutex);
+    return capacity;
 }
 
 static rex_bool output_all_ascii(const rex_u8 *data, rex_size len)
@@ -1650,19 +1766,24 @@ static rex_bool post_output_bytes(rex_proc *proc, const rex_u8 *data, rex_size l
         rex_block *block;
         rex_size chunk;
 
-        if (proc_stopping(proc))
+        if (proc_stopping(proc) || proc_capture_failed(proc))
             return REX_FALSE;
+        chunk = proc_output_budget(proc, len - offset);
+        if (chunk == 0U) {
+            DosSleep(1);
+            continue;
+        }
         block = rex_block_acquire(proc->port->blocks);
         if (block == NULL) {
             DosSleep(1);
             continue;
         }
-        chunk = len - offset;
         if (chunk > block->cap)
             chunk = block->cap;
         memcpy(block->data, data + offset, chunk);
         block->len = chunk;
-        post_proc_event(proc, REX_EVENT_OUTPUT, block, chunk, 0, 0, REX_OK);
+        if (!post_proc_event(proc, REX_EVENT_OUTPUT, block, chunk, 0, 0, REX_OK))
+            return REX_FALSE;
         offset += chunk;
     }
     return REX_TRUE;
@@ -1711,8 +1832,7 @@ static rex_bool post_reader_eof(rex_proc *proc)
         return REX_FALSE;
     }
     rex_buf_free(&output);
-    post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
-    return REX_TRUE;
+    return post_proc_event(proc, REX_EVENT_OUTPUT_EOF, NULL, 0U, 0, 0, REX_OK);
 }
 
 static rex_bool proc_stdin_abort(rex_proc *proc)
@@ -1777,21 +1897,12 @@ static void reader_main(void *argument)
         APIRET rc;
 
         while (block == NULL && !proc_stopping(proc)) {
-            if (proc_output_paused(proc)) {
-                DosSleep(1);
-                continue;
-            }
             block = rex_block_acquire(proc->port->blocks);
             if (block == NULL)
                 DosSleep(1);
         }
         if (block == NULL)
             break;
-        if (proc_output_paused(proc)) {
-            rex_block_release(proc->port->blocks, block);
-            DosSleep(1);
-            continue;
-        }
         {
             ULONG actual = 0U;
             ULONG pipe_state = 0U;
@@ -1872,6 +1983,12 @@ static void reader_main(void *argument)
             } else if (limit > (rex_size)avail.cbpipe) {
                 limit = (rex_size)avail.cbpipe;
             }
+            limit = proc_output_budget(proc, limit);
+            if (limit == 0U) {
+                rex_block_release(proc->port->blocks, block);
+                DosSleep(1U);
+                continue;
+            }
             rc = DosRead(
                 proc->output_read,
                 block->data,
@@ -1887,7 +2004,18 @@ static void reader_main(void *argument)
                     && (rex_encoding_is_identity(proc->encoding)
                         || output_all_ascii(block->data, (rex_size)got)))) {
                 block->len = (rex_size)got;
-                post_proc_event(proc, REX_EVENT_OUTPUT, block, block->len, 0, 0, REX_OK);
+                if (!post_proc_event(
+                        proc,
+                        REX_EVENT_OUTPUT,
+                        block,
+                        block->len,
+                        0,
+                        0,
+                        REX_OK
+                    )) {
+                    output_failed = REX_TRUE;
+                    break;
+                }
                 continue;
             }
             {
@@ -1916,6 +2044,7 @@ static void reader_main(void *argument)
                 }
                 if (!post_output_bytes(proc, output.data, output.len)) {
                     rex_buf_free(&output);
+                    output_failed = REX_TRUE;
                     break;
                 }
                 rex_buf_free(&output);
@@ -2237,6 +2366,8 @@ rex_result rex_spawn(
     }
     proc->port = port;
     proc->token = token;
+    proc->output_window_bytes = req->output_window_bytes;
+    proc->output_limit = req->output_window_bytes;
     proc->stdin_write = REX_OS2_NO_HANDLE;
     proc->output_read = REX_OS2_NO_HANDLE;
     proc->reader_tid = -1;

@@ -95,6 +95,106 @@ static void sleep_ms(long ms)
     poll(NULL, 0, (int)ms);
 }
 
+static void test_capture_post_failure(void)
+{
+    unsigned with_prefix;
+
+    for (with_prefix = 0U; with_prefix < 2U; ++with_prefix) {
+        rex_port *port = NULL;
+        rex_block_pool pool;
+        rex_spawn_req request;
+        rex_proc *proc = NULL;
+        rex_error error;
+        rex_event event;
+        rex_block *prefix = NULL;
+        rex_block *blocks[8];
+        rex_u64 deadline;
+        unsigned count;
+        unsigned outputs = 0U;
+        unsigned eof = 0U;
+
+        rex_error_clear(&error);
+        if (rex_block_pool_init(&pool, 4096U, 8U, &error) != REX_OK) {
+            CHECK(0);
+            return;
+        }
+        if (rex_port_open(&port, &error) != REX_OK) {
+            CHECK(0);
+            rex_block_pool_free(&pool);
+            return;
+        }
+        rex_port_set_block_pool(port, &pool);
+        if (!with_prefix)
+            rex_port_test_fail_output_posts(port, 1U);
+        memset(&request, 0, sizeof(request));
+        request.shell = "/bin/sh";
+        request.command = "printf 0123456789abcdef0123456789abcdef";
+        request.output_window_bytes = 16U;
+        if (rex_spawn(port, &request, 1U, &proc, &error) != REX_OK) {
+            CHECK(0);
+            rex_port_close(port);
+            rex_block_pool_free(&pool);
+            return;
+        }
+        deadline = rex_port_now_ms(port) + 2000U;
+        if (with_prefix) {
+            while (rex_port_now_ms(port) < deadline && prefix == NULL) {
+                if (!rex_port_wait_event(port, &event, 10U))
+                    continue;
+                if (event.type == REX_EVENT_OUTPUT) {
+                    prefix = event.block;
+                    CHECK(prefix->len == 16U);
+                    CHECK(memcmp(prefix->data, "0123456789abcdef", 16U) == 0);
+                }
+            }
+            CHECK(prefix != NULL);
+            rex_port_test_fail_output_posts(port, 1U);
+            rex_proc_output_advance(proc, 16U);
+            /* The failed next post must not hide this accepted prefix.
+               Its consumption, unlike submission, does not grant credit. */
+            sleep_ms(50);
+            CHECK(!rex_proc_output_failed(proc));
+            if (prefix != NULL) {
+                rex_proc_output_consumed(proc, prefix->len);
+                rex_block_release(&pool, prefix);
+            }
+        }
+        while (rex_port_now_ms(port) < deadline && !rex_proc_output_failed(proc)) {
+            if (!rex_port_wait_event(port, &event, 10U))
+                continue;
+            if (event.type == REX_EVENT_OUTPUT) {
+                ++outputs;
+                rex_proc_output_consumed(proc, event.block->len);
+                rex_block_release(&pool, event.block);
+            } else if (event.type == REX_EVENT_OUTPUT_EOF) {
+                ++eof;
+            }
+        }
+        CHECK(rex_proc_output_failed(proc));
+        rex_proc_release(proc);
+        while (rex_port_poll_event(port, &event)) {
+            if (event.type == REX_EVENT_OUTPUT)
+                ++outputs;
+            if (event.type == REX_EVENT_OUTPUT_EOF)
+                ++eof;
+            if (event.block != NULL)
+                rex_block_release(&pool, event.block);
+        }
+        CHECK(outputs == 0U);
+        CHECK(eof == 0U);
+        rex_port_close(port);
+        for (count = 0U; count < REX_ARRAY_SIZE(blocks); ++count) {
+            blocks[count] = rex_block_acquire(&pool);
+            CHECK(blocks[count] != NULL);
+        }
+        for (count = 0U; count < REX_ARRAY_SIZE(blocks); ++count) {
+            if (blocks[count] != NULL)
+                rex_block_release(&pool, blocks[count]);
+        }
+        rex_block_pool_free(&pool);
+    }
+}
+
 static void test_detached_stdin_release(void)
 {
     rex_error error;
@@ -176,6 +276,7 @@ int main(void)
     pthread_join(thread, NULL);
     rex_port_close(port);
     test_eof_once();
+    test_capture_post_failure();
     test_detached_stdin_release();
     if (failures != 0) {
         fprintf(stderr, "%d posix port test failure(s)\n", failures);

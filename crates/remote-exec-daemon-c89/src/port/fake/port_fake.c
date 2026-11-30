@@ -142,10 +142,22 @@ int rex_port_stop_requested(const rex_port *port)
     return 0;
 }
 
-void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused)
+void rex_proc_output_advance(rex_proc *proc, rex_u64 submitted_offset)
 {
     REX_UNUSED(proc);
-    REX_UNUSED(paused);
+    REX_UNUSED(submitted_offset);
+}
+
+void rex_proc_output_consumed(rex_proc *proc, rex_size len)
+{
+    REX_UNUSED(proc);
+    REX_UNUSED(len);
+}
+
+rex_bool rex_proc_output_failed(rex_proc *proc)
+{
+    REX_UNUSED(proc);
+    return REX_FALSE;
 }
 
 int rex_spawn_helper(int argc, char **argv)

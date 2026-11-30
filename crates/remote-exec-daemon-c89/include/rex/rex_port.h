@@ -20,6 +20,9 @@ typedef struct {
     const char *const *env;
     rex_u32 stdin_timeout_ms;
     rex_u32 spawn_timeout_ms;
+    /* Zero keeps capture unlimited. Otherwise readers admit at most this
+       many encoded bytes beyond their highest submitted output offset. */
+    rex_u32 output_window_bytes;
 } rex_spawn_req;
 
 typedef enum {
@@ -59,8 +62,14 @@ rex_result rex_port_post_event(rex_port *port, const rex_event *event, rex_error
 void rex_port_wake(rex_port *port);
 /* Non-zero after SIGTERM/SIGINT; the runtime stops gracefully. */
 int rex_port_stop_requested(const rex_port *port);
-/* Pause or resume the port reader for one process (output backpressure). */
-void rex_proc_set_output_paused(rex_proc *proc, rex_bool paused);
+/* Submission releases capture space; dequeueing an event only transfers its
+   bytes into replay and must not release that space. The high water is
+   monotonic so replaying older history cannot grant credit twice. */
+void rex_proc_output_advance(rex_proc *proc, rex_u64 submitted_offset);
+void rex_proc_output_consumed(rex_proc *proc, rex_size len);
+/* Sticky capture failure, visible after all earlier accepted OUTPUT events
+   have been consumed. Does not depend on allocating another error event. */
+rex_bool rex_proc_output_failed(rex_proc *proc);
 
 /* Internal same-binary mode used by the OS/2 A1 spawn helper. */
 int rex_spawn_helper(int argc, char **argv);
@@ -71,6 +80,9 @@ void rex_port_test_fail_watchdog(int enabled);
 
 #if defined(REX_PORT_TEST)
 rex_size rex_port_test_event_capacity(const rex_port *port);
+#endif
+#if defined(REX_PORT_TEST) || defined(REX_OS2_TEST)
+void rex_port_test_fail_output_posts(rex_port *port, unsigned count);
 #endif
 
 /* On success, *out owns the process handle used by the stop/stdin APIs. */
