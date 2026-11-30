@@ -37,6 +37,7 @@ async fn open_sink_stream(
             public_session_id: session_id.to_string(),
             mode,
             from_offset,
+            gaps_from_offset: 0,
         },
     )
     .await
@@ -579,7 +580,10 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
                 MessageKind::TranscriptSealed
             );
             assert!(read_frame(&mut stream).await.is_err());
-            assert_eq!(std::fs::read(&opened.path).unwrap(), b"preEND");
+            assert_eq!(
+                std::fs::read(&opened.path).unwrap(),
+                b"pre\n[remote-exec: output gap 3..100; 97 bytes unavailable; replay_overflow]\nEND"
+            );
             let (mut stream, reopened) =
                 open_sink(&mux, "sess_gap_range", TranscriptOpenMode::Resume).await;
             assert_eq!(reopened.received_offset, 103);
@@ -588,7 +592,16 @@ async fn transcript_gap_keeps_prefix_and_reads_logical_ranges_after_close() {
                 Some(BrokerCompletion::Captured(_))
             ));
             for (requested, actual, physical, expected) in
-                [(0, 0, 0, b"pre".as_slice()), (3, 100, 3, b"END".as_slice())]
+                [
+                    (0, 0, 0, b"pre".as_slice()),
+                    (
+                        3,
+                        100,
+                        3 + b"\n[remote-exec: output gap 3..100; 97 bytes unavailable; replay_overflow]\n"
+                            .len() as u64,
+                        b"END".as_slice(),
+                    ),
+                ]
             {
                 write_message::<msg::TranscriptRead>(
                     &mut stream,

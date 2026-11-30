@@ -581,7 +581,11 @@ impl BrokerState {
                     .context("transcript endpoint daemon is not configured")?;
                 if local.info().supports_transcript_sink {
                     Ok(crate::exec_transcripts::ViewTranscript::Remote(
-                        transcripts.remote_sink(local.backend(), record.session_id.clone())?,
+                        transcripts.remote_sink(
+                            local.backend(),
+                            record.session_id.clone(),
+                            record.delivery.through_offset(),
+                        )?,
                     ))
                 } else {
                     Ok(crate::exec_transcripts::ViewTranscript::Local(
@@ -1590,7 +1594,7 @@ mod recovery_tests {
         producer_entered.cancelled().await;
         let transcripts = state.exec_transcripts.as_ref().unwrap().clone();
         let sink = transcripts
-            .remote_sink(state.targets["local"].backend(), "idle-archive".into())
+            .remote_sink(state.targets["local"].backend(), "idle-archive".into(), 0)
             .unwrap();
         let sink_error = sink.open().await.unwrap_err();
         let sink_error = sink_error

@@ -7,7 +7,7 @@
 magic = "REXIDTLV"
 major = 7
 min_minor = 0
-max_minor = 1
+max_minor = 2
 
 [limits]
 max_preview_tokens = 250000

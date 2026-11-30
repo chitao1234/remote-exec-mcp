@@ -3,7 +3,7 @@
 pub const PROTOCOL_MAGIC: &[u8; 8] = b"REXIDTLV";
 pub const PROTOCOL_MAJOR: u16 = 7;
 pub const MIN_PROTOCOL_MINOR: u16 = 0;
-pub const MAX_PROTOCOL_MINOR: u16 = 1;
+pub const MAX_PROTOCOL_MINOR: u16 = 2;
 
 pub const PROTOCOL_PREFACE_LEN: usize = PROTOCOL_MAGIC.len() + std::mem::size_of::<u16>();
 

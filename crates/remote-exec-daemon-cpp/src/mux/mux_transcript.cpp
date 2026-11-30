@@ -222,6 +222,23 @@ void MuxSession::submit_transcript(
                                 value.seal.has = true;
                                 value.seal.value = *opened.seal;
                             }
+                            std::vector<remote_exec::wire::GapInfo> gaps;
+                            for (const auto& gap : opened.gaps) {
+                                if (gap.to_offset <= open.gaps_from_offset)
+                                    continue;
+                                remote_exec::wire::GapInfo item;
+                                item.from_offset = gap.from_offset;
+                                item.to_offset = gap.to_offset;
+                                if (gap.reason == "transcript_trim")
+                                    item.reason = remote_exec::wire::GapReason::TranscriptTrim;
+                                else if (gap.reason == "sink_outage")
+                                    item.reason = remote_exec::wire::GapReason::SinkOutage;
+                                else
+                                    item.reason = remote_exec::wire::GapReason::ReplayOverflow;
+                                gaps.push_back(std::move(item));
+                            }
+                            value.gaps.has = true;
+                            value.gaps.value = std::move(gaps);
                             job->typed<MessageKind::TranscriptOpenResult>(value);
                             return;
                         }

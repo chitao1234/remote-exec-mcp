@@ -85,6 +85,7 @@ mod baseline_tests {
             id: "s".into(), total_bytes: 9, earliest_offset: 0, seal: None,
             gaps: vec![rust_transcript::Gap { from_offset: 3, to_offset: 8,
                 reason: rust_transcript::GapReason::SinkOutage, persistent_fields: Record::default() }],
+            gap_markers: 0,
             persistent_fields: Record::default(),
         };
         let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
@@ -94,6 +95,7 @@ mod baseline_tests {
             id: "s".into(), total_bytes: 9, earliest_offset: 0, seal: None,
             gaps: vec![cpp_transcript::Gap { from_offset: 3, to_offset: 8,
                 reason: "gap".into(), persistent_fields: Record::default() }],
+            gap_markers: 0,
             persistent_fields: Record::default(),
         };
         let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0d\x01\x0b\x01\x01\x03\x02\x01\x08\x03\x03gap";
@@ -131,13 +133,13 @@ mod baseline_tests {
             reason: rust_transcript::GapReason::SinkOutage, persistent_fields: gap_preserved};
         let gaps = [gap.as_ref()];
         let writer = rust_transcript::RootRef {id: &id, total_bytes: 9, earliest_offset: 0,
-            seal: Some(&seal), gaps: &gaps, persistent_fields: &preserved};
+            seal: Some(&seal), gaps: &gaps, gap_markers: 0, persistent_fields: &preserved};
         let bytes = writer.encode_file(7).unwrap();
         let (minor, decoded) = rust_transcript::Root::decode_file(&bytes).unwrap();
         assert_eq!(minor, 7);
         assert_eq!(decoded.persistent_fields.required::<Binary>(4).unwrap().0, raw_seal);
         assert_eq!(decoded.gaps[0].persistent_fields.required::<Binary>(101).unwrap().0, vec![2, 253, 1]);
-        for known in [1, 2, 3, 7] { assert!(decoded.persistent_fields.optional::<Binary>(known).unwrap().is_none()); }
+        for known in [1, 2, 3, 7, 8] { assert!(decoded.persistent_fields.optional::<Binary>(known).unwrap().is_none()); }
         assert_eq!(decoded.encode_file(minor).unwrap(), bytes);
     }
 }
@@ -345,8 +347,52 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
         .join(", ");
     writeln!(out, "self.as_ref({args}).encode()\n}}").unwrap();
     if *name == store.root {
-        out.push_str("pub fn decode_file(bytes: &[u8]) -> io::Result<(u16, Self)> {\nlet (minor, body) = store::decode_file(bytes, MAGIC, MAJOR)?;\nOk((minor, Self::decode(body)?))\n}\n");
-        out.push_str("pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {\nstore::encode_file(MAGIC, MAJOR, minor, &self.encode()?)\n}\n");
+        let has_versioned_fields = record
+            .fields
+            .iter()
+            .any(|field| field.since_minor.is_some());
+        writeln!(
+            out,
+            "pub fn decode_file(bytes: &[u8]) -> io::Result<(u16, Self)> {{\nlet (minor, body) = store::decode_file(bytes, MAGIC, MAJOR)?;\nlet {}value = Self::decode(body)?;",
+            if has_versioned_fields { "mut " } else { "" }
+        )
+        .unwrap();
+        for field in record
+            .fields
+            .iter()
+            .filter(|field| field.since_minor.is_some())
+        {
+            let since_minor = field.since_minor.unwrap();
+            writeln!(
+                out,
+                "if minor < {since_minor} {{ value.{} = Default::default(); value.persistent_fields.remove({}); }}",
+                field.name, field.id
+            )
+            .unwrap();
+        }
+        out.push_str("Ok((minor, value))\n}\n");
+        writeln!(
+            out,
+            "pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {{\nlet {}fields = Record::decode(&self.encode()?)?;",
+            if has_versioned_fields { "mut " } else { "" }
+        )
+        .unwrap();
+        for field in record
+            .fields
+            .iter()
+            .filter(|field| field.since_minor.is_some())
+        {
+            let since_minor = field.since_minor.unwrap();
+            writeln!(
+                out,
+                "if minor < {since_minor} {{ fields.remove({}); }}",
+                field.id
+            )
+            .unwrap();
+        }
+        out.push_str(
+            "let body = fields.encode()?;\nstore::encode_file(MAGIC, MAJOR, minor, &body)\n}\n",
+        );
     }
     out.push_str("}\n");
     writeln!(out, "impl {name}Ref<'_> {{\npub fn encode(&self) -> io::Result<Vec<u8>> {{\nlet mut fields = self.persistent_fields.clone();").unwrap();
@@ -355,7 +401,32 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
     }
     out.push_str("fields.encode()\n}\n");
     if *name == store.root {
-        out.push_str("pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {\nstore::encode_file(MAGIC, MAJOR, minor, &self.encode()?)\n}\n");
+        let has_versioned_fields = record
+            .fields
+            .iter()
+            .any(|field| field.since_minor.is_some());
+        writeln!(
+            out,
+            "pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {{\nlet {}fields = Record::decode(&self.encode()?)?;",
+            if has_versioned_fields { "mut " } else { "" }
+        )
+        .unwrap();
+        for field in record
+            .fields
+            .iter()
+            .filter(|field| field.since_minor.is_some())
+        {
+            let since_minor = field.since_minor.unwrap();
+            writeln!(
+                out,
+                "if minor < {since_minor} {{ fields.remove({}); }}",
+                field.id
+            )
+            .unwrap();
+        }
+        out.push_str(
+            "let body = fields.encode()?;\nstore::encode_file(MAGIC, MAJOR, minor, &body)\n}\n",
+        );
     }
     out.push_str("}\n");
 }

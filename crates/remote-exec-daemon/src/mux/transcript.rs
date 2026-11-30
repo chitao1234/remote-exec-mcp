@@ -13,7 +13,7 @@ use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    TranscriptAck, TranscriptAppendHeader, TranscriptOpen, TranscriptOpenMode,
+    GapInfo, TranscriptAck, TranscriptAppendHeader, TranscriptOpen, TranscriptOpenMode,
     TranscriptOpenResult, TranscriptReadResult, TranscriptSeal, TranscriptSealed,
 };
 use tokio_util::sync::CancellationToken;
@@ -82,6 +82,28 @@ pub(crate) async fn serve(
         total_bytes: opened.total_bytes,
         earliest_offset: opened.earliest_offset,
         seal: opened.seal,
+        gaps: Some(
+            opened
+                .gaps
+                .into_iter()
+                .filter(|gap| gap.to_offset > open.gaps_from_offset)
+                .map(|gap| GapInfo {
+                    from_offset: gap.from_offset,
+                    to_offset: gap.to_offset,
+                    reason: match gap.reason {
+                        remote_exec_host::exec::transcript_store::TranscriptGapReason::TranscriptTrim => {
+                            remote_exec_proto::wire_contract::GapReason::TranscriptTrim
+                        }
+                        remote_exec_host::exec::transcript_store::TranscriptGapReason::ReplayOverflow => {
+                            remote_exec_proto::wire_contract::GapReason::ReplayOverflow
+                        }
+                        remote_exec_host::exec::transcript_store::TranscriptGapReason::SinkOutage => {
+                            remote_exec_proto::wire_contract::GapReason::SinkOutage
+                        }
+                    },
+                })
+                .collect(),
+        ),
     };
     if write_message::<msg::TranscriptOpenResult>(&mut stream, &result)
         .await
@@ -402,6 +424,7 @@ mod tests {
                 public_session_id: "same-session".into(),
                 mode: TranscriptOpenMode::CreateNew,
                 from_offset: 0,
+                gaps_from_offset: 0,
             },
         )
         .await

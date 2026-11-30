@@ -38,6 +38,7 @@ struct TranscriptOpenResult {
     std::uint64_t total_bytes;
     std::uint64_t earliest_offset;
     std::shared_ptr<const remote_exec::wire::TranscriptSeal> seal;
+    std::vector<TranscriptGap> gaps;
 };
 
 // Bounded agent-facing transcript store for the daemon transcript sink.
@@ -245,6 +246,7 @@ private:
         std::shared_ptr<const remote_exec::wire::TranscriptSeal> seal;
         std::uint64_t last_touched_ms;
         std::vector<TranscriptGap> gaps;
+        std::uint8_t gap_markers;
         std::uint16_t schema_minor;
         remote_exec::id_tlv::store::Record persistent_fields;
         std::mutex mutex;
@@ -321,6 +323,8 @@ private:
     std::vector<std::shared_ptr<Entry>> entry_snapshot() const;
     std::vector<std::shared_ptr<Entry>> owner_entry_snapshot(const std::string& broker_id) const;
     void publish_accounting(Entry& entry);
+    bool ensure_gap_markers(Entry& entry, std::string* error);
+    std::uint64_t physical_bytes(const Entry& entry) const;
     bool maintenance(std::string* error, const std::string& owner_failure = {});
     bool maintain_owner(const std::string& broker_id, std::string* error);
     bool flush(Entry& entry, std::string* error);
@@ -333,6 +337,7 @@ private:
     std::uint64_t retained_bytes(const Entry& entry) const;
     std::uint64_t physical_offset(const Entry& entry, std::uint64_t logical) const;
     std::uint64_t logical_offset(const Entry& entry, std::uint64_t physical) const;
+    std::uint64_t logical_payload_offset(const Entry& entry, std::uint64_t payload) const;
     bool rotate_to(
         Entry* entry,
         std::uint64_t target,

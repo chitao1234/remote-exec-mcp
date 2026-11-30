@@ -65,6 +65,7 @@ fn transcript_open_vectors_keep_archive_modes_explicit() {
         public_session_id: "sess_0123456789abcdef".into(),
         mode: TranscriptOpenMode::Resume,
         from_offset: 0,
+        gaps_from_offset: 0,
     };
     let create = TranscriptOpen {
         mode: TranscriptOpenMode::CreateNew,

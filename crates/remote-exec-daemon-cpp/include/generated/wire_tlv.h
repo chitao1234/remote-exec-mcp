@@ -8198,6 +8198,12 @@ template <> struct Codec<wire::TranscriptOpen> {
             if (!Codec<std::uint64_t>::check(value.from_offset, minor, error))
                 return false;
         }
+        if (minor >= 2U) {
+            if (value.gaps_from_offset != 0) {
+                if (!Codec<std::uint64_t>::check(value.gaps_from_offset, minor, error))
+                    return false;
+            }
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -8208,6 +8214,11 @@ template <> struct Codec<wire::TranscriptOpen> {
         length += field_size(3U, value.mode, minor);
         if (value.from_offset != 0) {
             length += field_size(4U, value.from_offset, minor);
+        }
+        if (minor >= 2U) {
+            if (value.gaps_from_offset != 0) {
+                length += field_size(5U, value.gaps_from_offset, minor);
+            }
         }
         return length;
     }
@@ -8220,11 +8231,16 @@ template <> struct Codec<wire::TranscriptOpen> {
         if (value.from_offset != 0) {
             field(out, 4U, value.from_offset, minor);
         }
+        if (minor >= 2U) {
+            if (value.gaps_from_offset != 0) {
+                field(out, 5U, value.gaps_from_offset, minor);
+            }
+        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[3] = {};
+        bool seen[4] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -8265,6 +8281,20 @@ template <> struct Codec<wire::TranscriptOpen> {
                 if (!Codec<std::uint64_t>::read(
                         View{item.payload, item.length},
                         &value.from_offset,
+                        minor,
+                        error
+                    ))
+                    return false;
+                break;
+            case 5U:
+                if (minor < 2U)
+                    break;
+                if (seen[3])
+                    return invalid(error, "duplicate TranscriptOpen.gaps_from_offset");
+                seen[3] = true;
+                if (!Codec<std::uint64_t>::read(
+                        View{item.payload, item.length},
+                        &value.gaps_from_offset,
                         minor,
                         error
                     ))
@@ -8376,6 +8406,12 @@ template <> struct Codec<wire::TranscriptOpenResult> {
             if (!Codec<wire::TranscriptSeal>::check(value.seal.value, minor, error))
                 return false;
         }
+        if (minor >= 2U) {
+            if (value.gaps.has) {
+                if (!Codec<std::vector<wire::GapInfo>>::check(value.gaps.value, minor, error))
+                    return false;
+            }
+        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -8388,6 +8424,11 @@ template <> struct Codec<wire::TranscriptOpenResult> {
         length += field_size(4U, value.earliest_offset, minor);
         if (value.seal.has) {
             length += field_size(5U, value.seal.value, minor);
+        }
+        if (minor >= 2U) {
+            if (value.gaps.has) {
+                length += field_size(6U, value.gaps.value, minor);
+            }
         }
         return length;
     }
@@ -8402,11 +8443,16 @@ template <> struct Codec<wire::TranscriptOpenResult> {
         if (value.seal.has) {
             field(out, 5U, value.seal.value, minor);
         }
+        if (minor >= 2U) {
+            if (value.gaps.has) {
+                field(out, 6U, value.gaps.value, minor);
+            }
+        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[5] = {};
+        bool seen[6] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -8476,6 +8522,21 @@ template <> struct Codec<wire::TranscriptOpenResult> {
                     ))
                     return false;
                 value.seal.has = true;
+                break;
+            case 6U:
+                if (minor < 2U)
+                    break;
+                if (seen[5])
+                    return invalid(error, "duplicate TranscriptOpenResult.gaps");
+                seen[5] = true;
+                if (!Codec<std::vector<wire::GapInfo>>::read(
+                        View{item.payload, item.length},
+                        &value.gaps.value,
+                        minor,
+                        error
+                    ))
+                    return false;
+                value.gaps.has = true;
                 break;
             default:
                 break;

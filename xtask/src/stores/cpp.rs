@@ -210,9 +210,39 @@ fn render_record(out: &mut String, store: &Store, record: &Record) {
     }
     out.push_str("return fields.bytes();\n}\n");
     if *name == store.root {
-        writeln!(out, "inline bool {name}::decode_file(const std::string& bytes, std::uint16_t* minor, {name}* out, std::string* error) {{\nid_tlv::View body;\nif (!id_tlv::store::decode_file(bytes, MAGIC, MAJOR, minor, &body, error)) return false;\nreturn decode(body, out, error);\n}}").unwrap();
+        writeln!(out, "inline bool {name}::decode_file(const std::string& bytes, std::uint16_t* minor, {name}* out, std::string* error) {{\nid_tlv::View body;\nif (!id_tlv::store::decode_file(bytes, MAGIC, MAJOR, minor, &body, error)) return false;\nif (!decode(body, out, error)) return false;").unwrap();
+        for field in record
+            .fields
+            .iter()
+            .filter(|field| field.since_minor.is_some())
+        {
+            let since_minor = field.since_minor.unwrap();
+            writeln!(
+                out,
+                "if (*minor < {since_minor}U) {{ out->{0} = {1}{{}}; out->persistent_fields.remove({2}U); }}",
+                field.name,
+                owned_type(field),
+                field.id
+            )
+            .unwrap();
+        }
+        out.push_str("return true;\n}\n");
         for class in [name.clone(), format!("{name}Ref")] {
-            writeln!(out, "inline std::string {class}::encode_file(std::uint16_t minor) const {{\nreturn id_tlv::store::encode_file(MAGIC, MAJOR, minor, encode());\n}}").unwrap();
+            writeln!(out, "inline std::string {class}::encode_file(std::uint16_t minor) const {{\nauto body = encode();").unwrap();
+            for field in record
+                .fields
+                .iter()
+                .filter(|field| field.since_minor.is_some())
+            {
+                let since_minor = field.since_minor.unwrap();
+                writeln!(
+                    out,
+                    "if (minor < {since_minor}U) {{\nRecord fields;\nstd::string error;\nif (!fields.read(id_tlv::View{{body.data(), body.size()}}, &error)) throw std::runtime_error(error);\nfields.remove({}U);\nbody = fields.bytes();\n}}",
+                    field.id
+                )
+                .unwrap();
+            }
+            out.push_str("return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);\n}\n");
         }
     }
 }

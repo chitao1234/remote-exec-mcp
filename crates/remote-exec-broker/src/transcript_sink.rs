@@ -105,6 +105,7 @@ pub(crate) struct TranscriptLocation {
     pub total_bytes: u64,
     pub earliest_offset: u64,
     pub seal: Option<TranscriptSeal>,
+    pub gaps: Option<Vec<GapInfo>>,
 }
 
 #[derive(Clone)]
@@ -158,6 +159,7 @@ impl RemoteTranscriptSink {
     pub(crate) fn start(
         backend: TargetBackend,
         public_session_id: String,
+        gaps_from_offset: u64,
     ) -> (Self, impl Future<Output = ()> + Send + 'static) {
         let (requests, receiver) = mpsc::channel(SINK_QUEUE);
         let request_timeout = backend.remote_client().map_or_else(
@@ -169,7 +171,7 @@ impl RemoteTranscriptSink {
                 requests,
                 request_timeout,
             },
-            run(receiver, backend, public_session_id),
+            run(receiver, backend, public_session_id, gaps_from_offset),
         )
     }
 
@@ -289,12 +291,14 @@ struct Manager {
     abort: Option<remote_exec_mux::StreamAbortGuard>,
     stream: Option<MuxStream>,
     location: Option<TranscriptLocation>,
+    gaps_from_offset: Option<u64>,
 }
 
 async fn run(
     mut requests: mpsc::Receiver<SinkRequest>,
     backend: TargetBackend,
     public_session_id: String,
+    gaps_from_offset: u64,
 ) {
     let mut manager = Manager {
         backend,
@@ -302,6 +306,7 @@ async fn run(
         stream: None,
         abort: None,
         location: None,
+        gaps_from_offset: Some(gaps_from_offset),
     };
     let mut deferred = None;
     while let Some(request) = match deferred.take() {
@@ -548,9 +553,15 @@ async fn open_with_mode(
     if let Some(location) = &manager.location {
         return Ok(location.clone());
     }
+    let gaps_from_offset = manager.gaps_from_offset.unwrap_or_default();
     let opened = manager
         .backend
-        .open_transcript_sink(&manager.public_session_id, mode, from_offset)
+        .open_transcript_sink(
+            &manager.public_session_id,
+            mode,
+            from_offset,
+            gaps_from_offset,
+        )
         .await
         .map_err(|error| sink_client_failure(error, "open"))?
         .ok_or_else(|| sink_failure(RpcErrorCode::Internal, "open", "sink_unsupported"))?;
@@ -559,6 +570,7 @@ async fn open_with_mode(
     manager.abort = Some(stream.abort_guard());
     manager.stream = Some(stream);
     manager.location = Some(location.clone());
+    manager.gaps_from_offset = None;
     Ok(location)
 }
 
@@ -791,6 +803,7 @@ async fn append_pipeline(
         manager.abort = None;
         manager.stream = None;
         manager.location = None;
+        manager.gaps_from_offset = Some(0);
     }
     barrier
 }
@@ -802,6 +815,7 @@ fn location_from(result: &TranscriptOpenResult) -> TranscriptLocation {
         total_bytes: result.total_bytes,
         earliest_offset: result.earliest_offset,
         seal: result.seal.clone(),
+        gaps: result.gaps.clone(),
     }
 }
 
@@ -833,6 +847,7 @@ pub(crate) mod tests {
                 total_bytes: durable_offset,
                 earliest_offset: 0,
                 seal: None,
+                gaps: Some(Vec::new()),
             },
         )
         .await
@@ -850,7 +865,8 @@ pub(crate) mod tests {
     ) {
         let (link, peer, inbound, _gate) = crate::daemon_link::health_tests::peer_link().await;
         let backend = test_backend(link, 3_000);
-        let (mut sink, manager) = RemoteTranscriptSink::start(backend.clone(), session_id.into());
+        let (mut sink, manager) =
+            RemoteTranscriptSink::start(backend.clone(), session_id.into(), 0);
         sink.request_timeout = Duration::from_secs(3);
         let manager = tokio::spawn(async move {
             manager.await;
@@ -1241,7 +1257,9 @@ pub(crate) mod tests {
                     total_bytes: 0,
                     earliest_offset: 0,
                     seal: None,
+                    gaps: Some(Vec::new()),
                 }),
+                gaps_from_offset: None,
             };
             let barrier = append_pipeline(
                 &mut manager,

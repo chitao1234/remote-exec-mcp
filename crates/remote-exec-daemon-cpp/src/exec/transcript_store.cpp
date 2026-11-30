@@ -29,6 +29,11 @@ namespace {
 
 const std::string LOG_SUFFIX(".log");
 const std::string METADATA_SUFFIX(".tlv");
+std::string gap_marker(const TranscriptGap& gap) {
+    return "\n[remote-exec: output gap " + std::to_string(gap.from_offset) + ".."
+           + std::to_string(gap.to_offset) + "; " + std::to_string(gap.to_offset - gap.from_offset)
+           + " bytes unavailable; " + gap.reason + "]\n";
+}
 // C++ retains private string gap reasons, so its store has a distinct magic.
 // Retention age is reconstructed from file times; no process clock is persisted.
 namespace layout = remote_exec::store_layouts::cpp_transcript;
@@ -364,8 +369,9 @@ bool recover_utf8_tail(
 
 TranscriptStore::Entry::Entry()
     : broker_id(), id(), path(), total_bytes(0U), file_bytes(0U), earliest_offset(0U), seal(),
-      last_touched_ms(0U), gaps(), schema_minor(layout::CURRENT_MINOR), retired(false),
-      retained(0U), touched(0U), inactive(false), initialized(false), checkpoint_pending(false) {
+      last_touched_ms(0U), gaps(), gap_markers(0U), schema_minor(layout::CURRENT_MINOR),
+      retired(false), retained(0U), touched(0U), inactive(false), initialized(false),
+      checkpoint_pending(false) {
 }
 
 TranscriptStore::TranscriptStore(const Config& config) : mutex_(), config_(config), entries_() {
@@ -444,7 +450,7 @@ std::vector<std::shared_ptr<TranscriptStore::Entry>> TranscriptStore::entry_snap
     return result;
 }
 void TranscriptStore::publish_accounting(Entry& entry) {
-    const auto bytes = entry.retired.load() ? 0U : entry.file_bytes;
+    const auto bytes = entry.retired.load() ? 0U : retained_bytes(entry);
     const auto previous = entry.retained.exchange(bytes);
     if (bytes >= previous) {
         retained_bytes_.fetch_add(bytes - previous);
@@ -455,6 +461,16 @@ void TranscriptStore::publish_accounting(Entry& entry) {
     }
     entry.touched.store(entry.last_touched_ms);
     entry.inactive.store(bool(entry.seal) || !entry.io_error.empty());
+}
+std::uint64_t TranscriptStore::physical_bytes(const Entry& entry) const {
+    std::uint64_t bytes = retained_bytes(entry);
+    if (entry.gap_markers) {
+        for (const auto& gap : entry.gaps) {
+            if (gap.to_offset > entry.earliest_offset)
+                bytes += gap_marker(gap).size();
+        }
+    }
+    return bytes;
 }
 bool TranscriptStore::flush(Entry& entry, std::string* error) {
     if (entry.io_error.empty() && entry.output.valid() && std::fflush(entry.output.get()) != 0) {
@@ -750,6 +766,7 @@ bool TranscriptStore::open_session_locked(
         }
         entry.total_bytes = entry.earliest_offset = mode == OpenMode::Continue ? from_offset : 0U;
         entry.file_bytes = 0U;
+        entry.gap_markers = 1U;
         entry.initialized = true;
         entry.last_touched_ms = wall_time_ms();
         if (!persist(entry, error))
@@ -757,6 +774,8 @@ bool TranscriptStore::open_session_locked(
     } else if (entry.checkpoint_pending && !persist(entry, error)) {
         return false;
     }
+    if (!ensure_gap_markers(entry, error))
+        return false;
     if (!flush(entry, error))
         return false;
     if (result) {
@@ -764,8 +783,143 @@ bool TranscriptStore::open_session_locked(
         result->received_offset = result->total_bytes = entry.total_bytes;
         result->earliest_offset = entry.earliest_offset;
         result->seal = entry.seal;
+        result->gaps = entry.gaps;
     }
     return true;
+}
+bool TranscriptStore::ensure_gap_markers(Entry& entry, std::string* error) {
+    path_utils::PathMetadata metadata;
+    if (!path_utils::path_metadata(entry.path, &metadata))
+        return failed(error, file_failure("inspect transcript gap markers", entry.path, errno));
+    const bool old_payload =
+        !entry.gap_markers || (!entry.gaps.empty() && metadata.size == retained_bytes(entry));
+    if (entry.gap_markers == 0U) {
+        entry.gap_markers = 1U;
+        entry.schema_minor = std::max(entry.schema_minor, layout::CURRENT_MINOR);
+        if (!persist(entry, error))
+            return false;
+    }
+    if (old_payload && !entry.gaps.empty()) {
+        if (!entry.gaps.empty()) {
+            if (!close_output(entry, error))
+                return false;
+            std::ifstream source(entry.path.c_str(), std::ios::binary);
+            if (!source)
+                return failed(
+                    error,
+                    file_failure("open transcript marker migration source", entry.path, errno)
+                );
+            const auto temporary = entry.path + ".tmp";
+            TemporaryFile cleanup(temporary);
+            std::ofstream output(temporary.c_str(), std::ios::binary | std::ios::trunc);
+            if (!output)
+                return failed(
+                    error,
+                    file_failure("open transcript marker migration", temporary, errno)
+                );
+            cleanup.owned = true;
+            auto copy_range = [&](std::uint64_t logical, std::uint64_t length) {
+                source.clear();
+                source.seekg(static_cast<std::streamoff>(physical_offset(entry, logical)));
+                if (!source)
+                    return false;
+                char buffer[64U * 1024U];
+                while (length) {
+                    const auto count =
+                        static_cast<std::size_t>(std::min<std::uint64_t>(length, sizeof(buffer)));
+                    source.read(buffer, static_cast<std::streamsize>(count));
+                    if (source.gcount() != static_cast<std::streamsize>(count))
+                        return false;
+                    output.write(buffer, static_cast<std::streamsize>(count));
+                    if (!output)
+                        return false;
+                    length -= count;
+                }
+                return true;
+            };
+            auto logical = entry.earliest_offset;
+            for (const auto& gap : entry.gaps) {
+                if (gap.to_offset <= entry.earliest_offset)
+                    continue;
+                const auto start = std::max(gap.from_offset, entry.earliest_offset);
+                if (start > logical && !copy_range(logical, start - logical))
+                    return failed(error, "failed copying transcript during gap marker migration");
+                const auto marker = gap_marker(gap);
+                output.write(marker.data(), static_cast<std::streamsize>(marker.size()));
+                if (!output)
+                    return failed(
+                        error,
+                        file_failure("write transcript gap marker", temporary, errno)
+                    );
+                logical = gap.to_offset;
+            }
+            if (logical < entry.total_bytes
+                && !copy_range(logical, retained_bytes(entry) - physical_offset(entry, logical)))
+                return failed(error, "failed copying transcript tail during gap marker migration");
+            output.flush();
+            if (!output)
+                return failed(
+                    error,
+                    file_failure("flush transcript marker migration", temporary, errno)
+                );
+            output.close();
+            source.close();
+            if (!path_utils::rename_path(temporary, entry.path))
+                return failed(
+                    error,
+                    file_failure("replace transcript after marker migration", entry.path, errno)
+                );
+            cleanup.owned = false;
+        }
+        entry.file_bytes = physical_bytes(entry);
+        if (!entry.seal) {
+            entry.output.reset(path_utils::open_file(entry.path, "ab"));
+            if (!entry.output.valid())
+                return failed(
+                    error,
+                    file_failure("reopen transcript after marker migration", entry.path, errno)
+                );
+        }
+        return true;
+    }
+
+    const auto expected = physical_bytes(entry);
+    if (metadata.size == expected) {
+        entry.file_bytes = expected;
+        return true;
+    }
+    const auto last_gap = entry.gaps.empty() ? nullptr : &entry.gaps.back();
+    const auto marker = last_gap ? gap_marker(*last_gap) : std::string();
+    const auto marker_start = expected >= marker.size() ? expected - marker.size() : 0U;
+    if (metadata.size >= marker_start && metadata.size < expected && last_gap
+        && last_gap->to_offset == entry.total_bytes
+        && last_gap->to_offset > entry.earliest_offset) {
+        if (!close_output(entry, error))
+            return false;
+        ScopedFile file(path_utils::open_file(entry.path, "r+b"));
+        if (!file.valid())
+            return failed(
+                error,
+                file_failure("open transcript to repair gap marker", entry.path, errno)
+            );
+        if (std::fseek(file.get(), static_cast<long>(marker_start), SEEK_SET) != 0)
+            return failed(error, file_failure("seek transcript gap marker", entry.path, errno));
+        if (!stdio_retry::fwrite_all(file.get(), marker.data(), marker.size()))
+            return failed(error, file_failure("repair transcript gap marker", entry.path, errno));
+        if (std::fflush(file.get()) != 0)
+            return failed(error, file_failure("flush repaired gap marker", entry.path, errno));
+        entry.file_bytes = expected;
+        if (!entry.seal) {
+            entry.output.reset(path_utils::open_file(entry.path, "ab"));
+            if (!entry.output.valid())
+                return failed(
+                    error,
+                    file_failure("reopen transcript after gap marker repair", entry.path, errno)
+                );
+        }
+        return true;
+    }
+    return failed(error, "transcript file does not match its gap marker mapping");
 }
 bool TranscriptStore::append_locked(
     Entry& entry,
@@ -860,15 +1014,27 @@ bool TranscriptStore::record_gap_locked(
             *error = "transcript is sealed";
         return false;
     }
-    if (!entry.gaps.empty() && entry.gaps.back().to_offset == entry.total_bytes
-        && entry.gaps.back().reason == reason)
-        entry.gaps.back().to_offset = to_offset;
-    else
-        entry.gaps.push_back(TranscriptGap(entry.total_bytes, to_offset, reason));
+    entry.gaps.push_back(TranscriptGap(entry.total_bytes, to_offset, reason));
     entry.total_bytes = to_offset;
     entry.last_touched_ms = wall_time_ms();
+    entry.gap_markers = 1U;
     if (!persist(entry, error)) {
         return false;
+    }
+    {
+        if (!entry.output.valid())
+            entry.output.reset(path_utils::open_file(entry.path, "ab"));
+        if (!entry.output.valid())
+            return failed(error, file_failure("open transcript for gap marker", entry.path, errno));
+        errno = 0;
+        const auto marker = gap_marker(entry.gaps.back());
+        if (!stdio_retry::fwrite_all(entry.output.get(), marker.data(), marker.size())) {
+            entry.io_error = file_failure("write transcript gap marker", entry.path, errno);
+            return failed(error, entry.io_error);
+        }
+        entry.file_bytes += marker.size();
+        if (!flush(entry, error))
+            return false;
     }
     return true;
 }
@@ -880,7 +1046,7 @@ bool TranscriptStore::rotate_for_quota_locked(
 ) {
     if (freed_bytes)
         *freed_bytes = 0U;
-    const auto target = logical_offset(entry, std::min(max_free, retained_bytes(entry)));
+    const auto target = logical_payload_offset(entry, max_free);
     std::uint64_t freed = 0U;
     if (!rotate_to(&entry, target, &freed, error))
         return false;
@@ -1058,6 +1224,7 @@ void TranscriptStore::load_existing() {
             entry.id = std::move(saved.id);
             entry.total_bytes = saved.total_bytes;
             entry.earliest_offset = saved.earliest_offset;
+            entry.gap_markers = saved.gap_markers;
             entry.persistent_fields = std::move(saved.persistent_fields);
             entry.persistent_fields.remove(5U);
             entry.persistent_fields.remove(6U);
@@ -1123,20 +1290,28 @@ void TranscriptStore::load_existing() {
             }
             modified = std::max(modified, sidecar_modified);
             entry.last_touched_ms = modified;
-            if (entry.earliest_offset > entry.total_bytes || file_size < retained_bytes(entry)
-                || (entry.seal && file_size != retained_bytes(entry))
-                || (!entry.seal
-                    && !recover_utf8_tail(entry.path, retained_bytes(entry), &file_size))) {
+            const auto expected_size =
+                entry.gap_markers ? physical_bytes(entry) : retained_bytes(entry);
+            const bool missing_final_marker =
+                entry.gap_markers && file_size < expected_size && !entry.gaps.empty()
+                && expected_size - file_size <= gap_marker(entry.gaps.back()).size()
+                && entry.gaps.back().to_offset == entry.total_bytes;
+            if (entry.earliest_offset > entry.total_bytes
+                || (file_size < expected_size && !missing_final_marker)
+                || (entry.seal && file_size != expected_size && !missing_final_marker)
+                || (!entry.seal && file_size > expected_size
+                    && !recover_utf8_tail(entry.path, expected_size, &file_size))) {
                 entry.io_error = "transcript data does not match its saved mapping";
             } else {
                 // A checkpoint fixes logical gaps and the retained base. Only a
                 // continuous data suffix may follow it without another checkpoint.
-                entry.total_bytes += file_size - retained_bytes(entry);
+                if (file_size > expected_size)
+                    entry.total_bytes += file_size - expected_size;
             }
             entry.initialized = true;
             entry.file_bytes = file_size;
             entry.owner_stats = find_owner_stats(broker_id, true);
-            entry.retained.store(file_size);
+            entry.retained.store(retained_bytes(entry));
             entry.touched.store(entry.last_touched_ms);
             entry.inactive.store(bool(entry.seal) || !entry.io_error.empty());
             retained_bytes_.fetch_add(entry.retained.load());
@@ -1191,16 +1366,46 @@ std::uint64_t TranscriptStore::physical_offset(const Entry& entry, std::uint64_t
             result -= stop - start;
         }
     }
+    if (entry.gap_markers) {
+        for (const auto& gap : entry.gaps) {
+            if (gap.to_offset > entry.earliest_offset && gap.to_offset <= end)
+                result += gap_marker(gap).size();
+        }
+    }
     return result;
 }
 
 std::uint64_t TranscriptStore::logical_offset(const Entry& entry, std::uint64_t physical) const {
-    auto result = entry.earliest_offset + std::min(physical, retained_bytes(entry));
+    auto logical = entry.earliest_offset;
+    std::uint64_t cursor = 0U;
+    for (const auto& gap : entry.gaps) {
+        if (gap.to_offset <= entry.earliest_offset)
+            continue;
+        const auto start = std::max(gap.from_offset, entry.earliest_offset);
+        const auto marker_start = cursor + start - logical;
+        if (physical < marker_start)
+            return std::min(logical + physical - cursor, entry.total_bytes);
+        cursor = marker_start;
+        if (entry.gap_markers) {
+            const auto marker_end = cursor + gap_marker(gap).size();
+            if (physical < marker_end)
+                return gap.to_offset;
+            cursor = marker_end;
+        }
+        logical = gap.to_offset;
+    }
+    return std::min(logical + (physical > cursor ? physical - cursor : 0U), entry.total_bytes);
+}
+
+std::uint64_t TranscriptStore::logical_payload_offset(
+    const Entry& entry,
+    std::uint64_t payload
+) const {
+    auto result = entry.earliest_offset + std::min(payload, retained_bytes(entry));
     for (const auto& gap : entry.gaps) {
         const auto start = std::max(gap.from_offset, entry.earliest_offset);
-        if (gap.to_offset > start && start <= result) {
+        if (gap.to_offset > start && start <= result)
             result += gap.to_offset - start;
-        }
     }
     return std::min(result, entry.total_bytes);
 }
@@ -1241,7 +1446,7 @@ bool TranscriptStore::rotate_to(
     if (aligned <= entry->earliest_offset) {
         return true;
     }
-    const std::uint64_t before = retained_bytes(*entry);
+    const std::uint64_t before = physical_bytes(*entry);
     if (!rewrite_suffix(entry, aligned, error)) {
         return false;
     }
@@ -1258,8 +1463,8 @@ bool TranscriptStore::rotate_to(
     }
     entry->gaps.swap(remaining);
     entry->earliest_offset = aligned;
-    const std::uint64_t after = retained_bytes(*entry);
-    entry->file_bytes = after;
+    const std::uint64_t after = physical_bytes(*entry);
+    entry->file_bytes = physical_bytes(*entry);
     if (freed_bytes != nullptr) {
         *freed_bytes = before > after ? before - after : 0U;
     }
@@ -1285,6 +1490,7 @@ bool TranscriptStore::persist(Entry& entry, std::string* error) const {
                 entry.earliest_offset,
                 entry.seal.get(),
                 gaps,
+                entry.gap_markers,
                 entry.persistent_fields
             }
                 .encode_file(entry.schema_minor);
@@ -1361,7 +1567,7 @@ bool TranscriptStore::rewrite_suffix(Entry* entry, std::uint64_t from_offset, st
         return failed(error, file_failure("open transcript rotation destination", temp, code));
     }
     cleanup.owned = true;
-    auto remaining = retained_bytes(*entry) - physical_offset(*entry, from_offset);
+    auto remaining = physical_bytes(*entry) - physical_offset(*entry, from_offset);
     char buffer[64U * 1024U];
     while (remaining) {
         const auto chunk =

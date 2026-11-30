@@ -306,6 +306,7 @@ mod tests {
                     &TranscriptOpen {
                         mode: remote_exec_proto::wire_contract::TranscriptOpenMode::CreateNew,
                         from_offset: 0,
+                        gaps_from_offset: 0,
                         public_session_id: "stale-transcript".into(),
                     },
                     request.protocol_minor(),

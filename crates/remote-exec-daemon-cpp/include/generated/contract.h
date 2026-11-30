@@ -13,7 +13,7 @@ namespace contract {
 constexpr char kProtocolMagic[] = "REXIDTLV";
 constexpr std::uint16_t kProtocolMajor = 7;
 constexpr std::uint16_t kMinProtocolMinor = 0;
-constexpr std::uint16_t kMaxProtocolMinor = 1;
+constexpr std::uint16_t kMaxProtocolMinor = 2;
 constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);
 
 enum class ExtensionKind : std::uint8_t {

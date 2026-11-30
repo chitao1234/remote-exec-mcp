@@ -225,7 +225,15 @@ async fn replay_gap_uses_source_cursor_and_retires_once_for_both_archive_endpoin
             1
         );
         let path = result.structured_content["output_path"].as_str().unwrap();
-        assert_eq!(std::fs::read(path).unwrap(), b"END");
+        let archived = std::fs::read_to_string(path).unwrap();
+        assert!(archived.contains("output gap 0..100"));
+        assert!(archived.ends_with("END"));
+        assert!(
+            result.structured_content["output"]
+                .as_str()
+                .unwrap()
+                .contains("output gap 0..100")
+        );
         let retired = poll_until_ready(
             Duration::from_secs(1),
             Duration::from_millis(10),

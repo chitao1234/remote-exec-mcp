@@ -634,6 +634,9 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
     TranscriptStore::Config config;
     config.dir = root.string();
     std::string error;
+    const std::string gap_marker(
+        "\n[remote-exec: output gap 3..100; 97 bytes unavailable; replay_overflow]\n"
+    );
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
@@ -669,7 +672,9 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
             &error,
             &file
         ));
-        TEST_ASSERT(bytes == "END" && from == 100U && file == 3U && total == 103U);
+        TEST_ASSERT(
+            bytes == "END" && from == 100U && file == 3U + gap_marker.size() && total == 103U
+        );
         TEST_ASSERT(store.seal("test-broker", "prefix", test_exec::seal(103U), &error));
         TEST_ASSERT(store.create_session("test-broker", "tail", &opened, &error));
         TEST_ASSERT(store.record_gap("test-broker", "tail", 0U, 100U, "replay_overflow", &error));
@@ -682,10 +687,16 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
         TEST_ASSERT(
             opened.seal && opened.seal->captured_through == 103U && opened.received_offset == 103U
         );
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(opened.path))), ("preEND"));
+        TEST_ASSERT_EQ(
+            (test_fs::read_file_bytes(test_fs::path(opened.path))),
+            ("pre\n[remote-exec: output gap 3..100; 97 bytes unavailable; replay_overflow]\nEND")
+        );
         TEST_ASSERT(store.open_session("test-broker", "tail", &opened, &error));
         TEST_ASSERT_EQ((opened.received_offset), (103U));
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(opened.path))), ("END"));
+        TEST_ASSERT_EQ(
+            (test_fs::read_file_bytes(test_fs::path(opened.path))),
+            ("\n[remote-exec: output gap 0..100; 100 bytes unavailable; replay_overflow]\nEND")
+        );
     }
 }
 
@@ -742,7 +753,10 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
             && remote_exec::id_tlv::encode(*opened.seal, 0U)
                    == remote_exec::id_tlv::encode(seal, 0U)
         );
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(opened.path))), ("preEND"));
+        TEST_ASSERT_EQ(
+            (test_fs::read_file_bytes(test_fs::path(opened.path))),
+            ("pre\n[remote-exec: output gap 3..8; 5 bytes unavailable; sink_outage]\nEND")
+        );
     }
     std::uint16_t minor;
     fields = read_disk_record(path, &minor);
@@ -835,7 +849,10 @@ void test_transcript_control_characters_survive_metadata_reopen() {
             && remote_exec::id_tlv::encode(*opened.seal, 0U)
                    == remote_exec::id_tlv::encode(seal, 0U)
         );
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(path))), ("preEND"));
+        TEST_ASSERT_EQ(
+            (test_fs::read_file_bytes(test_fs::path(path))),
+            ("pre\n[remote-exec: output gap 3..8; 5 bytes unavailable; missing\b\f\x01]\nEND")
+        );
         std::string bytes;
         std::uint64_t from, total, earliest;
         TEST_ASSERT(
