@@ -68,6 +68,8 @@ struct rex_port {
     int wake_read;
     int wake_write;
     rex_bool wake_valid;
+    pthread_t owner_thread;
+    rex_proc *processes;
 };
 
 static void set_nonblocking(int fd)
@@ -140,6 +142,7 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         return result;
     }
     port->wake_valid = REX_TRUE;
+    port->owner_thread = pthread_self();
     port->level = REX_LOG_INFO;
     rex_stop_flag = 0;
     if (signal(SIGTERM, stop_handler) == SIG_ERR)
@@ -148,6 +151,8 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         log_posix_failure(__FILE__, __LINE__, "signal(SIGINT)", errno, 0UL);
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR)
         log_posix_failure(__FILE__, __LINE__, "signal(SIGPIPE)", errno, 0UL);
+    if (signal(SIGCHLD, SIG_DFL) == SIG_ERR)
+        log_posix_failure(__FILE__, __LINE__, "signal(SIGCHLD)", errno, 0UL);
     *out = port;
     return REX_OK;
 }
@@ -229,16 +234,8 @@ int rex_port_stop_requested(const rex_port *port)
     return rex_stop_flag != 0;
 }
 
-typedef struct rex_wait rex_wait;
-
-struct rex_wait {
-    pthread_mutex_t mutex;
-    pid_t pid;
-    rex_proc *proc;
-    unsigned refs;
-};
-
 struct rex_proc {
+    rex_proc *next;
     rex_port *port;
     rex_source *source;
     pid_t pid;
@@ -248,7 +245,6 @@ struct rex_proc {
     pthread_t writer;
     rex_bool reader_started;
     rex_bool writer_started;
-    rex_wait *wait;
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     rex_buf stdin_queue;
@@ -257,6 +253,68 @@ struct rex_proc {
     rex_bool stopping;
     rex_bool output_finish;
 };
+
+/* LinuxThreads associates a child with the thread that forked it. Reap on
+   the port owner thread (the same thread that calls rex_spawn), not in a
+   worker waiter thread. */
+static void reap_children(rex_port *port)
+{
+    rex_proc *proc;
+
+    for (proc = port->processes; proc != NULL; proc = proc->next) {
+        int status = 0;
+        pid_t child_pid = proc->pid;
+        pid_t waited;
+        int saved;
+        int code = 0;
+        int signal_number = 0;
+
+        if (proc->pid <= 0)
+            continue;
+        do {
+            waited = waitpid(child_pid, &status, WNOHANG);
+        } while (waited < 0 && errno == EINTR);
+        if (waited == 0)
+            continue;
+        saved = (waited < 0) ? errno : 0;
+        if (waited == child_pid) {
+            if (WIFEXITED(status))
+                code = WEXITSTATUS(status);
+            else if (WIFSIGNALED(status))
+                signal_number = WTERMSIG(status);
+        }
+        proc->pid = 0;
+        if (waited == child_pid)
+            rex_source_exited(proc->source, code, signal_number, REX_OK, 0UL);
+        else {
+            log_posix_failure(__FILE__, __LINE__, "waitpid", saved,
+                (unsigned long)child_pid);
+            rex_source_exited(proc->source, 0, 0, REX_ERR_IO,
+                (unsigned long)saved);
+        }
+    }
+}
+
+static void unlink_proc(rex_proc *proc)
+{
+    rex_proc **entry = &proc->port->processes;
+
+    while (*entry != NULL && *entry != proc)
+        entry = &(*entry)->next;
+    if (*entry == proc)
+        *entry = proc->next;
+}
+
+static rex_bool port_has_unreaped_child(const rex_port *port)
+{
+    const rex_proc *proc;
+
+    for (proc = port->processes; proc != NULL; proc = proc->next) {
+        if (proc->pid > 0)
+            return REX_TRUE;
+    }
+    return REX_FALSE;
+}
 
 static rex_bool proc_is_stopping(rex_proc *proc)
 {
@@ -512,88 +570,6 @@ static void *writer_main(void *argument)
     return NULL;
 }
 
-static rex_wait *wait_create(rex_proc *proc)
-{
-    rex_wait *wait = (rex_wait *)calloc(1U, sizeof(*wait));
-
-    if (wait == NULL)
-        return NULL;
-    if (pthread_mutex_init(&wait->mutex, NULL) != 0) {
-        free(wait);
-        return NULL;
-    }
-    wait->pid = proc->pid;
-    wait->proc = proc;
-    wait->refs = 1U;
-    return wait;
-}
-
-static void wait_detach(rex_wait *wait)
-{
-    rex_bool free_here;
-
-    if (wait == NULL)
-        return;
-    pthread_mutex_lock(&wait->mutex);
-    wait->proc = NULL;
-    free_here = (--wait->refs == 0U);
-    pthread_mutex_unlock(&wait->mutex);
-    if (free_here) {
-        pthread_mutex_destroy(&wait->mutex);
-        free(wait);
-    }
-}
-
-static void *waiter_main(void *argument)
-{
-    rex_wait *wait = (rex_wait *)argument;
-    int status = 0;
-    int code = 0;
-    int signal_number = 0;
-    int wait_error = 0;
-    rex_result wait_result = REX_OK;
-    pid_t result;
-    rex_bool free_here;
-
-    for (;;) {
-        result = waitpid(wait->pid, &status, 0);
-        if (result < 0) {
-            if (errno == EINTR)
-                continue;
-            wait_error = errno;
-            wait_result = REX_ERR_IO;
-            break;
-        }
-        if (result > 0 && WIFEXITED(status)) {
-            code = WEXITSTATUS(status);
-            break;
-        }
-        if (result > 0 && WIFSIGNALED(status)) {
-            signal_number = WTERMSIG(status);
-            break;
-        }
-    }
-
-    /* Detach takes the same lock before releasing the process's source ref. */
-    pthread_mutex_lock(&wait->mutex);
-    if (wait->proc != NULL) {
-        if (wait_result == REX_OK) {
-            pthread_mutex_lock(&wait->proc->mutex);
-            wait->proc->pid = 0;
-            pthread_mutex_unlock(&wait->proc->mutex);
-        }
-        rex_source_exited(wait->proc->source, code, signal_number,
-            wait_result, (unsigned long)wait_error);
-    }
-    free_here = (--wait->refs == 0U);
-    pthread_mutex_unlock(&wait->mutex);
-    if (free_here) {
-        pthread_mutex_destroy(&wait->mutex);
-        free(wait);
-    }
-    return NULL;
-}
-
 static void kill_group(pid_t pid)
 {
     if (pid <= 0)
@@ -797,7 +773,8 @@ rex_result rex_spawn(
     if (out != NULL)
         *out = NULL;
     if (port == NULL || req == NULL || req->command == NULL
-        || req->source == NULL || out == NULL) {
+        || req->source == NULL || out == NULL
+        || !pthread_equal(port->owner_thread, pthread_self())) {
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
         return REX_ERR_INVALID;
     }
@@ -961,70 +938,8 @@ rex_result rex_spawn(
     rex_buf_init(&proc->stdin_queue);
     set_nonblocking(proc->stdin_fd);
     rex_source_retain(proc->source);
-    proc->wait = wait_create(proc);
-    if (proc->wait == NULL) {
-        int status = 0;
-        pid_t waited;
-        proc_cancel(proc);
-        do {
-            waited = waitpid(proc->pid, &status, 0);
-        } while (waited < 0 && errno == EINTR);
-        if (waited < 0)
-            log_posix_failure(__FILE__, __LINE__, "waitpid(waiter init)", errno, (unsigned long)proc->pid);
-        if (proc->stdin_fd >= 0)
-            close(proc->stdin_fd);
-        if (proc->output_fd >= 0)
-            close(proc->output_fd);
-        pthread_cond_destroy(&proc->cond);
-        pthread_mutex_destroy(&proc->mutex);
-        rex_error_set(err, REX_ERR_NOMEM, "waiter allocation failed");
-        rex_source_release(proc->source);
-        free(proc);
-        return REX_ERR_NOMEM;
-    }
-    {
-        pthread_t waiter;
-        int rc;
-
-        /* Reserve the thread's ref before it can race to completion. */
-        proc->wait->refs = 2U;
-        rc = pthread_create(&waiter, NULL, waiter_main, proc->wait);
-        if (rc != 0) {
-            int status = 0;
-            pid_t waited;
-            /* No waiter took the reserved ref. */
-            proc->wait->refs = 1U;
-            wait_detach(proc->wait);
-            proc->wait = NULL;
-            proc_cancel(proc);
-            do {
-                waited = waitpid(proc->pid, &status, 0);
-            } while (waited < 0 && errno == EINTR);
-            if (waited < 0)
-                log_posix_failure(__FILE__, __LINE__, "waitpid(waiter init)", errno, (unsigned long)proc->pid);
-            if (proc->stdin_fd >= 0)
-                close(proc->stdin_fd);
-            if (proc->output_fd >= 0)
-                close(proc->output_fd);
-            pthread_cond_destroy(&proc->cond);
-            pthread_mutex_destroy(&proc->mutex);
-            snprintf(
-                posix_error_text,
-                sizeof(posix_error_text),
-                "waiter thread creation failed (error %d)",
-                rc
-            );
-            rex_error_set(err, REX_ERR_IO, posix_error_text);
-            rex_source_release(proc->source);
-            free(proc);
-            return REX_ERR_IO;
-        }
-        {
-            int detach_rc = pthread_detach(waiter);
-            if (detach_rc != 0)
-                log_posix_failure(__FILE__, __LINE__, "pthread_detach(waiter)", detach_rc, 0UL);
-        }
-    }
+    proc->next = port->processes;
+    port->processes = proc;
     {
         int rc = pthread_create(&proc->writer, NULL, writer_main, proc);
         if (rc != 0) {
@@ -1123,8 +1038,6 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
 
     if (proc == NULL)
         return;
-    wait_detach(proc->wait);
-    proc->wait = NULL;
     if (terminate)
         proc_cancel(proc);
     else
@@ -1149,6 +1062,20 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
         log_posix_failure(__FILE__, __LINE__, "proc release abandoned", 0, (unsigned long)proc->pid);
         return;
     }
+    if (proc->pid > 0) {
+        int status = 0;
+        pid_t waited;
+        pid_t child_pid = proc->pid;
+
+        do {
+            waited = waitpid(child_pid, &status, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited < 0 && errno != ECHILD)
+            log_posix_failure(__FILE__, __LINE__, "waitpid(proc release)", errno,
+                (unsigned long)child_pid);
+        proc->pid = 0;
+    }
+    unlink_proc(proc);
     if (proc->stdin_fd >= 0 && close(proc->stdin_fd) != 0)
         log_posix_failure(__FILE__, __LINE__, "close(stdin_fd)", errno, (unsigned long)proc->stdin_fd);
     if (proc->output_fd >= 0 && close(proc->output_fd) != 0)
@@ -1180,6 +1107,8 @@ int rex_port_poll_event(rex_port *port, rex_event *event)
 {
     if (port == NULL || event == NULL)
         return 0;
+    if (pthread_equal(port->owner_thread, pthread_self()))
+        reap_children(port);
     return rex_source_queue_poll(&port->sources, &event->source, &event->token);
 }
 
@@ -1197,14 +1126,20 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
         return 0;
     if (timeout_ms > 2147483647U)
         timeout_ms = 2147483647U;
+    /* Legacy LinuxThreads cannot wait for a child from a different thread.
+       Poll promptly on the fork owner while it owns live children. */
+    if (port_has_unreaped_child(port) && timeout_ms > 10U)
+        timeout_ms = 10U;
     pfd.fd = port->wake_read;
     pfd.events = POLLIN;
     pfd.revents = 0;
     do {
         result = poll(&pfd, 1, (int)timeout_ms);
     } while (result < 0 && errno == EINTR);
-    if (result <= 0)
+    if (result < 0)
         return 0;
+    if (result == 0)
+        return rex_port_poll_event(port, event);
     while (read(port->wake_read, drain, sizeof(drain)) > 0) {
     }
     return rex_port_poll_event(port, event);

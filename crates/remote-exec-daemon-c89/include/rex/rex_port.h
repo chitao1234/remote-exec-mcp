@@ -48,6 +48,8 @@ void rex_port_test_fail_watchdog(int enabled);
 #endif
 
 /* On success, *out owns the process handle used by the stop/stdin APIs. */
+/* POSIX: spawn and event polling must remain on the thread that opened port;
+   that thread owns child reaping on LinuxThreads and newer pthread runtimes. */
 rex_result rex_spawn(
     rex_port *port,
     const rex_spawn_req *req,
