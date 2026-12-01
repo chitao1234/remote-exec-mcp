@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <mutex>
 
+#include "mux/transfer_error_reply.h"
 #include "platform/path_encoding.h"
 #include "platform/scoped_file.h"
 #include "transfer/transfer_warnings.h"
@@ -233,6 +234,128 @@ public:
         on_loop(loop, [&]() { session->on_stream_data(id, batch); });
     }
 };
+
+void test_transfer_reply_encoding_never_truncates_a_destination_snapshot() {
+    remote_exec::wire::TransferComplete snapshot;
+    snapshot.files = 1U;
+    snapshot.entries = 1U;
+    snapshot.bytes = 4U;
+    snapshot.destination_state = remote_exec::wire::DestinationState::Partial;
+    snapshot.committed_roots.push_back("/destination/first");
+    remote_exec::wire::TransferWarning warning;
+    warning.code = "kept_warning";
+    warning.message = "keep the destination warning";
+    snapshot.warnings.push_back(warning);
+    remote_exec::wire::Error error;
+    error.kind = "unavailable";
+    error.code = "source_test_failure";
+    error.retryable = true;
+    error.system.has = true;
+    error.system.value.kind = "other";
+    error.system.value.os_code.has = true;
+    error.system.value.os_code.value = EIO;
+    error.transfer.has = true;
+    error.transfer.value.outcome = remote_exec::wire::TransferOutcome::snapshot(snapshot);
+    // Model a native diagnostic which cannot be serialized, independently of
+    // path conversion. The filesystem result itself is fully representable.
+    error.message.assign(1U, char(0xff));
+    const auto message = mux_session_detail::encode_transfer_error(error, 0U, 3U);
+    const auto decoded = decode_tlv<remote_exec::wire::Error>(message.body());
+    TEST_ASSERT_EQ((decoded.kind), (error.kind));
+    TEST_ASSERT_EQ((decoded.code), (error.code));
+    TEST_ASSERT_EQ((decoded.retryable), (error.retryable));
+    TEST_ASSERT(decoded.system.has && decoded.system.value.os_code.has);
+    TEST_ASSERT_EQ((decoded.system.value.os_code.value), (EIO));
+    TEST_ASSERT(decoded.transfer.has && decoded.transfer.value.outcome.as_snapshot());
+    TEST_ASSERT_EQ(
+        (remote_exec::id_tlv::encode(*decoded.transfer.value.outcome.as_snapshot(), 0U)),
+        (remote_exec::id_tlv::encode(snapshot, 0U))
+    );
+
+    // An unrepresentable result is reported as unconfirmed, never as a
+    // truncated authoritative snapshot. No protocol or codec fault hook is used.
+    snapshot.committed_roots[0].assign(1U, char(0xff));
+    error.transfer.value.outcome = remote_exec::wire::TransferOutcome::snapshot(snapshot);
+    const auto unencodable = mux_session_detail::encode_transfer_error(error, 0U, 3U);
+    const auto unconfirmed = decode_tlv<remote_exec::wire::Error>(unencodable.body());
+    TEST_ASSERT_EQ((unconfirmed.code), (error.code));
+    TEST_ASSERT(unconfirmed.transfer.value.outcome.as_unconfirmed());
+    TEST_ASSERT_EQ(
+        (extension_string(unconfirmed.details, "reason")),
+        ("transfer_result_encode_failed")
+    );
+    TEST_ASSERT_EQ((error.transfer.value.outcome.as_snapshot()->committed_roots.size()), (1U));
+}
+
+void test_large_transfer_error_keeps_committed_roots_and_releases_the_writer() {
+    if (test_assert::reduced_mux_profile_enabled()) {
+        std::fprintf(stderr, "[ SKIPPED ] full-envelope transfer error in REDUCED profile\n");
+        return;
+    }
+    TransferHarness fixture;
+    remote_exec::wire::ImportOpen open;
+    open.transfer_id = "large-error";
+    open.destination = (fixture.root / "destination").string();
+    open.mode = remote_exec::wire::TransferMode::IntoDirectory;
+    open.overwrite = remote_exec::wire::TransferOverwrite::Merge;
+    open.create_parent = true;
+    for (const char* name : {"first", "second"}) {
+        remote_exec::wire::Root root;
+        root.name = name;
+        root.kind = remote_exec::wire::RootKind::File;
+        open.roots.push_back(root);
+    }
+    on_loop(fixture.loop, [&]() {
+        fixture.session->on_stream_opened(3U);
+        fixture.session->on_stream_data(3U, request_frame(MessageKind::ImportOpen, open));
+    });
+    const auto accepted = fixture.reply(3U);
+    TEST_ASSERT_EQ((accepted.kind), (MessageKind::TransferAccept));
+    const auto plan = decode_tlv<remote_exec::wire::TransferAccept>(accepted.body);
+    fixture.begin_file(3U, plan.root_plan[0]);
+    fixture.feed(3U, MessageKind::EntryEnd, remote_exec::wire::EntryEnd{});
+    remote_exec::wire::RootStart second;
+    second.root_index = 1U;
+    second.name = plan.root_plan[1];
+    fixture.feed(3U, MessageKind::RootStart, second);
+
+    const auto released = std::make_shared<std::atomic<unsigned>>(0U);
+    transfer_stream::set_lifecycle_observer_for_testing([released](bool importing) {
+        if (importing)
+            released->fetch_add(1U);
+    });
+    remote_exec::wire::Error error;
+    error.kind = "unavailable";
+    error.code = "source_test_failure";
+    error.retryable = true;
+    const auto limit = static_cast<std::size_t>(remote_exec::contract::limits::kMaxEnvelopeBytes);
+    const auto overhead = remote_exec::id_tlv::Codec<remote_exec::wire::Error>::size(error, 0U);
+    // Leave room for the message field's larger length varint. The endpoint's
+    // destination snapshot takes the valid incoming Error past the frame limit.
+    error.message.assign(limit - overhead - 8U, 'x');
+    fixture.feed(3U, MessageKind::Error, error);
+    const auto reply = fixture.reply(3U);
+    TEST_ASSERT_EQ((reply.kind), (MessageKind::Error));
+    TEST_ASSERT(reply.finish);
+    const auto failure = decode_tlv<remote_exec::wire::Error>(reply.body);
+    TEST_ASSERT_EQ((failure.code), (error.code));
+    TEST_ASSERT_EQ((failure.kind), (error.kind));
+    const auto snapshot = failure.transfer.value.outcome.as_snapshot();
+    TEST_ASSERT(snapshot);
+    TEST_ASSERT_EQ((snapshot->files), (1U));
+    TEST_ASSERT_EQ((snapshot->bytes), (4U));
+    TEST_ASSERT_EQ((snapshot->destination_state), (remote_exec::wire::DestinationState::Partial));
+    TEST_ASSERT_EQ((snapshot->committed_roots.size()), (1U));
+    TEST_ASSERT_EQ(
+        (snapshot->committed_roots[0]),
+        (path_utils::join_path(plan.resolved_destination, "first"))
+    );
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "destination" / "first")), ("data"));
+    TEST_ASSERT_EQ((released->load()), (1U));
+    transfer_stream::set_lifecycle_observer_for_testing({});
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
+    fixture.import(5U);
+}
 
 void test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases() {
     {
@@ -745,6 +868,8 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
 #endif
 
 void run_transfer_lifecycle_tests() {
+    test_transfer_reply_encoding_never_truncates_a_destination_snapshot();
+    test_large_transfer_error_keeps_committed_roots_and_releases_the_writer();
     {
         std::vector<remote_exec::wire::TransferWarning> warnings;
         remote_exec::wire::TransferWarning warning;
