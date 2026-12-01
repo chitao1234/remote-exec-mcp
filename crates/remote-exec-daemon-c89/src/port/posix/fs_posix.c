@@ -29,14 +29,17 @@ void rex_fs_error_clear(rex_fs_error *err)
     if (err == NULL)
         return;
     err->reason = REX_FS_REASON_NONE;
+    err->domain = REX_FS_NATIVE_NONE;
     err->native = 0;
 }
 
-static void fs_error_set(rex_fs_error *err, rex_fs_reason reason, int native)
+static void fs_error_set(rex_fs_error *err, rex_fs_reason reason,
+    rex_fs_native_domain domain, int native)
 {
     if (err == NULL)
         return;
     err->reason = reason;
+    err->domain = native != 0 ? domain : REX_FS_NATIVE_NONE;
     err->native = native;
 }
 
@@ -85,7 +88,7 @@ static rex_result fail_errno(rex_fs_error *err, int value)
 {
     rex_fs_reason reason = reason_from_errno(value);
 
-    fs_error_set(err, reason, value);
+    fs_error_set(err, reason, REX_FS_NATIVE_ERRNO, value);
     return result_from_reason(reason);
 }
 
@@ -108,8 +111,10 @@ rex_result rex_fs_lstat(const char *path, rex_fs_meta *out, rex_fs_error *err)
     struct stat st;
 
     rex_fs_error_clear(err);
-    if (path == NULL || out == NULL)
+    if (path == NULL || out == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     if (lstat(path, &st) != 0)
         return fail_errno(err, errno);
     fill_meta(&st, out);
@@ -121,8 +126,10 @@ rex_result rex_fs_stat(const char *path, rex_fs_meta *out, rex_fs_error *err)
     struct stat st;
 
     rex_fs_error_clear(err);
-    if (path == NULL || out == NULL)
+    if (path == NULL || out == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     if (stat(path, &st) != 0)
         return fail_errno(err, errno);
     fill_meta(&st, out);
@@ -140,17 +147,19 @@ rex_result rex_fs_realpath(
     rex_size length;
 
     rex_fs_error_clear(err);
-    if (path == NULL || out == NULL || capacity == 0U)
+    if (path == NULL || out == NULL || capacity == 0U) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     if (strlen(path) >= PATH_MAX) {
-        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_IO;
     }
     if (realpath(path, resolved) == NULL)
         return fail_errno(err, errno);
     length = strlen(resolved);
     if (length >= capacity) {
-        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_IO;
     }
     memcpy(out, resolved, length + 1U);
@@ -171,12 +180,12 @@ rex_result rex_fs_resolve_absolute(
 
     rex_fs_error_clear(err);
     if (path == NULL || path[0] != '/' || out == NULL || capacity < 2U) {
-        fs_error_set(err, REX_FS_REASON_INVALID, 0);
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
     }
     work = (char *)malloc(strlen(path) + 1U);
     if (work == NULL) {
-        fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+        fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_NOMEM;
     }
     strcpy(work, path);
@@ -210,7 +219,7 @@ rex_result rex_fs_resolve_absolute(
             continue;
         }
         if (length + (length > 1U ? 1U : 0U) + part + 1U > capacity) {
-            fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+            fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
             result = REX_ERR_IO;
             break;
         }
@@ -222,7 +231,7 @@ rex_result rex_fs_resolve_absolute(
         if (realpath(out, resolved) != NULL) {
             length = strlen(resolved);
             if (length >= capacity) {
-                fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+                fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
                 result = REX_ERR_IO;
                 break;
             }
@@ -250,8 +259,10 @@ rex_result rex_fs_resolve_entry(
     rex_result result;
 
     rex_fs_error_clear(err);
-    if (path == NULL || path[0] != '/' || out == NULL || capacity == 0U)
+    if (path == NULL || path[0] != '/' || out == NULL || capacity == 0U) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     length = strlen(path);
     while (length > 1U && path[length - 1U] == '/')
         --length;
@@ -265,7 +276,7 @@ rex_result rex_fs_resolve_entry(
         return rex_fs_resolve_absolute(path, out, capacity, err);
     base = (rex_size)(leaf - path);
     if (length + 2U > sizeof(parent)) {
-        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_IO;
     }
     memcpy(parent, path, base);
@@ -281,7 +292,7 @@ rex_result rex_fs_resolve_entry(
         return result;
     base = strlen(out);
     if (base + (base > 1U ? 1U : 0U) + length + 1U > capacity) {
-        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_IO;
     }
     if (base != 1U)
@@ -301,8 +312,10 @@ rex_result rex_fs_open_read(
     int fd;
 
     rex_fs_error_clear(err);
-    if (path == NULL || out == NULL)
+    if (path == NULL || out == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     *out = NULL;
     fd = open(path, O_RDONLY);
     if (fd < 0)
@@ -310,7 +323,7 @@ rex_result rex_fs_open_read(
     file = (rex_fs_file *)calloc(1U, sizeof(*file));
     if (file == NULL) {
         close(fd);
-        fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+        fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_NOMEM;
     }
     file->fd = fd;
@@ -328,17 +341,22 @@ rex_result rex_fs_open_write(
     int fd;
 
     rex_fs_error_clear(err);
-    if (path == NULL || out == NULL)
+    if (path == NULL || out == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     *out = NULL;
-    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-    if (fd < 0)
-        return fail_errno(err, errno);
     file = (rex_fs_file *)calloc(1U, sizeof(*file));
     if (file == NULL) {
-        close(fd);
-        fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+        fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_NOMEM;
+    }
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (fd < 0) {
+        int saved = errno;
+
+        free(file);
+        return fail_errno(err, saved);
     }
     file->fd = fd;
     *out = file;
@@ -356,8 +374,10 @@ rex_result rex_fs_read(
     ssize_t result;
 
     rex_fs_error_clear(err);
-    if (file == NULL || got == NULL || (data == NULL && capacity != 0U))
+    if (file == NULL || got == NULL || (data == NULL && capacity != 0U)) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     *got = 0U;
     do {
         result = read(file->fd, data, capacity);
@@ -379,8 +399,10 @@ rex_result rex_fs_write(
     ssize_t result;
 
     rex_fs_error_clear(err);
-    if (file == NULL || written == NULL || (data == NULL && len != 0U))
+    if (file == NULL || written == NULL || (data == NULL && len != 0U)) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     *written = 0U;
     do {
         result = write(file->fd, data, len);
@@ -391,19 +413,28 @@ rex_result rex_fs_write(
     return REX_OK;
 }
 
-void rex_fs_close_file(rex_fs_file *file)
+rex_result rex_fs_close_file(rex_fs_file *file, rex_fs_error *err)
 {
+    int result;
+    int saved;
+
+    rex_fs_error_clear(err);
     if (file == NULL)
-        return;
-    close(file->fd);
+        return REX_OK;
+    /* close may have consumed the descriptor even on EINTR. Never retry it. */
+    result = close(file->fd);
+    saved = errno;
     free(file);
+    return result == 0 ? REX_OK : fail_errno(err, saved);
 }
 
 rex_result rex_fs_mkdir(const char *path, rex_u32 mode, rex_fs_error *err)
 {
     rex_fs_error_clear(err);
-    if (path == NULL)
+    if (path == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     if (mkdir(path, (mode_t)(mode & 07777U)) != 0)
         return fail_errno(err, errno);
     return REX_OK;
@@ -412,8 +443,10 @@ rex_result rex_fs_mkdir(const char *path, rex_u32 mode, rex_fs_error *err)
 rex_result rex_fs_rmdir(const char *path, rex_fs_error *err)
 {
     rex_fs_error_clear(err);
-    if (path == NULL)
+    if (path == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     if (rmdir(path) != 0)
         return fail_errno(err, errno);
     return REX_OK;
@@ -422,8 +455,10 @@ rex_result rex_fs_rmdir(const char *path, rex_fs_error *err)
 rex_result rex_fs_unlink(const char *path, rex_fs_error *err)
 {
     rex_fs_error_clear(err);
-    if (path == NULL)
+    if (path == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     if (unlink(path) != 0)
         return fail_errno(err, errno);
     return REX_OK;
@@ -439,13 +474,15 @@ rex_result rex_fs_readlink(
     ssize_t length;
 
     rex_fs_error_clear(err);
-    if (path == NULL || out == NULL || capacity < 2U)
+    if (path == NULL || out == NULL || capacity < 2U) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     length = readlink(path, out, capacity - 1U);
     if (length < 0)
         return fail_errno(err, errno);
     if ((rex_size)length >= capacity) {
-        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+        fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_IO;
     }
     out[length] = '\0';
@@ -459,8 +496,10 @@ rex_result rex_fs_symlink(
 )
 {
     rex_fs_error_clear(err);
-    if (target == NULL || path == NULL)
+    if (target == NULL || path == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     if (symlink(target, path) != 0)
         return fail_errno(err, errno);
     return REX_OK;
@@ -469,8 +508,10 @@ rex_result rex_fs_symlink(
 rex_result rex_fs_chmod(const char *path, rex_u32 mode, rex_fs_error *err)
 {
     rex_fs_error_clear(err);
-    if (path == NULL)
+    if (path == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     if (chmod(path, (mode_t)(mode & 07777U)) != 0)
         return fail_errno(err, errno);
     return REX_OK;
@@ -485,12 +526,14 @@ rex_result rex_fs_opendir(
     rex_fs_dir *dir;
 
     rex_fs_error_clear(err);
-    if (path == NULL || out == NULL)
+    if (path == NULL || out == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     *out = NULL;
     dir = (rex_fs_dir *)calloc(1U, sizeof(*dir));
     if (dir == NULL) {
-        fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+        fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_NOMEM;
     }
     dir->dir = opendir(path);
@@ -504,7 +547,7 @@ rex_result rex_fs_opendir(
     if (dir->path == NULL) {
         closedir(dir->dir);
         free(dir);
-        fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+        fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_NOMEM;
     }
     strcpy(dir->path, path);
@@ -524,8 +567,10 @@ rex_result rex_fs_readdir(
     struct dirent *entry;
 
     rex_fs_error_clear(err);
-    if (dir == NULL || name == NULL || meta == NULL || has_entry == NULL)
+    if (dir == NULL || name == NULL || meta == NULL || has_entry == NULL) {
+        fs_error_set(err, REX_FS_REASON_INVALID, REX_FS_NATIVE_NONE, 0);
         return REX_ERR_INVALID;
+    }
     *has_entry = 0;
     for (;;) {
         char *full;
@@ -542,13 +587,13 @@ rex_result rex_fs_readdir(
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
             continue;
         if (strlen(entry->d_name) + 1U > capacity) {
-            fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, 0);
+            fs_error_set(err, REX_FS_REASON_NAME_TOO_LONG, REX_FS_NATIVE_NONE, 0);
             return REX_ERR_IO;
         }
         full_capacity = strlen(dir->path) + strlen(entry->d_name) + 2U;
         full = (char *)malloc(full_capacity);
         if (full == NULL) {
-            fs_error_set(err, REX_FS_REASON_NOMEM, 0);
+            fs_error_set(err, REX_FS_REASON_NOMEM, REX_FS_NATIVE_NONE, 0);
             return REX_ERR_NOMEM;
         }
         snprintf(full, full_capacity, "%s/%s", dir->path, entry->d_name);

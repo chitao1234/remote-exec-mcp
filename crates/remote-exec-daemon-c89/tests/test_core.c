@@ -262,6 +262,7 @@ static void test_config(void)
 
     rex_error_clear(&err);
     CHECK(rex_config_load(&config, path, &err) == REX_OK);
+    CHECK(rex_config_load(&config, path, NULL) == REX_OK);
     CHECK(strcmp(config.workdir, ".") == 0);
     CHECK(strcmp(config.default_shell, "/bin/sh") == 0);
     CHECK(config.log_level == REX_LOG_TRACE);
@@ -285,6 +286,8 @@ static void test_config(void)
             CHECK(rex_config_load(&config, "c89-test-config.ini", &err)
                 == REX_ERR_INVALID);
             CHECK(strstr(err.message, "is not a directory") != NULL);
+            CHECK(rex_config_load(&config, "c89-test-config.ini", NULL)
+                == REX_ERR_INVALID);
         }
     }
 
@@ -355,6 +358,7 @@ static void test_workdir_error_bounds(void)
         CHECK(rex_fs_stat(config.workdir, &metadata, &fs_error) != REX_OK);
         memset(&guarded, 0xA5, sizeof(guarded));
         CHECK(rex_config_load(&config, path, &guarded.error) == REX_ERR_INVALID);
+        CHECK(rex_config_load(&config, path, NULL) == REX_ERR_INVALID);
         CHECK(guarded.error.code == REX_ERR_INVALID);
         CHECK(memcmp(guarded.before, canary, sizeof(canary)) == 0);
         CHECK(memcmp(guarded.after, canary, sizeof(canary)) == 0);

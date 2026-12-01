@@ -26,8 +26,15 @@ typedef enum {
     REX_FS_REASON_OTHER
 } rex_fs_reason;
 
+typedef enum {
+    REX_FS_NATIVE_NONE = 0,
+    REX_FS_NATIVE_ERRNO,
+    REX_FS_NATIVE_OS2
+} rex_fs_native_domain;
+
 typedef struct {
     rex_fs_reason reason;
+    rex_fs_native_domain domain;
     int native;
 } rex_fs_error;
 
@@ -105,7 +112,8 @@ rex_result rex_fs_write(
     rex_size *written,
     rex_fs_error *err
 );
-void rex_fs_close_file(rex_fs_file *file);
+/* Consumes the handle even when close fails. NULL is a successful no-op. */
+rex_result rex_fs_close_file(rex_fs_file *file, rex_fs_error *err);
 
 rex_result rex_fs_mkdir(
     const char *path,

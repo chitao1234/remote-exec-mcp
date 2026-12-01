@@ -4,13 +4,82 @@
 #include "rex/rex_transfer.h"
 #include "rex/rex_wire.h"
 
-static int fail_error_encoding;
-static rex_result test_write_error(rex_buf *, const rex_wire_Error *, rex_u16, rex_error *);
+#include <errno.h>
+#include <stdlib.h>
+#include "rex/rex_fs.h"
 
-/* Inject only the terminal encoding failure; production codecs are unchanged. */
+static int fail_error_encoding;
+static int fail_complete_encoding;
+static int forbid_allocations;
+static unsigned forbidden_allocations;
+static rex_size fail_malloc_size;
+static unsigned fail_malloc_count;
+static int fail_entry_decode;
+static int fail_peer_decode;
+static unsigned close_calls;
+static int fail_close;
+static unsigned read_calls;
+static unsigned fail_read_call;
+static unsigned injected_write_calls;
+static int fail_after_write_prefix;
+static int fail_growth_read;
+static unsigned unlink_calls;
+static unsigned fail_unlink_call;
+static const char *fail_mkdir_path;
+static const char *fail_open_path;
+static unsigned mkdir_calls;
+static int fail_chmod;
+static unsigned error_encodes;
+static int bytes_contain(rex_extensions, const char *);
+static rex_result test_write_error(rex_buf *, const rex_wire_Error *, rex_u16, rex_error *);
+static rex_result test_write_complete(rex_buf *, const rex_wire_TransferComplete *, rex_u16, rex_error *);
+static void *test_malloc(size_t);
+static void *test_calloc(size_t, size_t);
+static void *test_realloc(void *, size_t);
+static void *test_arena_alloc(rex_arena *, rex_size, rex_size, rex_error *);
+static rex_result test_entry_decode(rex_view, rex_wire_EntryStart *, rex_arena *, rex_u16, rex_error *);
+static rex_result test_peer_decode(rex_view, rex_wire_Error *, rex_arena *, rex_u16, rex_error *);
+static rex_result test_close(rex_fs_file *, rex_fs_error *);
+static rex_result test_read(rex_fs_file *, void *, rex_size, rex_size *, rex_fs_error *);
+static rex_result test_write(rex_fs_file *, const void *, rex_size, rex_size *, rex_fs_error *);
+static rex_result test_unlink(const char *, rex_fs_error *);
+static rex_result test_mkdir(const char *, rex_u32, rex_fs_error *);
+static rex_result test_open_write(const char *, rex_fs_file **, rex_fs_error *);
+static rex_result test_chmod(const char *, rex_u32, rex_fs_error *);
+
+/* Only this included implementation sees the injections. Real codecs and FS
+   operations remain available to the wrappers and fixture setup below. */
 #define rex_wire_Error_write test_write_error
+#define rex_wire_TransferComplete_write test_write_complete
+#define rex_wire_EntryStart_decode test_entry_decode
+#define rex_wire_Error_decode test_peer_decode
+#define malloc test_malloc
+#define calloc test_calloc
+#define realloc test_realloc
+#define rex_arena_alloc test_arena_alloc
+#define rex_fs_close_file test_close
+#define rex_fs_read test_read
+#define rex_fs_write test_write
+#define rex_fs_unlink test_unlink
+#define rex_fs_mkdir test_mkdir
+#define rex_fs_open_write test_open_write
+#define rex_fs_chmod test_chmod
 #include "../src/runtime/transfer.c"
 #undef rex_wire_Error_write
+#undef rex_wire_TransferComplete_write
+#undef rex_wire_EntryStart_decode
+#undef rex_wire_Error_decode
+#undef malloc
+#undef calloc
+#undef realloc
+#undef rex_arena_alloc
+#undef rex_fs_close_file
+#undef rex_fs_read
+#undef rex_fs_write
+#undef rex_fs_unlink
+#undef rex_fs_mkdir
+#undef rex_fs_open_write
+#undef rex_fs_chmod
 
 #define CHECK(condition)                                                        \
     do {                                                                        \
@@ -20,24 +89,177 @@ static rex_result test_write_error(rex_buf *, const rex_wire_Error *, rex_u16, r
         }                                                                       \
     } while (0)
 
-static rex_result test_write_error(
-    rex_buf *out,
-    const rex_wire_Error *value,
-    rex_u16 minor,
-    rex_error *err
-)
+static void check_snapshot(const rex_wire_TransferComplete *value)
 {
-    if (fail_error_encoding) {
+    CHECK(value->committed_roots.count == 0U || value->committed_roots.items != NULL);
+    CHECK(value->warnings.count == 0U || value->warnings.items != NULL);
+    CHECK(value->committed_roots.count <= RT_MAX_ROOTS);
+    CHECK(value->warnings.count <= RT_MAX_WARNINGS + 1U);
+}
+
+static rex_result test_write_error(rex_buf *out, const rex_wire_Error *value,
+    rex_u16 minor, rex_error *err)
+{
+    ++error_encodes;
+    if (value->has_transfer && value->transfer.outcome.kind == REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT)
+        check_snapshot(&value->transfer.outcome.value.as_snapshot);
+    if (fail_error_encoding == 1 || (fail_error_encoding == 2
+            && value->has_transfer
+            && value->transfer.outcome.kind == REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT)) {
         rex_error_set(err, REX_ERR_NOMEM, "injected error encoding failure");
         return REX_ERR_NOMEM;
     }
+    if (forbid_allocations)
+        CHECK(rex_wire_Error_size(value, minor) <= out->cap);
     return rex_wire_Error_write(out, value, minor, err);
+}
+
+static rex_result test_write_complete(rex_buf *out, const rex_wire_TransferComplete *value,
+    rex_u16 minor, rex_error *err)
+{
+    check_snapshot(value);
+    if (fail_complete_encoding) {
+        rex_error_set(err, REX_ERR_NOMEM, "injected completion encoding failure");
+        return REX_ERR_NOMEM;
+    }
+    if (forbid_allocations)
+        CHECK(rex_wire_TransferComplete_size(value, minor) <= out->cap);
+    return rex_wire_TransferComplete_write(out, value, minor, err);
+}
+
+static void *test_malloc(size_t size)
+{
+    if (forbid_allocations) { ++forbidden_allocations; return NULL; }
+    if (fail_malloc_count != 0U && size == fail_malloc_size) {
+        --fail_malloc_count;
+        return NULL;
+    }
+    return malloc(size);
+}
+
+static void *test_calloc(size_t count, size_t size)
+{
+    if (forbid_allocations) { ++forbidden_allocations; return NULL; }
+    return calloc(count, size);
+}
+
+static void *test_realloc(void *data, size_t size)
+{
+    if (forbid_allocations) { ++forbidden_allocations; return NULL; }
+    return realloc(data, size);
+}
+
+static void *test_arena_alloc(rex_arena *arena, rex_size size, rex_size align, rex_error *err)
+{
+    if (forbid_allocations) { ++forbidden_allocations; return NULL; }
+    return rex_arena_alloc(arena, size, align, err);
+}
+
+static rex_result test_entry_decode(rex_view body, rex_wire_EntryStart *out,
+    rex_arena *arena, rex_u16 minor, rex_error *err)
+{
+    if (fail_entry_decode) {
+        rex_error_set(err, REX_ERR_NOMEM, "injected entry decoding failure");
+        return REX_ERR_NOMEM;
+    }
+    return rex_wire_EntryStart_decode(body, out, arena, minor, err);
+}
+
+static rex_result test_peer_decode(rex_view body, rex_wire_Error *out,
+    rex_arena *arena, rex_u16 minor, rex_error *err)
+{
+    if (fail_peer_decode) {
+        rex_error_set(err, REX_ERR_NOMEM, "injected peer error decoding failure");
+        return REX_ERR_NOMEM;
+    }
+    return rex_wire_Error_decode(body, out, arena, minor, err);
+}
+
+static rex_result fs_failure(rex_fs_error *err)
+{
+    if (err != NULL) {
+        err->reason = REX_FS_REASON_OTHER;
+        err->domain = REX_FS_NATIVE_ERRNO;
+        err->native = EIO;
+    }
+    return REX_ERR_IO;
+}
+
+static rex_result test_close(rex_fs_file *file, rex_fs_error *err)
+{
+    rex_result result = rex_fs_close_file(file, err);
+    if (file != NULL) {
+        ++close_calls;
+        if (fail_close) return fs_failure(err);
+    }
+    return result;
+}
+
+static rex_result test_read(rex_fs_file *file, void *data, rex_size size,
+    rex_size *got, rex_fs_error *err)
+{
+    ++read_calls;
+    if ((fail_read_call != 0U && read_calls == fail_read_call)
+        || (fail_growth_read && size == 1U)) {
+        *got = 0U;
+        return fs_failure(err);
+    }
+    return rex_fs_read(file, data, size, got, err);
+}
+
+static rex_result test_write(rex_fs_file *file, const void *data, rex_size len,
+    rex_size *written, rex_fs_error *err)
+{
+    if (fail_after_write_prefix) {
+        if (++injected_write_calls == 1U)
+            return rex_fs_write(file, data, 1U, written, err);
+        *written = 0U;
+        if (err != NULL) {
+            err->reason = REX_FS_REASON_NO_SPACE;
+            err->domain = REX_FS_NATIVE_ERRNO;
+            err->native = ENOSPC;
+        }
+        return REX_ERR_IO;
+    }
+    return rex_fs_write(file, data, len, written, err);
+}
+
+static rex_result test_unlink(const char *path, rex_fs_error *err)
+{
+    ++unlink_calls;
+    if (fail_unlink_call != 0U && unlink_calls == fail_unlink_call)
+        return fs_failure(err);
+    return rex_fs_unlink(path, err);
+}
+
+static rex_result test_mkdir(const char *path, rex_u32 mode, rex_fs_error *err)
+{
+    ++mkdir_calls;
+    if (fail_mkdir_path != NULL && strcmp(path, fail_mkdir_path) == 0)
+        return fs_failure(err);
+    return rex_fs_mkdir(path, mode, err);
+}
+
+static rex_result test_open_write(const char *path, rex_fs_file **out, rex_fs_error *err)
+{
+    if (fail_open_path != NULL && strcmp(path, fail_open_path) == 0) {
+        *out = NULL;
+        return fs_failure(err);
+    }
+    return rex_fs_open_write(path, out, err);
+}
+
+static rex_result test_chmod(const char *path, rex_u32 mode, rex_fs_error *err)
+{
+    if (fail_chmod) return fs_failure(err);
+    return rex_fs_chmod(path, mode, err);
 }
 
 typedef struct {
     int blocked;
     unsigned sent;
     rex_message_kind kind;
+    unsigned completions;
 } test_io;
 
 static rex_result send_frame(
@@ -59,6 +281,7 @@ static rex_result send_frame(
         return REX_ERR_AGAIN;
     ++io->sent;
     io->kind = kind;
+    if (kind == REX_MSG_TRANSFER_COMPLETE) ++io->completions;
     return REX_OK;
 }
 
@@ -325,10 +548,21 @@ static void check_import_error(rex_transfer *transfer, const char *code)
     body.data = transfer->pending_body.data;
     body.len = transfer->pending_body.len;
     CHECK(rex_wire_Error_decode(body, &error, &arena, transfer->protocol_minor, NULL) == REX_OK);
+    if (error.code.len != strlen(code) || memcmp(error.code.data, code, error.code.len) != 0)
+        fprintf(stderr, "expected transfer error %s, got %.*s\n", code,
+            (int)error.code.len, error.code.data);
     CHECK(error.code.len == strlen(code));
     CHECK(memcmp(error.code.data, code, error.code.len) == 0);
+    if (strcmp(code, "internal_error") == 0) {
+        CHECK(error.has_system && error.system.has_os_code);
+        CHECK(error.system.os_code == ENOENT || error.system.os_code == ELOOP);
+        CHECK(bytes_contain(error.details, "errno"));
+    }
     CHECK(!transfer->work.import.destination_changed);
-    CHECK(transfer->bytes == 0U && transfer->work.import.committed_count == 0U);
+    CHECK(transfer->bytes == 0U);
+    CHECK(error.has_transfer);
+    CHECK(error.transfer.outcome.kind == REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT);
+    CHECK(error.transfer.outcome.value.as_snapshot.committed_roots.count == 0U);
     rex_arena_reset(&arena);
 }
 
@@ -366,7 +600,7 @@ static void test_destination_symlink_policy(void)
                 if (policy == REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW
                     && (overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL || dangling)) {
                     check_import_error(transfer, overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL
-                        ? "transfer_destination_exists" : "transfer_destination_unsupported");
+                        ? "transfer_destination_exists" : "internal_error");
                 } else {
                     CHECK(!rex_transfer_failed(transfer));
                     CHECK(strcmp(transfer->root_plan[0], policy == 1U ? "actual" : "link") == 0);
@@ -377,7 +611,8 @@ static void test_destination_symlink_policy(void)
                     entry.rel_path = rt_str("");
                     entry.kind = REX_WIRE_ENTRY_KIND_FILE;
                     entry.size = 3U;
-                    CHECK(rt_import_begin_entry(transfer, &entry) == REX_OK);
+                    CHECK((rt_import_begin_entry(transfer, &entry) != REX_OK)
+                        == (overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL));
                     if (overwrite == REX_WIRE_TRANSFER_OVERWRITE_FAIL) {
                         check_import_error(transfer, "transfer_destination_exists");
                     } else {
@@ -444,7 +679,7 @@ static void test_destination_symlink_policy(void)
     CHECK(symlink("link", link) == 0);
     transfer = import_destination(link, 1U, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
         REX_WIRE_TRANSFER_MODE_AUTO, REX_WIRE_ROOT_KIND_FILE);
-    check_import_error(transfer, "transfer_destination_unsupported");
+    check_import_error(transfer, "internal_error");
     rex_transfer_free(transfer);
     CHECK(unlink(link) == 0);
     CHECK(rmdir(directory) == 0);
@@ -481,7 +716,7 @@ static void test_import_does_not_traverse_inner_symlink(void)
     entry.rel_path = rt_str("link/sub/file");
     entry.kind = REX_WIRE_ENTRY_KIND_FILE;
     entry.size = 3U;
-    CHECK(rt_import_begin_entry(transfer, &entry) == REX_OK);
+    CHECK(rt_import_begin_entry(transfer, &entry) != REX_OK);
     check_import_error(transfer, "bad_request");
     CHECK(access(escaped, F_OK) != 0);
     rex_transfer_free(transfer);
@@ -537,9 +772,761 @@ static void test_resolve_destination_entry(void)
         && rmdir(parent) == 0 && rmdir(directory) == 0);
 }
 
+
+static int text_is(rex_str value, const char *text)
+{
+    return value.len == strlen(text) && memcmp(value.data, text, value.len) == 0;
+}
+
+static int bytes_contain(rex_extensions value, const char *text)
+{
+    rex_size index, length = strlen(text);
+    for (index = 0U; index + length <= value.len; ++index)
+        if (memcmp(value.data + index, text, length) == 0) return 1;
+    return 0;
+}
+
+static void decode_error(rex_transfer *transfer, rex_wire_Error *error,
+    rex_arena *arena, const char *code)
+{
+    rex_view body;
+    CHECK(rex_transfer_failed(transfer));
+    CHECK(transfer->pending_kind == REX_MSG_ERROR);
+    body.data = transfer->pending_body.data;
+    body.len = transfer->pending_body.len;
+    memset(error, 0, sizeof(*error));
+    CHECK(rex_wire_Error_decode(body, error, arena, transfer->protocol_minor, NULL) == REX_OK);
+    if (!text_is(error->code, code))
+        fprintf(stderr, "expected %s, got %.*s\n", code, (int)error->code.len, error->code.data);
+    CHECK(text_is(error->code, code));
+}
+
+static void check_partial(const rex_wire_Error *error, rex_wire_DestinationState state,
+    rex_size committed)
+{
+    const rex_wire_TransferComplete *partial;
+    CHECK(error->has_transfer);
+    CHECK(error->transfer.outcome.kind == REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT);
+    partial = &error->transfer.outcome.value.as_snapshot;
+    CHECK(partial->destination_state == state);
+    CHECK(partial->committed_roots.count == committed);
+    check_snapshot(partial);
+}
+
+static rex_transfer *open_import(test_io *state, const char *destination,
+    rex_wire_TransferOverwrite overwrite, unsigned roots, rex_wire_RootKind kind)
+{
+    rex_transfer *transfer = NULL;
+    rex_transfer_io io;
+    rex_transfer_limits limits;
+    rex_wire_ImportOpen open;
+    rex_wire_Root items[2];
+    unsigned index;
+    memset(&io, 0, sizeof(io));
+    io.ctx = state;
+    io.send = send_frame;
+    memset(&limits, 0, sizeof(limits));
+    limits.max_path_bytes = 4095U;
+    limits.max_entries = 64U;
+    limits.max_archive_bytes = limits.max_entry_bytes = 1024U * 1024U;
+    limits.max_envelope_bytes = 1024U * 1024U;
+    memset(&open, 0, sizeof(open));
+    memset(items, 0, sizeof(items));
+    CHECK(roots == 1U || roots == 2U);
+    for (index = 0U; index < roots; ++index) {
+        items[index].name = rt_str(index == 0U ? "first" : "second");
+        items[index].kind = kind;
+    }
+    open.transfer_id = rt_str("failure-test");
+    open.destination = rt_str(destination);
+    open.mode = roots == 1U ? REX_WIRE_TRANSFER_MODE_EXACT : REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY;
+    open.overwrite = overwrite;
+    open.create_parent = REX_TRUE;
+    open.roots.items = items;
+    open.roots.count = roots;
+    open.source_endpoint_id = rt_str("other/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    CHECK(rex_transfer_import_open(&transfer, &io, 1U, 0U, "daemon", "instance",
+        &open, &limits, NULL) == REX_OK);
+    CHECK(transfer != NULL && !rex_transfer_failed(transfer));
+    CHECK(rex_transfer_flush(transfer, 65536U, 0U, NULL) == REX_OK);
+    CHECK(state->kind == REX_MSG_TRANSFER_ACCEPT);
+    return transfer;
+}
+
+static void process_body(rex_transfer *transfer, rex_message_kind kind, const rex_buf *body)
+{
+    rex_buf input;
+    rex_view view;
+    view.data = body->data;
+    view.len = body->len;
+    rex_buf_init(&input);
+    CHECK(rex_envelope_encode(&input, kind, view, NULL) == REX_OK);
+    CHECK(rex_transfer_process(transfer, &input, 4U, 1U, NULL) == REX_OK);
+    rex_buf_free(&input);
+}
+
+static void start_root(rex_transfer *transfer, unsigned index)
+{
+    rex_wire_RootStart start;
+    rex_buf body;
+    memset(&start, 0, sizeof(start));
+    start.root_index = index;
+    start.name = rt_str(transfer->root_plan[index]);
+    rex_buf_init(&body);
+    CHECK(rex_wire_RootStart_write(&body, &start, 0U, NULL) == REX_OK);
+    process_body(transfer, REX_MSG_ROOT_START, &body);
+    rex_buf_free(&body);
+}
+
+static void start_file(rex_transfer *transfer, unsigned root, rex_u64 size)
+{
+    rex_wire_EntryStart entry;
+    rex_buf body;
+    memset(&entry, 0, sizeof(entry));
+    entry.root_index = root;
+    entry.rel_path = rt_str("");
+    entry.kind = REX_WIRE_ENTRY_KIND_FILE;
+    entry.size = size;
+    rex_buf_init(&body);
+    CHECK(rex_wire_EntryStart_write(&body, &entry, 0U, NULL) == REX_OK);
+    process_body(transfer, REX_MSG_ENTRY_START, &body);
+    rex_buf_free(&body);
+}
+
+static void file_data(rex_transfer *transfer, const char *data)
+{
+    rex_buf body;
+    rex_buf_init(&body);
+    CHECK(rex_buf_append(&body, data, strlen(data), NULL) == REX_OK);
+    process_body(transfer, REX_MSG_RAW_DATA, &body);
+    rex_buf_free(&body);
+}
+
+static void end_file(rex_transfer *transfer)
+{
+    rex_wire_EntryEnd end;
+    rex_buf body;
+    memset(&end, 0, sizeof(end));
+    rex_buf_init(&body);
+    CHECK(rex_wire_EntryEnd_write(&body, &end, 0U, NULL) == REX_OK);
+    process_body(transfer, REX_MSG_ENTRY_END, &body);
+    rex_buf_free(&body);
+}
+
+static void test_conversion_error_classification(void)
+{
+    unsigned side, direction, oom;
+    for (side = 0U; side < 2U; ++side) {
+        for (direction = 0U; direction < 2U; ++direction) {
+            for (oom = 0U; oom < 2U; ++oom) {
+                rex_transfer transfer;
+                rex_wire_Error error;
+                rex_arena arena;
+                char *out = NULL;
+                rex_result result;
+                memset(&transfer, 0, sizeof(transfer));
+                transfer.side = side ? RT_SIDE_IMPORT : RT_SIDE_EXPORT;
+                transfer.phase = RT_PHASE_STREAM;
+                rex_buf_init(&transfer.pending_body);
+                rex_arena_init(&arena);
+                if (oom) {
+                    fail_malloc_size = sizeof("conversion-probe");
+                    fail_malloc_count = 1U;
+                }
+                result = direction
+                    ? rt_utf8_to_local(&transfer, oom ? "conversion-probe" : "\xff", &out, NULL)
+                    : rt_local_to_utf8(&transfer, oom ? "conversion-probe" : "\xff", &out, NULL);
+                CHECK(result == (oom ? REX_ERR_NOMEM : REX_ERR_INVALID));
+                CHECK(out == NULL && fail_malloc_count == 0U);
+                decode_error(&transfer, &error, &arena, oom ? "internal_error"
+                    : side ? "transfer_destination_unsupported" : "transfer_source_unsupported");
+                CHECK(text_is(error.kind, oom ? "internal" : "invalid_input"));
+                if (oom) CHECK(error.has_system && text_is(error.system.kind, "out_of_memory"));
+                rex_arena_reset(&arena);
+                rex_buf_free(&transfer.pending_body);
+            }
+        }
+    }
+}
+
+static void test_decode_error_classification(void)
+{
+    unsigned peer, oom;
+    for (peer = 0U; peer < 2U; ++peer) {
+        for (oom = 0U; oom < 2U; ++oom) {
+            rex_transfer transfer;
+            rex_wire_Error error;
+            rex_arena arena;
+            rex_buf body;
+            rex_u8 invalid = 0xffU;
+            memset(&transfer, 0, sizeof(transfer));
+            transfer.side = RT_SIDE_IMPORT;
+            transfer.phase = RT_PHASE_STREAM;
+            transfer.limits.max_envelope_bytes = 65536U;
+            rex_buf_init(&transfer.pending_body);
+            rex_buf_init(&body);
+            rex_arena_init(&arena);
+            CHECK(rex_buf_append(&body, &invalid, 1U, NULL) == REX_OK);
+            fail_entry_decode = !peer && oom;
+            fail_peer_decode = peer && oom;
+            process_body(&transfer, peer ? REX_MSG_ERROR : REX_MSG_ENTRY_START, &body);
+            fail_entry_decode = fail_peer_decode = 0;
+            decode_error(&transfer, &error, &arena, oom ? "internal_error" : "bad_request");
+            CHECK(text_is(error.kind, oom ? "internal" : "invalid_input"));
+            rex_arena_reset(&arena);
+            rex_buf_free(&body);
+            rex_buf_free(&transfer.pending_body);
+        }
+    }
+}
+
+static rex_u32 ample_window(void *ctx, rex_u32 id)
+{
+    REX_UNUSED(ctx); REX_UNUSED(id);
+    return 1024U * 1024U;
+}
+
+static void test_source_read_failures(void)
+{
+    char path[] = "/tmp/c89-read-XXXXXX";
+    int fd = mkstemp(path);
+    unsigned growth;
+    CHECK(fd >= 0 && write(fd, "payload", 7U) == 7);
+    CHECK(close(fd) == 0);
+    for (growth = 0U; growth < 2U; ++growth) {
+        rex_transfer transfer;
+        test_io io;
+        rex_wire_Error error;
+        rex_arena arena;
+        rex_fs_error fs_error;
+        memset(&transfer, 0, sizeof(transfer));
+        memset(&io, 0, sizeof(io));
+        transfer.side = RT_SIDE_EXPORT;
+        transfer.phase = RT_PHASE_STREAM;
+        transfer.io.ctx = &io;
+        transfer.io.send = send_frame;
+        transfer.io.window = ample_window;
+        transfer.limits.max_archive_bytes = 1024U;
+        transfer.work.export.file_size = 7U;
+        transfer.work.export.chunk = (char *)malloc(65536U);
+        CHECK(transfer.work.export.chunk != NULL);
+        transfer.path_buf = path;
+        rex_buf_init(&transfer.pending_body);
+        rex_arena_init(&arena);
+        CHECK(rex_fs_open_read(path, &transfer.work.export.file, &fs_error) == REX_OK);
+        read_calls = close_calls = 0U;
+        fail_read_call = growth ? 0U : 1U;
+        fail_growth_read = growth;
+        CHECK(rex_transfer_flush(&transfer, 65536U, 1U, NULL) == REX_OK);
+        fail_read_call = 0U;
+        fail_growth_read = 0;
+        CHECK(rex_transfer_failed(&transfer) && rex_transfer_finished(&transfer));
+        CHECK(io.completions == 0U && io.kind == REX_MSG_ERROR);
+        CHECK(read_calls == (growth ? 2U : 1U));
+        CHECK(close_calls == 1U);
+        CHECK(transfer.bytes == (growth ? 7U : 0U));
+        decode_error(&transfer, &error, &arena, "internal_error");
+        CHECK(error.has_system && error.system.has_os_code && error.system.os_code == EIO);
+        CHECK(bytes_contain(error.details, "errno") && bytes_contain(error.details, "source_read"));
+        rex_transfer_abort(&transfer);
+        CHECK(close_calls == 1U);
+        rex_arena_reset(&arena);
+        rex_buf_free(&transfer.pending_body);
+        free(transfer.work.export.chunk);
+    }
+    CHECK(unlink(path) == 0);
+}
+
+static void test_close_failure_backpressure(void)
+{
+    char directory[] = "/tmp/c89-close-XXXXXX";
+    char path[256];
+    rex_transfer *transfer;
+    test_io io;
+    rex_wire_Error error;
+    rex_arena arena;
+    unsigned index;
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(path, sizeof(path), "%s/file", directory);
+    memset(&io, 0, sizeof(io));
+    transfer = open_import(&io, path, REX_WIRE_TRANSFER_OVERWRITE_FAIL, 1U, REX_WIRE_ROOT_KIND_FILE);
+    start_root(transfer, 0U);
+    start_file(transfer, 0U, 3U);
+    file_data(transfer, "new");
+    CHECK(!rex_transfer_failed(transfer));
+    close_calls = 0U;
+    fail_close = 1;
+    io.blocked = 1;
+    end_file(transfer);
+    fail_close = 0;
+    CHECK(close_calls == 1U);
+    CHECK(transfer->work.import.file == NULL);
+    CHECK(!transfer->roots[0].side.import.committed);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "internal_error");
+    CHECK(error.has_system && error.system.os_code == EIO);
+    check_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 0U);
+    for (index = 0U; index < 4U; ++index) {
+        CHECK(rex_transfer_flush(transfer, 65536U, index + 2U, NULL) == REX_OK);
+        CHECK(!rex_transfer_finished(transfer) && close_calls == 1U);
+    }
+    io.blocked = 0;
+    CHECK(rex_transfer_flush(transfer, 65536U, 7U, NULL) == REX_OK);
+    CHECK(rex_transfer_finished(transfer) && io.kind == REX_MSG_ERROR && io.completions == 0U);
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(close_calls == 1U);
+    CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+}
+
+static void test_parent_creation_failure(void)
+{
+    char directory[] = "/tmp/c89-parent-XXXXXX";
+    char first[256], second[256], path[256];
+    rex_transfer *transfer;
+    test_io io;
+    rex_wire_Error error;
+    rex_arena arena;
+    unsigned changed;
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(first, sizeof(first), "%s/one", directory);
+    snprintf(second, sizeof(second), "%s/one/two", directory);
+    snprintf(path, sizeof(path), "%s/one/two/file", directory);
+    for (changed = 0U; changed < 2U; ++changed) {
+        memset(&io, 0, sizeof(io));
+        transfer = open_import(&io, path, REX_WIRE_TRANSFER_OVERWRITE_FAIL, 1U, REX_WIRE_ROOT_KIND_FILE);
+        mkdir_calls = 0U;
+        fail_mkdir_path = changed ? NULL : first;
+        start_root(transfer, 0U);
+        if (changed) {
+            CHECK(!rex_transfer_failed(transfer));
+            CHECK(access(first, F_OK) == 0 && access(second, F_OK) == 0);
+            fail_open_path = path;
+            start_file(transfer, 0U, 0U);
+            fail_open_path = NULL;
+        }
+        fail_mkdir_path = NULL;
+        rex_arena_init(&arena);
+        decode_error(transfer, &error, &arena, "internal_error");
+        check_partial(&error, changed ? REX_WIRE_DESTINATION_STATE_PARTIAL
+            : REX_WIRE_DESTINATION_STATE_UNCHANGED, 0U);
+        CHECK(error.has_system && error.system.os_code == EIO);
+        CHECK(mkdir_calls == (changed ? 2U : 1U));
+        CHECK(access(path, F_OK) != 0);
+        if (!changed) CHECK(access(first, F_OK) != 0 && access(second, F_OK) != 0);
+        rex_arena_reset(&arena);
+        rex_transfer_free(transfer);
+    }
+    CHECK(rmdir(second) == 0 && rmdir(first) == 0 && rmdir(directory) == 0);
+}
+
+static void test_replace_partial_removal(void)
+{
+    char directory[] = "/tmp/c89-replace-XXXXXX";
+    char root[256], a[256], b[256];
+    rex_transfer *transfer;
+    test_io io;
+    rex_wire_Error error;
+    rex_arena arena;
+    FILE *file;
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(root, sizeof(root), "%s/root", directory);
+    snprintf(a, sizeof(a), "%s/root/a", directory);
+    snprintf(b, sizeof(b), "%s/root/b", directory);
+    CHECK(mkdir(root, 0700U) == 0);
+    file = fopen(a, "wb"); CHECK(file != NULL && fclose(file) == 0);
+    file = fopen(b, "wb"); CHECK(file != NULL && fclose(file) == 0);
+    memset(&io, 0, sizeof(io));
+    transfer = open_import(&io, root, REX_WIRE_TRANSFER_OVERWRITE_REPLACE, 1U, REX_WIRE_ROOT_KIND_DIRECTORY);
+    unlink_calls = 0U;
+    fail_unlink_call = 2U;
+    start_root(transfer, 0U);
+    fail_unlink_call = 0U;
+    CHECK(unlink_calls == 2U);
+    CHECK((access(a, F_OK) == 0) != (access(b, F_OK) == 0));
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "internal_error");
+    check_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 0U);
+    CHECK(error.has_system && error.system.os_code == EIO);
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    if (access(a, F_OK) == 0) CHECK(unlink(a) == 0);
+    if (access(b, F_OK) == 0) CHECK(unlink(b) == 0);
+    CHECK(rmdir(root) == 0 && rmdir(directory) == 0);
+}
+
+
+static void test_committed_and_warnings_without_allocations(void)
+{
+    unsigned replace;
+    for (replace = 0U; replace < 2U; ++replace) {
+        char directory[] = "/tmp/c89-committed-XXXXXX";
+        char first[256], second[256];
+        test_io io;
+        rex_transfer *transfer;
+        rex_wire_Error error;
+        const rex_wire_TransferComplete *partial;
+        rex_wire_TransferWarning *warnings;
+        rex_str *committed;
+        rex_arena arena;
+        unsigned index;
+        CHECK(mkdtemp(directory) != NULL);
+        snprintf(first, sizeof(first), "%s/first", directory);
+        snprintf(second, sizeof(second), "%s/second", directory);
+        memset(&io, 0, sizeof(io));
+        transfer = open_import(&io, directory, replace ? REX_WIRE_TRANSFER_OVERWRITE_REPLACE
+            : REX_WIRE_TRANSFER_OVERWRITE_MERGE, 2U, REX_WIRE_ROOT_KIND_FILE);
+        start_root(transfer, 0U);
+        start_file(transfer, 0U, 4U);
+        file_data(transfer, "kept");
+        end_file(transfer);
+        CHECK(!rex_transfer_failed(transfer));
+        start_root(transfer, 1U);
+        CHECK(!rex_transfer_failed(transfer));
+        CHECK(transfer->roots[0].side.import.committed);
+        CHECK(!transfer->roots[1].side.import.committed);
+        CHECK(strcmp(transfer->roots[0].side.import.path_utf8, first) == 0);
+        forbidden_allocations = 0U;
+        forbid_allocations = 1;
+        for (index = 0U; index < RT_MAX_WARNINGS + 3U; ++index)
+            rt_warn(transfer, "test_mode_warning", "Mode could not be restored.");
+        /* The second root receives invalid data without EntryStart. Even
+           this error's snapshot must preserve earlier facts without malloc. */
+        file_data(transfer, "invalid");
+        forbid_allocations = 0;
+        CHECK(forbidden_allocations == 0U);
+        rex_arena_init(&arena);
+        decode_error(transfer, &error, &arena, "bad_request");
+        check_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 1U);
+        partial = &error.transfer.outcome.value.as_snapshot;
+        committed = (rex_str *)partial->committed_roots.items;
+        CHECK(text_is(committed[0], first));
+        CHECK(partial->warnings.count == RT_MAX_WARNINGS + 1U);
+        warnings = (rex_wire_TransferWarning *)partial->warnings.items;
+        for (index = 0U; index < RT_MAX_WARNINGS; ++index) {
+            CHECK(text_is(warnings[index].code, "test_mode_warning"));
+            CHECK(text_is(warnings[index].message, "Mode could not be restored."));
+        }
+        CHECK(text_is(warnings[RT_MAX_WARNINGS].code, "transfer_warnings_omitted"));
+        CHECK(text_is(warnings[RT_MAX_WARNINGS].message, "Omitted 3 additional transfer warnings."));
+        CHECK(access(first, F_OK) == 0 && access(second, F_OK) != 0);
+        rex_arena_reset(&arena);
+        rex_transfer_free(transfer);
+        CHECK(unlink(first) == 0 && rmdir(directory) == 0);
+    }
+}
+
+static void test_completion_snapshot_without_allocations(void)
+{
+    char directory[] = "/tmp/c89-complete-XXXXXX";
+    char path[256];
+    test_io io;
+    rex_transfer *transfer;
+    rex_wire_TransferComplete complete;
+    rex_wire_TransferWarning *warnings;
+    rex_arena arena;
+    rex_view body;
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(path, sizeof(path), "%s/file", directory);
+    memset(&io, 0, sizeof(io));
+    transfer = open_import(&io, path, REX_WIRE_TRANSFER_OVERWRITE_FAIL, 1U, REX_WIRE_ROOT_KIND_FILE);
+    start_root(transfer, 0U);
+    start_file(transfer, 0U, 0U);
+    end_file(transfer);
+    forbidden_allocations = 0U;
+    forbid_allocations = 1;
+    rt_warn(transfer, "test_mode_warning", "Mode could not be restored.");
+    CHECK(rt_import_finish(transfer) == REX_OK);
+    forbid_allocations = 0;
+    CHECK(forbidden_allocations == 0U);
+    CHECK(!rex_transfer_failed(transfer) && transfer->pending_kind == REX_MSG_TRANSFER_COMPLETE);
+    rex_arena_init(&arena);
+    body.data = transfer->pending_body.data; body.len = transfer->pending_body.len;
+    CHECK(rex_wire_TransferComplete_decode(body, &complete, &arena, 0U, NULL) == REX_OK);
+    CHECK(complete.committed_roots.count == 1U);
+    CHECK(text_is(((rex_str *)complete.committed_roots.items)[0], path));
+    CHECK(complete.warnings.count == 1U);
+    warnings = (rex_wire_TransferWarning *)complete.warnings.items;
+    CHECK(text_is(warnings[0].code, "test_mode_warning"));
+    CHECK(rex_transfer_flush(transfer, 65536U, 2U, NULL) == REX_OK);
+    CHECK(io.completions == 1U && rex_transfer_finished(transfer));
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+}
+
+static void test_peer_error_preserved_during_cleanup(void)
+{
+    char directory[] = "/tmp/c89-peer-error-XXXXXX";
+    char path[256];
+    test_io io;
+    rex_transfer *transfer;
+    rex_wire_Error peer_error, error;
+    rex_wire_TransferWarning *warnings;
+    rex_arena arena;
+    rex_buf body;
+    static rex_u8 details[] = {1U, 1U, 'x', 5U, 3U, 'y', 'e', 's'};
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(path, sizeof(path), "%s/file", directory);
+    memset(&io, 0, sizeof(io));
+    transfer = open_import(&io, path, REX_WIRE_TRANSFER_OVERWRITE_FAIL, 1U, REX_WIRE_ROOT_KIND_FILE);
+    start_root(transfer, 0U);
+    start_file(transfer, 0U, 100U);
+    file_data(transfer, "prefix");
+    CHECK(rt_import_record_dir_mode(transfer, directory, 1, 0700U) == REX_OK);
+    memset(&peer_error, 0, sizeof(peer_error));
+    peer_error.kind = rt_str("future_source_kind");
+    peer_error.code = rt_str("future_source_error");
+    peer_error.message = rt_str("original source failure");
+    peer_error.retryable = REX_TRUE;
+    peer_error.has_retry_after_ms = REX_TRUE; peer_error.retry_after_ms = 77U;
+    peer_error.has_operation = REX_TRUE; peer_error.operation = rt_str("source-read");
+    peer_error.has_target = REX_TRUE; peer_error.target = rt_str("original-target");
+    peer_error.has_system = REX_TRUE;
+    peer_error.system.kind = rt_str("future_system_kind");
+    peer_error.system.has_os_code = REX_TRUE; peer_error.system.os_code = 123;
+    peer_error.system.has_endpoint = REX_TRUE; peer_error.system.endpoint = rt_str("source-endpoint");
+    peer_error.details.data = details; peer_error.details.len = sizeof(details);
+    rex_buf_init(&body);
+    CHECK(rex_wire_Error_write(&body, &peer_error, 0U, NULL) == REX_OK);
+    close_calls = 0U;
+    fail_close = fail_chmod = 1;
+    io.blocked = 1;
+    process_body(transfer, REX_MSG_ERROR, &body);
+    fail_close = fail_chmod = 0;
+    CHECK(close_calls == 1U);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "future_source_error");
+    CHECK(text_is(error.kind, "future_source_kind"));
+    CHECK(text_is(error.message, "original source failure"));
+    CHECK(error.retryable && error.has_retry_after_ms && error.retry_after_ms == 77U);
+    CHECK(error.has_target && text_is(error.target, "original-target"));
+    CHECK(error.has_operation && text_is(error.operation, "source-read"));
+    CHECK(error.has_system && text_is(error.system.kind, "future_system_kind"));
+    CHECK(error.system.has_os_code && error.system.os_code == 123);
+    CHECK(error.system.has_endpoint && text_is(error.system.endpoint, "source-endpoint"));
+    CHECK(error.details.len == sizeof(details) && memcmp(error.details.data, details, sizeof(details)) == 0);
+    check_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 0U);
+    CHECK(error.transfer.has_cleanup_error);
+    CHECK(text_is(error.transfer.cleanup_error.code, "internal_error"));
+    CHECK(error.transfer.cleanup_error.has_system && error.transfer.cleanup_error.system.os_code == EIO);
+    CHECK(bytes_contain(error.transfer.cleanup_error.details, "errno"));
+    CHECK(error.transfer.outcome.value.as_snapshot.warnings.count == 1U);
+    warnings = (rex_wire_TransferWarning *)error.transfer.outcome.value.as_snapshot.warnings.items;
+    CHECK(text_is(warnings[0].code, "transfer_directory_mode_cleanup_failed"));
+    CHECK(rex_transfer_flush(transfer, 65536U, 1U, NULL) == REX_OK);
+    CHECK(close_calls == 1U && !rex_transfer_finished(transfer));
+    io.blocked = 0;
+    CHECK(rex_transfer_flush(transfer, 65536U, 2U, NULL) == REX_OK);
+    CHECK(rex_transfer_finished(transfer) && io.kind == REX_MSG_ERROR && io.completions == 0U);
+    rex_arena_reset(&arena);
+    rex_buf_free(&body);
+    rex_transfer_free(transfer);
+    CHECK(close_calls == 1U);
+    CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+}
+
+static void test_import_terminal_encoding_fallback(void)
+{
+    unsigned mode;
+    for (mode = 0U; mode < 3U; ++mode) {
+        char directory[] = "/tmp/c89-terminal-XXXXXX";
+        char path[256];
+        test_io io;
+        rex_transfer *transfer;
+        rex_wire_Error error;
+        rex_arena arena;
+        rex_error cause;
+        rex_wire_Error peer_error;
+        rex_buf body, input;
+        rex_view peer_body;
+        unsigned encodes;
+        CHECK(mkdtemp(directory) != NULL);
+        snprintf(path, sizeof(path), "%s/file", directory);
+        memset(&io, 0, sizeof(io));
+        transfer = open_import(&io, path, REX_WIRE_TRANSFER_OVERWRITE_FAIL, 1U, REX_WIRE_ROOT_KIND_FILE);
+        start_root(transfer, 0U);
+        start_file(transfer, 0U, 0U);
+        close_calls = 0U;
+        end_file(transfer);
+        CHECK(close_calls == 1U);
+        rex_buf_init(&body);
+        rex_buf_init(&input);
+        if (mode == 1U) {
+            memset(&peer_error, 0, sizeof(peer_error));
+            peer_error.kind = rt_str("internal");
+            peer_error.code = rt_str("internal_error");
+            peer_error.message = rt_str("source failed");
+            CHECK(rex_wire_Error_write(&body, &peer_error, 0U, NULL) == REX_OK);
+            peer_body.data = body.data; peer_body.len = body.len;
+            CHECK(rex_envelope_encode(&input, REX_MSG_ERROR, peer_body, NULL) == REX_OK);
+        }
+        encodes = error_encodes;
+        fail_error_encoding = mode == 1U ? 1 : mode == 0U ? 2 : 0;
+        fail_complete_encoding = mode == 2U;
+        if (mode == 2U) {
+            CHECK(rt_import_finish(transfer) == REX_OK);
+        } else if (mode == 1U) {
+            /* Two failed terminal encodes must cross the public boundary
+               immediately so the owner can reset this stream. */
+            CHECK(rex_transfer_process(transfer, &input, 4U, 1U, &cause) == REX_ERR_NOMEM);
+        } else {
+            CHECK(rt_destination_failure(transfer, "invalid_input", "bad_request",
+                "terminal failure") != REX_OK);
+        }
+        fail_error_encoding = fail_complete_encoding = 0;
+        CHECK(rex_transfer_failed(transfer));
+        CHECK(io.completions == 0U && close_calls == 1U);
+        if (mode == 1U) {
+            CHECK(error_encodes == encodes + 2U);
+            CHECK(rex_transfer_flush(transfer, 65536U, 1U, &cause) == REX_ERR_NOMEM);
+            CHECK(cause.code == REX_ERR_NOMEM && !rex_transfer_finished(transfer));
+            CHECK(rex_transfer_flush(transfer, 65536U, 2U, &cause) == REX_ERR_NOMEM);
+            CHECK(io.sent == 1U); /* Only the earlier Accept was sent. */
+        } else {
+            rex_arena_init(&arena);
+            decode_error(transfer, &error, &arena, mode == 2U ? "internal_error" : "bad_request");
+            CHECK(error.has_transfer);
+            CHECK(error.transfer.outcome.kind == (mode == 0U
+                ? REX_WIRE_TRANSFER_OUTCOME_KIND_UNCONFIRMED : REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT));
+            io.blocked = 1;
+            CHECK(rex_transfer_flush(transfer, 65536U, 1U, NULL) == REX_OK);
+            CHECK(!rex_transfer_finished(transfer));
+            io.blocked = 0;
+            CHECK(rex_transfer_flush(transfer, 65536U, 2U, NULL) == REX_OK);
+            CHECK(rex_transfer_finished(transfer) && io.kind == REX_MSG_ERROR);
+            rex_arena_reset(&arena);
+        }
+        rex_buf_free(&input);
+        rex_buf_free(&body);
+        rex_transfer_free(transfer);
+        CHECK(close_calls == 1U);
+        CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+    }
+}
+
+
+static void test_root_and_terminal_input_order(void)
+{
+    unsigned after_complete;
+    for (after_complete = 0U; after_complete < 2U; ++after_complete) {
+        char directory[] = "/tmp/c89-input-order-XXXXXX";
+        char first[256], second[256], late[256];
+        test_io io;
+        rex_transfer *transfer;
+        rex_wire_EntryStart entry;
+        rex_wire_Error error;
+        rex_arena arena;
+        rex_buf body;
+        CHECK(mkdtemp(directory) != NULL);
+        snprintf(first, sizeof(first), "%s/first", directory);
+        snprintf(second, sizeof(second), "%s/second", directory);
+        snprintf(late, sizeof(late), "%s/late", directory);
+        memset(&io, 0, sizeof(io));
+        transfer = open_import(&io, directory, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+            after_complete ? 1U : 2U, REX_WIRE_ROOT_KIND_DIRECTORY);
+        start_root(transfer, 0U);
+        memset(&entry, 0, sizeof(entry));
+        entry.rel_path = rt_str("");
+        entry.kind = REX_WIRE_ENTRY_KIND_DIRECTORY;
+        rex_buf_init(&body);
+        CHECK(rex_wire_EntryStart_write(&body, &entry, 0U, NULL) == REX_OK);
+        process_body(transfer, REX_MSG_ENTRY_START, &body);
+        CHECK(!rex_transfer_failed(transfer));
+        if (!after_complete) {
+            /* A directory has no open file handle, but still requires its
+               EntryEnd before the next root may commit it. */
+            start_root(transfer, 1U);
+            CHECK(!transfer->roots[0].side.import.committed);
+            CHECK(!transfer->roots[1].side.import.started);
+            CHECK(access(second, F_OK) != 0);
+        } else {
+            end_file(transfer);
+            CHECK(rt_import_finish(transfer) == REX_OK);
+            CHECK(transfer->pending_kind == REX_MSG_TRANSFER_COMPLETE);
+            io.blocked = 1;
+            CHECK(rex_transfer_flush(transfer, 65536U, 1U, NULL) == REX_OK);
+            rex_buf_clear(&body);
+            memset(&entry, 0, sizeof(entry));
+            entry.rel_path = rt_str("late");
+            entry.kind = REX_WIRE_ENTRY_KIND_FILE;
+            CHECK(rex_wire_EntryStart_write(&body, &entry, 0U, NULL) == REX_OK);
+            process_body(transfer, REX_MSG_ENTRY_START, &body);
+            CHECK(access(late, F_OK) != 0);
+            CHECK(io.completions == 0U);
+        }
+        rex_arena_init(&arena);
+        decode_error(transfer, &error, &arena, "bad_request");
+        CHECK(rex_transfer_failed(transfer));
+        CHECK(error.has_transfer);
+        CHECK(error.transfer.outcome.kind == REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT);
+        CHECK(error.transfer.outcome.value.as_snapshot.committed_roots.count == after_complete);
+        rex_arena_reset(&arena);
+        rex_buf_free(&body);
+        rex_transfer_free(transfer);
+        if (!after_complete) CHECK(rmdir(first) == 0);
+        CHECK(rmdir(directory) == 0);
+    }
+}
+
+
+static void test_short_write_and_cleanup_error(void)
+{
+    char directory[] = "/tmp/c89-write-XXXXXX";
+    char path[256], actual[8];
+    test_io io;
+    rex_transfer *transfer;
+    rex_wire_Error error;
+    rex_arena arena;
+    FILE *file;
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(path, sizeof(path), "%s/file", directory);
+    memset(&io, 0, sizeof(io));
+    transfer = open_import(&io, path, REX_WIRE_TRANSFER_OVERWRITE_FAIL, 1U, REX_WIRE_ROOT_KIND_FILE);
+    start_root(transfer, 0U);
+    start_file(transfer, 0U, 7U);
+    injected_write_calls = close_calls = 0U;
+    fail_after_write_prefix = fail_close = 1;
+    file_data(transfer, "payload");
+    fail_after_write_prefix = fail_close = 0;
+    CHECK(injected_write_calls == 2U && close_calls == 1U);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "internal_error");
+    CHECK(error.has_system && error.system.has_os_code && error.system.os_code == ENOSPC);
+    CHECK(text_is(error.system.kind, "storage_full"));
+    CHECK(bytes_contain(error.details, "errno"));
+    CHECK(error.transfer.has_cleanup_error);
+    CHECK(error.transfer.cleanup_error.has_system && error.transfer.cleanup_error.system.os_code == EIO);
+    check_partial(&error, REX_WIRE_DESTINATION_STATE_PARTIAL, 0U);
+    /* Partial byte counters may lag a short-write prefix; the destination
+       state and primary ENOSPC must still describe the real modification. */
+    file = fopen(path, "rb");
+    CHECK(file != NULL && fread(actual, 1U, sizeof(actual), file) == 1U);
+    CHECK(actual[0] == 'p' && fclose(file) == 0);
+    CHECK(rex_transfer_flush(transfer, 65536U, 2U, NULL) == REX_OK);
+    CHECK(io.kind == REX_MSG_ERROR && io.completions == 0U);
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(close_calls == 1U);
+    CHECK(unlink(path) == 0 && rmdir(directory) == 0);
+}
+
 int main(void)
 {
     test_error_delivery();
+    test_conversion_error_classification();
+    test_decode_error_classification();
+    test_source_read_failures();
+    test_close_failure_backpressure();
+    test_short_write_and_cleanup_error();
+    test_parent_creation_failure();
+    test_replace_partial_removal();
+    test_committed_and_warnings_without_allocations();
+    test_completion_snapshot_without_allocations();
+    test_peer_error_preserved_during_cleanup();
+    test_import_terminal_encoding_fallback();
+    test_root_and_terminal_input_order();
     test_unsendable_error();
     test_import_peer_error_encoding_failure();
     test_completion_delivery();

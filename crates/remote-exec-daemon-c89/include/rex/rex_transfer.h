@@ -56,6 +56,10 @@ rex_result rex_transfer_import_open(
     const rex_transfer_limits *limits,
     rex_error *err
 );
+/* Operation failures are queued as typed terminal replies (including the
+   destination's partial outcome). OK may mean such a reply is pending.
+   Non-OK means protocol progress cannot continue: the stream owner must abort.
+   Send AGAIN retains the exact pending frame and never repeats filesystem work. */
 rex_result rex_transfer_process(
     rex_transfer *transfer,
     rex_buf *input,

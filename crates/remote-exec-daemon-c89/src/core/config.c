@@ -30,7 +30,6 @@ static rex_result validate_workdir(const rex_config *config, rex_error *err)
 {
     rex_fs_meta metadata;
     rex_fs_error fs_error;
-    char message[sizeof(err->message)];
     int path_bytes;
     const char *path_suffix;
     rex_result result;
@@ -40,24 +39,26 @@ static rex_result validate_workdir(const rex_config *config, rex_error *err)
     result = rex_fs_stat(config->workdir, &metadata, &fs_error);
     if (result == REX_OK && metadata.kind == REX_FS_KIND_DIRECTORY)
         return REX_OK;
+    if (err == NULL)
+        return REX_ERR_INVALID;
+    err->code = REX_ERR_INVALID;
     /* Leave room for the reason, native error code, ellipsis and terminator.
        Only the diagnostic path is shortened; filesystem checks use it whole. */
-    path_bytes = (int)sizeof(message) - 64;
+    path_bytes = (int)sizeof(err->message) - 64;
     path_suffix = strlen(config->workdir) > (rex_size)path_bytes ? "..." : "";
     if (result != REX_OK) {
         if (fs_error.reason == REX_FS_REASON_NOT_FOUND) {
-            snprintf(message, sizeof(message), "workdir '%.*s%s' does not exist",
+            snprintf(err->message, sizeof(err->message), "workdir '%.*s%s' does not exist",
                 path_bytes, config->workdir, path_suffix);
         } else {
-            snprintf(message, sizeof(message),
+            snprintf(err->message, sizeof(err->message),
                 "cannot access workdir '%.*s%s' (filesystem error %d)",
                 path_bytes, config->workdir, path_suffix, fs_error.native);
         }
     } else {
-        snprintf(message, sizeof(message), "workdir '%.*s%s' is not a directory",
+        snprintf(err->message, sizeof(err->message), "workdir '%.*s%s' is not a directory",
             path_bytes, config->workdir, path_suffix);
     }
-    rex_error_set(err, REX_ERR_INVALID, message);
     return REX_ERR_INVALID;
 }
 

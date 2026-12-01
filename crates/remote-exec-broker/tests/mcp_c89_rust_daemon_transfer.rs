@@ -403,8 +403,8 @@ async fn c89_destination_symlink_policies() {
     symlink(&missing_target, &dangling).unwrap();
     for (overwrite, code) in [
         ("fail", "transfer_destination_exists"),
-        ("merge", "transfer_destination_unsupported"),
-        ("replace", "transfer_destination_unsupported"),
+        ("merge", "internal_error"),
+        ("replace", "internal_error"),
     ] {
         let result = deployment
             .broker
@@ -423,6 +423,17 @@ async fn c89_destination_symlink_policies() {
         assert!(result.is_error, "{}", result.text_output());
         let error = &result.structured_content["error"];
         assert_eq!(error["code"], code, "{error}");
+        if overwrite != "fail" {
+            assert_eq!(error["kind"], "internal", "{error}");
+            assert_eq!(error["details"]["system_error"], "not_found", "{error}");
+            assert_eq!(error["details"]["native_error_domain"], "errno", "{error}");
+            let native = error["details"]["os_code"].as_i64().unwrap() as i32;
+            assert_eq!(
+                std::io::Error::from_raw_os_error(native).kind(),
+                std::io::ErrorKind::NotFound,
+                "{error}"
+            );
+        }
         assert_eq!(
             error["details"]["partial"]["destination_state"],
             "unchanged"
