@@ -5,6 +5,7 @@
 #include "rex/rex_build_version.h"
 #include "rex/rex_config.h"
 #include "rex/rex_core.h"
+#include "rex/rex_fs.h"
 #include "rex/rex_port.h"
 #include "rex/rex_wire.h"
 
@@ -316,6 +317,68 @@ static void test_config(void)
     CHECK(!config_load_fails("unknown_key = value\n"));
 }
 
+static void test_workdir_error_bounds(void)
+{
+    static const char *path = "c89-test-config-bounds.ini";
+    static const char prefix[] = "c89-test-missing-workdir/";
+    static const unsigned lengths[] = {32U, 180U, 240U, 511U, 511U};
+    struct {
+        unsigned char before[16];
+        rex_error error;
+        unsigned char after[16];
+    } guarded;
+    rex_config config;
+    rex_fs_meta metadata;
+    rex_fs_error fs_error;
+    unsigned char canary[16];
+    char native_error[64];
+    FILE *file;
+    unsigned index;
+    rex_size i;
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file == NULL)
+        return;
+    CHECK(fclose(file) == 0);
+    memset(canary, 0xA5, sizeof(canary));
+    for (index = 0U; index < REX_ARRAY_SIZE(lengths); ++index) {
+        rex_config_defaults(&config);
+        memset(config.workdir, 'x', lengths[index]);
+        /* The last case uses one overlong component for a native path error. */
+        if (index + 1U < REX_ARRAY_SIZE(lengths)) {
+            memcpy(config.workdir, prefix, sizeof(prefix) - 1U);
+            for (i = sizeof(prefix); i + 1U < lengths[index]; i += 2U)
+                config.workdir[i] = '/';
+        }
+        config.workdir[lengths[index]] = '\0';
+        CHECK(rex_fs_stat(config.workdir, &metadata, &fs_error) != REX_OK);
+        memset(&guarded, 0xA5, sizeof(guarded));
+        CHECK(rex_config_load(&config, path, &guarded.error) == REX_ERR_INVALID);
+        CHECK(guarded.error.code == REX_ERR_INVALID);
+        CHECK(memcmp(guarded.before, canary, sizeof(canary)) == 0);
+        CHECK(memcmp(guarded.after, canary, sizeof(canary)) == 0);
+        CHECK(memchr(guarded.error.message, '\0', sizeof(guarded.error.message)) != NULL);
+        CHECK(strlen(config.workdir) == lengths[index]);
+        if (memchr(guarded.error.message, '\0', sizeof(guarded.error.message)) == NULL)
+            continue;
+        if (fs_error.reason == REX_FS_REASON_NOT_FOUND) {
+            CHECK(strstr(guarded.error.message, "' does not exist") != NULL);
+        } else {
+            snprintf(native_error, sizeof(native_error), "(filesystem error %d)",
+                fs_error.native);
+            CHECK(strstr(guarded.error.message, native_error) != NULL);
+        }
+        if (lengths[index] < 128U) {
+            CHECK(strstr(guarded.error.message, config.workdir) != NULL);
+            CHECK(strstr(guarded.error.message, "...") == NULL);
+        } else if (lengths[index] >= sizeof(guarded.error.message)) {
+            CHECK(strstr(guarded.error.message, "...'") != NULL);
+        }
+    }
+    remove(path);
+}
+
 int main(void)
 {
     test_block_pool();
@@ -326,6 +389,7 @@ int main(void)
     test_stop_reason_names();
     test_sources();
     test_config();
+    test_workdir_error_bounds();
     if (failures != 0) {
         fprintf(stderr, "%d core test failure(s)\n", failures);
         return 1;

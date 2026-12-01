@@ -30,31 +30,35 @@ static rex_result validate_workdir(const rex_config *config, rex_error *err)
 {
     rex_fs_meta metadata;
     rex_fs_error fs_error;
-    char message[256];
+    char message[sizeof(err->message)];
+    int path_bytes;
+    const char *path_suffix;
     rex_result result;
 
     if (config->workdir[0] == '\0')
         return REX_OK;
     result = rex_fs_stat(config->workdir, &metadata, &fs_error);
+    if (result == REX_OK && metadata.kind == REX_FS_KIND_DIRECTORY)
+        return REX_OK;
+    /* Leave room for the reason, native error code, ellipsis and terminator.
+       Only the diagnostic path is shortened; filesystem checks use it whole. */
+    path_bytes = (int)sizeof(message) - 64;
+    path_suffix = strlen(config->workdir) > (rex_size)path_bytes ? "..." : "";
     if (result != REX_OK) {
         if (fs_error.reason == REX_FS_REASON_NOT_FOUND) {
-            snprintf(message, sizeof(message), "workdir '%s' does not exist",
-                config->workdir);
+            snprintf(message, sizeof(message), "workdir '%.*s%s' does not exist",
+                path_bytes, config->workdir, path_suffix);
         } else {
             snprintf(message, sizeof(message),
-                "cannot access workdir '%s' (filesystem error %d)",
-                config->workdir, fs_error.native);
+                "cannot access workdir '%.*s%s' (filesystem error %d)",
+                path_bytes, config->workdir, path_suffix, fs_error.native);
         }
-        rex_error_set(err, REX_ERR_INVALID, message);
-        return REX_ERR_INVALID;
+    } else {
+        snprintf(message, sizeof(message), "workdir '%.*s%s' is not a directory",
+            path_bytes, config->workdir, path_suffix);
     }
-    if (metadata.kind != REX_FS_KIND_DIRECTORY) {
-        snprintf(message, sizeof(message), "workdir '%s' is not a directory",
-            config->workdir);
-        rex_error_set(err, REX_ERR_INVALID, message);
-        return REX_ERR_INVALID;
-    }
-    return REX_OK;
+    rex_error_set(err, REX_ERR_INVALID, message);
+    return REX_ERR_INVALID;
 }
 
 static void rex_strip_quotes(char *text)
