@@ -2183,6 +2183,161 @@ static void test_resume_eviction_while_blocked(void)
     }
 }
 
+static void test_output_utf8_boundaries(void)
+{
+    static const char text[] = "abcdefghijklmn\xe2\x82\xac\0\xf0\x9f\x98\x80!";
+    unsigned overflow;
+
+    for (overflow = 0U; overflow < 2U; ++overflow) {
+        runtime_fixture fixture;
+        exec_session *session;
+        rex_buf response;
+        rex_arena arena;
+        rex_size offset = 0U;
+        rex_u64 next = overflow ? 4U : 0U;
+        rex_bool progress;
+        rex_u32 id;
+        unsigned gaps = 0U;
+        const char *expected = overflow ? "abcdefghijkl!" : text;
+        rex_size expected_len = overflow ? 13U : sizeof(text) - 1U;
+        rex_size received = 0U;
+
+        fixture_open(&fixture);
+        fixture.link.state = REVERSE_DONE;
+        fixture.core.config.replay_window_bytes = 16U;
+        fixture.daemon.send_capacity = 5U;
+        fixture.daemon.send_buffer = (char *)malloc(5U);
+        CHECK(fixture.daemon.send_buffer != NULL);
+        CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+        rex_yamux_discard_output(fixture.link.mux);
+        session = fixture_session(&fixture);
+        session->attachment.stream_id = id;
+        session->attachment.opened = 1;
+        session->attachment.takeover = 1;
+        session->attachment.replay_sent = 1;
+        if (overflow) {
+            append_output(
+                session,
+                "\xf0\x9f\x98\x80"
+                "abcdefghijkl",
+                16U
+            );
+            CHECK(rex_source_submit(session->source, 16U) == REX_OK);
+            append_output(session, "!", 1U);
+            CHECK(session_source(session).earliest_offset == 1U);
+        } else {
+            /* Filling the ring can publish only the first two bytes of a
+               character. Send the complete prefix to unblock its final byte. */
+            append_output(session, text, 16U);
+            CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
+            CHECK(progress && session->attachment.sent_offset == 14U);
+            append_output(session, text + 16U, sizeof(text) - 1U - 16U);
+        }
+        post_event(&fixture, session->token, TEST_CAPTURE_EOF, 0);
+        post_event(&fixture, session->token, TEST_PROCESS_EXIT, 0);
+        CHECK(flush_sessions(&fixture.daemon, &progress, NULL) == REX_OK);
+        CHECK(progress && session->attachment.terminal_sent);
+        CHECK(pump_transport(&fixture.daemon, &fixture.link, &progress, NULL) == REX_OK);
+        rex_buf_init(&response);
+        rex_arena_init(&arena);
+        captured_stream(id, &response);
+        while (offset < response.len) {
+            rex_message_kind kind;
+            rex_view payload;
+            rex_size consumed;
+
+            CHECK(
+                rex_envelope_decode(
+                    view_of(response.data + offset, response.len - offset),
+                    &kind,
+                    &payload,
+                    &consumed,
+                    NULL
+                )
+                == REX_ENVELOPE_OK
+            );
+            if (kind == REX_MSG_EXEC_GAP) {
+                rex_wire_GapInfo gap;
+
+                CHECK(rex_wire_GapInfo_decode(payload, &gap, &arena, 0U, NULL) == REX_OK);
+                CHECK(overflow && gaps == 0U && received == 0U);
+                CHECK(gap.from_offset == 0U && gap.to_offset == 4U);
+                CHECK(gap.reason == REX_WIRE_GAP_REASON_REPLAY_OVERFLOW);
+                ++gaps;
+            } else if (kind == REX_MSG_EXEC_OUTPUT_CHUNK) {
+                rex_wire_ExecOutputChunk output;
+
+                CHECK(
+                    rex_wire_ExecOutputChunk_decode(payload, &output, &arena, 0U, NULL) == REX_OK
+                );
+                CHECK(output.from_offset == next && output.text.len != 0U);
+                CHECK(output.text.len <= expected_len - received);
+                CHECK(memcmp(output.text.data, expected + received, output.text.len) == 0);
+                received += output.text.len;
+                next += output.text.len;
+            } else {
+                rex_wire_SourceTerminal terminal;
+
+                CHECK(kind == REX_MSG_EXEC_TERMINAL);
+                CHECK(
+                    rex_wire_SourceTerminal_decode(payload, &terminal, &arena, 0U, NULL) == REX_OK
+                );
+                CHECK(terminal.final_offset == next && received == expected_len);
+                CHECK(offset + consumed == response.len);
+            }
+            offset += consumed;
+            rex_arena_reset(&arena);
+        }
+        CHECK(gaps == overflow && received == expected_len);
+        rex_buf_free(&response);
+        rex_arena_reset(&arena);
+        fixture_close(&fixture);
+    }
+}
+
+static void test_resume_rejects_split_character(void)
+{
+    runtime_fixture fixture;
+    exec_session *session;
+    exec_stream *stream;
+    rex_wire_ExecOpen open;
+    rex_buf body;
+    rex_u32 previous;
+    rex_u32 id;
+
+    fixture_open(&fixture);
+    fixture.link.state = REVERSE_DONE;
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &previous, NULL) == REX_OK);
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    session = fixture_session(&fixture);
+    session->attachment.stream_id = previous;
+    session->attachment.sent_offset = 1U;
+    stream = open_stream(&fixture.link, previous);
+    CHECK(stream != NULL);
+    stream->role = REVERSE_STREAM_EXEC;
+    stream->session = session;
+    append_output(session, "a\xe2\x82\xacz", 5U);
+    stream = open_stream(&fixture.link, id);
+    CHECK(stream != NULL);
+    memset(&open, 0, sizeof(open));
+    open.kind = REX_WIRE_EXEC_OPEN_KIND_RESUME;
+    open.value.as_resume.daemon_session_id = str_of(session->id);
+    open.value.as_resume.from_offset = 2U;
+    rex_buf_init(&body);
+    CHECK(rex_wire_ExecOpen_write(&body, &open, 0U, NULL) == REX_OK);
+    CHECK(
+        handle_exec_open(&fixture.daemon, &fixture.link, stream, view_of(body.data, body.len), NULL)
+        == REX_OK
+    );
+    check_response(&fixture, id, REX_MSG_ERROR);
+    CHECK(rex_yamux_has_stream(fixture.link.mux, previous));
+    CHECK(find_stream(&fixture.link, previous)->session == session);
+    CHECK(session->attachment.stream_id == previous && session->attachment.sent_offset == 1U);
+    rex_buf_free(&body);
+    fixture_close(&fixture);
+}
+
 static void test_transfer_data_credit_once(void)
 {
     runtime_fixture fixture;
@@ -2476,6 +2631,8 @@ int main(void)
     test_protocol_minor_negotiation();
     test_coalesced_source_failure();
     test_resume_eviction_while_blocked();
+    test_output_utf8_boundaries();
+    test_resume_rejects_split_character();
     test_transfer_data_credit_once();
     test_shutdown_releases_source_ownership();
     puts("runtime tests passed");

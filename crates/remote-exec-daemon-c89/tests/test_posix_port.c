@@ -104,6 +104,85 @@ static void sleep_ms(long ms)
     poll(NULL, 0, (int)ms);
 }
 
+static void test_capture_utf8_stream(void)
+{
+    static const unsigned char input[] = "plain\0\xc2\xa2\xe2\x82\xac\xf0\x9f\x98\x80"
+                                         "\xff\xfe\xc0\xaf\xed\xa0\x80\xf4\x90\x80\x80"
+                                         "\xe2\x82";
+    static const unsigned char expected[] = "plain\0\xc2\xa2\xe2\x82\xac\xf0\x9f\x98\x80"
+                                            "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"
+                                            "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"
+                                            "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"
+                                            "\xef\xbf\xbd";
+    static const rex_size block_sizes[] = {1U, 2U, 3U, 4U, 4096U};
+    unsigned index;
+
+    for (index = 0U; index < sizeof(block_sizes) / sizeof(block_sizes[0]); ++index) {
+        rex_port *port = NULL;
+        rex_block_pool pool;
+        rex_source *source = NULL;
+        rex_proc *proc = NULL;
+        rex_spawn_req request;
+        rex_source_view view;
+        rex_error error;
+        rex_event event;
+        unsigned char output[sizeof(expected)];
+        rex_size captured = 0U;
+        rex_u64 deadline;
+
+        CHECK(rex_block_pool_init(&pool, block_sizes[index], 2U, &error) == REX_OK);
+        CHECK(rex_port_open(&port, &error) == REX_OK);
+        if (port == NULL) {
+            rex_block_pool_free(&pool);
+            continue;
+        }
+        rex_port_set_block_pool(port, &pool);
+        CHECK(rex_source_open(&source, port, 1U, 4U, &error) == REX_OK);
+        if (source == NULL)
+            goto done;
+        memset(&request, 0, sizeof(request));
+        request.shell = "/bin/sh";
+        request.command = "cat";
+        request.workdir = "/tmp";
+        request.source = source;
+        CHECK(rex_spawn(port, &request, 1U, &proc, &error) == REX_OK);
+        if (proc == NULL)
+            goto done;
+        CHECK(rex_stdin_submit(proc, input, sizeof(input) - 1U, &error) == REX_OK);
+        rex_stdin_close(proc);
+        deadline = rex_port_now_ms(port) + 5000U;
+        for (;;) {
+            rex_size count = rex_source_read(
+                source,
+                captured,
+                output + captured,
+                sizeof(output) - captured,
+                &view
+            );
+
+            captured += count;
+            CHECK(rex_source_submit(source, captured) == REX_OK);
+            if (view.capture != REX_CAPTURE_OPEN && view.process != REX_PROCESS_RUNNING
+                && captured == view.next_offset)
+                break;
+            if (captured == sizeof(output) || rex_port_now_ms(port) >= deadline)
+                break;
+            (void)rex_port_wait_event(port, &event, 10U);
+        }
+        CHECK(view.capture == REX_CAPTURE_EOF && view.process == REX_PROCESS_EXITED);
+        CHECK(view.result == REX_OK && view.exit_code == 0);
+        CHECK(captured == sizeof(expected) - 1U && view.next_offset == captured);
+        if (captured == sizeof(expected) - 1U)
+            CHECK(memcmp(output, expected, captured) == 0);
+    done:
+        if (proc != NULL)
+            rex_proc_release(proc);
+        rex_source_release(source);
+        rex_port_close(port);
+        rex_block_pool_free(&pool);
+    }
+}
+
 static void test_source_failure_notice(void)
 {
     rex_port *port = NULL;
@@ -164,12 +243,65 @@ typedef struct {
     rex_size available;
 } space_wait;
 
+typedef struct {
+    rex_source *source;
+    rex_result result;
+    rex_size written;
+} text_wait;
+
 static void *wait_for_space(void *argument)
 {
     space_wait *wait = (space_wait *)argument;
 
     wait->result = rex_source_writable(wait->source, 16U, &wait->available, 5000U);
     return NULL;
+}
+
+static void *wait_for_text_space(void *argument)
+{
+    static const unsigned char euro[] = {0xE2U, 0x82U, 0xACU};
+    text_wait *wait = (text_wait *)argument;
+
+    wait->result = rex_source_write_text(wait->source, euro, sizeof(euro), &wait->written, 5000U);
+    return NULL;
+}
+
+static void test_text_write_waits_for_character_space(void)
+{
+    rex_port *port = NULL;
+    rex_source *source = NULL;
+    rex_source_view view;
+    rex_error error;
+    rex_size written;
+    unsigned char output[8];
+    text_wait wait;
+    pthread_t thread;
+    int started;
+
+    CHECK(rex_port_open(&port, &error) == REX_OK);
+    CHECK(rex_source_open(&source, port, 1U, sizeof(output), &error) == REX_OK);
+    if (source == NULL) {
+        rex_port_close(port);
+        return;
+    }
+    CHECK(rex_source_write(source, "1234567", 7U, &written) == REX_OK && written == 7U);
+    memset(&wait, 0, sizeof(wait));
+    wait.source = source;
+    started = pthread_create(&thread, NULL, wait_for_text_space, &wait) == 0;
+    CHECK(started);
+    if (started) {
+        sleep_ms(10);
+        CHECK(rex_source_submit(source, 1U) == REX_OK);
+        sleep_ms(10);
+        CHECK(rex_source_submit(source, 2U) == REX_OK);
+        pthread_join(thread, NULL);
+        CHECK(wait.result == REX_OK && wait.written == 3U);
+        CHECK(rex_source_read(source, 2U, output, sizeof(output), &view) == sizeof(output));
+        CHECK(memcmp(output, "34567\xe2\x82\xac", sizeof(output)) == 0);
+        CHECK(view.earliest_offset == 2U && view.next_offset == 10U);
+    }
+    rex_source_release(source);
+    rex_port_close(port);
 }
 
 static void test_capture_space_wakeup(void)
@@ -289,7 +421,9 @@ int main(void)
     CHECK(action.sa_handler == SIG_IGN);
     rex_port_close(port);
     test_capture_close_and_exit();
+    test_capture_utf8_stream();
     test_source_failure_notice();
+    test_text_write_waits_for_character_space();
     test_capture_space_wakeup();
     test_detached_stdin_release();
     if (failures != 0) {

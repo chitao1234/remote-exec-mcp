@@ -49,6 +49,8 @@ typedef enum {
 #define REVERSE_WAIT_IDLE 10U
 #define REVERSE_PORT_BUDGET 64U
 #define REVERSE_OUTPUT_QUANTUM (64U * 1024U)
+/* Retained text must fit its largest UTF-8 code point atomically. */
+#define REVERSE_MIN_REPLAY_BYTES 4U
 #define REVERSE_HANDSHAKE_TIMEOUT_MS 10000U
 #define REVERSE_CONNECT_TIMEOUT_MS 5000U
 #define REVERSE_REGISTRATION_TIMEOUT_MS 5000U
@@ -539,7 +541,9 @@ static exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex
             &session->source,
             core->port,
             session->token,
-            core->config.replay_window_bytes,
+            core->config.replay_window_bytes < REVERSE_MIN_REPLAY_BYTES
+                ? REVERSE_MIN_REPLAY_BYTES
+                : core->config.replay_window_bytes,
             err
         )
         != REX_OK) {
@@ -1557,6 +1561,7 @@ static rex_result handle_exec_open(
         rex_u64 from_offset;
         rex_source_view view;
         exec_stream *previous;
+        rex_u8 first;
 
         session = find_owned_session(&daemon->broker, link, attach->daemon_session_id);
         if (session == NULL || session_orphaned(session)) {
@@ -1583,6 +1588,20 @@ static rex_result handle_exec_open(
                 err
             );
         }
+        from_offset = attach->from_offset;
+        if (rex_source_read(session->source, from_offset, &first, 1U, &view) != 0U
+            && (first & 0xC0U) == 0x80U) {
+            rex_arena_reset(&link->arena);
+            return finish_stream_error(
+                daemon,
+                link,
+                stream,
+                "invalid_input",
+                "bad_request",
+                "exec resume offset is inside a UTF-8 character",
+                err
+            );
+        }
         previous =
             (session->attachment.stream_id != 0U && session->attachment.stream_id != stream->id)
                 ? find_stream(link, session->attachment.stream_id)
@@ -1591,8 +1610,6 @@ static rex_result handle_exec_open(
             rex_yamux_reset_stream(link->mux, previous->id, NULL);
             clear_stream(previous);
         }
-        from_offset = attach->from_offset;
-        view = session_source(session);
         if (from_offset > view.next_offset)
             from_offset = view.next_offset;
         rex_arena_reset(&link->arena);
@@ -2352,6 +2369,25 @@ static rex_result send_terminal(link_state *link, exec_session *session, rex_err
     return result;
 }
 
+/* Source storage and transport capacity are byte counts. Only complete
+   UTF-8 characters may cross the ExecOutputChunk string boundary. A reader
+   may still be publishing the rest of the final character under backpressure. */
+static rex_size output_text_prefix(const rex_u8 *data, rex_size len)
+{
+    rex_size start;
+    rex_size width;
+    rex_u8 lead;
+
+    if (len == 0U || data[len - 1U] < 0x80U)
+        return len;
+    start = len - 1U;
+    while (start != 0U && (data[start] & 0xC0U) == 0x80U)
+        --start;
+    lead = data[start];
+    width = lead < 0xE0U ? 2U : (lead < 0xF0U ? 3U : 4U);
+    return len - start < width ? start : len;
+}
+
 static rex_result send_session_output(
     daemon_state *daemon,
     link_state *link,
@@ -2403,6 +2439,7 @@ static rex_result send_session_output(
     while (budget != 0U) {
         rex_size chunk;
         rex_size copied;
+        rex_u64 from_offset;
         rex_u32 window;
         rex_wire_ExecOutputChunk text;
         rex_buf body;
@@ -2417,19 +2454,33 @@ static rex_result send_session_output(
             chunk = budget;
         if (chunk > daemon->send_capacity)
             chunk = daemon->send_capacity;
-        copied = rex_source_read(
-            session->source,
-            session->attachment.sent_offset,
-            daemon->send_buffer,
-            chunk,
-            &view
-        );
-        if (session->attachment.sent_offset < view.earliest_offset) {
+        from_offset = session->attachment.sent_offset;
+        for (;;) {
+            copied =
+                rex_source_read(session->source, from_offset, daemon->send_buffer, chunk, &view);
+            if (from_offset < view.earliest_offset) {
+                from_offset = view.earliest_offset;
+                continue;
+            }
+            /* Ring eviction can leave continuation bytes at its oldest
+               offset. Include them in the explicit replay gap. */
+            if (from_offset == view.earliest_offset && copied != 0U
+                && (((rex_u8)daemon->send_buffer[0] & 0xC0U) == 0x80U)) {
+                rex_size skip = 0U;
+
+                while (skip < copied && ((rex_u8)daemon->send_buffer[skip] & 0xC0U) == 0x80U)
+                    ++skip;
+                from_offset += skip;
+                continue;
+            }
+            break;
+        }
+        if (session->attachment.sent_offset < from_offset) {
             rex_wire_GapInfo gap;
 
             memset(&gap, 0, sizeof(gap));
             gap.from_offset = session->attachment.sent_offset;
-            gap.to_offset = view.earliest_offset;
+            gap.to_offset = from_offset;
             gap.reason = REX_WIRE_GAP_REASON_REPLAY_OVERFLOW;
             rex_buf_init(&body);
             result = rex_wire_GapInfo_write(&body, &gap, link->protocol_minor, err);
@@ -2445,6 +2496,7 @@ static rex_result send_session_output(
             *made_progress = REX_TRUE;
             continue;
         }
+        copied = output_text_prefix((const rex_u8 *)daemon->send_buffer, copied);
         if (copied == 0U)
             break;
         memset(&text, 0, sizeof(text));

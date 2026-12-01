@@ -12,6 +12,7 @@ struct rex_source {
     rex_source_queue *queue;
     rex_source *ready_next;
     rex_bool queued;
+    rex_bool waiting_for_text_space;
     unsigned refs;
     rex_u64 token;
     rex_u8 *data;
@@ -277,6 +278,88 @@ rex_result rex_source_write(rex_source *source, const void *data, rex_size len, 
     return REX_OK;
 }
 
+static rex_size source_utf8_sequence_length(rex_u8 lead)
+{
+    if (lead < 0x80U)
+        return 1U;
+    if (lead >= 0xC2U && lead <= 0xDFU)
+        return 2U;
+    if (lead >= 0xE0U && lead <= 0xEFU)
+        return 3U;
+    if (lead >= 0xF0U && lead <= 0xF4U)
+        return 4U;
+    return 1U;
+}
+
+static rex_size source_utf8_prefix(const rex_u8 *data, rex_size len, rex_size total)
+{
+    rex_size end = len;
+
+    if (end == 0U)
+        return 0U;
+    while (end > 0U && end < total && (data[end] & 0xC0U) == 0x80U)
+        --end;
+    return end;
+}
+
+rex_result rex_source_write_text(
+    rex_source *source,
+    const void *data,
+    rex_size len,
+    rex_size *written,
+    rex_u32 timeout_ms
+)
+{
+    const rex_u8 *text = (const rex_u8 *)data;
+    rex_result result = REX_OK;
+
+    if (written == NULL || source == NULL || (len != 0U && data == NULL))
+        return REX_ERR_INVALID;
+    *written = 0U;
+    if (len == 0U)
+        return REX_OK;
+    lock_source(source->mutex);
+    for (;;) {
+        rex_size available;
+        rex_size accepted;
+
+        if (source->view.capture != REX_CAPTURE_OPEN) {
+            result = REX_ERR_CLOSED;
+            break;
+        }
+        available = write_capacity(source);
+        accepted = available < len ? available : len;
+        accepted = source_utf8_prefix(text, accepted, len);
+        if (accepted != 0U) {
+            unlock_source(source->mutex);
+            return rex_source_write(source, text, accepted, written);
+        }
+        {
+            rex_size sequence = source_utf8_sequence_length(text[0]);
+
+            if (sequence > source->capacity) {
+                result = REX_ERR_INVALID;
+                break;
+            }
+            if (timeout_ms == 0U) {
+                result = REX_ERR_AGAIN;
+                break;
+            }
+            source->waiting_for_text_space = REX_TRUE;
+            result = rex_condition_wait(source->space_changed, source->mutex, timeout_ms);
+            source->waiting_for_text_space = REX_FALSE;
+            if (result == REX_ERR_TIMEOUT) {
+                result = REX_ERR_AGAIN;
+                break;
+            }
+            if (result != REX_OK)
+                break;
+        }
+    }
+    unlock_source(source->mutex);
+    return result;
+}
+
 rex_result rex_source_submit(rex_source *source, rex_u64 offset)
 {
     rex_result result = REX_OK;
@@ -288,7 +371,7 @@ rex_result rex_source_submit(rex_source *source, rex_u64 offset)
         rex_bool full = write_capacity(source) == 0U;
 
         source->submitted_offset = offset;
-        if (full)
+        if (full || source->waiting_for_text_space)
             rex_condition_signal(source->space_changed);
     }
     unlock_source(source->mutex);

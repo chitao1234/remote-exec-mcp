@@ -247,6 +247,9 @@ struct rex_proc {
     pthread_mutex_t mutex;
     pthread_cond_t cond;
     rex_buf stdin_queue;
+    rex_buf output_utf8;
+    rex_u8 output_carry[4];
+    rex_size output_carry_len;
     rex_bool stdin_closed;
     rex_bool stdin_abort;
     rex_bool stopping;
@@ -321,6 +324,205 @@ static rex_bool proc_is_stopping(rex_proc *proc)
     stopping = proc->stopping;
     pthread_mutex_unlock(&proc->mutex);
     return stopping;
+}
+
+static rex_size output_utf8_sequence_length(rex_u8 lead)
+{
+    if (lead < 0x80U)
+        return 1U;
+    if (lead >= 0xC2U && lead <= 0xDFU)
+        return 2U;
+    if (lead >= 0xE0U && lead <= 0xEFU)
+        return 3U;
+    if (lead >= 0xF0U && lead <= 0xF4U)
+        return 4U;
+    return 0U;
+}
+
+static rex_bool output_utf8_sequence_byte(rex_u8 lead, rex_size offset, rex_u8 byte)
+{
+    if (offset > 1U)
+        return (byte & 0xC0U) == 0x80U;
+    if (lead == 0xE0U)
+        return byte >= 0xA0U && byte <= 0xBFU;
+    if (lead == 0xEDU)
+        return byte >= 0x80U && byte <= 0x9FU;
+    if (lead == 0xF0U)
+        return byte >= 0x90U && byte <= 0xBFU;
+    if (lead == 0xF4U)
+        return byte >= 0x80U && byte <= 0x8FU;
+    return (byte & 0xC0U) == 0x80U;
+}
+
+static rex_bool output_utf8_valid(const rex_u8 *data, rex_size len)
+{
+    rex_size offset = 0U;
+    while (offset < len) {
+        rex_u8 lead = data[offset];
+        rex_size sequence = output_utf8_sequence_length(lead);
+        rex_size index;
+        if (sequence == 0U || sequence > len - offset)
+            return REX_FALSE;
+        for (index = 1U; index < sequence; ++index) {
+            if (!output_utf8_sequence_byte(lead, index, data[offset + index]))
+                return REX_FALSE;
+        }
+        offset += sequence;
+    }
+    return REX_TRUE;
+}
+
+static rex_u8
+output_utf8_raw_byte(const rex_proc *proc, const rex_u8 *data, rex_size carry_len, rex_size offset)
+{
+    return offset < carry_len ? proc->output_carry[offset] : data[offset - carry_len];
+}
+
+/* POSIX children write bytes, while ExecOutputChunk carries UTF-8 text. Keep
+   valid UTF-8 byte-for-byte and replace malformed input like peer daemons.
+   Only incomplete code points at a read boundary are retained. */
+static rex_result sanitize_output_utf8(
+    rex_proc *proc,
+    const rex_u8 *data,
+    rex_size len,
+    rex_bool flush,
+    const rex_u8 **output,
+    rex_size *output_len,
+    rex_error *err
+)
+{
+    static const rex_u8 replacement[] = {0xEFU, 0xBFU, 0xBDU};
+    rex_size raw_len;
+    rex_size capacity;
+    rex_size input = 0U;
+    rex_size written = 0U;
+    rex_size carry_len = proc->output_carry_len;
+    rex_bool pending = REX_FALSE;
+
+    *output = data;
+    *output_len = len;
+    if (carry_len == 0U && output_utf8_valid(data, len))
+        return REX_OK;
+    if (len > REX_SIZE_MAX - carry_len) {
+        rex_error_set(err, REX_ERR_NOMEM, "output decoding size overflow");
+        return REX_ERR_NOMEM;
+    }
+    raw_len = carry_len + len;
+    if (raw_len > REX_SIZE_MAX / sizeof(replacement)) {
+        rex_error_set(err, REX_ERR_NOMEM, "output decoding size overflow");
+        return REX_ERR_NOMEM;
+    }
+    capacity = raw_len * sizeof(replacement);
+    rex_buf_clear(&proc->output_utf8);
+    if (capacity != 0U) {
+        rex_result result = rex_buf_reserve(&proc->output_utf8, capacity, err);
+        if (result != REX_OK)
+            return result;
+    }
+    while (input < raw_len) {
+        rex_u8 lead = output_utf8_raw_byte(proc, data, carry_len, input);
+        rex_size sequence = output_utf8_sequence_length(lead);
+        rex_size offset;
+        rex_bool valid = REX_TRUE;
+        rex_bool incomplete = REX_FALSE;
+
+        if (sequence == 1U) {
+            proc->output_utf8.data[written++] = lead;
+            ++input;
+            continue;
+        }
+        if (sequence == 0U) {
+            memcpy(proc->output_utf8.data + written, replacement, sizeof(replacement));
+            written += sizeof(replacement);
+            ++input;
+            continue;
+        }
+        for (offset = 1U; offset < sequence; ++offset) {
+            rex_u8 byte;
+            if (input + offset >= raw_len) {
+                incomplete = REX_TRUE;
+                break;
+            }
+            byte = output_utf8_raw_byte(proc, data, carry_len, input + offset);
+            if (!output_utf8_sequence_byte(lead, offset, byte)) {
+                valid = REX_FALSE;
+                break;
+            }
+        }
+        if (incomplete && valid) {
+            rex_size remaining = raw_len - input;
+            if (!flush) {
+                rex_u8 tail[4];
+                for (offset = 0U; offset < remaining; ++offset)
+                    tail[offset] = output_utf8_raw_byte(proc, data, carry_len, input + offset);
+                memcpy(proc->output_carry, tail, remaining);
+                proc->output_carry_len = remaining;
+                pending = REX_TRUE;
+                break;
+            }
+            memcpy(proc->output_utf8.data + written, replacement, sizeof(replacement));
+            written += sizeof(replacement);
+            break;
+        }
+        if (!valid) {
+            memcpy(proc->output_utf8.data + written, replacement, sizeof(replacement));
+            written += sizeof(replacement);
+            ++input;
+            continue;
+        }
+        for (offset = 0U; offset < sequence; ++offset)
+            proc->output_utf8.data[written++] =
+                output_utf8_raw_byte(proc, data, carry_len, input + offset);
+        input += sequence;
+    }
+    if (!pending)
+        proc->output_carry_len = 0U;
+    proc->output_utf8.len = written;
+    *output = proc->output_utf8.data;
+    *output_len = written;
+    return REX_OK;
+}
+
+static rex_bool
+write_decoded_output(rex_proc *proc, const rex_u8 *data, rex_size len, rex_bool flush)
+{
+    const rex_u8 *output;
+    rex_size output_len;
+    rex_size offset = 0U;
+    rex_result result = sanitize_output_utf8(proc, data, len, flush, &output, &output_len, NULL);
+
+    if (result != REX_OK) {
+        rex_source_finish(proc->source, result, REX_SOURCE_ERROR_ENCODING, 0UL);
+        return REX_FALSE;
+    }
+    while (offset < output_len) {
+        rex_size written = 0U;
+
+        if (proc_is_stopping(proc))
+            return REX_FALSE;
+        result = rex_source_write_text(
+            proc->source,
+            output + offset,
+            output_len - offset,
+            &written,
+            100U
+        );
+        offset += written;
+        if (result == REX_ERR_CLOSED)
+            return REX_FALSE;
+        if (result == REX_ERR_AGAIN)
+            continue;
+        if (result != REX_OK || written == 0U) {
+            rex_source_finish(
+                proc->source,
+                result != REX_OK ? result : REX_ERR_INTERNAL,
+                REX_SOURCE_ERROR_READ,
+                0UL
+            );
+            return REX_FALSE;
+        }
+    }
+    return REX_TRUE;
 }
 
 static rex_bool proc_output_finish(rex_proc *proc)
@@ -456,6 +658,10 @@ static void *reader_main(void *argument)
             finish_selected = REX_TRUE;
         }
         if (finish_selected && finish_remaining == 0U) {
+            if (!write_decoded_output(proc, NULL, 0U, REX_TRUE)) {
+                rex_block_release(proc->port->blocks, block);
+                break;
+            }
             rex_block_release(proc->port->blocks, block);
             rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
             break;
@@ -501,40 +707,15 @@ static void *reader_main(void *argument)
             count = read(proc->output_fd, block->data, limit);
         } while (count < 0 && errno == EINTR);
         if (count > 0) {
-            rex_size offset = 0U;
-
             if (finish_selected && finish_remaining >= (rex_size)count)
                 finish_remaining -= (rex_size)count;
-            while (offset < (rex_size)count && !proc_is_stopping(proc)) {
-                rex_size written = 0U;
-                rex_result result = rex_source_write(
-                    proc->source,
-                    block->data + offset,
-                    (rex_size)count - offset,
-                    &written
-                );
-
-                offset += written;
-                if (result == REX_ERR_CLOSED)
-                    break;
-                if (result == REX_ERR_AGAIN) {
-                    poll(NULL, 0, 1);
-                    continue;
-                }
-                if (result != REX_OK || written == 0U) {
-                    rex_source_finish(
-                        proc->source,
-                        result != REX_OK ? result : REX_ERR_INTERNAL,
-                        REX_SOURCE_ERROR_READ,
-                        0UL
-                    );
-                    break;
-                }
+            if (proc_is_stopping(proc)
+                || !write_decoded_output(proc, block->data, (rex_size)count, REX_FALSE)) {
+                rex_block_release(proc->port->blocks, block);
+                break;
             }
             /* The common source owns captured bytes; blocks are scratch. */
             rex_block_release(proc->port->blocks, block);
-            if (offset != (rex_size)count)
-                break;
             continue;
         }
         if (count < 0) {
@@ -550,7 +731,8 @@ static void *reader_main(void *argument)
             break;
         }
         rex_block_release(proc->port->blocks, block);
-        rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
+        if (write_decoded_output(proc, NULL, 0U, REX_TRUE))
+            rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
         break;
     }
     if (proc->output_fd >= 0) {
@@ -931,6 +1113,8 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
     proc->pid = pid;
     proc->stdin_fd = stdin_pipe[1];
     proc->output_fd = output_pipe[0];
+    rex_buf_init(&proc->stdin_queue);
+    rex_buf_init(&proc->output_utf8);
     {
         int rc = pthread_mutex_init(&proc->mutex, NULL);
         if (rc != 0) {
@@ -951,6 +1135,8 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
                 rc
             );
             rex_error_set(err, REX_ERR_IO, posix_error_text);
+            rex_buf_free(&proc->stdin_queue);
+            rex_buf_free(&proc->output_utf8);
             free(proc);
             return REX_ERR_IO;
         }
@@ -974,11 +1160,12 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
                 rc
             );
             rex_error_set(err, REX_ERR_IO, posix_error_text);
+            rex_buf_free(&proc->stdin_queue);
+            rex_buf_free(&proc->output_utf8);
             free(proc);
             return REX_ERR_IO;
         }
     }
-    rex_buf_init(&proc->stdin_queue);
     set_nonblocking(proc->stdin_fd);
     rex_source_retain(proc->source);
     proc->next = port->processes;
@@ -1161,6 +1348,7 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
     proc->stdin_fd = -1;
     proc->output_fd = -1;
     rex_buf_free(&proc->stdin_queue);
+    rex_buf_free(&proc->output_utf8);
     rc = pthread_cond_destroy(&proc->cond);
     if (rc != 0)
         log_posix_failure(__FILE__, __LINE__, "pthread_cond_destroy", rc, 0UL);

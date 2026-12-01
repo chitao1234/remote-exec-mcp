@@ -512,6 +512,25 @@ sanitize_utf8(const rex_u8 *data, rex_size len, rex_buf *carry, rex_buf *out, re
     return REX_OK;
 }
 
+static rex_result
+sanitize_utf8_stream(const rex_u8 *data, rex_size len, rex_buf *carry, rex_buf *out, rex_bool flush)
+{
+    rex_buf raw;
+    rex_result result;
+
+    if (carry->len == 0U)
+        return sanitize_utf8(data, len, carry, out, flush);
+    rex_buf_init(&raw);
+    result = rex_buf_append(&raw, carry->data, carry->len, NULL);
+    rex_buf_clear(carry);
+    if (result == REX_OK)
+        result = rex_buf_append(&raw, data, len, NULL);
+    if (result == REX_OK)
+        result = sanitize_utf8(raw.data, raw.len, carry, out, flush);
+    rex_buf_free(&raw);
+    return result;
+}
+
 static rex_result fallback_utf8(
     rex_encoding *encoding,
     const rex_u8 *data,
@@ -522,21 +541,10 @@ static rex_result fallback_utf8(
     rex_bool *used_fallback
 )
 {
-    rex_buf raw;
-    rex_result result;
-
     encoding->utf8_fallback = 1;
     if (used_fallback != NULL)
         *used_fallback = REX_TRUE;
-    rex_buf_init(&raw);
-    result = rex_buf_append(&raw, carry->data, carry->len, NULL);
-    rex_buf_clear(carry);
-    if (result == REX_OK)
-        result = rex_buf_append(&raw, data, len, NULL);
-    if (result == REX_OK)
-        result = sanitize_utf8(raw.data, raw.len, carry, out, flush);
-    rex_buf_free(&raw);
-    return result;
+    return sanitize_utf8_stream(data, len, carry, out, flush);
 }
 
 rex_result rex_encoding_create(rex_encoding **out, rex_error *err)
@@ -615,7 +623,7 @@ rex_result rex_encoding_output(
         return REX_ERR_INVALID;
     }
     if (encoding->identity)
-        return rex_buf_append(out, data, len, err);
+        return sanitize_utf8_stream(bytes, len, carry, out, flush);
     if (encoding->utf8_fallback)
         return fallback_utf8(encoding, bytes, len, carry, out, flush, used_fallback);
     if (carry->len == 0U && all_ascii(bytes, len))

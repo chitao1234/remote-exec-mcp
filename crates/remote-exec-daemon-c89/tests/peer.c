@@ -1935,6 +1935,44 @@ static void test_output_high_bytes(peer *self)
     rex_buf_free(&output);
 }
 
+static void test_binary_output_is_utf8(peer *self)
+{
+    static const rex_u8 expected[] = {0xEFU, 0xBFU, 0xBDU, 0x00U, 0xE2U, 0x82U, 0xACU};
+    static const char command[] = "printf '\\377\\000\\342\\202\\254' > .c89-binary-output; "
+                                  "cat .c89-binary-output; rm -f .c89-binary-output";
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    if (self->environment.os2) {
+        printf("SKIP binary output cat (command uses POSIX shell syntax)\n");
+        return;
+    }
+    if (!run_exec(
+            self,
+            command,
+            self->request_workdir,
+            NULL,
+            &output,
+            &terminal,
+            error_code,
+            sizeof(error_code)
+        )) {
+        rex_buf_free(&output);
+        return;
+    }
+    CHECK_INT(self, "binary output replacement length", sizeof(expected), output.len);
+    if (output.len == sizeof(expected))
+        CHECK_INT(
+            self,
+            "binary output replacement bytes",
+            0,
+            memcmp(output.data, expected, sizeof(expected))
+        );
+    CHECK_EXIT(self, "binary output result", &terminal, 0);
+    rex_buf_free(&output);
+}
+
 static void test_child_locale(peer *self)
 {
     rex_buf output;
@@ -2049,6 +2087,58 @@ static void test_encoding_api(peer *self)
                                && memcmp(output.data, self->utf8_probe, output.len) == 0;
             }
             CHECK_INT(self, "encoding roundtrip", 1, roundtrip_ok);
+            if (rex_encoding_is_identity(encoding)) {
+                static const rex_u8 invalid[] = {0xFFU};
+                static const rex_u8 split[] = {0x00U, 0xE2U, 0x82U};
+                static const rex_u8 tail[] = {0xACU};
+                static const rex_u8 expected[] = {0xEFU, 0xBFU, 0xBDU, 0x00U, 0xE2U, 0x82U, 0xACU};
+
+                rex_buf_clear(&carry);
+                rex_buf_clear(&output);
+                result = rex_encoding_output(
+                    encoding,
+                    invalid,
+                    sizeof(invalid),
+                    &carry,
+                    &output,
+                    REX_FALSE,
+                    NULL,
+                    &error
+                );
+                if (result == REX_OK) {
+                    result = rex_encoding_output(
+                        encoding,
+                        split,
+                        sizeof(split),
+                        &carry,
+                        &output,
+                        REX_FALSE,
+                        NULL,
+                        &error
+                    );
+                }
+                if (result == REX_OK) {
+                    result = rex_encoding_output(
+                        encoding,
+                        tail,
+                        sizeof(tail),
+                        &carry,
+                        &output,
+                        REX_TRUE,
+                        NULL,
+                        &error
+                    );
+                }
+                CHECK_INT(self, "identity binary output result", REX_OK, result);
+                CHECK_INT(self, "identity binary output length", sizeof(expected), output.len);
+                if (output.len == sizeof(expected))
+                    CHECK_INT(
+                        self,
+                        "identity binary output bytes",
+                        0,
+                        memcmp(output.data, expected, sizeof(expected))
+                    );
+            }
             {
                 char junk[128];
                 rex_size index2;
@@ -6716,6 +6806,7 @@ static const peer_case peer_cases[] = {
     {"utf8 roundtrip", test_utf8_roundtrip},
     {"invalid utf8 input", test_invalid_utf8_input},
     {"raw output", test_output_high_bytes},
+    {"binary output UTF-8", test_binary_output_is_utf8},
     {"child locale", test_child_locale},
     {"slash workdir", test_workdir_slash},
     {"encoding api", test_encoding_api},

@@ -73,6 +73,15 @@ void rex_source_release(rex_source *source);
 rex_result
 rex_source_writable(rex_source *source, rex_size maximum, rex_size *capacity, rex_u32 timeout_ms);
 rex_result rex_source_write(rex_source *source, const void *data, rex_size len, rex_size *written);
+/* Data must be valid UTF-8. Write a complete prefix; if free ring space
+   cannot fit the first character, wait for submitted output to make room. */
+rex_result rex_source_write_text(
+    rex_source *source,
+    const void *data,
+    rex_size len,
+    rex_size *written,
+    rex_u32 timeout_ms
+);
 rex_result rex_source_submit(rex_source *source, rex_u64 offset);
 /* Copy output and its range/status under the same lock. A zero-sized read
    obtains only a snapshot. Reading does not grant write space. */
