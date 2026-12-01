@@ -179,8 +179,7 @@ static void log_timestamp(char *out, rex_size capacity)
     struct tm value;
     memset(&tv, 0, sizeof(tv));
     memset(&value, 0, sizeof(value));
-    if (gettimeofday(&tv, NULL) != 0
-        || localtime_r(&tv.tv_sec, &value) == NULL) {
+    if (gettimeofday(&tv, NULL) != 0 || localtime_r(&tv.tv_sec, &value) == NULL) {
         snprintf(out, capacity, "0000-00-00 00:00:00.000");
         return;
     }
@@ -237,4 +236,3 @@ void rex_log_flush(struct rex_port *port, rex_log_line *line)
     );
     rex_port_log_line(port, line->level, output);
 }
-

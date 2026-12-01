@@ -74,26 +74,12 @@ int main(int argc, char **argv)
     snprintf(bin_path, sizeof(bin_path), "%s\\C89DBG.BIN", directory);
     used = strlen(supervisor) + 1U;
     memcpy(args, supervisor, used);
-    snprintf(
-        args + used,
-        sizeof(args) - used,
-        "--log-dir %s %s",
-        directory,
-        probe
-    );
+    snprintf(args + used, sizeof(args) - used, "--log-dir %s %s", directory, probe);
 
     remove(log_path);
     remove(bin_path);
     object[0] = '\0';
-    rc = DosExecPgm(
-        object,
-        (LONG)sizeof(object),
-        EXEC_SYNC,
-        args,
-        NULL,
-        &codes,
-        supervisor
-    );
+    rc = DosExecPgm(object, (LONG)sizeof(object), EXEC_SYNC, args, NULL, &codes, supervisor);
     if (rc != NO_ERROR) {
         printf("FAIL supervisor start rc=%lu\n", (unsigned long)rc);
         return 1;

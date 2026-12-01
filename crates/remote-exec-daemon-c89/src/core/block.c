@@ -3,12 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-rex_result rex_block_pool_init(
-    rex_block_pool *pool,
-    rex_size block_size,
-    rex_u32 count,
-    rex_error *err
-)
+rex_result
+rex_block_pool_init(rex_block_pool *pool, rex_size block_size, rex_u32 count, rex_error *err)
 {
     rex_size align;
     rex_size stride;
@@ -61,8 +57,8 @@ rex_result rex_block_pool_init(
     pool->stride = stride;
     pool->count = count;
     {
-        rex_u8 *base = (rex_u8 *)(void *)(((rex_size)(void *)pool->memory
-            + (align - 1U)) & ~(align - 1U));
+        rex_u8 *base =
+            (rex_u8 *)(void *)(((rex_size)(void *)pool->memory + (align - 1U)) & ~(align - 1U));
         for (i = 0U; i < count; ++i) {
             rex_block *block = (rex_block *)(void *)(base + (rex_size)i * stride);
             block->next = pool->free_list;

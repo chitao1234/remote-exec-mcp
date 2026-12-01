@@ -11,12 +11,12 @@
 
 static int failures;
 
-#define CHECK(cond)                                                                  \
-    do {                                                                             \
-        if (!(cond)) {                                                               \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
-            ++failures;                                                              \
-        }                                                                            \
+#define CHECK(cond) \
+    do { \
+        if (!(cond)) { \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures; \
+        } \
     } while (0)
 
 static void test_block_pool(void)
@@ -283,11 +283,9 @@ static void test_config(void)
         if (missing != NULL) {
             fprintf(missing, "workdir = c89-test-config.ini\n");
             CHECK(fclose(missing) == 0);
-            CHECK(rex_config_load(&config, "c89-test-config.ini", &err)
-                == REX_ERR_INVALID);
+            CHECK(rex_config_load(&config, "c89-test-config.ini", &err) == REX_ERR_INVALID);
             CHECK(strstr(err.message, "is not a directory") != NULL);
-            CHECK(rex_config_load(&config, "c89-test-config.ini", NULL)
-                == REX_ERR_INVALID);
+            CHECK(rex_config_load(&config, "c89-test-config.ini", NULL) == REX_ERR_INVALID);
         }
     }
 
@@ -311,9 +309,9 @@ static void test_config(void)
     CHECK(config_load_fails("max_open_sessions = 0\n"));
     CHECK(config_load_fails("broker_disconnect_ttl_seconds = 0\n"));
     CHECK(config_load_fails("transfer_max_entries = 0\n"));
-    CHECK(config_load_fails(
-        "transfer_max_archive_bytes = 1024\ntransfer_max_entry_bytes = 2048\n"
-    ));
+    CHECK(
+        config_load_fails("transfer_max_archive_bytes = 1024\ntransfer_max_entry_bytes = 2048\n")
+    );
     CHECK(config_load_fails("max_envelope_bytes = 4095\n"));
     CHECK(config_load_fails("log_level = loud\n"));
     CHECK(config_load_fails("reverse_allow_insecure_http = maybe\n"));
@@ -369,8 +367,7 @@ static void test_workdir_error_bounds(void)
         if (fs_error.reason == REX_FS_REASON_NOT_FOUND) {
             CHECK(strstr(guarded.error.message, "' does not exist") != NULL);
         } else {
-            snprintf(native_error, sizeof(native_error), "(filesystem error %d)",
-                fs_error.native);
+            snprintf(native_error, sizeof(native_error), "(filesystem error %d)", fs_error.native);
             CHECK(strstr(guarded.error.message, native_error) != NULL);
         }
         if (lengths[index] < 128U) {

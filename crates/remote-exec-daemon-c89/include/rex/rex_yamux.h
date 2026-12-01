@@ -83,11 +83,7 @@ typedef struct {
 typedef struct rex_yamux rex_yamux;
 
 void rex_yamux_default_config(rex_yamux_config *config);
-rex_yamux *rex_yamux_create(
-    rex_yamux_mode mode,
-    const rex_yamux_config *config,
-    rex_error *err
-);
+rex_yamux *rex_yamux_create(rex_yamux_mode mode, const rex_yamux_config *config, rex_error *err);
 void rex_yamux_destroy(rex_yamux *connection);
 
 rex_yamux_header_result rex_yamux_decode_header(
@@ -117,12 +113,8 @@ rex_result rex_yamux_write_stream(
    use bounded storage separate from the DATA byte limit and preserve order. */
 rex_result rex_yamux_finish_stream(rex_yamux *connection, rex_u32 stream_id, rex_error *err);
 rex_result rex_yamux_reset_stream(rex_yamux *connection, rex_u32 stream_id, rex_error *err);
-rex_result rex_yamux_consume_stream(
-    rex_yamux *connection,
-    rex_u32 stream_id,
-    rex_size len,
-    rex_error *err
-);
+rex_result
+rex_yamux_consume_stream(rex_yamux *connection, rex_u32 stream_id, rex_size len, rex_error *err);
 rex_result rex_yamux_ping(rex_yamux *connection, rex_u32 value, rex_error *err);
 
 /* On success, event->data is owned by the caller; release it with
@@ -133,10 +125,14 @@ void rex_yamux_event_release(rex_yamux_event *event);
    Repeating a copy before consumption returns the same prefix. Empty output
    returns OK with zero copied bytes. Consume only bytes accepted by the
    transport; a partial frame retains its entire queue charge. */
-rex_result rex_yamux_copy_output(rex_yamux *connection, rex_u8 *out,
-    rex_size capacity, rex_size *copied, rex_error *err);
-rex_result rex_yamux_consume_output(rex_yamux *connection, rex_size len,
-    rex_error *err);
+rex_result rex_yamux_copy_output(
+    rex_yamux *connection,
+    rex_u8 *out,
+    rex_size capacity,
+    rex_size *copied,
+    rex_error *err
+);
+rex_result rex_yamux_consume_output(rex_yamux *connection, rex_size len, rex_error *err);
 /* Whole-frame consumers may instead take ownership of frame->body and
    release it with rex_yamux_frame_release(). Do not mix these APIs with
    partially consumed byte output: next_frame returns zero in that case. */

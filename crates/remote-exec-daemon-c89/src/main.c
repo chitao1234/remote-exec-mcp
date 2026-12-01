@@ -130,16 +130,8 @@ static int program_main(int argc, char **argv)
     {
         rex_log_line line;
         rex_log_begin(&line, REX_LOG_INFO, "daemon", "stopping");
-        rex_log_str(
-            &line,
-            "reason",
-            rex_stop_reason_name(core.stop_reason)
-        );
-        rex_log_uint(
-            &line,
-            "uptime_ms",
-            (unsigned long)(rex_port_now_ms(port) - core.started_ms)
-        );
+        rex_log_str(&line, "reason", rex_stop_reason_name(core.stop_reason));
+        rex_log_uint(&line, "uptime_ms", (unsigned long)(rex_port_now_ms(port) - core.started_ms));
         rex_log_flush(port, &line);
     }
     rex_core_shutdown(&core);
@@ -158,11 +150,7 @@ int main(int argc, char **argv)
     /* Keep hard errors and exceptions in-process instead of system popups. */
     dos_error_rc = DosError(FERR_DISABLEHARDERR | FERR_DISABLEEXCEPTION);
     if (dos_error_rc != NO_ERROR) {
-        fprintf(
-            stderr,
-            "error: cannot disable OS/2 popups: rc=%lu\n",
-            (unsigned long)dos_error_rc
-        );
+        fprintf(stderr, "error: cannot disable OS/2 popups: rc=%lu\n", (unsigned long)dos_error_rc);
     }
     rex_crash_install(&record);
 #endif

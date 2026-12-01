@@ -86,13 +86,8 @@ static void trim_right(char *text)
     }
 }
 
-static int build_path(
-    const char *directory,
-    const char *name,
-    char separator,
-    char *out,
-    rex_size capacity
-)
+static int
+build_path(const char *directory, const char *name, char separator, char *out, rex_size capacity)
 {
     rex_size length = strlen(directory);
     rex_size name_length = strlen(name);
@@ -100,9 +95,7 @@ static int build_path(
     if (length + name_length + 2U > capacity)
         return 0;
     memcpy(out, directory, length);
-    if (length != 0U
-        && directory[length - 1U] != '/'
-        && directory[length - 1U] != '\\') {
+    if (length != 0U && directory[length - 1U] != '/' && directory[length - 1U] != '\\') {
         out[length] = separator;
         ++length;
     }
@@ -110,11 +103,7 @@ static int build_path(
     return 1;
 }
 
-static int find_test(
-    const runner_test *tests,
-    unsigned count,
-    const char *name
-)
+static int find_test(const runner_test *tests, unsigned count, const char *name)
 {
     unsigned index;
 
@@ -146,20 +135,12 @@ static int load_manifest(runner_test *tests, unsigned *count)
 
         ++line_number;
         length = strlen(line);
-        if (length == (rex_size)(sizeof(line) - 1U)
-            && line[length - 1U] != '\n'
-            && !feof(file)) {
-            fprintf(
-                stderr,
-                "run-tests: %s line %u is too long\n",
-                RUNNER_MANIFEST,
-                line_number
-            );
+        if (length == (rex_size)(sizeof(line) - 1U) && line[length - 1U] != '\n' && !feof(file)) {
+            fprintf(stderr, "run-tests: %s line %u is too long\n", RUNNER_MANIFEST, line_number);
             fclose(file);
             return 0;
         }
-        while (length > 0U
-               && (line[length - 1U] == '\n' || line[length - 1U] == '\r')) {
+        while (length > 0U && (line[length - 1U] == '\n' || line[length - 1U] == '\r')) {
             line[length - 1U] = '\0';
             --length;
         }
@@ -176,12 +157,7 @@ static int load_manifest(runner_test *tests, unsigned *count)
         command = skip_space(start);
         trim_right(command);
         if (*command == '\0') {
-            fprintf(
-                stderr,
-                "run-tests: %s line %u has no command\n",
-                RUNNER_MANIFEST,
-                line_number
-            );
+            fprintf(stderr, "run-tests: %s line %u has no command\n", RUNNER_MANIFEST, line_number);
             fclose(file);
             return 0;
         }
@@ -212,12 +188,7 @@ static int load_manifest(runner_test *tests, unsigned *count)
             return 0;
         }
         snprintf(tests[total].name, sizeof(tests[total].name), "%s", name);
-        snprintf(
-            tests[total].command,
-            sizeof(tests[total].command),
-            "%s",
-            command
-        );
+        snprintf(tests[total].command, sizeof(tests[total].command), "%s", command);
         ++total;
     }
     if (ferror(file)) {
@@ -263,11 +234,7 @@ static int enter_module_directory(const char *argv0)
     return 1;
 }
 
-static int prepare_log_dir(
-    char *out,
-    rex_size capacity,
-    char separator
-)
+static int prepare_log_dir(char *out, rex_size capacity, char separator)
 {
     const char *temp = getenv("TMP");
 
@@ -292,13 +259,8 @@ static int prepare_log_dir(
     return 1;
 }
 
-static int make_log_path(
-    const char *log_dir,
-    char separator,
-    const char *name,
-    char *out,
-    rex_size capacity
-)
+static int
+make_log_path(const char *log_dir, char separator, const char *name, char *out, rex_size capacity)
 {
     char file_name[RUNNER_NAME_BYTES + 8U];
 
@@ -328,9 +290,7 @@ static void print_log_tail(const char *path)
         fclose(file);
         return;
     }
-    offset = (size > (long)RUNNER_TAIL_BYTES)
-        ? size - (long)RUNNER_TAIL_BYTES
-        : 0;
+    offset = (size > (long)RUNNER_TAIL_BYTES) ? size - (long)RUNNER_TAIL_BYTES : 0;
     if (fseek(file, offset, SEEK_SET) != 0) {
         fclose(file);
         return;
@@ -356,11 +316,8 @@ static void print_log_tail(const char *path)
 
 static int outcome_failed(const runner_outcome *outcome)
 {
-    return outcome->interrupted
-        || outcome->timed_out
-        || outcome->error != REX_OK
-        || outcome->exit_signal != 0
-        || outcome->exit_code != 0;
+    return outcome->interrupted || outcome->timed_out || outcome->error != REX_OK
+           || outcome->exit_signal != 0 || outcome->exit_code != 0;
 }
 
 static void print_outcome(const runner_outcome *outcome)
@@ -376,12 +333,7 @@ static void print_outcome(const runner_outcome *outcome)
         snprintf(detail, sizeof(detail), "timeout");
     } else if (outcome->error != REX_OK) {
         label = "FAIL";
-        snprintf(
-            detail,
-            sizeof(detail),
-            "error=%s",
-            rex_result_name(outcome->error)
-        );
+        snprintf(detail, sizeof(detail), "error=%s", rex_result_name(outcome->error));
     } else if (outcome->exit_signal != 0) {
         label = "FAIL";
         snprintf(detail, sizeof(detail), "signal=%d", outcome->exit_signal);
@@ -392,23 +344,12 @@ static void print_outcome(const runner_outcome *outcome)
         label = " OK ";
         snprintf(detail, sizeof(detail), "exit=0");
     }
-    printf(
-        "[%s] %-12s %6lu ms  %s\n",
-        label,
-        outcome->name,
-        outcome->duration_ms,
-        detail
-    );
+    printf("[%s] %-12s %6lu ms  %s\n", label, outcome->name, outcome->duration_ms, detail);
     fflush(stdout);
 }
 
-static rex_result capture_log(
-    rex_source *source,
-    rex_u64 *cursor,
-    FILE **log,
-    rex_source_view *view,
-    rex_size budget
-)
+static rex_result
+capture_log(rex_source *source, rex_u64 *cursor, FILE **log, rex_source_view *view, rex_size budget)
 {
     char scratch[4096];
     rex_size copied;
@@ -512,8 +453,7 @@ static void run_one(
             outcome->exit_code = view.exit_code;
             outcome->exit_signal = view.exit_signal;
         }
-        if (view.capture == REX_CAPTURE_FAILED
-            || view.capture == REX_CAPTURE_CANCELLED
+        if (view.capture == REX_CAPTURE_FAILED || view.capture == REX_CAPTURE_CANCELLED
             || view.process == REX_PROCESS_WAIT_FAILED) {
             outcome->error = view.result != REX_OK ? view.result : REX_ERR_IO;
             /* Capture failure freezes the accepted prefix. Drain all of it
@@ -539,7 +479,7 @@ static void run_one(
                 }
             }
         } else if ((view.capture == REX_CAPTURE_EOF && cursor == view.next_offset)
-            || now >= exit_ms + RUNNER_OUTPUT_GRACE_MS) {
+                   || now >= exit_ms + RUNNER_OUTPUT_GRACE_MS) {
             break;
         }
 
@@ -560,8 +500,8 @@ static void run_one(
         outcome->exit_code = view.exit_code;
         outcome->exit_signal = view.exit_signal;
     }
-    if (outcome->error == REX_OK && (view.capture == REX_CAPTURE_FAILED
-            || view.process == REX_PROCESS_WAIT_FAILED))
+    if (outcome->error == REX_OK
+        && (view.capture == REX_CAPTURE_FAILED || view.process == REX_PROCESS_WAIT_FAILED))
         outcome->error = view.result != REX_OK ? view.result : REX_ERR_IO;
     rex_source_release(source);
     end_ms = rex_port_now_ms(port);
@@ -596,8 +536,7 @@ int main(int argc, char **argv)
         return rex_spawn_helper(argc, argv);
 
     for (argument = 1; argument < argc; ++argument) {
-        if (strcmp(argv[argument], "--help") == 0
-            || strcmp(argv[argument], "-h") == 0) {
+        if (strcmp(argv[argument], "--help") == 0 || strcmp(argv[argument], "-h") == 0) {
             usage(argv[0]);
             return 0;
         } else if (strcmp(argv[argument], "--list") == 0) {
@@ -642,13 +581,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "run-tests: %s\n", error.message);
         return 2;
     }
-    if (rex_block_pool_init(
-            &pool,
-            RUNNER_BLOCK_BYTES,
-            RUNNER_BLOCK_COUNT,
-            &error
-        )
-        != REX_OK) {
+    if (rex_block_pool_init(&pool, RUNNER_BLOCK_BYTES, RUNNER_BLOCK_COUNT, &error) != REX_OK) {
         fprintf(stderr, "run-tests: %s\n", error.message);
         rex_port_close(port);
         return 2;
@@ -671,13 +604,7 @@ int main(int argc, char **argv)
         printf("[ RUN] %s\n", test->name);
         fflush(stdout);
         if (logs_enabled && log_dir[0] != '\0') {
-            if (!make_log_path(
-                    log_dir,
-                    separator,
-                    test->name,
-                    log_path,
-                    sizeof(log_path)
-                )) {
+            if (!make_log_path(log_dir, separator, test->name, log_path, sizeof(log_path))) {
                 log_path[0] = '\0';
                 logs_enabled = 0;
             }

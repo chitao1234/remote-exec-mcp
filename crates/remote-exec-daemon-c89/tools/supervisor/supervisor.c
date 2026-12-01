@@ -180,13 +180,7 @@ static int sup_thread_regs(const uDB_t *base, TID tid, uDB_t *regs)
     return regs->Cmd == DBG_N_Success;
 }
 
-static int sup_thread_bounds(
-    const uDB_t *base,
-    TID tid,
-    uDB_t *regs,
-    ULONG *start,
-    ULONG *end
-)
+static int sup_thread_bounds(const uDB_t *base, TID tid, uDB_t *regs, ULONG *start, ULONG *end)
 {
     TIB tib;
 
@@ -212,13 +206,8 @@ static int sup_thread_bounds(
     return 1;
 }
 
-static void sup_dump_thread(
-    const uDB_t *base,
-    TID tid,
-    ULONG *seen,
-    unsigned *seen_count,
-    int verbose
-)
+static void
+sup_dump_thread(const uDB_t *base, TID tid, ULONG *seen, unsigned *seen_count, int verbose)
 {
     uDB_t regs;
     ULONG start = 0U;
@@ -255,10 +244,7 @@ static void sup_dump_thread(
     sup_text("\n");
 }
 
-static void sup_dump_threads(
-    const uDB_t *base,
-    PEXCEPTIONREPORTRECORD report
-)
+static void sup_dump_threads(const uDB_t *base, PEXCEPTIONREPORTRECORD report)
 {
     ULONG seen[SUP_MAX_THREADS];
     unsigned seen_count = 0U;
@@ -276,9 +262,7 @@ static void sup_dump_threads(
         if (tid != base->Tid)
             sup_dump_thread(base, tid, seen, &seen_count, 0);
     }
-    if (seen_count == 0U
-        && report != NULL
-        && report->ExceptionNum == XCPT_GUARD_PAGE_VIOLATION
+    if (seen_count == 0U && report != NULL && report->ExceptionNum == XCPT_GUARD_PAGE_VIOLATION
         && (report->ExceptionInfo[1] & 0xFFFU) == 0U) {
         ULONG guard = report->ExceptionInfo[1];
         sup_text("stack fallback\n");
@@ -321,9 +305,7 @@ static void sup_dump_report(PEXCEPTIONREPORTRECORD report)
     sup_kv(" flags=", report->fHandlerFlags);
     sup_kv(" addr=", (ULONG)report->ExceptionAddress);
     sup_kv(" params=", report->cParameters);
-    for (index = 0U;
-         index < report->cParameters && index < EXCEPTION_MAXIMUM_PARAMETERS;
-         ++index) {
+    for (index = 0U; index < report->cParameters && index < EXCEPTION_MAXIMUM_PARAMETERS; ++index) {
         sup_text(" p");
         sup_hex(index, 1);
         sup_text("=");
@@ -398,20 +380,11 @@ int main(int argc, char **argv)
     sup_text(argv[first]);
     sup_text("\n");
     objname[0] = '\0';
-    rc = DosExecPgm(
-        objname,
-        (LONG)sizeof(objname),
-        EXEC_TRACE,
-        args,
-        NULL,
-        &codes,
-        argv[first]
-    );
+    rc = DosExecPgm(objname, (LONG)sizeof(objname), EXEC_TRACE, args, NULL, &codes, argv[first]);
     sup_kv("spawn rc=", (ULONG)rc);
     sup_text("\n");
     if (rc != NO_ERROR) {
-        printf("supervisor: cannot start %s (rc=%lu)\n",
-               argv[first], (unsigned long)rc);
+        printf("supervisor: cannot start %s (rc=%lu)\n", argv[first], (unsigned long)rc);
         goto done;
     }
     pid = (PID)codes.codeTerminate;
@@ -463,25 +436,14 @@ int main(int argc, char **argv)
                 memset(&report_copy, 0, sizeof(report_copy));
                 memset(&context_copy, 0, sizeof(context_copy));
                 if (db.Buffer != 0U
-                    && sup_read(
-                           &db,
-                           db.Buffer,
-                           &report_copy,
-                           (ULONG)sizeof(report_copy)
-                       )) {
+                    && sup_read(&db, db.Buffer, &report_copy, (ULONG)sizeof(report_copy))) {
                     report = &report_copy;
                 }
                 if (db.Len != 0U
-                    && sup_read(
-                           &db,
-                           db.Len,
-                           &context_copy,
-                           (ULONG)sizeof(context_copy)
-                       )) {
+                    && sup_read(&db, db.Len, &context_copy, (ULONG)sizeof(context_copy))) {
                     context = &context_copy;
                 }
-                if (report != NULL
-                    && sup_is_guard_page((unsigned long)report->ExceptionNum)) {
+                if (report != NULL && sup_is_guard_page((unsigned long)report->ExceptionNum)) {
                     /* OS/2 grows an ordinary stack by moving its guard page.
                        Pass it back so the kernel can commit the next page. */
                     sup_kv("guard page=", report->ExceptionInfo[1]);

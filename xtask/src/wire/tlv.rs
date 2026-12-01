@@ -235,19 +235,20 @@ pub(super) fn generate_minor_fixture(root: &Path, check: bool) -> Result<bool> {
             _ => Default::default(),
         },
     )?;
+    let cpp_style = crate::cpp_style_arg(root);
     let outputs = [
         (
             "minor_fixture_types.h",
             "crates/remote-exec-daemon-cpp/tests/generated/minor_fixture_types.h",
             "clang-format",
-            ["-i", "-style=file"],
+            ["-i", cpp_style.as_str()],
             types,
         ),
         (
             "minor_fixture_tlv.h",
             "crates/remote-exec-daemon-cpp/tests/generated/minor_fixture_tlv.h",
             "clang-format",
-            ["-i", "-style=file"],
+            ["-i", cpp_style.as_str()],
             cpp,
         ),
         (

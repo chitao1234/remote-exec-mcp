@@ -50,13 +50,8 @@ void rex_port_test_fail_watchdog(int enabled);
 /* On success, *out owns the process handle used by the stop/stdin APIs. */
 /* POSIX: spawn and event polling must remain on the thread that opened port;
    that thread owns child reaping on LinuxThreads and newer pthread runtimes. */
-rex_result rex_spawn(
-    rex_port *port,
-    const rex_spawn_req *req,
-    rex_u64 token,
-    rex_proc **out,
-    rex_error *err
-);
+rex_result
+rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **out, rex_error *err);
 rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_error *err);
 void rex_stdin_close(rex_proc *proc);
 /* Ask a non-PTY process to stop its current foreground work. */

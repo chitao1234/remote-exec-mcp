@@ -13,12 +13,7 @@ typedef enum {
     REX_ENVELOPE_INVALID
 } rex_envelope_status;
 
-rex_result rex_envelope_encode(
-    rex_buf *out,
-    rex_message_kind kind,
-    rex_view body,
-    rex_error *err
-);
+rex_result rex_envelope_encode(rex_buf *out, rex_message_kind kind, rex_view body, rex_error *err);
 
 rex_envelope_status rex_envelope_decode(
     rex_view input,

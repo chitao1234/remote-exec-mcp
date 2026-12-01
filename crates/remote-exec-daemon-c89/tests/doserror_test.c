@@ -58,28 +58,14 @@ int main(int argc, char **argv)
     memcpy(args, probe, used);
 
     object[0] = '\0';
-    rc = DosExecPgm(
-        object,
-        (LONG)sizeof(object),
-        EXEC_ASYNCRESULT,
-        args,
-        NULL,
-        &codes,
-        probe
-    );
+    rc = DosExecPgm(object, (LONG)sizeof(object), EXEC_ASYNCRESULT, args, NULL, &codes, probe);
     if (rc != NO_ERROR) {
         printf("FAIL cannot start probe rc=%lu\n", (unsigned long)rc);
         return 1;
     }
     pid = (PID)codes.codeTerminate;
     for (;;) {
-        rc = DosWaitChild(
-            DCWA_PROCESS,
-            DCWW_NOWAIT,
-            &codes,
-            &waited_pid,
-            pid
-        );
+        rc = DosWaitChild(DCWA_PROCESS, DCWW_NOWAIT, &codes, &waited_pid, pid);
         if (rc == NO_ERROR)
             break;
         if (rc != ERROR_CHILD_NOT_COMPLETE) {

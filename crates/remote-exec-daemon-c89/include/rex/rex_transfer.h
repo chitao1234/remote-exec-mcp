@@ -67,17 +67,8 @@ rex_result rex_transfer_process(
     rex_u64 now,
     rex_error *err
 );
-rex_result rex_transfer_flush(
-    rex_transfer *transfer,
-    rex_size budget,
-    rex_u64 now,
-    rex_error *err
-);
-rex_result rex_transfer_expire(
-    rex_transfer *transfer,
-    rex_u64 now,
-    rex_error *err
-);
+rex_result rex_transfer_flush(rex_transfer *transfer, rex_size budget, rex_u64 now, rex_error *err);
+rex_result rex_transfer_expire(rex_transfer *transfer, rex_u64 now, rex_error *err);
 void rex_transfer_touch(rex_transfer *transfer, rex_u64 now);
 int rex_transfer_finished(const rex_transfer *transfer);
 int rex_transfer_failed(const rex_transfer *transfer);

@@ -45,13 +45,7 @@ pub(super) fn generate(root: &Path, model: &Model, schema: &Schema, check: bool)
         &["--edition", "2024"],
         &rust,
     )?;
-    let cpp = crate::format_with(
-        root,
-        "wire_tlv.h",
-        "clang-format",
-        &["-i", "-style=file"],
-        &cpp,
-    )?;
+    let cpp = crate::format_cpp(root, "wire_tlv.h", &cpp)?;
     let a = crate::emit(
         root,
         "crates/remote-exec-proto/src/generated/wire_tlv.rs",

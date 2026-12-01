@@ -57,8 +57,8 @@ void rex_source_queue_free(rex_source_queue *queue);
    refs must be released before the owning port and its queue are closed. */
 int rex_source_queue_poll(rex_source_queue *queue, rex_source **source, rex_u64 *token);
 
-rex_result rex_source_open(rex_source **out, rex_port *port, rex_u64 token,
-    rex_size capacity, rex_error *err);
+rex_result
+rex_source_open(rex_source **out, rex_port *port, rex_u64 token, rex_size capacity, rex_error *err);
 /* Session and native process each keep one lifetime reference. Releasing a
    native handle cannot invalidate retained output, and failed physical
    cleanup cannot leave a worker borrowing a freed session allocation. */
@@ -70,23 +70,36 @@ void rex_source_release(rex_source *source);
    Writable waits up to timeout_ms for space (zero is nonblocking); AGAIN
    means full, CLOSED means capture ended. Write accepts an exact prefix,
    with zero bytes accepted on AGAIN. */
-rex_result rex_source_writable(rex_source *source, rex_size maximum,
-    rex_size *capacity, rex_u32 timeout_ms);
-rex_result rex_source_write(rex_source *source, const void *data, rex_size len,
-    rex_size *written);
+rex_result
+rex_source_writable(rex_source *source, rex_size maximum, rex_size *capacity, rex_u32 timeout_ms);
+rex_result rex_source_write(rex_source *source, const void *data, rex_size len, rex_size *written);
 rex_result rex_source_submit(rex_source *source, rex_u64 offset);
 /* Copy output and its range/status under the same lock. A zero-sized read
    obtains only a snapshot. Reading does not grant write space. */
-rex_size rex_source_read(rex_source *source, rex_u64 offset, void *out,
-    rex_size capacity, rex_source_view *view);
+rex_size rex_source_read(
+    rex_source *source,
+    rex_u64 offset,
+    void *out,
+    rex_size capacity,
+    rex_source_view *view
+);
 
 /* Reader completion and process exit are independent, immutable facts.
    Publishing them uses the same preallocated ready node as ordinary output;
    it cannot fail because an event allocation failed. */
-void rex_source_finish(rex_source *source, rex_result result,
-    rex_source_error_stage stage, unsigned long native_error);
-void rex_source_exited(rex_source *source, int code, int signal_number,
-    rex_result wait_result, unsigned long native_error);
+void rex_source_finish(
+    rex_source *source,
+    rex_result result,
+    rex_source_error_stage stage,
+    unsigned long native_error
+);
+void rex_source_exited(
+    rex_source *source,
+    int code,
+    int signal_number,
+    rex_result wait_result,
+    unsigned long native_error
+);
 /* Native cancellation ends capture and wakes its waiter, keeping output. */
 void rex_source_cancel(rex_source *source);
 /* Explicit abandonment also releases replay storage. The source record

@@ -143,11 +143,9 @@ pub(super) fn generate(
         &["--edition", "2024"],
         &render_rust(contract, welcome_minor_field),
     )?;
-    let cpp = crate::format_with(
+    let cpp = crate::format_cpp(
         root,
         "messages.h",
-        "clang-format",
-        &["-i", "-style=file"],
         &render_cpp(contract, welcome_minor_field),
     )?;
     let rust_ok = crate::emit(
@@ -169,13 +167,7 @@ pub(super) fn generate(
         &["--edition", "2024"],
         &render_rust_fixture(contract),
     )?;
-    let cpp_fixture = crate::format_with(
-        root,
-        "wire_fixture.h",
-        "clang-format",
-        &["-i", "-style=file"],
-        &render_cpp_fixture(contract),
-    )?;
+    let cpp_fixture = crate::format_cpp(root, "wire_fixture.h", &render_cpp_fixture(contract))?;
     let rust_fixture_ok = crate::emit(
         root,
         "crates/remote-exec-test-support/src/generated/wire_fixture.rs",

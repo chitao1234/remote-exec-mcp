@@ -16,12 +16,12 @@ static rex_view view_of(const rex_u8 *data, rex_size len)
     return value;
 }
 
-#define CHECK(cond)                                                                  \
-    do {                                                                             \
-        if (!(cond)) {                                                               \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
-            ++failures;                                                              \
-        }                                                                            \
+#define CHECK(cond) \
+    do { \
+        if (!(cond)) { \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures; \
+        } \
     } while (0)
 
 static void test_varint(void)
@@ -61,94 +61,54 @@ static void test_varint(void)
     buffer[0] = 0xACU;
     buffer[1] = 0x02U;
     offset = 0U;
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 2U, &offset, &value, NULL)
-        == REX_UVARINT_OK
-    );
+    CHECK(rex_uvarint_read_incremental(buffer, 2U, &offset, &value, NULL) == REX_UVARINT_OK);
     CHECK(value == 300U && offset == 2U);
     buffer[0] = 0x80U;
     offset = 0U;
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 1U, &offset, &value, NULL)
-        == REX_UVARINT_NEED_MORE
-    );
+    CHECK(rex_uvarint_read_incremental(buffer, 1U, &offset, &value, NULL) == REX_UVARINT_NEED_MORE);
     CHECK(offset == 0U);
     buffer[1] = 0x00U;
     offset = 0U;
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 2U, &offset, &value, NULL)
-        == REX_UVARINT_INVALID
-    );
+    CHECK(rex_uvarint_read_incremental(buffer, 2U, &offset, &value, NULL) == REX_UVARINT_INVALID);
     memset(buffer, 0xFFU, 9U);
     buffer[9] = 0x01U;
     offset = 0U;
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL)
-        == REX_UVARINT_OK
-    );
+    CHECK(rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL) == REX_UVARINT_OK);
     CHECK(value == 0xFFFFFFFFFFFFFFFFULL);
     memset(buffer, 0x80U, 9U);
     buffer[9] = 0x02U;
     offset = 0U;
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL)
-        == REX_UVARINT_INVALID
-    );
+    CHECK(rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL) == REX_UVARINT_INVALID);
 
     /* Empty and exhausted ranges ask for more; bad offsets and pointers
        are rejected before any byte is read. */
     offset = 0U;
-    CHECK(
-        rex_uvarint_read_incremental(NULL, 0U, &offset, &value, NULL)
-        == REX_UVARINT_NEED_MORE
-    );
+    CHECK(rex_uvarint_read_incremental(NULL, 0U, &offset, &value, NULL) == REX_UVARINT_NEED_MORE);
     CHECK(offset == 0U);
     CHECK(rex_uvarint_read(NULL, 0U, &offset, &value, NULL) == REX_ERR_INVALID);
     CHECK(rex_uvarint_decode(view_of(NULL, 0U), &value, NULL) == REX_ERR_INVALID);
     buffer[0] = 0x80U;
     offset = 1U;
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 1U, &offset, &value, NULL)
-        == REX_UVARINT_NEED_MORE
-    );
+    CHECK(rex_uvarint_read_incremental(buffer, 1U, &offset, &value, NULL) == REX_UVARINT_NEED_MORE);
     CHECK(offset == 1U);
     offset = 2U;
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 1U, &offset, &value, NULL)
-        == REX_UVARINT_INVALID
-    );
+    CHECK(rex_uvarint_read_incremental(buffer, 1U, &offset, &value, NULL) == REX_UVARINT_INVALID);
     offset = 0U;
-    CHECK(
-        rex_uvarint_read_incremental(NULL, 1U, &offset, &value, NULL)
-        == REX_UVARINT_INVALID
-    );
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 1U, NULL, &value, NULL)
-        == REX_UVARINT_INVALID
-    );
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 1U, &offset, NULL, NULL)
-        == REX_UVARINT_INVALID
-    );
+    CHECK(rex_uvarint_read_incremental(NULL, 1U, &offset, &value, NULL) == REX_UVARINT_INVALID);
+    CHECK(rex_uvarint_read_incremental(buffer, 1U, NULL, &value, NULL) == REX_UVARINT_INVALID);
+    CHECK(rex_uvarint_read_incremental(buffer, 1U, &offset, NULL, NULL) == REX_UVARINT_INVALID);
     memset(buffer, 0x80U, 11U);
     offset = 0U;
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 11U, &offset, &value, NULL)
-        == REX_UVARINT_INVALID
-    );
+    CHECK(rex_uvarint_read_incremental(buffer, 11U, &offset, &value, NULL) == REX_UVARINT_INVALID);
     memset(buffer, 0x80U, 9U);
     buffer[9] = 0x00U;
     offset = 0U;
-    CHECK(
-        rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL)
-        == REX_UVARINT_INVALID
-    );
+    CHECK(rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL) == REX_UVARINT_INVALID);
     memset(buffer, 0xFFU, 9U);
     buffer[9] = 0x01U;
     offset = 10U;
     CHECK(
-        rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL)
-        == REX_UVARINT_NEED_MORE
+        rex_uvarint_read_incremental(buffer, 10U, &offset, &value, NULL) == REX_UVARINT_NEED_MORE
     );
     CHECK(offset == 10U);
     rex_buf_free(&out);
@@ -156,7 +116,7 @@ static void test_varint(void)
 
 static void test_envelope(void)
 {
-    static const rex_u8 body_bytes[2] = { 0x01U, 0x02U };
+    static const rex_u8 body_bytes[2] = {0x01U, 0x02U};
     rex_view body;
     rex_buf out;
     rex_message_kind kind;
@@ -172,71 +132,64 @@ static void test_envelope(void)
     CHECK(out.data[1] == (rex_u8)REX_MSG_ACTIVATE);
     CHECK(out.data[2] == 0x01U && out.data[3] == 0x02U);
 
-    CHECK(rex_envelope_decode(
-              view_of(out.data, out.len),
-              &kind,
-              &decoded,
-              &consumed,
-              NULL
-          )
-          == REX_ENVELOPE_OK);
+    CHECK(
+        rex_envelope_decode(view_of(out.data, out.len), &kind, &decoded, &consumed, NULL)
+        == REX_ENVELOPE_OK
+    );
     CHECK(kind == REX_MSG_ACTIVATE);
     CHECK(consumed == out.len);
     CHECK(decoded.len == 2U && decoded.data[0] == 0x01U && decoded.data[1] == 0x02U);
 
-    CHECK(rex_envelope_decode(
-              view_of(out.data, out.len - 1U),
-              &kind,
-              &decoded,
-              &consumed,
-              NULL
-          )
-          == REX_ENVELOPE_TRUNCATED);
+    CHECK(
+        rex_envelope_decode(view_of(out.data, out.len - 1U), &kind, &decoded, &consumed, NULL)
+        == REX_ENVELOPE_TRUNCATED
+    );
 
     out.data[1] = 0xFFU;
-    CHECK(rex_envelope_decode(
-              view_of(out.data, out.len),
-              &kind,
-              &decoded,
-              &consumed,
-              NULL
-          )
-          == REX_ENVELOPE_INVALID);
+    CHECK(
+        rex_envelope_decode(view_of(out.data, out.len), &kind, &decoded, &consumed, NULL)
+        == REX_ENVELOPE_INVALID
+    );
 
     {
-        static const rex_u8 truncated_length[1] = { 0x80U };
-        static const rex_u8 noncanonical_length[4] = {
-            0x83U, 0x00U, (rex_u8)REX_MSG_ACTIVATE, 0x00U
-        };
+        static const rex_u8 truncated_length[1] = {0x80U};
+        static const rex_u8 noncanonical_length[4] =
+            {0x83U, 0x00U, (rex_u8)REX_MSG_ACTIVATE, 0x00U};
         rex_u8 overflow_length[11];
 
-        CHECK(rex_envelope_decode(
-                  view_of(truncated_length, sizeof(truncated_length)),
-                  &kind,
-                  &decoded,
-                  &consumed,
-                  NULL
-              )
-              == REX_ENVELOPE_TRUNCATED);
-        CHECK(rex_envelope_decode(
-                  view_of(noncanonical_length, sizeof(noncanonical_length)),
-                  &kind,
-                  &decoded,
-                  &consumed,
-                  NULL
-              )
-              == REX_ENVELOPE_INVALID);
+        CHECK(
+            rex_envelope_decode(
+                view_of(truncated_length, sizeof(truncated_length)),
+                &kind,
+                &decoded,
+                &consumed,
+                NULL
+            )
+            == REX_ENVELOPE_TRUNCATED
+        );
+        CHECK(
+            rex_envelope_decode(
+                view_of(noncanonical_length, sizeof(noncanonical_length)),
+                &kind,
+                &decoded,
+                &consumed,
+                NULL
+            )
+            == REX_ENVELOPE_INVALID
+        );
         memset(overflow_length, 0x80U, 9U);
         overflow_length[9] = 0x02U;
         overflow_length[10] = (rex_u8)REX_MSG_ACTIVATE;
-        CHECK(rex_envelope_decode(
-                  view_of(overflow_length, sizeof(overflow_length)),
-                  &kind,
-                  &decoded,
-                  &consumed,
-                  NULL
-              )
-              == REX_ENVELOPE_INVALID);
+        CHECK(
+            rex_envelope_decode(
+                view_of(overflow_length, sizeof(overflow_length)),
+                &kind,
+                &decoded,
+                &consumed,
+                NULL
+            )
+            == REX_ENVELOPE_INVALID
+        );
     }
     rex_buf_free(&out);
 }
@@ -257,26 +210,16 @@ static void test_activate_codec(void)
     rex_error_clear(&err);
     CHECK(rex_wire_Activate_write(&out, &value, 0U, &err) == REX_OK);
     rex_arena_init(&arena);
-    CHECK(rex_wire_Activate_decode(
-              view_of(out.data, out.len),
-              &decoded,
-              &arena,
-              0U,
-              &err
-          )
-          == REX_OK);
+    CHECK(
+        rex_wire_Activate_decode(view_of(out.data, out.len), &decoded, &arena, 0U, &err) == REX_OK
+    );
     CHECK(decoded.connection_id.len == 3U);
     CHECK(memcmp(decoded.connection_id.data, "abc", 3U) == 0);
 
     /* Missing required field. */
-    CHECK(rex_wire_Activate_decode(
-              view_of(NULL, 0U),
-              &decoded,
-              &arena,
-              0U,
-              &err
-          )
-          == REX_ERR_INVALID);
+    CHECK(
+        rex_wire_Activate_decode(view_of(NULL, 0U), &decoded, &arena, 0U, &err) == REX_ERR_INVALID
+    );
 
     /* Duplicate field. */
     duplicate[0] = 1U;
@@ -289,14 +232,10 @@ static void test_activate_codec(void)
     duplicate[7] = 'a';
     duplicate[8] = 'b';
     duplicate[9] = 'c';
-    CHECK(rex_wire_Activate_decode(
-              view_of(duplicate, sizeof(duplicate)),
-              &decoded,
-              &arena,
-              0U,
-              &err
-          )
-          == REX_ERR_INVALID);
+    CHECK(
+        rex_wire_Activate_decode(view_of(duplicate, sizeof(duplicate)), &decoded, &arena, 0U, &err)
+        == REX_ERR_INVALID
+    );
 
     rex_arena_reset(&arena);
     rex_buf_free(&out);
@@ -319,14 +258,7 @@ static void test_hello_codec(void)
     rex_arena_init(&arena);
     rex_error_clear(&err);
     CHECK(rex_wire_Hello_write(&out, &value, 0U, &err) == REX_OK);
-    CHECK(rex_wire_Hello_decode(
-              view_of(out.data, out.len),
-              &decoded,
-              &arena,
-              0U,
-              &err
-          )
-          == REX_OK);
+    CHECK(rex_wire_Hello_decode(view_of(out.data, out.len), &decoded, &arena, 0U, &err) == REX_OK);
     CHECK(decoded.min_minor == 0U && decoded.max_minor == 0U);
     CHECK(decoded.broker_id.len == 6U);
     CHECK(memcmp(decoded.broker_id.data, "broker", 6U) == 0);
@@ -350,14 +282,10 @@ static void test_exec_output_codec(void)
     rex_arena_init(&arena);
     rex_error_clear(&err);
     CHECK(rex_wire_ExecOutputChunk_write(&out, &value, 0U, &err) == REX_OK);
-    CHECK(rex_wire_ExecOutputChunk_decode(
-              view_of(out.data, out.len),
-              &decoded,
-              &arena,
-              0U,
-              &err
-          )
-          == REX_OK);
+    CHECK(
+        rex_wire_ExecOutputChunk_decode(view_of(out.data, out.len), &decoded, &arena, 0U, &err)
+        == REX_OK
+    );
     CHECK(decoded.from_offset == 42U);
     CHECK(decoded.text.len == 5U);
     CHECK(memcmp(decoded.text.data, "hello", 5U) == 0);
@@ -381,14 +309,9 @@ static void test_instance_id_codec(void)
     rex_error_clear(&err);
     CHECK(rex_wire_InstanceId_write(&out, &value, 0U, &err) == REX_OK);
     CHECK(out.len == 16U);
-    CHECK(rex_wire_InstanceId_decode(
-              view_of(out.data, out.len),
-              &decoded,
-              &arena,
-              0U,
-              &err
-          )
-          == REX_OK);
+    CHECK(
+        rex_wire_InstanceId_decode(view_of(out.data, out.len), &decoded, &arena, 0U, &err) == REX_OK
+    );
     CHECK(memcmp(decoded.value, value.value, 16U) == 0);
     rex_arena_reset(&arena);
     rex_buf_free(&out);
@@ -424,7 +347,7 @@ static void test_empty_envelope(void)
     rex_view decoded;
     rex_size consumed;
     rex_u8 marker = 0U;
-    rex_u8 two[2] = { 0x01U, 0x02U };
+    rex_u8 two[2] = {0x01U, 0x02U};
     rex_view body;
 
     body.data = &marker;
@@ -432,34 +355,34 @@ static void test_empty_envelope(void)
     rex_buf_init(&out);
     CHECK(rex_envelope_encode(&out, REX_MSG_EXEC_STOPPED, body, NULL) == REX_OK);
     CHECK(out.len == 2U);
-    CHECK(rex_envelope_decode(
-              view_of(out.data, out.len),
-              &kind,
-              &decoded,
-              &consumed,
-              NULL
-          )
-          == REX_ENVELOPE_OK);
+    CHECK(
+        rex_envelope_decode(view_of(out.data, out.len), &kind, &decoded, &consumed, NULL)
+        == REX_ENVELOPE_OK
+    );
     CHECK(kind == REX_MSG_EXEC_STOPPED);
     CHECK(decoded.len == 0U);
-    CHECK(rex_envelope_decode_limited(
-              view_of(out.data, out.len),
-              1U,
-              &kind,
-              &decoded,
-              &consumed,
-              NULL
-          )
-          == REX_ENVELOPE_OK);
-    CHECK(rex_envelope_decode_limited(
-              view_of(out.data, out.len),
-              0U,
-              &kind,
-              &decoded,
-              &consumed,
-              NULL
-          )
-          == REX_ENVELOPE_OK);
+    CHECK(
+        rex_envelope_decode_limited(
+            view_of(out.data, out.len),
+            1U,
+            &kind,
+            &decoded,
+            &consumed,
+            NULL
+        )
+        == REX_ENVELOPE_OK
+    );
+    CHECK(
+        rex_envelope_decode_limited(
+            view_of(out.data, out.len),
+            0U,
+            &kind,
+            &decoded,
+            &consumed,
+            NULL
+        )
+        == REX_ENVELOPE_OK
+    );
     rex_buf_free(&out);
 
     body.data = two;
@@ -467,29 +390,58 @@ static void test_empty_envelope(void)
     rex_buf_init(&out);
     CHECK(rex_envelope_encode(&out, REX_MSG_ACTIVATE, body, NULL) == REX_OK);
     CHECK(out.len == 4U);
-    CHECK(rex_envelope_decode_limited(
-              view_of(out.data, out.len),
-              2U,
-              &kind,
-              &decoded,
-              &consumed,
-              NULL
-          )
-          == REX_ENVELOPE_INVALID);
+    CHECK(
+        rex_envelope_decode_limited(
+            view_of(out.data, out.len),
+            2U,
+            &kind,
+            &decoded,
+            &consumed,
+            NULL
+        )
+        == REX_ENVELOPE_INVALID
+    );
     rex_buf_free(&out);
 }
 
 static void test_vector_trailing_bytes(void)
 {
     static const rex_u8 valid[] = {
-        0x01U, 0x01U, 's',
-        0x02U, 0x01U, 'i',
-        0x03U, 0x08U, 0x01U, 0x06U, 0x01U, 0x01U, 'c', 0x02U, 0x01U, 'm'
+        0x01U,
+        0x01U,
+        's',
+        0x02U,
+        0x01U,
+        'i',
+        0x03U,
+        0x08U,
+        0x01U,
+        0x06U,
+        0x01U,
+        0x01U,
+        'c',
+        0x02U,
+        0x01U,
+        'm'
     };
     static const rex_u8 trailing[] = {
-        0x01U, 0x01U, 's',
-        0x02U, 0x01U, 'i',
-        0x03U, 0x09U, 0x01U, 0x06U, 0x01U, 0x01U, 'c', 0x02U, 0x01U, 'm', 0x00U
+        0x01U,
+        0x01U,
+        's',
+        0x02U,
+        0x01U,
+        'i',
+        0x03U,
+        0x09U,
+        0x01U,
+        0x06U,
+        0x01U,
+        0x01U,
+        'c',
+        0x02U,
+        0x01U,
+        'm',
+        0x00U
     };
     rex_wire_ExecControlResponse value;
     rex_arena arena;
@@ -497,35 +449,30 @@ static void test_vector_trailing_bytes(void)
 
     rex_arena_init(&arena);
     rex_error_clear(&err);
-    CHECK(rex_wire_ExecControlResponse_decode(
-              view_of(valid, sizeof(valid)),
-              &value,
-              &arena,
-              0U,
-              &err
-          )
-          == REX_OK);
+    CHECK(
+        rex_wire_ExecControlResponse_decode(view_of(valid, sizeof(valid)), &value, &arena, 0U, &err)
+        == REX_OK
+    );
     CHECK(value.warnings.count == 1U);
     rex_arena_reset(&arena);
-    CHECK(rex_wire_ExecControlResponse_decode(
-              view_of(trailing, sizeof(trailing)),
-              &value,
-              &arena,
-              0U,
-              &err
-          )
-          == REX_ERR_INVALID);
+    CHECK(
+        rex_wire_ExecControlResponse_decode(
+            view_of(trailing, sizeof(trailing)),
+            &value,
+            &arena,
+            0U,
+            &err
+        )
+        == REX_ERR_INVALID
+    );
     rex_arena_reset(&arena);
 }
 
 static void test_import_minor_one(void)
 {
     /* Independent ID-TLV vector: eight baseline fields, then optional field 9. */
-    rex_u8 bytes[] = {
-        1U, 1U, 't', 2U, 2U, '/', 'd', 3U, 1U, 1U, 4U, 1U, 2U,
-        5U, 1U, 0U, 6U, 1U, 0U, 7U, 1U, 's', 8U, 1U, 1U,
-        9U, 1U, 1U
-    };
+    rex_u8 bytes[] = {1U, 1U, 't', 2U, 2U, '/', 'd', 3U,  1U, 1U, 4U, 1U, 2U, 5U,
+                      1U, 0U, 6U,  1U, 0U, 7U,  1U,  's', 8U, 1U, 1U, 9U, 1U, 1U};
     rex_wire_ImportOpen value;
     rex_arena arena;
     rex_buf encoded;
@@ -534,11 +481,21 @@ static void test_import_minor_one(void)
     rex_arena_init(&arena);
     rex_buf_init(&encoded);
     for (minor = 0U; minor <= 1U; ++minor) {
-        CHECK(rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value,
-            &arena, (rex_u16)minor, NULL) == REX_OK);
+        CHECK(
+            rex_wire_ImportOpen_decode(
+                view_of(bytes, sizeof(bytes)),
+                &value,
+                &arena,
+                (rex_u16)minor,
+                NULL
+            )
+            == REX_OK
+        );
         CHECK(value.has_destination_symlink_mode == (minor == 1U));
         if (minor == 1U)
-            CHECK(value.destination_symlink_mode == REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW);
+            CHECK(
+                value.destination_symlink_mode == REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW
+            );
         /* Writing minor zero must omit field 9 even if the value contains it. */
         value.has_destination_symlink_mode = REX_TRUE;
         value.destination_symlink_mode = REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_FOLLOW;
@@ -550,16 +507,22 @@ static void test_import_minor_one(void)
         rex_arena_reset(&arena);
     }
     bytes[sizeof(bytes) - 1U] = 2U;
-    CHECK(rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value,
-        &arena, 1U, NULL) == REX_OK);
+    CHECK(
+        rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value, &arena, 1U, NULL)
+        == REX_OK
+    );
     CHECK(value.destination_symlink_mode == REX_WIRE_TRANSFER_DESTINATION_SYMLINK_MODE_REPLACE);
     rex_arena_reset(&arena);
     bytes[sizeof(bytes) - 1U] = 3U;
-    CHECK(rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value,
-        &arena, 1U, NULL) == REX_ERR_INVALID);
+    CHECK(
+        rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value, &arena, 1U, NULL)
+        == REX_ERR_INVALID
+    );
     rex_arena_reset(&arena);
-    CHECK(rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value,
-        &arena, 0U, NULL) == REX_OK);
+    CHECK(
+        rex_wire_ImportOpen_decode(view_of(bytes, sizeof(bytes)), &value, &arena, 0U, NULL)
+        == REX_OK
+    );
     CHECK(!value.has_destination_symlink_mode);
     rex_arena_reset(&arena);
     rex_buf_free(&encoded);
@@ -568,20 +531,27 @@ static void test_import_minor_one(void)
 static void test_transcript_gaps_minor_two(void)
 {
     static const rex_u8 open_minor_two[] = {
-        1U, 3U, 's', 'i', 'd',
-        3U, 1U, REX_WIRE_TRANSCRIPT_OPEN_MODE_RESUME,
-        4U, 1U, 7U,
-        5U, 1U, 9U
+        1U,
+        3U,
+        's',
+        'i',
+        'd',
+        3U,
+        1U,
+        REX_WIRE_TRANSCRIPT_OPEN_MODE_RESUME,
+        4U,
+        1U,
+        7U,
+        5U,
+        1U,
+        9U
     };
     static const rex_u8 result_minor_two[] = {
-        1U, 1U, 'x',
-        2U, 1U, 16U,
-        3U, 1U, 20U,
-        4U, 1U, 0U,
-        6U, 11U, 1U, 9U,
-        1U, 1U, 4U,
-        2U, 1U, 8U,
-        3U, 1U, REX_WIRE_GAP_REASON_REPLAY_OVERFLOW
+        1U,  1U, 'x', 2U,  1U,
+        16U, 3U, 1U,  20U, 4U,
+        1U,  0U, 6U,  11U, 1U,
+        9U,  1U, 1U,  4U,  2U,
+        1U,  8U, 3U,  1U,  REX_WIRE_GAP_REASON_REPLAY_OVERFLOW
     };
     rex_wire_TranscriptOpen open;
     rex_wire_TranscriptOpen decoded_open;
@@ -604,12 +574,28 @@ static void test_transcript_gaps_minor_two(void)
     CHECK(rex_wire_TranscriptOpen_size(&open, 2U) == sizeof(open_minor_two));
 
     rex_arena_init(&arena);
-    CHECK(rex_wire_TranscriptOpen_decode(view_of(open_minor_two,
-        sizeof(open_minor_two)), &decoded_open, &arena, 2U, NULL) == REX_OK);
+    CHECK(
+        rex_wire_TranscriptOpen_decode(
+            view_of(open_minor_two, sizeof(open_minor_two)),
+            &decoded_open,
+            &arena,
+            2U,
+            NULL
+        )
+        == REX_OK
+    );
     CHECK(decoded_open.gaps_from_offset == 9U);
     rex_arena_reset(&arena);
-    CHECK(rex_wire_TranscriptOpen_decode(view_of(open_minor_two,
-        sizeof(open_minor_two)), &decoded_open, &arena, 1U, NULL) == REX_OK);
+    CHECK(
+        rex_wire_TranscriptOpen_decode(
+            view_of(open_minor_two, sizeof(open_minor_two)),
+            &decoded_open,
+            &arena,
+            1U,
+            NULL
+        )
+        == REX_OK
+    );
     CHECK(decoded_open.gaps_from_offset == 0U);
     rex_arena_reset(&arena);
     rex_buf_clear(&encoded);
@@ -633,16 +619,23 @@ static void test_transcript_gaps_minor_two(void)
     CHECK(encoded.len == sizeof(result_minor_two));
     CHECK(memcmp(encoded.data, result_minor_two, sizeof(result_minor_two)) == 0);
     CHECK(rex_wire_TranscriptOpenResult_size(&result, 2U) == sizeof(result_minor_two));
-    CHECK(rex_wire_TranscriptOpenResult_size(&result, 1U)
-        == sizeof(result_minor_two) - 13U);
+    CHECK(rex_wire_TranscriptOpenResult_size(&result, 1U) == sizeof(result_minor_two) - 13U);
     rex_buf_clear(&encoded);
     CHECK(rex_wire_TranscriptOpenResult_write(&encoded, &result, 1U, NULL) == REX_OK);
     CHECK(encoded.len == sizeof(result_minor_two) - 13U);
     CHECK(rex_wire_TranscriptOpenResult_size(&result, 1U) == encoded.len);
 
     rex_arena_reset(&arena);
-    CHECK(rex_wire_TranscriptOpenResult_decode(view_of(result_minor_two,
-        sizeof(result_minor_two)), &decoded_result, &arena, 2U, NULL) == REX_OK);
+    CHECK(
+        rex_wire_TranscriptOpenResult_decode(
+            view_of(result_minor_two, sizeof(result_minor_two)),
+            &decoded_result,
+            &arena,
+            2U,
+            NULL
+        )
+        == REX_OK
+    );
     CHECK(decoded_result.has_gaps);
     CHECK(decoded_result.gaps.count == 1U);
     if (decoded_result.gaps.count == 1U) {
@@ -652,8 +645,16 @@ static void test_transcript_gaps_minor_two(void)
         CHECK(decoded_gap[0].reason == REX_WIRE_GAP_REASON_REPLAY_OVERFLOW);
     }
     rex_arena_reset(&arena);
-    CHECK(rex_wire_TranscriptOpenResult_decode(view_of(result_minor_two,
-        sizeof(result_minor_two)), &decoded_result, &arena, 1U, NULL) == REX_OK);
+    CHECK(
+        rex_wire_TranscriptOpenResult_decode(
+            view_of(result_minor_two, sizeof(result_minor_two)),
+            &decoded_result,
+            &arena,
+            1U,
+            NULL
+        )
+        == REX_OK
+    );
     CHECK(!decoded_result.has_gaps);
     rex_arena_reset(&arena);
 

@@ -1183,22 +1183,26 @@ pub(super) fn generate(
 ) -> Result<bool> {
     let items = order(model)?;
     let blocked = blocked_names(&items);
-    let mut ok = true;
-    ok &= crate::emit(root, CONTRACT_H, &render_contract(contract), check)?;
-    ok &= crate::emit(root, CONTRACT_C, &render_contract_c(contract), check)?;
-    ok &= crate::emit(root, MESSAGES_H, &render_messages_h(contract), check)?;
-    ok &= crate::emit(root, MESSAGES_C, &render_messages_c(contract), check)?;
-    ok &= crate::emit(
+    let contract_h = crate::format_c(root, "contract.h", &render_contract(contract))?;
+    let contract_c = crate::format_c(root, "contract.c", &render_contract_c(contract))?;
+    let messages_h = crate::format_c(root, "messages.h", &render_messages_h(contract))?;
+    let messages_c = crate::format_c(root, "messages.c", &render_messages_c(contract))?;
+    let types_h = crate::format_c(
         root,
-        TYPES_H,
+        "wire_types.h",
         &render_types_h(&items, schema, &blocked)?,
-        check,
     )?;
-    ok &= crate::emit(
+    let types_c = crate::format_c(
         root,
-        TYPES_C,
+        "wire_tlv.c",
         &render_types_c(&items, schema, &blocked)?,
-        check,
     )?;
+    let mut ok = true;
+    ok &= crate::emit(root, CONTRACT_H, &contract_h, check)?;
+    ok &= crate::emit(root, CONTRACT_C, &contract_c, check)?;
+    ok &= crate::emit(root, MESSAGES_H, &messages_h, check)?;
+    ok &= crate::emit(root, MESSAGES_C, &messages_c, check)?;
+    ok &= crate::emit(root, TYPES_H, &types_h, check)?;
+    ok &= crate::emit(root, TYPES_C, &types_c, check)?;
     Ok(ok)
 }

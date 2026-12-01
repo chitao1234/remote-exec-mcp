@@ -160,8 +160,7 @@ rex_uvarint_status rex_uvarint_read_incremental(
                     rex_error_set(err, REX_ERR_INVALID, "non-canonical varint");
                     return REX_UVARINT_INVALID;
                 }
-                *out = (rex_u64)(first & 0x7fU)
-                    | ((rex_u64)second << 7U);
+                *out = (rex_u64)(first & 0x7fU) | ((rex_u64)second << 7U);
                 *offset = position + 2U;
                 return REX_UVARINT_OK;
             }
@@ -192,21 +191,10 @@ rex_uvarint_status rex_uvarint_read_incremental(
     return REX_UVARINT_INVALID;
 }
 
-rex_result rex_uvarint_read(
-    const rex_u8 *data,
-    rex_size len,
-    rex_size *offset,
-    rex_u64 *out,
-    rex_error *err
-)
+rex_result
+rex_uvarint_read(const rex_u8 *data, rex_size len, rex_size *offset, rex_u64 *out, rex_error *err)
 {
-    rex_uvarint_status status = rex_uvarint_read_incremental(
-        data,
-        len,
-        offset,
-        out,
-        err
-    );
+    rex_uvarint_status status = rex_uvarint_read_incremental(data, len, offset, out, err);
 
     if (status == REX_UVARINT_NEED_MORE) {
         rex_error_set(err, REX_ERR_INVALID, "truncated varint");
@@ -286,7 +274,7 @@ rex_tlv_result rex_tlv_next(rex_tlv_reader *reader, rex_tlv_field *field, rex_er
 
 rex_u64 rex_zigzag_encode(rex_i64 value)
 {
-    return ((rex_u64)value << 1U) ^ (rex_u64)-(value < 0);
+    return ((rex_u64)value << 1U) ^ (rex_u64) - (value < 0);
 }
 
 rex_i64 rex_zigzag_decode(rex_u64 value)
@@ -296,12 +284,8 @@ rex_i64 rex_zigzag_decode(rex_u64 value)
     return (rex_i64)(value >> 1U);
 }
 
-static rex_result rex_decode_uvarint_range(
-    rex_view bytes,
-    rex_u64 maximum,
-    rex_u64 *out,
-    rex_error *err
-)
+static rex_result
+rex_decode_uvarint_range(rex_view bytes, rex_u64 maximum, rex_u64 *out, rex_error *err)
 {
     rex_u64 value;
     rex_result result = rex_uvarint_decode(bytes, &value, err);
@@ -516,12 +500,7 @@ rex_result rex_wire_bytes_decode(rex_view bytes, rex_u8 *out, rex_size size, rex
 
 static rex_bool rex_extension_map(rex_view bytes, rex_size *offset, int depth, rex_error *err);
 
-static rex_bool rex_extension_value(
-    rex_u8 kind,
-    rex_view payload,
-    int depth,
-    rex_error *err
-)
+static rex_bool rex_extension_value(rex_u8 kind, rex_view payload, int depth, rex_error *err)
 {
     rex_u64 number;
     rex_size offset;
@@ -607,8 +586,7 @@ static rex_bool rex_extension_value(
     }
     case 8U:
         offset = 0U;
-        return rex_extension_map(payload, &offset, depth + 1, err)
-            && offset == payload.len;
+        return rex_extension_map(payload, &offset, depth + 1, err) && offset == payload.len;
     default:
         rex_error_set(err, REX_ERR_INVALID, "unknown extension kind");
         return REX_FALSE;
@@ -671,12 +649,8 @@ static rex_bool rex_extension_map(rex_view bytes, rex_size *offset, int depth, r
     return REX_TRUE;
 }
 
-rex_result rex_wire_extensions_decode(
-    rex_view bytes,
-    rex_extensions *out,
-    rex_arena *arena,
-    rex_error *err
-)
+rex_result
+rex_wire_extensions_decode(rex_view bytes, rex_extensions *out, rex_arena *arena, rex_error *err)
 {
     rex_size offset = 0U;
     rex_u8 *copy;
@@ -705,7 +679,7 @@ rex_size rex_wire_extensions_size(const rex_extensions *value)
 
 rex_result rex_wire_extensions_write(rex_buf *out, const rex_extensions *value, rex_error *err)
 {
-    static const rex_u8 empty_map[1] = { 0U };
+    static const rex_u8 empty_map[1] = {0U};
     rex_view view;
     rex_size offset = 0U;
 
@@ -725,12 +699,7 @@ rex_size rex_wire_field_size(rex_u32 id, rex_size payload)
     return rex_uvarint_size(id) + rex_uvarint_size(payload) + payload;
 }
 
-rex_result rex_wire_field_header(
-    rex_buf *out,
-    rex_u32 id,
-    rex_size payload_len,
-    rex_error *err
-)
+rex_result rex_wire_field_header(rex_buf *out, rex_u32 id, rex_size payload_len, rex_error *err)
 {
     rex_result result = rex_uvarint_write(out, (rex_u64)id, err);
     if (result != REX_OK)
@@ -738,12 +707,7 @@ rex_result rex_wire_field_header(
     return rex_uvarint_write(out, (rex_u64)payload_len, err);
 }
 
-rex_result rex_wire_vec_begin(
-    rex_view bytes,
-    rex_size *count,
-    rex_size *offset,
-    rex_error *err
-)
+rex_result rex_wire_vec_begin(rex_view bytes, rex_size *count, rex_size *offset, rex_error *err)
 {
     rex_u64 raw;
 

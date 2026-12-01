@@ -97,8 +97,8 @@ int rex_source_queue_poll(rex_source_queue *queue, rex_source **out, rex_u64 *to
     return source != NULL;
 }
 
-rex_result rex_source_open(rex_source **out, rex_port *port, rex_u64 token,
-    rex_size capacity, rex_error *err)
+rex_result
+rex_source_open(rex_source **out, rex_port *port, rex_u64 token, rex_size capacity, rex_error *err)
 {
     rex_source *source;
     rex_result result;
@@ -201,16 +201,15 @@ static rex_size write_capacity(const rex_source *source)
     return source->capacity - (rex_size)unsent;
 }
 
-rex_result rex_source_writable(rex_source *source, rex_size maximum,
-    rex_size *capacity, rex_u32 timeout_ms)
+rex_result
+rex_source_writable(rex_source *source, rex_size maximum, rex_size *capacity, rex_u32 timeout_ms)
 {
     rex_size available;
     rex_result result = REX_OK;
 
     lock_source(source->mutex);
     available = write_capacity(source);
-    if (available == 0U && source->view.capture == REX_CAPTURE_OPEN
-        && timeout_ms != 0U) {
+    if (available == 0U && source->view.capture == REX_CAPTURE_OPEN && timeout_ms != 0U) {
         result = rex_condition_wait(source->space_changed, source->mutex, timeout_ms);
         if (result == REX_ERR_TIMEOUT)
             result = REX_OK;
@@ -218,8 +217,9 @@ rex_result rex_source_writable(rex_source *source, rex_size maximum,
     }
     *capacity = available < maximum ? available : maximum;
     if (result == REX_OK)
-        result = source->view.capture != REX_CAPTURE_OPEN ? REX_ERR_CLOSED
-            : (*capacity == 0U ? REX_ERR_AGAIN : REX_OK);
+        result = source->view.capture != REX_CAPTURE_OPEN
+                     ? REX_ERR_CLOSED
+                     : (*capacity == 0U ? REX_ERR_AGAIN : REX_OK);
     unlock_source(source->mutex);
     return result;
 }
@@ -230,8 +230,7 @@ static rex_size ring_index(rex_size start, rex_size delta, rex_size capacity)
     return delta >= capacity - start ? delta - (capacity - start) : start + delta;
 }
 
-rex_result rex_source_write(rex_source *source, const void *data, rex_size len,
-    rex_size *written)
+rex_result rex_source_write(rex_source *source, const void *data, rex_size len, rex_size *written)
 {
     rex_size available;
     rex_size drop;
@@ -296,8 +295,13 @@ rex_result rex_source_submit(rex_source *source, rex_u64 offset)
     return result;
 }
 
-rex_size rex_source_read(rex_source *source, rex_u64 offset, void *out,
-    rex_size capacity, rex_source_view *view)
+rex_size rex_source_read(
+    rex_source *source,
+    rex_u64 offset,
+    void *out,
+    rex_size capacity,
+    rex_source_view *view
+)
 {
     rex_size index;
     rex_size first;
@@ -307,13 +311,15 @@ rex_size rex_source_read(rex_source *source, rex_u64 offset, void *out,
     lock_source(source->mutex);
     if (view != NULL)
         *view = source->view;
-    if (source->data != NULL && capacity != 0U
-        && offset >= source->view.earliest_offset
+    if (source->data != NULL && capacity != 0U && offset >= source->view.earliest_offset
         && offset < source->view.next_offset) {
         available = source->view.next_offset - offset;
         length = available < capacity ? (rex_size)available : capacity;
-        index = ring_index(source->start,
-            (rex_size)(offset - source->view.earliest_offset), source->capacity);
+        index = ring_index(
+            source->start,
+            (rex_size)(offset - source->view.earliest_offset),
+            source->capacity
+        );
         first = source->capacity - index;
         if (first > length)
             first = length;
@@ -325,8 +331,12 @@ rex_size rex_source_read(rex_source *source, rex_u64 offset, void *out,
     return length;
 }
 
-static void fail_source(rex_source *source, rex_result result,
-    rex_source_error_stage stage, unsigned long native_error)
+static void fail_source(
+    rex_source *source,
+    rex_result result,
+    rex_source_error_stage stage,
+    unsigned long native_error
+)
 {
     if (source->view.result == REX_OK) {
         source->view.result = result;
@@ -335,8 +345,12 @@ static void fail_source(rex_source *source, rex_result result,
     }
 }
 
-void rex_source_finish(rex_source *source, rex_result result,
-    rex_source_error_stage stage, unsigned long native_error)
+void rex_source_finish(
+    rex_source *source,
+    rex_result result,
+    rex_source_error_stage stage,
+    unsigned long native_error
+)
 {
     lock_source(source->mutex);
     if (source->view.capture == REX_CAPTURE_OPEN) {
@@ -349,8 +363,13 @@ void rex_source_finish(rex_source *source, rex_result result,
     unlock_source(source->mutex);
 }
 
-void rex_source_exited(rex_source *source, int code, int signal_number,
-    rex_result wait_result, unsigned long native_error)
+void rex_source_exited(
+    rex_source *source,
+    int code,
+    int signal_number,
+    rex_result wait_result,
+    unsigned long native_error
+)
 {
     lock_source(source->mutex);
     if (source->view.process == REX_PROCESS_RUNNING) {

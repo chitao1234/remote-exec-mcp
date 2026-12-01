@@ -33,8 +33,8 @@ void rex_fs_error_clear(rex_fs_error *err)
     err->native = 0;
 }
 
-static void fs_error_set(rex_fs_error *err, rex_fs_reason reason,
-    rex_fs_native_domain domain, int native)
+static void
+fs_error_set(rex_fs_error *err, rex_fs_reason reason, rex_fs_native_domain domain, int native)
 {
     if (err == NULL)
         return;
@@ -136,12 +136,7 @@ rex_result rex_fs_stat(const char *path, rex_fs_meta *out, rex_fs_error *err)
     return REX_OK;
 }
 
-rex_result rex_fs_realpath(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-)
+rex_result rex_fs_realpath(const char *path, char *out, rex_size capacity, rex_fs_error *err)
 {
     char resolved[PATH_MAX];
     rex_size length;
@@ -166,12 +161,8 @@ rex_result rex_fs_realpath(
     return REX_OK;
 }
 
-rex_result rex_fs_resolve_absolute(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-)
+rex_result
+rex_fs_resolve_absolute(const char *path, char *out, rex_size capacity, rex_fs_error *err)
 {
     char *work;
     const char *cursor;
@@ -245,12 +236,7 @@ rex_result rex_fs_resolve_absolute(
     return result;
 }
 
-rex_result rex_fs_resolve_entry(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-)
+rex_result rex_fs_resolve_entry(const char *path, char *out, rex_size capacity, rex_fs_error *err)
 {
     char parent[PATH_MAX + 1U];
     rex_size length;
@@ -269,10 +255,8 @@ rex_result rex_fs_resolve_entry(
     leaf = path + length;
     while (leaf > path && leaf[-1] != '/')
         --leaf;
-    if (leaf == path + length
-        || (length - (rex_size)(leaf - path) == 1U && leaf[0] == '.')
-        || (length - (rex_size)(leaf - path) == 2U
-            && leaf[0] == '.' && leaf[1] == '.'))
+    if (leaf == path + length || (length - (rex_size)(leaf - path) == 1U && leaf[0] == '.')
+        || (length - (rex_size)(leaf - path) == 2U && leaf[0] == '.' && leaf[1] == '.'))
         return rex_fs_resolve_absolute(path, out, capacity, err);
     base = (rex_size)(leaf - path);
     if (length + 2U > sizeof(parent)) {
@@ -302,11 +286,7 @@ rex_result rex_fs_resolve_entry(
     return REX_OK;
 }
 
-rex_result rex_fs_open_read(
-    const char *path,
-    rex_fs_file **out,
-    rex_fs_error *err
-)
+rex_result rex_fs_open_read(const char *path, rex_fs_file **out, rex_fs_error *err)
 {
     rex_fs_file *file;
     int fd;
@@ -331,11 +311,7 @@ rex_result rex_fs_open_read(
     return REX_OK;
 }
 
-rex_result rex_fs_open_write(
-    const char *path,
-    rex_fs_file **out,
-    rex_fs_error *err
-)
+rex_result rex_fs_open_write(const char *path, rex_fs_file **out, rex_fs_error *err)
 {
     rex_fs_file *file;
     int fd;
@@ -363,13 +339,8 @@ rex_result rex_fs_open_write(
     return REX_OK;
 }
 
-rex_result rex_fs_read(
-    rex_fs_file *file,
-    void *data,
-    rex_size capacity,
-    rex_size *got,
-    rex_fs_error *err
-)
+rex_result
+rex_fs_read(rex_fs_file *file, void *data, rex_size capacity, rex_size *got, rex_fs_error *err)
 {
     ssize_t result;
 
@@ -464,12 +435,7 @@ rex_result rex_fs_unlink(const char *path, rex_fs_error *err)
     return REX_OK;
 }
 
-rex_result rex_fs_readlink(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-)
+rex_result rex_fs_readlink(const char *path, char *out, rex_size capacity, rex_fs_error *err)
 {
     ssize_t length;
 
@@ -489,11 +455,7 @@ rex_result rex_fs_readlink(
     return REX_OK;
 }
 
-rex_result rex_fs_symlink(
-    const char *target,
-    const char *path,
-    rex_fs_error *err
-)
+rex_result rex_fs_symlink(const char *target, const char *path, rex_fs_error *err)
 {
     rex_fs_error_clear(err);
     if (target == NULL || path == NULL) {
@@ -517,11 +479,7 @@ rex_result rex_fs_chmod(const char *path, rex_u32 mode, rex_fs_error *err)
     return REX_OK;
 }
 
-rex_result rex_fs_opendir(
-    const char *path,
-    rex_fs_dir **out,
-    rex_fs_error *err
-)
+rex_result rex_fs_opendir(const char *path, rex_fs_dir **out, rex_fs_error *err)
 {
     rex_fs_dir *dir;
 
@@ -628,11 +586,7 @@ int rex_fs_name_equal(const char *left, const char *right)
     return strcmp(left, right) == 0;
 }
 
-static int next_component(
-    const char **cursor,
-    const char **start,
-    rex_size *length
-)
+static int next_component(const char **cursor, const char **start, rex_size *length)
 {
     const char *value = *cursor;
 

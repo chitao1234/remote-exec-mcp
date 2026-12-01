@@ -182,6 +182,7 @@ cargo test --workspace
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 crates/remote-exec-daemon-cpp/scripts/clang_format.sh check
+crates/remote-exec-daemon-c89/scripts/clang_format.sh check
 ```
 
 Also run relevant C++ checks when touching C++ code. For Windows behavior,
@@ -198,7 +199,10 @@ Before every commit, `cargo fmt --all --check` must pass. If a formatting issue
 is found after committing, fix it in a separate formatting commit. Format C++
 sources, headers, and tests with
 `crates/remote-exec-daemon-cpp/scripts/clang_format.sh format` before committing
-those changes; its `check` mode must pass.
+those changes; its `check` mode must pass. Format C89 sources, headers, tests,
+and generated C files with
+`crates/remote-exec-daemon-c89/scripts/clang_format.sh format`; its `check` mode
+must pass.
 
 ## Editing Notes
 

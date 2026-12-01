@@ -9,8 +9,7 @@
 #if defined(__OS2__) || defined(__EMX__)
 #define REX_PLATFORM_OS2 1
 #elif defined(__unix__) || defined(__unix) || defined(__linux__) \
-    || (defined(__APPLE__) && defined(__MACH__)) \
-    || defined(__FreeBSD__) || defined(__NetBSD__) \
+    || (defined(__APPLE__) && defined(__MACH__)) || defined(__FreeBSD__) || defined(__NetBSD__) \
     || defined(__OpenBSD__) || defined(__DragonFly__)
 #define REX_PLATFORM_POSIX 1
 #if defined(__linux__)

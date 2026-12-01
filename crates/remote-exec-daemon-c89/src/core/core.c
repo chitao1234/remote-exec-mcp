@@ -23,12 +23,7 @@ const char *rex_stop_reason_name(rex_stop_reason reason)
     }
 }
 
-rex_result rex_core_init(
-    rex_core *core,
-    rex_port *port,
-    const rex_config *config,
-    rex_error *err
-)
+rex_result rex_core_init(rex_core *core, rex_port *port, const rex_config *config, rex_error *err)
 {
     rex_u32 block_count;
     rex_result result;
@@ -173,8 +168,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         } while (copied != 0U);
         if (result != REX_OK)
             break;
-        if (view.capture == REX_CAPTURE_FAILED
-            || view.capture == REX_CAPTURE_CANCELLED
+        if (view.capture == REX_CAPTURE_FAILED || view.capture == REX_CAPTURE_CANCELLED
             || view.process == REX_PROCESS_WAIT_FAILED) {
             rex_log_line line;
 

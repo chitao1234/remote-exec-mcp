@@ -101,12 +101,9 @@ static rex_result append_ucs(rex_buf *out, const UniChar *text, size_t count)
     for (index = 0U; index < count; ++index) {
         rex_u32 value = (rex_u32)text[index];
         if (value >= 0xD800U && value <= 0xDBFFU) {
-            if (index + 1U < count
-                && text[index + 1U] >= 0xDC00U
-                && text[index + 1U] <= 0xDFFFU) {
-                value = 0x10000U
-                    + (((value - 0xD800U) << 10U)
-                       | ((rex_u32)text[index + 1U] - 0xDC00U));
+            if (index + 1U < count && text[index + 1U] >= 0xDC00U && text[index + 1U] <= 0xDFFFU) {
+                value =
+                    0x10000U + (((value - 0xD800U) << 10U) | ((rex_u32)text[index + 1U] - 0xDC00U));
                 ++index;
             } else {
                 value = 0xFFFDU;
@@ -126,12 +123,7 @@ static void codepage_name(ULONG codepage, UniChar *name)
     int length;
     int index;
 
-    length = snprintf(
-        text,
-        sizeof(text),
-        "IBM-%lu",
-        (unsigned long)codepage
-    );
+    length = snprintf(text, sizeof(text), "IBM-%lu", (unsigned long)codepage);
     if (length < 0)
         length = 0;
     if (length >= (int)sizeof(text))
@@ -177,14 +169,7 @@ static UconvObject create_conversion_object(ULONG codepage, int *poolable)
     memset(first, 0, sizeof(first));
     memset(other, 0, sizeof(other));
     memset(ranges, 0, sizeof(ranges));
-    if (UniQueryUconvObject(
-            object,
-            &attributes,
-            (size_t)sizeof(attributes),
-            first,
-            other,
-            ranges
-        )
+    if (UniQueryUconvObject(object, &attributes, (size_t)sizeof(attributes), first, other, ranges)
         == ULS_SUCCESS) {
         *poolable = poolable_esid(attributes.esid);
         attributes.version = 0U;
@@ -204,8 +189,7 @@ static UconvObject pool_take(ULONG codepage, int *poolable)
     UconvObject object;
 
     *poolable = 0;
-    if (pool_mutex_ready
-        && DosRequestMutexSem(pool_mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
+    if (pool_mutex_ready && DosRequestMutexSem(pool_mutex, SEM_INDEFINITE_WAIT) == NO_ERROR) {
         link = &pool_free;
         while (*link != NULL) {
             entry = *link;
@@ -296,8 +280,7 @@ static ULONG *query_codepages(ULONG *count)
                 capacity *= 2UL;
             if (capacity > REX_PLAN_MAX_CODEPAGES)
                 capacity = REX_PLAN_MAX_CODEPAGES;
-            if (capacity >= REX_PLAN_MAX_CODEPAGES
-                && needed > REX_PLAN_MAX_CODEPAGES) {
+            if (capacity >= REX_PLAN_MAX_CODEPAGES && needed > REX_PLAN_MAX_CODEPAGES) {
                 /* The system returned more entries than the local cap; do
                    not return an incomplete list as if it were complete. */
                 free(list);
@@ -347,10 +330,7 @@ static int ensure_plan(rex_error *err)
     plan->primary = primary;
     plan->primary_utf8 = (primary == REX_CP_UTF8) ? 1 : 0;
     if (count > 1UL) {
-        plan->fallbacks = (ULONG *)calloc(
-            (rex_size)(count - 1UL),
-            sizeof(ULONG)
-        );
+        plan->fallbacks = (ULONG *)calloc((rex_size)(count - 1UL), sizeof(ULONG));
         if (plan->fallbacks == NULL) {
             free(codepages);
             free(plan);
@@ -363,9 +343,7 @@ static int ensure_plan(rex_error *err)
         int duplicate = 0;
         if (candidate == 0UL || candidate == primary)
             continue;
-        for (fallback_index = 0U;
-             fallback_index < fallback_count;
-             ++fallback_index) {
+        for (fallback_index = 0U; fallback_index < fallback_count; ++fallback_index) {
             if (plan->fallbacks[fallback_index] == candidate) {
                 duplicate = 1;
                 break;
@@ -387,10 +365,7 @@ static void prepare_encoding(rex_encoding *encoding)
     encoding->prepared = 1U;
     if (encoding->identity)
         return;
-    encoding->primary.object = pool_take(
-        encoding->plan->primary,
-        &encoding->primary.poolable
-    );
+    encoding->primary.object = pool_take(encoding->plan->primary, &encoding->primary.poolable);
 }
 
 typedef enum {
@@ -434,14 +409,7 @@ static rex_convert_status convert_with_object(
     inbytes = len;
     ucs_out = ucs;
     outchars = capacity;
-    rc = UniUconvToUcs(
-        object,
-        &input,
-        &inbytes,
-        &ucs_out,
-        &outchars,
-        &substitutions
-    );
+    rc = UniUconvToUcs(object, &input, &inbytes, &ucs_out, &outchars, &substitutions);
     {
         size_t written = capacity - outchars;
         if (rc == ULS_SUCCESS && substitutions == 0U) {
@@ -477,13 +445,8 @@ static rex_convert_status convert_with_object(
     return REX_CONVERT_FAILED;
 }
 
-static rex_result sanitize_utf8(
-    const rex_u8 *data,
-    rex_size len,
-    rex_buf *carry,
-    rex_buf *out,
-    rex_bool flush
-)
+static rex_result
+sanitize_utf8(const rex_u8 *data, rex_size len, rex_buf *carry, rex_buf *out, rex_bool flush)
 {
     rex_size offset = 0U;
 
@@ -594,10 +557,8 @@ rex_result rex_encoding_create(rex_encoding **out, rex_error *err)
     encoding->plan = encoding_plan;
     encoding->identity = encoding_plan->primary_utf8;
     if (encoding_plan->fallback_count != 0U) {
-        encoding->fallbacks = (rex_encoding_object *)calloc(
-            encoding_plan->fallback_count,
-            sizeof(rex_encoding_object)
-        );
+        encoding->fallbacks = (rex_encoding_object *)
+            calloc(encoding_plan->fallback_count, sizeof(rex_encoding_object));
     }
     *out = encoding;
     return REX_OK;
@@ -610,15 +571,10 @@ void rex_encoding_destroy(rex_encoding *encoding)
     if (encoding == NULL)
         return;
     if (encoding->primary.object != NULL) {
-        pool_put(
-            encoding->plan->primary,
-            encoding->primary.object,
-            encoding->primary.poolable
-        );
+        pool_put(encoding->plan->primary, encoding->primary.object, encoding->primary.poolable);
     }
     for (index = 0U; index < encoding->plan->fallback_count; ++index) {
-        if (encoding->fallbacks != NULL
-            && encoding->fallbacks[index].object != NULL) {
+        if (encoding->fallbacks != NULL && encoding->fallbacks[index].object != NULL) {
             pool_put(
                 encoding->plan->fallbacks[index],
                 encoding->fallbacks[index].object,
@@ -702,28 +658,15 @@ rex_result rex_encoding_output(
                 rex_buf_free(&raw);
                 return result;
             }
-            if (consumed > raw.len
-                || raw.len - consumed > REX_CONVERT_MAX_CARRY) {
+            if (consumed > raw.len || raw.len - consumed > REX_CONVERT_MAX_CARRY) {
                 /* Never let a stuck conversion turn the carry into an
                    unbounded copy of the input. */
-                result = fallback_utf8(
-                    encoding,
-                    raw.data,
-                    raw.len,
-                    carry,
-                    out,
-                    flush,
-                    used_fallback
-                );
+                result =
+                    fallback_utf8(encoding, raw.data, raw.len, carry, out, flush, used_fallback);
                 rex_buf_free(&raw);
                 return result;
             }
-            result = rex_buf_append(
-                carry,
-                raw.data + consumed,
-                raw.len - consumed,
-                err
-            );
+            result = rex_buf_append(carry, raw.data + consumed, raw.len - consumed, err);
             rex_buf_free(&raw);
             return result;
         }
@@ -754,12 +697,7 @@ rex_result rex_encoding_output(
             &consumed
         );
         if (status == REX_CONVERT_OK) {
-            result = rex_buf_append(
-                out,
-                fallback_output.data,
-                fallback_output.len,
-                err
-            );
+            result = rex_buf_append(out, fallback_output.data, fallback_output.len, err);
             if (result == REX_OK && used_fallback != NULL)
                 *used_fallback = REX_TRUE;
             rex_buf_free(&fallback_output);
@@ -769,15 +707,7 @@ rex_result rex_encoding_output(
         rex_buf_free(&fallback_output);
     }
 
-    result = fallback_utf8(
-        encoding,
-        raw.data,
-        raw.len,
-        carry,
-        out,
-        flush,
-        used_fallback
-    );
+    result = fallback_utf8(encoding, raw.data, raw.len, carry, out, flush, used_fallback);
     rex_buf_free(&raw);
     return result;
 }
@@ -824,8 +754,7 @@ rex_result rex_encoding_input(const char *text, char **out, rex_error *err)
     if (!ensure_plan(err))
         return REX_ERR_NOMEM;
     bytes = strlen(text);
-    if (encoding_plan->primary == REX_CP_UTF8
-        || all_ascii((const rex_u8 *)text, bytes)) {
+    if (encoding_plan->primary == REX_CP_UTF8 || all_ascii((const rex_u8 *)text, bytes)) {
         result = copy_input_string(text);
         if (result == NULL) {
             rex_error_set(err, REX_ERR_NOMEM, "input conversion allocation failed");
@@ -858,14 +787,7 @@ rex_result rex_encoding_input(const char *text, char **out, rex_error *err)
     inbytes = bytes;
     ucs_output = ucs;
     outchars = capacity;
-    rc = UniUconvToUcs(
-        utf8_object,
-        &input,
-        &inbytes,
-        &ucs_output,
-        &outchars,
-        &substitutions
-    );
+    rc = UniUconvToUcs(utf8_object, &input, &inbytes, &ucs_output, &outchars, &substitutions);
     written = capacity - outchars;
     if (rc != ULS_SUCCESS || inbytes != 0U || substitutions != 0U) {
         pool_put(REX_CP_UTF8, utf8_object, utf8_poolable);
@@ -889,24 +811,13 @@ rex_result rex_encoding_input(const char *text, char **out, rex_error *err)
     output = result;
     outbytes = encoded - 1U;
     substitutions = 0U;
-    rc = UniUconvFromUcs(
-        target_object,
-        &ucs_input,
-        &inchars,
-        &output,
-        &outbytes,
-        &substitutions
-    );
+    rc = UniUconvFromUcs(target_object, &ucs_input, &inchars, &output, &outbytes, &substitutions);
     if (rc != ULS_SUCCESS || inchars != 0U || substitutions != 0U) {
         pool_put(REX_CP_UTF8, utf8_object, utf8_poolable);
         pool_put(encoding_plan->primary, target_object, target_poolable);
         free(ucs);
         free(result);
-        rex_error_set(
-            err,
-            REX_ERR_INVALID,
-            "command cannot be encoded in the process codepage"
-        );
+        rex_error_set(err, REX_ERR_INVALID, "command cannot be encoded in the process codepage");
         return REX_ERR_INVALID;
     }
     result[(encoded - 1U) - outbytes] = '\0';

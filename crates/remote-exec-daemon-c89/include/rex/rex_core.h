@@ -24,12 +24,7 @@ typedef struct {
 
 const char *rex_stop_reason_name(rex_stop_reason reason);
 
-rex_result rex_core_init(
-    rex_core *core,
-    rex_port *port,
-    const rex_config *config,
-    rex_error *err
-);
+rex_result rex_core_init(rex_core *core, rex_port *port, const rex_config *config, rex_error *err);
 void rex_core_shutdown(rex_core *core);
 void rex_core_request_stop(rex_core *core);
 rex_result rex_core_self_test(rex_core *core, rex_error *err);

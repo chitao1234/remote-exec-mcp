@@ -6,41 +6,21 @@
 
 typedef struct rex_net rex_net;
 
-rex_result rex_net_connect(
-    const char *host,
-    rex_u16 port,
-    rex_u32 timeout_ms,
-    rex_net **out,
-    rex_error *err
-);
+rex_result
+rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **out, rex_error *err);
 /* Binds and listens on all local interfaces when host is NULL or empty.
    A zero port selects an ephemeral port and reports the bound port in
    *port_out. */
-rex_result rex_net_listen(
-    const char *host,
-    rex_u16 port,
-    rex_net **out,
-    rex_u16 *port_out,
-    rex_error *err
-);
+rex_result
+rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out, rex_error *err);
 /* Waits up to timeout_ms for an inbound connection. */
-rex_result rex_net_accept(
-    rex_net *listener,
-    rex_u32 timeout_ms,
-    rex_net **out,
-    rex_error *err
-);
+rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, rex_error *err);
 rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err);
 rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err);
 /* Progress returns REX_OK with *sent > 0, possibly less than len.
    REX_ERR_AGAIN means the socket would block and *sent == 0. */
-rex_result rex_net_send_partial(
-    rex_net *net,
-    const void *data,
-    rex_size len,
-    rex_size *sent,
-    rex_error *err
-);
+rex_result
+rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sent, rex_error *err);
 /* Returns REX_ERR_TIMEOUT when no bytes arrive in time; *got == 0 means EOF. */
 rex_result rex_net_recv(
     rex_net *net,

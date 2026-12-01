@@ -5,12 +5,12 @@
 
 static int failures;
 
-#define CHECK(cond)                                                                  \
-    do {                                                                             \
-        if (!(cond)) {                                                               \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
-            ++failures;                                                              \
-        }                                                                            \
+#define CHECK(cond) \
+    do { \
+        if (!(cond)) { \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures; \
+        } \
     } while (0)
 
 static void make_header(
@@ -48,23 +48,22 @@ static void pump(rex_yamux *from, rex_yamux *to)
 static void test_header(void)
 {
     rex_u8 encoded[REX_YAMUX_HEADER_LEN];
-    static const rex_u8 expected[REX_YAMUX_HEADER_LEN] = {
-        0x00U, 0x00U, 0x00U, 0x0FU, 0x01U, 0x02U,
-        0x03U, 0x04U, 0x00U, 0x00U, 0x12U, 0x34U
-    };
+    static const rex_u8 expected[REX_YAMUX_HEADER_LEN] =
+        {0x00U, 0x00U, 0x00U, 0x0FU, 0x01U, 0x02U, 0x03U, 0x04U, 0x00U, 0x00U, 0x12U, 0x34U};
     rex_yamux_header header;
     rex_yamux_header decoded;
 
     header.version = REX_YAMUX_VERSION;
     header.type = REX_YAMUX_DATA;
-    header.flags = REX_YAMUX_FLAG_SYN | REX_YAMUX_FLAG_ACK | REX_YAMUX_FLAG_FIN
-                   | REX_YAMUX_FLAG_RST;
+    header.flags =
+        REX_YAMUX_FLAG_SYN | REX_YAMUX_FLAG_ACK | REX_YAMUX_FLAG_FIN | REX_YAMUX_FLAG_RST;
     header.stream_id = 0x01020304U;
     header.length = 0x00001234U;
     rex_yamux_encode_header(encoded, &header);
     CHECK(memcmp(encoded, expected, sizeof(expected)) == 0);
-    CHECK(rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
-          == REX_YAMUX_HEADER_OK);
+    CHECK(
+        rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded) == REX_YAMUX_HEADER_OK
+    );
     CHECK(decoded.version == REX_YAMUX_VERSION);
     CHECK(decoded.type == REX_YAMUX_DATA);
     CHECK(decoded.flags == header.flags);
@@ -72,21 +71,26 @@ static void test_header(void)
     CHECK(decoded.length == header.length);
 
     encoded[0] = 1U;
-    CHECK(rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
-          == REX_YAMUX_HEADER_BAD_VERSION);
+    CHECK(
+        rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
+        == REX_YAMUX_HEADER_BAD_VERSION
+    );
     encoded[0] = REX_YAMUX_VERSION;
     encoded[1] = 4U;
-    CHECK(rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
-          == REX_YAMUX_HEADER_BAD_TYPE);
+    CHECK(
+        rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
+        == REX_YAMUX_HEADER_BAD_TYPE
+    );
     encoded[1] = REX_YAMUX_DATA;
     encoded[8] = 0x00U;
     encoded[9] = 0x00U;
     encoded[10] = 0x40U;
     encoded[11] = 0x01U;
-    CHECK(rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
-          == REX_YAMUX_HEADER_DATA_TOO_LARGE);
-    CHECK(rex_yamux_decode_header(encoded, 11U, 16384U, &decoded)
-          == REX_YAMUX_HEADER_TRUNCATED);
+    CHECK(
+        rex_yamux_decode_header(encoded, sizeof(encoded), 16384U, &decoded)
+        == REX_YAMUX_HEADER_DATA_TOO_LARGE
+    );
+    CHECK(rex_yamux_decode_header(encoded, 11U, 16384U, &decoded) == REX_YAMUX_HEADER_TRUNCATED);
 }
 
 static rex_yamux *make_peer(rex_yamux_mode mode, const rex_yamux_config *config)
@@ -113,8 +117,7 @@ static void test_establish_stream(void)
     rex_buf_init(&syn);
     CHECK(rex_yamux_take_output(client, &syn, NULL) == REX_OK);
     CHECK(syn.len == REX_YAMUX_HEADER_LEN);
-    CHECK(rex_yamux_decode_header(syn.data, syn.len, 16384U, &header)
-          == REX_YAMUX_HEADER_OK);
+    CHECK(rex_yamux_decode_header(syn.data, syn.len, 16384U, &header) == REX_YAMUX_HEADER_OK);
     CHECK(header.type == REX_YAMUX_DATA);
     CHECK(header.flags == REX_YAMUX_FLAG_SYN);
     CHECK(header.stream_id == stream_id);
@@ -130,8 +133,7 @@ static void test_establish_stream(void)
     rex_buf_init(&ack);
     CHECK(rex_yamux_take_output(server, &ack, NULL) == REX_OK);
     CHECK(ack.len == REX_YAMUX_HEADER_LEN);
-    CHECK(rex_yamux_decode_header(ack.data, ack.len, 16384U, &header)
-          == REX_YAMUX_HEADER_OK);
+    CHECK(rex_yamux_decode_header(ack.data, ack.len, 16384U, &header) == REX_YAMUX_HEADER_OK);
     CHECK(header.type == REX_YAMUX_WINDOW_UPDATE);
     CHECK(header.flags == REX_YAMUX_FLAG_ACK);
     CHECK(header.stream_id == stream_id);
@@ -158,15 +160,10 @@ static void test_data_and_fin(void)
     rex_yamux_event_release(&event);
     pump(server, client);
 
-    CHECK(rex_yamux_write_stream(
-              client,
-              stream_id,
-              (const rex_u8 *)"hello",
-              5U,
-              &accepted,
-              NULL
-          )
-          == REX_OK);
+    CHECK(
+        rex_yamux_write_stream(client, stream_id, (const rex_u8 *)"hello", 5U, &accepted, NULL)
+        == REX_OK
+    );
     CHECK(accepted == 5U);
     CHECK(rex_yamux_send_window(client, stream_id) == REX_YAMUX_INITIAL_WINDOW - 5U);
     pump(client, server);
@@ -221,15 +218,10 @@ static void test_late_data_after_close(void)
 
     /* The client's send half stays open: data plus FIN retire the stream
        on the server while the data event is still queued. */
-    CHECK(rex_yamux_write_stream(
-              client,
-              stream_id,
-              (const rex_u8 *)"late",
-              4U,
-              &accepted,
-              NULL
-          )
-          == REX_OK);
+    CHECK(
+        rex_yamux_write_stream(client, stream_id, (const rex_u8 *)"late", 4U, &accepted, NULL)
+        == REX_OK
+    );
     CHECK(accepted == 4U);
     CHECK(rex_yamux_finish_stream(client, stream_id, NULL) == REX_OK);
     pump(client, server);
@@ -271,8 +263,7 @@ static void test_window_update(void)
     pump(server, client);
 
     memset(data, 0x5A, sizeof(data));
-    CHECK(rex_yamux_write_stream(client, stream_id, data, sizeof(data), &accepted, NULL)
-          == REX_OK);
+    CHECK(rex_yamux_write_stream(client, stream_id, data, sizeof(data), &accepted, NULL) == REX_OK);
     CHECK(accepted == sizeof(data));
     CHECK(rex_yamux_send_window(client, stream_id) == 4096U);
     pump(client, server);
@@ -332,15 +323,10 @@ static void test_pending_accounting(void)
     for (index = 0U; index < 2U; ++index) {
         rex_size received = 0U;
 
-        CHECK(rex_yamux_write_stream(
-                  client,
-                  ids[index],
-                  data,
-                  sizeof(data),
-                  &accepted,
-                  NULL
-              )
-              == REX_OK);
+        CHECK(
+            rex_yamux_write_stream(client, ids[index], data, sizeof(data), &accepted, NULL)
+            == REX_OK
+        );
         CHECK(accepted == sizeof(data));
         pump(client, server);
         while (received < sizeof(data)) {
@@ -349,8 +335,7 @@ static void test_pending_accounting(void)
             received += event.len;
             rex_yamux_event_release(&event);
         }
-        CHECK(rex_yamux_consume_stream(server, ids[index], sizeof(data), NULL)
-              == REX_OK);
+        CHECK(rex_yamux_consume_stream(server, ids[index], sizeof(data), NULL) == REX_OK);
     }
 
     /* Two pending window updates are queued. Once one is consumed, only
@@ -389,8 +374,10 @@ static void test_control_backpressure(void)
 
         CHECK(rex_yamux_open_stream(client, &id, NULL) == REX_OK);
         rex_yamux_discard_output(client);
-        CHECK(rex_yamux_write_stream(client, id, data, REX_SIZE_MAX,
-            &accepted, NULL) == REX_ERR_INVALID);
+        CHECK(
+            rex_yamux_write_stream(client, id, data, REX_SIZE_MAX, &accepted, NULL)
+            == REX_ERR_INVALID
+        );
         CHECK(accepted == 0U && !rex_yamux_failed(client));
         CHECK(rex_yamux_write_stream(client, id, data, sizeof(data), &accepted, NULL) == REX_OK);
         CHECK(accepted == sizeof(data));
@@ -398,8 +385,11 @@ static void test_control_backpressure(void)
         CHECK(accepted == 0U);
         CHECK(rex_yamux_send_window(client, id) == sizeof(data));
         CHECK(!rex_yamux_failed(client));
-        CHECK((resetting ? rex_yamux_reset_stream(client, id, NULL)
-            : rex_yamux_finish_stream(client, id, NULL)) == REX_OK);
+        CHECK(
+            (resetting ? rex_yamux_reset_stream(client, id, NULL)
+                       : rex_yamux_finish_stream(client, id, NULL))
+            == REX_OK
+        );
         CHECK(!rex_yamux_failed(client));
         CHECK(rex_yamux_open_stream(client, &id, NULL) == REX_ERR_AGAIN);
         CHECK(rex_yamux_output_bytes(client) == config.max_output_bytes + REX_YAMUX_HEADER_LEN);
@@ -408,8 +398,10 @@ static void test_control_backpressure(void)
         CHECK(memcmp(frame.body, data, sizeof(data)) == 0);
         rex_yamux_frame_release(&frame);
         CHECK(rex_yamux_next_frame(client, &frame));
-        CHECK(rex_yamux_decode_header(frame.header, sizeof(frame.header), sizeof(data),
-            &header) == REX_YAMUX_HEADER_OK);
+        CHECK(
+            rex_yamux_decode_header(frame.header, sizeof(frame.header), sizeof(data), &header)
+            == REX_YAMUX_HEADER_OK
+        );
         CHECK(header.flags == (resetting ? REX_YAMUX_FLAG_RST : REX_YAMUX_FLAG_FIN));
         rex_yamux_frame_release(&frame);
         CHECK(!rex_yamux_next_frame(client, &frame));
@@ -438,8 +430,10 @@ static void test_control_backpressure(void)
         rex_yamux_frame_release(&frame);
         CHECK(rex_yamux_write_stream(client, id, data, 1U, &accepted, NULL) == REX_ERR_AGAIN);
         CHECK(rex_yamux_next_frame(client, &frame));
-        CHECK(rex_yamux_decode_header(frame.header, sizeof(frame.header), sizeof(data),
-            &header) == REX_YAMUX_HEADER_OK);
+        CHECK(
+            rex_yamux_decode_header(frame.header, sizeof(frame.header), sizeof(data), &header)
+            == REX_YAMUX_HEADER_OK
+        );
         CHECK(header.type == REX_YAMUX_WINDOW_UPDATE);
         CHECK(header.length == sizeof(data));
         rex_yamux_frame_release(&frame);
@@ -472,10 +466,13 @@ static void test_control_input_saturation(void)
             rex_yamux_discard_output(server);
         }
         for (index = 0U; index < 40U; ++index)
-            make_header(input + index * REX_YAMUX_HEADER_LEN,
+            make_header(
+                input + index * REX_YAMUX_HEADER_LEN,
                 rejecting ? REX_YAMUX_DATA : REX_YAMUX_PING,
-                REX_YAMUX_FLAG_SYN, rejecting ? 1U + index * 2U : 0U,
-                rejecting ? 0U : index);
+                REX_YAMUX_FLAG_SYN,
+                rejecting ? 1U + index * 2U : 0U,
+                rejecting ? 0U : index
+            );
         CHECK(rex_yamux_input(server, input, sizeof(input), NULL) == REX_OK);
         CHECK(rex_yamux_input_blocked(server));
         CHECK(!rex_yamux_failed(server));
@@ -483,8 +480,10 @@ static void test_control_input_saturation(void)
         CHECK(rex_yamux_input(server, input, REX_YAMUX_HEADER_LEN, NULL) == REX_ERR_AGAIN);
         for (index = 0U; index < 40U; ++index) {
             CHECK(rex_yamux_next_frame(server, &frame));
-            CHECK(rex_yamux_decode_header(frame.header, sizeof(frame.header), 32U,
-                &header) == REX_YAMUX_HEADER_OK);
+            CHECK(
+                rex_yamux_decode_header(frame.header, sizeof(frame.header), 32U, &header)
+                == REX_YAMUX_HEADER_OK
+            );
             CHECK(header.flags == (rejecting ? REX_YAMUX_FLAG_RST : REX_YAMUX_FLAG_ACK));
             CHECK(rejecting ? header.stream_id == 1U + index * 2U : header.length == index);
             rex_yamux_frame_release(&frame);
@@ -522,8 +521,13 @@ static void test_credit_before_more_control_input(void)
     input[REX_YAMUX_HEADER_LEN] = 'x';
     CHECK(rex_yamux_input(server, input, REX_YAMUX_HEADER_LEN + 1U, NULL) == REX_OK);
     for (index = 0U; index < 40U; ++index)
-        make_header(input + index * REX_YAMUX_HEADER_LEN, REX_YAMUX_PING,
-            REX_YAMUX_FLAG_SYN, 0U, index);
+        make_header(
+            input + index * REX_YAMUX_HEADER_LEN,
+            REX_YAMUX_PING,
+            REX_YAMUX_FLAG_SYN,
+            0U,
+            index
+        );
     CHECK(rex_yamux_input(server, input, sizeof(input), NULL) == REX_OK);
     CHECK(rex_yamux_input_blocked(server));
     CHECK(rex_yamux_consume_stream(server, id, 1U, NULL) == REX_OK);
@@ -531,8 +535,15 @@ static void test_credit_before_more_control_input(void)
        receive credit queued while control input was already saturated. */
     for (index = 0U; index < 41U; ++index) {
         CHECK(rex_yamux_next_frame(server, &frame));
-        CHECK(rex_yamux_decode_header(frame.header, sizeof(frame.header),
-            config.max_frame_data, &header) == REX_YAMUX_HEADER_OK);
+        CHECK(
+            rex_yamux_decode_header(
+                frame.header,
+                sizeof(frame.header),
+                config.max_frame_data,
+                &header
+            )
+            == REX_YAMUX_HEADER_OK
+        );
         if (index == 16U) {
             CHECK(header.type == REX_YAMUX_WINDOW_UPDATE);
             CHECK(header.stream_id == id && header.length == 1U);
@@ -624,8 +635,8 @@ static void test_reset_and_ping(void)
 
 static void test_output_byte_stream(void)
 {
-    static const rex_size sends[] = { 3U, 10U, 4U, 19U, 7U };
-    static const rex_size charges[] = { 43U, 43U, 27U, 12U, 0U };
+    static const rex_size sends[] = {3U, 10U, 4U, 19U, 7U};
+    static const rex_size charges[] = {43U, 43U, 27U, 12U, 0U};
     static const rex_u8 data[] = "abcdefg";
     rex_yamux_config config;
     rex_yamux *client;
@@ -696,8 +707,9 @@ static void test_output_capacity_and_owner(void)
     client = make_peer(REX_YAMUX_MODE_CLIENT, &config);
     CHECK(rex_yamux_open_stream(client, &id, NULL) == REX_OK);
     rex_yamux_discard_output(client);
-    CHECK(rex_yamux_write_stream(client, id, (const rex_u8 *)"data", 4U,
-        &accepted, NULL) == REX_OK);
+    CHECK(
+        rex_yamux_write_stream(client, id, (const rex_u8 *)"data", 4U, &accepted, NULL) == REX_OK
+    );
     CHECK(rex_yamux_copy_output(client, out, sizeof(out), &copied, NULL) == REX_OK);
     CHECK(copied == 16U && rex_yamux_output_bytes(client) == 16U);
     CHECK(rex_yamux_write_stream(client, id, out, 1U, &accepted, NULL) == REX_ERR_AGAIN);
@@ -760,8 +772,13 @@ static void test_output_credit_snapshot(void)
         if (closing) {
             /* Removal drops only credit not yet committed to a wire header. */
             CHECK(rex_yamux_reset_stream(server, id, NULL) == REX_OK);
-            make_header(expected + REX_YAMUX_HEADER_LEN, REX_YAMUX_DATA,
-                REX_YAMUX_FLAG_RST, id, 0U);
+            make_header(
+                expected + REX_YAMUX_HEADER_LEN,
+                REX_YAMUX_DATA,
+                REX_YAMUX_FLAG_RST,
+                id,
+                0U
+            );
             CHECK(rex_yamux_copy_output(server, out, sizeof(out), &copied, NULL) == REX_OK);
             CHECK(copied == sizeof(expected) && memcmp(out, expected, sizeof(expected)) == 0);
             CHECK(rex_yamux_consume_output(server, 5U, NULL) == REX_OK);
@@ -812,13 +829,22 @@ static void test_output_control_progress(void)
     for (index = 0U; index < 40U; ++index) {
         rex_size position = index < 16U ? index : index + 1U;
 
-        make_header(input + index * REX_YAMUX_HEADER_LEN, REX_YAMUX_PING,
-            REX_YAMUX_FLAG_SYN, 0U, index);
-        make_header(expected + position * REX_YAMUX_HEADER_LEN, REX_YAMUX_PING,
-            REX_YAMUX_FLAG_ACK, 0U, index);
+        make_header(
+            input + index * REX_YAMUX_HEADER_LEN,
+            REX_YAMUX_PING,
+            REX_YAMUX_FLAG_SYN,
+            0U,
+            index
+        );
+        make_header(
+            expected + position * REX_YAMUX_HEADER_LEN,
+            REX_YAMUX_PING,
+            REX_YAMUX_FLAG_ACK,
+            0U,
+            index
+        );
     }
-    make_header(expected + 16U * REX_YAMUX_HEADER_LEN,
-        REX_YAMUX_WINDOW_UPDATE, 0U, id, 1U);
+    make_header(expected + 16U * REX_YAMUX_HEADER_LEN, REX_YAMUX_WINDOW_UPDATE, 0U, id, 1U);
     CHECK(rex_yamux_input(server, input, sizeof(input), NULL) == REX_OK);
     CHECK(rex_yamux_input_blocked(server));
     CHECK(rex_yamux_consume_stream(server, id, 1U, NULL) == REX_OK);
@@ -891,7 +917,6 @@ static void test_server_initiated_stream(void)
     rex_yamux_destroy(server);
 }
 
-
 #if defined(REX_YAMUX_TEST)
 static void test_event_compaction(void)
 {
@@ -963,15 +988,10 @@ static void test_event_failures(void)
     CHECK(rex_yamux_input(client, ack.data, ack.len, NULL) == REX_OK);
     rex_buf_free(&ack);
 
-    CHECK(rex_yamux_write_stream(
-              client,
-              stream_id,
-              (const rex_u8 *)"x",
-              1U,
-              &accepted,
-              NULL
-          )
-          == REX_OK);
+    CHECK(
+        rex_yamux_write_stream(client, stream_id, (const rex_u8 *)"x", 1U, &accepted, NULL)
+        == REX_OK
+    );
     rex_buf_init(&data);
     CHECK(rex_yamux_take_output(client, &data, NULL) == REX_OK);
     rex_yamux_test_fail_data(1);

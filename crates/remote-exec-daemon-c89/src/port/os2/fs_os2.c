@@ -31,8 +31,8 @@ void rex_fs_error_clear(rex_fs_error *err)
     err->native = 0;
 }
 
-static void fs_error_set(rex_fs_error *err, rex_fs_reason reason,
-    rex_fs_native_domain domain, int native)
+static void
+fs_error_set(rex_fs_error *err, rex_fs_reason reason, rex_fs_native_domain domain, int native)
 {
     if (err == NULL)
         return;
@@ -129,16 +129,10 @@ static void fill_meta(const FILESTATUS3 *st, rex_fs_meta *out)
 {
     out->size = (rex_u64)st->cbFile;
     out->mode = 0U;
-    out->kind = (st->attrFile & FILE_DIRECTORY)
-        ? REX_FS_KIND_DIRECTORY
-        : REX_FS_KIND_FILE;
+    out->kind = (st->attrFile & FILE_DIRECTORY) ? REX_FS_KIND_DIRECTORY : REX_FS_KIND_FILE;
 }
 
-static rex_result query_path(
-    const char *path,
-    rex_fs_meta *out,
-    rex_fs_error *err
-)
+static rex_result query_path(const char *path, rex_fs_meta *out, rex_fs_error *err)
 {
     FILESTATUS3 status;
     APIRET rc;
@@ -166,12 +160,7 @@ rex_result rex_fs_stat(const char *path, rex_fs_meta *out, rex_fs_error *err)
     return query_path(path, out, err);
 }
 
-rex_result rex_fs_realpath(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-)
+rex_result rex_fs_realpath(const char *path, char *out, rex_size capacity, rex_fs_error *err)
 {
     rex_fs_error_clear(err);
     if (path == NULL || out == NULL || capacity == 0U) {
@@ -188,12 +177,8 @@ rex_result rex_fs_realpath(
     return REX_OK;
 }
 
-rex_result rex_fs_resolve_absolute(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-)
+rex_result
+rex_fs_resolve_absolute(const char *path, char *out, rex_size capacity, rex_fs_error *err)
 {
     rex_fs_error_clear(err);
     if (path == NULL || out == NULL || capacity == 0U) {
@@ -214,22 +199,13 @@ rex_result rex_fs_resolve_absolute(
     return REX_OK;
 }
 
-rex_result rex_fs_resolve_entry(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-)
+rex_result rex_fs_resolve_entry(const char *path, char *out, rex_size capacity, rex_fs_error *err)
 {
     /* This backend exposes no symlink entries. */
     return rex_fs_resolve_absolute(path, out, capacity, err);
 }
 
-rex_result rex_fs_open_read(
-    const char *path,
-    rex_fs_file **out,
-    rex_fs_error *err
-)
+rex_result rex_fs_open_read(const char *path, rex_fs_file **out, rex_fs_error *err)
 {
     rex_fs_file *file;
     FILE *handle;
@@ -254,11 +230,7 @@ rex_result rex_fs_open_read(
     return REX_OK;
 }
 
-rex_result rex_fs_open_write(
-    const char *path,
-    rex_fs_file **out,
-    rex_fs_error *err
-)
+rex_result rex_fs_open_write(const char *path, rex_fs_file **out, rex_fs_error *err)
 {
     rex_fs_file *file;
     FILE *handle;
@@ -286,13 +258,8 @@ rex_result rex_fs_open_write(
     return REX_OK;
 }
 
-rex_result rex_fs_read(
-    rex_fs_file *file,
-    void *data,
-    rex_size capacity,
-    rex_size *got,
-    rex_fs_error *err
-)
+rex_result
+rex_fs_read(rex_fs_file *file, void *data, rex_size capacity, rex_size *got, rex_fs_error *err)
 {
     size_t read;
     int saved;
@@ -399,12 +366,7 @@ rex_result rex_fs_unlink(const char *path, rex_fs_error *err)
     return REX_OK;
 }
 
-rex_result rex_fs_readlink(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-)
+rex_result rex_fs_readlink(const char *path, char *out, rex_size capacity, rex_fs_error *err)
 {
     REX_UNUSED(path);
     REX_UNUSED(out);
@@ -414,11 +376,7 @@ rex_result rex_fs_readlink(
     return REX_ERR_UNSUPPORTED;
 }
 
-rex_result rex_fs_symlink(
-    const char *target,
-    const char *path,
-    rex_fs_error *err
-)
+rex_result rex_fs_symlink(const char *target, const char *path, rex_fs_error *err)
 {
     REX_UNUSED(target);
     REX_UNUSED(path);
@@ -435,11 +393,7 @@ rex_result rex_fs_chmod(const char *path, rex_u32 mode, rex_fs_error *err)
     return REX_OK;
 }
 
-rex_result rex_fs_opendir(
-    const char *path,
-    rex_fs_dir **out,
-    rex_fs_error *err
-)
+rex_result rex_fs_opendir(const char *path, rex_fs_dir **out, rex_fs_error *err)
 {
     rex_fs_dir *dir;
     rex_size length;
@@ -508,12 +462,7 @@ rex_result rex_fs_readdir(
         dir->first = 0;
     } else {
         dir->count = 1U;
-        rc = DosFindNext(
-            dir->hdir,
-            &dir->buffer,
-            sizeof(dir->buffer),
-            &dir->count
-        );
+        rc = DosFindNext(dir->hdir, &dir->buffer, sizeof(dir->buffer), &dir->count);
     }
     if (rc == ERROR_NO_MORE_FILES)
         return REX_OK;
@@ -531,9 +480,7 @@ rex_result rex_fs_readdir(
         return rex_fs_readdir(dir, name, capacity, meta, has_entry, err);
     meta->size = (rex_u64)dir->buffer.cbFile;
     meta->mode = 0U;
-    meta->kind = (dir->buffer.attrFile & FILE_DIRECTORY)
-        ? REX_FS_KIND_DIRECTORY
-        : REX_FS_KIND_FILE;
+    meta->kind = (dir->buffer.attrFile & FILE_DIRECTORY) ? REX_FS_KIND_DIRECTORY : REX_FS_KIND_FILE;
     *has_entry = 1;
     return REX_OK;
 }
@@ -548,13 +495,8 @@ void rex_fs_close_dir(rex_fs_dir *dir)
     free(dir);
 }
 
-
-static int name_equal_length(
-    const char *left,
-    rex_size left_length,
-    const char *right,
-    rex_size right_length
-)
+static int
+name_equal_length(const char *left, rex_size left_length, const char *right, rex_size right_length)
 {
     COUNTRYCODE country;
     char *left_copy;
@@ -584,8 +526,9 @@ static int name_equal_length(
     country.codepage = 0U;
     left_rc = DosMapCase((ULONG)left_length, &country, left_copy);
     right_rc = DosMapCase((ULONG)right_length, &country, right_copy);
-    equal = (left_rc == NO_ERROR && right_rc == NO_ERROR
-        && memcmp(left_copy, right_copy, left_length) == 0);
+    equal =
+        (left_rc == NO_ERROR && right_rc == NO_ERROR
+         && memcmp(left_copy, right_copy, left_length) == 0);
     free(left_copy);
     free(right_copy);
     return equal;
@@ -595,19 +538,10 @@ int rex_fs_name_equal(const char *left, const char *right)
 {
     if (left == NULL || right == NULL)
         return left == right;
-    return name_equal_length(
-        left,
-        strlen(left),
-        right,
-        strlen(right)
-    );
+    return name_equal_length(left, strlen(left), right, strlen(right));
 }
 
-static int next_path_component(
-    const char **cursor,
-    const char **start,
-    rex_size *length
-)
+static int next_path_component(const char **cursor, const char **start, rex_size *length)
 {
     const char *value = *cursor;
 
@@ -639,25 +573,12 @@ int rex_fs_path_overlap(const char *left, const char *right)
     left_cursor = left;
     right_cursor = right;
     for (;;) {
-        int has_left = next_path_component(
-            &left_cursor,
-            &left_component,
-            &left_length
-        );
-        int has_right = next_path_component(
-            &right_cursor,
-            &right_component,
-            &right_length
-        );
+        int has_left = next_path_component(&left_cursor, &left_component, &left_length);
+        int has_right = next_path_component(&right_cursor, &right_component, &right_length);
 
         if (!has_left || !has_right)
             return 1;
-        if (!name_equal_length(
-                left_component,
-                left_length,
-                right_component,
-                right_length
-            ))
+        if (!name_equal_length(left_component, left_length, right_component, right_length))
             return 0;
     }
 }

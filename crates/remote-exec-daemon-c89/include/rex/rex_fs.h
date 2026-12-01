@@ -54,57 +54,22 @@ void rex_fs_error_clear(rex_fs_error *err);
 int rex_fs_name_equal(const char *left, const char *right);
 int rex_fs_path_overlap(const char *left, const char *right);
 
-rex_result rex_fs_lstat(
-    const char *path,
-    rex_fs_meta *out,
-    rex_fs_error *err
-);
-rex_result rex_fs_stat(
-    const char *path,
-    rex_fs_meta *out,
-    rex_fs_error *err
-);
+rex_result rex_fs_lstat(const char *path, rex_fs_meta *out, rex_fs_error *err);
+rex_result rex_fs_stat(const char *path, rex_fs_meta *out, rex_fs_error *err);
 /* Resolves an existing path to a canonical absolute path. */
-rex_result rex_fs_realpath(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-);
+rex_result rex_fs_realpath(const char *path, char *out, rex_size capacity, rex_fs_error *err);
 /* Requires an absolute path; resolves the existing prefix and appends
    components that do not exist yet. */
-rex_result rex_fs_resolve_absolute(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-);
+rex_result
+rex_fs_resolve_absolute(const char *path, char *out, rex_size capacity, rex_fs_error *err);
 /* Resolves the parent of an absolute path, preserving its final entry even
    when that entry is a symlink. Missing parent components are permitted. */
-rex_result rex_fs_resolve_entry(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-);
+rex_result rex_fs_resolve_entry(const char *path, char *out, rex_size capacity, rex_fs_error *err);
 
-rex_result rex_fs_open_read(
-    const char *path,
-    rex_fs_file **out,
-    rex_fs_error *err
-);
-rex_result rex_fs_open_write(
-    const char *path,
-    rex_fs_file **out,
-    rex_fs_error *err
-);
-rex_result rex_fs_read(
-    rex_fs_file *file,
-    void *data,
-    rex_size capacity,
-    rex_size *got,
-    rex_fs_error *err
-);
+rex_result rex_fs_open_read(const char *path, rex_fs_file **out, rex_fs_error *err);
+rex_result rex_fs_open_write(const char *path, rex_fs_file **out, rex_fs_error *err);
+rex_result
+rex_fs_read(rex_fs_file *file, void *data, rex_size capacity, rex_size *got, rex_fs_error *err);
 rex_result rex_fs_write(
     rex_fs_file *file,
     const void *data,
@@ -115,35 +80,14 @@ rex_result rex_fs_write(
 /* Consumes the handle even when close fails. NULL is a successful no-op. */
 rex_result rex_fs_close_file(rex_fs_file *file, rex_fs_error *err);
 
-rex_result rex_fs_mkdir(
-    const char *path,
-    rex_u32 mode,
-    rex_fs_error *err
-);
+rex_result rex_fs_mkdir(const char *path, rex_u32 mode, rex_fs_error *err);
 rex_result rex_fs_rmdir(const char *path, rex_fs_error *err);
 rex_result rex_fs_unlink(const char *path, rex_fs_error *err);
-rex_result rex_fs_readlink(
-    const char *path,
-    char *out,
-    rex_size capacity,
-    rex_fs_error *err
-);
-rex_result rex_fs_symlink(
-    const char *target,
-    const char *path,
-    rex_fs_error *err
-);
-rex_result rex_fs_chmod(
-    const char *path,
-    rex_u32 mode,
-    rex_fs_error *err
-);
+rex_result rex_fs_readlink(const char *path, char *out, rex_size capacity, rex_fs_error *err);
+rex_result rex_fs_symlink(const char *target, const char *path, rex_fs_error *err);
+rex_result rex_fs_chmod(const char *path, rex_u32 mode, rex_fs_error *err);
 
-rex_result rex_fs_opendir(
-    const char *path,
-    rex_fs_dir **out,
-    rex_fs_error *err
-);
+rex_result rex_fs_opendir(const char *path, rex_fs_dir **out, rex_fs_error *err);
 /* Returns REX_OK with *has_entry = 0 at the end of the directory. */
 rex_result rex_fs_readdir(
     rex_fs_dir *dir,

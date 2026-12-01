@@ -105,8 +105,7 @@ static int listen_tcp(int port)
     address.sin_family = AF_INET;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     address.sin_port = htons((unsigned short)port);
-    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0
-        || listen(fd, 1) != 0) {
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(fd, 1) != 0) {
         close(fd);
         return -1;
     }
@@ -116,12 +115,7 @@ static int listen_tcp(int port)
     return fd;
 }
 
-static int send_message(
-    rex_yamux *connection,
-    rex_u32 stream_id,
-    const char *body,
-    size_t len
-)
+static int send_message(rex_yamux *connection, rex_u32 stream_id, const char *body, size_t len)
 {
     rex_buf frame;
     rex_view view;
@@ -133,14 +127,7 @@ static int send_message(
     view.len = len;
     ok = rex_envelope_encode(&frame, REX_MSG_RAW_DATA, view, NULL) == REX_OK;
     if (ok) {
-        ok = rex_yamux_write_stream(
-                 connection,
-                 stream_id,
-                 frame.data,
-                 frame.len,
-                 &accepted,
-                 NULL
-             )
+        ok = rex_yamux_write_stream(connection, stream_id, frame.data, frame.len, &accepted, NULL)
                  == REX_OK
              && accepted == frame.len;
     }

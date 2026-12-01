@@ -115,13 +115,7 @@ fn main() -> Result<()> {
         &["--edition", "2024"],
         &render_rust(&contract),
     )?;
-    let cpp = format_with(
-        &root,
-        "contract.h",
-        "clang-format",
-        &["-i", "-style=file"],
-        &render_cpp(&contract),
-    )?;
+    let cpp = format_cpp(&root, "contract.h", &render_cpp(&contract))?;
 
     // Validate message/type/schema associations before writing any tracked output.
     let ok_wire = wire::generate(&root, &contract, check)?;
@@ -562,6 +556,38 @@ fn render_cpp(contract: &Contract) -> String {
 
     out.push_str("}  // namespace contract\n}  // namespace remote_exec\n");
     out
+}
+
+const CPP_CLANG_FORMAT_STYLE: &str = "crates/remote-exec-daemon-cpp/.clang-format";
+const C_CLANG_FORMAT_STYLE: &str = "crates/remote-exec-daemon-c89/.clang-format";
+
+pub(crate) fn cpp_style_arg(root: &Path) -> String {
+    format!(
+        "-style=file:{}",
+        root.join(CPP_CLANG_FORMAT_STYLE).display()
+    )
+}
+
+pub(crate) fn format_cpp(root: &Path, file_name: &str, raw: &str) -> Result<String> {
+    let style = cpp_style_arg(root);
+    format_with(
+        root,
+        file_name,
+        "clang-format",
+        &["-i", style.as_str()],
+        raw,
+    )
+}
+
+pub(crate) fn format_c(root: &Path, file_name: &str, raw: &str) -> Result<String> {
+    let style = format!("-style=file:{}", root.join(C_CLANG_FORMAT_STYLE).display());
+    format_with(
+        root,
+        file_name,
+        "clang-format",
+        &["-i", style.as_str()],
+        raw,
+    )
 }
 
 pub(crate) fn format_with(

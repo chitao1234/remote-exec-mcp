@@ -22,13 +22,8 @@ struct rex_net {
 
 static char net_error_text[160];
 
-static void net_log_errno(
-    const char *file,
-    int line,
-    const char *api,
-    int error,
-    unsigned long value
-)
+static void
+net_log_errno(const char *file, int line, const char *api, int error, unsigned long value)
 {
     fprintf(
         stderr,
@@ -50,13 +45,7 @@ static void net_close_fd(int fd)
 static void net_fail(rex_error *err, const char *stage)
 {
     int saved = errno;
-    snprintf(
-        net_error_text,
-        sizeof(net_error_text),
-        "%s (errno=%d)",
-        stage,
-        saved
-    );
+    snprintf(net_error_text, sizeof(net_error_text), "%s (errno=%d)", stage, saved);
     rex_error_set(err, REX_ERR_IO, net_error_text);
 }
 
@@ -115,13 +104,8 @@ int rex_net_test_wait_timeout(rex_u32 timeout_ms)
 }
 #endif
 
-rex_result rex_net_connect(
-    const char *host,
-    rex_u16 port,
-    rex_u32 timeout_ms,
-    rex_net **out,
-    rex_error *err
-)
+rex_result
+rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **out, rex_error *err)
 {
     rex_net *net;
     struct sockaddr_in address;
@@ -178,7 +162,7 @@ rex_result rex_net_connect(
             pending = 1;
         else
 #endif
-        if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+            if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
             if (errno == EINPROGRESS)
                 pending = 1;
             else {
@@ -203,8 +187,7 @@ rex_result rex_net_connect(
                     rex_error_set(err, REX_ERR_TIMEOUT, "socket connect timed out");
                 return (ready == 0) ? REX_ERR_TIMEOUT : REX_ERR_IO;
             }
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0
-                || error != 0) {
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error != 0) {
                 int saved = (error != 0) ? error : errno;
                 net_close_fd(fd);
                 free(net);
@@ -232,13 +215,8 @@ rex_result rex_net_connect(
     return REX_OK;
 }
 
-rex_result rex_net_listen(
-    const char *host,
-    rex_u16 port,
-    rex_net **out,
-    rex_u16 *port_out,
-    rex_error *err
-)
+rex_result
+rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out, rex_error *err)
 {
     rex_net *net;
     struct sockaddr_in address;
@@ -282,8 +260,7 @@ rex_result rex_net_listen(
         rex_error_set(err, REX_ERR_INVALID, "listen host must be an IPv4 address");
         return REX_ERR_INVALID;
     }
-    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0
-        || listen(fd, 4) != 0
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(fd, 4) != 0
         || getsockname(fd, (struct sockaddr *)&address, &length) != 0) {
         net_close_fd(fd);
         free(net);
@@ -296,12 +273,7 @@ rex_result rex_net_listen(
     return REX_OK;
 }
 
-rex_result rex_net_accept(
-    rex_net *listener,
-    rex_u32 timeout_ms,
-    rex_net **out,
-    rex_error *err
-)
+rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, rex_error *err)
 {
     rex_net *net;
     int fd;
@@ -357,13 +329,8 @@ rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
     return REX_OK;
 }
 
-rex_result rex_net_send_partial(
-    rex_net *net,
-    const void *data,
-    rex_size len,
-    rex_size *sent,
-    rex_error *err
-)
+rex_result
+rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sent, rex_error *err)
 {
     ssize_t written;
 

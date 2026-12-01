@@ -17,8 +17,8 @@ void rex_condition_destroy(rex_condition *condition);
 /* One waiter checks its predicate with locked_mutex held. Wait releases that
    mutex while blocked and returns with it held again; the caller rechecks
    the predicate after every wake. Signal while holding the same mutex. */
-rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex,
-    rex_u32 timeout_ms);
+rex_result
+rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex, rex_u32 timeout_ms);
 rex_result rex_condition_signal(rex_condition *condition);
 
 #endif

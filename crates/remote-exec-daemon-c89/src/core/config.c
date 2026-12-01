@@ -48,16 +48,34 @@ static rex_result validate_workdir(const rex_config *config, rex_error *err)
     path_suffix = strlen(config->workdir) > (rex_size)path_bytes ? "..." : "";
     if (result != REX_OK) {
         if (fs_error.reason == REX_FS_REASON_NOT_FOUND) {
-            snprintf(err->message, sizeof(err->message), "workdir '%.*s%s' does not exist",
-                path_bytes, config->workdir, path_suffix);
+            snprintf(
+                err->message,
+                sizeof(err->message),
+                "workdir '%.*s%s' does not exist",
+                path_bytes,
+                config->workdir,
+                path_suffix
+            );
         } else {
-            snprintf(err->message, sizeof(err->message),
+            snprintf(
+                err->message,
+                sizeof(err->message),
                 "cannot access workdir '%.*s%s' (filesystem error %d)",
-                path_bytes, config->workdir, path_suffix, fs_error.native);
+                path_bytes,
+                config->workdir,
+                path_suffix,
+                fs_error.native
+            );
         }
     } else {
-        snprintf(err->message, sizeof(err->message), "workdir '%.*s%s' is not a directory",
-            path_bytes, config->workdir, path_suffix);
+        snprintf(
+            err->message,
+            sizeof(err->message),
+            "workdir '%.*s%s' is not a directory",
+            path_bytes,
+            config->workdir,
+            path_suffix
+        );
     }
     return REX_ERR_INVALID;
 }
@@ -69,8 +87,7 @@ static void rex_strip_quotes(char *text)
     len = strlen(text);
     if (len < 2U)
         return;
-    if ((text[0] == '"' && text[len - 1U] == '"')
-        || (text[0] == '\'' && text[len - 1U] == '\'')) {
+    if ((text[0] == '"' && text[len - 1U] == '"') || (text[0] == '\'' && text[len - 1U] == '\'')) {
         memmove(text, text + 1, len - 2U);
         text[len - 2U] = '\0';
     }
@@ -146,11 +163,7 @@ void rex_config_defaults(rex_config *config)
     rex_strlcpy(config->target, "c89-daemon", sizeof(config->target));
     config->default_shell[0] = '\0';
     config->workdir[0] = '\0';
-    rex_strlcpy(
-        config->reverse_broker_host,
-        "127.0.0.1",
-        sizeof(config->reverse_broker_host)
-    );
+    rex_strlcpy(config->reverse_broker_host, "127.0.0.1", sizeof(config->reverse_broker_host));
     config->reverse_broker_port = 0U;
     config->listen_host[0] = '\0';
     config->listen_port = 0U;
@@ -216,21 +229,13 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                 break;
             }
         } else if (strcmp(key, "default_shell") == 0) {
-            if (!rex_copy_string(
-                    config->default_shell,
-                    sizeof(config->default_shell),
-                    value
-                )) {
+            if (!rex_copy_string(config->default_shell, sizeof(config->default_shell), value)) {
                 rex_error_set(err, REX_ERR_INVALID, "default_shell is too long");
                 result = REX_ERR_INVALID;
                 break;
             }
         } else if (strcmp(key, "workdir") == 0) {
-            if (!rex_copy_string(
-                    config->workdir,
-                    sizeof(config->workdir),
-                    value
-                )) {
+            if (!rex_copy_string(config->workdir, sizeof(config->workdir), value)) {
                 rex_error_set(err, REX_ERR_INVALID, "workdir is too long");
                 result = REX_ERR_INVALID;
                 break;
@@ -253,11 +258,7 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
             }
             config->reverse_broker_port = (rex_u16)number;
         } else if (strcmp(key, "listen_host") == 0) {
-            if (!rex_copy_string(
-                    config->listen_host,
-                    sizeof(config->listen_host),
-                    value
-                )) {
+            if (!rex_copy_string(config->listen_host, sizeof(config->listen_host), value)) {
                 rex_error_set(err, REX_ERR_INVALID, "listen_host is too long");
                 result = REX_ERR_INVALID;
                 break;
@@ -333,27 +334,15 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
             config->replay_window_bytes = number;
         } else if (strcmp(key, "broker_disconnect_ttl_seconds") == 0) {
             if (!rex_parse_u32(value, &number) || number == 0U) {
-                rex_error_set(
-                    err,
-                    REX_ERR_INVALID,
-                    "invalid broker_disconnect_ttl_seconds"
-                );
+                rex_error_set(err, REX_ERR_INVALID, "invalid broker_disconnect_ttl_seconds");
                 result = REX_ERR_INVALID;
                 break;
             }
             config->broker_disconnect_ttl_seconds = number;
         } else if (strcmp(key, "expected_broker_id") == 0) {
-            rex_strlcpy(
-                config->expected_broker_id,
-                value,
-                sizeof(config->expected_broker_id)
-            );
+            rex_strlcpy(config->expected_broker_id, value, sizeof(config->expected_broker_id));
         } else if (strcmp(key, "allowed_brokers") == 0) {
-            rex_strlcpy(
-                config->allowed_brokers,
-                value,
-                sizeof(config->allowed_brokers)
-            );
+            rex_strlcpy(config->allowed_brokers, value, sizeof(config->allowed_brokers));
         } else if (strcmp(key, "transfer_max_archive_bytes") == 0) {
             rex_u64 number64;
 
@@ -410,12 +399,9 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
         return result;
     if (config->max_open_sessions == 0U || config->request_timeout_ms == 0U
         || config->spawn_timeout_ms == 0U || config->abandon_timeout_ms == 0U
-        || config->replay_window_bytes == 0U
-        || config->broker_disconnect_ttl_seconds == 0U
-        || config->transfer_max_archive_bytes == 0U
-        || config->transfer_max_entry_bytes == 0U
-        || config->transfer_max_entries == 0U
-        || config->transfer_max_path_bytes == 0U
+        || config->replay_window_bytes == 0U || config->broker_disconnect_ttl_seconds == 0U
+        || config->transfer_max_archive_bytes == 0U || config->transfer_max_entry_bytes == 0U
+        || config->transfer_max_entries == 0U || config->transfer_max_path_bytes == 0U
         || config->transfer_max_entry_bytes > config->transfer_max_archive_bytes
         || config->max_envelope_bytes < 4096U) {
         rex_error_set(err, REX_ERR_INVALID, "invalid config limits");

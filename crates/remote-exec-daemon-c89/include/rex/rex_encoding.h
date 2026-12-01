@@ -12,11 +12,7 @@ void rex_encoding_destroy(rex_encoding *encoding);
 rex_bool rex_encoding_is_identity(const rex_encoding *encoding);
 /* Converts a broker UTF-8 string to the process codepage.  The result is
    allocated with malloc() and must be freed by the caller. */
-rex_result rex_encoding_input(
-    const char *text,
-    char **out,
-    rex_error *err
-);
+rex_result rex_encoding_input(const char *text, char **out, rex_error *err);
 /* Converts one output chunk to UTF-8.  Incomplete input is retained in
    carry; flush emits a replacement for an incomplete trailing sequence. */
 rex_result rex_encoding_output(

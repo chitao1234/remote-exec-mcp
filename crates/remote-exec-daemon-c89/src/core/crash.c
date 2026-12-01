@@ -62,8 +62,7 @@ static void crash_hex(ULONG value, int digits)
         digits = 8;
     for (index = 0; index < digits; ++index) {
         ULONG nibble = (value >> ((digits - 1 - index) * 4)) & 0xFU;
-        text[index] = (char)((nibble < 10U) ? ('0' + nibble)
-                                            : ('A' + nibble - 10U));
+        text[index] = (char)((nibble < 10U) ? ('0' + nibble) : ('A' + nibble - 10U));
     }
     text[digits] = '\0';
     crash_write(text, (ULONG)digits);
@@ -79,14 +78,7 @@ static void crash_module(const char *label, ULONG address)
 
     name[0] = '\0';
     crash_put(label);
-    rc = DosQueryModFromEIP(
-        &module,
-        &object,
-        (ULONG)sizeof(name),
-        name,
-        &offset,
-        address
-    );
+    rc = DosQueryModFromEIP(&module, &object, (ULONG)sizeof(name), name, &offset, address);
     if (rc == NO_ERROR) {
         crash_put(" module=");
         crash_put(name);
@@ -119,18 +111,8 @@ static void crash_open(void)
     if (DosGetInfoBlocks(&tib, &pib) != NO_ERROR)
         return;
     crash_pid = pib->pib_ulpid;
-    snprintf(
-        path,
-        sizeof(path),
-        "%s\\C89CR%04lX.LOG",
-        temp,
-        (unsigned long)(crash_pid & 0xFFFFU)
-    );
-    crash_file = open(
-        path,
-        O_CREAT | O_WRONLY | O_TRUNC | O_BINARY,
-        0666
-    );
+    snprintf(path, sizeof(path), "%s\\C89CR%04lX.LOG", temp, (unsigned long)(crash_pid & 0xFFFFU));
+    crash_file = open(path, O_CREAT | O_WRONLY | O_TRUNC | O_BINARY, 0666);
 }
 
 static void crash_stack(PCONTEXTRECORD context)
@@ -148,8 +130,7 @@ static void crash_stack(PCONTEXTRECORD context)
 
         if (frame == 0U || (frame & 3U) != 0U)
             break;
-        if (frame < context->ctx_RegEsp
-            || frame - context->ctx_RegEsp > 0x10000U)
+        if (frame < context->ctx_RegEsp || frame - context->ctx_RegEsp > 0x10000U)
             break;
         previous = *(const ULONG *)(frame);
         return_address = *(const ULONG *)(frame + 4U);
@@ -172,10 +153,7 @@ static void crash_report_write_failure(void)
         write(2, message, (int)(sizeof(message) - 1U));
 }
 
-static void crash_write_all(
-    PEXCEPTIONREPORTRECORD report,
-    PCONTEXTRECORD context
-)
+static void crash_write_all(PEXCEPTIONREPORTRECORD report, PCONTEXTRECORD context)
 {
     unsigned index;
 
@@ -188,8 +166,7 @@ static void crash_write_all(
         crash_module(" fault", (ULONG)report->ExceptionAddress);
         crash_put("params=");
         crash_hex(report->cParameters, 8);
-        for (index = 0U;
-             index < report->cParameters && index < EXCEPTION_MAXIMUM_PARAMETERS;
+        for (index = 0U; index < report->cParameters && index < EXCEPTION_MAXIMUM_PARAMETERS;
              ++index) {
             crash_put(" p");
             crash_hex(index, 1);
@@ -303,8 +280,7 @@ static ULONG APIENTRY crash_handler(
     crash_report = report;
     crash_context = context;
     crash_pending = 1;
-    if (crash_thread_ready
-        && DosPostEventSem(crash_event) == NO_ERROR) {
+    if (crash_thread_ready && DosPostEventSem(crash_event) == NO_ERROR) {
         /* Never return to the dispatcher: the worker dumps and exits the
            process from a healthy stack, so no system popup is shown. */
         for (;;)
@@ -325,13 +301,7 @@ void rex_crash_install(EXCEPTIONREGISTRATIONRECORD *record)
     if (!crash_thread_ready && crash_event == 0U) {
         if (DosCreateEventSem(NULL, &crash_event, 0UL, FALSE) != NO_ERROR) {
             crash_event = 0U;
-        } else if (_beginthread(
-                       crash_worker,
-                       NULL,
-                       CRASH_WORKER_STACK,
-                       NULL
-                   )
-                   == -1) {
+        } else if (_beginthread(crash_worker, NULL, CRASH_WORKER_STACK, NULL) == -1) {
             DosCloseEventSem(crash_event);
             crash_event = 0U;
         } else {
@@ -343,11 +313,7 @@ void rex_crash_install(EXCEPTIONREGISTRATIONRECORD *record)
     {
         APIRET rc = DosSetExceptionHandler(record);
         if (rc != NO_ERROR) {
-            fprintf(
-                stderr,
-                "c89: cannot install exception handler rc=%lu\n",
-                (unsigned long)rc
-            );
+            fprintf(stderr, "c89: cannot install exception handler rc=%lu\n", (unsigned long)rc);
         }
     }
 }

@@ -105,13 +105,8 @@ int rex_spawn_helper(int argc, char **argv)
     return 1;
 }
 
-rex_result rex_spawn(
-    rex_port *port,
-    const rex_spawn_req *req,
-    rex_u64 token,
-    rex_proc **out,
-    rex_error *err
-)
+rex_result
+rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **out, rex_error *err)
 {
     REX_UNUSED(port);
     REX_UNUSED(req);
@@ -171,7 +166,6 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
     REX_UNUSED(timeout_ms);
     return rex_port_poll_event(port, event);
 }
-
 
 void rex_port_log_line(rex_port *port, rex_log_level level, const char *line)
 {

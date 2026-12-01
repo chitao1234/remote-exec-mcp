@@ -29,13 +29,8 @@ static char net_error_text[128];
    Keep each call well below 64 KiB and let the caller loop. */
 #define REX_OS2_SEND_CHUNK 16384U
 
-static void net_log_failure(
-    const char *file,
-    int line,
-    const char *api,
-    int code,
-    unsigned long value
-)
+static void
+net_log_failure(const char *file, int line, const char *api, int code, unsigned long value)
 {
     fprintf(
         stderr,
@@ -150,13 +145,8 @@ int rex_net_test_wait_timeout(rex_u32 timeout_ms)
 }
 #endif
 
-rex_result rex_net_connect(
-    const char *host,
-    rex_u16 port,
-    rex_u32 timeout_ms,
-    rex_net **out,
-    rex_error *err
-)
+rex_result
+rex_net_connect(const char *host, rex_u16 port, rex_u32 timeout_ms, rex_net **out, rex_error *err)
 {
     rex_net *net;
     struct sockaddr_in address;
@@ -210,7 +200,7 @@ rex_result rex_net_connect(
             pending = 1;
         else
 #endif
-        if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
+            if (connect(fd, (struct sockaddr *)&address, sizeof(address)) != 0) {
             int code = sock_errno();
 
             if (code == SOCEINPROGRESS || code == SOCEWOULDBLOCK)
@@ -242,8 +232,7 @@ rex_result rex_net_connect(
                 return REX_ERR_IO;
             }
             length = (int)sizeof(error);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&error, &length) != 0
-                || error != 0) {
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&error, &length) != 0 || error != 0) {
                 int saved = (error != 0) ? error : sock_errno();
 
                 net_close_fd(fd);
@@ -272,13 +261,8 @@ rex_result rex_net_connect(
     return REX_OK;
 }
 
-rex_result rex_net_listen(
-    const char *host,
-    rex_u16 port,
-    rex_net **out,
-    rex_u16 *port_out,
-    rex_error *err
-)
+rex_result
+rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out, rex_error *err)
 {
     rex_net *net;
     struct sockaddr_in address;
@@ -305,15 +289,15 @@ rex_result rex_net_listen(
         return REX_ERR_IO;
     }
     {
-        int rc = setsockopt(
-            fd,
-            SOL_SOCKET,
-            SO_REUSEADDR,
-            (char *)&option,
-            (int)sizeof(option)
-        );
+        int rc = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (char *)&option, (int)sizeof(option));
         if (rc != 0)
-            net_log_failure(__FILE__, __LINE__, "setsockopt(SO_REUSEADDR)", sock_errno(), (unsigned long)fd);
+            net_log_failure(
+                __FILE__,
+                __LINE__,
+                "setsockopt(SO_REUSEADDR)",
+                sock_errno(),
+                (unsigned long)fd
+            );
     }
     memset(&address, 0, sizeof(address));
     address.sin_family = AF_INET;
@@ -355,12 +339,7 @@ rex_result rex_net_listen(
     return REX_OK;
 }
 
-rex_result rex_net_accept(
-    rex_net *listener,
-    rex_u32 timeout_ms,
-    rex_net **out,
-    rex_error *err
-)
+rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, rex_error *err)
 {
     rex_net *net;
     struct sockaddr_in address;
@@ -415,13 +394,8 @@ rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
     return REX_OK;
 }
 
-rex_result rex_net_send_partial(
-    rex_net *net,
-    const void *data,
-    rex_size len,
-    rex_size *sent,
-    rex_error *err
-)
+rex_result
+rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sent, rex_error *err)
 {
     int written;
 
@@ -474,12 +448,7 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
 
         if (chunk > REX_OS2_SEND_CHUNK)
             chunk = REX_OS2_SEND_CHUNK;
-        written = send(
-            net->fd,
-            (char *)bytes + offset,
-            (int)chunk,
-            0
-        );
+        written = send(net->fd, (char *)bytes + offset, (int)chunk, 0);
         if (written < 0) {
             int code = sock_errno();
             if (code == SOCEINTR)

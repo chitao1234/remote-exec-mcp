@@ -2,12 +2,7 @@
 
 #include "rex/generated/contract.h"
 
-rex_result rex_envelope_encode(
-    rex_buf *out,
-    rex_message_kind kind,
-    rex_view body,
-    rex_error *err
-)
+rex_result rex_envelope_encode(rex_buf *out, rex_message_kind kind, rex_view body, rex_error *err)
 {
     rex_size length;
     rex_result result;
@@ -49,13 +44,7 @@ rex_envelope_status rex_envelope_decode_limited(
     rex_uvarint_status length_status;
 
     *consumed = 0U;
-    length_status = rex_uvarint_read_incremental(
-        input.data,
-        input.len,
-        &offset,
-        &length,
-        err
-    );
+    length_status = rex_uvarint_read_incremental(input.data, input.len, &offset, &length, err);
     if (length_status == REX_UVARINT_NEED_MORE)
         return REX_ENVELOPE_TRUNCATED;
     if (length_status != REX_UVARINT_OK)
@@ -98,12 +87,5 @@ rex_envelope_status rex_envelope_decode(
     rex_error *err
 )
 {
-    return rex_envelope_decode_limited(
-        input,
-        REX_MAX_MESSAGE_BYTES,
-        kind,
-        body,
-        consumed,
-        err
-    );
+    return rex_envelope_decode_limited(input, REX_MAX_MESSAGE_BYTES, kind, body, consumed, err);
 }

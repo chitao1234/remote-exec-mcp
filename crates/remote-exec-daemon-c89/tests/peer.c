@@ -173,12 +173,7 @@ static int utf8_valid(const rex_buf *buffer)
 static int select_utf8_probe(char *out, rex_size capacity)
 {
 #if defined(REX_PLATFORM_OS2)
-    static const char *const candidates[] = {
-        "\xc3\xa9",
-        "\xe4\xb8\xad",
-        "\xd0\xaf",
-        "\xce\xa9"
-    };
+    static const char *const candidates[] = {"\xc3\xa9", "\xe4\xb8\xad", "\xd0\xaf", "\xce\xa9"};
     unsigned index;
 
     for (index = 0U; index < REX_ARRAY_SIZE(candidates); ++index) {
@@ -260,12 +255,7 @@ static void peer_dump(peer *self)
         if (shown > 4096U)
             shown = 4096U;
         fprintf(stderr, "  daemon log (last %lu bytes):\n", (unsigned long)shown);
-        fwrite(
-            self->daemon_log.data + self->daemon_log.len - shown,
-            1U,
-            shown,
-            stderr
-        );
+        fwrite(self->daemon_log.data + self->daemon_log.len - shown, 1U, shown, stderr);
         if (shown != self->daemon_log.len || self->daemon_log.data[shown - 1U] != '\n')
             fputc('\n', stderr);
     }
@@ -276,13 +266,7 @@ static void note_at(const char *file, int line, const char *message)
     fprintf(stderr, "FAIL %s:%d: %s\n", file, line, message);
 }
 
-static void failf_at(
-    peer *self,
-    const char *file,
-    int line,
-    const char *format,
-    ...
-)
+static void failf_at(peer *self, const char *file, int line, const char *format, ...)
 {
     va_list args;
 
@@ -302,27 +286,13 @@ static void fail_at(peer *self, const char *file, int line, const char *message)
     failf_at(self, file, line, "%s", message);
 }
 
-static int check_int_at(
-    peer *self,
-    const char *file,
-    int line,
-    const char *what,
-    long expected,
-    long actual
-)
+static int
+check_int_at(peer *self, const char *file, int line, const char *what, long expected, long actual)
 {
     ++self->checks;
     if (expected == actual)
         return 1;
-    failf_at(
-        self,
-        file,
-        line,
-        "%s: expected %ld, actual %ld",
-        what,
-        expected,
-        actual
-    );
+    failf_at(self, file, line, "%s: expected %ld, actual %ld", what, expected, actual);
     return 0;
 }
 
@@ -338,15 +308,7 @@ static int check_text_at(
     ++self->checks;
     if (strcmp(expected, actual) == 0)
         return 1;
-    failf_at(
-        self,
-        file,
-        line,
-        "%s: expected \"%s\", actual \"%s\"",
-        what,
-        expected,
-        actual
-    );
+    failf_at(self, file, line, "%s: expected \"%s\", actual \"%s\"", what, expected, actual);
     return 0;
 }
 
@@ -382,7 +344,6 @@ static int check_contains_at(
     return 0;
 }
 
-
 static int check_excludes_at(
     peer *self,
     const char *file,
@@ -400,14 +361,7 @@ static int check_excludes_at(
         return 1;
     for (index = 0U; index + length <= buffer->len; ++index) {
         if (memcmp(buffer->data + index, needle, length) == 0) {
-            failf_at(
-                self,
-                file,
-                line,
-                "%s: buffer unexpectedly contains \"%s\"",
-                what,
-                needle
-            );
+            failf_at(self, file, line, "%s: buffer unexpectedly contains \"%s\"", what, needle);
             dump_bytes("buffer", buffer->data, buffer->len);
             return 0;
         }
@@ -437,8 +391,7 @@ static int check_exit_at(
         );
         return 0;
     }
-    if (terminal->outcome.value.as_exited.kind
-        != REX_WIRE_PROCESS_EXIT_KIND_CODE) {
+    if (terminal->outcome.value.as_exited.kind != REX_WIRE_PROCESS_EXIT_KIND_CODE) {
         failf_at(
             self,
             file,
@@ -508,8 +461,13 @@ static void capture_daemon_log(peer *self)
     if (owner->daemon_source == NULL)
         return;
     do {
-        copied = rex_source_read(owner->daemon_source, owner->daemon_log_cursor,
-            scratch, sizeof(scratch), &view);
+        copied = rex_source_read(
+            owner->daemon_source,
+            owner->daemon_log_cursor,
+            scratch,
+            sizeof(scratch),
+            &view
+        );
         if (copied != 0U) {
             append_log(owner, (const rex_u8 *)scratch, copied);
             owner->daemon_log_cursor += copied;
@@ -520,8 +478,8 @@ static void capture_daemon_log(peer *self)
         owner->daemon_exited = 1;
         owner->daemon_exit_code = view.exit_code;
     }
-    if (!owner->daemon_capture_failed && (view.capture == REX_CAPTURE_FAILED
-            || view.process == REX_PROCESS_WAIT_FAILED)) {
+    if (!owner->daemon_capture_failed
+        && (view.capture == REX_CAPTURE_FAILED || view.process == REX_PROCESS_WAIT_FAILED)) {
         owner->daemon_capture_failed = 1;
         FAIL(owner, "daemon log capture or wait failed");
     }
@@ -543,12 +501,7 @@ static void drain_port(peer *self)
 }
 
 /* 1 = received, 0 = timeout or closed. */
-static int net_recv_exact(
-    peer *self,
-    void *data,
-    rex_size len,
-    rex_u32 timeout_ms
-)
+static int net_recv_exact(peer *self, void *data, rex_size len, rex_u32 timeout_ms)
 {
     rex_u8 *bytes = (rex_u8 *)data;
     rex_size offset = 0U;
@@ -564,14 +517,7 @@ static int net_recv_exact(
             return 0;
         remaining = (rex_u32)(deadline - now);
         drain_port(self);
-        result = rex_net_recv(
-            self->net,
-            bytes + offset,
-            len - offset,
-            &got,
-            remaining,
-            NULL
-        );
+        result = rex_net_recv(self->net, bytes + offset, len - offset, &got, remaining, NULL);
         if (result == REX_ERR_TIMEOUT)
             return 0;
         if (result != REX_OK || got == 0U)
@@ -639,8 +585,13 @@ static int peer_flush(peer *self)
     return 1;
 
 failed:
-    failf_at(self, __FILE__, __LINE__, "cannot flush yamux output: result=%s",
-        rex_result_name(result));
+    failf_at(
+        self,
+        __FILE__,
+        __LINE__,
+        "cannot flush yamux output: result=%s",
+        rex_result_name(result)
+    );
     self->transport_failed = 1;
     return 0;
 }
@@ -665,23 +616,11 @@ static int peer_events(peer *self)
             if (stream == NULL) {
                 FAIL(self, "data for an unknown stream");
                 ok = 0;
-            } else if (rex_buf_append(
-                           &stream->input,
-                           event.data,
-                           event.len,
-                           NULL
-                       )
-                       != REX_OK) {
+            } else if (rex_buf_append(&stream->input, event.data, event.len, NULL) != REX_OK) {
                 FAIL(self, "cannot buffer stream data");
                 ok = 0;
-            } else if (event.len != 0U
-                       && rex_yamux_has_stream(self->mux, event.stream_id)
-                       && rex_yamux_consume_stream(
-                              self->mux,
-                              event.stream_id,
-                              event.len,
-                              NULL
-                          )
+            } else if (event.len != 0U && rex_yamux_has_stream(self->mux, event.stream_id)
+                       && rex_yamux_consume_stream(self->mux, event.stream_id, event.len, NULL)
                               != REX_OK) {
                 FAIL(self, "cannot update the receive window");
                 ok = 0;
@@ -724,14 +663,7 @@ static int peer_pump(peer *self, rex_u32 timeout_ms)
     drain_port(self);
     if (!peer_flush(self))
         return -1;
-    result = rex_net_recv(
-        self->net,
-        buffer,
-        sizeof(buffer),
-        &got,
-        timeout_ms,
-        NULL
-    );
+    result = rex_net_recv(self->net, buffer, sizeof(buffer), &got, timeout_ms, NULL);
     if (result == REX_ERR_TIMEOUT)
         return 0;
     if (result != REX_OK || got == 0U)
@@ -759,24 +691,14 @@ static int peer_open_stream(peer *self, rex_u32 *stream_id)
     return 1;
 }
 
-static int peer_send(
-    peer *self,
-    rex_u32 stream_id,
-    rex_message_kind kind,
-    rex_buf *body
-)
+static int peer_send(peer *self, rex_u32 stream_id, rex_message_kind kind, rex_buf *body)
 {
     rex_buf envelope;
     rex_size accepted = 0U;
     rex_result result;
 
     rex_buf_init(&envelope);
-    result = rex_envelope_encode(
-        &envelope,
-        kind,
-        view_of(body->data, body->len),
-        NULL
-    );
+    result = rex_envelope_encode(&envelope, kind, view_of(body->data, body->len), NULL);
     if (result == REX_OK) {
         rex_u64 deadline = now_ms(self) + PEER_EXEC_TIMEOUT_MS;
 
@@ -834,13 +756,8 @@ static int peer_finish(peer *self, rex_u32 stream_id)
  * Reads the next envelope on a stream.  The body is copied into body.
  * Returns 1 on success, 0 on timeout, closed stream, or protocol failure.
  */
-static int peer_read(
-    peer *self,
-    rex_u32 stream_id,
-    rex_message_kind *kind,
-    rex_buf *body,
-    rex_u32 timeout_ms
-)
+static int
+peer_read(peer *self, rex_u32 stream_id, rex_message_kind *kind, rex_buf *body, rex_u32 timeout_ms)
 {
     rex_u64 deadline = now_ms(self) + timeout_ms;
 
@@ -868,13 +785,7 @@ static int peer_read(
 
             if (status == REX_ENVELOPE_OK) {
                 rex_buf_clear(body);
-                if (rex_buf_append(
-                        body,
-                        message.data,
-                        message.len,
-                        NULL
-                    )
-                    != REX_OK) {
+                if (rex_buf_append(body, message.data, message.len, NULL) != REX_OK) {
                     FAIL(self, "cannot copy a message body");
                     return 0;
                 }
@@ -931,11 +842,7 @@ static int peer_read(
     }
 }
 
-static int read_stream_close(
-    peer *self,
-    rex_u32 stream_id,
-    rex_u32 timeout_ms
-)
+static int read_stream_close(peer *self, rex_u32 stream_id, rex_u32 timeout_ms)
 {
     rex_u64 deadline = now_ms(self) + timeout_ms;
 
@@ -978,14 +885,7 @@ static int copy_text(char *out, rex_size capacity, rex_str value)
     return 1;
 }
 
-
-static void dump_wire_error(
-    peer *self,
-    const char *file,
-    int line,
-    const char *what,
-    rex_view body
-)
+static void dump_wire_error(peer *self, const char *file, int line, const char *what, rex_view body)
 {
     rex_wire_Error error;
     rex_arena arena;
@@ -1060,12 +960,8 @@ static int send_exec_open(
     return 1;
 }
 
-static int read_exec_opened(
-    peer *self,
-    rex_u32 stream_id,
-    char *session_id,
-    rex_size session_capacity
-)
+static int
+read_exec_opened(peer *self, rex_u32 stream_id, char *session_id, rex_size session_capacity)
 {
     rex_wire_ExecControlResponse opened;
     rex_arena arena;
@@ -1078,20 +974,9 @@ static int read_exec_opened(
         goto done;
     if (kind != REX_MSG_EXEC_OPENED) {
         if (kind == REX_MSG_ERROR) {
-            dump_wire_error(
-                self,
-                __FILE__,
-                __LINE__,
-                "open_exec",
-                view_of(body.data, body.len)
-            );
+            dump_wire_error(self, __FILE__, __LINE__, "open_exec", view_of(body.data, body.len));
         } else {
-            CHECK_INT(
-                self,
-                "open_exec reply kind",
-                REX_MSG_EXEC_OPENED,
-                kind
-            );
+            CHECK_INT(self, "open_exec reply kind", REX_MSG_EXEC_OPENED, kind);
         }
         goto done;
     }
@@ -1148,14 +1033,7 @@ static int open_exec_full(
 {
     *stream_id = 0U;
     session_id[0] = '\0';
-    if (!send_exec_open(
-            self,
-            command,
-            workdir,
-            shell,
-            REX_FALSE,
-            stream_id
-        ))
+    if (!send_exec_open(self, command, workdir, shell, REX_FALSE, stream_id))
         return 0;
     return read_exec_opened(self, *stream_id, session_id, session_capacity);
 }
@@ -1168,15 +1046,7 @@ static int open_exec(
     rex_size session_capacity
 )
 {
-    return open_exec_full(
-        self,
-        command,
-        NULL,
-        NULL,
-        stream_id,
-        session_id,
-        session_capacity
-    );
+    return open_exec_full(self, command, NULL, NULL, stream_id, session_id, session_capacity);
 }
 
 static int resume_exec(
@@ -1212,18 +1082,9 @@ static int resume_exec(
     return read_exec_opened(self, *stream_id, opened_id, opened_capacity);
 }
 
-static int read_error_code(
-    peer *self,
-    rex_u32 stream_id,
-    char *code,
-    rex_size capacity
-);
+static int read_error_code(peer *self, rex_u32 stream_id, char *code, rex_size capacity);
 
-static int resume_exec_expect_error(
-    peer *self,
-    const char *session_id,
-    const char *expected_code
-)
+static int resume_exec_expect_error(peer *self, const char *session_id, const char *expected_code)
 {
     rex_wire_ExecOpen open;
     rex_buf body;
@@ -1383,13 +1244,7 @@ static int read_exec_result_from(
                 rex_arena_reset(&arena);
                 rex_buf_free(&body);
                 return 0;
-            } else if (rex_buf_append(
-                           output,
-                           chunk.text.data,
-                           chunk.text.len,
-                           NULL
-                       )
-                       != REX_OK) {
+            } else if (rex_buf_append(output, chunk.text.data, chunk.text.len, NULL) != REX_OK) {
                 failf_at(
                     self,
                     __FILE__,
@@ -1462,8 +1317,13 @@ static int read_exec_result_from(
                         (unsigned long)error_capacity
                     );
                 }
-                dump_wire_error(self, __FILE__, __LINE__, "expected ExecTerminal",
-                    view_of(body.data, body.len));
+                dump_wire_error(
+                    self,
+                    __FILE__,
+                    __LINE__,
+                    "expected ExecTerminal",
+                    view_of(body.data, body.len)
+                );
             }
             rex_arena_reset(&arena);
             rex_buf_free(&body);
@@ -1493,23 +1353,11 @@ static int read_exec_result(
     rex_size error_capacity
 )
 {
-    return read_exec_result_from(
-        self,
-        stream_id,
-        0U,
-        output,
-        terminal,
-        error_code,
-        error_capacity
-    );
+    return read_exec_result_from(self, stream_id, 0U, output, terminal, error_code, error_capacity);
 }
 
-static int send_control_stream(
-    peer *self,
-    rex_message_kind kind,
-    rex_buf *body,
-    rex_message_kind expected
-)
+static int
+send_control_stream(peer *self, rex_message_kind kind, rex_buf *body, rex_message_kind expected)
 {
     rex_u32 stream_id = 0U;
     rex_message_kind reply = REX_MSG_ERROR;
@@ -1542,12 +1390,7 @@ static int exec_stop(peer *self, const char *session_id)
     stop.cause = REX_WIRE_EXEC_CLOSE_CAUSE_STOPPED;
     rex_buf_init(&body);
     ok = rex_wire_ExecStop_write(&body, &stop, self->protocol_minor, NULL) == REX_OK
-         && send_control_stream(
-                self,
-                REX_MSG_EXEC_STOP,
-                &body,
-                REX_MSG_EXEC_STOPPED
-            );
+         && send_control_stream(self, REX_MSG_EXEC_STOP, &body, REX_MSG_EXEC_STOPPED);
     rex_buf_free(&body);
     return ok;
 }
@@ -1564,28 +1407,14 @@ static int exec_release(peer *self, const char *session_id)
     release.mode.value.as_abandon = REX_WIRE_EXEC_CLOSE_CAUSE_ABANDONED;
     rex_buf_init(&body);
     ok = rex_wire_ExecRelease_write(&body, &release, self->protocol_minor, NULL) == REX_OK
-         && send_control_stream(
-                self,
-                REX_MSG_EXEC_RELEASE,
-                &body,
-                REX_MSG_EXEC_RELEASED
-            );
+         && send_control_stream(self, REX_MSG_EXEC_RELEASE, &body, REX_MSG_EXEC_RELEASED);
     rex_buf_free(&body);
     return ok;
 }
 
-static int read_error_code(
-    peer *self,
-    rex_u32 stream_id,
-    char *code,
-    rex_size capacity
-);
+static int read_error_code(peer *self, rex_u32 stream_id, char *code, rex_size capacity);
 
-static int exec_release_abandon_error(
-    peer *self,
-    const char *session_id,
-    const char *expected_code
-)
+static int exec_release_abandon_error(peer *self, const char *session_id, const char *expected_code)
 {
     rex_wire_ExecRelease release;
     rex_buf body;
@@ -1607,11 +1436,7 @@ static int exec_release_abandon_error(
     return ok;
 }
 
-static int exec_abandon_open(
-    peer *self,
-    const char *session_id,
-    rex_u32 *stream_id
-)
+static int exec_abandon_open(peer *self, const char *session_id, rex_u32 *stream_id)
 {
     rex_wire_ExecRelease release;
     rex_buf body;
@@ -1667,11 +1492,7 @@ static int exec_stop_unknown(peer *self, const char *session_id)
     return ok;
 }
 
-static int exec_release_committed(
-    peer *self,
-    const char *session_id,
-    rex_u64 final_offset
-)
+static int exec_release_committed(peer *self, const char *session_id, rex_u64 final_offset)
 {
     rex_wire_ExecRelease release;
     rex_buf body;
@@ -1683,12 +1504,7 @@ static int exec_release_committed(
     release.mode.value.as_committed = final_offset;
     rex_buf_init(&body);
     ok = rex_wire_ExecRelease_write(&body, &release, self->protocol_minor, NULL) == REX_OK
-         && send_control_stream(
-                self,
-                REX_MSG_EXEC_RELEASE,
-                &body,
-                REX_MSG_EXEC_RELEASED
-            );
+         && send_control_stream(self, REX_MSG_EXEC_RELEASE, &body, REX_MSG_EXEC_RELEASED);
     rex_buf_free(&body);
     return ok;
 }
@@ -1720,12 +1536,7 @@ static int exec_release_committed_error(
     return ok;
 }
 
-static int open_input(
-    peer *self,
-    const char *session_id,
-    rex_u64 content_bytes,
-    rex_u32 *stream_id
-)
+static int open_input(peer *self, const char *session_id, rex_u64 content_bytes, rex_u32 *stream_id)
 {
     rex_wire_ExecWriteStart start;
     rex_buf body;
@@ -1759,12 +1570,7 @@ static int send_raw_data(peer *self, rex_u32 stream_id, const void *data, rex_si
     return ok;
 }
 
-static int read_error_code(
-    peer *self,
-    rex_u32 stream_id,
-    char *code,
-    rex_size capacity
-)
+static int read_error_code(peer *self, rex_u32 stream_id, char *code, rex_size capacity)
 {
     rex_message_kind kind = REX_MSG_ERROR;
     rex_buf body;
@@ -1792,8 +1598,7 @@ static int read_error_code(
             &arena,
             self->protocol_minor,
             NULL
-        )
-        == REX_OK
+        ) == REX_OK
         && copy_text(code, capacity, error.code)) {
         ok = 1;
     } else {
@@ -1845,8 +1650,7 @@ static void open_resume_expect_error(peer *self)
         return;
     memset(&open, 0, sizeof(open));
     open.kind = REX_WIRE_EXEC_OPEN_KIND_RESUME;
-    open.value.as_resume.daemon_session_id =
-        str_of("00000000-0000-4000-8000-0000000000c3");
+    open.value.as_resume.daemon_session_id = str_of("00000000-0000-4000-8000-0000000000c3");
     open.value.as_resume.from_offset = 0U;
     rex_buf_init(&body);
     if (rex_wire_ExecOpen_write(&body, &open, self->protocol_minor, NULL) != REX_OK) {
@@ -1864,12 +1668,8 @@ static void open_resume_expect_error(peer *self)
     read_stream_close(self, stream_id, PEER_EXEC_TIMEOUT_MS);
 }
 
-static int expect_write_response(
-    peer *self,
-    rex_u32 stream_id,
-    const char *session_id,
-    const char *label
-)
+static int
+expect_write_response(peer *self, rex_u32 stream_id, const char *session_id, const char *label)
 {
     rex_message_kind kind = REX_MSG_ERROR;
     rex_buf body;
@@ -1897,13 +1697,8 @@ static int expect_write_response(
             &arena,
             self->protocol_minor,
             NULL
-        )
-            == REX_OK
-        && copy_text(
-            response_id,
-            sizeof(response_id),
-            response.daemon_session_id
-        )) {
+        ) == REX_OK
+        && copy_text(response_id, sizeof(response_id), response.daemon_session_id)) {
         ok = CHECK_TEXT(self, label, session_id, response_id);
     } else {
         failf_at(self, __FILE__, __LINE__, "%s: cannot decode response", label);
@@ -1929,25 +1724,10 @@ static int run_exec(
     int ok;
 
     rex_buf_init(output);
-    if (!open_exec_full(
-            self,
-            command,
-            workdir,
-            shell,
-            &stream_id,
-            session_id,
-            sizeof(session_id)
-        ))
+    if (!open_exec_full(self, command, workdir, shell, &stream_id, session_id, sizeof(session_id)))
         return 0;
     ok = send_takeover(self, stream_id)
-        && read_exec_result(
-            self,
-            stream_id,
-            output,
-            terminal,
-            error_code,
-            error_capacity
-        );
+         && read_exec_result(self, stream_id, output, terminal, error_code, error_capacity);
     exec_release(self, session_id);
     return ok;
 }
@@ -1960,25 +1740,12 @@ static void test_exec_output_and_exit(peer *self)
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
 
-    if (!open_exec(
-            self,
-            "echo c89-peer-ok",
-            &stream_id,
-            session_id,
-            sizeof(session_id)
-        ))
+    if (!open_exec(self, "echo c89-peer-ok", &stream_id, session_id, sizeof(session_id)))
         return;
     if (!send_takeover(self, stream_id))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            stream_id,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, stream_id, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -1997,25 +1764,12 @@ static void test_config_workdir(peer *self)
     char error_code[PEER_MAX_ID];
     const char *command = self->environment.os2 ? "cd" : "pwd";
 
-    if (!open_exec(
-            self,
-            command,
-            &stream_id,
-            session_id,
-            sizeof(session_id)
-        ))
+    if (!open_exec(self, command, &stream_id, session_id, sizeof(session_id)))
         return;
     if (!send_takeover(self, stream_id))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            stream_id,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, stream_id, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -2048,14 +1802,7 @@ static void test_request_workdir(peer *self)
     if (!send_takeover(self, stream_id))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            stream_id,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, stream_id, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -2089,14 +1836,7 @@ static void test_config_shell(peer *self)
     if (!send_takeover(self, stream_id))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            stream_id,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, stream_id, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -2132,14 +1872,7 @@ static void test_request_shell(peer *self)
     if (!send_takeover(self, stream_id))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            stream_id,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, stream_id, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -2162,16 +1895,7 @@ static void test_utf8_roundtrip(peer *self)
         return;
     }
     snprintf(command, sizeof(command), "echo %s", self->utf8_probe);
-    if (!run_exec(
-            self,
-            command,
-            NULL,
-            NULL,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!run_exec(self, command, NULL, NULL, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -2186,14 +1910,7 @@ static void test_invalid_utf8_input(peer *self)
         printf("SKIP invalid utf8 input (POSIX passes bytes through)\n");
         return;
     }
-    open_exec_expect_error(
-        self,
-        "echo \xc3",
-        NULL,
-        NULL,
-        REX_FALSE,
-        "bad_request"
-    );
+    open_exec_expect_error(self, "echo \xc3", NULL, NULL, REX_FALSE, "bad_request");
 }
 
 static void test_output_high_bytes(peer *self)
@@ -2207,22 +1924,8 @@ static void test_output_high_bytes(peer *self)
         printf("SKIP raw output (POSIX has no conversion)\n");
         return;
     }
-    snprintf(
-        command,
-        sizeof(command),
-        "%s --raw-bytes",
-        self->environment.self_command
-    );
-    if (!run_exec(
-            self,
-            command,
-            NULL,
-            NULL,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    snprintf(command, sizeof(command), "%s --raw-bytes", self->environment.self_command);
+    if (!run_exec(self, command, NULL, NULL, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -2242,16 +1945,7 @@ static void test_child_locale(peer *self)
         printf("SKIP child locale (POSIX inherits the environment)\n");
         return;
     }
-    if (!run_exec(
-            self,
-            "set",
-            NULL,
-            NULL,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!run_exec(self, "set", NULL, NULL, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -2279,26 +1973,12 @@ static void test_workdir_slash(peer *self)
         if (slashy[index] == '\\')
             slashy[index] = '/';
     }
-    if (!run_exec(
-            self,
-            "cd",
-            slashy,
-            NULL,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!run_exec(self, "cd", slashy, NULL, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
     CHECK_CONTAINS(self, "slash workdir", &output, REQUEST_WORKDIR_NAME);
-    CHECK_EXCLUDES(
-        self,
-        "slash workdir override",
-        &output,
-        CONFIG_WORKDIR_NAME
-    );
+    CHECK_EXCLUDES(self, "slash workdir override", &output, CONFIG_WORKDIR_NAME);
     CHECK_EXIT(self, "slash workdir result", &terminal, 0);
     rex_buf_free(&output);
 }
@@ -2323,12 +2003,7 @@ static void test_encoding_api(peer *self)
     rex_error_clear(&error);
     result = rex_encoding_input("plain-ascii", &ascii, &error);
     CHECK_INT(self, "encoding ascii result", REX_OK, result);
-    CHECK_TEXT(
-        self,
-        "encoding ascii text",
-        "plain-ascii",
-        (ascii != NULL) ? ascii : ""
-    );
+    CHECK_TEXT(self, "encoding ascii text", "plain-ascii", (ascii != NULL) ? ascii : "");
     free(ascii);
 
     /* A failed conversion must leave the output cleared. */
@@ -2371,12 +2046,7 @@ static void test_encoding_api(peer *self)
             }
             if (result == REX_OK) {
                 roundtrip_ok = output.len == strlen(self->utf8_probe)
-                    && memcmp(
-                        output.data,
-                        self->utf8_probe,
-                        output.len
-                    )
-                        == 0;
+                               && memcmp(output.data, self->utf8_probe, output.len) == 0;
             }
             CHECK_INT(self, "encoding roundtrip", 1, roundtrip_ok);
             {
@@ -2400,12 +2070,7 @@ static void test_encoding_api(peer *self)
                         &error
                     );
                     CHECK_INT(self, "raw output result", REX_OK, result);
-                    CHECK_INT(
-                        self,
-                        "raw carry bounded",
-                        1,
-                        carry.len <= 16U
-                    );
+                    CHECK_INT(self, "raw carry bounded", 1, carry.len <= 16U);
                     if (result != REX_OK)
                         break;
                 }
@@ -2420,12 +2085,7 @@ static void test_encoding_api(peer *self)
                     &error
                 );
                 CHECK_INT(self, "raw flush result", REX_OK, result);
-                CHECK_INT(
-                    self,
-                    "raw output valid utf8",
-                    1,
-                    utf8_valid(&output)
-                );
+                CHECK_INT(self, "raw output valid utf8", 1, utf8_valid(&output));
             }
             rex_buf_free(&output);
             rex_buf_free(&carry);
@@ -2459,12 +2119,7 @@ static void test_empty_poll(peer *self)
         goto cleanup;
     if (!peer_finish(self, input_stream))
         goto cleanup;
-    expect_write_response(
-        self,
-        input_stream,
-        session_id,
-        "empty poll session id"
-    );
+    expect_write_response(self, input_stream, session_id, "empty poll session id");
 
 cleanup:
     exec_release(self, session_id);
@@ -2487,25 +2142,11 @@ static void test_large_output(peer *self)
         self->environment.self_command,
         (unsigned)PEER_LARGE_BYTES
     );
-    if (!run_exec(
-            self,
-            command,
-            NULL,
-            NULL,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!run_exec(self, command, NULL, NULL, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
-    CHECK_INT(
-        self,
-        "large output length",
-        PEER_LARGE_BYTES,
-        output.len
-    );
+    CHECK_INT(self, "large output length", PEER_LARGE_BYTES, output.len);
     for (index = 0U; index < output.len; ++index) {
         if (output.data[index] != (rex_u8)pattern[index % 16U]) {
             pattern_ok = 0;
@@ -2545,23 +2186,11 @@ static void test_two_sessions(peer *self)
         self->environment.self_command,
         (unsigned)PEER_LARGE_BYTES
     );
-    if (!open_exec(
-            self,
-            command,
-            &heavy_stream,
-            heavy_id,
-            sizeof(heavy_id)
-        ))
+    if (!open_exec(self, command, &heavy_stream, heavy_id, sizeof(heavy_id)))
         return;
     if (!send_takeover(self, heavy_stream))
         return;
-    if (!open_exec(
-            self,
-            "echo c89-two-sessions",
-            &light_stream,
-            light_id,
-            sizeof(light_id)
-        )) {
+    if (!open_exec(self, "echo c89-two-sessions", &light_stream, light_id, sizeof(light_id))) {
         exec_release(self, heavy_id);
         return;
     }
@@ -2571,39 +2200,15 @@ static void test_two_sessions(peer *self)
         return;
     }
     rex_buf_init(&output);
-    if (read_exec_result(
-            self,
-            light_stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
-        CHECK_CONTAINS(
-            self,
-            "second session",
-            &output,
-            "c89-two-sessions"
-        );
+    if (read_exec_result(self, light_stream, &output, &terminal, error_code, sizeof(error_code))) {
+        CHECK_CONTAINS(self, "second session", &output, "c89-two-sessions");
         CHECK_EXIT(self, "second session result", &terminal, 0);
     }
     rex_buf_free(&output);
 
     rex_buf_init(&output);
-    if (read_exec_result(
-            self,
-            heavy_stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
-        CHECK_INT(
-            self,
-            "two sessions large length",
-            PEER_LARGE_BYTES,
-            output.len
-        );
+    if (read_exec_result(self, heavy_stream, &output, &terminal, error_code, sizeof(error_code))) {
+        CHECK_INT(self, "two sessions large length", PEER_LARGE_BYTES, output.len);
         for (index = 0U; index < output.len; ++index) {
             if (output.data[index] != (rex_u8)pattern[index % 16U]) {
                 pattern_ok = 0;
@@ -2651,14 +2256,7 @@ static void test_bad_workdir(peer *self)
 
 static void test_tty_rejected(peer *self)
 {
-    open_exec_expect_error(
-        self,
-        "echo c89-tty",
-        NULL,
-        NULL,
-        REX_TRUE,
-        "tty_unsupported"
-    );
+    open_exec_expect_error(self, "echo c89-tty", NULL, NULL, REX_TRUE, "tty_unsupported");
 }
 
 static void test_resume_rejected(peer *self)
@@ -2666,13 +2264,8 @@ static void test_resume_rejected(peer *self)
     open_resume_expect_error(self);
 }
 
-static int check_pattern_range(
-    peer *self,
-    const char *label,
-    const rex_u8 *data,
-    rex_size len,
-    rex_u64 base
-)
+static int
+check_pattern_range(peer *self, const char *label, const rex_u8 *data, rex_size len, rex_u64 base)
 {
     static const char pattern[] = "0123456789abcdef";
     rex_size index;
@@ -2717,38 +2310,13 @@ static void test_resume_replay(peer *self)
         return;
     if (!peer_finish(self, first_stream))
         return;
-    if (!resume_exec(
-            self,
-            session_id,
-            0U,
-            &stream,
-            opened_id,
-            sizeof(opened_id)
-        ))
+    if (!resume_exec(self, session_id, 0U, &stream, opened_id, sizeof(opened_id)))
         return;
     CHECK_TEXT(self, "resume session id", session_id, opened_id);
     rex_buf_init(&output);
-    if (read_exec_result(
-            self,
-            stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
-        CHECK_INT(
-            self,
-            "resume output length",
-            PEER_RESUME_BYTES,
-            output.len
-        );
-        check_pattern_range(
-            self,
-            "resume replay",
-            (const rex_u8 *)output.data,
-            output.len,
-            0U
-        );
+    if (read_exec_result(self, stream, &output, &terminal, error_code, sizeof(error_code))) {
+        CHECK_INT(self, "resume output length", PEER_RESUME_BYTES, output.len);
+        check_pattern_range(self, "resume replay", (const rex_u8 *)output.data, output.len, 0U);
         exec_release_committed(self, session_id, terminal.final_offset);
     }
     rex_buf_free(&output);
@@ -2779,26 +2347,12 @@ static void test_resume_terminal_replay(peer *self)
     if (!send_takeover(self, first_stream))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            first_stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, first_stream, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
     rex_buf_free(&output);
-    if (!resume_exec(
-            self,
-            session_id,
-            from_offset,
-            &stream,
-            opened_id,
-            sizeof(opened_id)
-        ))
+    if (!resume_exec(self, session_id, from_offset, &stream, opened_id, sizeof(opened_id)))
         return;
     CHECK_TEXT(self, "resume terminal session id", session_id, opened_id);
     rex_buf_init(&tail);
@@ -2855,25 +2409,11 @@ static void test_resume_preserves_output_drain(peer *self)
     if (!send_takeover(self, first_stream))
         return;
     peer_sleep(self, 500U);
-    if (!resume_exec(
-            self,
-            session_id,
-            0U,
-            &stream,
-            opened_id,
-            sizeof(opened_id)
-        ))
+    if (!resume_exec(self, session_id, 0U, &stream, opened_id, sizeof(opened_id)))
         return;
     CHECK_TEXT(self, "resume drain session id", session_id, opened_id);
     rex_buf_init(&output);
-    if (read_exec_result(
-            self,
-            stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (read_exec_result(self, stream, &output, &terminal, error_code, sizeof(error_code))) {
         elapsed = now_ms(self) - started;
         CHECK_CONTAINS(self, "resume drain early", &output, "c89-resume-early");
         CHECK_EXCLUDES(self, "resume drain late", &output, "c89-resume-too-late");
@@ -2894,36 +2434,19 @@ static void test_exec_nonzero_exit(peer *self)
 
     {
         char command[PEER_PATH_BYTES * 2U];
-        int length = snprintf(
-            command,
-            sizeof(command),
-            "%s --exit 7",
-            self->environment.self_command
-        );
+        int length =
+            snprintf(command, sizeof(command), "%s --exit 7", self->environment.self_command);
         if (length <= 0 || (rex_size)length >= sizeof(command)) {
             FAIL(self, "the exit helper command is too long");
             return;
         }
-        if (!open_exec(
-                self,
-                command,
-                &stream_id,
-                session_id,
-                sizeof(session_id)
-            ))
+        if (!open_exec(self, command, &stream_id, session_id, sizeof(session_id)))
             return;
     }
     if (!send_takeover(self, stream_id))
         return;
     rex_buf_init(&output);
-    if (read_exec_result(
-            self,
-            stream_id,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (read_exec_result(self, stream_id, &output, &terminal, error_code, sizeof(error_code))) {
         CHECK_EXIT(self, "exit 7 result", &terminal, 7);
     }
     rex_buf_free(&output);
@@ -2954,12 +2477,7 @@ static void test_non_pty_input_rejected(peer *self)
     if (!peer_finish(self, input_stream))
         goto cleanup;
     if (read_error_code(self, input_stream, code, sizeof(code)))
-        CHECK_TEXT(
-            self,
-            "non-PTY input error",
-            "invalid_non_pty_input",
-            code
-        );
+        CHECK_TEXT(self, "non-PTY input error", "invalid_non_pty_input", code);
 
 cleanup:
     exec_release(self, session_id);
@@ -3000,12 +2518,7 @@ static void test_interrupt(peer *self)
         rex_buf_free(&body);
         goto cleanup;
     }
-    if (!CHECK_INT(
-            self,
-            "interrupt reply kind",
-            REX_MSG_EXEC_WRITE_RESPONSE,
-            kind
-        )) {
+    if (!CHECK_INT(self, "interrupt reply kind", REX_MSG_EXEC_WRITE_RESPONSE, kind)) {
         rex_buf_free(&body);
         goto cleanup;
     }
@@ -3018,7 +2531,7 @@ static void test_interrupt(peer *self)
             self->protocol_minor,
             NULL
         )
-            != REX_OK) {
+        != REX_OK) {
         failf_at(
             self,
             __FILE__,
@@ -3027,11 +2540,7 @@ static void test_interrupt(peer *self)
             (unsigned long)body.len
         );
         dump_bytes("interrupt response body", body.data, body.len);
-    } else if (!copy_text(
-                   response_id,
-                   sizeof(response_id),
-                   response.daemon_session_id
-               )) {
+    } else if (!copy_text(response_id, sizeof(response_id), response.daemon_session_id)) {
         failf_at(
             self,
             __FILE__,
@@ -3041,12 +2550,7 @@ static void test_interrupt(peer *self)
             (unsigned long)sizeof(response_id)
         );
     } else {
-        CHECK_TEXT(
-            self,
-            "interrupt session id",
-            session_id,
-            response_id
-        );
+        CHECK_TEXT(self, "interrupt session id", session_id, response_id);
     }
     rex_arena_reset(&arena);
     rex_buf_free(&body);
@@ -3061,14 +2565,7 @@ static void test_interrupt(peer *self)
             self,
             "interrupt terminal",
             1,
-            read_exec_result(
-                self,
-                exec_stream,
-                &output,
-                &terminal,
-                error_code,
-                sizeof(error_code)
-            )
+            read_exec_result(self, exec_stream, &output, &terminal, error_code, sizeof(error_code))
         );
         rex_buf_free(&output);
     }
@@ -3104,14 +2601,7 @@ static void test_stop_and_release(peer *self)
             self,
             "stop terminal",
             1,
-            read_exec_result(
-                self,
-                exec_stream,
-                &output,
-                &terminal,
-                error_code,
-                sizeof(error_code)
-            )
+            read_exec_result(self, exec_stream, &output, &terminal, error_code, sizeof(error_code))
         );
         rex_buf_free(&output);
     }
@@ -3152,12 +2642,7 @@ static void test_takeover_timeout(peer *self)
         return;
     /* Deliberately skip ExecTakeover and wait for the stream deadline. */
     if (read_error_code(self, exec_stream, code, sizeof(code)))
-        CHECK_TEXT(
-            self,
-            "takeover timeout error",
-            "request_timeout",
-            code
-        );
+        CHECK_TEXT(self, "takeover timeout error", "request_timeout", code);
 }
 
 static void test_input_timeout(peer *self)
@@ -3183,22 +2668,13 @@ static void test_input_timeout(peer *self)
         goto cleanup;
     /* Deliberately omit FIN so the input stream deadline expires. */
     if (read_error_code(self, input_stream, code, sizeof(code)))
-        CHECK_TEXT(
-            self,
-            "input timeout error",
-            "request_timeout",
-            code
-        );
+        CHECK_TEXT(self, "input timeout error", "request_timeout", code);
 
 cleanup:
     exec_release(self, session_id);
 }
 
-static int executable_directory(
-    const char *argv0,
-    char *directory,
-    rex_size capacity
-)
+static int executable_directory(const char *argv0, char *directory, rex_size capacity)
 {
     const char *separator = NULL;
     const char *cursor;
@@ -3234,25 +2710,15 @@ static const char *executable_name(const char *argv0)
     return name;
 }
 
-static int local_command_name(
-    const char *name,
-    int os2,
-    char *out,
-    rex_size capacity
-)
+static int local_command_name(const char *name, int os2, char *out, rex_size capacity)
 {
     int length = snprintf(out, capacity, os2 ? "%s" : "./%s", name);
 
     return length > 0 && (rex_size)length < capacity;
 }
 
-static int build_path(
-    const char *directory,
-    const char *name,
-    char separator,
-    char *out,
-    rex_size capacity
-)
+static int
+build_path(const char *directory, const char *name, char separator, char *out, rex_size capacity)
 {
     rex_size length = strlen(directory);
     rex_size name_length = strlen(name);
@@ -3260,9 +2726,7 @@ static int build_path(
     if (length + name_length + 2U > capacity)
         return 0;
     memcpy(out, directory, length);
-    if (length != 0U
-        && directory[length - 1U] != '/'
-        && directory[length - 1U] != '\\') {
+    if (length != 0U && directory[length - 1U] != '/' && directory[length - 1U] != '\\') {
         out[length] = separator;
         ++length;
     }
@@ -3297,7 +2761,8 @@ static int write_config_shell(peer *self, const char *path)
              "  *c89-shell-probe*) echo c89-peer-config-shell ;;\n"
              "esac\n"
              "exec /bin/sh \"$@\"\n"
-         ) > 0;
+         )
+         > 0;
     if (fclose(file) != 0)
         ok = 0;
     if (ok && peer_chmod(path, 0755) != 0)
@@ -3306,11 +2771,7 @@ static int write_config_shell(peer *self, const char *path)
 #endif
 }
 
-static int temp_directory(
-    char *directory,
-    rex_size capacity,
-    char separator
-)
+static int temp_directory(char *directory, rex_size capacity, char separator)
 {
     const char *value = getenv("TMP");
     rex_size length;
@@ -3324,19 +2785,14 @@ static int temp_directory(
     length = strlen(value);
     if (length + 2U > capacity)
         return 0;
-    while (length > 1U
-           && (value[length - 1U] == '/' || value[length - 1U] == '\\'))
+    while (length > 1U && (value[length - 1U] == '/' || value[length - 1U] == '\\'))
         --length;
     memcpy(directory, value, length);
     directory[length] = '\0';
     return 1;
 }
 
-static int write_config(
-    peer *self,
-    const char *path,
-    rex_u16 port
-)
+static int write_config(peer *self, const char *path, rex_u16 port)
 {
     FILE *file = fopen(path, "w");
 
@@ -3380,13 +2836,8 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
     char command[PEER_PATH_BYTES * 2U];
     int length;
 
-    length = snprintf(
-        command,
-        sizeof(command),
-        "%s \"%s\"",
-        self->environment.daemon_command,
-        config
-    );
+    length =
+        snprintf(command, sizeof(command), "%s \"%s\"", self->environment.daemon_command, config);
     if (length <= 0 || (rex_size)length >= sizeof(command)) {
         NOTE("the daemon command line is too long");
         return 0;
@@ -3402,8 +2853,8 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
         rex_result result;
 
         rex_error_clear(&error);
-        result = rex_source_open(&self->daemon_source, self->port,
-            1U, PEER_DAEMON_LOG_BYTES, &error);
+        result =
+            rex_source_open(&self->daemon_source, self->port, 1U, PEER_DAEMON_LOG_BYTES, &error);
         if (result == REX_OK) {
             request.source = self->daemon_source;
             result = rex_spawn(self->port, &request, 1U, &self->daemon, &error);
@@ -3441,13 +2892,7 @@ static int connect_daemon(peer *self)
         rex_result result;
 
         rex_error_clear(&error);
-        result = rex_net_connect(
-            self->listen_host,
-            self->listen_port,
-            250U,
-            &self->net,
-            &error
-        );
+        result = rex_net_connect(self->listen_host, self->listen_port, 250U, &self->net, &error);
         if (result == REX_OK)
             return 1;
         if (now_ms(self) >= deadline) {
@@ -3487,8 +2932,7 @@ static int accept_daemon(peer *self)
                 __FILE__,
                 __LINE__,
                 "daemon exited before connecting (elapsed=%lu ms)",
-                (unsigned long)(now_ms(self)
-                    - (deadline - PEER_HANDSHAKE_TIMEOUT_MS))
+                (unsigned long)(now_ms(self) - (deadline - PEER_HANDSHAKE_TIMEOUT_MS))
             );
             return 0;
         }
@@ -3496,13 +2940,7 @@ static int accept_daemon(peer *self)
         if (result == REX_OK)
             return 1;
         if (result != REX_ERR_TIMEOUT) {
-            failf_at(
-                self,
-                __FILE__,
-                __LINE__,
-                "accept failed: result=%s",
-                rex_result_name(result)
-            );
+            failf_at(self, __FILE__, __LINE__, "accept failed: result=%s", rex_result_name(result));
             return 0;
         }
         now = now_ms(self);
@@ -3547,12 +2985,7 @@ static int send_registration_ack(peer *self)
     if (ok)
         ok = rex_buf_append(&out, tlv.data, tlv.len, NULL) == REX_OK;
     if (ok) {
-        rex_result send_result = rex_net_send_all(
-            self->net,
-            out.data,
-            out.len,
-            NULL
-        );
+        rex_result send_result = rex_net_send_all(self->net, out.data, out.len, NULL);
         if (send_result != REX_OK) {
             failf_at(
                 self,
@@ -3581,20 +3014,10 @@ static int receive_registration(peer *self)
     rex_arena arena;
     int ok = 0;
 
-    if (!net_recv_exact(
-            self,
-            preface,
-            sizeof(preface),
-            PEER_HANDSHAKE_TIMEOUT_MS
-        ))
+    if (!net_recv_exact(self, preface, sizeof(preface), PEER_HANDSHAKE_TIMEOUT_MS))
         goto done;
     if (memcmp(preface, REX_PROTOCOL_MAGIC, 8U) != 0) {
-        failf_at(
-            self,
-            __FILE__,
-            __LINE__,
-            "invalid registration preface (magic mismatch)"
-        );
+        failf_at(self, __FILE__, __LINE__, "invalid registration preface (magic mismatch)");
         dump_bytes("registration preface", preface, sizeof(preface));
         goto done;
     }
@@ -3610,12 +3033,7 @@ static int receive_registration(peer *self)
         );
         goto done;
     }
-    if (!net_recv_exact(
-            self,
-            length_bytes,
-            sizeof(length_bytes),
-            PEER_HANDSHAKE_TIMEOUT_MS
-        ))
+    if (!net_recv_exact(self, length_bytes, sizeof(length_bytes), PEER_HANDSHAKE_TIMEOUT_MS))
         goto done;
     length = rex_read_be32(length_bytes);
     if (length == 0U || length > 65536U) {
@@ -3640,12 +3058,7 @@ static int receive_registration(peer *self)
         );
         goto done;
     }
-    if (!net_recv_exact(
-            self,
-            payload,
-            (rex_size)length,
-            PEER_HANDSHAKE_TIMEOUT_MS
-        )) {
+    if (!net_recv_exact(self, payload, (rex_size)length, PEER_HANDSHAKE_TIMEOUT_MS)) {
         free(payload);
         goto done;
     }
@@ -3658,7 +3071,7 @@ static int receive_registration(peer *self)
             0U,
             NULL
         )
-            != REX_OK) {
+        != REX_OK) {
         failf_at(
             self,
             __FILE__,
@@ -3672,31 +3085,17 @@ static int receive_registration(peer *self)
         goto done;
     }
     if (registration.target.len != strlen(PEER_TARGET)
-        || memcmp(
-            registration.target.data,
-            PEER_TARGET,
-            strlen(PEER_TARGET)
-        )
-            != 0) {
+        || memcmp(registration.target.data, PEER_TARGET, strlen(PEER_TARGET)) != 0) {
         char actual[PEER_MAX_ID];
         if (!copy_text(actual, sizeof(actual), registration.target))
             actual[0] = '\0';
-        CHECK_TEXT(
-            self,
-            "registration target",
-            PEER_TARGET,
-            actual
-        );
+        CHECK_TEXT(self, "registration target", PEER_TARGET, actual);
         rex_arena_reset(&arena);
         free(payload);
         goto done;
     }
     if (registration.daemon_instance_id.len == 16U) {
-        memcpy(
-            self->daemon_instance,
-            registration.daemon_instance_id.data,
-            16U
-        );
+        memcpy(self->daemon_instance, registration.daemon_instance_id.data, 16U);
         self->daemon_instance[16] = '\0';
     }
     rex_arena_reset(&arena);
@@ -3707,11 +3106,7 @@ done:
     return ok;
 }
 
-static int send_hello_with_broker_id(
-    peer *self,
-    rex_u32 control_id,
-    const char *broker_id
-)
+static int send_hello_with_broker_id(peer *self, rex_u32 control_id, const char *broker_id)
 {
     rex_wire_Hello hello;
     rex_buf tlv;
@@ -3746,8 +3141,7 @@ static int reject_empty_broker_id(peer *self)
     rex_u32 control_id = 0U;
     rex_u64 deadline;
 
-    if (!peer_open_stream(self, &control_id)
-        || !send_hello_with_broker_id(self, control_id, ""))
+    if (!peer_open_stream(self, &control_id) || !send_hello_with_broker_id(self, control_id, ""))
         return 0;
     deadline = now_ms(self) + PEER_HANDSHAKE_TIMEOUT_MS;
     while (now_ms(self) < deadline) {
@@ -3811,23 +3205,11 @@ static int handshake_control_as(
         goto done;
 
     rex_buf_clear(&body);
-    if (!peer_read(
-            self,
-            *control_id,
-            &kind,
-            &body,
-            PEER_HANDSHAKE_TIMEOUT_MS
-        ))
+    if (!peer_read(self, *control_id, &kind, &body, PEER_HANDSHAKE_TIMEOUT_MS))
         goto done;
     if (kind != REX_MSG_WELCOME) {
         if (kind == REX_MSG_ERROR) {
-            dump_wire_error(
-                self,
-                __FILE__,
-                __LINE__,
-                "handshake",
-                view_of(body.data, body.len)
-            );
+            dump_wire_error(self, __FILE__, __LINE__, "handshake", view_of(body.data, body.len));
         } else {
             CHECK_INT(self, "handshake reply kind", REX_MSG_WELCOME, kind);
         }
@@ -3854,7 +3236,7 @@ static int handshake_control_as(
             0U,
             NULL
         )
-            != REX_OK) {
+        != REX_OK) {
         failf_at(
             self,
             __FILE__,
@@ -3866,8 +3248,12 @@ static int handshake_control_as(
         rex_arena_reset(&arena);
         goto done;
     }
-    if (!CHECK_INT(self, "negotiated protocol minor", REX_PROTOCOL_MAX_MINOR,
-            welcome.protocol_minor)) {
+    if (!CHECK_INT(
+            self,
+            "negotiated protocol minor",
+            REX_PROTOCOL_MAX_MINOR,
+            welcome.protocol_minor
+        )) {
         rex_arena_reset(&arena);
         goto done;
     }
@@ -3881,15 +3267,12 @@ static int handshake_control_as(
                 welcome.metadata.identity.daemon_version.data,
                 welcome.metadata.identity.daemon_version.len,
                 NULL
-            ) == REX_OK)
+            )
+            == REX_OK)
             CHECK_CONTAINS(self, "welcome daemon version", &version, "+c89.");
         rex_buf_free(&version);
     }
-    if (!copy_text(
-            connection_id,
-            connection_capacity,
-            welcome.connection_id
-        )) {
+    if (!copy_text(connection_id, connection_capacity, welcome.connection_id)) {
         failf_at(
             self,
             __FILE__,
@@ -3914,23 +3297,11 @@ static int handshake_control_as(
         goto done;
 
     rex_buf_clear(&body);
-    if (!peer_read(
-            self,
-            *control_id,
-            &kind,
-            &body,
-            PEER_HANDSHAKE_TIMEOUT_MS
-        ))
+    if (!peer_read(self, *control_id, &kind, &body, PEER_HANDSHAKE_TIMEOUT_MS))
         goto done;
     if (kind != REX_MSG_ACTIVATED) {
         if (kind == REX_MSG_ERROR) {
-            dump_wire_error(
-                self,
-                __FILE__,
-                __LINE__,
-                "activate",
-                view_of(body.data, body.len)
-            );
+            dump_wire_error(self, __FILE__, __LINE__, "activate", view_of(body.data, body.len));
         } else {
             CHECK_INT(self, "activate reply kind", REX_MSG_ACTIVATED, kind);
         }
@@ -3945,8 +3316,7 @@ static int handshake_control_as(
             self->protocol_minor,
             NULL
         )
-            != REX_OK
-        ) {
+        != REX_OK) {
         failf_at(
             self,
             __FILE__,
@@ -3959,21 +3329,11 @@ static int handshake_control_as(
         goto done;
     }
     if (activated.connection_id.len != strlen(connection_id)
-        || memcmp(
-            activated.connection_id.data,
-            connection_id,
-            strlen(connection_id)
-        )
-            != 0) {
+        || memcmp(activated.connection_id.data, connection_id, strlen(connection_id)) != 0) {
         char actual[PEER_MAX_ID];
         if (!copy_text(actual, sizeof(actual), activated.connection_id))
             actual[0] = '\0';
-        CHECK_TEXT(
-            self,
-            "activated connection id",
-            connection_id,
-            actual
-        );
+        CHECK_TEXT(self, "activated connection id", connection_id, actual);
         rex_arena_reset(&arena);
         goto done;
     }
@@ -3992,13 +3352,7 @@ static int handshake_control(
     rex_size connection_capacity
 )
 {
-    return handshake_control_as(
-        self,
-        control_id,
-        "c89-peer",
-        connection_id,
-        connection_capacity
-    );
+    return handshake_control_as(self, control_id, "c89-peer", connection_id, connection_capacity);
 }
 
 static void reset_peer_streams(peer *self)
@@ -4012,11 +3366,7 @@ static void reset_peer_streams(peer *self)
         rex_buf_init(&self->streams[index].input);
 }
 
-static int reconnect_daemon(
-    peer *self,
-    char *connection_id,
-    rex_size connection_capacity
-)
+static int reconnect_daemon(peer *self, char *connection_id, rex_size connection_capacity)
 {
     rex_u32 control_id = 0U;
 
@@ -4041,19 +3391,9 @@ static int reconnect_daemon(
         NOTE("cannot create the reconnect yamux client");
         return 0;
     }
-    if (!handshake_control(
-            self,
-            &control_id,
-            connection_id,
-            connection_capacity
-        ))
+    if (!handshake_control(self, &control_id, connection_id, connection_capacity))
         return 0;
-    snprintf(
-        self->connection_id,
-        sizeof(self->connection_id),
-        "%s",
-        connection_id
-    );
+    snprintf(self->connection_id, sizeof(self->connection_id), "%s", connection_id);
     return 1;
 }
 
@@ -4149,12 +3489,7 @@ static void test_peer_close(peer *self)
     char error_code[PEER_MAX_ID];
 
     if (self->daemon_exited) {
-        CHECK_INT(
-            self,
-            "daemon exit before reconnect",
-            0,
-            self->daemon_exit_code
-        );
+        CHECK_INT(self, "daemon exit before reconnect", 0, self->daemon_exit_code);
         return;
     }
     if (self->net == NULL) {
@@ -4183,38 +3518,13 @@ static void test_peer_close(peer *self)
         1,
         memcmp(old_instance, self->daemon_instance, sizeof(old_instance)) == 0
     );
-    if (!resume_exec(
-            self,
-            session_id,
-            0U,
-            &stream,
-            opened_id,
-            sizeof(opened_id)
-        ))
+    if (!resume_exec(self, session_id, 0U, &stream, opened_id, sizeof(opened_id)))
         return;
     CHECK_TEXT(self, "reconnect resume session id", session_id, opened_id);
     rex_buf_init(&output);
-    if (read_exec_result(
-            self,
-            stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
-        CHECK_INT(
-            self,
-            "reconnect output length",
-            (long)PEER_RESUME_BYTES,
-            (long)output.len
-        );
-        check_pattern_range(
-            self,
-            "reconnect replay",
-            (const rex_u8 *)output.data,
-            output.len,
-            0U
-        );
+    if (read_exec_result(self, stream, &output, &terminal, error_code, sizeof(error_code))) {
+        CHECK_INT(self, "reconnect output length", (long)PEER_RESUME_BYTES, (long)output.len);
+        check_pattern_range(self, "reconnect replay", (const rex_u8 *)output.data, output.len, 0U);
         exec_release_committed(self, session_id, terminal.final_offset);
     }
     rex_buf_free(&output);
@@ -4231,12 +3541,7 @@ static void init_connection_peer(peer *target, peer *source)
     target->environment = source->environment;
     target->direct = source->direct;
     target->case_name = source->case_name;
-    snprintf(
-        target->listen_host,
-        sizeof(target->listen_host),
-        "%s",
-        source->listen_host
-    );
+    snprintf(target->listen_host, sizeof(target->listen_host), "%s", source->listen_host);
     target->listen_port = source->listen_port;
     rex_buf_init(&target->daemon_log);
     rex_buf_init(&target->tx);
@@ -4271,25 +3576,12 @@ static void test_direct_retention(peer *self)
 
     if (!self->direct)
         return;
-    if (!open_exec(
-            self,
-            "echo c89-retention",
-            &stream,
-            session_id,
-            sizeof(session_id)
-        ))
+    if (!open_exec(self, "echo c89-retention", &stream, session_id, sizeof(session_id)))
         return;
     if (!send_takeover(self, stream))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, stream, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -4344,12 +3636,7 @@ static void test_direct_rotation(peer *self)
         NOTE("cannot create empty-identity yamux client");
         goto done_empty_identity;
     }
-    CHECK_INT(
-        self,
-        "empty broker identity rejected",
-        1,
-        reject_empty_broker_id(&empty_identity)
-    );
+    CHECK_INT(self, "empty broker identity rejected", 1, reject_empty_broker_id(&empty_identity));
 done_empty_identity:
     release_connection_peer(&empty_identity);
 
@@ -4386,12 +3673,7 @@ done_foreign_owner:
         NOTE("cannot create the rotation yamux client");
         goto done;
     }
-    if (!handshake_control(
-            &candidate,
-            &control_id,
-            connection_id,
-            sizeof(connection_id)
-        ))
+    if (!handshake_control(&candidate, &control_id, connection_id, sizeof(connection_id)))
         goto done;
     CHECK_INT(
         self,
@@ -4399,47 +3681,17 @@ done_foreign_owner:
         1,
         strcmp(connection_id, self->connection_id) != 0
     );
-    if (!resume_exec(
-            &candidate,
-            session_id,
-            0U,
-            &stream,
-            opened_id,
-            sizeof(opened_id)
-        ))
+    if (!resume_exec(&candidate, session_id, 0U, &stream, opened_id, sizeof(opened_id)))
         goto done;
     CHECK_TEXT(self, "rotation resume session id", session_id, opened_id);
     rex_buf_init(&output);
-    if (read_exec_result(
-            &candidate,
-            stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
-        CHECK_INT(
-            self,
-            "rotation output length",
-            (long)PEER_RESUME_BYTES,
-            (long)output.len
-        );
-        check_pattern_range(
-            self,
-            "rotation replay",
-            (const rex_u8 *)output.data,
-            output.len,
-            0U
-        );
+    if (read_exec_result(&candidate, stream, &output, &terminal, error_code, sizeof(error_code))) {
+        CHECK_INT(self, "rotation output length", (long)PEER_RESUME_BYTES, (long)output.len);
+        check_pattern_range(self, "rotation replay", (const rex_u8 *)output.data, output.len, 0U);
         exec_release_committed(&candidate, session_id, terminal.final_offset);
     }
     rex_buf_free(&output);
-    snprintf(
-        self->connection_id,
-        sizeof(self->connection_id),
-        "%s",
-        connection_id
-    );
+    snprintf(self->connection_id, sizeof(self->connection_id), "%s", connection_id);
 
 done:
     release_connection_peer(&candidate);
@@ -4458,13 +3710,7 @@ static void test_direct_output_disconnect(peer *self)
 
     if (!self->direct || self->environment.os2)
         return;
-    if (!open_exec(
-            self,
-            "yes direct-sigpipe",
-            &stream,
-            session_id,
-            sizeof(session_id)
-        ))
+    if (!open_exec(self, "yes direct-sigpipe", &stream, session_id, sizeof(session_id)))
         return;
     if (!send_takeover(self, stream))
         return;
@@ -4519,12 +3765,7 @@ static void test_direct_output_disconnect(peer *self)
     rex_buf_free(&output);
 }
 
-static void transfer_capture_error(
-    peer *self,
-    rex_buf *body,
-    char *code,
-    rex_size capacity
-)
+static void transfer_capture_error(peer *self, rex_buf *body, char *code, rex_size capacity)
 {
     rex_arena arena;
     rex_wire_Error error;
@@ -4537,12 +3778,13 @@ static void transfer_capture_error(
     rex_arena_init(&arena);
     memset(&error, 0, sizeof(error));
     decoded = rex_wire_Error_decode(
-        view_of(body->data, body->len),
-        &error,
-        &arena,
-        self->protocol_minor,
-        NULL
-    ) == REX_OK;
+                  view_of(body->data, body->len),
+                  &error,
+                  &arena,
+                  self->protocol_minor,
+                  NULL
+              )
+              == REX_OK;
     if (!decoded) {
         rex_arena_reset(&arena);
         dump_wire_error(self, __FILE__, __LINE__, "transfer", view_of(body->data, body->len));
@@ -4557,11 +3799,7 @@ static void transfer_capture_error(
     rex_arena_reset(&arena);
 }
 
-static int transfer_open_error(
-    peer *self,
-    rex_message_kind kind,
-    const char *expected_code
-)
+static int transfer_open_error(peer *self, rex_message_kind kind, const char *expected_code)
 {
     rex_u32 stream_id = 0U;
     rex_u8 malformed = 0xFFU;
@@ -4580,7 +3818,7 @@ static int transfer_open_error(
     }
     rex_buf_free(&body);
     ok = read_error_code(self, stream_id, code, sizeof(code))
-        && CHECK_TEXT(self, "malformed transfer open error", expected_code, code);
+         && CHECK_TEXT(self, "malformed transfer open error", expected_code, code);
     if (ok)
         read_stream_close(self, stream_id, PEER_EXEC_TIMEOUT_MS);
     return ok;
@@ -4677,7 +3915,13 @@ static int peer_transfer_full(
     }
     rex_arena_init(&arena);
     memset(&roots, 0, sizeof(roots));
-    if (rex_wire_Roots_decode(view_of(body.data, body.len), &roots, &arena, self->protocol_minor, NULL)
+    if (rex_wire_Roots_decode(
+            view_of(body.data, body.len),
+            &roots,
+            &arena,
+            self->protocol_minor,
+            NULL
+        )
         != REX_OK) {
         rex_arena_reset(&arena);
         rex_buf_free(&body);
@@ -4749,8 +3993,7 @@ static int peer_transfer_full(
                     NULL
                 )
                 == REX_OK) {
-                source_warnings = (rex_wire_TransferWarning *)
-                    source_complete.warnings.items;
+                source_warnings = (rex_wire_TransferWarning *)source_complete.warnings.items;
                 source_warning_count = source_complete.warnings.count;
             }
         }
@@ -4799,12 +4042,7 @@ static int peer_transfer_full(
         if (complete_arena != NULL && source_warning_count != 0U) {
             rex_size total = complete->warnings.count + source_warning_count;
             rex_wire_TransferWarning *items = (rex_wire_TransferWarning *)
-                rex_arena_alloc(
-                    complete_arena,
-                    total * sizeof(rex_wire_TransferWarning),
-                    8U,
-                    NULL
-                );
+                rex_arena_alloc(complete_arena, total * sizeof(rex_wire_TransferWarning), 8U, NULL);
 
             if (items != NULL) {
                 rex_size source_index;
@@ -4817,24 +4055,13 @@ static int peer_transfer_full(
                         complete->warnings.items,
                         destination_count * sizeof(rex_wire_TransferWarning)
                     );
-                for (source_index = 0U; source_index < source_warning_count;
-                    ++source_index) {
-                    rex_wire_TransferWarning *target = &items[
-                        destination_count + source_index
-                    ];
+                for (source_index = 0U; source_index < source_warning_count; ++source_index) {
+                    rex_wire_TransferWarning *target = &items[destination_count + source_index];
                     rex_wire_TransferWarning *origin = &source_warnings[source_index];
-                    char *code = (char *)rex_arena_alloc(
-                        complete_arena,
-                        origin->code.len + 1U,
-                        1U,
-                        NULL
-                    );
-                    char *message = (char *)rex_arena_alloc(
-                        complete_arena,
-                        origin->message.len + 1U,
-                        1U,
-                        NULL
-                    );
+                    char *code =
+                        (char *)rex_arena_alloc(complete_arena, origin->code.len + 1U, 1U, NULL);
+                    char *message =
+                        (char *)rex_arena_alloc(complete_arena, origin->message.len + 1U, 1U, NULL);
 
                     if (code == NULL || message == NULL)
                         break;
@@ -4921,12 +4148,7 @@ static int peer_read_text(const char *path, char *out, rex_size capacity)
 static void test_fs_case_equal(peer *self)
 {
 #if defined(REX_PLATFORM_OS2)
-    CHECK_INT(
-        self,
-        "os2 name case",
-        1,
-        rex_fs_name_equal("Client", "client")
-    );
+    CHECK_INT(self, "os2 name case", 1, rex_fs_name_equal("Client", "client"));
     CHECK_INT(
         self,
         "os2 path case",
@@ -4940,24 +4162,9 @@ static void test_fs_case_equal(peer *self)
         rex_fs_path_overlap("C:\\Work\\Out", "C:\\Work\\Other")
     );
 #else
-    CHECK_INT(
-        self,
-        "posix name case",
-        0,
-        rex_fs_name_equal("Client", "client")
-    );
-    CHECK_INT(
-        self,
-        "posix path case",
-        0,
-        rex_fs_path_overlap("/tmp/Out", "/tmp/out/file")
-    );
-    CHECK_INT(
-        self,
-        "posix path prefix",
-        1,
-        rex_fs_path_overlap("/tmp/Out", "/tmp/Out/file")
-    );
+    CHECK_INT(self, "posix name case", 0, rex_fs_name_equal("Client", "client"));
+    CHECK_INT(self, "posix path case", 0, rex_fs_path_overlap("/tmp/Out", "/tmp/out/file"));
+    CHECK_INT(self, "posix path prefix", 1, rex_fs_path_overlap("/tmp/Out", "/tmp/Out/file"));
 #endif
 }
 
@@ -5036,7 +4243,13 @@ static void test_transfer_destination_error_partial(peer *self)
     }
     if (kind != REX_MSG_ROOTS) {
         if (kind == REX_MSG_ERROR)
-            dump_wire_error(self, __FILE__, __LINE__, "partial export", view_of(body.data, body.len));
+            dump_wire_error(
+                self,
+                __FILE__,
+                __LINE__,
+                "partial export",
+                view_of(body.data, body.len)
+            );
         rex_buf_free(&body);
         goto done;
     }
@@ -5081,7 +4294,13 @@ static void test_transfer_destination_error_partial(peer *self)
     }
     if (kind != REX_MSG_TRANSFER_ACCEPT) {
         if (kind == REX_MSG_ERROR)
-            dump_wire_error(self, __FILE__, __LINE__, "partial import", view_of(body.data, body.len));
+            dump_wire_error(
+                self,
+                __FILE__,
+                __LINE__,
+                "partial import",
+                view_of(body.data, body.len)
+            );
         rex_buf_free(&body);
         goto done;
     }
@@ -5188,18 +4407,8 @@ static void test_transfer_destination_error_partial(peer *self)
         REX_WIRE_DESTINATION_STATE_PARTIAL,
         reply.transfer.outcome.value.as_snapshot.destination_state
     );
-    CHECK_INT(
-        self,
-        "partial bytes",
-        4,
-        (long)reply.transfer.outcome.value.as_snapshot.bytes
-    );
-    CHECK_INT(
-        self,
-        "partial files",
-        0,
-        (long)reply.transfer.outcome.value.as_snapshot.files
-    );
+    CHECK_INT(self, "partial bytes", 4, (long)reply.transfer.outcome.value.as_snapshot.bytes);
+    CHECK_INT(self, "partial files", 0, (long)reply.transfer.outcome.value.as_snapshot.files);
     if (reply.code.len < sizeof(code)) {
         memcpy(code, reply.code.data, reply.code.len);
         code[reply.code.len] = '\0';
@@ -5219,19 +4428,14 @@ done:
 }
 
 #if !defined(REX_PLATFORM_OS2)
-static int transfer_has_warning(
-    const rex_wire_TransferComplete *complete,
-    const char *code
-)
+static int transfer_has_warning(const rex_wire_TransferComplete *complete, const char *code)
 {
-    rex_wire_TransferWarning *items =
-        (rex_wire_TransferWarning *)complete->warnings.items;
+    rex_wire_TransferWarning *items = (rex_wire_TransferWarning *)complete->warnings.items;
     rex_size length = strlen(code);
     rex_size index;
 
     for (index = 0U; index < complete->warnings.count; ++index) {
-        if (items[index].code.len == length
-            && memcmp(items[index].code.data, code, length) == 0)
+        if (items[index].code.len == length && memcmp(items[index].code.data, code, length) == 0)
             return 1;
     }
     return 0;
@@ -5325,12 +4529,7 @@ static void test_transfer_overwrite_modes(peer *self)
             0U
         )
     );
-    CHECK_INT(
-        self,
-        "overwrite merge read",
-        1,
-        peer_read_text(destination, text, sizeof(text))
-    );
+    CHECK_INT(self, "overwrite merge read", 1, peer_read_text(destination, text, sizeof(text)));
     CHECK_TEXT(self, "overwrite merge text", "new", text);
 
     if (!build_path(
@@ -5391,12 +4590,7 @@ static void test_transfer_overwrite_modes(peer *self)
         complete.destination_state
     );
     if (build_path(destination_dir, "kept.txt", separator, file, sizeof(file))) {
-        CHECK_INT(
-            self,
-            "overwrite replace kept",
-            1,
-            peer_read_text(file, text, sizeof(text))
-        );
+        CHECK_INT(self, "overwrite replace kept", 1, peer_read_text(file, text, sizeof(text)));
         CHECK_TEXT(self, "overwrite replace kept text", "kept", text);
         remove(file);
     }
@@ -5428,9 +4622,7 @@ static void test_transfer_symlink_modes(peer *self)
         REX_WIRE_TRANSFER_SYMLINK_MODE_SKIP,
         REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE
     };
-    static const char *names[] = {
-        "target.txt", "real", "real/nested.txt", "file-link", "dir-link"
-    };
+    static const char *names[] = {"target.txt", "real", "real/nested.txt", "file-link", "dir-link"};
     char source[PEER_PATH_BYTES];
     char destination[PEER_PATH_BYTES];
     char source_paths[5][PEER_PATH_BYTES];
@@ -5439,18 +4631,26 @@ static void test_transfer_symlink_modes(peer *self)
     unsigned index;
     unsigned mode_index;
 
-    if (!build_path(self->request_workdir, "transfer-symlink-source", '/',
-            source, sizeof(source))
-        || !build_path(self->request_workdir, "transfer-symlink-destination", '/',
-            destination, sizeof(destination))) {
+    if (!build_path(self->request_workdir, "transfer-symlink-source", '/', source, sizeof(source))
+        || !build_path(
+            self->request_workdir,
+            "transfer-symlink-destination",
+            '/',
+            destination,
+            sizeof(destination)
+        )) {
         FAIL(self, "cannot build symlink transfer directories");
         return;
     }
     for (index = 0U; index < REX_ARRAY_SIZE(names); ++index) {
-        if (!build_path(source, names[index], '/', source_paths[index],
-                sizeof(source_paths[index]))
-            || !build_path(destination, names[index], '/', destination_paths[index],
-                sizeof(destination_paths[index]))) {
+        if (!build_path(source, names[index], '/', source_paths[index], sizeof(source_paths[index]))
+            || !build_path(
+                destination,
+                names[index],
+                '/',
+                destination_paths[index],
+                sizeof(destination_paths[index])
+            )) {
             FAIL(self, "cannot build symlink transfer paths");
             return;
         }
@@ -5461,8 +4661,7 @@ static void test_transfer_symlink_modes(peer *self)
     }
     peer_write_text(source_paths[0], "file target");
     peer_write_text(source_paths[2], "directory target");
-    if (symlink("target.txt", source_paths[3]) != 0
-        || symlink("real", source_paths[4]) != 0) {
+    if (symlink("target.txt", source_paths[3]) != 0 || symlink("real", source_paths[4]) != 0) {
         FAIL(self, "cannot create transfer source symlinks");
         goto cleanup;
     }
@@ -5473,19 +4672,42 @@ static void test_transfer_symlink_modes(peer *self)
         rex_arena arena;
 
         rex_arena_init(&arena);
-        if (CHECK_INT(self, "symlink directory transfer", 1,
-                peer_transfer_full(self, sources, 1U, destination,
-                    REX_WIRE_TRANSFER_MODE_EXACT, REX_WIRE_TRANSFER_OVERWRITE_MERGE,
-                    mode, NULL, 0U, REX_TRUE, &complete, &arena, NULL, 0U))) {
+        if (CHECK_INT(
+                self,
+                "symlink directory transfer",
+                1,
+                peer_transfer_full(
+                    self,
+                    sources,
+                    1U,
+                    destination,
+                    REX_WIRE_TRANSFER_MODE_EXACT,
+                    REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+                    mode,
+                    NULL,
+                    0U,
+                    REX_TRUE,
+                    &complete,
+                    &arena,
+                    NULL,
+                    0U
+                )
+            )) {
             char text[64];
 
-            CHECK_INT(self, "symlink skip warning",
+            CHECK_INT(
+                self,
+                "symlink skip warning",
                 mode == REX_WIRE_TRANSFER_SYMLINK_MODE_SKIP,
-                transfer_has_warning(&complete, "transfer_skipped_symlink"));
-            CHECK_INT(self, "symlink transfer bytes",
+                transfer_has_warning(&complete, "transfer_skipped_symlink")
+            );
+            CHECK_INT(
+                self,
+                "symlink transfer bytes",
                 (strlen("file target") + strlen("directory target"))
                     * (mode == REX_WIRE_TRANSFER_SYMLINK_MODE_FOLLOW ? 2U : 1U),
-                complete.bytes);
+                complete.bytes
+            );
             for (index = 3U; index < REX_ARRAY_SIZE(names); ++index) {
                 rex_fs_meta meta;
                 rex_fs_error error;
@@ -5493,30 +4715,48 @@ static void test_transfer_symlink_modes(peer *self)
 
                 if (mode == REX_WIRE_TRANSFER_SYMLINK_MODE_SKIP) {
                     CHECK_INT(self, "skipped link absent", 1, result != REX_OK);
-                    CHECK_INT(self, "skipped link missing", REX_FS_REASON_NOT_FOUND,
-                        error.reason);
+                    CHECK_INT(self, "skipped link missing", REX_FS_REASON_NOT_FOUND, error.reason);
                 } else if (CHECK_INT(self, "transferred link exists", REX_OK, result)) {
-                    CHECK_INT(self, "transferred link kind",
+                    CHECK_INT(
+                        self,
+                        "transferred link kind",
                         mode == REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE
                             ? REX_FS_KIND_SYMLINK
                             : (index == 3U ? REX_FS_KIND_FILE : REX_FS_KIND_DIRECTORY),
-                        meta.kind);
+                        meta.kind
+                    );
                     if (mode == REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE
-                        && CHECK_INT(self, "preserved link target readable", REX_OK,
-                            rex_fs_readlink(destination_paths[index], text, sizeof(text), NULL)))
-                        CHECK_TEXT(self, "preserved link target",
-                            index == 3U ? "target.txt" : "real", text);
+                        && CHECK_INT(
+                            self,
+                            "preserved link target readable",
+                            REX_OK,
+                            rex_fs_readlink(destination_paths[index], text, sizeof(text), NULL)
+                        ))
+                        CHECK_TEXT(
+                            self,
+                            "preserved link target",
+                            index == 3U ? "target.txt" : "real",
+                            text
+                        );
                 }
             }
             if (mode == REX_WIRE_TRANSFER_SYMLINK_MODE_FOLLOW) {
                 char nested[PEER_PATH_BYTES];
 
-                if (CHECK_INT(self, "followed file readable", 1,
-                        peer_read_text(destination_paths[3], text, sizeof(text))))
+                if (CHECK_INT(
+                        self,
+                        "followed file readable",
+                        1,
+                        peer_read_text(destination_paths[3], text, sizeof(text))
+                    ))
                     CHECK_TEXT(self, "followed file content", "file target", text);
                 if (build_path(destination_paths[4], "nested.txt", '/', nested, sizeof(nested))
-                    && CHECK_INT(self, "followed directory child readable", 1,
-                        peer_read_text(nested, text, sizeof(text))))
+                    && CHECK_INT(
+                        self,
+                        "followed directory child readable",
+                        1,
+                        peer_read_text(nested, text, sizeof(text))
+                    ))
                     CHECK_TEXT(self, "followed directory child content", "directory target", text);
             }
         }
@@ -5614,12 +4854,7 @@ static void test_transfer_special_files(peer *self)
             sizeof(error_code)
         )
     );
-    CHECK_TEXT(
-        self,
-        "special root code",
-        "transfer_source_unsupported",
-        error_code
-    );
+    CHECK_TEXT(self, "special root code", "transfer_source_unsupported", error_code);
     remove(source);
 
     if (!build_path(
@@ -5683,19 +4918,9 @@ static void test_transfer_special_files(peer *self)
         1,
         transfer_has_warning(&complete, "transfer_skipped_unsupported_entry")
     );
-    CHECK_INT(
-        self,
-        "special warning alignment",
-        0,
-        (rex_size)(void *)complete.warnings.items % 8U
-    );
+    CHECK_INT(self, "special warning alignment", 0, (rex_size)(void *)complete.warnings.items % 8U);
     if (build_path(destination_dir, "regular.txt", separator, file, sizeof(file))) {
-        CHECK_INT(
-            self,
-            "special child regular",
-            1,
-            peer_read_text(file, text, sizeof(text))
-        );
+        CHECK_INT(self, "special child regular", 1, peer_read_text(file, text, sizeof(text)));
         CHECK_TEXT(self, "special child regular text", "regular", text);
         remove(file);
     }
@@ -5901,7 +5126,9 @@ static void peer_write_pattern(const char *path, rex_size length);
 
 static void test_transfer_direct_abort(peer *self)
 {
-    enum { DIRECT_ABORT_BYTES = 4U * 1024U * 1024U };
+    enum {
+        DIRECT_ABORT_BYTES = 4U * 1024U * 1024U
+    };
     char source[PEER_PATH_BYTES];
     char separator = self->environment.os2 ? '\\' : '/';
     rex_wire_ExportOpen export_open;
@@ -5919,9 +5146,8 @@ static void test_transfer_direct_abort(peer *self)
     char error_code[PEER_MAX_ID];
     rex_buf output;
     rex_wire_SourceTerminal terminal;
-    const char *expected_output = self->environment.os2
-        ? "direct-transfer-recovered\r\n"
-        : "direct-transfer-recovered";
+    const char *expected_output =
+        self->environment.os2 ? "direct-transfer-recovered\r\n" : "direct-transfer-recovered";
 
     if (!self->direct)
         return;
@@ -5963,11 +5189,23 @@ static void test_transfer_direct_abort(peer *self)
     }
     if (kind != REX_MSG_ROOTS) {
         if (kind == REX_MSG_ERROR)
-            dump_wire_error(self, __FILE__, __LINE__, "direct abort export", view_of(body.data, body.len));
+            dump_wire_error(
+                self,
+                __FILE__,
+                __LINE__,
+                "direct abort export",
+                view_of(body.data, body.len)
+            );
         rex_buf_free(&body);
         goto done;
     }
-    if (rex_wire_Roots_decode(view_of(body.data, body.len), &roots, &arena, self->protocol_minor, NULL)
+    if (rex_wire_Roots_decode(
+            view_of(body.data, body.len),
+            &roots,
+            &arena,
+            self->protocol_minor,
+            NULL
+        )
         != REX_OK) {
         rex_buf_free(&body);
         FAIL(self, "cannot decode direct abort roots");
@@ -5996,7 +5234,13 @@ static void test_transfer_direct_abort(peer *self)
             goto done;
         }
         if (kind == REX_MSG_ERROR) {
-            dump_wire_error(self, __FILE__, __LINE__, "direct abort relay", view_of(body.data, body.len));
+            dump_wire_error(
+                self,
+                __FILE__,
+                __LINE__,
+                "direct abort relay",
+                view_of(body.data, body.len)
+            );
             rex_buf_free(&body);
             goto done;
         }
@@ -6020,9 +5264,8 @@ static void test_transfer_direct_abort(peer *self)
         goto done;
     if (!open_exec(
             self,
-            self->environment.os2
-                ? "echo direct-transfer-recovered"
-                : "printf direct-transfer-recovered",
+            self->environment.os2 ? "echo direct-transfer-recovered"
+                                  : "printf direct-transfer-recovered",
             &exec_stream,
             session_id,
             sizeof(session_id)
@@ -6031,14 +5274,7 @@ static void test_transfer_direct_abort(peer *self)
     if (!send_takeover(self, exec_stream))
         goto done;
     rex_buf_init(&output);
-    if (read_exec_result(
-            self,
-            exec_stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (read_exec_result(self, exec_stream, &output, &terminal, error_code, sizeof(error_code))) {
         CHECK_INT(
             self,
             "direct transfer abort output length",
@@ -6116,13 +5352,7 @@ static void test_transfer_directory_exclude(peer *self)
     rex_wire_TransferComplete complete;
     char separator = self->environment.os2 ? '\\' : '/';
 
-    if (!build_path(
-            self->request_workdir,
-            "transfer-source-dir",
-            separator,
-            source,
-            sizeof(source)
-        )
+    if (!build_path(self->request_workdir, "transfer-source-dir", separator, source, sizeof(source))
         || !build_path(
             self->request_workdir,
             "transfer-destination-dir",
@@ -6269,7 +5499,9 @@ static int peer_check_pattern_file(const char *path, rex_size length)
 
 static void test_transfer_large_file(peer *self)
 {
-    enum { TRANSFER_LARGE = 300000U };
+    enum {
+        TRANSFER_LARGE = 300000U
+    };
     char source[PEER_PATH_BYTES];
     char destination[PEER_PATH_BYTES];
     rex_wire_TransferComplete complete;
@@ -6316,7 +5548,9 @@ static void test_transfer_large_file(peer *self)
 
 static void test_transfer_nested_large(peer *self)
 {
-    enum { NESTED_LARGE = 1024U * 1024U };
+    enum {
+        NESTED_LARGE = 1024U * 1024U
+    };
     char source_dir[PEER_PATH_BYTES];
     char source_sub[PEER_PATH_BYTES];
     char source_file[PEER_PATH_BYTES];
@@ -6334,13 +5568,7 @@ static void test_transfer_nested_large(peer *self)
             sizeof(source_dir)
         )
         || !build_path(source_dir, "sub", separator, source_sub, sizeof(source_sub))
-        || !build_path(
-            source_sub,
-            "large.bin",
-            separator,
-            source_file,
-            sizeof(source_file)
-        )
+        || !build_path(source_sub, "large.bin", separator, source_file, sizeof(source_file))
         || !build_path(
             self->request_workdir,
             "transfer-nested-destination",
@@ -6348,13 +5576,7 @@ static void test_transfer_nested_large(peer *self)
             destination_dir,
             sizeof(destination_dir)
         )
-        || !build_path(
-            destination_dir,
-            "sub",
-            separator,
-            destination_sub,
-            sizeof(destination_sub)
-        )
+        || !build_path(destination_dir, "sub", separator, destination_sub, sizeof(destination_sub))
         || !build_path(
             destination_sub,
             "large.bin",
@@ -6602,12 +5824,7 @@ static void test_release_after_worker_exit(peer *self)
     start = rex_port_now_ms(port);
     rex_proc_release(proc);
     elapsed = rex_port_now_ms(port) - start;
-    (void)CHECK_INT(
-        self,
-        "release after worker exit under 700ms",
-        1,
-        elapsed < 700U
-    );
+    (void)CHECK_INT(self, "release after worker exit under 700ms", 1, elapsed < 700U);
     rex_source_release(source);
     rex_port_close(port);
     rex_block_pool_free(&pool);
@@ -6662,12 +5879,7 @@ static void test_release_running_child(peer *self)
     start = rex_port_now_ms(port);
     rex_proc_release(proc);
     elapsed = rex_port_now_ms(port) - start;
-    (void)CHECK_INT(
-        self,
-        "release running child under 1000ms",
-        1,
-        elapsed < 1000U
-    );
+    (void)CHECK_INT(self, "release running child under 1000ms", 1, elapsed < 1000U);
     rex_source_release(source);
     rex_port_close(port);
     rex_block_pool_free(&pool);
@@ -6685,25 +5897,12 @@ static void test_committed_release(peer *self)
     char error_code[PEER_MAX_ID];
     rex_u64 offset;
 
-    if (!open_exec(
-            self,
-            "echo c89-committed",
-            &exec_stream,
-            session_id,
-            sizeof(session_id)
-        ))
+    if (!open_exec(self, "echo c89-committed", &exec_stream, session_id, sizeof(session_id)))
         return;
     if (!send_takeover(self, exec_stream))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            exec_stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, exec_stream, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -6711,12 +5910,7 @@ static void test_committed_release(peer *self)
     offset = terminal.final_offset;
     if (!exec_stop(self, session_id))
         return;
-    (void)exec_release_committed_error(
-        self,
-        session_id,
-        offset + 1U,
-        "bad_request"
-    );
+    (void)exec_release_committed_error(self, session_id, offset + 1U, "bad_request");
     (void)exec_release_committed(self, session_id, offset);
     (void)exec_release_committed(self, session_id, offset);
 }
@@ -6743,14 +5937,9 @@ static void test_committed_before_terminal(peer *self)
         char error_code[PEER_MAX_ID];
 
         rex_buf_init(&output);
-        (void)read_exec_result(
-            self,
-            exec_stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        );
+        (
+            void
+        )read_exec_result(self, exec_stream, &output, &terminal, error_code, sizeof(error_code));
         rex_buf_free(&output);
     }
     exec_release(self, session_id);
@@ -6790,25 +5979,12 @@ static void test_abandon_terminal(peer *self)
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
 
-    if (!open_exec(
-            self,
-            "echo c89-abandon",
-            &exec_stream,
-            session_id,
-            sizeof(session_id)
-        ))
+    if (!open_exec(self, "echo c89-abandon", &exec_stream, session_id, sizeof(session_id)))
         return;
     if (!send_takeover(self, exec_stream))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            exec_stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, exec_stream, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -6826,13 +6002,7 @@ static void test_abandon_output_holder(peer *self)
 
     if (self->environment.os2)
         return;
-    if (!open_exec(
-            self,
-            "sleep 2 & echo c89-holder",
-            &exec_stream,
-            session_id,
-            sizeof(session_id)
-        ))
+    if (!open_exec(self, "sleep 2 & echo c89-holder", &exec_stream, session_id, sizeof(session_id)))
         return;
     if (!send_takeover(self, exec_stream))
         return;
@@ -6865,14 +6035,7 @@ static void test_output_drain_tail(peer *self)
     if (!send_takeover(self, exec_stream))
         return;
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            exec_stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, exec_stream, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -6906,14 +6069,7 @@ static void test_output_drain_bound(peer *self)
         return;
     started = now_ms(self);
     rex_buf_init(&output);
-    if (!read_exec_result(
-            self,
-            exec_stream,
-            &output,
-            &terminal,
-            error_code,
-            sizeof(error_code)
-        )) {
+    if (!read_exec_result(self, exec_stream, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
@@ -6956,13 +6112,7 @@ static void test_abandon_duplicate(peer *self)
     (void)exec_stop_unknown(self, session_id);
 }
 
-
-static int native_capture_state(
-    peer *self,
-    const rex_source_view *view,
-    int *eof,
-    int *exited
-)
+static int native_capture_state(peer *self, const rex_source_view *view, int *eof, int *exited)
 {
     if (view->capture == REX_CAPTURE_FAILED || view->capture == REX_CAPTURE_CANCELLED
         || view->process == REX_PROCESS_WAIT_FAILED) {
@@ -6973,7 +6123,7 @@ static int native_capture_state(
     if (view->process == REX_PROCESS_EXITED && !*exited) {
         *exited = 1;
         return CHECK_INT(self, "native capture child exit", 0, view->exit_code)
-            && CHECK_INT(self, "native capture child signal", 0, view->exit_signal);
+               && CHECK_INT(self, "native capture child signal", 0, view->exit_signal);
     }
     return 1;
 }
@@ -7014,8 +6164,13 @@ static void test_native_capture_window(peer *self)
             return;
         }
         rex_port_set_block_pool(port, &pool);
-        snprintf(command, sizeof(command), "%s --bytes %lu",
-            self->environment.self_command, (unsigned long)total);
+        snprintf(
+            command,
+            sizeof(command),
+            "%s --bytes %lu",
+            self->environment.self_command,
+            (unsigned long)total
+        );
         memset(&request, 0, sizeof(request));
         request.shell = self->environment.shell;
         request.command = command;
@@ -7045,8 +6200,7 @@ static void test_native_capture_window(peer *self)
             }
             received += copied;
             if (first_window) {
-                valid = CHECK_INT(self, "capture stays in window", 1,
-                    received <= window) && valid;
+                valid = CHECK_INT(self, "capture stays in window", 1, received <= window) && valid;
                 if (received == window) {
                     rex_u64 blocked_until = rex_port_now_ms(port) + 50U;
 
@@ -7087,9 +6241,7 @@ static void test_native_capture_window(peer *self)
 static void test_native_capture_encoding_window(peer *self)
 {
 #if defined(REX_PLATFORM_OS2)
-    static const char *const candidates[] = {
-        "\xe4\xb8\xad", "\xd0\xaf", "\xce\xa9", "\xc3\xa9"
-    };
+    static const char *const candidates[] = {"\xe4\xb8\xad", "\xd0\xaf", "\xce\xa9", "\xc3\xa9"};
     const rex_u32 window = 17U;
     rex_encoding *encoding = NULL;
     char *converted = NULL;
@@ -7147,8 +6299,12 @@ static void test_native_capture_encoding_window(peer *self)
         goto done;
     }
     for (index = 0U; index < converted_len; ++index)
-        snprintf(hex + index * 2U, sizeof(hex) - index * 2U,
-            "%02x", (unsigned)(unsigned char)converted[index]);
+        snprintf(
+            hex + index * 2U,
+            sizeof(hex) - index * 2U,
+            "%02x",
+            (unsigned)(unsigned char)converted[index]
+        );
     result = REX_OK;
     for (pass = 0U; pass < 64U && result == REX_OK; ++pass)
         result = rex_buf_append(&raw, converted, converted_len, &error);
@@ -7156,15 +6312,26 @@ static void test_native_capture_encoding_window(peer *self)
         result = rex_encoding_create(&encoding, &error);
     if (result == REX_OK) {
         result = rex_encoding_output(
-            encoding, raw.data, raw.len, &carry, &expected, REX_TRUE, &fallback, &error
+            encoding,
+            raw.data,
+            raw.len,
+            &carry,
+            &expected,
+            REX_TRUE,
+            &fallback,
+            &error
         );
     }
     if (!CHECK_INT(self, "capture encoding reference", REX_OK, result))
         goto done;
     if (!CHECK_INT(self, "capture reference uses primary codepage", 0, fallback)
         || !CHECK_INT(self, "capture reference expands", 1, expected.len > raw.len)
-        || !CHECK_INT(self, "capture reference probe size", 64U * (long)strlen(probe),
-            (long)expected.len))
+        || !CHECK_INT(
+            self,
+            "capture reference probe size",
+            64U * (long)strlen(probe),
+            (long)expected.len
+        ))
         goto done;
     for (pass = 0U; pass < 64U; ++pass) {
         if (memcmp(expected.data + pass * strlen(probe), probe, strlen(probe)) != 0)
@@ -7182,8 +6349,7 @@ static void test_native_capture_encoding_window(peer *self)
     }
     pool_ready = 1;
     rex_port_set_block_pool(port, &pool);
-    snprintf(command, sizeof(command), "%s --raw-bytes %s",
-        self->environment.self_command, hex);
+    snprintf(command, sizeof(command), "%s --raw-bytes %s", self->environment.self_command, hex);
     memset(&request, 0, sizeof(request));
     request.shell = self->environment.shell;
     request.command = command;
@@ -7194,8 +6360,14 @@ static void test_native_capture_encoding_window(peer *self)
         result = rex_spawn(port, &request, 1U, &proc, &error);
     }
     if (result != REX_OK) {
-        failf_at(self, __FILE__, __LINE__, "capture encoding spawn failed: %s (%s)",
-            error.message, rex_result_name(error.code));
+        failf_at(
+            self,
+            __FILE__,
+            __LINE__,
+            "capture encoding spawn failed: %s (%s)",
+            error.message,
+            rex_result_name(error.code)
+        );
         goto done;
     }
     deadline = rex_port_now_ms(port) + 5000U;
@@ -7204,8 +6376,13 @@ static void test_native_capture_encoding_window(peer *self)
 
         valid = native_capture_state(self, &view, &eof, &exited);
         if (length != 0U) {
-            valid = CHECK_INT(self, "encoded capture stays in byte window", 1,
-                output.len <= ceiling && length <= ceiling - output.len) && valid;
+            valid = CHECK_INT(
+                        self,
+                        "encoded capture stays in byte window",
+                        1,
+                        output.len <= ceiling && length <= ceiling - output.len
+                    )
+                    && valid;
             if (rex_buf_append(&output, scratch, length, &error) != REX_OK) {
                 FAIL(self, "capture encoding output allocation");
                 valid = 0;
@@ -7237,13 +6414,14 @@ static void test_native_capture_encoding_window(peer *self)
         if (length == 0U)
             (void)rex_port_wait_event(port, &event, 20U);
     }
-    (void)CHECK_INT(self, "encoded capture checked exhausted windows", 3,
-        blocked_windows);
-    (void)CHECK_INT(self, "encoded capture exact size", (long)expected.len,
-        (long)output.len);
-    (void)CHECK_INT(self, "encoded capture exact bytes", 1,
-        output.len == expected.len
-            && memcmp(output.data, expected.data, expected.len) == 0);
+    (void)CHECK_INT(self, "encoded capture checked exhausted windows", 3, blocked_windows);
+    (void)CHECK_INT(self, "encoded capture exact size", (long)expected.len, (long)output.len);
+    (void)CHECK_INT(
+        self,
+        "encoded capture exact bytes",
+        1,
+        output.len == expected.len && memcmp(output.data, expected.data, expected.len) == 0
+    );
     (void)CHECK_INT(self, "encoded capture EOF", 1, eof);
     (void)CHECK_INT(self, "encoded capture EXIT", 1, exited);
 
@@ -7300,8 +6478,13 @@ static void test_native_capture_release_exhausted(peer *self)
             return;
         }
         rex_port_set_block_pool(port, &pool);
-        snprintf(command, sizeof(command), "%s %s", self->environment.self_command,
-            test == 0U ? "--bytes 1048576" : "--raw-bytes");
+        snprintf(
+            command,
+            sizeof(command),
+            "%s %s",
+            self->environment.self_command,
+            test == 0U ? "--bytes 1048576" : "--raw-bytes"
+        );
         memset(&request, 0, sizeof(request));
         request.shell = self->environment.shell;
         request.command = command;
@@ -7312,8 +6495,14 @@ static void test_native_capture_release_exhausted(peer *self)
             result = rex_spawn(port, &request, 1U, &proc, &error);
         }
         if (result != REX_OK) {
-            failf_at(self, __FILE__, __LINE__, "exhausted capture release spawn failed: %s (%s)",
-                error.message, rex_result_name(error.code));
+            failf_at(
+                self,
+                __FILE__,
+                __LINE__,
+                "exhausted capture release spawn failed: %s (%s)",
+                error.message,
+                rex_result_name(error.code)
+            );
             rex_source_release(source);
             rex_port_close(port);
             rex_block_pool_free(&pool);
@@ -7324,16 +6513,14 @@ static void test_native_capture_release_exhausted(peer *self)
             rex_size copied = rex_source_read(source, received, scratch, sizeof(scratch), &view);
 
             received += copied;
-            if (view.capture != REX_CAPTURE_OPEN
-                || view.process == REX_PROCESS_WAIT_FAILED) {
+            if (view.capture != REX_CAPTURE_OPEN || view.process == REX_PROCESS_WAIT_FAILED) {
                 FAIL(self, "capture ended before release window was exhausted");
                 valid = 0;
             }
             if (copied == 0U)
                 (void)rex_port_wait_event(port, &event, 20U);
         }
-        (void)CHECK_INT(self, "release capture exhausted exact credit", window,
-            (long)received);
+        (void)CHECK_INT(self, "release capture exhausted exact credit", window, (long)received);
         deadline = rex_port_now_ms(port) + 50U;
         while (rex_port_now_ms(port) < deadline && valid) {
             (void)rex_port_wait_event(port, &event, 5U);
@@ -7347,8 +6534,12 @@ static void test_native_capture_release_exhausted(peer *self)
            including OS/2's partially accepted conversion buffer. */
         started = rex_port_now_ms(port);
         rex_proc_release(proc);
-        (void)CHECK_INT(self, "release exhausted capture under 1000ms", 1,
-            rex_port_now_ms(port) - started < 1000U);
+        (void)CHECK_INT(
+            self,
+            "release exhausted capture under 1000ms",
+            1,
+            rex_port_now_ms(port) - started < 1000U
+        );
         rex_source_release(source);
         rex_port_close(port);
         rex_block_pool_free(&pool);
@@ -7372,8 +6563,7 @@ static void test_native_pipe_identity(peer *self)
         FAIL(self, "pipe identity pool");
         return;
     }
-    snprintf(command, sizeof(command), "%s --bytes 1048576",
-        self->environment.self_command);
+    snprintf(command, sizeof(command), "%s --bytes 1048576", self->environment.self_command);
     for (iteration = 0U; iteration < 8U; ++iteration) {
         rex_source_view view;
         rex_event event;
@@ -7386,8 +6576,7 @@ static void test_native_pipe_identity(peer *self)
         result = rex_port_open(&ports[slot], &error);
         if (result == REX_OK) {
             rex_port_set_block_pool(ports[slot], &pool);
-            result = rex_source_open(&sources[slot], ports[slot], 1U,
-                sizeof(prefix), &error);
+            result = rex_source_open(&sources[slot], ports[slot], 1U, sizeof(prefix), &error);
         }
         if (result == REX_OK) {
             memset(&request, 0, sizeof(request));
@@ -7398,8 +6587,15 @@ static void test_native_pipe_identity(peer *self)
             result = rex_spawn(ports[slot], &request, 1U, &procs[slot], &error);
         }
         if (result != REX_OK) {
-            failf_at(self, __FILE__, __LINE__, "pipe identity spawn %u failed: %s (%s)",
-                iteration, error.message, rex_result_name(result));
+            failf_at(
+                self,
+                __FILE__,
+                __LINE__,
+                "pipe identity spawn %u failed: %s (%s)",
+                iteration,
+                error.message,
+                rex_result_name(result)
+            );
             break;
         }
         deadline = rex_port_now_ms(ports[slot]) + 5000U;
@@ -7411,8 +6607,12 @@ static void test_native_pipe_identity(peer *self)
         } while (rex_port_now_ms(ports[slot]) < deadline);
         if (!CHECK_INT(self, "pipe identity child holds output client", sizeof(prefix), copied))
             break;
-        if (!CHECK_INT(self, "pipe identity child remains running", REX_PROCESS_RUNNING,
-                view.process))
+        if (!CHECK_INT(
+                self,
+                "pipe identity child remains running",
+                REX_PROCESS_RUNNING,
+                view.process
+            ))
             break;
         /* The same token is used by every new port. Start its child while
            the preceding child still owns its pipe clients, then immediately
@@ -7463,23 +6663,36 @@ static void test_capture_failure_notice(peer *self)
             break;
         }
         if (with_prefix) {
-            (void)CHECK_INT(self, "failure prefix accepted", REX_OK,
-                rex_source_write(source, "accepted-prefix", 15U, &written));
+            (void)CHECK_INT(
+                self,
+                "failure prefix accepted",
+                REX_OK,
+                rex_source_write(source, "accepted-prefix", 15U, &written)
+            );
             (void)CHECK_INT(self, "failure prefix size", 15, written);
         }
         rex_source_finish(source, REX_ERR_IO, REX_SOURCE_ERROR_READ, 23UL);
         rex_source_exited(source, 49, 0, REX_OK, 0UL);
-        (void)CHECK_INT(self, "failure ready notice", 1,
-            rex_port_wait_event(port, &event, 100U));
-        (void)CHECK_INT(self, "failure notice identity", 1,
-            event.source == source && event.token == 11U);
-        (void)CHECK_INT(self, "failure and exit notice coalesce", 0,
-            rex_port_poll_event(port, &event));
-        (void)CHECK_INT(self, "failure retained prefix", with_prefix ? 15 : 0,
-            rex_source_read(source, 0U, prefix, sizeof(prefix), &view));
+        (void)CHECK_INT(self, "failure ready notice", 1, rex_port_wait_event(port, &event, 100U));
+        (void)CHECK_INT(
+            self,
+            "failure notice identity",
+            1,
+            event.source == source && event.token == 11U
+        );
+        (
+            void
+        )CHECK_INT(self, "failure and exit notice coalesce", 0, rex_port_poll_event(port, &event));
+        (void)CHECK_INT(
+            self,
+            "failure retained prefix",
+            with_prefix ? 15 : 0,
+            rex_source_read(source, 0U, prefix, sizeof(prefix), &view)
+        );
         if (with_prefix)
-            (void)CHECK_INT(self, "failure prefix bytes", 0,
-                memcmp(prefix, "accepted-prefix", 15U));
+            (
+                void
+            )CHECK_INT(self, "failure prefix bytes", 0, memcmp(prefix, "accepted-prefix", 15U));
         (void)CHECK_INT(self, "capture failure snapshot", REX_CAPTURE_FAILED, view.capture);
         (void)CHECK_INT(self, "capture failure stage", REX_SOURCE_ERROR_READ, view.error_stage);
         (void)CHECK_INT(self, "capture failure native error", 23, view.native_error);
@@ -7495,69 +6708,69 @@ static void test_capture_failure_notice(peer *self)
 }
 
 static const peer_case peer_cases[] = {
-    { "exec output and exit", test_exec_output_and_exit },
-    { "config workdir", test_config_workdir },
-    { "request workdir", test_request_workdir },
-    { "config shell", test_config_shell },
-    { "request shell", test_request_shell },
-    { "utf8 roundtrip", test_utf8_roundtrip },
-    { "invalid utf8 input", test_invalid_utf8_input },
-    { "raw output", test_output_high_bytes },
-    { "child locale", test_child_locale },
-    { "slash workdir", test_workdir_slash },
-    { "encoding api", test_encoding_api },
-    { "exec nonzero exit", test_exec_nonzero_exit },
-    { "non-PTY input rejected", test_non_pty_input_rejected },
-    { "empty poll", test_empty_poll },
-    { "interrupt", test_interrupt },
-    { "stop and release", test_stop_and_release },
-    { "release", test_release },
-    { "takeover timeout", test_takeover_timeout },
-    { "input timeout", test_input_timeout },
-    { "large output", test_large_output },
-    { "native capture window", test_native_capture_window },
-    { "native capture encoding window", test_native_capture_encoding_window },
-    { "native capture release exhausted", test_native_capture_release_exhausted },
-    { "native pipe identity", test_native_pipe_identity },
-    { "capture failure notice", test_capture_failure_notice },
-    { "two sessions", test_two_sessions },
-    { "committed release", test_committed_release },
-    { "committed before terminal", test_committed_before_terminal },
-    { "output drain tail", test_output_drain_tail },
-    { "output drain bound", test_output_drain_bound },
-    { "abandon unknown", test_abandon_unknown },
-    { "abandon live", test_abandon_live },
-    { "abandon terminal", test_abandon_terminal },
-    { "abandon output holder", test_abandon_output_holder },
-    { "abandon duplicate", test_abandon_duplicate },
-    { "bad shell", test_bad_shell },
-    { "bad workdir", test_bad_workdir },
-    { "tty rejected", test_tty_rejected },
-    { "resume rejected", test_resume_rejected },
-    { "resume replay", test_resume_replay },
-    { "resume terminal replay", test_resume_terminal_replay },
-    { "resume output drain", test_resume_preserves_output_drain },
-    { "session limit", test_session_limit },
-    { "spawn watchdog", test_spawn_watchdog },
-    { "release after worker exit", test_release_after_worker_exit },
-    { "release running child", test_release_running_child },
-    { "fs case equal", test_fs_case_equal },
-    { "transfer malformed open", test_transfer_malformed_open },
-    { "transfer destination error partial", test_transfer_destination_error_partial },
-    { "transfer file", test_transfer_file },
-    { "transfer directory exclude", test_transfer_directory_exclude },
-    { "transfer huge file", test_transfer_large_file },
-    { "transfer nested large", test_transfer_nested_large },
-    { "transfer relative rejected", test_transfer_relative_rejected },
-    { "transfer overwrite modes", test_transfer_overwrite_modes },
-    { "transfer symlink modes", test_transfer_symlink_modes },
-    { "transfer special files", test_transfer_special_files },
-    { "transfer multi root and parents", test_transfer_multi_root_and_parents },
-    { "transfer direct abort", test_transfer_direct_abort },
-    { "direct output disconnect", test_direct_output_disconnect },
-    { "peer close", test_peer_close },
-    { "direct retention", test_direct_retention },
-    { "direct rotation", test_direct_rotation }
+    {"exec output and exit", test_exec_output_and_exit},
+    {"config workdir", test_config_workdir},
+    {"request workdir", test_request_workdir},
+    {"config shell", test_config_shell},
+    {"request shell", test_request_shell},
+    {"utf8 roundtrip", test_utf8_roundtrip},
+    {"invalid utf8 input", test_invalid_utf8_input},
+    {"raw output", test_output_high_bytes},
+    {"child locale", test_child_locale},
+    {"slash workdir", test_workdir_slash},
+    {"encoding api", test_encoding_api},
+    {"exec nonzero exit", test_exec_nonzero_exit},
+    {"non-PTY input rejected", test_non_pty_input_rejected},
+    {"empty poll", test_empty_poll},
+    {"interrupt", test_interrupt},
+    {"stop and release", test_stop_and_release},
+    {"release", test_release},
+    {"takeover timeout", test_takeover_timeout},
+    {"input timeout", test_input_timeout},
+    {"large output", test_large_output},
+    {"native capture window", test_native_capture_window},
+    {"native capture encoding window", test_native_capture_encoding_window},
+    {"native capture release exhausted", test_native_capture_release_exhausted},
+    {"native pipe identity", test_native_pipe_identity},
+    {"capture failure notice", test_capture_failure_notice},
+    {"two sessions", test_two_sessions},
+    {"committed release", test_committed_release},
+    {"committed before terminal", test_committed_before_terminal},
+    {"output drain tail", test_output_drain_tail},
+    {"output drain bound", test_output_drain_bound},
+    {"abandon unknown", test_abandon_unknown},
+    {"abandon live", test_abandon_live},
+    {"abandon terminal", test_abandon_terminal},
+    {"abandon output holder", test_abandon_output_holder},
+    {"abandon duplicate", test_abandon_duplicate},
+    {"bad shell", test_bad_shell},
+    {"bad workdir", test_bad_workdir},
+    {"tty rejected", test_tty_rejected},
+    {"resume rejected", test_resume_rejected},
+    {"resume replay", test_resume_replay},
+    {"resume terminal replay", test_resume_terminal_replay},
+    {"resume output drain", test_resume_preserves_output_drain},
+    {"session limit", test_session_limit},
+    {"spawn watchdog", test_spawn_watchdog},
+    {"release after worker exit", test_release_after_worker_exit},
+    {"release running child", test_release_running_child},
+    {"fs case equal", test_fs_case_equal},
+    {"transfer malformed open", test_transfer_malformed_open},
+    {"transfer destination error partial", test_transfer_destination_error_partial},
+    {"transfer file", test_transfer_file},
+    {"transfer directory exclude", test_transfer_directory_exclude},
+    {"transfer huge file", test_transfer_large_file},
+    {"transfer nested large", test_transfer_nested_large},
+    {"transfer relative rejected", test_transfer_relative_rejected},
+    {"transfer overwrite modes", test_transfer_overwrite_modes},
+    {"transfer symlink modes", test_transfer_symlink_modes},
+    {"transfer special files", test_transfer_special_files},
+    {"transfer multi root and parents", test_transfer_multi_root_and_parents},
+    {"transfer direct abort", test_transfer_direct_abort},
+    {"direct output disconnect", test_direct_output_disconnect},
+    {"peer close", test_peer_close},
+    {"direct retention", test_direct_retention},
+    {"direct rotation", test_direct_rotation}
 };
 
 static int program_main(int argc, char **argv)
@@ -7616,12 +6829,7 @@ static int program_main(int argc, char **argv)
     {
         rex_error path_error;
         rex_error_clear(&path_error);
-        if (rex_port_self_path(
-                module_path,
-                sizeof(module_path),
-                &path_error
-            )
-            == REX_OK) {
+        if (rex_port_self_path(module_path, sizeof(module_path), &path_error) == REX_OK) {
             identity_path = module_path;
         } else {
             fprintf(
@@ -7656,13 +6864,7 @@ static int program_main(int argc, char **argv)
             sizeof(self.environment.daemon_command)
         )
         || !temp_directory(temp, sizeof(temp), separator)
-        || !build_path(
-            temp,
-            PEER_CONFIG_NAME,
-            separator,
-            config_path,
-            sizeof(config_path)
-        )) {
+        || !build_path(temp, PEER_CONFIG_NAME, separator, config_path, sizeof(config_path))) {
         NOTE("the peer paths are too long");
         close_peer(&self, NULL);
         return 1;
@@ -7681,19 +6883,13 @@ static int program_main(int argc, char **argv)
             self.request_workdir,
             sizeof(self.request_workdir)
         )
-        || !prepare_directory(self.config_workdir)
-        || !prepare_directory(self.request_workdir)) {
+        || !prepare_directory(self.config_workdir) || !prepare_directory(self.request_workdir)) {
         NOTE("cannot prepare the peer workdirs");
         close_peer(&self, NULL);
         return 1;
     }
     if (self.environment.os2) {
-        snprintf(
-            self.config_shell,
-            sizeof(self.config_shell),
-            "%s",
-            self.environment.shell
-        );
+        snprintf(self.config_shell, sizeof(self.config_shell), "%s", self.environment.shell);
     } else if (!build_path(
                    temp,
                    PEER_CONFIG_SHELL_NAME,
@@ -7713,43 +6909,16 @@ static int program_main(int argc, char **argv)
         if (self.direct) {
             rex_net *probe = NULL;
 
-            snprintf(
-                self.listen_host,
-                sizeof(self.listen_host),
-                "%s",
-                "127.0.0.1"
-            );
-            if (rex_net_listen(
-                    self.listen_host,
-                    0U,
-                    &probe,
-                    &port,
-                    &error
-                )
-                != REX_OK) {
-                fprintf(
-                    stderr,
-                    "FAIL: cannot reserve a direct port: %s\n",
-                    error.message
-                );
+            snprintf(self.listen_host, sizeof(self.listen_host), "%s", "127.0.0.1");
+            if (rex_net_listen(self.listen_host, 0U, &probe, &port, &error) != REX_OK) {
+                fprintf(stderr, "FAIL: cannot reserve a direct port: %s\n", error.message);
                 close_peer(&self, NULL);
                 return 1;
             }
             rex_net_close(probe);
             self.listen_port = port;
-        } else if (rex_net_listen(
-                       NULL,
-                       0U,
-                       &self.listener,
-                       &port,
-                       &error
-                   )
-                   != REX_OK) {
-            fprintf(
-                stderr,
-                "FAIL: cannot listen on loopback: %s\n",
-                error.message
-            );
+        } else if (rex_net_listen(NULL, 0U, &self.listener, &port, &error) != REX_OK) {
+            fprintf(stderr, "FAIL: cannot listen on loopback: %s\n", error.message);
             close_peer(&self, NULL);
             return 1;
         }
@@ -7794,27 +6963,15 @@ static int program_main(int argc, char **argv)
         close_peer(&self, config_path);
         return 1;
     }
-    if (!handshake_control(
-            &self,
-            &control_id,
-            connection_id,
-            sizeof(connection_id)
-        )) {
+    if (!handshake_control(&self, &control_id, connection_id, sizeof(connection_id))) {
         close_peer(&self, config_path);
         return 1;
     }
-    snprintf(
-        self.connection_id,
-        sizeof(self.connection_id),
-        "%s",
-        connection_id
-    );
+    snprintf(self.connection_id, sizeof(self.connection_id), "%s", connection_id);
 
     {
         unsigned case_index;
-        for (case_index = 0U;
-             case_index < (unsigned)REX_ARRAY_SIZE(peer_cases);
-             ++case_index) {
+        for (case_index = 0U; case_index < (unsigned)REX_ARRAY_SIZE(peer_cases); ++case_index) {
             unsigned before = self.failures;
             self.case_name = peer_cases[case_index].name;
             if (self.transport_failed) {
@@ -7832,12 +6989,7 @@ static int program_main(int argc, char **argv)
     close_peer(&self, config_path);
 
     if (self.failures != 0U) {
-        fprintf(
-            stderr,
-            "%u peer test failure(s) in %u checks\n",
-            self.failures,
-            self.checks
-        );
+        fprintf(stderr, "%u peer test failure(s) in %u checks\n", self.failures, self.checks);
         return 1;
     }
     printf("peer tests passed (%u checks)\n", self.checks);

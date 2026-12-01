@@ -132,16 +132,14 @@ rex_u16 rex_read_be16(const rex_u8 *p)
 
 rex_u32 rex_read_be32(const rex_u8 *p)
 {
-    return ((rex_u32)p[0] << 24) | ((rex_u32)p[1] << 16)
-        | ((rex_u32)p[2] << 8) | (rex_u32)p[3];
+    return ((rex_u32)p[0] << 24) | ((rex_u32)p[1] << 16) | ((rex_u32)p[2] << 8) | (rex_u32)p[3];
 }
 
 rex_u64 rex_read_be64(const rex_u8 *p)
 {
-    return ((rex_u64)p[0] << 56) | ((rex_u64)p[1] << 48)
-        | ((rex_u64)p[2] << 40) | ((rex_u64)p[3] << 32)
-        | ((rex_u64)p[4] << 24) | ((rex_u64)p[5] << 16)
-        | ((rex_u64)p[6] << 8) | (rex_u64)p[7];
+    return ((rex_u64)p[0] << 56) | ((rex_u64)p[1] << 48) | ((rex_u64)p[2] << 40)
+           | ((rex_u64)p[3] << 32) | ((rex_u64)p[4] << 24) | ((rex_u64)p[5] << 16)
+           | ((rex_u64)p[6] << 8) | (rex_u64)p[7];
 }
 
 void rex_write_be16(rex_u8 *p, rex_u16 value)

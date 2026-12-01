@@ -101,8 +101,7 @@ void rex_condition_destroy(rex_condition *condition)
     free(condition);
 }
 
-rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex,
-    rex_u32 timeout_ms)
+rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex, rex_u32 timeout_ms)
 {
     APIRET rc;
     ULONG posted = 0U;
@@ -122,8 +121,8 @@ rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex,
     if (rex_mutex_unlock(locked_mutex) != REX_OK)
         return REX_ERR_IO;
     if (timeout_ms != 0U) {
-        timed = DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &started,
-            (ULONG)sizeof(started)) == NO_ERROR;
+        timed = DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &started, (ULONG)sizeof(started))
+                == NO_ERROR;
     }
     for (;;) {
         rc = DosWaitEventSem(condition->value, remaining);
@@ -133,8 +132,7 @@ rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex,
             ULONG now = 0U;
             ULONG elapsed;
 
-            if (DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &now,
-                    (ULONG)sizeof(now)) != NO_ERROR) {
+            if (DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &now, (ULONG)sizeof(now)) != NO_ERROR) {
                 rc = ERROR_INTERRUPT;
                 break;
             }

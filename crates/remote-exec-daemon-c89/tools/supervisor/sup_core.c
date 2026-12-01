@@ -39,10 +39,8 @@ void sup_hex_text(char *out, unsigned long value, int digits)
     if (digits < 0)
         digits = 0;
     for (index = 0; index < digits; ++index) {
-        unsigned long nibble =
-            (value >> ((digits - 1 - index) * 4)) & 0xFU;
-        out[index] = (char)((nibble < 10U) ? ('0' + nibble)
-                                           : ('A' + nibble - 10U));
+        unsigned long nibble = (value >> ((digits - 1 - index) * 4)) & 0xFU;
+        out[index] = (char)((nibble < 10U) ? ('0' + nibble) : ('A' + nibble - 10U));
     }
     out[digits] = '\0';
 }
@@ -57,10 +55,8 @@ int sup_join_path(char *out, size_t capacity, const char *dir, const char *name)
         return 0;
     dir_length = strlen(dir);
     name_length = strlen(name);
-    separator = (dir_length != 0U && dir[dir_length - 1U] != '\\'
-                 && dir[dir_length - 1U] != '/')
-        ? 1U
-        : 0U;
+    separator =
+        (dir_length != 0U && dir[dir_length - 1U] != '\\' && dir[dir_length - 1U] != '/') ? 1U : 0U;
     if (dir_length + separator + name_length + 1U > capacity)
         return 0;
     memcpy(out, dir, dir_length);

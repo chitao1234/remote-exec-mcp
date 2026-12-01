@@ -11,12 +11,12 @@
 
 static int failures;
 
-#define CHECK(cond)                                                                  \
-    do {                                                                             \
-        if (!(cond)) {                                                               \
-            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);          \
-            ++failures;                                                              \
-        }                                                                            \
+#define CHECK(cond) \
+    do { \
+        if (!(cond)) { \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            ++failures; \
+        } \
     } while (0)
 
 typedef struct {
@@ -227,8 +227,7 @@ static void test_detached_stdin_release(void)
     rex_u64 start;
     rex_u64 elapsed;
 
-    if (access("/usr/bin/setsid", X_OK) != 0
-        && access("/bin/setsid", X_OK) != 0)
+    if (access("/usr/bin/setsid", X_OK) != 0 && access("/bin/setsid", X_OK) != 0)
         return;
     rex_error_clear(&error);
     if (rex_block_pool_init(&pool, 4096U, 8U, &error) != REX_OK) {

@@ -27,16 +27,13 @@ int main(void)
     char buffer[64];
     unsigned long start = 0UL;
     unsigned long end = 0UL;
-    char *one[] = { "prog.exe" };
-    char *two[] = { "prog.exe", "arg1", "arg2" };
+    char *one[] = {"prog.exe"};
+    char *two[] = {"prog.exe", "arg1", "arg2"};
 
     check(sup_build_args(buffer, sizeof(buffer), 1, one), "args one");
     check(memcmp(buffer, "prog.exe\0\0", 10U) == 0, "args one text");
     check(sup_build_args(buffer, sizeof(buffer), 3, two), "args three");
-    check(
-        memcmp(buffer, "prog.exe\0arg1 arg2\0", 19U) == 0,
-        "args three text"
-    );
+    check(memcmp(buffer, "prog.exe\0arg1 arg2\0", 19U) == 0, "args three text");
     check(!sup_build_args(buffer, 4U, 3, two), "args overflow");
     check(!sup_build_args(buffer, sizeof(buffer), 0, one), "args empty");
 
@@ -49,15 +46,9 @@ int main(void)
     sup_hex_text(buffer, 0UL, 0);
     check_text(buffer, "", "hex no digits");
 
-    check(
-        sup_join_path(buffer, sizeof(buffer), "C:\\TMP", "C89DBG.LOG"),
-        "path join"
-    );
+    check(sup_join_path(buffer, sizeof(buffer), "C:\\TMP", "C89DBG.LOG"), "path join");
     check_text(buffer, "C:\\TMP\\C89DBG.LOG", "path join text");
-    check(
-        sup_join_path(buffer, sizeof(buffer), "C:\\TMP\\", "C89DBG.BIN"),
-        "path trailing"
-    );
+    check(sup_join_path(buffer, sizeof(buffer), "C:\\TMP\\", "C89DBG.BIN"), "path trailing");
     check_text(buffer, "C:\\TMP\\C89DBG.BIN", "path trailing text");
     check(!sup_join_path(buffer, 8U, "C:\\TMP", "C89DBG.LOG"), "path overflow");
 
@@ -66,17 +57,18 @@ int main(void)
     check(!sup_is_guard_page(0xC0000005UL), "guard page access");
 
     check(
-        sup_stack_range(0x260000UL, 0x662000UL, 64UL * 1024UL * 1024UL,
-                        &start, &end),
+        sup_stack_range(0x260000UL, 0x662000UL, 64UL * 1024UL * 1024UL, &start, &end),
         "stack range"
     );
     check(start == 0x260000UL && end == 0x662000UL, "stack range text");
-    check(!sup_stack_range(0x662000UL, 0x260000UL, 64UL * 1024UL * 1024UL,
-                           &start, &end),
-          "stack reversed");
-    check(!sup_stack_range(0UL, 0x7000000UL, 64UL * 1024UL * 1024UL,
-                           &start, &end),
-          "stack too large");
+    check(
+        !sup_stack_range(0x662000UL, 0x260000UL, 64UL * 1024UL * 1024UL, &start, &end),
+        "stack reversed"
+    );
+    check(
+        !sup_stack_range(0UL, 0x7000000UL, 64UL * 1024UL * 1024UL, &start, &end),
+        "stack too large"
+    );
 
     if (failures != 0U) {
         printf("%u supervisor check(s) failed\n", failures);

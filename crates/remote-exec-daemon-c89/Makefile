@@ -238,9 +238,15 @@ NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/net/net_pos
 NET_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/net-test/%.o,$(NET_TEST_SRCS))
 NET_TEST_BIN = $(BUILD_DIR)/test-net
 
-.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean supervisor supervisor-test dist-os2-supervisor test-supervisor test-net force-build-version
+.PHONY: all posix fake os2 os2-tests dist-os2-tests test test-core test-posix-port test-wire test-yamux test-yamux-peer test-peer test-fake clean supervisor supervisor-test dist-os2-supervisor test-supervisor test-net force-build-version format format-check
 
 all: $(TARGET)
+
+format:
+	sh scripts/clang_format.sh format
+
+format-check:
+	sh scripts/clang_format.sh check
 
 force-build-version:
 

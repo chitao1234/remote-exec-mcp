@@ -62,12 +62,8 @@ void rex_port_test_fail_watchdog(int enabled)
 static void kill_process_tree(PID pid);
 static void wait_thread(TID *tid);
 static void port_log(rex_port *port, rex_log_level level, const char *message);
-static void port_log_pid(
-    rex_port *port,
-    rex_log_level level,
-    const char *message,
-    unsigned long pid
-);
+static void
+port_log_pid(rex_port *port, rex_log_level level, const char *message, unsigned long pid);
 
 static void spawn_watchdog(void *argument)
 {
@@ -155,13 +151,8 @@ static int os2_expected_failure(const char *api, APIRET rc)
     return 0;
 }
 
-static void log_os2_failure(
-    const char *file,
-    int line,
-    const char *api,
-    APIRET rc,
-    unsigned long value
-)
+static void
+log_os2_failure(const char *file, int line, const char *api, APIRET rc, unsigned long value)
 {
     if (os2_expected_failure(api, rc))
         return;
@@ -244,10 +235,8 @@ static void set_handle_state(HFILE handle, ULONG extra, ULONG clear)
     rc = DosQueryFHState(handle, &state);
     if (rc == NO_ERROR) {
         state = (state | extra) & ~clear;
-        state &= (ULONG)(OPEN_FLAGS_WRITE_THROUGH
-            | OPEN_FLAGS_FAIL_ON_ERROR
-            | OPEN_FLAGS_NO_CACHE
-            | OPEN_FLAGS_NOINHERIT);
+        state &= (ULONG)(OPEN_FLAGS_WRITE_THROUGH | OPEN_FLAGS_FAIL_ON_ERROR | OPEN_FLAGS_NO_CACHE
+                         | OPEN_FLAGS_NOINHERIT);
         rc = DosSetFHState(handle, state);
         if (rc != NO_ERROR)
             log_os2_failure(__FILE__, __LINE__, "DosSetFHState", rc, (unsigned long)handle);
@@ -288,17 +277,15 @@ static void normalize_workdir(char *path)
 
 static int env_entry_filtered(const char *entry)
 {
-    return strnicmp(entry, "LANG=", 5U) == 0
-        || strnicmp(entry, "LC_", 3U) == 0;
+    return strnicmp(entry, "LANG=", 5U) == 0 || strnicmp(entry, "LC_", 3U) == 0;
 }
 
 /* Children get a POSIX-style UTF-8 locale; inherited LC_* would override it. */
 static char *build_child_environment(PPIB pib)
 {
-    static const char overrides[] =
-        "LANG=C.UTF-8\0"
-        "LC_CTYPE=C.UTF-8\0"
-        "LC_ALL=C.UTF-8";
+    static const char overrides[] = "LANG=C.UTF-8\0"
+                                    "LC_CTYPE=C.UTF-8\0"
+                                    "LC_ALL=C.UTF-8";
     char *source;
     char *cursor;
     char *result;
@@ -355,13 +342,7 @@ static void reap_pid(PID pid)
         return;
     memset(&result_codes, 0, sizeof(result_codes));
     {
-        APIRET rc = DosWaitChild(
-            DCWA_PROCESS,
-            DCWW_WAIT,
-            &result_codes,
-            &waited,
-            pid
-        );
+        APIRET rc = DosWaitChild(DCWA_PROCESS, DCWW_WAIT, &result_codes, &waited, pid);
         if (rc != NO_ERROR)
             log_os2_failure(__FILE__, __LINE__, "DosWaitChild", rc, (unsigned long)pid);
     }
@@ -494,8 +475,8 @@ static rex_bool shell_is_cmd(const char *shell)
             base = cursor + 1;
     }
     return text_equal_ci(base, "cmd") || text_equal_ci(base, "cmd.exe")
-        || text_equal_ci(base, "cmd32") || text_equal_ci(base, "cmd32.exe")
-        || text_equal_ci(base, "4os2") || text_equal_ci(base, "4os2.exe");
+           || text_equal_ci(base, "cmd32") || text_equal_ci(base, "cmd32.exe")
+           || text_equal_ci(base, "4os2") || text_equal_ci(base, "4os2.exe");
 }
 
 static void helper_failure(HFILE status, const char *message)
@@ -571,12 +552,7 @@ static char *write_quoted_argument(char *out, const char *text)
     return out;
 }
 
-static char *build_child_command(
-    const char *shell,
-    int cmd_shell,
-    int login,
-    const char *command
-)
+static char *build_child_command(const char *shell, int cmd_shell, int login, const char *command)
 {
     const char *prefix[2];
     int prefix_count = 0;
@@ -659,46 +635,39 @@ int rex_spawn_helper(int argc, char **argv)
         helper_failure(status_write, "cannot read spawn request");
         return 127;
     }
-    if (request.workdir_len > REX_OS2_MAX_REQUEST
-        || request.shell_len > REX_OS2_MAX_REQUEST
+    if (request.workdir_len > REX_OS2_MAX_REQUEST || request.shell_len > REX_OS2_MAX_REQUEST
         || request.command_len > REX_OS2_MAX_REQUEST
-        || request.workdir_len + request.shell_len + request.command_len
-            > REX_OS2_MAX_REQUEST) {
+        || request.workdir_len + request.shell_len + request.command_len > REX_OS2_MAX_REQUEST) {
         helper_failure(status_write, "spawn request is too large");
         return 127;
     }
-    payload = (char *)malloc(
-        (rex_size)(request.workdir_len + request.shell_len + request.command_len + 3U)
-    );
+    payload = (char *)malloc((rex_size)(request.workdir_len + request.shell_len
+                                        + request.command_len + 3U));
     if (payload == NULL) {
         helper_failure(status_write, "spawn request allocation failed");
         return 127;
     }
-    if (request.workdir_len != 0U
-        && !read_exact(request_read, payload, request.workdir_len)) {
+    if (request.workdir_len != 0U && !read_exact(request_read, payload, request.workdir_len)) {
         helper_failure(status_write, "cannot read workdir");
         return 127;
     }
     workdir = payload;
     workdir[request.workdir_len] = '\0';
     shell = payload + request.workdir_len + 1U;
-    if (request.shell_len != 0U
-        && !read_exact(request_read, shell, request.shell_len)) {
+    if (request.shell_len != 0U && !read_exact(request_read, shell, request.shell_len)) {
         helper_failure(status_write, "cannot read shell");
         return 127;
     }
     shell[request.shell_len] = '\0';
     command = shell + request.shell_len + 1U;
-    if (request.command_len != 0U
-        && !read_exact(request_read, command, request.command_len)) {
+    if (request.command_len != 0U && !read_exact(request_read, command, request.command_len)) {
         helper_failure(status_write, "cannot read command");
         return 127;
     }
     command[request.command_len] = '\0';
     close_handle(&request_read);
 
-    if (dup2(stdin_read, 0) < 0 || dup2(output_write, 1) < 0
-        || dup2(output_write, 2) < 0) {
+    if (dup2(stdin_read, 0) < 0 || dup2(output_write, 1) < 0 || dup2(output_write, 2) < 0) {
         helper_failure(status_write, "cannot redirect standard handles");
         return 127;
     }
@@ -753,15 +722,7 @@ int rex_spawn_helper(int argc, char **argv)
     rc = DosGetInfoBlocks(&tib, &pib);
     if (rc == NO_ERROR)
         child_env = build_child_environment(pib);
-    rc = DosExecPgm(
-        NULL,
-        0,
-        EXEC_ASYNCRESULT,
-        child_command,
-        child_env,
-        &child_codes,
-        shell
-    );
+    rc = DosExecPgm(NULL, 0, EXEC_ASYNCRESULT, child_command, child_env, &child_codes, shell);
     free(child_env);
     free(child_command);
     free(payload);
@@ -910,8 +871,8 @@ static void np_client_thread(void *argument)
     _endthread();
 }
 
-static rex_result make_pipe_names(char *stdin_name, char *output_name,
-    rex_size capacity, rex_error *err)
+static rex_result
+make_pipe_names(char *stdin_name, char *output_name, rex_size capacity, rex_error *err)
 {
     static rex_u64 next_sequence;
     static ULONG process_epoch;
@@ -933,8 +894,12 @@ static rex_result make_pipe_names(char *stdin_name, char *output_name,
        still holds an old pipe client. Allocate names for the whole process,
        independently of port lifetime and caller tokens. */
     if (next_sequence == 0U) {
-        rc = DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &process_epoch,
-            (ULONG)sizeof(process_epoch));
+        rc = DosQuerySysInfo(
+            QSV_MS_COUNT,
+            QSV_MS_COUNT,
+            &process_epoch,
+            (ULONG)sizeof(process_epoch)
+        );
     }
     if (next_sequence == (rex_u64)-1) {
         DosExitCritSec();
@@ -1066,12 +1031,7 @@ static rex_result create_named_pipe(
         rex_error_set(err, REX_ERR_IO, "named pipe connect thread did not start");
         return REX_ERR_IO;
     }
-    client_tid = _beginthread(
-        np_client_thread,
-        NULL,
-        REX_OS2_THREAD_STACK,
-        &client_state
-    );
+    client_tid = _beginthread(np_client_thread, NULL, REX_OS2_THREAD_STACK, &client_state);
     if (client_tid == -1) {
         close_event(client_done);
         close_event(done);
@@ -1082,8 +1042,7 @@ static rex_result create_named_pipe(
         return REX_ERR_IO;
     }
     rc = DosWaitEventSem(client_done, 5000UL);
-    if (rc != NO_ERROR || client_state.rc != NO_ERROR
-        || client_state.client == REX_OS2_NO_HANDLE) {
+    if (rc != NO_ERROR || client_state.rc != NO_ERROR || client_state.client == REX_OS2_NO_HANDLE) {
         close_handle((HFILE *)&server);
         client_thread = (TID)client_tid;
         wait_thread(&client_thread);
@@ -1298,13 +1257,8 @@ static rex_result spawn_helper(
     release_mutex(port->spawn_mutex);
     locked = REX_FALSE;
     memset(&watch, 0, sizeof(watch));
-    watch_started = start_spawn_watch(
-        &watch,
-        *pid_out,
-        &watch_done,
-        &watch_tid,
-        req->spawn_timeout_ms
-    );
+    watch_started =
+        start_spawn_watch(&watch, *pid_out, &watch_done, &watch_tid, req->spawn_timeout_ms);
     if (watch_started == SPAWN_WATCH_FAILED) {
         rex_error_set(err, REX_ERR_IO, "cannot start the spawn watchdog");
         kill_process_tree(*pid_out);
@@ -1318,8 +1272,7 @@ static rex_result spawn_helper(
     request.command_len = (ULONG)strlen(command);
     request.flags = req->login ? REX_HELPER_LOGIN : 0U;
     if (!write_exact(request_write, &request, (ULONG)sizeof(request))
-        || (request.workdir_len != 0U
-            && !write_exact(request_write, workdir, request.workdir_len))
+        || (request.workdir_len != 0U && !write_exact(request_write, workdir, request.workdir_len))
         || (request.shell_len != 0U && !write_exact(request_write, shell, request.shell_len))
         || (request.command_len != 0U
             && !write_exact(request_write, command, request.command_len))) {
@@ -1352,20 +1305,14 @@ static rex_result spawn_helper(
                     status + status_len,
                     (ULONG)(sizeof(status) - status_len),
                     &got
-                )
-                != NO_ERROR
+                ) != NO_ERROR
                 || got == 0U)
                 break;
             status_len += got;
         }
-        status[(status_len < (ULONG)sizeof(status))
-            ? status_len
-            : (ULONG)sizeof(status) - 1U] = '\0';
-        rex_error_set(
-            err,
-            REX_ERR_INVALID,
-            status[0] == 'E' ? status + 1 : status
-        );
+        status[(status_len < (ULONG)sizeof(status)) ? status_len : (ULONG)sizeof(status) - 1U] =
+            '\0';
+        rex_error_set(err, REX_ERR_INVALID, status[0] == 'E' ? status + 1 : status);
         result = REX_ERR_INVALID;
         kill_process_tree(*pid_out);
         reap_pid(*pid_out);
@@ -1498,12 +1445,7 @@ rex_u64 rex_port_now_ms(rex_port *port)
     REX_UNUSED(port);
     ms = 0U;
     {
-        APIRET rc = DosQuerySysInfo(
-            QSV_MS_COUNT,
-            QSV_MS_COUNT,
-            &ms,
-            (ULONG)sizeof(ms)
-        );
+        APIRET rc = DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &ms, (ULONG)sizeof(ms));
         if (rc != NO_ERROR)
             log_os2_failure(__FILE__, __LINE__, "DosQuerySysInfo", rc, 0UL);
     }
@@ -1620,8 +1562,7 @@ static void finish_reader_output(rex_proc *proc)
         rex_source_finish(proc->source, encode_result, REX_SOURCE_ERROR_ENCODING, 0UL);
         return;
     }
-    if (output.len != 0U
-        && !write_output_bytes(proc, output.data, output.len)) {
+    if (output.len != 0U && !write_output_bytes(proc, output.data, output.len)) {
         rex_buf_free(&output);
         return;
     }
@@ -1652,12 +1593,7 @@ static rex_bool write_stdin_pipe(rex_proc *proc, const void *data, ULONG len)
 
         if (proc_stopping(proc) || proc_stdin_abort(proc))
             return REX_FALSE;
-        rc = DosWrite(
-            proc->stdin_write,
-            (void *)(bytes + offset),
-            len - offset,
-            &written
-        );
+        rc = DosWrite(proc->stdin_write, (void *)(bytes + offset), len - offset, &written);
         if (rc == NO_ERROR && written != 0U) {
             offset += written;
             continue;
@@ -1726,8 +1662,12 @@ static void reader_main(void *argument)
                 else if (rc == ERROR_INTERRUPT)
                     continue;
                 else if (!proc_stopping(proc))
-                    rex_source_finish(proc->source, REX_ERR_IO, REX_SOURCE_ERROR_READ,
-                        (unsigned long)rc);
+                    rex_source_finish(
+                        proc->source,
+                        REX_ERR_IO,
+                        REX_SOURCE_ERROR_READ,
+                        (unsigned long)rc
+                    );
                 break;
             }
             if (avail.cbpipe == 0U) {
@@ -1800,8 +1740,7 @@ static void reader_main(void *argument)
                     log_encoding_fallback(proc);
                 if (encode_result != REX_OK) {
                     rex_buf_free(&output);
-                    rex_source_finish(proc->source, encode_result,
-                        REX_SOURCE_ERROR_ENCODING, 0UL);
+                    rex_source_finish(proc->source, encode_result, REX_SOURCE_ERROR_ENCODING, 0UL);
                     break;
                 }
                 if (!write_output_bytes(proc, output.data, output.len)) {
@@ -1813,14 +1752,12 @@ static void reader_main(void *argument)
             }
         }
         rex_block_release(proc->port->blocks, block);
-        if ((rc == NO_ERROR && got == 0U) || rc == ERROR_NO_DATA
-            || rc == ERROR_INTERRUPT)
+        if ((rc == NO_ERROR && got == 0U) || rc == ERROR_NO_DATA || rc == ERROR_INTERRUPT)
             continue;
         if (rc == ERROR_BROKEN_PIPE || rc == ERROR_PIPE_NOT_CONNECTED)
             finish_reader_output(proc);
         else if (!proc_stopping(proc))
-            rex_source_finish(proc->source, REX_ERR_IO, REX_SOURCE_ERROR_READ,
-                (unsigned long)rc);
+            rex_source_finish(proc->source, REX_ERR_IO, REX_SOURCE_ERROR_READ, (unsigned long)rc);
         break;
     }
     close_handle(&proc->output_read);
@@ -1988,8 +1925,13 @@ static void waiter_main(void *argument)
             }
             /* Holding the lease through publication prevents detach/free
                from racing the source's preallocated ready notification. */
-            rex_source_exited(proc->source, code, signal_number, wait_result,
-                (unsigned long)wait_rc);
+            rex_source_exited(
+                proc->source,
+                code,
+                signal_number,
+                wait_result,
+                (unsigned long)wait_rc
+            );
         }
         if (wait->refs > 1U)
             --wait->refs;
@@ -2074,13 +2016,8 @@ done:
     return result;
 }
 
-rex_result rex_spawn(
-    rex_port *port,
-    const rex_spawn_req *req,
-    rex_u64 token,
-    rex_proc **out,
-    rex_error *err
-)
+rex_result
+rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **out, rex_error *err)
 {
     rex_proc *proc;
     PID pid = 0U;
@@ -2096,8 +2033,7 @@ rex_result rex_spawn(
     REX_UNUSED(token);
     if (out != NULL)
         *out = NULL;
-    if (port == NULL || req == NULL || req->command == NULL || req->source == NULL
-        || out == NULL) {
+    if (port == NULL || req == NULL || req->command == NULL || req->source == NULL || out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
         return REX_ERR_INVALID;
     }
@@ -2130,14 +2066,7 @@ rex_result rex_spawn(
         free(proc);
         return result;
     }
-    result = spawn_helper(
-        port,
-        &converted,
-        &pid,
-        &stdin_write,
-        &output_read,
-        err
-    );
+    result = spawn_helper(port, &converted, &pid, &stdin_write, &output_read, err);
     free(converted_command);
     free(converted_workdir);
     free(converted_shell);
@@ -2338,12 +2267,8 @@ static void port_log(rex_port *port, rex_log_level level, const char *message)
     rex_log_flush(port, &line);
 }
 
-static void port_log_pid(
-    rex_port *port,
-    rex_log_level level,
-    const char *message,
-    unsigned long pid
-)
+static void
+port_log_pid(rex_port *port, rex_log_level level, const char *message, unsigned long pid)
 {
     rex_log_line line;
 
@@ -2426,7 +2351,6 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
     DosResetEventSem(port->wake, &count);
     return rex_port_poll_event(port, event);
 }
-
 
 void rex_port_log_line(rex_port *port, rex_log_level level, const char *line)
 {

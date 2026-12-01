@@ -67,8 +67,7 @@ void rex_condition_destroy(rex_condition *condition)
     free(condition);
 }
 
-rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex,
-    rex_u32 timeout_ms)
+rex_result rex_condition_wait(rex_condition *condition, rex_mutex *locked_mutex, rex_u32 timeout_ms)
 {
     REX_UNUSED(timeout_ms);
     if (condition == NULL || locked_mutex == NULL)

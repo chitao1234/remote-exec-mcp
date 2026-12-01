@@ -21,12 +21,8 @@ typedef struct {
     rex_mutex *mutex;
 } rex_block_pool;
 
-rex_result rex_block_pool_init(
-    rex_block_pool *pool,
-    rex_size block_size,
-    rex_u32 count,
-    rex_error *err
-);
+rex_result
+rex_block_pool_init(rex_block_pool *pool, rex_size block_size, rex_u32 count, rex_error *err);
 void rex_block_pool_free(rex_block_pool *pool);
 rex_block *rex_block_acquire(rex_block_pool *pool);
 void rex_block_release(rex_block_pool *pool, rex_block *block);

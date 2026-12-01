@@ -3,7 +3,13 @@
 
 #include <string.h>
 
-rex_result rex_wire_Activate_decode(rex_view bytes, rex_wire_Activate *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_Activate_decode(
+    rex_view bytes,
+    rex_wire_Activate *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -33,7 +39,8 @@ rex_result rex_wire_Activate_decode(rex_view bytes, rex_wire_Activate *out, rex_
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->connection_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -61,7 +68,8 @@ rex_size rex_wire_Activate_size(const rex_wire_Activate *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_Activate_write(rex_buf *out, const rex_wire_Activate *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_Activate_write(rex_buf *out, const rex_wire_Activate *value, rex_u16 minor, rex_error *err)
 {
     rex_result result;
     (void)value;
@@ -72,14 +80,22 @@ rex_result rex_wire_Activate_write(rex_buf *out, const rex_wire_Activate *value,
         rex_size payload = 0U;
         payload += (value->connection_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->connection_id).data, (value->connection_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_Activated_decode(rex_view bytes, rex_wire_Activated *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_Activated_decode(
+    rex_view bytes,
+    rex_wire_Activated *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -109,7 +125,8 @@ rex_result rex_wire_Activated_decode(rex_view bytes, rex_wire_Activated *out, re
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->connection_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -137,7 +154,12 @@ rex_size rex_wire_Activated_size(const rex_wire_Activated *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_Activated_write(rex_buf *out, const rex_wire_Activated *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_Activated_write(
+    rex_buf *out,
+    const rex_wire_Activated *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -148,14 +170,22 @@ rex_result rex_wire_Activated_write(rex_buf *out, const rex_wire_Activated *valu
         rex_size payload = 0U;
         payload += (value->connection_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->connection_id).data, (value->connection_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ProcessExit_decode(rex_view bytes, rex_wire_ProcessExit *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ProcessExit_decode(
+    rex_view bytes,
+    rex_wire_ProcessExit *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -173,7 +203,8 @@ rex_result rex_wire_ProcessExit_decode(rex_view bytes, rex_wire_ProcessExit *out
         view.data = field.payload;
         view.len = field.len;
         result = rex_wire_i32_decode(view, &(out->value.as_code), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         out->kind = 1U;
         break;
     }
@@ -182,7 +213,8 @@ rex_result rex_wire_ProcessExit_decode(rex_view bytes, rex_wire_ProcessExit *out
         view.data = field.payload;
         view.len = field.len;
         result = rex_wire_i32_decode(view, &(out->value.as_signal), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         out->kind = 2U;
         break;
     }
@@ -203,15 +235,26 @@ rex_size rex_wire_ProcessExit_size(const rex_wire_ProcessExit *value, rex_u16 mi
     (void)minor;
     switch (value->kind) {
     case 1U:
-        return rex_wire_field_size(1U, rex_uvarint_size(rex_zigzag_encode((rex_i64)(value->value.as_code))));
+        return rex_wire_field_size(
+            1U,
+            rex_uvarint_size(rex_zigzag_encode((rex_i64)(value->value.as_code)))
+        );
     case 2U:
-        return rex_wire_field_size(2U, rex_uvarint_size(rex_zigzag_encode((rex_i64)(value->value.as_signal))));
+        return rex_wire_field_size(
+            2U,
+            rex_uvarint_size(rex_zigzag_encode((rex_i64)(value->value.as_signal)))
+        );
     default:
         return 0U;
     }
 }
 
-rex_result rex_wire_ProcessExit_write(rex_buf *out, const rex_wire_ProcessExit *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ProcessExit_write(
+    rex_buf *out,
+    const rex_wire_ProcessExit *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)minor;
@@ -220,18 +263,22 @@ rex_result rex_wire_ProcessExit_write(rex_buf *out, const rex_wire_ProcessExit *
         rex_size payload = 0U;
         payload += rex_uvarint_size(rex_zigzag_encode((rex_i64)(value->value.as_code)));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, rex_zigzag_encode((rex_i64)(value->value.as_code)), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     case 2U: {
         rex_size payload = 0U;
         payload += rex_uvarint_size(rex_zigzag_encode((rex_i64)(value->value.as_signal)));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, rex_zigzag_encode((rex_i64)(value->value.as_signal)), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     default:
@@ -240,7 +287,13 @@ rex_result rex_wire_ProcessExit_write(rex_buf *out, const rex_wire_ProcessExit *
     }
 }
 
-rex_result rex_wire_SystemContext_decode(rex_view bytes, rex_wire_SystemContext *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_SystemContext_decode(
+    rex_view bytes,
+    rex_wire_SystemContext *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -270,7 +323,8 @@ rex_result rex_wire_SystemContext_decode(rex_view bytes, rex_wire_SystemContext 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->kind), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -286,7 +340,8 @@ rex_result rex_wire_SystemContext_decode(rex_view bytes, rex_wire_SystemContext 
                 view.len = field.len;
                 out->has_os_code = REX_TRUE;
                 result = rex_wire_i32_decode(view, &(out->os_code), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -302,7 +357,8 @@ rex_result rex_wire_SystemContext_decode(rex_view bytes, rex_wire_SystemContext 
                 view.len = field.len;
                 out->has_endpoint = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->endpoint), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -344,7 +400,12 @@ rex_size rex_wire_SystemContext_size(const rex_wire_SystemContext *value, rex_u1
     return total;
 }
 
-rex_result rex_wire_SystemContext_write(rex_buf *out, const rex_wire_SystemContext *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_SystemContext_write(
+    rex_buf *out,
+    const rex_wire_SystemContext *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -355,18 +416,22 @@ rex_result rex_wire_SystemContext_write(rex_buf *out, const rex_wire_SystemConte
         rex_size payload = 0U;
         payload += (value->kind).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->kind).data, (value->kind).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_os_code) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size(rex_zigzag_encode((rex_i64)(value->os_code)));
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, rex_zigzag_encode((rex_i64)(value->os_code)), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_endpoint) {
@@ -374,15 +439,23 @@ rex_result rex_wire_SystemContext_write(rex_buf *out, const rex_wire_SystemConte
             rex_size payload = 0U;
             payload += (value->endpoint).len;
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->endpoint).data, (value->endpoint).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_QuotaContext_decode(rex_view bytes, rex_wire_QuotaContext *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_QuotaContext_decode(
+    rex_view bytes,
+    rex_wire_QuotaContext *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -412,7 +485,8 @@ rex_result rex_wire_QuotaContext_decode(rex_view bytes, rex_wire_QuotaContext *o
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->scope), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -427,7 +501,8 @@ rex_result rex_wire_QuotaContext_decode(rex_view bytes, rex_wire_QuotaContext *o
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->resource), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -443,7 +518,8 @@ rex_result rex_wire_QuotaContext_decode(rex_view bytes, rex_wire_QuotaContext *o
                 view.len = field.len;
                 out->has_same_owner_sessions = REX_TRUE;
                 result = rex_wire_u64_decode(view, &(out->same_owner_sessions), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -487,7 +563,12 @@ rex_size rex_wire_QuotaContext_size(const rex_wire_QuotaContext *value, rex_u16 
     return total;
 }
 
-rex_result rex_wire_QuotaContext_write(rex_buf *out, const rex_wire_QuotaContext *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_QuotaContext_write(
+    rex_buf *out,
+    const rex_wire_QuotaContext *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -498,39 +579,52 @@ rex_result rex_wire_QuotaContext_write(rex_buf *out, const rex_wire_QuotaContext
         rex_size payload = 0U;
         payload += (value->scope).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->scope).data, (value->scope).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->resource).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->resource).data, (value->resource).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_same_owner_sessions) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size((rex_u64)(value->same_owner_sessions));
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->same_owner_sessions), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_DestinationState_decode(rex_view bytes, rex_wire_DestinationState *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_DestinationState_decode(
+    rex_view bytes,
+    rex_wire_DestinationState *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -560,13 +654,24 @@ rex_size rex_wire_DestinationState_size(const rex_wire_DestinationState *value, 
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_DestinationState_write(rex_buf *out, const rex_wire_DestinationState *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_DestinationState_write(
+    rex_buf *out,
+    const rex_wire_DestinationState *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_TransferWarning_decode(rex_view bytes, rex_wire_TransferWarning *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferWarning_decode(
+    rex_view bytes,
+    rex_wire_TransferWarning *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -596,7 +701,8 @@ rex_result rex_wire_TransferWarning_decode(rex_view bytes, rex_wire_TransferWarn
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->code), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -611,7 +717,8 @@ rex_result rex_wire_TransferWarning_decode(rex_view bytes, rex_wire_TransferWarn
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->message), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -648,7 +755,12 @@ rex_size rex_wire_TransferWarning_size(const rex_wire_TransferWarning *value, re
     return total;
 }
 
-rex_result rex_wire_TransferWarning_write(rex_buf *out, const rex_wire_TransferWarning *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferWarning_write(
+    rex_buf *out,
+    const rex_wire_TransferWarning *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -659,22 +771,32 @@ rex_result rex_wire_TransferWarning_write(rex_buf *out, const rex_wire_TransferW
         rex_size payload = 0U;
         payload += (value->code).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->code).data, (value->code).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->message).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->message).data, (value->message).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferComplete *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferComplete_decode(
+    rex_view bytes,
+    rex_wire_TransferComplete *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -704,7 +826,8 @@ rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferCom
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->entries), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -719,7 +842,8 @@ rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferCom
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->files), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -734,7 +858,8 @@ rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferCom
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->directories), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -749,7 +874,8 @@ rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferCom
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -763,8 +889,15 @@ rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferCom
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_DestinationState_decode(view, &(out->destination_state), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_DestinationState_decode(
+                    view,
+                    &(out->destination_state),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -785,21 +918,31 @@ rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferCom
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_str)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->committed_roots).items = rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
-                        if ((out->committed_roots).items == NULL) return REX_ERR_NOMEM;
+                        (out->committed_roots).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
+                        if ((out->committed_roots).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->committed_roots).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_string_decode(elem, &(((rex_str *)(out->committed_roots).items)[i]), arena, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_string_decode(
+                            elem,
+                            &(((rex_str *)(out->committed_roots).items)[i]),
+                            arena,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -826,21 +969,36 @@ rex_result rex_wire_TransferComplete_decode(rex_view bytes, rex_wire_TransferCom
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_wire_TransferWarning)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->warnings).items = rex_arena_alloc(arena, count * sizeof(rex_wire_TransferWarning), 8U, err);
-                        if ((out->warnings).items == NULL) return REX_ERR_NOMEM;
+                        (out->warnings).items = rex_arena_alloc(
+                            arena,
+                            count * sizeof(rex_wire_TransferWarning),
+                            8U,
+                            err
+                        );
+                        if ((out->warnings).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->warnings).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_TransferWarning_decode(elem, &(((rex_wire_TransferWarning *)(out->warnings).items)[i]), arena, minor, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_TransferWarning_decode(
+                            elem,
+                            &(((rex_wire_TransferWarning *)(out->warnings).items)[i]),
+                            arena,
+                            minor,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -934,7 +1092,8 @@ rex_size rex_wire_TransferComplete_size(const rex_wire_TransferComplete *value, 
                 rex_size i;
                 rex_size n;
                 for (i = 0U; i < (value->warnings).count; ++i) {
-                    rex_wire_TransferWarning *e = &((rex_wire_TransferWarning *)(value->warnings).items)[i];
+                    rex_wire_TransferWarning *e =
+                        &((rex_wire_TransferWarning *)(value->warnings).items)[i];
                     n = 0U;
                     n += rex_wire_TransferWarning_size(&((*e)), minor);
                     payload += rex_uvarint_size(n) + n;
@@ -946,7 +1105,12 @@ rex_size rex_wire_TransferComplete_size(const rex_wire_TransferComplete *value, 
     return total;
 }
 
-rex_result rex_wire_TransferComplete_write(rex_buf *out, const rex_wire_TransferComplete *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferComplete_write(
+    rex_buf *out,
+    const rex_wire_TransferComplete *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -957,41 +1121,51 @@ rex_result rex_wire_TransferComplete_write(rex_buf *out, const rex_wire_Transfer
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->entries));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->entries), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->files));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->files), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->directories));
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->directories), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->bytes));
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_DestinationState_size(&(value->destination_state), minor);
         result = rex_wire_field_header(out, 5U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_DestinationState_write(out, &(value->destination_state), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
@@ -1007,9 +1181,11 @@ rex_result rex_wire_TransferComplete_write(rex_buf *out, const rex_wire_Transfer
             }
         }
         result = rex_wire_field_header(out, 6U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->committed_roots).count, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         {
             rex_size i;
             rex_size n;
@@ -1018,9 +1194,11 @@ rex_result rex_wire_TransferComplete_write(rex_buf *out, const rex_wire_Transfer
                 n = 0U;
                 n += ((*e)).len;
                 result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_buf_append(out, ((*e)).data, ((*e)).len, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
@@ -1032,27 +1210,33 @@ rex_result rex_wire_TransferComplete_write(rex_buf *out, const rex_wire_Transfer
                 rex_size i;
                 rex_size n;
                 for (i = 0U; i < (value->warnings).count; ++i) {
-                    rex_wire_TransferWarning *e = &((rex_wire_TransferWarning *)(value->warnings).items)[i];
+                    rex_wire_TransferWarning *e =
+                        &((rex_wire_TransferWarning *)(value->warnings).items)[i];
                     n = 0U;
                     n += rex_wire_TransferWarning_size(&((*e)), minor);
                     payload += rex_uvarint_size(n) + n;
                 }
             }
             result = rex_wire_field_header(out, 7U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->warnings).count, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             {
                 rex_size i;
                 rex_size n;
                 for (i = 0U; i < (value->warnings).count; ++i) {
-                    rex_wire_TransferWarning *e = &((rex_wire_TransferWarning *)(value->warnings).items)[i];
+                    rex_wire_TransferWarning *e =
+                        &((rex_wire_TransferWarning *)(value->warnings).items)[i];
                     n = 0U;
                     n += rex_wire_TransferWarning_size(&((*e)), minor);
                     result = rex_uvarint_write(out, (rex_u64)n, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     result = rex_wire_TransferWarning_write(out, &((*e)), minor, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                 }
             }
         }
@@ -1060,7 +1244,13 @@ rex_result rex_wire_TransferComplete_write(rex_buf *out, const rex_wire_Transfer
     return REX_OK;
 }
 
-rex_result rex_wire_TransferUnconfirmed_decode(rex_view bytes, rex_wire_TransferUnconfirmed *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferUnconfirmed_decode(
+    rex_view bytes,
+    rex_wire_TransferUnconfirmed *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)bytes;
     (void)arena;
@@ -1077,7 +1267,12 @@ rex_size rex_wire_TransferUnconfirmed_size(const rex_wire_TransferUnconfirmed *v
     return 0U;
 }
 
-rex_result rex_wire_TransferUnconfirmed_write(rex_buf *out, const rex_wire_TransferUnconfirmed *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferUnconfirmed_write(
+    rex_buf *out,
+    const rex_wire_TransferUnconfirmed *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)value;
     (void)minor;
@@ -1086,7 +1281,13 @@ rex_result rex_wire_TransferUnconfirmed_write(rex_buf *out, const rex_wire_Trans
     return REX_OK;
 }
 
-rex_result rex_wire_TransferOutcome_decode(rex_view bytes, rex_wire_TransferOutcome *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferOutcome_decode(
+    rex_view bytes,
+    rex_wire_TransferOutcome *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -1103,8 +1304,10 @@ rex_result rex_wire_TransferOutcome_decode(rex_view bytes, rex_wire_TransferOutc
         rex_view view;
         view.data = field.payload;
         view.len = field.len;
-        result = rex_wire_TransferComplete_decode(view, &(out->value.as_snapshot), arena, minor, err);
-        if (result != REX_OK) return result;
+        result =
+            rex_wire_TransferComplete_decode(view, &(out->value.as_snapshot), arena, minor, err);
+        if (result != REX_OK)
+            return result;
         out->kind = 1U;
         break;
     }
@@ -1112,8 +1315,15 @@ rex_result rex_wire_TransferOutcome_decode(rex_view bytes, rex_wire_TransferOutc
         rex_view view;
         view.data = field.payload;
         view.len = field.len;
-        result = rex_wire_TransferUnconfirmed_decode(view, &(out->value.as_unconfirmed), arena, minor, err);
-        if (result != REX_OK) return result;
+        result = rex_wire_TransferUnconfirmed_decode(
+            view,
+            &(out->value.as_unconfirmed),
+            arena,
+            minor,
+            err
+        );
+        if (result != REX_OK)
+            return result;
         out->kind = 2U;
         break;
     }
@@ -1134,15 +1344,26 @@ rex_size rex_wire_TransferOutcome_size(const rex_wire_TransferOutcome *value, re
     (void)minor;
     switch (value->kind) {
     case 1U:
-        return rex_wire_field_size(1U, rex_wire_TransferComplete_size(&(value->value.as_snapshot), minor));
+        return rex_wire_field_size(
+            1U,
+            rex_wire_TransferComplete_size(&(value->value.as_snapshot), minor)
+        );
     case 2U:
-        return rex_wire_field_size(2U, rex_wire_TransferUnconfirmed_size(&(value->value.as_unconfirmed), minor));
+        return rex_wire_field_size(
+            2U,
+            rex_wire_TransferUnconfirmed_size(&(value->value.as_unconfirmed), minor)
+        );
     default:
         return 0U;
     }
 }
 
-rex_result rex_wire_TransferOutcome_write(rex_buf *out, const rex_wire_TransferOutcome *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferOutcome_write(
+    rex_buf *out,
+    const rex_wire_TransferOutcome *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)minor;
@@ -1151,18 +1372,23 @@ rex_result rex_wire_TransferOutcome_write(rex_buf *out, const rex_wire_TransferO
         rex_size payload = 0U;
         payload += rex_wire_TransferComplete_size(&(value->value.as_snapshot), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferComplete_write(out, &(value->value.as_snapshot), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     case 2U: {
         rex_size payload = 0U;
         payload += rex_wire_TransferUnconfirmed_size(&(value->value.as_unconfirmed), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_wire_TransferUnconfirmed_write(out, &(value->value.as_unconfirmed), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result =
+            rex_wire_TransferUnconfirmed_write(out, &(value->value.as_unconfirmed), minor, err);
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     default:
@@ -1171,7 +1397,13 @@ rex_result rex_wire_TransferOutcome_write(rex_buf *out, const rex_wire_TransferO
     }
 }
 
-rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ErrorSummary_decode(
+    rex_view bytes,
+    rex_wire_ErrorSummary *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -1201,7 +1433,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->kind), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1216,7 +1449,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->code), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1231,7 +1465,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->message), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1246,7 +1481,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->retryable), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1262,7 +1498,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.len = field.len;
                 out->has_retry_after_ms = REX_TRUE;
                 result = rex_wire_u32_decode(view, &(out->retry_after_ms), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1278,7 +1515,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.len = field.len;
                 out->has_target = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->target), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1294,7 +1532,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.len = field.len;
                 out->has_instance_id = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->instance_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1310,7 +1549,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.len = field.len;
                 out->has_operation = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->operation), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1326,7 +1566,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.len = field.len;
                 out->has_request_id = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->request_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1342,7 +1583,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.len = field.len;
                 out->has_system = REX_TRUE;
                 result = rex_wire_SystemContext_decode(view, &(out->system), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1358,7 +1600,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.len = field.len;
                 out->has_quota = REX_TRUE;
                 result = rex_wire_QuotaContext_decode(view, &(out->quota), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1373,7 +1616,8 @@ rex_result rex_wire_ErrorSummary_decode(rex_view bytes, rex_wire_ErrorSummary *o
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_extensions_decode(view, &(out->details), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1482,7 +1726,12 @@ rex_size rex_wire_ErrorSummary_size(const rex_wire_ErrorSummary *value, rex_u16 
     return total;
 }
 
-rex_result rex_wire_ErrorSummary_write(rex_buf *out, const rex_wire_ErrorSummary *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ErrorSummary_write(
+    rex_buf *out,
+    const rex_wire_ErrorSummary *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -1493,42 +1742,52 @@ rex_result rex_wire_ErrorSummary_write(rex_buf *out, const rex_wire_ErrorSummary
         rex_size payload = 0U;
         payload += (value->kind).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->kind).data, (value->kind).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->code).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->code).data, (value->code).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->message).len;
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->message).data, (value->message).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->retryable) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_retry_after_ms) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size((rex_u64)(value->retry_after_ms));
             result = rex_wire_field_header(out, 5U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->retry_after_ms), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_target) {
@@ -1536,9 +1795,11 @@ rex_result rex_wire_ErrorSummary_write(rex_buf *out, const rex_wire_ErrorSummary
             rex_size payload = 0U;
             payload += (value->target).len;
             result = rex_wire_field_header(out, 6U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->target).data, (value->target).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_instance_id) {
@@ -1546,9 +1807,11 @@ rex_result rex_wire_ErrorSummary_write(rex_buf *out, const rex_wire_ErrorSummary
             rex_size payload = 0U;
             payload += (value->instance_id).len;
             result = rex_wire_field_header(out, 7U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->instance_id).data, (value->instance_id).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_operation) {
@@ -1556,9 +1819,11 @@ rex_result rex_wire_ErrorSummary_write(rex_buf *out, const rex_wire_ErrorSummary
             rex_size payload = 0U;
             payload += (value->operation).len;
             result = rex_wire_field_header(out, 8U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->operation).data, (value->operation).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_request_id) {
@@ -1566,9 +1831,11 @@ rex_result rex_wire_ErrorSummary_write(rex_buf *out, const rex_wire_ErrorSummary
             rex_size payload = 0U;
             payload += (value->request_id).len;
             result = rex_wire_field_header(out, 9U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->request_id).data, (value->request_id).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_system) {
@@ -1576,9 +1843,11 @@ rex_result rex_wire_ErrorSummary_write(rex_buf *out, const rex_wire_ErrorSummary
             rex_size payload = 0U;
             payload += rex_wire_SystemContext_size(&(value->system), minor);
             result = rex_wire_field_header(out, 10U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_SystemContext_write(out, &(value->system), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_quota) {
@@ -1586,23 +1855,33 @@ rex_result rex_wire_ErrorSummary_write(rex_buf *out, const rex_wire_ErrorSummary
             rex_size payload = 0U;
             payload += rex_wire_QuotaContext_size(&(value->quota), minor);
             result = rex_wire_field_header(out, 11U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_QuotaContext_write(out, &(value->quota), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_extensions_size(&(value->details));
         result = rex_wire_field_header(out, 12U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_extensions_write(out, &(value->details), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TransferContext_decode(rex_view bytes, rex_wire_TransferContext *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferContext_decode(
+    rex_view bytes,
+    rex_wire_TransferContext *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -1632,7 +1911,8 @@ rex_result rex_wire_TransferContext_decode(rex_view bytes, rex_wire_TransferCont
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_TransferOutcome_decode(view, &(out->outcome), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1647,8 +1927,10 @@ rex_result rex_wire_TransferContext_decode(rex_view bytes, rex_wire_TransferCont
                 view.data = field.payload;
                 view.len = field.len;
                 out->has_cleanup_error = REX_TRUE;
-                result = rex_wire_ErrorSummary_decode(view, &(out->cleanup_error), arena, minor, err);
-                if (result != REX_OK) return result;
+                result =
+                    rex_wire_ErrorSummary_decode(view, &(out->cleanup_error), arena, minor, err);
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1683,7 +1965,12 @@ rex_size rex_wire_TransferContext_size(const rex_wire_TransferContext *value, re
     return total;
 }
 
-rex_result rex_wire_TransferContext_write(rex_buf *out, const rex_wire_TransferContext *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferContext_write(
+    rex_buf *out,
+    const rex_wire_TransferContext *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -1694,31 +1981,42 @@ rex_result rex_wire_TransferContext_write(rex_buf *out, const rex_wire_TransferC
         rex_size payload = 0U;
         payload += rex_wire_TransferOutcome_size(&(value->outcome), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferOutcome_write(out, &(value->outcome), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_cleanup_error) {
         {
             rex_size payload = 0U;
             payload += rex_wire_ErrorSummary_size(&(value->cleanup_error), minor);
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_ErrorSummary_write(out, &(value->cleanup_error), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ForwardRole_decode(rex_view bytes, rex_wire_ForwardRole *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRole_decode(
+    rex_view bytes,
+    rex_wire_ForwardRole *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -1739,13 +2037,24 @@ rex_size rex_wire_ForwardRole_size(const rex_wire_ForwardRole *value, rex_u16 mi
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_ForwardRole_write(rex_buf *out, const rex_wire_ForwardRole *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRole_write(
+    rex_buf *out,
+    const rex_wire_ForwardRole *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_ForwardUnconfirmed_decode(rex_view bytes, rex_wire_ForwardUnconfirmed *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardUnconfirmed_decode(
+    rex_view bytes,
+    rex_wire_ForwardUnconfirmed *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -1775,7 +2084,8 @@ rex_result rex_wire_ForwardUnconfirmed_decode(rex_view bytes, rex_wire_ForwardUn
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->side), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1796,21 +2106,32 @@ rex_result rex_wire_ForwardUnconfirmed_decode(rex_view bytes, rex_wire_ForwardUn
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_wire_ForwardRole)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->roles).items = rex_arena_alloc(arena, count * sizeof(rex_wire_ForwardRole), 8U, err);
-                        if ((out->roles).items == NULL) return REX_ERR_NOMEM;
+                        (out->roles).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_wire_ForwardRole), 8U, err);
+                        if ((out->roles).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->roles).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_ForwardRole_decode(elem, &(((rex_wire_ForwardRole *)(out->roles).items)[i]), arena, minor, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_ForwardRole_decode(
+                            elem,
+                            &(((rex_wire_ForwardRole *)(out->roles).items)[i]),
+                            arena,
+                            minor,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -1831,7 +2152,8 @@ rex_result rex_wire_ForwardUnconfirmed_decode(rex_view bytes, rex_wire_ForwardUn
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_ErrorSummary_decode(view, &(out->error), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1887,7 +2209,12 @@ rex_size rex_wire_ForwardUnconfirmed_size(const rex_wire_ForwardUnconfirmed *val
     return total;
 }
 
-rex_result rex_wire_ForwardUnconfirmed_write(rex_buf *out, const rex_wire_ForwardUnconfirmed *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardUnconfirmed_write(
+    rex_buf *out,
+    const rex_wire_ForwardUnconfirmed *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -1898,9 +2225,11 @@ rex_result rex_wire_ForwardUnconfirmed_write(rex_buf *out, const rex_wire_Forwar
         rex_size payload = 0U;
         payload += (value->side).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->side).data, (value->side).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
@@ -1916,9 +2245,11 @@ rex_result rex_wire_ForwardUnconfirmed_write(rex_buf *out, const rex_wire_Forwar
             }
         }
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->roles).count, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         {
             rex_size i;
             rex_size n;
@@ -1927,9 +2258,11 @@ rex_result rex_wire_ForwardUnconfirmed_write(rex_buf *out, const rex_wire_Forwar
                 n = 0U;
                 n += rex_wire_ForwardRole_size(&((*e)), minor);
                 result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_wire_ForwardRole_write(out, &((*e)), minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
@@ -1937,14 +2270,22 @@ rex_result rex_wire_ForwardUnconfirmed_write(rex_buf *out, const rex_wire_Forwar
         rex_size payload = 0U;
         payload += rex_wire_ErrorSummary_size(&(value->error), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ErrorSummary_write(out, &(value->error), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ForwardCleanupContext_decode(rex_view bytes, rex_wire_ForwardCleanupContext *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardCleanupContext_decode(
+    rex_view bytes,
+    rex_wire_ForwardCleanupContext *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -1974,7 +2315,8 @@ rex_result rex_wire_ForwardCleanupContext_decode(rex_view bytes, rex_wire_Forwar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->listen_endpoint), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -1989,7 +2331,8 @@ rex_result rex_wire_ForwardCleanupContext_decode(rex_view bytes, rex_wire_Forwar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->connect_endpoint), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2010,21 +2353,36 @@ rex_result rex_wire_ForwardCleanupContext_decode(rex_view bytes, rex_wire_Forwar
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_wire_ForwardUnconfirmed)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->unconfirmed).items = rex_arena_alloc(arena, count * sizeof(rex_wire_ForwardUnconfirmed), 8U, err);
-                        if ((out->unconfirmed).items == NULL) return REX_ERR_NOMEM;
+                        (out->unconfirmed).items = rex_arena_alloc(
+                            arena,
+                            count * sizeof(rex_wire_ForwardUnconfirmed),
+                            8U,
+                            err
+                        );
+                        if ((out->unconfirmed).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->unconfirmed).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_ForwardUnconfirmed_decode(elem, &(((rex_wire_ForwardUnconfirmed *)(out->unconfirmed).items)[i]), arena, minor, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_ForwardUnconfirmed_decode(
+                            elem,
+                            &(((rex_wire_ForwardUnconfirmed *)(out->unconfirmed).items)[i]),
+                            arena,
+                            minor,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -2053,7 +2411,8 @@ rex_result rex_wire_ForwardCleanupContext_decode(rex_view bytes, rex_wire_Forwar
     return REX_OK;
 }
 
-rex_size rex_wire_ForwardCleanupContext_size(const rex_wire_ForwardCleanupContext *value, rex_u16 minor)
+rex_size
+rex_wire_ForwardCleanupContext_size(const rex_wire_ForwardCleanupContext *value, rex_u16 minor)
 {
     rex_size total = 0U;
     (void)value;
@@ -2075,7 +2434,8 @@ rex_size rex_wire_ForwardCleanupContext_size(const rex_wire_ForwardCleanupContex
             rex_size i;
             rex_size n;
             for (i = 0U; i < (value->unconfirmed).count; ++i) {
-                rex_wire_ForwardUnconfirmed *e = &((rex_wire_ForwardUnconfirmed *)(value->unconfirmed).items)[i];
+                rex_wire_ForwardUnconfirmed *e =
+                    &((rex_wire_ForwardUnconfirmed *)(value->unconfirmed).items)[i];
                 n = 0U;
                 n += rex_wire_ForwardUnconfirmed_size(&((*e)), minor);
                 payload += rex_uvarint_size(n) + n;
@@ -2086,7 +2446,12 @@ rex_size rex_wire_ForwardCleanupContext_size(const rex_wire_ForwardCleanupContex
     return total;
 }
 
-rex_result rex_wire_ForwardCleanupContext_write(rex_buf *out, const rex_wire_ForwardCleanupContext *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardCleanupContext_write(
+    rex_buf *out,
+    const rex_wire_ForwardCleanupContext *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -2097,17 +2462,23 @@ rex_result rex_wire_ForwardCleanupContext_write(rex_buf *out, const rex_wire_For
         rex_size payload = 0U;
         payload += (value->listen_endpoint).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->listen_endpoint).data, (value->listen_endpoint).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result =
+            rex_buf_append(out, (value->listen_endpoint).data, (value->listen_endpoint).len, err);
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->connect_endpoint).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->connect_endpoint).data, (value->connect_endpoint).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result =
+            rex_buf_append(out, (value->connect_endpoint).data, (value->connect_endpoint).len, err);
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
@@ -2116,34 +2487,46 @@ rex_result rex_wire_ForwardCleanupContext_write(rex_buf *out, const rex_wire_For
             rex_size i;
             rex_size n;
             for (i = 0U; i < (value->unconfirmed).count; ++i) {
-                rex_wire_ForwardUnconfirmed *e = &((rex_wire_ForwardUnconfirmed *)(value->unconfirmed).items)[i];
+                rex_wire_ForwardUnconfirmed *e =
+                    &((rex_wire_ForwardUnconfirmed *)(value->unconfirmed).items)[i];
                 n = 0U;
                 n += rex_wire_ForwardUnconfirmed_size(&((*e)), minor);
                 payload += rex_uvarint_size(n) + n;
             }
         }
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->unconfirmed).count, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         {
             rex_size i;
             rex_size n;
             for (i = 0U; i < (value->unconfirmed).count; ++i) {
-                rex_wire_ForwardUnconfirmed *e = &((rex_wire_ForwardUnconfirmed *)(value->unconfirmed).items)[i];
+                rex_wire_ForwardUnconfirmed *e =
+                    &((rex_wire_ForwardUnconfirmed *)(value->unconfirmed).items)[i];
                 n = 0U;
                 n += rex_wire_ForwardUnconfirmed_size(&((*e)), minor);
                 result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_wire_ForwardUnconfirmed_write(out, &((*e)), minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_Error_decode(
+    rex_view bytes,
+    rex_wire_Error *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -2173,7 +2556,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->kind), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2188,7 +2572,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->code), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2203,7 +2588,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->message), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2218,7 +2604,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_extensions_decode(view, &(out->details), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2233,7 +2620,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->retryable), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2249,7 +2637,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.len = field.len;
                 out->has_retry_after_ms = REX_TRUE;
                 result = rex_wire_u32_decode(view, &(out->retry_after_ms), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2265,7 +2654,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.len = field.len;
                 out->has_target = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->target), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2281,7 +2671,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.len = field.len;
                 out->has_instance_id = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->instance_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2297,7 +2688,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.len = field.len;
                 out->has_operation = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->operation), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2313,7 +2705,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.len = field.len;
                 out->has_request_id = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->request_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2329,7 +2722,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.len = field.len;
                 out->has_system = REX_TRUE;
                 result = rex_wire_SystemContext_decode(view, &(out->system), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2345,7 +2739,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.len = field.len;
                 out->has_quota = REX_TRUE;
                 result = rex_wire_QuotaContext_decode(view, &(out->quota), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2361,7 +2756,8 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.len = field.len;
                 out->has_transfer = REX_TRUE;
                 result = rex_wire_TransferContext_decode(view, &(out->transfer), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2376,8 +2772,15 @@ rex_result rex_wire_Error_decode(rex_view bytes, rex_wire_Error *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 out->has_forward_cleanup = REX_TRUE;
-                result = rex_wire_ForwardCleanupContext_decode(view, &(out->forward_cleanup), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_ForwardCleanupContext_decode(
+                    view,
+                    &(out->forward_cleanup),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2500,7 +2903,8 @@ rex_size rex_wire_Error_size(const rex_wire_Error *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u16 minor, rex_error *err)
 {
     rex_result result;
     (void)value;
@@ -2511,50 +2915,62 @@ rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u
         rex_size payload = 0U;
         payload += (value->kind).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->kind).data, (value->kind).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->code).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->code).data, (value->code).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->message).len;
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->message).data, (value->message).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_extensions_size(&(value->details));
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_extensions_write(out, &(value->details), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 5U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->retryable) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_retry_after_ms) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size((rex_u64)(value->retry_after_ms));
             result = rex_wire_field_header(out, 6U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->retry_after_ms), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_target) {
@@ -2562,9 +2978,11 @@ rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u
             rex_size payload = 0U;
             payload += (value->target).len;
             result = rex_wire_field_header(out, 7U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->target).data, (value->target).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_instance_id) {
@@ -2572,9 +2990,11 @@ rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u
             rex_size payload = 0U;
             payload += (value->instance_id).len;
             result = rex_wire_field_header(out, 8U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->instance_id).data, (value->instance_id).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_operation) {
@@ -2582,9 +3002,11 @@ rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u
             rex_size payload = 0U;
             payload += (value->operation).len;
             result = rex_wire_field_header(out, 9U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->operation).data, (value->operation).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_request_id) {
@@ -2592,9 +3014,11 @@ rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u
             rex_size payload = 0U;
             payload += (value->request_id).len;
             result = rex_wire_field_header(out, 10U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->request_id).data, (value->request_id).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_system) {
@@ -2602,9 +3026,11 @@ rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u
             rex_size payload = 0U;
             payload += rex_wire_SystemContext_size(&(value->system), minor);
             result = rex_wire_field_header(out, 11U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_SystemContext_write(out, &(value->system), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_quota) {
@@ -2612,9 +3038,11 @@ rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u
             rex_size payload = 0U;
             payload += rex_wire_QuotaContext_size(&(value->quota), minor);
             result = rex_wire_field_header(out, 12U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_QuotaContext_write(out, &(value->quota), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_transfer) {
@@ -2622,9 +3050,11 @@ rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u
             rex_size payload = 0U;
             payload += rex_wire_TransferContext_size(&(value->transfer), minor);
             result = rex_wire_field_header(out, 13U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_TransferContext_write(out, &(value->transfer), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_forward_cleanup) {
@@ -2632,15 +3062,24 @@ rex_result rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u
             rex_size payload = 0U;
             payload += rex_wire_ForwardCleanupContext_size(&(value->forward_cleanup), minor);
             result = rex_wire_field_header(out, 14U, payload, err);
-            if (result != REX_OK) return result;
-            result = rex_wire_ForwardCleanupContext_write(out, &(value->forward_cleanup), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
+            result =
+                rex_wire_ForwardCleanupContext_write(out, &(value->forward_cleanup), minor, err);
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_CaptureFailure_decode(rex_view bytes, rex_wire_CaptureFailure *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_CaptureFailure_decode(
+    rex_view bytes,
+    rex_wire_CaptureFailure *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -2670,7 +3109,8 @@ rex_result rex_wire_CaptureFailure_decode(rex_view bytes, rex_wire_CaptureFailur
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_Error_decode(view, &(out->error), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2686,7 +3126,8 @@ rex_result rex_wire_CaptureFailure_decode(rex_view bytes, rex_wire_CaptureFailur
                 view.len = field.len;
                 out->has_process_exit = REX_TRUE;
                 result = rex_wire_ProcessExit_decode(view, &(out->process_exit), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2721,7 +3162,12 @@ rex_size rex_wire_CaptureFailure_size(const rex_wire_CaptureFailure *value, rex_
     return total;
 }
 
-rex_result rex_wire_CaptureFailure_write(rex_buf *out, const rex_wire_CaptureFailure *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_CaptureFailure_write(
+    rex_buf *out,
+    const rex_wire_CaptureFailure *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -2732,24 +3178,34 @@ rex_result rex_wire_CaptureFailure_write(rex_buf *out, const rex_wire_CaptureFai
         rex_size payload = 0U;
         payload += rex_wire_Error_size(&(value->error), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_Error_write(out, &(value->error), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_process_exit) {
         {
             rex_size payload = 0U;
             payload += rex_wire_ProcessExit_size(&(value->process_exit), minor);
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_ProcessExit_write(out, &(value->process_exit), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_SourceOutcome_decode(rex_view bytes, rex_wire_SourceOutcome *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_SourceOutcome_decode(
+    rex_view bytes,
+    rex_wire_SourceOutcome *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -2767,7 +3223,8 @@ rex_result rex_wire_SourceOutcome_decode(rex_view bytes, rex_wire_SourceOutcome 
         view.data = field.payload;
         view.len = field.len;
         result = rex_wire_ProcessExit_decode(view, &(out->value.as_exited), arena, minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         out->kind = 1U;
         break;
     }
@@ -2775,8 +3232,15 @@ rex_result rex_wire_SourceOutcome_decode(rex_view bytes, rex_wire_SourceOutcome 
         rex_view view;
         view.data = field.payload;
         view.len = field.len;
-        result = rex_wire_CaptureFailure_decode(view, &(out->value.as_capture_failed), arena, minor, err);
-        if (result != REX_OK) return result;
+        result = rex_wire_CaptureFailure_decode(
+            view,
+            &(out->value.as_capture_failed),
+            arena,
+            minor,
+            err
+        );
+        if (result != REX_OK)
+            return result;
         out->kind = 2U;
         break;
     }
@@ -2799,13 +3263,21 @@ rex_size rex_wire_SourceOutcome_size(const rex_wire_SourceOutcome *value, rex_u1
     case 1U:
         return rex_wire_field_size(1U, rex_wire_ProcessExit_size(&(value->value.as_exited), minor));
     case 2U:
-        return rex_wire_field_size(2U, rex_wire_CaptureFailure_size(&(value->value.as_capture_failed), minor));
+        return rex_wire_field_size(
+            2U,
+            rex_wire_CaptureFailure_size(&(value->value.as_capture_failed), minor)
+        );
     default:
         return 0U;
     }
 }
 
-rex_result rex_wire_SourceOutcome_write(rex_buf *out, const rex_wire_SourceOutcome *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_SourceOutcome_write(
+    rex_buf *out,
+    const rex_wire_SourceOutcome *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)minor;
@@ -2814,18 +3286,22 @@ rex_result rex_wire_SourceOutcome_write(rex_buf *out, const rex_wire_SourceOutco
         rex_size payload = 0U;
         payload += rex_wire_ProcessExit_size(&(value->value.as_exited), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ProcessExit_write(out, &(value->value.as_exited), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     case 2U: {
         rex_size payload = 0U;
         payload += rex_wire_CaptureFailure_size(&(value->value.as_capture_failed), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_CaptureFailure_write(out, &(value->value.as_capture_failed), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     default:
@@ -2834,7 +3310,13 @@ rex_result rex_wire_SourceOutcome_write(rex_buf *out, const rex_wire_SourceOutco
     }
 }
 
-rex_result rex_wire_SourceTerminal_decode(rex_view bytes, rex_wire_SourceTerminal *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_SourceTerminal_decode(
+    rex_view bytes,
+    rex_wire_SourceTerminal *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -2864,7 +3346,8 @@ rex_result rex_wire_SourceTerminal_decode(rex_view bytes, rex_wire_SourceTermina
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->final_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2879,7 +3362,8 @@ rex_result rex_wire_SourceTerminal_decode(rex_view bytes, rex_wire_SourceTermina
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_SourceOutcome_decode(view, &(out->outcome), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2894,7 +3378,8 @@ rex_result rex_wire_SourceTerminal_decode(rex_view bytes, rex_wire_SourceTermina
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->wall_time_ms), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -2940,7 +3425,12 @@ rex_size rex_wire_SourceTerminal_size(const rex_wire_SourceTerminal *value, rex_
     return total;
 }
 
-rex_result rex_wire_SourceTerminal_write(rex_buf *out, const rex_wire_SourceTerminal *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_SourceTerminal_write(
+    rex_buf *out,
+    const rex_wire_SourceTerminal *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -2951,37 +3441,50 @@ rex_result rex_wire_SourceTerminal_write(rex_buf *out, const rex_wire_SourceTerm
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->final_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->final_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_SourceOutcome_size(&(value->outcome), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_SourceOutcome_write(out, &(value->outcome), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->wall_time_ms));
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->wall_time_ms), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecLossReason_decode(rex_view bytes, rex_wire_ExecLossReason *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecLossReason_decode(
+    rex_view bytes,
+    rex_wire_ExecLossReason *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -3011,13 +3514,24 @@ rex_size rex_wire_ExecLossReason_size(const rex_wire_ExecLossReason *value, rex_
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_ExecLossReason_write(rex_buf *out, const rex_wire_ExecLossReason *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecLossReason_write(
+    rex_buf *out,
+    const rex_wire_ExecLossReason *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_ExecSourceLost_decode(rex_view bytes, rex_wire_ExecSourceLost *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecSourceLost_decode(
+    rex_view bytes,
+    rex_wire_ExecSourceLost *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -3047,7 +3561,8 @@ rex_result rex_wire_ExecSourceLost_decode(rex_view bytes, rex_wire_ExecSourceLos
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_ExecLossReason_decode(view, &(out->reason), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3063,7 +3578,8 @@ rex_result rex_wire_ExecSourceLost_decode(rex_view bytes, rex_wire_ExecSourceLos
                 view.len = field.len;
                 out->has_error = REX_TRUE;
                 result = rex_wire_Error_decode(view, &(out->error), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3078,8 +3594,10 @@ rex_result rex_wire_ExecSourceLost_decode(rex_view bytes, rex_wire_ExecSourceLos
                 view.data = field.payload;
                 view.len = field.len;
                 out->has_known_terminal = REX_TRUE;
-                result = rex_wire_SourceTerminal_decode(view, &(out->known_terminal), arena, minor, err);
-                if (result != REX_OK) return result;
+                result =
+                    rex_wire_SourceTerminal_decode(view, &(out->known_terminal), arena, minor, err);
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3121,7 +3639,12 @@ rex_size rex_wire_ExecSourceLost_size(const rex_wire_ExecSourceLost *value, rex_
     return total;
 }
 
-rex_result rex_wire_ExecSourceLost_write(rex_buf *out, const rex_wire_ExecSourceLost *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecSourceLost_write(
+    rex_buf *out,
+    const rex_wire_ExecSourceLost *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -3132,18 +3655,22 @@ rex_result rex_wire_ExecSourceLost_write(rex_buf *out, const rex_wire_ExecSource
         rex_size payload = 0U;
         payload += rex_wire_ExecLossReason_size(&(value->reason), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecLossReason_write(out, &(value->reason), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_error) {
         {
             rex_size payload = 0U;
             payload += rex_wire_Error_size(&(value->error), minor);
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_Error_write(out, &(value->error), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_known_terminal) {
@@ -3151,15 +3678,23 @@ rex_result rex_wire_ExecSourceLost_write(rex_buf *out, const rex_wire_ExecSource
             rex_size payload = 0U;
             payload += rex_wire_SourceTerminal_size(&(value->known_terminal), minor);
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_SourceTerminal_write(out, &(value->known_terminal), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_BrokerCompletion_decode(rex_view bytes, rex_wire_BrokerCompletion *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_BrokerCompletion_decode(
+    rex_view bytes,
+    rex_wire_BrokerCompletion *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -3177,7 +3712,8 @@ rex_result rex_wire_BrokerCompletion_decode(rex_view bytes, rex_wire_BrokerCompl
         view.data = field.payload;
         view.len = field.len;
         result = rex_wire_SourceTerminal_decode(view, &(out->value.as_captured), arena, minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         out->kind = 1U;
         break;
     }
@@ -3185,8 +3721,10 @@ rex_result rex_wire_BrokerCompletion_decode(rex_view bytes, rex_wire_BrokerCompl
         rex_view view;
         view.data = field.payload;
         view.len = field.len;
-        result = rex_wire_ExecSourceLost_decode(view, &(out->value.as_source_lost), arena, minor, err);
-        if (result != REX_OK) return result;
+        result =
+            rex_wire_ExecSourceLost_decode(view, &(out->value.as_source_lost), arena, minor, err);
+        if (result != REX_OK)
+            return result;
         out->kind = 2U;
         break;
     }
@@ -3207,15 +3745,26 @@ rex_size rex_wire_BrokerCompletion_size(const rex_wire_BrokerCompletion *value, 
     (void)minor;
     switch (value->kind) {
     case 1U:
-        return rex_wire_field_size(1U, rex_wire_SourceTerminal_size(&(value->value.as_captured), minor));
+        return rex_wire_field_size(
+            1U,
+            rex_wire_SourceTerminal_size(&(value->value.as_captured), minor)
+        );
     case 2U:
-        return rex_wire_field_size(2U, rex_wire_ExecSourceLost_size(&(value->value.as_source_lost), minor));
+        return rex_wire_field_size(
+            2U,
+            rex_wire_ExecSourceLost_size(&(value->value.as_source_lost), minor)
+        );
     default:
         return 0U;
     }
 }
 
-rex_result rex_wire_BrokerCompletion_write(rex_buf *out, const rex_wire_BrokerCompletion *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_BrokerCompletion_write(
+    rex_buf *out,
+    const rex_wire_BrokerCompletion *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)minor;
@@ -3224,18 +3773,22 @@ rex_result rex_wire_BrokerCompletion_write(rex_buf *out, const rex_wire_BrokerCo
         rex_size payload = 0U;
         payload += rex_wire_SourceTerminal_size(&(value->value.as_captured), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_SourceTerminal_write(out, &(value->value.as_captured), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     case 2U: {
         rex_size payload = 0U;
         payload += rex_wire_ExecSourceLost_size(&(value->value.as_source_lost), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecSourceLost_write(out, &(value->value.as_source_lost), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     default:
@@ -3244,7 +3797,13 @@ rex_result rex_wire_BrokerCompletion_write(rex_buf *out, const rex_wire_BrokerCo
     }
 }
 
-rex_result rex_wire_DaemonIdentity_decode(rex_view bytes, rex_wire_DaemonIdentity *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_DaemonIdentity_decode(
+    rex_view bytes,
+    rex_wire_DaemonIdentity *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -3274,7 +3833,8 @@ rex_result rex_wire_DaemonIdentity_decode(rex_view bytes, rex_wire_DaemonIdentit
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_version), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3289,7 +3849,8 @@ rex_result rex_wire_DaemonIdentity_decode(rex_view bytes, rex_wire_DaemonIdentit
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->hostname), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3304,7 +3865,8 @@ rex_result rex_wire_DaemonIdentity_decode(rex_view bytes, rex_wire_DaemonIdentit
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->platform), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3319,7 +3881,8 @@ rex_result rex_wire_DaemonIdentity_decode(rex_view bytes, rex_wire_DaemonIdentit
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->arch), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3374,7 +3937,12 @@ rex_size rex_wire_DaemonIdentity_size(const rex_wire_DaemonIdentity *value, rex_
     return total;
 }
 
-rex_result rex_wire_DaemonIdentity_write(rex_buf *out, const rex_wire_DaemonIdentity *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_DaemonIdentity_write(
+    rex_buf *out,
+    const rex_wire_DaemonIdentity *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -3385,38 +3953,53 @@ rex_result rex_wire_DaemonIdentity_write(rex_buf *out, const rex_wire_DaemonIden
         rex_size payload = 0U;
         payload += (value->daemon_version).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->daemon_version).data, (value->daemon_version).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result =
+            rex_buf_append(out, (value->daemon_version).data, (value->daemon_version).len, err);
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->hostname).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->hostname).data, (value->hostname).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->platform).len;
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->platform).data, (value->platform).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->arch).len;
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->arch).data, (value->arch).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_DatagramHeader_decode(rex_view bytes, rex_wire_DatagramHeader *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_DatagramHeader_decode(
+    rex_view bytes,
+    rex_wire_DatagramHeader *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -3446,7 +4029,8 @@ rex_result rex_wire_DatagramHeader_decode(rex_view bytes, rex_wire_DatagramHeade
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->peer), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3461,7 +4045,8 @@ rex_result rex_wire_DatagramHeader_decode(rex_view bytes, rex_wire_DatagramHeade
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u32_decode(view, &(out->length), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3498,7 +4083,12 @@ rex_size rex_wire_DatagramHeader_size(const rex_wire_DatagramHeader *value, rex_
     return total;
 }
 
-rex_result rex_wire_DatagramHeader_write(rex_buf *out, const rex_wire_DatagramHeader *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_DatagramHeader_write(
+    rex_buf *out,
+    const rex_wire_DatagramHeader *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -3509,22 +4099,32 @@ rex_result rex_wire_DatagramHeader_write(rex_buf *out, const rex_wire_DatagramHe
         rex_size payload = 0U;
         payload += (value->peer).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->peer).data, (value->peer).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->length));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->length), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_EntryEnd_decode(rex_view bytes, rex_wire_EntryEnd *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_EntryEnd_decode(
+    rex_view bytes,
+    rex_wire_EntryEnd *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)bytes;
     (void)arena;
@@ -3541,7 +4141,8 @@ rex_size rex_wire_EntryEnd_size(const rex_wire_EntryEnd *value, rex_u16 minor)
     return 0U;
 }
 
-rex_result rex_wire_EntryEnd_write(rex_buf *out, const rex_wire_EntryEnd *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_EntryEnd_write(rex_buf *out, const rex_wire_EntryEnd *value, rex_u16 minor, rex_error *err)
 {
     (void)value;
     (void)minor;
@@ -3550,14 +4151,21 @@ rex_result rex_wire_EntryEnd_write(rex_buf *out, const rex_wire_EntryEnd *value,
     return REX_OK;
 }
 
-rex_result rex_wire_EntryKind_decode(rex_view bytes, rex_wire_EntryKind *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_EntryKind_decode(
+    rex_view bytes,
+    rex_wire_EntryKind *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -3581,13 +4189,24 @@ rex_size rex_wire_EntryKind_size(const rex_wire_EntryKind *value, rex_u16 minor)
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_EntryKind_write(rex_buf *out, const rex_wire_EntryKind *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_EntryKind_write(
+    rex_buf *out,
+    const rex_wire_EntryKind *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_EntryStart_decode(rex_view bytes, rex_wire_EntryStart *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_EntryStart_decode(
+    rex_view bytes,
+    rex_wire_EntryStart *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -3617,7 +4236,8 @@ rex_result rex_wire_EntryStart_decode(rex_view bytes, rex_wire_EntryStart *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u32_decode(view, &(out->root_index), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3632,7 +4252,8 @@ rex_result rex_wire_EntryStart_decode(rex_view bytes, rex_wire_EntryStart *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->rel_path), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3647,7 +4268,8 @@ rex_result rex_wire_EntryStart_decode(rex_view bytes, rex_wire_EntryStart *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_EntryKind_decode(view, &(out->kind), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3662,7 +4284,8 @@ rex_result rex_wire_EntryStart_decode(rex_view bytes, rex_wire_EntryStart *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->size), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3678,7 +4301,8 @@ rex_result rex_wire_EntryStart_decode(rex_view bytes, rex_wire_EntryStart *out, 
                 view.len = field.len;
                 out->has_mode = REX_TRUE;
                 result = rex_wire_u32_decode(view, &(out->mode), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3694,7 +4318,8 @@ rex_result rex_wire_EntryStart_decode(rex_view bytes, rex_wire_EntryStart *out, 
                 view.len = field.len;
                 out->has_symlink_target = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->symlink_target), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3763,7 +4388,12 @@ rex_size rex_wire_EntryStart_size(const rex_wire_EntryStart *value, rex_u16 mino
     return total;
 }
 
-rex_result rex_wire_EntryStart_write(rex_buf *out, const rex_wire_EntryStart *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_EntryStart_write(
+    rex_buf *out,
+    const rex_wire_EntryStart *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -3774,42 +4404,52 @@ rex_result rex_wire_EntryStart_write(rex_buf *out, const rex_wire_EntryStart *va
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->root_index));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->root_index), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->rel_path).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->rel_path).data, (value->rel_path).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_EntryKind_size(&(value->kind), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_EntryKind_write(out, &(value->kind), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->size));
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->size), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_mode) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size((rex_u64)(value->mode));
             result = rex_wire_field_header(out, 5U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->mode), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_symlink_target) {
@@ -3817,22 +4457,32 @@ rex_result rex_wire_EntryStart_write(rex_buf *out, const rex_wire_EntryStart *va
             rex_size payload = 0U;
             payload += (value->symlink_target).len;
             result = rex_wire_field_header(out, 6U, payload, err);
-            if (result != REX_OK) return result;
-            result = rex_buf_append(out, (value->symlink_target).data, (value->symlink_target).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
+            result =
+                rex_buf_append(out, (value->symlink_target).data, (value->symlink_target).len, err);
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecCloseCause_decode(rex_view bytes, rex_wire_ExecCloseCause *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecCloseCause_decode(
+    rex_view bytes,
+    rex_wire_ExecCloseCause *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -3862,13 +4512,24 @@ rex_size rex_wire_ExecCloseCause_size(const rex_wire_ExecCloseCause *value, rex_
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_ExecCloseCause_write(rex_buf *out, const rex_wire_ExecCloseCause *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecCloseCause_write(
+    rex_buf *out,
+    const rex_wire_ExecCloseCause *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_ExecWarning_decode(rex_view bytes, rex_wire_ExecWarning *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecWarning_decode(
+    rex_view bytes,
+    rex_wire_ExecWarning *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -3898,7 +4559,8 @@ rex_result rex_wire_ExecWarning_decode(rex_view bytes, rex_wire_ExecWarning *out
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->code), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3913,7 +4575,8 @@ rex_result rex_wire_ExecWarning_decode(rex_view bytes, rex_wire_ExecWarning *out
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->message), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -3950,7 +4613,12 @@ rex_size rex_wire_ExecWarning_size(const rex_wire_ExecWarning *value, rex_u16 mi
     return total;
 }
 
-rex_result rex_wire_ExecWarning_write(rex_buf *out, const rex_wire_ExecWarning *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecWarning_write(
+    rex_buf *out,
+    const rex_wire_ExecWarning *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -3961,22 +4629,32 @@ rex_result rex_wire_ExecWarning_write(rex_buf *out, const rex_wire_ExecWarning *
         rex_size payload = 0U;
         payload += (value->code).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->code).data, (value->code).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->message).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->message).data, (value->message).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecControlResponse_decode(rex_view bytes, rex_wire_ExecControlResponse *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecControlResponse_decode(
+    rex_view bytes,
+    rex_wire_ExecControlResponse *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -4006,7 +4684,8 @@ rex_result rex_wire_ExecControlResponse_decode(rex_view bytes, rex_wire_ExecCont
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_session_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4021,7 +4700,8 @@ rex_result rex_wire_ExecControlResponse_decode(rex_view bytes, rex_wire_ExecCont
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_instance_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4042,21 +4722,32 @@ rex_result rex_wire_ExecControlResponse_decode(rex_view bytes, rex_wire_ExecCont
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_wire_ExecWarning)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->warnings).items = rex_arena_alloc(arena, count * sizeof(rex_wire_ExecWarning), 8U, err);
-                        if ((out->warnings).items == NULL) return REX_ERR_NOMEM;
+                        (out->warnings).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_wire_ExecWarning), 8U, err);
+                        if ((out->warnings).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->warnings).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_ExecWarning_decode(elem, &(((rex_wire_ExecWarning *)(out->warnings).items)[i]), arena, minor, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_ExecWarning_decode(
+                            elem,
+                            &(((rex_wire_ExecWarning *)(out->warnings).items)[i]),
+                            arena,
+                            minor,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -4116,7 +4807,12 @@ rex_size rex_wire_ExecControlResponse_size(const rex_wire_ExecControlResponse *v
     return total;
 }
 
-rex_result rex_wire_ExecControlResponse_write(rex_buf *out, const rex_wire_ExecControlResponse *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecControlResponse_write(
+    rex_buf *out,
+    const rex_wire_ExecControlResponse *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -4127,17 +4823,31 @@ rex_result rex_wire_ExecControlResponse_write(rex_buf *out, const rex_wire_ExecC
         rex_size payload = 0U;
         payload += (value->daemon_session_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->daemon_session_id).data, (value->daemon_session_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->daemon_session_id).data,
+            (value->daemon_session_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->daemon_instance_id).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->daemon_instance_id).data, (value->daemon_instance_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->daemon_instance_id).data,
+            (value->daemon_instance_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     if ((value->warnings).count != 0U) {
         {
@@ -4154,9 +4864,11 @@ rex_result rex_wire_ExecControlResponse_write(rex_buf *out, const rex_wire_ExecC
                 }
             }
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->warnings).count, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             {
                 rex_size i;
                 rex_size n;
@@ -4165,9 +4877,11 @@ rex_result rex_wire_ExecControlResponse_write(rex_buf *out, const rex_wire_ExecC
                     n = 0U;
                     n += rex_wire_ExecWarning_size(&((*e)), minor);
                     result = rex_uvarint_write(out, (rex_u64)n, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     result = rex_wire_ExecWarning_write(out, &((*e)), minor, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                 }
             }
         }
@@ -4175,7 +4889,13 @@ rex_result rex_wire_ExecControlResponse_write(rex_buf *out, const rex_wire_ExecC
     return REX_OK;
 }
 
-rex_result rex_wire_ExecStartRequest_decode(rex_view bytes, rex_wire_ExecStartRequest *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecStartRequest_decode(
+    rex_view bytes,
+    rex_wire_ExecStartRequest *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -4205,7 +4925,8 @@ rex_result rex_wire_ExecStartRequest_decode(rex_view bytes, rex_wire_ExecStartRe
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->cmd), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4221,7 +4942,8 @@ rex_result rex_wire_ExecStartRequest_decode(rex_view bytes, rex_wire_ExecStartRe
                 view.len = field.len;
                 out->has_workdir = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->workdir), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4237,7 +4959,8 @@ rex_result rex_wire_ExecStartRequest_decode(rex_view bytes, rex_wire_ExecStartRe
                 view.len = field.len;
                 out->has_shell = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->shell), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4252,7 +4975,8 @@ rex_result rex_wire_ExecStartRequest_decode(rex_view bytes, rex_wire_ExecStartRe
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->tty), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4268,7 +4992,8 @@ rex_result rex_wire_ExecStartRequest_decode(rex_view bytes, rex_wire_ExecStartRe
                 view.len = field.len;
                 out->has_login = REX_TRUE;
                 result = rex_wire_bool_decode(view, &(out->login), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4326,7 +5051,12 @@ rex_size rex_wire_ExecStartRequest_size(const rex_wire_ExecStartRequest *value, 
     return total;
 }
 
-rex_result rex_wire_ExecStartRequest_write(rex_buf *out, const rex_wire_ExecStartRequest *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecStartRequest_write(
+    rex_buf *out,
+    const rex_wire_ExecStartRequest *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -4337,18 +5067,22 @@ rex_result rex_wire_ExecStartRequest_write(rex_buf *out, const rex_wire_ExecStar
         rex_size payload = 0U;
         payload += (value->cmd).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->cmd).data, (value->cmd).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_workdir) {
         {
             rex_size payload = 0U;
             payload += (value->workdir).len;
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->workdir).data, (value->workdir).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_shell) {
@@ -4356,33 +5090,45 @@ rex_result rex_wire_ExecStartRequest_write(rex_buf *out, const rex_wire_ExecStar
             rex_size payload = 0U;
             payload += (value->shell).len;
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->shell).data, (value->shell).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->tty) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_login) {
         {
             rex_size payload = 0U;
             payload += 1U;
             result = rex_wire_field_header(out, 5U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append_u8(out, (value->login) ? 1U : 0U, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecResume_decode(rex_view bytes, rex_wire_ExecResume *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecResume_decode(
+    rex_view bytes,
+    rex_wire_ExecResume *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -4412,7 +5158,8 @@ rex_result rex_wire_ExecResume_decode(rex_view bytes, rex_wire_ExecResume *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_session_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4427,7 +5174,8 @@ rex_result rex_wire_ExecResume_decode(rex_view bytes, rex_wire_ExecResume *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->from_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4464,7 +5212,12 @@ rex_size rex_wire_ExecResume_size(const rex_wire_ExecResume *value, rex_u16 mino
     return total;
 }
 
-rex_result rex_wire_ExecResume_write(rex_buf *out, const rex_wire_ExecResume *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecResume_write(
+    rex_buf *out,
+    const rex_wire_ExecResume *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -4475,22 +5228,37 @@ rex_result rex_wire_ExecResume_write(rex_buf *out, const rex_wire_ExecResume *va
         rex_size payload = 0U;
         payload += (value->daemon_session_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->daemon_session_id).data, (value->daemon_session_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->daemon_session_id).data,
+            (value->daemon_session_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->from_offset));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->from_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecOpen_decode(rex_view bytes, rex_wire_ExecOpen *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecOpen_decode(
+    rex_view bytes,
+    rex_wire_ExecOpen *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -4508,7 +5276,8 @@ rex_result rex_wire_ExecOpen_decode(rex_view bytes, rex_wire_ExecOpen *out, rex_
         view.data = field.payload;
         view.len = field.len;
         result = rex_wire_ExecStartRequest_decode(view, &(out->value.as_start), arena, minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         out->kind = 1U;
         break;
     }
@@ -4517,7 +5286,8 @@ rex_result rex_wire_ExecOpen_decode(rex_view bytes, rex_wire_ExecOpen *out, rex_
         view.data = field.payload;
         view.len = field.len;
         result = rex_wire_ExecResume_decode(view, &(out->value.as_resume), arena, minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         out->kind = 2U;
         break;
     }
@@ -4538,7 +5308,10 @@ rex_size rex_wire_ExecOpen_size(const rex_wire_ExecOpen *value, rex_u16 minor)
     (void)minor;
     switch (value->kind) {
     case 1U:
-        return rex_wire_field_size(1U, rex_wire_ExecStartRequest_size(&(value->value.as_start), minor));
+        return rex_wire_field_size(
+            1U,
+            rex_wire_ExecStartRequest_size(&(value->value.as_start), minor)
+        );
     case 2U:
         return rex_wire_field_size(2U, rex_wire_ExecResume_size(&(value->value.as_resume), minor));
     default:
@@ -4546,7 +5319,8 @@ rex_size rex_wire_ExecOpen_size(const rex_wire_ExecOpen *value, rex_u16 minor)
     }
 }
 
-rex_result rex_wire_ExecOpen_write(rex_buf *out, const rex_wire_ExecOpen *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_ExecOpen_write(rex_buf *out, const rex_wire_ExecOpen *value, rex_u16 minor, rex_error *err)
 {
     rex_result result;
     (void)minor;
@@ -4555,18 +5329,22 @@ rex_result rex_wire_ExecOpen_write(rex_buf *out, const rex_wire_ExecOpen *value,
         rex_size payload = 0U;
         payload += rex_wire_ExecStartRequest_size(&(value->value.as_start), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecStartRequest_write(out, &(value->value.as_start), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     case 2U: {
         rex_size payload = 0U;
         payload += rex_wire_ExecResume_size(&(value->value.as_resume), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecResume_write(out, &(value->value.as_resume), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     default:
@@ -4575,7 +5353,13 @@ rex_result rex_wire_ExecOpen_write(rex_buf *out, const rex_wire_ExecOpen *value,
     }
 }
 
-rex_result rex_wire_ExecOutputChunk_decode(rex_view bytes, rex_wire_ExecOutputChunk *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecOutputChunk_decode(
+    rex_view bytes,
+    rex_wire_ExecOutputChunk *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -4605,7 +5389,8 @@ rex_result rex_wire_ExecOutputChunk_decode(rex_view bytes, rex_wire_ExecOutputCh
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->from_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4620,7 +5405,8 @@ rex_result rex_wire_ExecOutputChunk_decode(rex_view bytes, rex_wire_ExecOutputCh
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->text), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4657,7 +5443,12 @@ rex_size rex_wire_ExecOutputChunk_size(const rex_wire_ExecOutputChunk *value, re
     return total;
 }
 
-rex_result rex_wire_ExecOutputChunk_write(rex_buf *out, const rex_wire_ExecOutputChunk *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecOutputChunk_write(
+    rex_buf *out,
+    const rex_wire_ExecOutputChunk *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -4668,22 +5459,32 @@ rex_result rex_wire_ExecOutputChunk_write(rex_buf *out, const rex_wire_ExecOutpu
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->from_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->from_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->text).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->text).data, (value->text).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecProgress_decode(rex_view bytes, rex_wire_ExecProgress *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecProgress_decode(
+    rex_view bytes,
+    rex_wire_ExecProgress *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -4713,7 +5514,8 @@ rex_result rex_wire_ExecProgress_decode(rex_view bytes, rex_wire_ExecProgress *o
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->through_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4741,7 +5543,12 @@ rex_size rex_wire_ExecProgress_size(const rex_wire_ExecProgress *value, rex_u16 
     return total;
 }
 
-rex_result rex_wire_ExecProgress_write(rex_buf *out, const rex_wire_ExecProgress *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecProgress_write(
+    rex_buf *out,
+    const rex_wire_ExecProgress *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -4752,14 +5559,22 @@ rex_result rex_wire_ExecProgress_write(rex_buf *out, const rex_wire_ExecProgress
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->through_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->through_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecPtySize_decode(rex_view bytes, rex_wire_ExecPtySize *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecPtySize_decode(
+    rex_view bytes,
+    rex_wire_ExecPtySize *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -4789,7 +5604,8 @@ rex_result rex_wire_ExecPtySize_decode(rex_view bytes, rex_wire_ExecPtySize *out
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u16_decode(view, &(out->rows), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4804,7 +5620,8 @@ rex_result rex_wire_ExecPtySize_decode(rex_view bytes, rex_wire_ExecPtySize *out
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u16_decode(view, &(out->cols), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4841,7 +5658,12 @@ rex_size rex_wire_ExecPtySize_size(const rex_wire_ExecPtySize *value, rex_u16 mi
     return total;
 }
 
-rex_result rex_wire_ExecPtySize_write(rex_buf *out, const rex_wire_ExecPtySize *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecPtySize_write(
+    rex_buf *out,
+    const rex_wire_ExecPtySize *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -4852,22 +5674,32 @@ rex_result rex_wire_ExecPtySize_write(rex_buf *out, const rex_wire_ExecPtySize *
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->rows));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->rows), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->cols));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->cols), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecReadFailure_decode(rex_view bytes, rex_wire_ExecReadFailure *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecReadFailure_decode(
+    rex_view bytes,
+    rex_wire_ExecReadFailure *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -4897,7 +5729,8 @@ rex_result rex_wire_ExecReadFailure_decode(rex_view bytes, rex_wire_ExecReadFail
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_Error_decode(view, &(out->error), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4912,8 +5745,10 @@ rex_result rex_wire_ExecReadFailure_decode(rex_view bytes, rex_wire_ExecReadFail
                 view.data = field.payload;
                 view.len = field.len;
                 out->has_known_terminal = REX_TRUE;
-                result = rex_wire_SourceTerminal_decode(view, &(out->known_terminal), arena, minor, err);
-                if (result != REX_OK) return result;
+                result =
+                    rex_wire_SourceTerminal_decode(view, &(out->known_terminal), arena, minor, err);
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -4948,7 +5783,12 @@ rex_size rex_wire_ExecReadFailure_size(const rex_wire_ExecReadFailure *value, re
     return total;
 }
 
-rex_result rex_wire_ExecReadFailure_write(rex_buf *out, const rex_wire_ExecReadFailure *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecReadFailure_write(
+    rex_buf *out,
+    const rex_wire_ExecReadFailure *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -4959,24 +5799,34 @@ rex_result rex_wire_ExecReadFailure_write(rex_buf *out, const rex_wire_ExecReadF
         rex_size payload = 0U;
         payload += rex_wire_Error_size(&(value->error), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_Error_write(out, &(value->error), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_known_terminal) {
         {
             rex_size payload = 0U;
             payload += rex_wire_SourceTerminal_size(&(value->known_terminal), minor);
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_SourceTerminal_write(out, &(value->known_terminal), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecReleaseMode_decode(rex_view bytes, rex_wire_ExecReleaseMode *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecReleaseMode_decode(
+    rex_view bytes,
+    rex_wire_ExecReleaseMode *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -4994,7 +5844,8 @@ rex_result rex_wire_ExecReleaseMode_decode(rex_view bytes, rex_wire_ExecReleaseM
         view.data = field.payload;
         view.len = field.len;
         result = rex_wire_u64_decode(view, &(out->value.as_committed), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         out->kind = 1U;
         break;
     }
@@ -5003,7 +5854,8 @@ rex_result rex_wire_ExecReleaseMode_decode(rex_view bytes, rex_wire_ExecReleaseM
         view.data = field.payload;
         view.len = field.len;
         result = rex_wire_ExecCloseCause_decode(view, &(out->value.as_abandon), arena, minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         out->kind = 2U;
         break;
     }
@@ -5026,13 +5878,21 @@ rex_size rex_wire_ExecReleaseMode_size(const rex_wire_ExecReleaseMode *value, re
     case 1U:
         return rex_wire_field_size(1U, rex_uvarint_size((rex_u64)(value->value.as_committed)));
     case 2U:
-        return rex_wire_field_size(2U, rex_wire_ExecCloseCause_size(&(value->value.as_abandon), minor));
+        return rex_wire_field_size(
+            2U,
+            rex_wire_ExecCloseCause_size(&(value->value.as_abandon), minor)
+        );
     default:
         return 0U;
     }
 }
 
-rex_result rex_wire_ExecReleaseMode_write(rex_buf *out, const rex_wire_ExecReleaseMode *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecReleaseMode_write(
+    rex_buf *out,
+    const rex_wire_ExecReleaseMode *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)minor;
@@ -5041,18 +5901,22 @@ rex_result rex_wire_ExecReleaseMode_write(rex_buf *out, const rex_wire_ExecRelea
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->value.as_committed));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->value.as_committed), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     case 2U: {
         rex_size payload = 0U;
         payload += rex_wire_ExecCloseCause_size(&(value->value.as_abandon), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecCloseCause_write(out, &(value->value.as_abandon), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         return REX_OK;
     }
     default:
@@ -5061,7 +5925,13 @@ rex_result rex_wire_ExecReleaseMode_write(rex_buf *out, const rex_wire_ExecRelea
     }
 }
 
-rex_result rex_wire_ExecRelease_decode(rex_view bytes, rex_wire_ExecRelease *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecRelease_decode(
+    rex_view bytes,
+    rex_wire_ExecRelease *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -5091,7 +5961,8 @@ rex_result rex_wire_ExecRelease_decode(rex_view bytes, rex_wire_ExecRelease *out
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_session_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5106,7 +5977,8 @@ rex_result rex_wire_ExecRelease_decode(rex_view bytes, rex_wire_ExecRelease *out
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_ExecReleaseMode_decode(view, &(out->mode), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5143,7 +6015,12 @@ rex_size rex_wire_ExecRelease_size(const rex_wire_ExecRelease *value, rex_u16 mi
     return total;
 }
 
-rex_result rex_wire_ExecRelease_write(rex_buf *out, const rex_wire_ExecRelease *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecRelease_write(
+    rex_buf *out,
+    const rex_wire_ExecRelease *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -5154,22 +6031,37 @@ rex_result rex_wire_ExecRelease_write(rex_buf *out, const rex_wire_ExecRelease *
         rex_size payload = 0U;
         payload += (value->daemon_session_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->daemon_session_id).data, (value->daemon_session_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->daemon_session_id).data,
+            (value->daemon_session_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_ExecReleaseMode_size(&(value->mode), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecReleaseMode_write(out, &(value->mode), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecReleased_decode(rex_view bytes, rex_wire_ExecReleased *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecReleased_decode(
+    rex_view bytes,
+    rex_wire_ExecReleased *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)bytes;
     (void)arena;
@@ -5186,7 +6078,12 @@ rex_size rex_wire_ExecReleased_size(const rex_wire_ExecReleased *value, rex_u16 
     return 0U;
 }
 
-rex_result rex_wire_ExecReleased_write(rex_buf *out, const rex_wire_ExecReleased *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecReleased_write(
+    rex_buf *out,
+    const rex_wire_ExecReleased *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)value;
     (void)minor;
@@ -5195,7 +6092,13 @@ rex_result rex_wire_ExecReleased_write(rex_buf *out, const rex_wire_ExecReleased
     return REX_OK;
 }
 
-rex_result rex_wire_ExecStop_decode(rex_view bytes, rex_wire_ExecStop *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecStop_decode(
+    rex_view bytes,
+    rex_wire_ExecStop *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -5225,7 +6128,8 @@ rex_result rex_wire_ExecStop_decode(rex_view bytes, rex_wire_ExecStop *out, rex_
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_session_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5240,7 +6144,8 @@ rex_result rex_wire_ExecStop_decode(rex_view bytes, rex_wire_ExecStop *out, rex_
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_ExecCloseCause_decode(view, &(out->cause), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5277,7 +6182,8 @@ rex_size rex_wire_ExecStop_size(const rex_wire_ExecStop *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_ExecStop_write(rex_buf *out, const rex_wire_ExecStop *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_ExecStop_write(rex_buf *out, const rex_wire_ExecStop *value, rex_u16 minor, rex_error *err)
 {
     rex_result result;
     (void)value;
@@ -5288,22 +6194,37 @@ rex_result rex_wire_ExecStop_write(rex_buf *out, const rex_wire_ExecStop *value,
         rex_size payload = 0U;
         payload += (value->daemon_session_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->daemon_session_id).data, (value->daemon_session_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->daemon_session_id).data,
+            (value->daemon_session_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_ExecCloseCause_size(&(value->cause), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecCloseCause_write(out, &(value->cause), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecStopped_decode(rex_view bytes, rex_wire_ExecStopped *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecStopped_decode(
+    rex_view bytes,
+    rex_wire_ExecStopped *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)bytes;
     (void)arena;
@@ -5320,7 +6241,12 @@ rex_size rex_wire_ExecStopped_size(const rex_wire_ExecStopped *value, rex_u16 mi
     return 0U;
 }
 
-rex_result rex_wire_ExecStopped_write(rex_buf *out, const rex_wire_ExecStopped *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecStopped_write(
+    rex_buf *out,
+    const rex_wire_ExecStopped *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)value;
     (void)minor;
@@ -5329,7 +6255,13 @@ rex_result rex_wire_ExecStopped_write(rex_buf *out, const rex_wire_ExecStopped *
     return REX_OK;
 }
 
-rex_result rex_wire_ExecTakeover_decode(rex_view bytes, rex_wire_ExecTakeover *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecTakeover_decode(
+    rex_view bytes,
+    rex_wire_ExecTakeover *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)bytes;
     (void)arena;
@@ -5346,7 +6278,12 @@ rex_size rex_wire_ExecTakeover_size(const rex_wire_ExecTakeover *value, rex_u16 
     return 0U;
 }
 
-rex_result rex_wire_ExecTakeover_write(rex_buf *out, const rex_wire_ExecTakeover *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecTakeover_write(
+    rex_buf *out,
+    const rex_wire_ExecTakeover *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)value;
     (void)minor;
@@ -5355,7 +6292,13 @@ rex_result rex_wire_ExecTakeover_write(rex_buf *out, const rex_wire_ExecTakeover
     return REX_OK;
 }
 
-rex_result rex_wire_ExecWriteStart_decode(rex_view bytes, rex_wire_ExecWriteStart *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecWriteStart_decode(
+    rex_view bytes,
+    rex_wire_ExecWriteStart *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -5385,7 +6328,8 @@ rex_result rex_wire_ExecWriteStart_decode(rex_view bytes, rex_wire_ExecWriteStar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_session_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5400,7 +6344,8 @@ rex_result rex_wire_ExecWriteStart_decode(rex_view bytes, rex_wire_ExecWriteStar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->content_bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5416,7 +6361,8 @@ rex_result rex_wire_ExecWriteStart_decode(rex_view bytes, rex_wire_ExecWriteStar
                 view.len = field.len;
                 out->has_pty_size = REX_TRUE;
                 result = rex_wire_ExecPtySize_decode(view, &(out->pty_size), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5460,7 +6406,12 @@ rex_size rex_wire_ExecWriteStart_size(const rex_wire_ExecWriteStart *value, rex_
     return total;
 }
 
-rex_result rex_wire_ExecWriteStart_write(rex_buf *out, const rex_wire_ExecWriteStart *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecWriteStart_write(
+    rex_buf *out,
+    const rex_wire_ExecWriteStart *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -5471,32 +6422,49 @@ rex_result rex_wire_ExecWriteStart_write(rex_buf *out, const rex_wire_ExecWriteS
         rex_size payload = 0U;
         payload += (value->daemon_session_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->daemon_session_id).data, (value->daemon_session_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->daemon_session_id).data,
+            (value->daemon_session_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->content_bytes));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->content_bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_pty_size) {
         {
             rex_size payload = 0U;
             payload += rex_wire_ExecPtySize_size(&(value->pty_size), minor);
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_ExecPtySize_write(out, &(value->pty_size), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecYieldTime_decode(rex_view bytes, rex_wire_ExecYieldTime *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecYieldTime_decode(
+    rex_view bytes,
+    rex_wire_ExecYieldTime *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -5526,7 +6494,8 @@ rex_result rex_wire_ExecYieldTime_decode(rex_view bytes, rex_wire_ExecYieldTime 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->default_ms), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5541,7 +6510,8 @@ rex_result rex_wire_ExecYieldTime_decode(rex_view bytes, rex_wire_ExecYieldTime 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->min_ms), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5556,7 +6526,8 @@ rex_result rex_wire_ExecYieldTime_decode(rex_view bytes, rex_wire_ExecYieldTime 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->max_ms), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5602,7 +6573,12 @@ rex_size rex_wire_ExecYieldTime_size(const rex_wire_ExecYieldTime *value, rex_u1
     return total;
 }
 
-rex_result rex_wire_ExecYieldTime_write(rex_buf *out, const rex_wire_ExecYieldTime *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecYieldTime_write(
+    rex_buf *out,
+    const rex_wire_ExecYieldTime *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -5613,30 +6589,42 @@ rex_result rex_wire_ExecYieldTime_write(rex_buf *out, const rex_wire_ExecYieldTi
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->default_ms));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->default_ms), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->min_ms));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->min_ms), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->max_ms));
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->max_ms), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ExecYieldPolicy_decode(rex_view bytes, rex_wire_ExecYieldPolicy *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecYieldPolicy_decode(
+    rex_view bytes,
+    rex_wire_ExecYieldPolicy *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -5665,8 +6653,10 @@ rex_result rex_wire_ExecYieldPolicy_decode(rex_view bytes, rex_wire_ExecYieldPol
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_ExecYieldTime_decode(view, &(out->exec_command), arena, minor, err);
-                if (result != REX_OK) return result;
+                result =
+                    rex_wire_ExecYieldTime_decode(view, &(out->exec_command), arena, minor, err);
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5680,8 +6670,15 @@ rex_result rex_wire_ExecYieldPolicy_decode(rex_view bytes, rex_wire_ExecYieldPol
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_ExecYieldTime_decode(view, &(out->write_stdin_poll), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_ExecYieldTime_decode(
+                    view,
+                    &(out->write_stdin_poll),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5695,8 +6692,15 @@ rex_result rex_wire_ExecYieldPolicy_decode(rex_view bytes, rex_wire_ExecYieldPol
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_ExecYieldTime_decode(view, &(out->write_stdin_input), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_ExecYieldTime_decode(
+                    view,
+                    &(out->write_stdin_input),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5742,7 +6746,12 @@ rex_size rex_wire_ExecYieldPolicy_size(const rex_wire_ExecYieldPolicy *value, re
     return total;
 }
 
-rex_result rex_wire_ExecYieldPolicy_write(rex_buf *out, const rex_wire_ExecYieldPolicy *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExecYieldPolicy_write(
+    rex_buf *out,
+    const rex_wire_ExecYieldPolicy *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -5753,37 +6762,50 @@ rex_result rex_wire_ExecYieldPolicy_write(rex_buf *out, const rex_wire_ExecYield
         rex_size payload = 0U;
         payload += rex_wire_ExecYieldTime_size(&(value->exec_command), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecYieldTime_write(out, &(value->exec_command), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_ExecYieldTime_size(&(value->write_stdin_poll), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecYieldTime_write(out, &(value->write_stdin_poll), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_ExecYieldTime_size(&(value->write_stdin_input), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecYieldTime_write(out, &(value->write_stdin_input), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TransferSymlinkMode_decode(rex_view bytes, rex_wire_TransferSymlinkMode *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferSymlinkMode_decode(
+    rex_view bytes,
+    rex_wire_TransferSymlinkMode *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -5807,20 +6829,32 @@ rex_size rex_wire_TransferSymlinkMode_size(const rex_wire_TransferSymlinkMode *v
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_TransferSymlinkMode_write(rex_buf *out, const rex_wire_TransferSymlinkMode *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferSymlinkMode_write(
+    rex_buf *out,
+    const rex_wire_TransferSymlinkMode *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_TransferCompression_decode(rex_view bytes, rex_wire_TransferCompression *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferCompression_decode(
+    rex_view bytes,
+    rex_wire_TransferCompression *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -5841,13 +6875,24 @@ rex_size rex_wire_TransferCompression_size(const rex_wire_TransferCompression *v
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_TransferCompression_write(rex_buf *out, const rex_wire_TransferCompression *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferCompression_write(
+    rex_buf *out,
+    const rex_wire_TransferCompression *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_ExportOpen_decode(rex_view bytes, rex_wire_ExportOpen *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExportOpen_decode(
+    rex_view bytes,
+    rex_wire_ExportOpen *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -5877,7 +6922,8 @@ rex_result rex_wire_ExportOpen_decode(rex_view bytes, rex_wire_ExportOpen *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->transfer_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5898,21 +6944,31 @@ rex_result rex_wire_ExportOpen_decode(rex_view bytes, rex_wire_ExportOpen *out, 
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_str)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->sources).items = rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
-                        if ((out->sources).items == NULL) return REX_ERR_NOMEM;
+                        (out->sources).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
+                        if ((out->sources).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->sources).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_string_decode(elem, &(((rex_str *)(out->sources).items)[i]), arena, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_string_decode(
+                            elem,
+                            &(((rex_str *)(out->sources).items)[i]),
+                            arena,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -5932,8 +6988,15 @@ rex_result rex_wire_ExportOpen_decode(rex_view bytes, rex_wire_ExportOpen *out, 
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_TransferSymlinkMode_decode(view, &(out->symlink_mode), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_TransferSymlinkMode_decode(
+                    view,
+                    &(out->symlink_mode),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -5954,21 +7017,31 @@ rex_result rex_wire_ExportOpen_decode(rex_view bytes, rex_wire_ExportOpen *out, 
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_str)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->exclude).items = rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
-                        if ((out->exclude).items == NULL) return REX_ERR_NOMEM;
+                        (out->exclude).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
+                        if ((out->exclude).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->exclude).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_string_decode(elem, &(((rex_str *)(out->exclude).items)[i]), arena, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_string_decode(
+                            elem,
+                            &(((rex_str *)(out->exclude).items)[i]),
+                            arena,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -5988,8 +7061,15 @@ rex_result rex_wire_ExportOpen_decode(rex_view bytes, rex_wire_ExportOpen *out, 
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_TransferCompression_decode(view, &(out->compression), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_TransferCompression_decode(
+                    view,
+                    &(out->compression),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6073,7 +7153,12 @@ rex_size rex_wire_ExportOpen_size(const rex_wire_ExportOpen *value, rex_u16 mino
     return total;
 }
 
-rex_result rex_wire_ExportOpen_write(rex_buf *out, const rex_wire_ExportOpen *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ExportOpen_write(
+    rex_buf *out,
+    const rex_wire_ExportOpen *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -6084,9 +7169,11 @@ rex_result rex_wire_ExportOpen_write(rex_buf *out, const rex_wire_ExportOpen *va
         rex_size payload = 0U;
         payload += (value->transfer_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->transfer_id).data, (value->transfer_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
@@ -6102,9 +7189,11 @@ rex_result rex_wire_ExportOpen_write(rex_buf *out, const rex_wire_ExportOpen *va
             }
         }
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->sources).count, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         {
             rex_size i;
             rex_size n;
@@ -6113,9 +7202,11 @@ rex_result rex_wire_ExportOpen_write(rex_buf *out, const rex_wire_ExportOpen *va
                 n = 0U;
                 n += ((*e)).len;
                 result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_buf_append(out, ((*e)).data, ((*e)).len, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
@@ -6123,9 +7214,11 @@ rex_result rex_wire_ExportOpen_write(rex_buf *out, const rex_wire_ExportOpen *va
         rex_size payload = 0U;
         payload += rex_wire_TransferSymlinkMode_size(&(value->symlink_mode), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferSymlinkMode_write(out, &(value->symlink_mode), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
@@ -6141,9 +7234,11 @@ rex_result rex_wire_ExportOpen_write(rex_buf *out, const rex_wire_ExportOpen *va
             }
         }
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->exclude).count, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         {
             rex_size i;
             rex_size n;
@@ -6152,9 +7247,11 @@ rex_result rex_wire_ExportOpen_write(rex_buf *out, const rex_wire_ExportOpen *va
                 n = 0U;
                 n += ((*e)).len;
                 result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_buf_append(out, ((*e)).data, ((*e)).len, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
@@ -6162,14 +7259,22 @@ rex_result rex_wire_ExportOpen_write(rex_buf *out, const rex_wire_ExportOpen *va
         rex_size payload = 0U;
         payload += rex_wire_TransferCompression_size(&(value->compression), minor);
         result = rex_wire_field_header(out, 5U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferCompression_write(out, &(value->compression), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_FileEditRequest_decode(rex_view bytes, rex_wire_FileEditRequest *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileEditRequest_decode(
+    rex_view bytes,
+    rex_wire_FileEditRequest *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -6199,7 +7304,8 @@ rex_result rex_wire_FileEditRequest_decode(rex_view bytes, rex_wire_FileEditRequ
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->path), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6214,7 +7320,8 @@ rex_result rex_wire_FileEditRequest_decode(rex_view bytes, rex_wire_FileEditRequ
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->old_string), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6229,7 +7336,8 @@ rex_result rex_wire_FileEditRequest_decode(rex_view bytes, rex_wire_FileEditRequ
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->new_string), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6244,7 +7352,8 @@ rex_result rex_wire_FileEditRequest_decode(rex_view bytes, rex_wire_FileEditRequ
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->replace_all), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6259,7 +7368,8 @@ rex_result rex_wire_FileEditRequest_decode(rex_view bytes, rex_wire_FileEditRequ
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->max_bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6323,7 +7433,12 @@ rex_size rex_wire_FileEditRequest_size(const rex_wire_FileEditRequest *value, re
     return total;
 }
 
-rex_result rex_wire_FileEditRequest_write(rex_buf *out, const rex_wire_FileEditRequest *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileEditRequest_write(
+    rex_buf *out,
+    const rex_wire_FileEditRequest *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -6334,46 +7449,62 @@ rex_result rex_wire_FileEditRequest_write(rex_buf *out, const rex_wire_FileEditR
         rex_size payload = 0U;
         payload += (value->path).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->path).data, (value->path).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->old_string).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->old_string).data, (value->old_string).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->new_string).len;
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->new_string).data, (value->new_string).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->replace_all) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->max_bytes));
         result = rex_wire_field_header(out, 5U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->max_bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_FileEditResponse_decode(rex_view bytes, rex_wire_FileEditResponse *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileEditResponse_decode(
+    rex_view bytes,
+    rex_wire_FileEditResponse *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -6403,7 +7534,8 @@ rex_result rex_wire_FileEditResponse_decode(rex_view bytes, rex_wire_FileEditRes
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->replacements), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6418,7 +7550,8 @@ rex_result rex_wire_FileEditResponse_decode(rex_view bytes, rex_wire_FileEditRes
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->line_count), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6455,7 +7588,12 @@ rex_size rex_wire_FileEditResponse_size(const rex_wire_FileEditResponse *value, 
     return total;
 }
 
-rex_result rex_wire_FileEditResponse_write(rex_buf *out, const rex_wire_FileEditResponse *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileEditResponse_write(
+    rex_buf *out,
+    const rex_wire_FileEditResponse *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -6466,22 +7604,32 @@ rex_result rex_wire_FileEditResponse_write(rex_buf *out, const rex_wire_FileEdit
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->replacements));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->replacements), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->line_count));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->line_count), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_FileReadComplete_decode(rex_view bytes, rex_wire_FileReadComplete *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileReadComplete_decode(
+    rex_view bytes,
+    rex_wire_FileReadComplete *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -6511,7 +7659,8 @@ rex_result rex_wire_FileReadComplete_decode(rex_view bytes, rex_wire_FileReadCom
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->lines_returned), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6527,7 +7676,8 @@ rex_result rex_wire_FileReadComplete_decode(rex_view bytes, rex_wire_FileReadCom
                 view.len = field.len;
                 out->has_total_lines = REX_TRUE;
                 result = rex_wire_u64_decode(view, &(out->total_lines), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6542,7 +7692,8 @@ rex_result rex_wire_FileReadComplete_decode(rex_view bytes, rex_wire_FileReadCom
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->eof), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6586,7 +7737,12 @@ rex_size rex_wire_FileReadComplete_size(const rex_wire_FileReadComplete *value, 
     return total;
 }
 
-rex_result rex_wire_FileReadComplete_write(rex_buf *out, const rex_wire_FileReadComplete *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileReadComplete_write(
+    rex_buf *out,
+    const rex_wire_FileReadComplete *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -6597,32 +7753,44 @@ rex_result rex_wire_FileReadComplete_write(rex_buf *out, const rex_wire_FileRead
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->lines_returned));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->lines_returned), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_total_lines) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size((rex_u64)(value->total_lines));
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->total_lines), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->eof) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_FileReadRequest_decode(rex_view bytes, rex_wire_FileReadRequest *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileReadRequest_decode(
+    rex_view bytes,
+    rex_wire_FileReadRequest *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -6652,7 +7820,8 @@ rex_result rex_wire_FileReadRequest_decode(rex_view bytes, rex_wire_FileReadRequ
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->path), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6668,7 +7837,8 @@ rex_result rex_wire_FileReadRequest_decode(rex_view bytes, rex_wire_FileReadRequ
                 view.len = field.len;
                 out->has_offset = REX_TRUE;
                 result = rex_wire_u64_decode(view, &(out->offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6683,7 +7853,8 @@ rex_result rex_wire_FileReadRequest_decode(rex_view bytes, rex_wire_FileReadRequ
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->limit), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6698,7 +7869,8 @@ rex_result rex_wire_FileReadRequest_decode(rex_view bytes, rex_wire_FileReadRequ
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->max_bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6751,7 +7923,12 @@ rex_size rex_wire_FileReadRequest_size(const rex_wire_FileReadRequest *value, re
     return total;
 }
 
-rex_result rex_wire_FileReadRequest_write(rex_buf *out, const rex_wire_FileReadRequest *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileReadRequest_write(
+    rex_buf *out,
+    const rex_wire_FileReadRequest *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -6762,40 +7939,54 @@ rex_result rex_wire_FileReadRequest_write(rex_buf *out, const rex_wire_FileReadR
         rex_size payload = 0U;
         payload += (value->path).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->path).data, (value->path).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_offset) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size((rex_u64)(value->offset));
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->offset), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->limit));
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->limit), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->max_bytes));
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->max_bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_FileWriteResponse_decode(rex_view bytes, rex_wire_FileWriteResponse *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileWriteResponse_decode(
+    rex_view bytes,
+    rex_wire_FileWriteResponse *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -6825,7 +8016,8 @@ rex_result rex_wire_FileWriteResponse_decode(rex_view bytes, rex_wire_FileWriteR
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->created), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6840,7 +8032,8 @@ rex_result rex_wire_FileWriteResponse_decode(rex_view bytes, rex_wire_FileWriteR
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->line_count), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6877,7 +8070,12 @@ rex_size rex_wire_FileWriteResponse_size(const rex_wire_FileWriteResponse *value
     return total;
 }
 
-rex_result rex_wire_FileWriteResponse_write(rex_buf *out, const rex_wire_FileWriteResponse *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileWriteResponse_write(
+    rex_buf *out,
+    const rex_wire_FileWriteResponse *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -6888,22 +8086,32 @@ rex_result rex_wire_FileWriteResponse_write(rex_buf *out, const rex_wire_FileWri
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->created) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->line_count));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->line_count), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_FileWriteStart_decode(rex_view bytes, rex_wire_FileWriteStart *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileWriteStart_decode(
+    rex_view bytes,
+    rex_wire_FileWriteStart *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -6933,7 +8141,8 @@ rex_result rex_wire_FileWriteStart_decode(rex_view bytes, rex_wire_FileWriteStar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->path), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6948,7 +8157,8 @@ rex_result rex_wire_FileWriteStart_decode(rex_view bytes, rex_wire_FileWriteStar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->content_bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -6963,7 +8173,8 @@ rex_result rex_wire_FileWriteStart_decode(rex_view bytes, rex_wire_FileWriteStar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->max_bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7009,7 +8220,12 @@ rex_size rex_wire_FileWriteStart_size(const rex_wire_FileWriteStart *value, rex_
     return total;
 }
 
-rex_result rex_wire_FileWriteStart_write(rex_buf *out, const rex_wire_FileWriteStart *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_FileWriteStart_write(
+    rex_buf *out,
+    const rex_wire_FileWriteStart *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -7020,30 +8236,42 @@ rex_result rex_wire_FileWriteStart_write(rex_buf *out, const rex_wire_FileWriteS
         rex_size payload = 0U;
         payload += (value->path).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->path).data, (value->path).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->content_bytes));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->content_bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->max_bytes));
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->max_bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ForwardAccept_decode(rex_view bytes, rex_wire_ForwardAccept *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardAccept_decode(
+    rex_view bytes,
+    rex_wire_ForwardAccept *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -7073,7 +8301,8 @@ rex_result rex_wire_ForwardAccept_decode(rex_view bytes, rex_wire_ForwardAccept 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->forward_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7088,7 +8317,8 @@ rex_result rex_wire_ForwardAccept_decode(rex_view bytes, rex_wire_ForwardAccept 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->stream_seq), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7103,7 +8333,8 @@ rex_result rex_wire_ForwardAccept_decode(rex_view bytes, rex_wire_ForwardAccept 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->peer), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7149,7 +8380,12 @@ rex_size rex_wire_ForwardAccept_size(const rex_wire_ForwardAccept *value, rex_u1
     return total;
 }
 
-rex_result rex_wire_ForwardAccept_write(rex_buf *out, const rex_wire_ForwardAccept *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardAccept_write(
+    rex_buf *out,
+    const rex_wire_ForwardAccept *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -7160,30 +8396,42 @@ rex_result rex_wire_ForwardAccept_write(rex_buf *out, const rex_wire_ForwardAcce
         rex_size payload = 0U;
         payload += (value->forward_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->forward_id).data, (value->forward_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->stream_seq));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->stream_seq), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->peer).len;
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->peer).data, (value->peer).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ForwardDial_decode(rex_view bytes, rex_wire_ForwardDial *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardDial_decode(
+    rex_view bytes,
+    rex_wire_ForwardDial *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -7213,7 +8461,8 @@ rex_result rex_wire_ForwardDial_decode(rex_view bytes, rex_wire_ForwardDial *out
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->forward_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7228,7 +8477,8 @@ rex_result rex_wire_ForwardDial_decode(rex_view bytes, rex_wire_ForwardDial *out
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->stream_seq), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7243,7 +8493,8 @@ rex_result rex_wire_ForwardDial_decode(rex_view bytes, rex_wire_ForwardDial *out
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->peer), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7289,7 +8540,12 @@ rex_size rex_wire_ForwardDial_size(const rex_wire_ForwardDial *value, rex_u16 mi
     return total;
 }
 
-rex_result rex_wire_ForwardDial_write(rex_buf *out, const rex_wire_ForwardDial *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardDial_write(
+    rex_buf *out,
+    const rex_wire_ForwardDial *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -7300,37 +8556,50 @@ rex_result rex_wire_ForwardDial_write(rex_buf *out, const rex_wire_ForwardDial *
         rex_size payload = 0U;
         payload += (value->forward_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->forward_id).data, (value->forward_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->stream_seq));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->stream_seq), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->peer).len;
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->peer).data, (value->peer).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ForwardProtocol_decode(rex_view bytes, rex_wire_ForwardProtocol *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardProtocol_decode(
+    rex_view bytes,
+    rex_wire_ForwardProtocol *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -7351,13 +8620,24 @@ rex_size rex_wire_ForwardProtocol_size(const rex_wire_ForwardProtocol *value, re
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_ForwardProtocol_write(rex_buf *out, const rex_wire_ForwardProtocol *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardProtocol_write(
+    rex_buf *out,
+    const rex_wire_ForwardProtocol *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_ForwardRegister_decode(rex_view bytes, rex_wire_ForwardRegister *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRegister_decode(
+    rex_view bytes,
+    rex_wire_ForwardRegister *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -7387,7 +8667,8 @@ rex_result rex_wire_ForwardRegister_decode(rex_view bytes, rex_wire_ForwardRegis
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->forward_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7402,7 +8683,8 @@ rex_result rex_wire_ForwardRegister_decode(rex_view bytes, rex_wire_ForwardRegis
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_ForwardRole_decode(view, &(out->role), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7417,7 +8699,8 @@ rex_result rex_wire_ForwardRegister_decode(rex_view bytes, rex_wire_ForwardRegis
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_ForwardProtocol_decode(view, &(out->protocol), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7432,7 +8715,8 @@ rex_result rex_wire_ForwardRegister_decode(rex_view bytes, rex_wire_ForwardRegis
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->listen_endpoint), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7447,7 +8731,8 @@ rex_result rex_wire_ForwardRegister_decode(rex_view bytes, rex_wire_ForwardRegis
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->connect_endpoint), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7511,7 +8796,12 @@ rex_size rex_wire_ForwardRegister_size(const rex_wire_ForwardRegister *value, re
     return total;
 }
 
-rex_result rex_wire_ForwardRegister_write(rex_buf *out, const rex_wire_ForwardRegister *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRegister_write(
+    rex_buf *out,
+    const rex_wire_ForwardRegister *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -7522,46 +8812,64 @@ rex_result rex_wire_ForwardRegister_write(rex_buf *out, const rex_wire_ForwardRe
         rex_size payload = 0U;
         payload += (value->forward_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->forward_id).data, (value->forward_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_ForwardRole_size(&(value->role), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ForwardRole_write(out, &(value->role), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_ForwardProtocol_size(&(value->protocol), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ForwardProtocol_write(out, &(value->protocol), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->listen_endpoint).len;
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->listen_endpoint).data, (value->listen_endpoint).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result =
+            rex_buf_append(out, (value->listen_endpoint).data, (value->listen_endpoint).len, err);
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->connect_endpoint).len;
         result = rex_wire_field_header(out, 5U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->connect_endpoint).data, (value->connect_endpoint).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result =
+            rex_buf_append(out, (value->connect_endpoint).data, (value->connect_endpoint).len, err);
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ForwardRegisterAck_decode(rex_view bytes, rex_wire_ForwardRegisterAck *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRegisterAck_decode(
+    rex_view bytes,
+    rex_wire_ForwardRegisterAck *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -7591,7 +8899,8 @@ rex_result rex_wire_ForwardRegisterAck_decode(rex_view bytes, rex_wire_ForwardRe
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->forward_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7607,7 +8916,8 @@ rex_result rex_wire_ForwardRegisterAck_decode(rex_view bytes, rex_wire_ForwardRe
                 view.len = field.len;
                 out->has_listen_endpoint = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->listen_endpoint), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7623,7 +8933,8 @@ rex_result rex_wire_ForwardRegisterAck_decode(rex_view bytes, rex_wire_ForwardRe
                 view.len = field.len;
                 out->has_error = REX_TRUE;
                 result = rex_wire_Error_decode(view, &(out->error), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7665,7 +8976,12 @@ rex_size rex_wire_ForwardRegisterAck_size(const rex_wire_ForwardRegisterAck *val
     return total;
 }
 
-rex_result rex_wire_ForwardRegisterAck_write(rex_buf *out, const rex_wire_ForwardRegisterAck *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRegisterAck_write(
+    rex_buf *out,
+    const rex_wire_ForwardRegisterAck *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -7676,18 +8992,27 @@ rex_result rex_wire_ForwardRegisterAck_write(rex_buf *out, const rex_wire_Forwar
         rex_size payload = 0U;
         payload += (value->forward_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->forward_id).data, (value->forward_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_listen_endpoint) {
         {
             rex_size payload = 0U;
             payload += (value->listen_endpoint).len;
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
-            result = rex_buf_append(out, (value->listen_endpoint).data, (value->listen_endpoint).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
+            result = rex_buf_append(
+                out,
+                (value->listen_endpoint).data,
+                (value->listen_endpoint).len,
+                err
+            );
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_error) {
@@ -7695,15 +9020,23 @@ rex_result rex_wire_ForwardRegisterAck_write(rex_buf *out, const rex_wire_Forwar
             rex_size payload = 0U;
             payload += rex_wire_Error_size(&(value->error), minor);
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_Error_write(out, &(value->error), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ForwardRemove_decode(rex_view bytes, rex_wire_ForwardRemove *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRemove_decode(
+    rex_view bytes,
+    rex_wire_ForwardRemove *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -7733,7 +9066,8 @@ rex_result rex_wire_ForwardRemove_decode(rex_view bytes, rex_wire_ForwardRemove 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->forward_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7761,7 +9095,12 @@ rex_size rex_wire_ForwardRemove_size(const rex_wire_ForwardRemove *value, rex_u1
     return total;
 }
 
-rex_result rex_wire_ForwardRemove_write(rex_buf *out, const rex_wire_ForwardRemove *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRemove_write(
+    rex_buf *out,
+    const rex_wire_ForwardRemove *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -7772,14 +9111,22 @@ rex_result rex_wire_ForwardRemove_write(rex_buf *out, const rex_wire_ForwardRemo
         rex_size payload = 0U;
         payload += (value->forward_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->forward_id).data, (value->forward_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ForwardRemoveAck_decode(rex_view bytes, rex_wire_ForwardRemoveAck *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRemoveAck_decode(
+    rex_view bytes,
+    rex_wire_ForwardRemoveAck *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -7809,7 +9156,8 @@ rex_result rex_wire_ForwardRemoveAck_decode(rex_view bytes, rex_wire_ForwardRemo
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->forward_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7837,7 +9185,12 @@ rex_size rex_wire_ForwardRemoveAck_size(const rex_wire_ForwardRemoveAck *value, 
     return total;
 }
 
-rex_result rex_wire_ForwardRemoveAck_write(rex_buf *out, const rex_wire_ForwardRemoveAck *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ForwardRemoveAck_write(
+    rex_buf *out,
+    const rex_wire_ForwardRemoveAck *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -7848,21 +9201,30 @@ rex_result rex_wire_ForwardRemoveAck_write(rex_buf *out, const rex_wire_ForwardR
         rex_size payload = 0U;
         payload += (value->forward_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->forward_id).data, (value->forward_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_GapReason_decode(rex_view bytes, rex_wire_GapReason *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_GapReason_decode(
+    rex_view bytes,
+    rex_wire_GapReason *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -7886,13 +9248,24 @@ rex_size rex_wire_GapReason_size(const rex_wire_GapReason *value, rex_u16 minor)
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_GapReason_write(rex_buf *out, const rex_wire_GapReason *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_GapReason_write(
+    rex_buf *out,
+    const rex_wire_GapReason *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_GapInfo_decode(rex_view bytes, rex_wire_GapInfo *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_GapInfo_decode(
+    rex_view bytes,
+    rex_wire_GapInfo *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -7922,7 +9295,8 @@ rex_result rex_wire_GapInfo_decode(rex_view bytes, rex_wire_GapInfo *out, rex_ar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->from_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7937,7 +9311,8 @@ rex_result rex_wire_GapInfo_decode(rex_view bytes, rex_wire_GapInfo *out, rex_ar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->to_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7952,7 +9327,8 @@ rex_result rex_wire_GapInfo_decode(rex_view bytes, rex_wire_GapInfo *out, rex_ar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_GapReason_decode(view, &(out->reason), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -7998,7 +9374,8 @@ rex_size rex_wire_GapInfo_size(const rex_wire_GapInfo *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_GapInfo_write(rex_buf *out, const rex_wire_GapInfo *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_GapInfo_write(rex_buf *out, const rex_wire_GapInfo *value, rex_u16 minor, rex_error *err)
 {
     rex_result result;
     (void)value;
@@ -8009,30 +9386,42 @@ rex_result rex_wire_GapInfo_write(rex_buf *out, const rex_wire_GapInfo *value, r
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->from_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->from_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->to_offset));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->to_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_GapReason_size(&(value->reason), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_GapReason_write(out, &(value->reason), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_Hello_decode(rex_view bytes, rex_wire_Hello *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_Hello_decode(
+    rex_view bytes,
+    rex_wire_Hello *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -8062,7 +9451,8 @@ rex_result rex_wire_Hello_decode(rex_view bytes, rex_wire_Hello *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u16_decode(view, &(out->min_minor), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8077,7 +9467,8 @@ rex_result rex_wire_Hello_decode(rex_view bytes, rex_wire_Hello *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u16_decode(view, &(out->max_minor), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8092,7 +9483,8 @@ rex_result rex_wire_Hello_decode(rex_view bytes, rex_wire_Hello *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->broker_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8138,7 +9530,8 @@ rex_size rex_wire_Hello_size(const rex_wire_Hello *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_Hello_write(rex_buf *out, const rex_wire_Hello *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_Hello_write(rex_buf *out, const rex_wire_Hello *value, rex_u16 minor, rex_error *err)
 {
     rex_result result;
     (void)value;
@@ -8149,30 +9542,42 @@ rex_result rex_wire_Hello_write(rex_buf *out, const rex_wire_Hello *value, rex_u
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->min_minor));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->min_minor), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->max_minor));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->max_minor), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->broker_id).len;
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->broker_id).data, (value->broker_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ImageReadComplete_decode(rex_view bytes, rex_wire_ImageReadComplete *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ImageReadComplete_decode(
+    rex_view bytes,
+    rex_wire_ImageReadComplete *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -8202,7 +9607,8 @@ rex_result rex_wire_ImageReadComplete_decode(rex_view bytes, rex_wire_ImageReadC
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->mime_type), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8218,7 +9624,8 @@ rex_result rex_wire_ImageReadComplete_decode(rex_view bytes, rex_wire_ImageReadC
                 view.len = field.len;
                 out->has_detail = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->detail), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8253,7 +9660,12 @@ rex_size rex_wire_ImageReadComplete_size(const rex_wire_ImageReadComplete *value
     return total;
 }
 
-rex_result rex_wire_ImageReadComplete_write(rex_buf *out, const rex_wire_ImageReadComplete *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ImageReadComplete_write(
+    rex_buf *out,
+    const rex_wire_ImageReadComplete *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -8264,24 +9676,34 @@ rex_result rex_wire_ImageReadComplete_write(rex_buf *out, const rex_wire_ImageRe
         rex_size payload = 0U;
         payload += (value->mime_type).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->mime_type).data, (value->mime_type).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_detail) {
         {
             rex_size payload = 0U;
             payload += (value->detail).len;
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->detail).data, (value->detail).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ImageReadRequest_decode(rex_view bytes, rex_wire_ImageReadRequest *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ImageReadRequest_decode(
+    rex_view bytes,
+    rex_wire_ImageReadRequest *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -8311,7 +9733,8 @@ rex_result rex_wire_ImageReadRequest_decode(rex_view bytes, rex_wire_ImageReadRe
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->path), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8327,7 +9750,8 @@ rex_result rex_wire_ImageReadRequest_decode(rex_view bytes, rex_wire_ImageReadRe
                 view.len = field.len;
                 out->has_workdir = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->workdir), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8343,7 +9767,8 @@ rex_result rex_wire_ImageReadRequest_decode(rex_view bytes, rex_wire_ImageReadRe
                 view.len = field.len;
                 out->has_detail = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->detail), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8385,7 +9810,12 @@ rex_size rex_wire_ImageReadRequest_size(const rex_wire_ImageReadRequest *value, 
     return total;
 }
 
-rex_result rex_wire_ImageReadRequest_write(rex_buf *out, const rex_wire_ImageReadRequest *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ImageReadRequest_write(
+    rex_buf *out,
+    const rex_wire_ImageReadRequest *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -8396,18 +9826,22 @@ rex_result rex_wire_ImageReadRequest_write(rex_buf *out, const rex_wire_ImageRea
         rex_size payload = 0U;
         payload += (value->path).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->path).data, (value->path).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_workdir) {
         {
             rex_size payload = 0U;
             payload += (value->workdir).len;
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->workdir).data, (value->workdir).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_detail) {
@@ -8415,22 +9849,31 @@ rex_result rex_wire_ImageReadRequest_write(rex_buf *out, const rex_wire_ImageRea
             rex_size payload = 0U;
             payload += (value->detail).len;
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->detail).data, (value->detail).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TransferMode_decode(rex_view bytes, rex_wire_TransferMode *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferMode_decode(
+    rex_view bytes,
+    rex_wire_TransferMode *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -8454,20 +9897,32 @@ rex_size rex_wire_TransferMode_size(const rex_wire_TransferMode *value, rex_u16 
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_TransferMode_write(rex_buf *out, const rex_wire_TransferMode *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferMode_write(
+    rex_buf *out,
+    const rex_wire_TransferMode *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_TransferOverwrite_decode(rex_view bytes, rex_wire_TransferOverwrite *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferOverwrite_decode(
+    rex_view bytes,
+    rex_wire_TransferOverwrite *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -8491,20 +9946,32 @@ rex_size rex_wire_TransferOverwrite_size(const rex_wire_TransferOverwrite *value
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_TransferOverwrite_write(rex_buf *out, const rex_wire_TransferOverwrite *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferOverwrite_write(
+    rex_buf *out,
+    const rex_wire_TransferOverwrite *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_RootKind_decode(rex_view bytes, rex_wire_RootKind *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_RootKind_decode(
+    rex_view bytes,
+    rex_wire_RootKind *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -8531,13 +9998,20 @@ rex_size rex_wire_RootKind_size(const rex_wire_RootKind *value, rex_u16 minor)
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_RootKind_write(rex_buf *out, const rex_wire_RootKind *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_RootKind_write(rex_buf *out, const rex_wire_RootKind *value, rex_u16 minor, rex_error *err)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_Root_decode(rex_view bytes, rex_wire_Root *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_Root_decode(
+    rex_view bytes,
+    rex_wire_Root *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -8567,7 +10041,8 @@ rex_result rex_wire_Root_decode(rex_view bytes, rex_wire_Root *out, rex_arena *a
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->name), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8582,7 +10057,8 @@ rex_result rex_wire_Root_decode(rex_view bytes, rex_wire_Root *out, rex_arena *a
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_RootKind_decode(view, &(out->kind), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8598,7 +10074,8 @@ rex_result rex_wire_Root_decode(rex_view bytes, rex_wire_Root *out, rex_arena *a
                 view.len = field.len;
                 out->has_source_path = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->source_path), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8642,7 +10119,8 @@ rex_size rex_wire_Root_size(const rex_wire_Root *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_Root_write(rex_buf *out, const rex_wire_Root *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_Root_write(rex_buf *out, const rex_wire_Root *value, rex_u16 minor, rex_error *err)
 {
     rex_result result;
     (void)value;
@@ -8653,32 +10131,44 @@ rex_result rex_wire_Root_write(rex_buf *out, const rex_wire_Root *value, rex_u16
         rex_size payload = 0U;
         payload += (value->name).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->name).data, (value->name).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_RootKind_size(&(value->kind), minor);
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_RootKind_write(out, &(value->kind), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_source_path) {
         {
             rex_size payload = 0U;
             payload += (value->source_path).len;
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->source_path).data, (value->source_path).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TransferDestinationSymlinkMode_decode(rex_view bytes, rex_wire_TransferDestinationSymlinkMode *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferDestinationSymlinkMode_decode(
+    rex_view bytes,
+    rex_wire_TransferDestinationSymlinkMode *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
@@ -8689,7 +10179,8 @@ rex_result rex_wire_TransferDestinationSymlinkMode_decode(rex_view bytes, rex_wi
         return REX_ERR_INVALID;
     }
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -8703,15 +10194,24 @@ rex_result rex_wire_TransferDestinationSymlinkMode_decode(rex_view bytes, rex_wi
     }
 }
 
-rex_size rex_wire_TransferDestinationSymlinkMode_size(const rex_wire_TransferDestinationSymlinkMode *value, rex_u16 minor)
+rex_size rex_wire_TransferDestinationSymlinkMode_size(
+    const rex_wire_TransferDestinationSymlinkMode *value,
+    rex_u16 minor
+)
 {
     (void)minor;
-    if (minor < 1U) return 0U;
+    if (minor < 1U)
+        return 0U;
     (void)minor;
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_TransferDestinationSymlinkMode_write(rex_buf *out, const rex_wire_TransferDestinationSymlinkMode *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferDestinationSymlinkMode_write(
+    rex_buf *out,
+    const rex_wire_TransferDestinationSymlinkMode *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     if (minor < 1U) {
@@ -8721,7 +10221,13 @@ rex_result rex_wire_TransferDestinationSymlinkMode_write(rex_buf *out, const rex
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ImportOpen_decode(
+    rex_view bytes,
+    rex_wire_ImportOpen *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -8751,7 +10257,8 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->transfer_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8766,7 +10273,8 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->destination), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8781,7 +10289,8 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_TransferMode_decode(view, &(out->mode), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8795,8 +10304,10 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_TransferOverwrite_decode(view, &(out->overwrite), arena, minor, err);
-                if (result != REX_OK) return result;
+                result =
+                    rex_wire_TransferOverwrite_decode(view, &(out->overwrite), arena, minor, err);
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8811,7 +10322,8 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->create_parent), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8832,21 +10344,32 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_wire_Root)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->roots).items = rex_arena_alloc(arena, count * sizeof(rex_wire_Root), 8U, err);
-                        if ((out->roots).items == NULL) return REX_ERR_NOMEM;
+                        (out->roots).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_wire_Root), 8U, err);
+                        if ((out->roots).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->roots).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_Root_decode(elem, &(((rex_wire_Root *)(out->roots).items)[i]), arena, minor, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_Root_decode(
+                            elem,
+                            &(((rex_wire_Root *)(out->roots).items)[i]),
+                            arena,
+                            minor,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -8867,7 +10390,8 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->source_endpoint_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -8881,13 +10405,21 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_TransferCompression_decode(view, &(out->compression), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_TransferCompression_decode(
+                    view,
+                    &(out->compression),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
         case 9U: {
-            if (minor < 1U) break;
+            if (minor < 1U)
+                break;
             if (seen[8]) {
                 rex_error_set(err, REX_ERR_INVALID, "duplicate field");
                 return REX_ERR_INVALID;
@@ -8898,8 +10430,15 @@ rex_result rex_wire_ImportOpen_decode(rex_view bytes, rex_wire_ImportOpen *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 out->has_destination_symlink_mode = REX_TRUE;
-                result = rex_wire_TransferDestinationSymlinkMode_decode(view, &(out->destination_symlink_mode), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_TransferDestinationSymlinkMode_decode(
+                    view,
+                    &(out->destination_symlink_mode),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9001,7 +10540,10 @@ rex_size rex_wire_ImportOpen_size(const rex_wire_ImportOpen *value, rex_u16 mino
         if (value->has_destination_symlink_mode) {
             {
                 rex_size payload = 0U;
-                payload += rex_wire_TransferDestinationSymlinkMode_size(&(value->destination_symlink_mode), minor);
+                payload += rex_wire_TransferDestinationSymlinkMode_size(
+                    &(value->destination_symlink_mode),
+                    minor
+                );
                 total += rex_wire_field_size(9U, payload);
             }
         }
@@ -9009,7 +10551,12 @@ rex_size rex_wire_ImportOpen_size(const rex_wire_ImportOpen *value, rex_u16 mino
     return total;
 }
 
-rex_result rex_wire_ImportOpen_write(rex_buf *out, const rex_wire_ImportOpen *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ImportOpen_write(
+    rex_buf *out,
+    const rex_wire_ImportOpen *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -9020,41 +10567,51 @@ rex_result rex_wire_ImportOpen_write(rex_buf *out, const rex_wire_ImportOpen *va
         rex_size payload = 0U;
         payload += (value->transfer_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->transfer_id).data, (value->transfer_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->destination).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->destination).data, (value->destination).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_TransferMode_size(&(value->mode), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferMode_write(out, &(value->mode), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_TransferOverwrite_size(&(value->overwrite), minor);
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferOverwrite_write(out, &(value->overwrite), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 5U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->create_parent) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
@@ -9070,9 +10627,11 @@ rex_result rex_wire_ImportOpen_write(rex_buf *out, const rex_wire_ImportOpen *va
             }
         }
         result = rex_wire_field_header(out, 6U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->roots).count, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         {
             rex_size i;
             rex_size n;
@@ -9081,9 +10640,11 @@ rex_result rex_wire_ImportOpen_write(rex_buf *out, const rex_wire_ImportOpen *va
                 n = 0U;
                 n += rex_wire_Root_size(&((*e)), minor);
                 result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_wire_Root_write(out, &((*e)), minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
@@ -9091,40 +10652,66 @@ rex_result rex_wire_ImportOpen_write(rex_buf *out, const rex_wire_ImportOpen *va
         rex_size payload = 0U;
         payload += (value->source_endpoint_id).len;
         result = rex_wire_field_header(out, 7U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->source_endpoint_id).data, (value->source_endpoint_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->source_endpoint_id).data,
+            (value->source_endpoint_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_TransferCompression_size(&(value->compression), minor);
         result = rex_wire_field_header(out, 8U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferCompression_write(out, &(value->compression), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (minor >= 1U) {
         if (value->has_destination_symlink_mode) {
             {
                 rex_size payload = 0U;
-                payload += rex_wire_TransferDestinationSymlinkMode_size(&(value->destination_symlink_mode), minor);
+                payload += rex_wire_TransferDestinationSymlinkMode_size(
+                    &(value->destination_symlink_mode),
+                    minor
+                );
                 result = rex_wire_field_header(out, 9U, payload, err);
-                if (result != REX_OK) return result;
-                result = rex_wire_TransferDestinationSymlinkMode_write(out, &(value->destination_symlink_mode), minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
+                result = rex_wire_TransferDestinationSymlinkMode_write(
+                    out,
+                    &(value->destination_symlink_mode),
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_InstanceId_decode(rex_view bytes, rex_wire_InstanceId *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_InstanceId_decode(
+    rex_view bytes,
+    rex_wire_InstanceId *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)arena;
     (void)minor;
     result = rex_wire_bytes_decode(bytes, (out->value), 16U, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     return REX_OK;
 }
 
@@ -9135,7 +10722,12 @@ rex_size rex_wire_InstanceId_size(const rex_wire_InstanceId *value, rex_u16 mino
     return 16U;
 }
 
-rex_result rex_wire_InstanceId_write(rex_buf *out, const rex_wire_InstanceId *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_InstanceId_write(
+    rex_buf *out,
+    const rex_wire_InstanceId *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -9143,11 +10735,18 @@ rex_result rex_wire_InstanceId_write(rex_buf *out, const rex_wire_InstanceId *va
     (void)out;
     (void)err;
     result = rex_buf_append(out, (value->value), 16U, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     return REX_OK;
 }
 
-rex_result rex_wire_PatchApplyRequest_decode(rex_view bytes, rex_wire_PatchApplyRequest *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_PatchApplyRequest_decode(
+    rex_view bytes,
+    rex_wire_PatchApplyRequest *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -9177,7 +10776,8 @@ rex_result rex_wire_PatchApplyRequest_decode(rex_view bytes, rex_wire_PatchApply
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->patch), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9193,7 +10793,8 @@ rex_result rex_wire_PatchApplyRequest_decode(rex_view bytes, rex_wire_PatchApply
                 view.len = field.len;
                 out->has_workdir = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->workdir), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9228,7 +10829,12 @@ rex_size rex_wire_PatchApplyRequest_size(const rex_wire_PatchApplyRequest *value
     return total;
 }
 
-rex_result rex_wire_PatchApplyRequest_write(rex_buf *out, const rex_wire_PatchApplyRequest *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_PatchApplyRequest_write(
+    rex_buf *out,
+    const rex_wire_PatchApplyRequest *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -9239,24 +10845,34 @@ rex_result rex_wire_PatchApplyRequest_write(rex_buf *out, const rex_wire_PatchAp
         rex_size payload = 0U;
         payload += (value->patch).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->patch).data, (value->patch).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_workdir) {
         {
             rex_size payload = 0U;
             payload += (value->workdir).len;
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->workdir).data, (value->workdir).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_PatchApplyResponse_decode(rex_view bytes, rex_wire_PatchApplyResponse *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_PatchApplyResponse_decode(
+    rex_view bytes,
+    rex_wire_PatchApplyResponse *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -9286,7 +10902,8 @@ rex_result rex_wire_PatchApplyResponse_decode(rex_view bytes, rex_wire_PatchAppl
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->output), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9302,7 +10919,8 @@ rex_result rex_wire_PatchApplyResponse_decode(rex_view bytes, rex_wire_PatchAppl
                 view.len = field.len;
                 out->has_daemon_instance_id = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->daemon_instance_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9323,21 +10941,31 @@ rex_result rex_wire_PatchApplyResponse_decode(rex_view bytes, rex_wire_PatchAppl
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_str)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->updated_paths).items = rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
-                        if ((out->updated_paths).items == NULL) return REX_ERR_NOMEM;
+                        (out->updated_paths).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
+                        if ((out->updated_paths).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->updated_paths).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_string_decode(elem, &(((rex_str *)(out->updated_paths).items)[i]), arena, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_string_decode(
+                            elem,
+                            &(((rex_str *)(out->updated_paths).items)[i]),
+                            arena,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -9359,7 +10987,8 @@ rex_result rex_wire_PatchApplyResponse_decode(rex_view bytes, rex_wire_PatchAppl
                 view.len = field.len;
                 out->has_environment_id = REX_TRUE;
                 result = rex_wire_string_decode(view, &(out->environment_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9418,7 +11047,12 @@ rex_size rex_wire_PatchApplyResponse_size(const rex_wire_PatchApplyResponse *val
     return total;
 }
 
-rex_result rex_wire_PatchApplyResponse_write(rex_buf *out, const rex_wire_PatchApplyResponse *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_PatchApplyResponse_write(
+    rex_buf *out,
+    const rex_wire_PatchApplyResponse *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -9429,18 +11063,27 @@ rex_result rex_wire_PatchApplyResponse_write(rex_buf *out, const rex_wire_PatchA
         rex_size payload = 0U;
         payload += (value->output).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->output).data, (value->output).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_daemon_instance_id) {
         {
             rex_size payload = 0U;
             payload += (value->daemon_instance_id).len;
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
-            result = rex_buf_append(out, (value->daemon_instance_id).data, (value->daemon_instance_id).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
+            result = rex_buf_append(
+                out,
+                (value->daemon_instance_id).data,
+                (value->daemon_instance_id).len,
+                err
+            );
+            if (result != REX_OK)
+                return result;
         }
     }
     if ((value->updated_paths).count != 0U) {
@@ -9458,9 +11101,11 @@ rex_result rex_wire_PatchApplyResponse_write(rex_buf *out, const rex_wire_PatchA
                 }
             }
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->updated_paths).count, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             {
                 rex_size i;
                 rex_size n;
@@ -9469,9 +11114,11 @@ rex_result rex_wire_PatchApplyResponse_write(rex_buf *out, const rex_wire_PatchA
                     n = 0U;
                     n += ((*e)).len;
                     result = rex_uvarint_write(out, (rex_u64)n, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     result = rex_buf_append(out, ((*e)).data, ((*e)).len, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                 }
             }
         }
@@ -9481,15 +11128,24 @@ rex_result rex_wire_PatchApplyResponse_write(rex_buf *out, const rex_wire_PatchA
             rex_size payload = 0U;
             payload += (value->environment_id).len;
             result = rex_wire_field_header(out, 4U, payload, err);
-            if (result != REX_OK) return result;
-            result = rex_buf_append(out, (value->environment_id).data, (value->environment_id).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
+            result =
+                rex_buf_append(out, (value->environment_id).data, (value->environment_id).len, err);
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ReplayInfo_decode(rex_view bytes, rex_wire_ReplayInfo *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ReplayInfo_decode(
+    rex_view bytes,
+    rex_wire_ReplayInfo *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -9519,7 +11175,8 @@ rex_result rex_wire_ReplayInfo_decode(rex_view bytes, rex_wire_ReplayInfo *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->earliest_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9534,7 +11191,8 @@ rex_result rex_wire_ReplayInfo_decode(rex_view bytes, rex_wire_ReplayInfo *out, 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->total_bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9571,7 +11229,12 @@ rex_size rex_wire_ReplayInfo_size(const rex_wire_ReplayInfo *value, rex_u16 mino
     return total;
 }
 
-rex_result rex_wire_ReplayInfo_write(rex_buf *out, const rex_wire_ReplayInfo *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ReplayInfo_write(
+    rex_buf *out,
+    const rex_wire_ReplayInfo *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -9582,22 +11245,32 @@ rex_result rex_wire_ReplayInfo_write(rex_buf *out, const rex_wire_ReplayInfo *va
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->earliest_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->earliest_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->total_bytes));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->total_bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ReverseRegistration_decode(rex_view bytes, rex_wire_ReverseRegistration *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ReverseRegistration_decode(
+    rex_view bytes,
+    rex_wire_ReverseRegistration *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -9627,7 +11300,8 @@ rex_result rex_wire_ReverseRegistration_decode(rex_view bytes, rex_wire_ReverseR
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->target), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9642,7 +11316,8 @@ rex_result rex_wire_ReverseRegistration_decode(rex_view bytes, rex_wire_ReverseR
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_instance_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9679,7 +11354,12 @@ rex_size rex_wire_ReverseRegistration_size(const rex_wire_ReverseRegistration *v
     return total;
 }
 
-rex_result rex_wire_ReverseRegistration_write(rex_buf *out, const rex_wire_ReverseRegistration *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ReverseRegistration_write(
+    rex_buf *out,
+    const rex_wire_ReverseRegistration *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -9690,22 +11370,37 @@ rex_result rex_wire_ReverseRegistration_write(rex_buf *out, const rex_wire_Rever
         rex_size payload = 0U;
         payload += (value->target).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->target).data, (value->target).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->daemon_instance_id).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->daemon_instance_id).data, (value->daemon_instance_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->daemon_instance_id).data,
+            (value->daemon_instance_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_ReverseRegistrationAck_decode(rex_view bytes, rex_wire_ReverseRegistrationAck *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ReverseRegistrationAck_decode(
+    rex_view bytes,
+    rex_wire_ReverseRegistrationAck *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -9735,7 +11430,8 @@ rex_result rex_wire_ReverseRegistrationAck_decode(rex_view bytes, rex_wire_Rever
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->accepted), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9750,7 +11446,8 @@ rex_result rex_wire_ReverseRegistrationAck_decode(rex_view bytes, rex_wire_Rever
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->message), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9769,7 +11466,8 @@ rex_result rex_wire_ReverseRegistrationAck_decode(rex_view bytes, rex_wire_Rever
     return REX_OK;
 }
 
-rex_size rex_wire_ReverseRegistrationAck_size(const rex_wire_ReverseRegistrationAck *value, rex_u16 minor)
+rex_size
+rex_wire_ReverseRegistrationAck_size(const rex_wire_ReverseRegistrationAck *value, rex_u16 minor)
 {
     rex_size total = 0U;
     (void)value;
@@ -9787,7 +11485,12 @@ rex_size rex_wire_ReverseRegistrationAck_size(const rex_wire_ReverseRegistration
     return total;
 }
 
-rex_result rex_wire_ReverseRegistrationAck_write(rex_buf *out, const rex_wire_ReverseRegistrationAck *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ReverseRegistrationAck_write(
+    rex_buf *out,
+    const rex_wire_ReverseRegistrationAck *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -9798,22 +11501,32 @@ rex_result rex_wire_ReverseRegistrationAck_write(rex_buf *out, const rex_wire_Re
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->accepted) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->message).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->message).data, (value->message).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_RootStart_decode(rex_view bytes, rex_wire_RootStart *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_RootStart_decode(
+    rex_view bytes,
+    rex_wire_RootStart *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -9843,7 +11556,8 @@ rex_result rex_wire_RootStart_decode(rex_view bytes, rex_wire_RootStart *out, re
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u32_decode(view, &(out->root_index), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9858,7 +11572,8 @@ rex_result rex_wire_RootStart_decode(rex_view bytes, rex_wire_RootStart *out, re
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->name), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9895,7 +11610,12 @@ rex_size rex_wire_RootStart_size(const rex_wire_RootStart *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_RootStart_write(rex_buf *out, const rex_wire_RootStart *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_RootStart_write(
+    rex_buf *out,
+    const rex_wire_RootStart *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -9906,22 +11626,32 @@ rex_result rex_wire_RootStart_write(rex_buf *out, const rex_wire_RootStart *valu
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->root_index));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->root_index), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->name).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->name).data, (value->name).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_Roots_decode(rex_view bytes, rex_wire_Roots *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_Roots_decode(
+    rex_view bytes,
+    rex_wire_Roots *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -9951,7 +11681,8 @@ rex_result rex_wire_Roots_decode(rex_view bytes, rex_wire_Roots *out, rex_arena 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->source_endpoint_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -9972,21 +11703,32 @@ rex_result rex_wire_Roots_decode(rex_view bytes, rex_wire_Roots *out, rex_arena 
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_wire_Root)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->roots).items = rex_arena_alloc(arena, count * sizeof(rex_wire_Root), 8U, err);
-                        if ((out->roots).items == NULL) return REX_ERR_NOMEM;
+                        (out->roots).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_wire_Root), 8U, err);
+                        if ((out->roots).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->roots).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_Root_decode(elem, &(((rex_wire_Root *)(out->roots).items)[i]), arena, minor, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_Root_decode(
+                            elem,
+                            &(((rex_wire_Root *)(out->roots).items)[i]),
+                            arena,
+                            minor,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -10006,8 +11748,15 @@ rex_result rex_wire_Roots_decode(rex_view bytes, rex_wire_Roots *out, rex_arena 
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_TransferCompression_decode(view, &(out->compression), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_TransferCompression_decode(
+                    view,
+                    &(out->compression),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10063,7 +11812,8 @@ rex_size rex_wire_Roots_size(const rex_wire_Roots *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_Roots_write(rex_buf *out, const rex_wire_Roots *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_Roots_write(rex_buf *out, const rex_wire_Roots *value, rex_u16 minor, rex_error *err)
 {
     rex_result result;
     (void)value;
@@ -10074,9 +11824,16 @@ rex_result rex_wire_Roots_write(rex_buf *out, const rex_wire_Roots *value, rex_u
         rex_size payload = 0U;
         payload += (value->source_endpoint_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->source_endpoint_id).data, (value->source_endpoint_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->source_endpoint_id).data,
+            (value->source_endpoint_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
@@ -10092,9 +11849,11 @@ rex_result rex_wire_Roots_write(rex_buf *out, const rex_wire_Roots *value, rex_u
             }
         }
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->roots).count, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         {
             rex_size i;
             rex_size n;
@@ -10103,9 +11862,11 @@ rex_result rex_wire_Roots_write(rex_buf *out, const rex_wire_Roots *value, rex_u
                 n = 0U;
                 n += rex_wire_Root_size(&((*e)), minor);
                 result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_wire_Root_write(out, &((*e)), minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
@@ -10113,14 +11874,22 @@ rex_result rex_wire_Roots_write(rex_buf *out, const rex_wire_Roots *value, rex_u
         rex_size payload = 0U;
         payload += rex_wire_TransferCompression_size(&(value->compression), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferCompression_write(out, &(value->compression), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCapabilities *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TargetCapabilities_decode(
+    rex_view bytes,
+    rex_wire_TargetCapabilities *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -10150,7 +11919,8 @@ rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCap
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->supports_exec), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10165,7 +11935,8 @@ rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCap
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->supports_apply_patch), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10180,7 +11951,8 @@ rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCap
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->supports_pty), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10195,7 +11967,8 @@ rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCap
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->supports_port_forward), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10210,7 +11983,8 @@ rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCap
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->supports_file_tools), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10226,7 +12000,8 @@ rex_result rex_wire_TargetCapabilities_decode(rex_view bytes, rex_wire_TargetCap
                 view.len = field.len;
                 out->has_supports_transfer = REX_TRUE;
                 result = rex_wire_bool_decode(view, &(out->supports_transfer), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10295,7 +12070,12 @@ rex_size rex_wire_TargetCapabilities_size(const rex_wire_TargetCapabilities *val
     return total;
 }
 
-rex_result rex_wire_TargetCapabilities_write(rex_buf *out, const rex_wire_TargetCapabilities *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TargetCapabilities_write(
+    rex_buf *out,
+    const rex_wire_TargetCapabilities *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -10306,42 +12086,52 @@ rex_result rex_wire_TargetCapabilities_write(rex_buf *out, const rex_wire_Target
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->supports_exec) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->supports_apply_patch) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->supports_pty) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->supports_port_forward) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if ((value->supports_file_tools) != 0) {
         {
             rex_size payload = 0U;
             payload += 1U;
             result = rex_wire_field_header(out, 5U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append_u8(out, (value->supports_file_tools) ? 1U : 0U, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (value->has_supports_transfer) {
@@ -10349,15 +12139,23 @@ rex_result rex_wire_TargetCapabilities_write(rex_buf *out, const rex_wire_Target
             rex_size payload = 0U;
             payload += 1U;
             result = rex_wire_field_header(out, 6U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append_u8(out, (value->supports_transfer) ? 1U : 0U, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInfoResponse *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TargetInfoResponse_decode(
+    rex_view bytes,
+    rex_wire_TargetInfoResponse *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -10386,8 +12184,15 @@ rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInf
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_ExecYieldPolicy_decode(view, &(out->exec_yield_policy), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_ExecYieldPolicy_decode(
+                    view,
+                    &(out->exec_yield_policy),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10402,7 +12207,8 @@ rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInf
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->target), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10417,7 +12223,8 @@ rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInf
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10432,7 +12239,8 @@ rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInf
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_instance_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10447,7 +12255,8 @@ rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInf
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_DaemonIdentity_decode(view, &(out->identity), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10461,8 +12270,15 @@ rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInf
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_TargetCapabilities_decode(view, &(out->capabilities), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_TargetCapabilities_decode(
+                    view,
+                    &(out->capabilities),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10477,7 +12293,8 @@ rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInf
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->supports_image_read), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10492,7 +12309,8 @@ rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInf
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->supports_transcript_sink), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10507,7 +12325,8 @@ rex_result rex_wire_TargetInfoResponse_decode(rex_view bytes, rex_wire_TargetInf
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_bool_decode(view, &(out->supports_transfer_compression), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10603,7 +12422,12 @@ rex_size rex_wire_TargetInfoResponse_size(const rex_wire_TargetInfoResponse *val
     return total;
 }
 
-rex_result rex_wire_TargetInfoResponse_write(rex_buf *out, const rex_wire_TargetInfoResponse *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TargetInfoResponse_write(
+    rex_buf *out,
+    const rex_wire_TargetInfoResponse *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -10614,82 +12438,111 @@ rex_result rex_wire_TargetInfoResponse_write(rex_buf *out, const rex_wire_Target
         rex_size payload = 0U;
         payload += rex_wire_ExecYieldPolicy_size(&(value->exec_yield_policy), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_ExecYieldPolicy_write(out, &(value->exec_yield_policy), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->target).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->target).data, (value->target).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if ((value->daemon_id).len != 0U) {
         {
             rex_size payload = 0U;
             payload += (value->daemon_id).len;
             result = rex_wire_field_header(out, 3U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append(out, (value->daemon_id).data, (value->daemon_id).len, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     {
         rex_size payload = 0U;
         payload += (value->daemon_instance_id).len;
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->daemon_instance_id).data, (value->daemon_instance_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->daemon_instance_id).data,
+            (value->daemon_instance_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_DaemonIdentity_size(&(value->identity), minor);
         result = rex_wire_field_header(out, 5U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_DaemonIdentity_write(out, &(value->identity), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_TargetCapabilities_size(&(value->capabilities), minor);
         result = rex_wire_field_header(out, 6U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TargetCapabilities_write(out, &(value->capabilities), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 7U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->supports_image_read) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += 1U;
         result = rex_wire_field_header(out, 8U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append_u8(out, (value->supports_transcript_sink) ? 1U : 0U, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if ((value->supports_transfer_compression) != 0) {
         {
             rex_size payload = 0U;
             payload += 1U;
             result = rex_wire_field_header(out, 9U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_buf_append_u8(out, (value->supports_transfer_compression) ? 1U : 0U, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TranscriptAck_decode(rex_view bytes, rex_wire_TranscriptAck *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptAck_decode(
+    rex_view bytes,
+    rex_wire_TranscriptAck *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -10719,7 +12572,8 @@ rex_result rex_wire_TranscriptAck_decode(rex_view bytes, rex_wire_TranscriptAck 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->through_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10734,7 +12588,8 @@ rex_result rex_wire_TranscriptAck_decode(rex_view bytes, rex_wire_TranscriptAck 
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->earliest_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10769,7 +12624,12 @@ rex_size rex_wire_TranscriptAck_size(const rex_wire_TranscriptAck *value, rex_u1
     return total;
 }
 
-rex_result rex_wire_TranscriptAck_write(rex_buf *out, const rex_wire_TranscriptAck *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptAck_write(
+    rex_buf *out,
+    const rex_wire_TranscriptAck *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -10780,24 +12640,34 @@ rex_result rex_wire_TranscriptAck_write(rex_buf *out, const rex_wire_TranscriptA
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->through_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->through_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if ((value->earliest_offset) != 0) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size((rex_u64)(value->earliest_offset));
             result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->earliest_offset), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TranscriptAppendHeader_decode(rex_view bytes, rex_wire_TranscriptAppendHeader *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptAppendHeader_decode(
+    rex_view bytes,
+    rex_wire_TranscriptAppendHeader *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -10827,7 +12697,8 @@ rex_result rex_wire_TranscriptAppendHeader_decode(rex_view bytes, rex_wire_Trans
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->from_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10842,7 +12713,8 @@ rex_result rex_wire_TranscriptAppendHeader_decode(rex_view bytes, rex_wire_Trans
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->length), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10861,7 +12733,8 @@ rex_result rex_wire_TranscriptAppendHeader_decode(rex_view bytes, rex_wire_Trans
     return REX_OK;
 }
 
-rex_size rex_wire_TranscriptAppendHeader_size(const rex_wire_TranscriptAppendHeader *value, rex_u16 minor)
+rex_size
+rex_wire_TranscriptAppendHeader_size(const rex_wire_TranscriptAppendHeader *value, rex_u16 minor)
 {
     rex_size total = 0U;
     (void)value;
@@ -10879,7 +12752,12 @@ rex_size rex_wire_TranscriptAppendHeader_size(const rex_wire_TranscriptAppendHea
     return total;
 }
 
-rex_result rex_wire_TranscriptAppendHeader_write(rex_buf *out, const rex_wire_TranscriptAppendHeader *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptAppendHeader_write(
+    rex_buf *out,
+    const rex_wire_TranscriptAppendHeader *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -10890,29 +12768,40 @@ rex_result rex_wire_TranscriptAppendHeader_write(rex_buf *out, const rex_wire_Tr
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->from_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->from_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->length));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->length), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TranscriptOpenMode_decode(rex_view bytes, rex_wire_TranscriptOpenMode *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptOpenMode_decode(
+    rex_view bytes,
+    rex_wire_TranscriptOpenMode *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_u64 raw;
     (void)arena;
     (void)minor;
     result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK) return result;
+    if (result != REX_OK)
+        return result;
     switch (raw) {
     case 1U:
         *out = 1U;
@@ -10936,13 +12825,24 @@ rex_size rex_wire_TranscriptOpenMode_size(const rex_wire_TranscriptOpenMode *val
     return rex_uvarint_size((rex_u64)(*value));
 }
 
-rex_result rex_wire_TranscriptOpenMode_write(rex_buf *out, const rex_wire_TranscriptOpenMode *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptOpenMode_write(
+    rex_buf *out,
+    const rex_wire_TranscriptOpenMode *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     (void)minor;
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
-rex_result rex_wire_TranscriptOpen_decode(rex_view bytes, rex_wire_TranscriptOpen *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptOpen_decode(
+    rex_view bytes,
+    rex_wire_TranscriptOpen *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -10972,7 +12872,8 @@ rex_result rex_wire_TranscriptOpen_decode(rex_view bytes, rex_wire_TranscriptOpe
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->public_session_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -10987,7 +12888,8 @@ rex_result rex_wire_TranscriptOpen_decode(rex_view bytes, rex_wire_TranscriptOpe
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_TranscriptOpenMode_decode(view, &(out->mode), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11002,12 +12904,14 @@ rex_result rex_wire_TranscriptOpen_decode(rex_view bytes, rex_wire_TranscriptOpe
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->from_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
         case 5U: {
-            if (minor < 2U) break;
+            if (minor < 2U)
+                break;
             if (seen[3]) {
                 rex_error_set(err, REX_ERR_INVALID, "duplicate field");
                 return REX_ERR_INVALID;
@@ -11018,7 +12922,8 @@ rex_result rex_wire_TranscriptOpen_decode(rex_view bytes, rex_wire_TranscriptOpe
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->gaps_from_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11071,7 +12976,12 @@ rex_size rex_wire_TranscriptOpen_size(const rex_wire_TranscriptOpen *value, rex_
     return total;
 }
 
-rex_result rex_wire_TranscriptOpen_write(rex_buf *out, const rex_wire_TranscriptOpen *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptOpen_write(
+    rex_buf *out,
+    const rex_wire_TranscriptOpen *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -11082,26 +12992,37 @@ rex_result rex_wire_TranscriptOpen_write(rex_buf *out, const rex_wire_Transcript
         rex_size payload = 0U;
         payload += (value->public_session_id).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->public_session_id).data, (value->public_session_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->public_session_id).data,
+            (value->public_session_id).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_TranscriptOpenMode_size(&(value->mode), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TranscriptOpenMode_write(out, &(value->mode), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if ((value->from_offset) != 0) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size((rex_u64)(value->from_offset));
             result = rex_wire_field_header(out, 4U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->from_offset), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (minor >= 2U) {
@@ -11110,16 +13031,24 @@ rex_result rex_wire_TranscriptOpen_write(rex_buf *out, const rex_wire_Transcript
                 rex_size payload = 0U;
                 payload += rex_uvarint_size((rex_u64)(value->gaps_from_offset));
                 result = rex_wire_field_header(out, 5U, payload, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_uvarint_write(out, (rex_u64)(value->gaps_from_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TranscriptSeal_decode(rex_view bytes, rex_wire_TranscriptSeal *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptSeal_decode(
+    rex_view bytes,
+    rex_wire_TranscriptSeal *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -11148,8 +13077,10 @@ rex_result rex_wire_TranscriptSeal_decode(rex_view bytes, rex_wire_TranscriptSea
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_BrokerCompletion_decode(view, &(out->completion), arena, minor, err);
-                if (result != REX_OK) return result;
+                result =
+                    rex_wire_BrokerCompletion_decode(view, &(out->completion), arena, minor, err);
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11164,7 +13095,8 @@ rex_result rex_wire_TranscriptSeal_decode(rex_view bytes, rex_wire_TranscriptSea
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->captured_through), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11201,7 +13133,12 @@ rex_size rex_wire_TranscriptSeal_size(const rex_wire_TranscriptSeal *value, rex_
     return total;
 }
 
-rex_result rex_wire_TranscriptSeal_write(rex_buf *out, const rex_wire_TranscriptSeal *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptSeal_write(
+    rex_buf *out,
+    const rex_wire_TranscriptSeal *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -11212,22 +13149,32 @@ rex_result rex_wire_TranscriptSeal_write(rex_buf *out, const rex_wire_Transcript
         rex_size payload = 0U;
         payload += rex_wire_BrokerCompletion_size(&(value->completion), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_BrokerCompletion_write(out, &(value->completion), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->captured_through));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->captured_through), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_TranscriptOpenResult *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptOpenResult_decode(
+    rex_view bytes,
+    rex_wire_TranscriptOpenResult *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -11257,7 +13204,8 @@ rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_Transcr
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->path), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11272,7 +13220,8 @@ rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_Transcr
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->received_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11287,7 +13236,8 @@ rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_Transcr
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->total_bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11302,7 +13252,8 @@ rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_Transcr
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->earliest_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11318,12 +13269,14 @@ rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_Transcr
                 view.len = field.len;
                 out->has_seal = REX_TRUE;
                 result = rex_wire_TranscriptSeal_decode(view, &(out->seal), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
         case 6U: {
-            if (minor < 2U) break;
+            if (minor < 2U)
+                break;
             if (seen[5]) {
                 rex_error_set(err, REX_ERR_INVALID, "duplicate field");
                 return REX_ERR_INVALID;
@@ -11341,21 +13294,32 @@ rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_Transcr
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_wire_GapInfo)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->gaps).items = rex_arena_alloc(arena, count * sizeof(rex_wire_GapInfo), 8U, err);
-                        if ((out->gaps).items == NULL) return REX_ERR_NOMEM;
+                        (out->gaps).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_wire_GapInfo), 8U, err);
+                        if ((out->gaps).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->gaps).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_GapInfo_decode(elem, &(((rex_wire_GapInfo *)(out->gaps).items)[i]), arena, minor, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_GapInfo_decode(
+                            elem,
+                            &(((rex_wire_GapInfo *)(out->gaps).items)[i]),
+                            arena,
+                            minor,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -11388,7 +13352,8 @@ rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_Transcr
     return REX_OK;
 }
 
-rex_size rex_wire_TranscriptOpenResult_size(const rex_wire_TranscriptOpenResult *value, rex_u16 minor)
+rex_size
+rex_wire_TranscriptOpenResult_size(const rex_wire_TranscriptOpenResult *value, rex_u16 minor)
 {
     rex_size total = 0U;
     (void)value;
@@ -11442,7 +13407,12 @@ rex_size rex_wire_TranscriptOpenResult_size(const rex_wire_TranscriptOpenResult 
     return total;
 }
 
-rex_result rex_wire_TranscriptOpenResult_write(rex_buf *out, const rex_wire_TranscriptOpenResult *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptOpenResult_write(
+    rex_buf *out,
+    const rex_wire_TranscriptOpenResult *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -11453,42 +13423,52 @@ rex_result rex_wire_TranscriptOpenResult_write(rex_buf *out, const rex_wire_Tran
         rex_size payload = 0U;
         payload += (value->path).len;
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->path).data, (value->path).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->received_offset));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->received_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->total_bytes));
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->total_bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->earliest_offset));
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->earliest_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if (value->has_seal) {
         {
             rex_size payload = 0U;
             payload += rex_wire_TranscriptSeal_size(&(value->seal), minor);
             result = rex_wire_field_header(out, 5U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_wire_TranscriptSeal_write(out, &(value->seal), minor, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     if (minor >= 2U) {
@@ -11507,9 +13487,11 @@ rex_result rex_wire_TranscriptOpenResult_write(rex_buf *out, const rex_wire_Tran
                     }
                 }
                 result = rex_wire_field_header(out, 6U, payload, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_uvarint_write(out, (rex_u64)(value->gaps).count, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 {
                     rex_size i;
                     rex_size n;
@@ -11518,9 +13500,11 @@ rex_result rex_wire_TranscriptOpenResult_write(rex_buf *out, const rex_wire_Tran
                         n = 0U;
                         n += rex_wire_GapInfo_size(&((*e)), minor);
                         result = rex_uvarint_write(out, (rex_u64)n, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
                         result = rex_wire_GapInfo_write(out, &((*e)), minor, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
                     }
                 }
             }
@@ -11529,7 +13513,13 @@ rex_result rex_wire_TranscriptOpenResult_write(rex_buf *out, const rex_wire_Tran
     return REX_OK;
 }
 
-rex_result rex_wire_TranscriptRead_decode(rex_view bytes, rex_wire_TranscriptRead *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptRead_decode(
+    rex_view bytes,
+    rex_wire_TranscriptRead *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -11559,7 +13549,8 @@ rex_result rex_wire_TranscriptRead_decode(rex_view bytes, rex_wire_TranscriptRea
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->from_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11574,7 +13565,8 @@ rex_result rex_wire_TranscriptRead_decode(rex_view bytes, rex_wire_TranscriptRea
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->max_bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11611,7 +13603,12 @@ rex_size rex_wire_TranscriptRead_size(const rex_wire_TranscriptRead *value, rex_
     return total;
 }
 
-rex_result rex_wire_TranscriptRead_write(rex_buf *out, const rex_wire_TranscriptRead *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptRead_write(
+    rex_buf *out,
+    const rex_wire_TranscriptRead *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -11622,22 +13619,32 @@ rex_result rex_wire_TranscriptRead_write(rex_buf *out, const rex_wire_Transcript
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->from_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->from_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->max_bytes));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->max_bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TranscriptReadResult_decode(rex_view bytes, rex_wire_TranscriptReadResult *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptReadResult_decode(
+    rex_view bytes,
+    rex_wire_TranscriptReadResult *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -11667,7 +13674,8 @@ rex_result rex_wire_TranscriptReadResult_decode(rex_view bytes, rex_wire_Transcr
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->from_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11682,7 +13690,8 @@ rex_result rex_wire_TranscriptReadResult_decode(rex_view bytes, rex_wire_Transcr
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->file_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11697,7 +13706,8 @@ rex_result rex_wire_TranscriptReadResult_decode(rex_view bytes, rex_wire_Transcr
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->length), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11712,7 +13722,8 @@ rex_result rex_wire_TranscriptReadResult_decode(rex_view bytes, rex_wire_Transcr
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->total_bytes), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11727,7 +13738,8 @@ rex_result rex_wire_TranscriptReadResult_decode(rex_view bytes, rex_wire_Transcr
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->earliest_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11754,7 +13766,8 @@ rex_result rex_wire_TranscriptReadResult_decode(rex_view bytes, rex_wire_Transcr
     return REX_OK;
 }
 
-rex_size rex_wire_TranscriptReadResult_size(const rex_wire_TranscriptReadResult *value, rex_u16 minor)
+rex_size
+rex_wire_TranscriptReadResult_size(const rex_wire_TranscriptReadResult *value, rex_u16 minor)
 {
     rex_size total = 0U;
     (void)value;
@@ -11789,7 +13802,12 @@ rex_size rex_wire_TranscriptReadResult_size(const rex_wire_TranscriptReadResult 
     return total;
 }
 
-rex_result rex_wire_TranscriptReadResult_write(rex_buf *out, const rex_wire_TranscriptReadResult *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptReadResult_write(
+    rex_buf *out,
+    const rex_wire_TranscriptReadResult *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -11800,48 +13818,64 @@ rex_result rex_wire_TranscriptReadResult_write(rex_buf *out, const rex_wire_Tran
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->from_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->from_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->file_offset));
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->file_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->length));
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->length), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->total_bytes));
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->total_bytes), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     if ((value->earliest_offset) != 0) {
         {
             rex_size payload = 0U;
             payload += rex_uvarint_size((rex_u64)(value->earliest_offset));
             result = rex_wire_field_header(out, 5U, payload, err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
             result = rex_uvarint_write(out, (rex_u64)(value->earliest_offset), err);
-            if (result != REX_OK) return result;
+            if (result != REX_OK)
+                return result;
         }
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TranscriptSealed_decode(rex_view bytes, rex_wire_TranscriptSealed *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptSealed_decode(
+    rex_view bytes,
+    rex_wire_TranscriptSealed *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -11871,7 +13905,8 @@ rex_result rex_wire_TranscriptSealed_decode(rex_view bytes, rex_wire_TranscriptS
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u64_decode(view, &(out->earliest_offset), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11899,7 +13934,12 @@ rex_size rex_wire_TranscriptSealed_size(const rex_wire_TranscriptSealed *value, 
     return total;
 }
 
-rex_result rex_wire_TranscriptSealed_write(rex_buf *out, const rex_wire_TranscriptSealed *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TranscriptSealed_write(
+    rex_buf *out,
+    const rex_wire_TranscriptSealed *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -11910,14 +13950,22 @@ rex_result rex_wire_TranscriptSealed_write(rex_buf *out, const rex_wire_Transcri
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->earliest_offset));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->earliest_offset), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_TransferAccept_decode(rex_view bytes, rex_wire_TransferAccept *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferAccept_decode(
+    rex_view bytes,
+    rex_wire_TransferAccept *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -11946,8 +13994,10 @@ rex_result rex_wire_TransferAccept_decode(rex_view bytes, rex_wire_TransferAccep
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_TransferMode_decode(view, &(out->destination_mode), arena, minor, err);
-                if (result != REX_OK) return result;
+                result =
+                    rex_wire_TransferMode_decode(view, &(out->destination_mode), arena, minor, err);
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11962,7 +14012,8 @@ rex_result rex_wire_TransferAccept_decode(rex_view bytes, rex_wire_TransferAccep
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->resolved_destination), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -11983,21 +14034,31 @@ rex_result rex_wire_TransferAccept_decode(rex_view bytes, rex_wire_TransferAccep
                     rex_view elem;
                     rex_size i;
                     result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK) return result;
+                    if (result != REX_OK)
+                        return result;
                     if (count != 0U) {
                         if (count > REX_SIZE_MAX / sizeof(rex_str)) {
                             rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
                             return REX_ERR_NOMEM;
                         }
-                        (out->root_plan).items = rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
-                        if ((out->root_plan).items == NULL) return REX_ERR_NOMEM;
+                        (out->root_plan).items =
+                            rex_arena_alloc(arena, count * sizeof(rex_str), 8U, err);
+                        if ((out->root_plan).items == NULL)
+                            return REX_ERR_NOMEM;
                     }
                     (out->root_plan).count = count;
                     for (i = 0U; i < count; ++i) {
                         result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK) return result;
-                        result = rex_wire_string_decode(elem, &(((rex_str *)(out->root_plan).items)[i]), arena, err);
-                        if (result != REX_OK) return result;
+                        if (result != REX_OK)
+                            return result;
+                        result = rex_wire_string_decode(
+                            elem,
+                            &(((rex_str *)(out->root_plan).items)[i]),
+                            arena,
+                            err
+                        );
+                        if (result != REX_OK)
+                            return result;
                     }
                     if (offset != view.len) {
                         rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
@@ -12017,8 +14078,15 @@ rex_result rex_wire_TransferAccept_decode(rex_view bytes, rex_wire_TransferAccep
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_TransferCompression_decode(view, &(out->compression), arena, minor, err);
-                if (result != REX_OK) return result;
+                result = rex_wire_TransferCompression_decode(
+                    view,
+                    &(out->compression),
+                    arena,
+                    minor,
+                    err
+                );
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -12083,7 +14151,12 @@ rex_size rex_wire_TransferAccept_size(const rex_wire_TransferAccept *value, rex_
     return total;
 }
 
-rex_result rex_wire_TransferAccept_write(rex_buf *out, const rex_wire_TransferAccept *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_TransferAccept_write(
+    rex_buf *out,
+    const rex_wire_TransferAccept *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -12094,17 +14167,26 @@ rex_result rex_wire_TransferAccept_write(rex_buf *out, const rex_wire_TransferAc
         rex_size payload = 0U;
         payload += rex_wire_TransferMode_size(&(value->destination_mode), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferMode_write(out, &(value->destination_mode), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->resolved_destination).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
-        result = rex_buf_append(out, (value->resolved_destination).data, (value->resolved_destination).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
+        result = rex_buf_append(
+            out,
+            (value->resolved_destination).data,
+            (value->resolved_destination).len,
+            err
+        );
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
@@ -12120,9 +14202,11 @@ rex_result rex_wire_TransferAccept_write(rex_buf *out, const rex_wire_TransferAc
             }
         }
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->root_plan).count, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         {
             rex_size i;
             rex_size n;
@@ -12131,9 +14215,11 @@ rex_result rex_wire_TransferAccept_write(rex_buf *out, const rex_wire_TransferAc
                 n = 0U;
                 n += ((*e)).len;
                 result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
                 result = rex_buf_append(out, ((*e)).data, ((*e)).len, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
         }
     }
@@ -12141,14 +14227,22 @@ rex_result rex_wire_TransferAccept_write(rex_buf *out, const rex_wire_TransferAc
         rex_size payload = 0U;
         payload += rex_wire_TransferCompression_size(&(value->compression), minor);
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TransferCompression_write(out, &(value->compression), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
 
-rex_result rex_wire_Welcome_decode(rex_view bytes, rex_wire_Welcome *out, rex_arena *arena, rex_u16 minor, rex_error *err)
+rex_result rex_wire_Welcome_decode(
+    rex_view bytes,
+    rex_wire_Welcome *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     rex_tlv_reader reader;
@@ -12178,7 +14272,8 @@ rex_result rex_wire_Welcome_decode(rex_view bytes, rex_wire_Welcome *out, rex_ar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_u16_decode(view, &(out->protocol_minor), err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -12193,7 +14288,8 @@ rex_result rex_wire_Welcome_decode(rex_view bytes, rex_wire_Welcome *out, rex_ar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->daemon_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -12208,7 +14304,8 @@ rex_result rex_wire_Welcome_decode(rex_view bytes, rex_wire_Welcome *out, rex_ar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_InstanceId_decode(view, &(out->instance_id), arena, minor, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -12223,7 +14320,8 @@ rex_result rex_wire_Welcome_decode(rex_view bytes, rex_wire_Welcome *out, rex_ar
                 view.data = field.payload;
                 view.len = field.len;
                 result = rex_wire_string_decode(view, &(out->connection_id), arena, err);
-                if (result != REX_OK) return result;
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -12237,8 +14335,10 @@ rex_result rex_wire_Welcome_decode(rex_view bytes, rex_wire_Welcome *out, rex_ar
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_TargetInfoResponse_decode(view, &(out->metadata), arena, minor, err);
-                if (result != REX_OK) return result;
+                result =
+                    rex_wire_TargetInfoResponse_decode(view, &(out->metadata), arena, minor, err);
+                if (result != REX_OK)
+                    return result;
             }
             break;
         }
@@ -12302,7 +14402,8 @@ rex_size rex_wire_Welcome_size(const rex_wire_Welcome *value, rex_u16 minor)
     return total;
 }
 
-rex_result rex_wire_Welcome_write(rex_buf *out, const rex_wire_Welcome *value, rex_u16 minor, rex_error *err)
+rex_result
+rex_wire_Welcome_write(rex_buf *out, const rex_wire_Welcome *value, rex_u16 minor, rex_error *err)
 {
     rex_result result;
     (void)value;
@@ -12313,42 +14414,51 @@ rex_result rex_wire_Welcome_write(rex_buf *out, const rex_wire_Welcome *value, r
         rex_size payload = 0U;
         payload += rex_uvarint_size((rex_u64)(value->protocol_minor));
         result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_uvarint_write(out, (rex_u64)(value->protocol_minor), err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->daemon_id).len;
         result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->daemon_id).data, (value->daemon_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_InstanceId_size(&(value->instance_id), minor);
         result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_InstanceId_write(out, &(value->instance_id), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += (value->connection_id).len;
         result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_buf_append(out, (value->connection_id).data, (value->connection_id).len, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     {
         rex_size payload = 0U;
         payload += rex_wire_TargetInfoResponse_size(&(value->metadata), minor);
         result = rex_wire_field_header(out, 5U, payload, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
         result = rex_wire_TargetInfoResponse_write(out, &(value->metadata), minor, err);
-        if (result != REX_OK) return result;
+        if (result != REX_OK)
+            return result;
     }
     return REX_OK;
 }
-

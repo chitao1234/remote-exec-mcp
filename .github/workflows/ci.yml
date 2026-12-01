@@ -58,6 +58,24 @@ jobs:
       - name: Check formatting
         run: crates/remote-exec-daemon-cpp/scripts/clang_format.sh check
 
+  c89-fmt:
+    name: C89 fmt
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install and cache clang-format
+        uses: awalsh128/cache-apt-pkgs-action@v1.6.3
+        with:
+          packages: clang-format
+          version: clang-format-v1
+
+      - name: Check formatting
+        run: crates/remote-exec-daemon-c89/scripts/clang_format.sh check
+
   contract:
     name: Contract generation
     runs-on: ubuntu-latest

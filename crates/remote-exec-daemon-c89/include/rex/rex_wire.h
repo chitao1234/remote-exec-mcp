@@ -79,13 +79,8 @@ rex_uvarint_status rex_uvarint_read_incremental(
     rex_u64 *out,
     rex_error *err
 );
-rex_result rex_uvarint_read(
-    const rex_u8 *data,
-    rex_size len,
-    rex_size *offset,
-    rex_u64 *out,
-    rex_error *err
-);
+rex_result
+rex_uvarint_read(const rex_u8 *data, rex_size len, rex_size *offset, rex_u64 *out, rex_error *err);
 rex_result rex_uvarint_decode(rex_view bytes, rex_u64 *out, rex_error *err);
 rex_u64 rex_zigzag_encode(rex_i64 value);
 rex_i64 rex_zigzag_decode(rex_u64 value);
@@ -103,30 +98,16 @@ rex_result rex_wire_f64_write(rex_buf *out, double value, rex_error *err);
 rex_result rex_wire_string_decode(rex_view bytes, rex_str *out, rex_arena *arena, rex_error *err);
 rex_result rex_wire_blob_decode(rex_view bytes, rex_blob *out, rex_arena *arena, rex_error *err);
 rex_result rex_wire_bytes_decode(rex_view bytes, rex_u8 *out, rex_size size, rex_error *err);
-rex_result rex_wire_extensions_decode(
-    rex_view bytes,
-    rex_extensions *out,
-    rex_arena *arena,
-    rex_error *err
-);
+rex_result
+rex_wire_extensions_decode(rex_view bytes, rex_extensions *out, rex_arena *arena, rex_error *err);
 rex_size rex_wire_extensions_size(const rex_extensions *value);
 rex_result rex_wire_extensions_write(rex_buf *out, const rex_extensions *value, rex_error *err);
 
 rex_bool rex_wire_utf8_valid(const rex_u8 *data, rex_size len);
 rex_size rex_wire_field_size(rex_u32 id, rex_size payload);
-rex_result rex_wire_field_header(
-    rex_buf *out,
-    rex_u32 id,
-    rex_size payload_len,
-    rex_error *err
-);
+rex_result rex_wire_field_header(rex_buf *out, rex_u32 id, rex_size payload_len, rex_error *err);
 
-rex_result rex_wire_vec_begin(
-    rex_view bytes,
-    rex_size *count,
-    rex_size *offset,
-    rex_error *err
-);
+rex_result rex_wire_vec_begin(rex_view bytes, rex_size *count, rex_size *offset, rex_error *err);
 rex_result rex_wire_vec_next(
     rex_view bytes,
     rex_size *offset,
@@ -135,8 +116,8 @@ rex_result rex_wire_vec_next(
     rex_error *err
 );
 
-#define REX_PRESENCE_REQUIRED  0
-#define REX_PRESENCE_OPTIONAL  1
+#define REX_PRESENCE_REQUIRED 0
+#define REX_PRESENCE_OPTIONAL 1
 #define REX_PRESENCE_DEFAULTED 2
 
 #endif
