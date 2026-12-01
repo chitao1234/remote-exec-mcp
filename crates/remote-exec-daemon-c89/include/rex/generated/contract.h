@@ -25,7 +25,7 @@ typedef enum {
     REX_ERROR_KIND_TIMEOUT = 5,
     REX_ERROR_KIND_RESOURCE_EXHAUSTED = 6,
     REX_ERROR_KIND_UNSUPPORTED = 7,
-    REX_ERROR_KIND_INTERNAL = 8,
+    REX_ERROR_KIND_INTERNAL = 8
 } rex_error_kind;
 
 typedef struct {

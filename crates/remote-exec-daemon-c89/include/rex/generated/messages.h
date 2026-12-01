@@ -59,7 +59,7 @@ typedef enum {
     REX_MSG_ACTIVATED = 63,
     REX_MSG_FILE_READ_COMPLETE = 64,
     REX_MSG_FILE_WRITE_START = 65,
-    REX_MSG_IMAGE_READ_COMPLETE = 66,
+    REX_MSG_IMAGE_READ_COMPLETE = 66
 } rex_message_kind;
 
 typedef enum {
@@ -115,7 +115,7 @@ typedef enum {
     REX_PAYLOAD_TRANSCRIPT_SEALED = 49,
     REX_PAYLOAD_TRANSFER_ACCEPT = 50,
     REX_PAYLOAD_TRANSFER_COMPLETE = 51,
-    REX_PAYLOAD_WELCOME = 52,
+    REX_PAYLOAD_WELCOME = 52
 } rex_message_payload;
 
 typedef enum {
