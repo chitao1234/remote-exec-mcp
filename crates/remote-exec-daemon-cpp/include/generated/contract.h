@@ -13,7 +13,7 @@ namespace contract {
 constexpr char kProtocolMagic[] = "REXIDTLV";
 constexpr std::uint16_t kProtocolMajor = 7;
 constexpr std::uint16_t kMinProtocolMinor = 0;
-constexpr std::uint16_t kMaxProtocolMinor = 1;
+constexpr std::uint16_t kMaxProtocolMinor = 2;
 constexpr std::size_t kProtocolPrefaceBytes = sizeof(kProtocolMagic) - 1U + sizeof(kProtocolMajor);
 
 enum class ExtensionKind : std::uint8_t {
@@ -656,6 +656,7 @@ struct ErrorSpec {
 
 constexpr ErrorSpec kErrorSpecs[] = {
     {"BadRequest", "bad_request", ErrorKind::InvalidInput, false},
+    {"InvalidWorkdir", "invalid_workdir", ErrorKind::InvalidInput, false},
     {"Unauthorized", "unauthorized", ErrorKind::PermissionDenied, false},
     {"UnknownSession", "unknown_session", ErrorKind::NotFound, false},
     {"ExecSessionLockTimeout", "exec_session_lock_timeout", ErrorKind::Timeout, true},
@@ -696,6 +697,7 @@ constexpr ErrorSpec kErrorSpecs[] = {
     {"ExecDisabled", "exec_disabled", ErrorKind::Unsupported, false},
     {"PatchDisabled", "patch_disabled", ErrorKind::Unsupported, false},
     {"FileToolsDisabled", "file_tools_disabled", ErrorKind::Unsupported, false},
+    {"TranscriptSinkDisabled", "transcript_sink_disabled", ErrorKind::Unsupported, false},
     {"InvalidDetail", "invalid_detail", ErrorKind::InvalidInput, false},
     {"ImageMissing", "image_missing", ErrorKind::NotFound, false},
     {"ImageNotFile", "image_not_file", ErrorKind::InvalidInput, false},

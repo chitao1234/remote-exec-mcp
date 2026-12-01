@@ -1,7 +1,10 @@
 #include "rpc/exec_request_utils.h"
 
+#include <cerrno>
+
 #include "exec/exec_types.h"
 #include "platform/path_encoding.h"
+#include "platform/path_utils.h"
 #include "platform/platform.h"
 #include "policy/path_authority.h"
 #include "rpc/rpc_failures.h"
@@ -37,10 +40,41 @@ ExecRequestFailure::ExecRequestFailure(
     remote_exec::contract::ErrorKind kind_value,
     const std::string& code_value,
     const std::string& message_value,
-    const char* reason_value
+    const char* reason_value,
+    const std::string& workdir_value,
+    int native_code_value
 )
     : std::runtime_error(message_value), kind(kind_value), code(code_value), message(message_value),
-      reason(reason_value ? reason_value : "") {
+      reason(reason_value ? reason_value : ""), workdir(workdir_value),
+      native_code(native_code_value) {
+}
+
+void validate_exec_workdir(const std::string& workdir) {
+    path_utils::PathMetadata metadata;
+    errno = 0;
+    if (!path_utils::path_metadata(workdir, &metadata)) {
+        const int native_code = errno;
+        const char* reason = native_code == ENOENT    ? "not_found"
+                             : native_code == ENOTDIR ? "not_directory"
+                                                      : "unavailable";
+        throw ExecRequestFailure(
+            rpc_error_spec("invalid_workdir")->kind,
+            "invalid_workdir",
+            "",
+            reason,
+            workdir,
+            native_code
+        );
+    }
+    if (!metadata.is_directory) {
+        throw ExecRequestFailure(
+            rpc_error_spec("invalid_workdir")->kind,
+            "invalid_workdir",
+            "",
+            "not_directory",
+            workdir
+        );
+    }
 }
 
 ExecStartRequestSpec prepare_exec_start_request(
@@ -75,8 +109,19 @@ ExecStartRequestSpec prepare_exec_start_request(
     );
     parsed.windows_posix_root = context.paths.windows_posix_root;
     const auto& raw_workdir = request.workdir.has ? request.workdir.value : empty;
-    parsed.workdir = resolve_typed_workdir(context.paths, raw_workdir);
+    try {
+        parsed.workdir = resolve_typed_workdir(context.paths, raw_workdir);
+    } catch (const path_encoding::Error&) {
+        throw ExecRequestFailure(
+            rpc_error_spec("invalid_workdir")->kind,
+            "invalid_workdir",
+            "",
+            "filename_encoding",
+            raw_workdir
+        );
+    }
     PathAuthority(context.paths).authorize(SANDBOX_EXEC_CWD, parsed.workdir);
+    validate_exec_workdir(parsed.workdir);
     parsed.cmd = request.cmd;
     return parsed;
 }

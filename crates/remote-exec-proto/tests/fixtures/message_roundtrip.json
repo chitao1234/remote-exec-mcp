@@ -43,7 +43,7 @@
   "Roots": [{"source_endpoint_id": "source/instance", "roots": [{"name": "tree", "kind": "directory", "source_path": "/src/tree"}, {"name": "file", "kind": "file"}], "compression": "zstd"}],
   "TranscriptAck": [{"earliest_offset": 0, "through_offset": 100}],
   "TranscriptAppendHeader": [{"from_offset": 97, "length": 12}],
-  "TranscriptOpen": [{"public_session_id": "sess_fixture", "mode": "continue", "from_offset": 97}],
+  "TranscriptOpen": [{"public_session_id": "sess_fixture", "mode": "continue", "from_offset": 97, "gaps_from_offset": 0}],
   "TranscriptOpenResult": [{"path": "/tmp/out.log", "received_offset": 10, "total_bytes": 10, "earliest_offset": 0, "seal": {"completion": {"kind": "captured", "value": {"final_offset": 10, "outcome": {"kind": "exited", "value": {"kind": "signal", "value": 15}}, "wall_time_ms": 5}}, "captured_through": 10}}],
   "TranscriptRead": [{"from_offset": 42, "max_bytes": 32768}],
   "TranscriptReadResult": [{"earliest_offset": 0, "from_offset": 100, "file_offset": 3, "length": 3, "total_bytes": 103}],

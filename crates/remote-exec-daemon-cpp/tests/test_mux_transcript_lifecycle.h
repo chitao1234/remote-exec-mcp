@@ -260,7 +260,7 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
     TEST_ASSERT_EQ(
         (read_text_file(fixture.root / "@7472616e7363726970742d6f776e6572" / "persist.log")),
-        ("saved")
+        ("saved\n[remote-exec: output gap 5..8; 3 bytes unavailable; sink_outage]\n")
     );
     TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (5U));
     fixture.feed(5U, request_frame(MessageKind::ExecGap, [&]() {
@@ -471,6 +471,10 @@ void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file(
         );
         TEST_ASSERT(store.record_gap("test-broker", "append", 6U, 10U, "sink_outage", &error));
         TEST_ASSERT(store.append("test-broker", "append", 10U, "ghij", &error));
+        TEST_ASSERT_EQ(
+            (read_text_file(root / "@746573742d62726f6b6572" / "append.log")),
+            ("abcdef\n[remote-exec: output gap 6..10; 4 bytes unavailable; sink_outage]\nghij")
+        );
         // A killed writer can leave only a partial UTF-8 character beyond the
         // checkpoint. Recovery discards that suffix, never acknowledged text.
         {

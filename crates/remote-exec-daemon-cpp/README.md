@@ -18,6 +18,12 @@ make check-posix
 build/remote-exec-daemon-cpp config/daemon-cpp.example.ini
 ```
 
+Transcript sink support is excluded by default. To save broker output on this
+daemon when it backs the broker's `local` relay, build with `TRANSCRIPT_SINK=on`
+and configure `exec_output_dir`. GNU make, BSD make, and NMAKE accept this option.
+Without a daemon sink, the broker saves output locally. Exec and reconnect replay
+work in either build.
+
 The example starts a plain TCP listener. Set an existing `default_workdir`,
 choose the listener address, and configure TLS for connections across untrusted
 networks. The [example config](config/daemon-cpp.example.ini) documents all

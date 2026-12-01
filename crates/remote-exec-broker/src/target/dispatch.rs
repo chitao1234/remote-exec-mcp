@@ -24,6 +24,7 @@ trait TargetBackendClient: Send + Sync {
         public_session_id: &'a str,
         mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
         from_offset: u64,
+        gaps_from_offset: u64,
     ) -> BoxFuture<
         'a,
         Result<
@@ -34,7 +35,7 @@ trait TargetBackendClient: Send + Sync {
             DaemonClientError,
         >,
     > {
-        let _ = (public_session_id, mode, from_offset);
+        let _ = (public_session_id, mode, from_offset, gaps_from_offset);
         Box::pin(async { Ok(None) })
     }
 
@@ -100,6 +101,7 @@ impl TargetBackend {
         public_session_id: &str,
         mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
         from_offset: u64,
+        gaps_from_offset: u64,
     ) -> Result<
         Option<(
             remote_exec_mux::MuxStream,
@@ -108,7 +110,7 @@ impl TargetBackend {
         DaemonClientError,
     > {
         self.client
-            .open_transcript_sink(public_session_id, mode, from_offset)
+            .open_transcript_sink(public_session_id, mode, from_offset, gaps_from_offset)
             .await
     }
 
@@ -176,6 +178,7 @@ impl TargetBackendClient for DaemonClient {
         public_session_id: &'a str,
         mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
         from_offset: u64,
+        gaps_from_offset: u64,
     ) -> BoxFuture<
         'a,
         Result<
@@ -191,6 +194,7 @@ impl TargetBackendClient for DaemonClient {
             public_session_id,
             mode,
             from_offset,
+            gaps_from_offset,
         ))
     }
 

@@ -181,7 +181,7 @@ MUX_SRCS = \
 	$(SOURCE_PREFIX)src/mux/mux_forward.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_session.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_file_write.cpp \
-	$(SOURCE_PREFIX)src/mux/mux_transcript.cpp \
+	$(TRANSCRIPT_SINK_MUX_SRCS) \
 	$(SOURCE_PREFIX)src/mux/mux_transfer.cpp \
 	$(SOURCE_PREFIX)src/mux/mux_service.cpp
 
@@ -201,8 +201,6 @@ EXEC_REPLAY_SRCS = \
 	$(SOURCE_PREFIX)src/exec/exec_replay_log.cpp \
 	$(SOURCE_PREFIX)src/exec/exec_replay_root.cpp
 
-TRANSCRIPT_STORE_SRCS = $(SOURCE_PREFIX)src/exec/transcript_store.cpp
-
 SOCKET_COMMON_SRCS = $(SOURCE_PREFIX)src/platform/socket.cpp
 SOCKET_POSIX_SRCS = \
 	$(SOCKET_COMMON_SRCS) \
@@ -219,7 +217,7 @@ REACTOR_SRCS = \
 	$(SOURCE_PREFIX)src/core/socket_stream.cpp \
 	$(SOURCE_PREFIX)src/core/blocking_pool.cpp \
 	$(EXEC_REPLAY_SRCS) \
-	$(TRANSCRIPT_STORE_SRCS) \
+	$(TRANSCRIPT_SINK_STORE_SRCS) \
 	$(SOURCE_PREFIX)src/exec/exec_service.cpp \
 	$(SOURCE_PREFIX)src/exec/control_sequence_filter.cpp \
 	$(SOURCE_PREFIX)src/runtime/reactor_server.cpp
@@ -370,7 +368,7 @@ HOST_EXEC_REPLAY_SRCS = \
 	$(EXEC_REPLAY_RUNTIME_SRCS) \
 	$(STATE_POSIX_SRCS) \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
-	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
+	$(TRANSCRIPT_SINK_STORE_SRCS) \
 	$(PLATFORM_SRCS) \
 	$(EXEC_REPLAY_SRCS) \
 	$(PATH_UTILS_POSIX_SRCS) \
@@ -384,7 +382,7 @@ WINDOWS_EXEC_REPLAY_TEST_SRCS = \
 	$(SOCKET_WINDOWS_SRCS) \
 	$(STATE_WINDOWS_SRCS) \
 	$(SOURCE_PREFIX)tests/test_exec_replay_log.cpp \
-	$(SOURCE_PREFIX)src/exec/transcript_store.cpp \
+	$(TRANSCRIPT_SINK_STORE_SRCS) \
 	$(PLATFORM_SRCS) \
 	$(EXEC_REPLAY_SRCS) \
 	$(PATH_UTILS_WINDOWS_SRCS) \

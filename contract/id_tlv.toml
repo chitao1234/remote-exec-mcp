@@ -488,6 +488,10 @@ presence = "required"
 [struct.TranscriptOpen.fields.from_offset]
 id = 4
 presence = "defaulted"
+[struct.TranscriptOpen.fields.gaps_from_offset]
+id = 5
+presence = "defaulted"
+since_minor = 2
 
 [enum.TranscriptOpenMode]
 openness = "closed"
@@ -514,6 +518,10 @@ presence = "required"
 [struct.TranscriptOpenResult.fields.seal]
 id = 5
 presence = "optional"
+[struct.TranscriptOpenResult.fields.gaps]
+id = 6
+presence = "optional"
+since_minor = 2
 
 [struct.TranscriptAppendHeader]
 [struct.TranscriptAppendHeader.fields.from_offset]

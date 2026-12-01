@@ -114,6 +114,8 @@ ca_pem = "/etc/remote-exec/ca.pem"
 #total_bytes = 1073741824
 
 # --- Saved exec output ---
+# Requires the transcript-sink Cargo feature (included in default builds).
+# Without that feature, this defaults off; explicit enabled=true is an error.
 # Used when this daemon backs the broker's local relay: output_path refers to
 # a file on this daemon. Saved output is separate from replay and enabled by
 # default; enabled=false disables it. Each running process needs its own root.

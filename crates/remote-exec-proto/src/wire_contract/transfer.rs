@@ -274,11 +274,6 @@ mod tests {
 
     #[test]
     fn destination_symlink_mode_is_an_optional_minor_one_field() {
-        use crate::generated::contract::{MAX_PROTOCOL_MINOR, PROTOCOL_MAJOR};
-
-        assert_eq!(PROTOCOL_MAJOR, 7);
-        assert_eq!(MAX_PROTOCOL_MINOR, 1);
-
         let old_minor = encode(
             &import_open(Some(TransferDestinationSymlinkMode::Follow)),
             0,

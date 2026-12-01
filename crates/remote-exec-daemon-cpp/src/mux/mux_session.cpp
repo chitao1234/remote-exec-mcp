@@ -303,7 +303,9 @@ MuxSession::StreamRole MuxSession::stream_role(std::uint32_t stream_id) const {
     claim(handshake_stream_seen_ && stream_id == handshake_stream_id_, StreamRole::Control);
     claim(streams_.count(stream_id) != 0U, StreamRole::Request);
     claim(exec_attaches_.count(stream_id) != 0U, StreamRole::Exec);
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     claim(transcript_sinks_.count(stream_id) != 0U, StreamRole::Transcript);
+#endif
     claim(transfer_exports_.count(stream_id) != 0U, StreamRole::Export);
     claim(transfer_imports_.count(stream_id) != 0U, StreamRole::Import);
     // The forward manager's weak index routes to the forward-owned relay. It
@@ -345,9 +347,11 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data) {
     case StreamRole::Import:
         handle_transfer_data(stream_id, std::move(data), false);
         return;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     case StreamRole::Transcript:
         handle_transcript_sink_data(stream_id, std::move(data));
         return;
+#endif
     case StreamRole::Exec:
         handle_exec_attach_data(stream_id, std::move(data));
         return;
@@ -413,9 +417,11 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
         drop_exec_attach(stream_id);
         return;
     }
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     case StreamRole::Transcript:
         close_transcript_input(stream_id);
         return;
+#endif
     case StreamRole::Request: {
         const auto it = streams_.find(stream_id);
         if (it->second.exec_input) {
@@ -472,9 +478,11 @@ void MuxSession::on_stream_reset(std::uint32_t stream_id) {
     case StreamRole::Exec:
         drop_exec_attach(stream_id);
         return;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     case StreamRole::Transcript:
         drop_transcript_sink(stream_id);
         return;
+#endif
     case StreamRole::Request: {
         const auto request = streams_.find(stream_id);
         if (request->second.interest)
@@ -509,9 +517,11 @@ void MuxSession::on_connection_closed() {
     while (!transfer_imports_.empty()) {
         drop_transfer(transfer_imports_.begin()->first);
     }
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     while (!transcript_sinks_.empty()) {
         drop_transcript_sink(transcript_sinks_.begin()->first);
     }
+#endif
     for (const auto& request : streams_) {
         cancel_file_write(request.first);
         cancel_exec_input(request.first);
@@ -902,9 +912,11 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
     case StreamRole::Import:
         pump_import(stream_id);
         break;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     case StreamRole::Transcript:
         process_transcript_sink(stream_id);
         break;
+#endif
     case StreamRole::Exec:
         process_exec_attach_input(stream_id);
         break;
@@ -952,7 +964,18 @@ void MuxSession::dispatch_request(
         return;
     }
     if (kind == remote_exec::contract::MessageKind::TranscriptOpen) {
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
         dispatch_transcript_open(stream_id, std::move(body));
+#else
+        streams_.erase(stream_id);
+        send_error(
+            stream_id,
+            remote_exec::contract::ErrorKind::Unsupported,
+            "transcript_sink_disabled",
+            "transcript sink was not compiled into this daemon",
+            false
+        );
+#endif
         return;
     }
     if (kind == remote_exec::contract::MessageKind::ExecOpen) {
@@ -1399,9 +1422,11 @@ void MuxSession::on_stream_writable(std::uint32_t stream_id) {
     case StreamRole::Forward:
         forward_->on_stream_writable(stream_id);
         return;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     case StreamRole::Transcript:
         writable_transcript(stream_id);
         return;
+#endif
     case StreamRole::Exec: {
         const auto state = exec_attaches_.find(stream_id)->second;
         flush_exec_output(state);
@@ -2377,7 +2402,12 @@ EncodedMessage MuxSession::welcome_message() const {
     welcome.daemon_id = daemon_id;
     welcome.instance_id = instance_id_from_string(metadata.daemon_instance_id);
     welcome.connection_id = candidate_id_;
-    if (options_.mux_rpc)
+    if (options_.mux_rpc) {
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
         welcome.metadata = options_.mux_rpc->target_info(options_.transcript_store != nullptr);
+#else
+        welcome.metadata = options_.mux_rpc->target_info(false);
+#endif
+    }
     return EncodedMessage::welcome(welcome);
 }

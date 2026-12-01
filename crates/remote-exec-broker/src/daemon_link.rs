@@ -676,6 +676,7 @@ impl DaemonLink {
         public_session_id: &str,
         mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
         from_offset: u64,
+        gaps_from_offset: u64,
     ) -> Result<Option<(MuxStream, TranscriptOpenResult)>, DaemonClientError> {
         let minor = self.protocol_minor;
         if !self.supports_transcript_sink() {
@@ -696,6 +697,7 @@ impl DaemonLink {
                 public_session_id: public_session_id.to_string(),
                 mode,
                 from_offset,
+                gaps_from_offset,
             },
         )
         .await

@@ -7,7 +7,8 @@ rust-version.workspace = true
 version.workspace = true
 
 [features]
-default = ["tls", "winpty"]
+default = ["tls", "winpty", "transcript-sink"]
+transcript-sink = ["remote-exec-host/transcript-store"]
 test-support = []
 tls = ["dep:rustls", "dep:rustls-pemfile", "dep:tokio-rustls", "dep:remote-exec-pki"]
 winpty = ["remote-exec-host/winpty"]
@@ -49,3 +50,7 @@ tempfile = { workspace = true }
 [[test]]
 name = "exec_rpc"
 path = "tests/exec_rpc/mod.rs"
+
+[[test]]
+name = "mux_transcript_sink"
+required-features = ["transcript-sink"]

@@ -17,6 +17,68 @@ fn startup_validation_config(root: &std::path::Path) -> DaemonConfig {
     )
 }
 
+#[cfg(not(feature = "transcript-sink"))]
+#[tokio::test]
+async fn compiled_out_sink_rejects_only_its_stream_and_does_not_create_storage() {
+    use remote_exec_mux::{read_frame, write_frame};
+    use remote_exec_proto::generated::contract::MessageKind;
+    use tokio::io::AsyncWriteExt;
+
+    let mut fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = fixture.connect_mux().await;
+    assert!(!mux.welcome.metadata.supports_transcript_sink);
+    let mut request = mux.write_raw(MessageKind::TranscriptOpen, &[0xff]).await;
+    request.shutdown().await.unwrap();
+    let (kind, body) = read_frame(&mut request).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error: remote_exec_proto::wire_contract::Error =
+        remote_exec_test_support::wire::decode(&body, request.protocol_minor()).unwrap();
+    assert_eq!(error.code, "transcript_sink_disabled");
+    assert_eq!(error.kind, "unsupported");
+    assert!(matches!(
+        read_frame(&mut request).await,
+        Err(remote_exec_mux::FrameError::Eof)
+    ));
+    let mut later = mux.open_stream().await.unwrap();
+    write_frame(&mut later, MessageKind::FileReadRequest, &[0xff])
+        .await
+        .unwrap();
+    later.shutdown().await.unwrap();
+    let (kind, _) = read_frame(&mut later).await.unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    assert!(
+        !fixture
+            .workdir
+            .parent()
+            .unwrap()
+            .join("transcripts")
+            .exists()
+    );
+    mux.client.close();
+    mux.client.wait_closed().await;
+    fixture.shutdown().await;
+}
+
+#[cfg(not(feature = "transcript-sink"))]
+#[test]
+fn compiled_out_sink_config_defaults_off_and_rejects_explicit_enable() {
+    let root = tempfile::tempdir().unwrap();
+    let mut config: DaemonConfig = serde_json::from_value(serde_json::json!({
+        "target": "no-sink", "default_workdir": root.path(), "transport": "http",
+    }))
+    .unwrap();
+    assert!(!config.exec_output.enabled);
+    config.validate().unwrap();
+    config.exec_output.enabled = true;
+    assert!(
+        config
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("transcript-sink")
+    );
+}
+
 #[tokio::test]
 async fn welcome_metadata_advertises_daemon_capabilities() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
@@ -37,7 +99,10 @@ async fn welcome_metadata_advertises_daemon_capabilities() {
     assert!(info.capabilities.supports_exec);
     assert!(info.capabilities.supports_apply_patch);
     assert!(info.supports_image_read);
-    assert!(info.supports_transcript_sink);
+    assert_eq!(
+        info.supports_transcript_sink,
+        cfg!(feature = "transcript-sink")
+    );
     assert!(info.supports_transfer_compression);
     assert_eq!(info.capabilities.supports_transfer, Some(true));
     assert!(info.capabilities.supports_file_tools);
@@ -56,7 +121,10 @@ async fn welcome_metadata_reports_disabled_exec_and_apply_patch_capabilities() {
     assert!(!info.capabilities.supports_exec);
     assert!(!info.capabilities.supports_apply_patch);
     assert!(info.supports_image_read);
-    assert!(info.supports_transcript_sink);
+    assert_eq!(
+        info.supports_transcript_sink,
+        cfg!(feature = "transcript-sink")
+    );
 }
 
 #[tokio::test]

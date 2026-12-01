@@ -9,6 +9,8 @@ pub(crate) mod shell;
 pub mod store;
 #[cfg(windows)]
 mod timing;
+pub mod transcript_config;
+#[cfg(feature = "transcript-store")]
 pub mod transcript_store;
 #[cfg(all(windows, feature = "winpty"))]
 mod winpty;

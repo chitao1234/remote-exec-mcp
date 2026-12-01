@@ -37,7 +37,9 @@
 #include "core/state_lock.h"
 #include "core/stream.h"
 #include "exec/exec_service.h"
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
 #include "exec/transcript_store.h"
+#endif
 #include "generated/wire_tlv.h"
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
@@ -101,6 +103,10 @@ void test_typed_message_binding() {
     const auto failed = MuxRpc::Result::failure(failure, 0U);
     TEST_ASSERT(failed.error() && failed.error()->code == failure.code);
     TEST_ASSERT_EQ((failed.error()->message), (failure.message));
+    remote_exec::wire::Error not_directory;
+    attach_errno(not_directory, ENOTDIR);
+    TEST_ASSERT(not_directory.system.has);
+    TEST_ASSERT_EQ((not_directory.system.value.kind), ("not_a_directory"));
     try {
         try {
             throw std::runtime_error("native read failed with errno 5");
@@ -887,7 +893,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     MuxRpc rpc(config, metadata, sandbox);
     EventLoop loop;
     BlockingPool pool(1U, 32U);
-    MuxService service(config, metadata, nullptr, &pool, {&loop}, [](std::size_t) {}, {}, &rpc);
+    MuxService service(config, metadata, nullptr, &pool, {&loop}, [](std::size_t) {}, &rpc);
     std::thread worker([&loop]() { loop.run(); });
     auto candidate = [&](std::uint64_t id, Connection& client, std::vector<std::uint8_t>* welcome) {
         SOCKET sockets[2];
@@ -1197,7 +1203,6 @@ void test_handshake_control_and_metadata() {
         &pool,
         loops,
         std::function<void(std::size_t)>(),
-        std::shared_ptr<TranscriptStore>(),
         &mux_rpc
     );
 
@@ -1296,6 +1301,32 @@ void test_handshake_control_and_metadata() {
     TEST_ASSERT(welcome.metadata.capabilities.supports_transfer.has);
     TEST_ASSERT(welcome.metadata.capabilities.supports_transfer.value);
     TEST_ASSERT(!welcome.metadata.supports_transcript_sink);
+
+#ifndef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
+    // Even a peer which ignores the capability gets a terminal error on its
+    // own stream, without resetting the mux or blocking later file requests.
+    {
+        std::uint32_t stream;
+        TEST_ASSERT(client.open_stream(&stream));
+        const auto request =
+            request_frame(MessageKind::TranscriptOpen, std::vector<std::uint8_t>{0xffU});
+        TEST_ASSERT(client.write_stream(stream, request.data(), request.size()));
+        TEST_ASSERT(client.finish_stream(stream));
+        pump(client, client_fd);
+        MessageKind kind;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, client_fd, stream, &kind, &body));
+        TEST_ASSERT_EQ((kind), (MessageKind::Error));
+        const auto error = decode_tlv<remote_exec::wire::Error>(body);
+        TEST_ASSERT_EQ((error.code), ("transcript_sink_disabled"));
+        TEST_ASSERT_EQ((error.kind), ("unsupported"));
+        Event closed;
+        TEST_ASSERT(
+            wait_event(client, client_fd, EventType::StreamClosed, stream, 3000UL, &closed)
+        );
+        native_ping(client, client_fd, 6U);
+    }
+#endif
 
     TEST_ASSERT(
         wait_event(client, client_fd, EventType::StreamReset, rejected, 3000UL, &premature_reset)
@@ -1793,7 +1824,8 @@ void test_handshake_control_and_metadata() {
     close_socket(client_fd);
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_maintenance_over_mux() {
     const auto root = test_fs::unique_test_root("cpp-transcript-maintenance");
     {
@@ -1887,8 +1919,8 @@ void test_transcript_sink_over_mux() {
         &pool,
         loops,
         std::function<void(std::size_t)>(),
-        store,
-        &mux_rpc
+        &mux_rpc,
+        store
     );
 
     SOCKET fds[2];
@@ -2095,8 +2127,8 @@ void test_transcript_rotation_releases_quota_over_mux() {
             &pool,
             loops,
             std::function<void(std::size_t)>(),
-            store,
-            &mux_rpc
+            &mux_rpc,
+            store
         );
 
         SOCKET fds[2];
@@ -2371,7 +2403,6 @@ void test_transfer_roundtrip_over_mux() {
         &pool,
         loops,
         std::function<void(std::size_t)>(),
-        std::shared_ptr<TranscriptStore>(),
         &mux_rpc
     );
 
@@ -2830,7 +2861,6 @@ void test_exec_rpc_over_mux() {
         &pool,
         loops,
         std::function<void(std::size_t)>(),
-        std::shared_ptr<TranscriptStore>(),
         &mux_rpc
     );
 
@@ -2870,6 +2900,39 @@ void test_exec_rpc_over_mux() {
     );
     TEST_ASSERT_EQ((welcome_kind), (MessageKind::Welcome));
     activate_candidate(client, client_fd, control, welcome_body);
+
+    {
+        remote_exec::wire::ExecStartRequest invalid_workdir;
+        invalid_workdir.cmd = "true";
+        invalid_workdir.workdir.has = true;
+        invalid_workdir.workdir.value = (root / "missing-workdir").string();
+        std::uint32_t stream = 0U;
+        TEST_ASSERT(client.open_stream(&stream));
+        send_tlv(
+            client,
+            client_fd,
+            stream,
+            MessageKind::ExecOpen,
+            remote_exec::wire::ExecOpen::start(invalid_workdir)
+        );
+        MessageKind kind = MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, client_fd, stream, &kind, &body));
+        TEST_ASSERT_EQ((kind), (MessageKind::Error));
+        const auto error = decode_tlv<remote_exec::wire::Error>(body);
+        TEST_ASSERT_EQ((error.code), ("invalid_workdir"));
+        TEST_ASSERT(error.system.has);
+        TEST_ASSERT_EQ((error.system.value.kind), ("not_found"));
+        const auto reason = error.details.get("reason");
+        const auto workdir = error.details.get("workdir");
+        TEST_ASSERT(reason && workdir);
+        std::string decoded_reason;
+        std::string decoded_workdir;
+        TEST_ASSERT(reason->get(remote_exec::id_tlv::ExtensionKind::String, &decoded_reason));
+        TEST_ASSERT(workdir->get(remote_exec::id_tlv::ExtensionKind::String, &decoded_workdir));
+        TEST_ASSERT_EQ((decoded_reason), ("not_found"));
+        TEST_ASSERT_EQ((decoded_workdir), ((root / "missing-workdir").string()));
+    }
 
     remote_exec::wire::ExecStartRequest unpublished;
     unpublished.cmd = "sleep 30";
@@ -4205,15 +4268,17 @@ void test_daemon_process_lifecycle(const char* test_program) {
     const test_fs::path config_path = root / "daemon.ini";
     const test_fs::path bound_path = root / "bound.addr";
     const auto quoted = [](const std::string& value) { return "\"" + value + "\""; };
-    const std::string config = "target = cpp-daemon-lifecycle\n"
-                               "daemon_id = 00000000-0000-4000-8000-0000000000c2\n"
-                               "listen_host = 127.0.0.1\n"
-                               "listen_port = 0\n"
-                               "test_bound_addr_file = "
-                               + quoted(bound_path.string()) + "\n"
-                               + "default_workdir = " + quoted(root.string()) + "\n"
-                               + "state_dir = " + quoted(state_dir.string()) + "\n"
-                               + "exec_output_dir = " + quoted(output_dir.string()) + "\n";
+    std::string config = "target = cpp-daemon-lifecycle\n"
+                         "daemon_id = 00000000-0000-4000-8000-0000000000c2\n"
+                         "listen_host = 127.0.0.1\n"
+                         "listen_port = 0\n"
+                         "test_bound_addr_file = "
+                         + quoted(bound_path.string()) + "\n"
+                         + "default_workdir = " + quoted(root.string()) + "\n"
+                         + "state_dir = " + quoted(state_dir.string()) + "\n";
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
+    config += "exec_output_dir = " + quoted(output_dir.string()) + "\n";
+#endif
     const std::string daemon = daemon_sibling_path(test_program);
     const auto stderr_path = root / "stderr.log";
     test_fs::write_file_bytes(config_path, config + "exec_replay_storage = invalid\n");
@@ -4261,7 +4326,11 @@ void test_daemon_process_lifecycle(const char* test_program) {
     }
     TEST_ASSERT_EQ((test_fs::exists(root / "identity.lck")), (file_locks_enabled()));
     TEST_ASSERT_EQ((test_fs::exists(state_dir / "state.lck")), (file_locks_enabled()));
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     TEST_ASSERT_EQ((test_fs::exists(output_dir / "transcr.lck")), (file_locks_enabled()));
+#else
+    TEST_ASSERT(!test_fs::exists(output_dir));
+#endif
 
     const SOCKET client_fd = connect_mux_client(endpoint);
     Connection client(Mode::Client);
@@ -5151,7 +5220,6 @@ void test_forward_quota_details_over_mux() {
         &pool,
         loops,
         std::function<void(std::size_t)>(),
-        std::shared_ptr<TranscriptStore>(),
         &mux_rpc
     );
 
@@ -5253,7 +5321,8 @@ void test_forward_quota_details_over_mux() {
     test_fs::remove_all(root);
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
     const test_fs::path root = test_fs::unique_test_root("cpp-transcript-quota");
     test_fs::create_directory_if_missing(root.string());
@@ -5287,8 +5356,8 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
             &pool,
             loops,
             std::function<void(std::size_t)>(),
-            store,
-            &mux_rpc
+            &mux_rpc,
+            store
         );
 
         SOCKET fds[2];
@@ -5368,7 +5437,8 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 #include "test_image_limits.h"
 #include "test_mux_exec_native.h"
 #include "test_mux_session_lifecycle.h"
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 #include "test_mux_transcript_lifecycle.h"
 #endif
 #include "test_request_workdir.h"
@@ -5451,7 +5521,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--receive-input") {
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
         if (test_fs::transcript_store_supported())
             TEST_RUN(test_transcript_sink_over_mux());
 #endif
@@ -5549,7 +5620,8 @@ int main(int argc, char** argv) {
     TEST_RUN(test_activation_notification_requires_the_committed_activated_reply());
     TEST_RUN(test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued());
     TEST_RUN(test_pool_preserves_admitted_cleanup_when_full_and_stopping());
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported())
         TEST_RUN(test_mux_transcript_lifecycle());
 #endif
@@ -5571,7 +5643,8 @@ int main(int argc, char** argv) {
     TEST_RUN(test_candidate_commit_fences_queued_rpc_without_renewing_owner());
     TEST_RUN(test_handshake_control_and_metadata());
     TEST_RUN(test_reverse_activation_uses_alternative_after_registration_rejection());
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported()) {
         TEST_RUN(test_transcript_maintenance_over_mux());
         TEST_RUN(test_transcript_sink_over_mux());
@@ -5598,7 +5671,8 @@ int main(int argc, char** argv) {
     TEST_RUN(test_exec_global_cap_reports_daemon_details());
 #endif
     TEST_RUN(test_forward_quota_details_over_mux());
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported())
         TEST_RUN(test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux());
 #endif

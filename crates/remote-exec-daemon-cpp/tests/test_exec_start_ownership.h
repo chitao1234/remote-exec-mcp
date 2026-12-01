@@ -105,7 +105,32 @@ inline void test_exec_shutdown_discards_unadopted_start() {
     test_fs::remove_all(root);
 }
 
+inline void test_invalid_exec_workdir_is_classified_before_spawn() {
+    const auto root = test_fs::unique_test_root("cpp-invalid-exec-workdir");
+    test_fs::create_directories(root);
+    const auto file = root / "file";
+    test_fs::write_file_bytes(file, "not a directory");
+
+    const auto expect_error = [](const std::string& path, const char* reason) {
+        bool rejected = false;
+        try {
+            validate_exec_workdir(path);
+        } catch (const ExecRequestFailure& error) {
+            rejected = true;
+            TEST_ASSERT_EQ((error.code), ("invalid_workdir"));
+            TEST_ASSERT_EQ((error.reason), (reason));
+            TEST_ASSERT_EQ((error.workdir), (path));
+        }
+        TEST_ASSERT(rejected);
+    };
+
+    expect_error((root / "missing").string(), "not_found");
+    expect_error(file.string(), "not_directory");
+    test_fs::remove_all(root);
+}
+
 inline void test_exec_start_payload_ownership() {
+    test_invalid_exec_workdir_is_classified_before_spawn();
     test_exec_shutdown_discards_unadopted_start();
     using namespace test_mux_peer;
     const auto root = test_fs::unique_test_root("cpp-exec-start-ownership");

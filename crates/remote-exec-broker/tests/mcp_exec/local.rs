@@ -57,6 +57,49 @@ async fn exec_command_and_write_stdin_work_for_enabled_local_target() {
 }
 
 #[tokio::test]
+async fn exec_command_reports_an_invalid_workdir_with_its_path() {
+    let fixture = support::spawners::spawn_broker_with_local_target().await;
+    let workdir = fixture.local_workdir().join("missing-workdir");
+    let result = fixture
+        .call_tool_error_result(
+            "exec_command",
+            serde_json::json!({
+                "target": "local",
+                "cmd": "true",
+                "shell": LOCAL_TEST_SHELL,
+                "login": false,
+                "workdir": workdir,
+            }),
+        )
+        .await;
+
+    assert!(result.is_error);
+    assert_eq!(
+        result.structured_content["error"]["code"],
+        "invalid_workdir"
+    );
+    assert_eq!(
+        result.structured_content["error"]["details"]["reason"],
+        "not_found"
+    );
+    assert_eq!(
+        result.structured_content["error"]["details"]["workdir"],
+        workdir.to_string_lossy().as_ref()
+    );
+    assert!(
+        result
+            .text_output()
+            .contains("working directory does not exist")
+    );
+    assert!(
+        result
+            .text_output()
+            .contains(&workdir.to_string_lossy().to_string())
+    );
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn write_stdin_interrupts_a_local_pipe_session() {
     let fixture = support::spawners::spawn_broker_with_local_target().await;
     #[cfg(unix)]

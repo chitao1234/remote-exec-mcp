@@ -25,8 +25,11 @@ MuxService::MuxService(
     BlockingPool* pool,
     const std::vector<EventLoop*>& loops,
     const std::function<void(std::size_t)>& on_listener_closed,
-    std::shared_ptr<TranscriptStore> transcript_store,
     const MuxRpc* mux_rpc
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
+    ,
+    std::shared_ptr<TranscriptStore> transcript_store
+#endif
 )
     : max_connections_(config.max_connections),
       broker_disconnect_ttl_ms_(
@@ -49,7 +52,9 @@ MuxService::MuxService(
     session_options_.allowed_brokers = config.allowed_brokers;
     session_options_.mux_rpc = mux_rpc;
     session_options_.exec = exec;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     session_options_.transcript_store = transcript_store;
+#endif
     session_options_.pool = pool;
 }
 
@@ -380,6 +385,7 @@ void MuxService::on_activated(std::uint64_t id) {
     }
 }
 
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
 std::function<void()> MuxService::transcript_maintenance() const {
     const auto store = session_options_.transcript_store;
     return [store]() {
@@ -389,3 +395,4 @@ std::function<void()> MuxService::transcript_maintenance() const {
         (void)store->maintain(&error); // The store owns suppressed maintenance diagnostics.
     };
 }
+#endif

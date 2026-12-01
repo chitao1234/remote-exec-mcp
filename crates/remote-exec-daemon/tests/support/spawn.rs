@@ -95,7 +95,8 @@ pub(crate) fn base_daemon_config(
                 .unwrap_or_else(|| default_workdir.join(".exec-replay")),
             ..Default::default()
         },
-        exec_output: remote_exec_host::exec::transcript_store::TranscriptConfig {
+        exec_output: remote_exec_host::exec::transcript_config::TranscriptConfig {
+            enabled: cfg!(feature = "transcript-sink"),
             dir: default_workdir
                 .parent()
                 .map(|parent| parent.join("transcripts"))

@@ -28,8 +28,11 @@ public:
         BlockingPool* pool,
         const std::vector<EventLoop*>& loops,
         const std::function<void(std::size_t)>& on_listener_closed,
-        std::shared_ptr<TranscriptStore> transcript_store = std::shared_ptr<TranscriptStore>(),
         const MuxRpc* mux_rpc = nullptr
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
+        ,
+        std::shared_ptr<TranscriptStore> transcript_store = {}
+#endif
     );
     ~MuxService();
 
@@ -53,8 +56,10 @@ public:
     );
     void close_all();
     void close_shard(std::size_t shard);
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     // Value-only work for the existing blocking pool, independent of sessions.
     std::function<void()> transcript_maintenance() const;
+#endif
 
     // Connection callbacks.
     std::shared_ptr<MuxConnectionLease> observe(const std::string& principal);

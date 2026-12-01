@@ -4045,6 +4045,21 @@ bool decode(const Json& value, TranscriptOpen* out, std::string* error) {
             out->from_offset = {};
         }
     }
+    {
+        const auto it = value.find("gaps_from_offset");
+        if (it != value.end()) {
+            if (!decode_u64(
+                    *it,
+                    &out->gaps_from_offset,
+                    "TranscriptOpen.gaps_from_offset",
+                    error
+                )) {
+                return false;
+            }
+        } else {
+            out->gaps_from_offset = {};
+        }
+    }
     return true;
 }
 
@@ -4053,6 +4068,7 @@ Json encode(const TranscriptOpen& value) {
     out["public_session_id"] = value.public_session_id;
     out["mode"] = encode(value.mode);
     out["from_offset"] = value.from_offset;
+    out["gaps_from_offset"] = value.gaps_from_offset;
     return out;
 }
 
@@ -4147,6 +4163,23 @@ bool decode(const Json& value, TranscriptOpenResult* out, std::string* error) {
             out->seal.has = true;
         }
     }
+    {
+        const auto it = value.find("gaps");
+        if (it != value.end() && !it->is_null()) {
+            if (!(*it).is_array()) {
+                return fail("TranscriptOpenResult.gaps must be an array", error);
+            }
+            out->gaps.value.clear();
+            for (const auto& item : (*it)) {
+                GapInfo element{};
+                if (!decode(item, &element, error)) {
+                    return false;
+                }
+                out->gaps.value.push_back(std::move(element));
+            }
+            out->gaps.has = true;
+        }
+    }
     return true;
 }
 
@@ -4158,6 +4191,12 @@ Json encode(const TranscriptOpenResult& value) {
     out["earliest_offset"] = value.earliest_offset;
     if (value.seal.has) {
         out["seal"] = encode(value.seal.value);
+    }
+    if (value.gaps.has) {
+        out["gaps"] = Json::array();
+        for (const auto& item : value.gaps.value) {
+            out["gaps"].push_back(encode(item));
+        }
     }
     return out;
 }

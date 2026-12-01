@@ -60,6 +60,8 @@ struct Field {
     ty: String,
     presence: Presence,
     #[serde(default)]
+    since_minor: Option<u16>,
+    #[serde(default)]
     preserve_raw: bool,
 }
 
@@ -195,6 +197,18 @@ fn validate(schema: &mut Schema) -> Result<()> {
                         "{name}.{}: preserve_raw is for typed immutable messages",
                         field.name
                     );
+                }
+                if let Some(since_minor) = field.since_minor {
+                    if since_minor == 0
+                        || since_minor > store.minor
+                        || field.presence != Presence::Defaulted
+                        || record.name != store.root
+                    {
+                        bail!(
+                            "{name}.{}: since_minor requires a defaulted root field introduced by this store minor",
+                            field.name
+                        );
+                    }
                 }
                 if field.presence == Presence::Defaulted
                     && !(array || matches!(base, "string" | "u64" | "u8"))

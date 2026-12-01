@@ -715,6 +715,7 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
     for (std::size_t i = 0; i < loops_.size(); ++i) {
         mux_loops.push_back(loops_[i].get());
     }
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     if (!config_.exec_output_dir.empty()) {
         TranscriptStore::Config transcript_config;
         transcript_config.dir = config_.exec_output_dir;
@@ -725,6 +726,7 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         transcript_config.ttl_seconds = config_.exec_output_ttl_seconds;
         transcript_store_ = std::make_shared<TranscriptStore>(transcript_config);
     }
+#endif
     mux_.reset(new MuxService(
         config_,
         metadata_,
@@ -732,8 +734,11 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         pool_.get(),
         mux_loops,
         [this](std::size_t shard) { on_mux_conn_closed(shard); },
-        transcript_store_,
         mux_rpc_.get()
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
+            ,
+        transcript_store_
+#endif
     ));
 }
 
@@ -795,7 +800,9 @@ bool ReactorServer::start(std::string* error) {
             return false;
         }
     }
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     schedule_transcript_maintenance();
+#endif
     if (config_.connection_mode == ConnectionMode::Reverse) {
         schedule_reverse_connect();
         return true;
@@ -917,6 +924,7 @@ void ReactorServer::request_stop() {
     }
 }
 
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
 void ReactorServer::schedule_transcript_maintenance() {
     if (!transcript_store_ || shutting_down_.load() || transcript_maintenance_timer_)
         return;
@@ -941,6 +949,7 @@ void ReactorServer::schedule_transcript_maintenance() {
         }
     );
 }
+#endif
 
 void ReactorServer::schedule_reverse_connect() {
     if (config_.connection_mode != ConnectionMode::Reverse || shutting_down_.load()
@@ -1064,7 +1073,9 @@ void ReactorServer::stop_loops() {
 
 void ReactorServer::stop_shard(std::size_t shard) {
     if (shard == 0U) {
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
         transcript_maintenance_timer_.cancel();
+#endif
         reverse_retry_timer_.cancel();
     }
     if (mux_)

@@ -878,6 +878,8 @@ struct TranscriptOpen {
     TranscriptOpenMode mode{};
     // Known logical end used only when continuing an absent archive.
     std::uint64_t from_offset{};
+    // Return known gaps intersecting this logical offset and later.
+    std::uint64_t gaps_from_offset{};
 };
 
 // Seal archive data and the exact captured result without inventing an exit.
@@ -898,6 +900,8 @@ struct TranscriptOpenResult {
     std::uint64_t earliest_offset{};
     // Immutable sealed result, if finalization has been saved.
     Optional<TranscriptSeal> seal{};
+    // Present on protocol minor 2 and later.
+    Optional<std::vector<GapInfo>> gaps{};
 };
 
 // Read a logical byte range from the transcript.

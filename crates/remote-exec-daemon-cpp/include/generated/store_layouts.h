@@ -8,7 +8,7 @@ namespace cpp_transcript {
 using id_tlv::store::Record;
 const char MAGIC[8] = {82, 69, 88, 84, 82, 83, 67, 0};
 const std::uint16_t MAJOR = 1;
-const std::uint16_t CURRENT_MINOR = 0U;
+const std::uint16_t CURRENT_MINOR = 1U;
 struct GapRef;
 struct Gap {
     std::uint64_t from_offset{};
@@ -84,6 +84,7 @@ struct Root {
     std::uint64_t earliest_offset{};
     wire::Optional<wire::TranscriptSeal> seal{};
     std::vector<Gap> gaps{};
+    std::uint8_t gap_markers{};
     // Unknown fields plus immutable raw payloads, not a second known record.
     Record persistent_fields;
     static const std::uint32_t ID = 1U;
@@ -91,6 +92,7 @@ struct Root {
     static const std::uint32_t EARLIEST_OFFSET = 3U;
     static const std::uint32_t SEAL = 4U;
     static const std::uint32_t GAPS = 7U;
+    static const std::uint32_t GAP_MARKERS = 8U;
     static bool known_field(std::uint32_t id) {
         switch (id) {
         case 1U:
@@ -98,6 +100,7 @@ struct Root {
         case 3U:
         case 4U:
         case 7U:
+        case 8U:
             return true;
         default:
             return false;
@@ -128,6 +131,7 @@ struct RootRef {
     std::uint64_t earliest_offset;
     const wire::TranscriptSeal* seal;
     const std::vector<GapRef>& gaps;
+    std::uint8_t gap_markers;
     const Record& persistent_fields;
     std::vector<std::uint8_t> encode() const;
     std::string encode_file(std::uint16_t minor) const;
@@ -157,10 +161,15 @@ inline bool Root::decode(id_tlv::View bytes, Root* out, std::string* error) {
             return false;
         value.gaps.push_back(std::move(decoded));
     }
+    if (fields.has(8U)) {
+        if (!fields.get(8U, &value.gap_markers, error))
+            return false;
+    }
     fields.remove(1U);
     fields.remove(2U);
     fields.remove(3U);
     fields.remove(7U);
+    fields.remove(8U);
     value.persistent_fields = std::move(fields);
     *out = std::move(value);
     return true;
@@ -172,6 +181,7 @@ inline RootRef Root::as_ref(const std::vector<GapRef>& gaps) const {
         earliest_offset,
         seal.has ? &seal.value : nullptr,
         gaps,
+        gap_markers,
         persistent_fields
     };
 }
@@ -199,6 +209,7 @@ inline std::vector<std::uint8_t> RootRef::encode() const {
     for (const auto& value : gaps)
         gaps_bytes.push_back(value.encode());
     fields.set_raw(7U, id_tlv::encode(gaps_bytes, 0U));
+    fields.set(8U, gap_markers);
     return fields.bytes();
 }
 inline bool Root::decode_file(
@@ -210,13 +221,37 @@ inline bool Root::decode_file(
     id_tlv::View body;
     if (!id_tlv::store::decode_file(bytes, MAGIC, MAJOR, minor, &body, error))
         return false;
-    return decode(body, out, error);
+    if (!decode(body, out, error))
+        return false;
+    if (*minor < 1U) {
+        out->gap_markers = std::uint8_t{};
+        out->persistent_fields.remove(8U);
+    }
+    return true;
 }
 inline std::string Root::encode_file(std::uint16_t minor) const {
-    return id_tlv::store::encode_file(MAGIC, MAJOR, minor, encode());
+    auto body = encode();
+    if (minor < 1U) {
+        Record fields;
+        std::string error;
+        if (!fields.read(id_tlv::View{body.data(), body.size()}, &error))
+            throw std::runtime_error(error);
+        fields.remove(8U);
+        body = fields.bytes();
+    }
+    return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);
 }
 inline std::string RootRef::encode_file(std::uint16_t minor) const {
-    return id_tlv::store::encode_file(MAGIC, MAJOR, minor, encode());
+    auto body = encode();
+    if (minor < 1U) {
+        Record fields;
+        std::string error;
+        if (!fields.read(id_tlv::View{body.data(), body.size()}, &error))
+            throw std::runtime_error(error);
+        fields.remove(8U);
+        body = fields.bytes();
+    }
+    return id_tlv::store::encode_file(MAGIC, MAJOR, minor, body);
 }
 } // namespace cpp_transcript
 } // namespace store_layouts

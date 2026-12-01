@@ -239,10 +239,13 @@ pub mod broker_sessions {
         }
         pub fn decode_file(bytes: &[u8]) -> io::Result<(u16, Self)> {
             let (minor, body) = store::decode_file(bytes, MAGIC, MAJOR)?;
-            Ok((minor, Self::decode(body)?))
+            let value = Self::decode(body)?;
+            Ok((minor, value))
         }
         pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+            let fields = Record::decode(&self.encode()?)?;
+            let body = fields.encode()?;
+            store::encode_file(MAGIC, MAJOR, minor, &body)
         }
     }
     impl RootRef<'_> {
@@ -258,7 +261,9 @@ pub mod broker_sessions {
             fields.encode()
         }
         pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+            let fields = Record::decode(&self.encode()?)?;
+            let body = fields.encode()?;
+            store::encode_file(MAGIC, MAJOR, minor, &body)
         }
     }
 }
@@ -268,7 +273,7 @@ pub mod cpp_transcript {
     use std::io;
     pub const MAGIC: &[u8; 8] = b"REXTRSC\0";
     pub const MAJOR: u16 = 1;
-    pub const CURRENT_MINOR: u16 = 0;
+    pub const CURRENT_MINOR: u16 = 1;
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Gap {
         pub from_offset: u64,
@@ -333,6 +338,7 @@ pub mod cpp_transcript {
         pub earliest_offset: u64,
         pub seal: Option<crate::wire_contract::TranscriptSeal>,
         pub gaps: Vec<Gap>,
+        pub gap_markers: u8,
         /// Unknown fields and immutable raw payloads only; never a copy of the complete known record.
         pub persistent_fields: Record,
     }
@@ -343,16 +349,18 @@ pub mod cpp_transcript {
         pub earliest_offset: u64,
         pub seal: Option<&'a crate::wire_contract::TranscriptSeal>,
         pub gaps: &'a [GapRef<'a>],
+        pub gap_markers: u8,
         pub persistent_fields: &'a Record,
     }
     impl Root {
-        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 7];
+        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 7, 8];
         pub const RAW_FIELDS: &'static [u32] = &[4];
         pub const ID: u32 = 1;
         pub const TOTAL_BYTES: u32 = 2;
         pub const EARLIEST_OFFSET: u32 = 3;
         pub const SEAL: u32 = 4;
         pub const GAPS: u32 = 7;
+        pub const GAP_MARKERS: u32 = 8;
         pub fn decode(bytes: &[u8]) -> io::Result<Self> {
             let fields = Record::decode(bytes)?;
             let gaps = fields
@@ -366,6 +374,7 @@ pub mod cpp_transcript {
                 earliest_offset: fields.required(3)?,
                 seal: fields.optional(4)?,
                 gaps,
+                gap_markers: fields.optional(8)?.unwrap_or_default(),
                 persistent_fields: fields,
             };
             for id in Self::KNOWN_FIELDS {
@@ -382,6 +391,7 @@ pub mod cpp_transcript {
                 earliest_offset: self.earliest_offset,
                 seal: self.seal.as_ref(),
                 gaps,
+                gap_markers: self.gap_markers,
                 persistent_fields: &self.persistent_fields,
             }
         }
@@ -395,10 +405,20 @@ pub mod cpp_transcript {
         }
         pub fn decode_file(bytes: &[u8]) -> io::Result<(u16, Self)> {
             let (minor, body) = store::decode_file(bytes, MAGIC, MAJOR)?;
-            Ok((minor, Self::decode(body)?))
+            let mut value = Self::decode(body)?;
+            if minor < 1 {
+                value.gap_markers = Default::default();
+                value.persistent_fields.remove(8);
+            }
+            Ok((minor, value))
         }
         pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+            let mut fields = Record::decode(&self.encode()?)?;
+            if minor < 1 {
+                fields.remove(8);
+            }
+            let body = fields.encode()?;
+            store::encode_file(MAGIC, MAJOR, minor, &body)
         }
     }
     impl RootRef<'_> {
@@ -424,10 +444,16 @@ pub mod cpp_transcript {
                 .map(|value| value.encode().map(Binary))
                 .collect::<io::Result<Vec<_>>>()?;
             fields.set_raw(7, value::encode(&gaps, 0).map_err(io::Error::other)?);
+            fields.set(8, &self.gap_markers)?;
             fields.encode()
         }
         pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+            let mut fields = Record::decode(&self.encode()?)?;
+            if minor < 1 {
+                fields.remove(8);
+            }
+            let body = fields.encode()?;
+            store::encode_file(MAGIC, MAJOR, minor, &body)
         }
     }
 }
@@ -438,7 +464,7 @@ pub mod rust_transcript {
     use std::io;
     pub const MAGIC: &[u8; 8] = b"REXTRSR\0";
     pub const MAJOR: u16 = 1;
-    pub const CURRENT_MINOR: u16 = 0;
+    pub const CURRENT_MINOR: u16 = 1;
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u8)]
     pub enum GapReason {
@@ -526,6 +552,7 @@ pub mod rust_transcript {
         pub earliest_offset: u64,
         pub seal: Option<crate::wire_contract::TranscriptSeal>,
         pub gaps: Vec<Gap>,
+        pub gap_markers: u8,
         /// Unknown fields and immutable raw payloads only; never a copy of the complete known record.
         pub persistent_fields: Record,
     }
@@ -536,16 +563,18 @@ pub mod rust_transcript {
         pub earliest_offset: u64,
         pub seal: Option<&'a crate::wire_contract::TranscriptSeal>,
         pub gaps: &'a [GapRef<'a>],
+        pub gap_markers: u8,
         pub persistent_fields: &'a Record,
     }
     impl Root {
-        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 7];
+        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4, 7, 8];
         pub const RAW_FIELDS: &'static [u32] = &[4];
         pub const ID: u32 = 1;
         pub const TOTAL_BYTES: u32 = 2;
         pub const EARLIEST_OFFSET: u32 = 3;
         pub const SEAL: u32 = 4;
         pub const GAPS: u32 = 7;
+        pub const GAP_MARKERS: u32 = 8;
         pub fn decode(bytes: &[u8]) -> io::Result<Self> {
             let fields = Record::decode(bytes)?;
             let gaps = fields
@@ -559,6 +588,7 @@ pub mod rust_transcript {
                 earliest_offset: fields.required(3)?,
                 seal: fields.optional(4)?,
                 gaps,
+                gap_markers: fields.optional(8)?.unwrap_or_default(),
                 persistent_fields: fields,
             };
             for id in Self::KNOWN_FIELDS {
@@ -575,6 +605,7 @@ pub mod rust_transcript {
                 earliest_offset: self.earliest_offset,
                 seal: self.seal.as_ref(),
                 gaps,
+                gap_markers: self.gap_markers,
                 persistent_fields: &self.persistent_fields,
             }
         }
@@ -588,10 +619,20 @@ pub mod rust_transcript {
         }
         pub fn decode_file(bytes: &[u8]) -> io::Result<(u16, Self)> {
             let (minor, body) = store::decode_file(bytes, MAGIC, MAJOR)?;
-            Ok((minor, Self::decode(body)?))
+            let mut value = Self::decode(body)?;
+            if minor < 1 {
+                value.gap_markers = Default::default();
+                value.persistent_fields.remove(8);
+            }
+            Ok((minor, value))
         }
         pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+            let mut fields = Record::decode(&self.encode()?)?;
+            if minor < 1 {
+                fields.remove(8);
+            }
+            let body = fields.encode()?;
+            store::encode_file(MAGIC, MAJOR, minor, &body)
         }
     }
     impl RootRef<'_> {
@@ -617,10 +658,16 @@ pub mod rust_transcript {
                 .map(|value| value.encode().map(Binary))
                 .collect::<io::Result<Vec<_>>>()?;
             fields.set_raw(7, value::encode(&gaps, 0).map_err(io::Error::other)?);
+            fields.set(8, &self.gap_markers)?;
             fields.encode()
         }
         pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+            let mut fields = Record::decode(&self.encode()?)?;
+            if minor < 1 {
+                fields.remove(8);
+            }
+            let body = fields.encode()?;
+            store::encode_file(MAGIC, MAJOR, minor, &body)
         }
     }
 }
@@ -669,10 +716,13 @@ pub mod transcript_owner {
         }
         pub fn decode_file(bytes: &[u8]) -> io::Result<(u16, Self)> {
             let (minor, body) = store::decode_file(bytes, MAGIC, MAJOR)?;
-            Ok((minor, Self::decode(body)?))
+            let value = Self::decode(body)?;
+            Ok((minor, value))
         }
         pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+            let fields = Record::decode(&self.encode()?)?;
+            let body = fields.encode()?;
+            store::encode_file(MAGIC, MAJOR, minor, &body)
         }
     }
     impl RootRef<'_> {
@@ -682,7 +732,9 @@ pub mod transcript_owner {
             fields.encode()
         }
         pub fn encode_file(&self, minor: u16) -> io::Result<Vec<u8>> {
-            store::encode_file(MAGIC, MAJOR, minor, &self.encode()?)
+            let fields = Record::decode(&self.encode()?)?;
+            let body = fields.encode()?;
+            store::encode_file(MAGIC, MAJOR, minor, &body)
         }
     }
 }
@@ -749,6 +801,7 @@ mod baseline_tests {
                 reason: rust_transcript::GapReason::SinkOutage,
                 persistent_fields: Record::default(),
             }],
+            gap_markers: 0,
             persistent_fields: Record::default(),
         };
         let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
@@ -768,6 +821,7 @@ mod baseline_tests {
                 reason: "gap".into(),
                 persistent_fields: Record::default(),
             }],
+            gap_markers: 0,
             persistent_fields: Record::default(),
         };
         let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0d\x01\x0b\x01\x01\x03\x02\x01\x08\x03\x03gap";
@@ -821,6 +875,7 @@ mod baseline_tests {
             earliest_offset: 0,
             seal: Some(&seal),
             gaps: &gaps,
+            gap_markers: 0,
             persistent_fields: &preserved,
         };
         let bytes = writer.encode_file(7).unwrap();
@@ -838,7 +893,7 @@ mod baseline_tests {
                 .0,
             vec![2, 253, 1]
         );
-        for known in [1, 2, 3, 7] {
+        for known in [1, 2, 3, 7, 8] {
             assert!(
                 decoded
                     .persistent_fields

@@ -7,6 +7,12 @@
       "wire": "bad_request"
     },
     {
+      "kind": "invalid_input",
+      "retryable": false,
+      "variant": "InvalidWorkdir",
+      "wire": "invalid_workdir"
+    },
+    {
       "kind": "permission_denied",
       "retryable": false,
       "variant": "Unauthorized",
@@ -227,6 +233,12 @@
       "retryable": false,
       "variant": "FileToolsDisabled",
       "wire": "file_tools_disabled"
+    },
+    {
+      "kind": "unsupported",
+      "retryable": false,
+      "variant": "TranscriptSinkDisabled",
+      "wire": "transcript_sink_disabled"
     },
     {
       "kind": "invalid_input",

@@ -36,7 +36,8 @@ inline void attach_errno(remote_exec::wire::Error& error, int code) {
     error.system.has = true;
     error.system.value.os_code.has = true;
     error.system.value.os_code.value = code;
-    error.system.value.kind = code == ENOENT || code == ENOTDIR ? "not_found"
+    error.system.value.kind = code == ENOENT                    ? "not_found"
+                              : code == ENOTDIR                 ? "not_a_directory"
                               : code == EACCES || code == EPERM ? "permission_denied"
                               : code == EINTR                   ? "interrupted"
                               : code == EINVAL                  ? "invalid_input"

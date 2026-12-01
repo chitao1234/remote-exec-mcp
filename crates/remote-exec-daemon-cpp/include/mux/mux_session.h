@@ -15,7 +15,9 @@
 #include "core/owned_bytes.h"
 #include "core/stream.h"
 #include "exec/exec_replay_log.h"
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
 #include "exec/transcript_store.h"
+#endif
 #include "generated/contract.h"
 #include "generated/wire_types.h"
 #include "mux/envelope.h"
@@ -43,7 +45,9 @@ class MuxRpc;
 struct ExecAttachState;
 struct ExecStartup;
 struct ExecRequestInterest;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
 struct TranscriptSinkState;
+#endif
 struct TransferExportState;
 struct TransferImportState;
 struct RpcResponseRead;
@@ -63,7 +67,9 @@ public:
         std::shared_ptr<MuxForwardRegistry> forward_registry;
         std::vector<std::string> allowed_brokers;
         std::function<std::string()> authenticated_broker_id;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
         std::shared_ptr<TranscriptStore> transcript_store;
+#endif
         BlockingPool* pool;
         EventLoop* loop;
         std::uint64_t connection_id;
@@ -104,7 +110,18 @@ public:
 
 private:
     // Derived from the existing loop-owned handlers, never stored separately.
-    enum class StreamRole { None, Control, Request, Exec, Transcript, Export, Import, Forward };
+    enum class StreamRole {
+        None,
+        Control,
+        Request,
+        Exec,
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
+        Transcript,
+#endif
+        Export,
+        Import,
+        Forward
+    };
     StreamRole stream_role(std::uint32_t stream_id) const;
     struct StreamState {
         StreamState()
@@ -156,6 +173,7 @@ private:
         remote_exec::contract::MessageKind kind,
         OwnedBytes body
     );
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     void dispatch_transcript_open(std::uint32_t stream_id, OwnedBytes body);
     void handle_transcript_sink_data(std::uint32_t stream_id, OwnedBytes data);
     void process_transcript_sink(std::uint32_t stream_id);
@@ -174,11 +192,14 @@ private:
     );
     void close_transcript_input(std::uint32_t stream_id);
     void writable_transcript(std::uint32_t stream_id);
+#endif
     void close_transfer_input(std::uint32_t stream_id);
     void writable_transfer(std::uint32_t stream_id);
     void process_transfer_import_input(std::uint32_t stream_id);
     void process_transfer_export_input(std::uint32_t stream_id);
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     void drop_transcript_sink(std::uint32_t stream_id);
+#endif
     void dispatch_exec_open(std::uint32_t stream_id, const OwnedBytes& body);
     void dispatch_exec_attach(std::uint32_t stream_id, const remote_exec::wire::ExecResume& attach);
     void begin_exec_output(const std::shared_ptr<ExecAttachState>& state);
@@ -259,7 +280,9 @@ private:
     };
     std::map<std::uint32_t, StreamIdle> stream_idle_;
     std::map<std::uint32_t, std::shared_ptr<ExecAttachState>> exec_attaches_;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     std::map<std::uint32_t, std::shared_ptr<TranscriptSinkState>> transcript_sinks_;
+#endif
     std::map<std::uint32_t, std::shared_ptr<TransferExportState>> transfer_exports_;
     std::map<std::uint32_t, std::shared_ptr<TransferImportState>> transfer_imports_;
     std::shared_ptr<MuxForwardManager> forward_;

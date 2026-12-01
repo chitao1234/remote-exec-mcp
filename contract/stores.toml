@@ -61,7 +61,7 @@ fields = [
 module = "rust_transcript"
 magic = "REXTRSR\u0000"
 major = 1
-minor = 0
+minor = 1
 root = "Root"
 # Unix timestamps and a closed numeric gap reason are specific to this store.
 
@@ -86,13 +86,14 @@ fields = [
   { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
   # Fields 5/6 held timestamps. Retention age is reconstructed from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
+  { name = "gap_markers", id = 8, type = "u8", presence = "defaulted", since_minor = 1 },
 ]
 
 [store.CppTranscript]
 module = "cpp_transcript"
 magic = "REXTRSC\u0000"
 major = 1
-minor = 0
+minor = 1
 root = "Root"
 cpp = true
 # C++ retains monotonic timestamps and string reasons. Do not merge this store
@@ -115,4 +116,5 @@ fields = [
   { name = "seal", id = 4, type = "TranscriptSeal", presence = "optional", preserve_raw = true },
   # Fields 5/6 held timestamps. Retention age is reconstructed from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
+  { name = "gap_markers", id = 8, type = "u8", presence = "defaulted", since_minor = 1 },
 ]

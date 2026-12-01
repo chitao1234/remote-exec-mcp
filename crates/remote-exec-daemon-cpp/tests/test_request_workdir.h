@@ -306,7 +306,7 @@ inline void run() {
             config.exec_replay,
             config.daemon_id
         );
-        MuxService service(config, metadata, &exec, &pool, {&loop}, [](std::size_t) {}, {}, &rpc);
+        MuxService service(config, metadata, &exec, &pool, {&loop}, [](std::size_t) {}, &rpc);
         std::thread owner([&]() { loop.run(); });
         Connection client(Mode::Client);
         UniqueSocket peer(connect_mux_service(service, loop, 1U, "workdir-owner", client));

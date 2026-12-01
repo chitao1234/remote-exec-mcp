@@ -594,6 +594,21 @@ pub(super) async fn transcript(
             total_bytes: opened.total_bytes,
             earliest_offset: opened.earliest_offset,
             seal: opened.seal,
+            gaps: Some(
+                opened
+                    .gaps
+                    .into_iter()
+                    .map(|gap| GapInfo {
+                        from_offset: gap.from_offset,
+                        to_offset: gap.to_offset,
+                        reason: match gap.reason {
+                            remote_exec_host::exec::transcript_store::TranscriptGapReason::TranscriptTrim => GapReason::TranscriptTrim,
+                            remote_exec_host::exec::transcript_store::TranscriptGapReason::ReplayOverflow => GapReason::ReplayOverflow,
+                            remote_exec_host::exec::transcript_store::TranscriptGapReason::SinkOutage => GapReason::SinkOutage,
+                        },
+                    })
+                    .collect(),
+            ),
         },
     )
     .await?;

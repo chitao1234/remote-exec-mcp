@@ -15,7 +15,9 @@
 #include "core/event_loop.h"
 #include "core/reconnect_diagnostics.h"
 #include "core/stream.h"
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
 #include "exec/transcript_store.h"
+#endif
 #include "platform/socket.h"
 #include "runtime/app_state.h"
 
@@ -61,7 +63,9 @@ private:
     void stop_shard(std::size_t shard);
     void finalize();
     void schedule_reverse_connect();
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     void schedule_transcript_maintenance();
+#endif
     void start_reverse_connect();
     void reverse_attempt_finished(bool success);
     void reverse_candidate_failed(
@@ -87,7 +91,9 @@ private:
     std::shared_ptr<TlsContext> tls_server_context_;
     std::shared_ptr<TlsContext> tls_client_context_;
     std::unique_ptr<ExecService> exec_;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     std::shared_ptr<TranscriptStore> transcript_store_;
+#endif
     std::unique_ptr<MuxRpc> mux_rpc_;
     std::unique_ptr<MuxService> mux_;
     UniqueSocket listener_;
@@ -101,7 +107,9 @@ private:
     bool reverse_mux_active_;
     bool reverse_mux_connect_in_progress_;
     EventLoop::Timer reverse_retry_timer_;
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     EventLoop::Timer transcript_maintenance_timer_;
+#endif
     std::uint64_t next_reverse_id_;
     std::vector<std::weak_ptr<ReverseConn>> reverse_connections_;
     std::vector<ReconnectDiagnostics> reverse_diagnostics_;

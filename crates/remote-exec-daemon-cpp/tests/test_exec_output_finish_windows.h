@@ -142,7 +142,7 @@ inline void run() {
         );
         AppSandboxState sandbox;
         MuxRpc rpc(config, metadata, sandbox);
-        MuxService service(config, metadata, &exec, &pool, {&loop}, [](std::size_t) {}, {}, &rpc);
+        MuxService service(config, metadata, &exec, &pool, {&loop}, [](std::size_t) {}, &rpc);
         std::thread owner([&]() { loop.run(); });
         Connection client(Mode::Client);
         UniqueSocket peer(connect_mux_service(service, loop, 1U, "output-finish-owner", client));

@@ -113,6 +113,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "transcript-store")]
     async fn transcript_root_uses_a_short_lock_and_releases_it_with_the_store() {
         use crate::exec::transcript_store::{TranscriptConfig, TranscriptStore};
 

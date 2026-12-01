@@ -227,6 +227,7 @@ impl DaemonClient {
         public_session_id: &str,
         mode: remote_exec_proto::wire_contract::TranscriptOpenMode,
         from_offset: u64,
+        gaps_from_offset: u64,
     ) -> Result<
         Option<(
             remote_exec_mux::MuxStream,
@@ -236,7 +237,7 @@ impl DaemonClient {
     > {
         let link = self.rpc_link()?;
         if link.supports_transcript_sink() {
-            link.open_transcript_sink(public_session_id, mode, from_offset)
+            link.open_transcript_sink(public_session_id, mode, from_offset, gaps_from_offset)
                 .await
         } else {
             Ok(None)

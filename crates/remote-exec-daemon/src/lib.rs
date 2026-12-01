@@ -57,7 +57,9 @@ pub async fn serve_mux_connection(
 }
 
 pub fn target_info_response(state: &AppState) -> TargetInfoResponse {
-    remote_exec_host::target_info_response(state, env!("REMOTE_EXEC_BUILD_VERSION"))
+    let mut info = remote_exec_host::target_info_response(state, env!("REMOTE_EXEC_BUILD_VERSION"));
+    info.supports_transcript_sink &= cfg!(feature = "transcript-sink");
+    info
 }
 
 pub async fn run_until<F>(config: ValidatedDaemonConfig, shutdown: F) -> Result<()>
@@ -81,6 +83,7 @@ where
     tls::install_crypto_provider()?;
     let _state_lock = remote_exec_host::state_lock::StateLock::acquire(&daemon_config.state_dir())?;
     let state = remote_exec_host::build_runtime_state(daemon_config.as_ref().into())?;
+    #[cfg(feature = "transcript-sink")]
     state.set_transcript_config_with_owner_limit(
         daemon_config.exec_output.clone(),
         daemon_config.max_transcript_bytes_per_broker,
@@ -121,6 +124,7 @@ where
     tls::install_crypto_provider()?;
     let _state_lock = remote_exec_host::state_lock::StateLock::acquire(&daemon_config.state_dir())?;
     let state = remote_exec_host::build_runtime_state(daemon_config.as_ref().into())?;
+    #[cfg(feature = "transcript-sink")]
     state.set_transcript_config_with_owner_limit(
         daemon_config.exec_output.clone(),
         daemon_config.max_transcript_bytes_per_broker,

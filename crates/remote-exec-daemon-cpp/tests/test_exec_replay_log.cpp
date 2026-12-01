@@ -20,7 +20,9 @@
 #include "exec/exec_replay_log.h"
 #include "exec/exec_replay_root.h"
 #include "exec/exec_types.h"
+#ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
 #include "exec/transcript_store.h"
+#endif
 #include "generated/store_layouts.h"
 #include "platform/path_utils.h"
 #include "test_exec_wire.h"
@@ -35,7 +37,8 @@ test_fs::path make_root(const std::string& name) {
     return root;
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 namespace disk_layout = remote_exec::store_layouts::cpp_transcript;
 remote_exec::id_tlv::store::Record read_disk_record(
     const test_fs::path& path,
@@ -343,7 +346,8 @@ void test_large_replay_write_crosses_ring_and_utf8_boundaries() {
     test_fs::remove_all(root);
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_bulk_transcript_append_preserves_overlap_and_offsets() {
     const auto root = make_root("cpp-transcript-bulk-append");
     TranscriptStore::Config config;
@@ -607,7 +611,8 @@ void test_replay_final_owner_removes_unregistered_capture() {
     test_fs::remove_all(root);
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_root_lock_has_a_short_name_and_one_owner() {
     const auto root = make_root("cpp-transcript-lock");
     TranscriptStore::Config config;
@@ -634,6 +639,9 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
     TranscriptStore::Config config;
     config.dir = root.string();
     std::string error;
+    const std::string gap_marker(
+        "\n[remote-exec: output gap 3..100; 97 bytes unavailable; replay_overflow]\n"
+    );
     {
         TranscriptStore store(config);
         TranscriptOpenResult opened;
@@ -669,7 +677,9 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
             &error,
             &file
         ));
-        TEST_ASSERT(bytes == "END" && from == 100U && file == 3U && total == 103U);
+        TEST_ASSERT(
+            bytes == "END" && from == 100U && file == 3U + gap_marker.size() && total == 103U
+        );
         TEST_ASSERT(store.seal("test-broker", "prefix", test_exec::seal(103U), &error));
         TEST_ASSERT(store.create_session("test-broker", "tail", &opened, &error));
         TEST_ASSERT(store.record_gap("test-broker", "tail", 0U, 100U, "replay_overflow", &error));
@@ -682,10 +692,16 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
         TEST_ASSERT(
             opened.seal && opened.seal->captured_through == 103U && opened.received_offset == 103U
         );
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(opened.path))), ("preEND"));
+        TEST_ASSERT_EQ(
+            (test_fs::read_file_bytes(test_fs::path(opened.path))),
+            ("pre\n[remote-exec: output gap 3..100; 97 bytes unavailable; replay_overflow]\nEND")
+        );
         TEST_ASSERT(store.open_session("test-broker", "tail", &opened, &error));
         TEST_ASSERT_EQ((opened.received_offset), (103U));
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(opened.path))), ("END"));
+        TEST_ASSERT_EQ(
+            (test_fs::read_file_bytes(test_fs::path(opened.path))),
+            ("\n[remote-exec: output gap 0..100; 100 bytes unavailable; replay_overflow]\nEND")
+        );
     }
 }
 
@@ -742,7 +758,10 @@ void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
             && remote_exec::id_tlv::encode(*opened.seal, 0U)
                    == remote_exec::id_tlv::encode(seal, 0U)
         );
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(opened.path))), ("preEND"));
+        TEST_ASSERT_EQ(
+            (test_fs::read_file_bytes(test_fs::path(opened.path))),
+            ("pre\n[remote-exec: output gap 3..8; 5 bytes unavailable; sink_outage]\nEND")
+        );
     }
     std::uint16_t minor;
     fields = read_disk_record(path, &minor);
@@ -835,7 +854,10 @@ void test_transcript_control_characters_survive_metadata_reopen() {
             && remote_exec::id_tlv::encode(*opened.seal, 0U)
                    == remote_exec::id_tlv::encode(seal, 0U)
         );
-        TEST_ASSERT_EQ((test_fs::read_file_bytes(test_fs::path(path))), ("preEND"));
+        TEST_ASSERT_EQ(
+            (test_fs::read_file_bytes(test_fs::path(path))),
+            ("pre\n[remote-exec: output gap 3..8; 5 bytes unavailable; missing%08%0C%01]\nEND")
+        );
         std::string bytes;
         std::uint64_t from, total, earliest;
         TEST_ASSERT(
@@ -933,7 +955,8 @@ void test_discard_requires_actual_file_removal_and_can_retry() {
     TEST_ASSERT(log.discard_files());
 }
 
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
 void test_transcript_cleanup_tries_all_paths_and_retains_failed_entry() {
     const auto root = make_root("cpp-transcript-cleanup-errors");
     TranscriptStore::Config config;
@@ -1314,7 +1337,8 @@ void test_source_io_waits_for_pool_capacity_and_serializes_work() {
 
 int main() {
     TEST_SUITE("exec-replay-log");
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported()) {
         test_bulk_transcript_append_preserves_overlap_and_offsets();
         test_capture_acceptance_wakes_without_polling_and_completes_once();
@@ -1331,7 +1355,8 @@ int main() {
     test_failed_replay_write_does_not_publish_or_read_invalid_output();
 #endif
     test_discard_requires_actual_file_removal_and_can_retry();
-#if !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
+#if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
+    && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported()) {
         test_transcript_root_lock_has_a_short_name_and_one_owner();
         test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();

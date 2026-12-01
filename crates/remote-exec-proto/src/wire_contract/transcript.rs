@@ -21,6 +21,9 @@ pub struct TranscriptOpen {
     /// Known logical end used only when continuing an absent archive.
     #[serde(default)]
     pub from_offset: u64,
+    /// Return known gaps intersecting this logical offset and later.
+    #[serde(default)]
+    pub gaps_from_offset: u64,
 }
 
 /// Result of opening a transcript.
@@ -37,6 +40,9 @@ pub struct TranscriptOpenResult {
     /// Immutable sealed result, if finalization has been saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seal: Option<TranscriptSeal>,
+    /// Present on protocol minor 2 and later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gaps: Option<Vec<GapInfo>>,
 }
 
 /// Header for an append frame. The payload follows the header.
@@ -117,4 +123,47 @@ pub struct ReplayInfo {
     pub earliest_offset: u64,
     /// Total bytes produced.
     pub total_bytes: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id_tlv::value::{decode, encode};
+
+    #[test]
+    fn transcript_gap_listing_is_optional_until_minor_two() {
+        let open = TranscriptOpen {
+            public_session_id: "session".into(),
+            mode: TranscriptOpenMode::Resume,
+            from_offset: 0,
+            gaps_from_offset: 12,
+        };
+        let minor_one = encode(&open, 1).unwrap();
+        let decoded: TranscriptOpen = decode(&minor_one, 1).unwrap();
+        assert_eq!(decoded.gaps_from_offset, 0);
+
+        let minor_two = encode(&open, 2).unwrap();
+        let decoded: TranscriptOpen = decode(&minor_two, 2).unwrap();
+        assert_eq!(decoded.gaps_from_offset, 12);
+
+        let result = TranscriptOpenResult {
+            path: "session.log".into(),
+            received_offset: 20,
+            total_bytes: 20,
+            earliest_offset: 0,
+            seal: None,
+            gaps: Some(vec![GapInfo {
+                from_offset: 12,
+                to_offset: 16,
+                reason: GapReason::ReplayOverflow,
+            }]),
+        };
+        let minor_one = encode(&result, 1).unwrap();
+        let decoded: TranscriptOpenResult = decode(&minor_one, 1).unwrap();
+        assert_eq!(decoded.gaps, None);
+
+        let minor_two = encode(&result, 2).unwrap();
+        let decoded: TranscriptOpenResult = decode(&minor_two, 2).unwrap();
+        assert_eq!(decoded.gaps, result.gaps);
+    }
 }

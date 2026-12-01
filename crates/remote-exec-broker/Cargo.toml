@@ -27,7 +27,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
 futures-util = { workspace = true }
-remote-exec-host = { path = "../remote-exec-host", default-features = false }
+remote-exec-host = { path = "../remote-exec-host", default-features = false, features = ["transcript-store"] }
 remote-exec-daemon = { path = "../remote-exec-daemon", default-features = false }
 remote-exec-mux = { path = "../remote-exec-mux" }
 remote-exec-pki = { path = "../remote-exec-pki", optional = true }
@@ -53,7 +53,7 @@ yamux = { workspace = true }
 [dev-dependencies]
 gethostname = { workspace = true }
 image = { workspace = true }
-remote-exec-daemon = { path = "../remote-exec-daemon", default-features = false, features = ["test-support", "tls"] }
+remote-exec-daemon = { path = "../remote-exec-daemon", default-features = false, features = ["test-support", "tls", "transcript-sink"] }
 remote-exec-pki = { path = "../remote-exec-pki" }
 remote-exec-test-support = { path = "../remote-exec-test-support" }
 tar = { workspace = true }
