@@ -16,6 +16,7 @@ use crate::rpc::RpcErrorCode;
 pub fn kind_name(kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::NotFound => "not_found",
+        ErrorKind::NotADirectory => "not_a_directory",
         ErrorKind::PermissionDenied => "permission_denied",
         ErrorKind::ConnectionRefused => "connection_refused",
         ErrorKind::ConnectionReset => "connection_reset",
@@ -120,6 +121,7 @@ mod tests {
     fn io_error_kind_names_are_stable() {
         for (kind, name) in [
             (ErrorKind::NotFound, "not_found"),
+            (ErrorKind::NotADirectory, "not_a_directory"),
             (ErrorKind::PermissionDenied, "permission_denied"),
             (ErrorKind::ConnectionRefused, "connection_refused"),
             (ErrorKind::ConnectionReset, "connection_reset"),

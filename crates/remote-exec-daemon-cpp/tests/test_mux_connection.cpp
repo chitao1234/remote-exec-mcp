@@ -103,6 +103,10 @@ void test_typed_message_binding() {
     const auto failed = MuxRpc::Result::failure(failure, 0U);
     TEST_ASSERT(failed.error() && failed.error()->code == failure.code);
     TEST_ASSERT_EQ((failed.error()->message), (failure.message));
+    remote_exec::wire::Error not_directory;
+    attach_errno(not_directory, ENOTDIR);
+    TEST_ASSERT(not_directory.system.has);
+    TEST_ASSERT_EQ((not_directory.system.value.kind), ("not_a_directory"));
     try {
         try {
             throw std::runtime_error("native read failed with errno 5");
@@ -2917,6 +2921,8 @@ void test_exec_rpc_over_mux() {
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
         const auto error = decode_tlv<remote_exec::wire::Error>(body);
         TEST_ASSERT_EQ((error.code), ("invalid_workdir"));
+        TEST_ASSERT(error.system.has);
+        TEST_ASSERT_EQ((error.system.value.kind), ("not_found"));
         const auto reason = error.details.get("reason");
         const auto workdir = error.details.get("workdir");
         TEST_ASSERT(reason && workdir);

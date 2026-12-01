@@ -777,8 +777,13 @@ mod tests {
         let file = temp.path().join("file");
         std::fs::write(&file, "not a directory").unwrap();
         let missing = temp.path().join("missing");
+        let child_of_file = file.join("child");
 
-        for (workdir, reason) in [(&missing, "not_found"), (&file, "not_directory")] {
+        for (workdir, reason, system_kind) in [
+            (&missing, "not_found", Some("not_found")),
+            (&file, "not_directory", None),
+            (&child_of_file, "not_directory", Some("not_a_directory")),
+        ] {
             let request = ExecStartRequest {
                 cmd: "true".into(),
                 workdir: Some(workdir.to_string_lossy().into_owned()),
@@ -804,6 +809,10 @@ mod tests {
                     .get("workdir")
                     .and_then(ExtensionValue::as_str),
                 Some(workdir.to_string_lossy().as_ref())
+            );
+            assert_eq!(
+                error.system.as_ref().map(|system| system.kind.as_str()),
+                system_kind
             );
         }
     }
