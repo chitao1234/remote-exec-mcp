@@ -27,11 +27,10 @@ esac
 
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 project_root=$(CDPATH= cd -- "$script_dir/.." && pwd)
-style="$project_root/.clang-format"
 
 find "$project_root/include" "$project_root/src" "$project_root/tests" \
     "$project_root/tools/supervisor" \
     -type f \
     \( -name '*.c' -o -name '*.h' \) \
     -print0 |
-    xargs -0 "$CLANG_FORMAT" "$@" "-style=file:$style"
+    xargs -0 "$CLANG_FORMAT" "$@"

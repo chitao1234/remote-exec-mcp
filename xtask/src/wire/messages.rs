@@ -145,7 +145,7 @@ pub(super) fn generate(
     )?;
     let cpp = crate::format_cpp(
         root,
-        "messages.h",
+        "crates/remote-exec-daemon-cpp/include/generated/messages.h",
         &render_cpp(contract, welcome_minor_field),
     )?;
     let rust_ok = crate::emit(
@@ -167,7 +167,11 @@ pub(super) fn generate(
         &["--edition", "2024"],
         &render_rust_fixture(contract),
     )?;
-    let cpp_fixture = crate::format_cpp(root, "wire_fixture.h", &render_cpp_fixture(contract))?;
+    let cpp_fixture = crate::format_cpp(
+        root,
+        "crates/remote-exec-daemon-cpp/tests/generated/wire_fixture.h",
+        &render_cpp_fixture(contract),
+    )?;
     let rust_fixture_ok = crate::emit(
         root,
         "crates/remote-exec-test-support/src/generated/wire_fixture.rs",

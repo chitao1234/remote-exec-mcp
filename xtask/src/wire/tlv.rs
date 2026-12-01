@@ -235,33 +235,36 @@ pub(super) fn generate_minor_fixture(root: &Path, check: bool) -> Result<bool> {
             _ => Default::default(),
         },
     )?;
-    let cpp_style = crate::cpp_style_arg(root);
     let outputs = [
         (
-            "minor_fixture_types.h",
             "crates/remote-exec-daemon-cpp/tests/generated/minor_fixture_types.h",
-            "clang-format",
-            ["-i", cpp_style.as_str()],
+            true,
             types,
         ),
         (
-            "minor_fixture_tlv.h",
             "crates/remote-exec-daemon-cpp/tests/generated/minor_fixture_tlv.h",
-            "clang-format",
-            ["-i", cpp_style.as_str()],
+            true,
             cpp,
         ),
         (
-            "minor_fixture_tlv.rs",
             "crates/remote-exec-proto/tests/fixtures/generated_minor_tlv.rs",
-            "rustfmt",
-            ["--edition", "2024"],
+            false,
             rust,
         ),
     ];
     let mut ok = true;
-    for (name, path, formatter, args, text) in outputs {
-        let formatted = crate::format_with(root, name, formatter, &args, &text)?;
+    for (path, clang, text) in outputs {
+        let formatted = if clang {
+            crate::format_clang(root, path, &text)?
+        } else {
+            crate::format_with(
+                root,
+                "minor_fixture_tlv.rs",
+                "rustfmt",
+                &["--edition", "2024"],
+                &text,
+            )?
+        };
         ok &= crate::emit(root, path, &formatted, check)?;
     }
     Ok(ok)

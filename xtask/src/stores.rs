@@ -82,7 +82,7 @@ pub fn generate(root: &Path, check: bool) -> Result<bool> {
         &["--edition", "2024"],
         &rust::render(&schema),
     )?;
-    let cpp = crate::format_cpp(root, "store_layouts.h", &cpp::render(&schema))?;
+    let cpp = crate::format_cpp(root, CPP_OUT, &cpp::render(&schema))?;
     let ok_rust = crate::emit(root, RUST_OUT, &rust, check)?;
     let ok_cpp = crate::emit(root, CPP_OUT, &cpp, check)?;
     Ok(ok_rust && ok_cpp)

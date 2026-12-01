@@ -95,9 +95,9 @@ pub fn generate(root: &Path, contract: &crate::Contract, check: bool) -> Result<
     let codecs_h = render_codecs_h(&ordered);
     let codecs_cpp = render_codecs_cpp(&ordered);
 
-    let types = crate::format_cpp(root, "wire_types.h", &types)?;
-    let codecs_h = crate::format_cpp(root, "wire_codecs.h", &codecs_h)?;
-    let codecs_cpp = crate::format_cpp(root, "wire_codecs.cpp", &codecs_cpp)?;
+    let types = crate::format_cpp(root, TYPES_OUT, &types)?;
+    let codecs_h = crate::format_cpp(root, CODECS_H_OUT, &codecs_h)?;
+    let codecs_cpp = crate::format_cpp(root, CODECS_CPP_OUT, &codecs_cpp)?;
 
     let mut ok = true;
     ok &= crate::emit(root, TYPES_OUT, &types, check)?;

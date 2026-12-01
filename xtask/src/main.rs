@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -115,7 +116,7 @@ fn main() -> Result<()> {
         &["--edition", "2024"],
         &render_rust(&contract),
     )?;
-    let cpp = format_cpp(&root, "contract.h", &render_cpp(&contract))?;
+    let cpp = format_cpp(&root, CPP_OUT, &render_cpp(&contract))?;
 
     // Validate message/type/schema associations before writing any tracked output.
     let ok_wire = wire::generate(&root, &contract, check)?;
@@ -558,36 +559,42 @@ fn render_cpp(contract: &Contract) -> String {
     out
 }
 
-const CPP_CLANG_FORMAT_STYLE: &str = "crates/remote-exec-daemon-cpp/.clang-format";
-const C_CLANG_FORMAT_STYLE: &str = "crates/remote-exec-daemon-c89/.clang-format";
-
-pub(crate) fn cpp_style_arg(root: &Path) -> String {
-    format!(
-        "-style=file:{}",
-        root.join(CPP_CLANG_FORMAT_STYLE).display()
-    )
+pub(crate) fn format_clang(root: &Path, output_relative: &str, raw: &str) -> Result<String> {
+    let assumed = root.join(output_relative);
+    let assumed_arg = format!("--assume-filename={}", assumed.display());
+    let mut child = Command::new("clang-format")
+        .arg(assumed_arg.as_str())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("run clang-format for {}", assumed.display()))?;
+    child
+        .stdin
+        .take()
+        .context("clang-format stdin unavailable")?
+        .write_all(raw.as_bytes())
+        .with_context(|| format!("write clang-format input for {}", assumed.display()))?;
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("wait for clang-format on {}", assumed.display()))?;
+    if !output.status.success() {
+        bail!(
+            "clang-format failed on {}: {}",
+            assumed.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    String::from_utf8(output.stdout)
+        .with_context(|| format!("clang-format output is not UTF-8 for {}", assumed.display()))
 }
 
-pub(crate) fn format_cpp(root: &Path, file_name: &str, raw: &str) -> Result<String> {
-    let style = cpp_style_arg(root);
-    format_with(
-        root,
-        file_name,
-        "clang-format",
-        &["-i", style.as_str()],
-        raw,
-    )
+pub(crate) fn format_cpp(root: &Path, output_relative: &str, raw: &str) -> Result<String> {
+    format_clang(root, output_relative, raw)
 }
 
-pub(crate) fn format_c(root: &Path, file_name: &str, raw: &str) -> Result<String> {
-    let style = format!("-style=file:{}", root.join(C_CLANG_FORMAT_STYLE).display());
-    format_with(
-        root,
-        file_name,
-        "clang-format",
-        &["-i", style.as_str()],
-        raw,
-    )
+pub(crate) fn format_c(root: &Path, output_relative: &str, raw: &str) -> Result<String> {
+    format_clang(root, output_relative, raw)
 }
 
 pub(crate) fn format_with(
