@@ -96,6 +96,14 @@ fn message(
         Some(StdinClosed) => "Input is closed for this session.",
         Some(StdinWriteTimeout) => "Writing to the session input timed out.",
         Some(ExecSessionLockTimeout) => "Waiting for session input access timed out.",
+        Some(InvalidWorkdir) => match reason {
+            Some("not_directory") => "The working directory is not a directory.",
+            Some("not_found") => "The working directory does not exist.",
+            Some("filename_encoding") => {
+                "The working directory cannot be represented using the host filename encoding."
+            }
+            _ => "The working directory is unavailable.",
+        },
         Some(RequestTimeout) if operation == Some("transfer") => "The transfer timed out.",
         Some(RequestTimeout) if operation == Some("transcript_sink") => {
             "The transcript sink request timed out."
@@ -332,6 +340,9 @@ fn message(
     if let Some(path) = details.get("path").and_then(ExtensionValue::as_str) {
         message.push_str(&format!(" File `{path}`."));
     }
+    if let Some(workdir) = details.get("workdir").and_then(ExtensionValue::as_str) {
+        message.push_str(&format!(" Working directory `{workdir}`."));
+    }
     if let Some(hunk) = details.get("hunk").and_then(ExtensionValue::as_uint) {
         message.push_str(&format!(" Hunk {hunk}."));
     }
@@ -411,6 +422,25 @@ mod tests {
 
         let legacy = Error::new(RpcErrorCode::StdinClosed, "legacy daemon detail");
         assert_eq!(render(legacy.clone()).message, legacy.message);
+    }
+
+    #[test]
+    fn renders_invalid_workdir_with_the_path_and_reason() {
+        let missing = Error::new(RpcErrorCode::InvalidWorkdir, "")
+            .with_extension("workdir", ExtensionValue::string("/work/missing"))
+            .with_extension("reason", ExtensionValue::string("not_found"));
+        assert_eq!(
+            render(missing).message,
+            "The working directory does not exist. Working directory `/work/missing`."
+        );
+
+        let not_directory = Error::new(RpcErrorCode::InvalidWorkdir, "")
+            .with_extension("workdir", ExtensionValue::string("/work/file"))
+            .with_extension("reason", ExtensionValue::string("not_directory"));
+        assert_eq!(
+            render(not_directory).message,
+            "The working directory is not a directory. Working directory `/work/file`."
+        );
     }
 
     #[test]

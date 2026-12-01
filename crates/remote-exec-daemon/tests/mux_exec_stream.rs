@@ -925,7 +925,7 @@ async fn invalid_request_is_rejected_before_stopping_a_capacity_victim() {
         (
             Some(fixture.workdir.join("missing").display().to_string()),
             Some(false),
-            "bad_request",
+            "invalid_workdir",
         ),
         (None, Some(true), "login_shell_disabled"),
     ] {

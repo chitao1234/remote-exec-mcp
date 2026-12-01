@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
+use std::{io, path::Path};
 
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest, ExecWarning, RpcErrorCode};
@@ -48,6 +49,7 @@ pub async fn exec_start_prepared_local_for_owner(
 ) -> Result<(ExecControlResponse, session::SessionCreationInterest), HostRpcError> {
     let reservation = state.reserve_exec_slot(owner, connection).await?;
     check_execution(owner, connection)?;
+    validate_workdir(&prepared.cwd)?;
     let daemon_session_id = crate::ids::new_exec_session_id();
     let session = session::spawn_with_windows_pty_backend_override(
         &prepared.command,
@@ -583,23 +585,17 @@ pub fn prepare_exec_start(
         ));
     }
     log_exec_start_request(state, &req);
-    let resolved_cwd =
-        resolve_workdir_for_operation(state, req.workdir.as_deref()).map_err(internal_error)?;
+    let requested_workdir = req
+        .workdir
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| state.config.default_workdir.clone());
+    let resolved_cwd = resolve_workdir_for_operation(state, req.workdir.as_deref())
+        .map_err(|_| invalid_workdir(&requested_workdir, "invalid_path", None))?;
     ensure_resolved_sandbox_access(state, SandboxAccess::ExecCwd, &resolved_cwd)
         .map_err(|err| logged_bad_request(RpcErrorCode::SandboxDenied, err.to_string()))?;
     let cwd = resolved_cwd.into_path_buf();
-    let cwd_metadata = std::fs::metadata(&cwd).map_err(|error| {
-        logged_bad_request(
-            RpcErrorCode::BadRequest,
-            format!("exec workdir `{}` is unavailable: {error}", cwd.display()),
-        )
-    })?;
-    if !cwd_metadata.is_dir() {
-        return Err(logged_bad_request(
-            RpcErrorCode::BadRequest,
-            format!("exec workdir `{}` is not a directory", cwd.display()),
-        ));
-    }
+    validate_workdir(&cwd)?;
     ensure_requested_tty_supported(state, req.tty)?;
     let login = resolve_login_request(state, req.login)?;
     let shell = shell::selected_shell(
@@ -629,6 +625,34 @@ pub fn prepare_exec_start(
         process_environment,
         tty: req.tty,
     })
+}
+
+fn validate_workdir(path: &Path) -> Result<(), HostRpcError> {
+    let metadata = std::fs::metadata(path).map_err(|error| {
+        let reason = match error.kind() {
+            io::ErrorKind::NotFound => "not_found",
+            io::ErrorKind::NotADirectory => "not_directory",
+            _ => "unavailable",
+        };
+        invalid_workdir(path, reason, Some(error))
+    })?;
+    if !metadata.is_dir() {
+        return Err(invalid_workdir(path, "not_directory", None));
+    }
+    Ok(())
+}
+
+fn invalid_workdir(path: &Path, reason: &str, cause: Option<io::Error>) -> HostRpcError {
+    let error = HostRpcError::new(RpcErrorCode::InvalidWorkdir, "")
+        .with_extension(
+            "workdir",
+            ExtensionValue::string(crate::host_path::display_path(path).into_owned()),
+        )
+        .with_extension("reason", ExtensionValue::string(reason));
+    match cause {
+        Some(cause) => remote_exec_proto::system_error::with_io(error, None, &cause),
+        None => error,
+    }
 }
 
 fn ensure_requested_tty_supported(state: &Arc<AppState>, tty: bool) -> Result<(), HostRpcError> {
@@ -718,6 +742,69 @@ mod tests {
             let result = input_write_error(error, queued);
             assert_eq!(result.code.as_str(), code.wire_value());
             assert_eq!(result.operation.as_deref(), Some("exec_write"));
+        }
+    }
+
+    #[test]
+    fn exec_start_classifies_missing_and_non_directory_workdirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            crate::build_runtime_state(crate::HostRuntimeConfig {
+                target: "workdir-test".into(),
+                daemon_id: "workdir-test".into(),
+                default_workdir: temp.path().to_path_buf(),
+                windows_posix_root: None,
+                sandbox: None,
+                enable_transfer_compression: false,
+                transfer_limits: Default::default(),
+                max_open_sessions: 1,
+                allow_login_shell: false,
+                allow_exec: true,
+                allow_apply_patch: false,
+                pty: crate::PtyMode::Auto,
+                default_shell: None,
+                yield_time: Default::default(),
+                exec_replay: crate::ExecReplayConfig {
+                    dir: temp.path().join("replay"),
+                    ..Default::default()
+                },
+                port_forward_limits: Default::default(),
+                experimental_apply_patch_target_encoding_autodetect: false,
+                process_environment: crate::ProcessEnvironment::capture_current(),
+            })
+            .unwrap(),
+        );
+        let file = temp.path().join("file");
+        std::fs::write(&file, "not a directory").unwrap();
+        let missing = temp.path().join("missing");
+
+        for (workdir, reason) in [(&missing, "not_found"), (&file, "not_directory")] {
+            let request = ExecStartRequest {
+                cmd: "true".into(),
+                workdir: Some(workdir.to_string_lossy().into_owned()),
+                shell: None,
+                tty: false,
+                login: Some(false),
+            };
+            let error = match prepare_exec_start(&state, request) {
+                Ok(_) => panic!("invalid workdir was accepted"),
+                Err(error) => error,
+            };
+            assert_eq!(
+                error.code.as_str(),
+                RpcErrorCode::InvalidWorkdir.wire_value()
+            );
+            assert_eq!(
+                error.details.get("reason").and_then(ExtensionValue::as_str),
+                Some(reason)
+            );
+            assert_eq!(
+                error
+                    .details
+                    .get("workdir")
+                    .and_then(ExtensionValue::as_str),
+                Some(workdir.to_string_lossy().as_ref())
+            );
         }
     }
 

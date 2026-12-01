@@ -128,6 +128,12 @@ ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr erro
                 "reason",
                 remote_exec::id_tlv::ExtensionValue::string(ex.reason)
             );
+        if (!ex.workdir.empty())
+            outcome.error.details.set(
+                "workdir",
+                remote_exec::id_tlv::ExtensionValue::string(utf8_text::diagnostic(ex.workdir))
+            );
+        attach_errno(outcome.error, ex.native_code);
         return outcome;
     } catch (...) {
         const auto message = exception_message(std::current_exception());
@@ -573,6 +579,7 @@ std::shared_ptr<ExecLaunch> ExecService::spawn_session(ExecStartRequestSpec spec
     const auto launch = std::make_shared<ExecLaunch>();
     const auto session = launch->session;
     session->id = make_session_id();
+    validate_exec_workdir(spec.workdir);
 #ifdef REMOTE_EXEC_CPP_TESTING
     if (process_for_testing)
         session->process = process_for_testing();

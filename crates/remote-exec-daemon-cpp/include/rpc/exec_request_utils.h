@@ -15,13 +15,17 @@ public:
         remote_exec::contract::ErrorKind kind,
         const std::string& code,
         const std::string& message,
-        const char* reason = nullptr
+        const char* reason = nullptr,
+        const std::string& workdir = std::string(),
+        int native_code = 0
     );
 
     remote_exec::contract::ErrorKind kind;
     std::string code;
     std::string message;
     std::string reason;
+    std::string workdir;
+    int native_code;
 };
 
 struct ExecPtySizeSpec {
@@ -49,4 +53,5 @@ ExecStartRequestSpec prepare_exec_start_request(
     const ExecRequestContext& context,
     const remote_exec::wire::ExecStartRequest& request
 );
+void validate_exec_workdir(const std::string& workdir);
 ExecWriteRequestSpec prepare_exec_write_request(const remote_exec::wire::ExecWriteStart& request);

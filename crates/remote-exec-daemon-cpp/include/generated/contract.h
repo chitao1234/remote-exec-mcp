@@ -656,6 +656,7 @@ struct ErrorSpec {
 
 constexpr ErrorSpec kErrorSpecs[] = {
     {"BadRequest", "bad_request", ErrorKind::InvalidInput, false},
+    {"InvalidWorkdir", "invalid_workdir", ErrorKind::InvalidInput, false},
     {"Unauthorized", "unauthorized", ErrorKind::PermissionDenied, false},
     {"UnknownSession", "unknown_session", ErrorKind::NotFound, false},
     {"ExecSessionLockTimeout", "exec_session_lock_timeout", ErrorKind::Timeout, true},

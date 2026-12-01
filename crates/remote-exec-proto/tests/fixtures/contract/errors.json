@@ -7,6 +7,12 @@
       "wire": "bad_request"
     },
     {
+      "kind": "invalid_input",
+      "retryable": false,
+      "variant": "InvalidWorkdir",
+      "wire": "invalid_workdir"
+    },
+    {
       "kind": "permission_denied",
       "retryable": false,
       "variant": "Unauthorized",

@@ -2897,6 +2897,37 @@ void test_exec_rpc_over_mux() {
     TEST_ASSERT_EQ((welcome_kind), (MessageKind::Welcome));
     activate_candidate(client, client_fd, control, welcome_body);
 
+    {
+        remote_exec::wire::ExecStartRequest invalid_workdir;
+        invalid_workdir.cmd = "true";
+        invalid_workdir.workdir.has = true;
+        invalid_workdir.workdir.value = (root / "missing-workdir").string();
+        std::uint32_t stream = 0U;
+        TEST_ASSERT(client.open_stream(&stream));
+        send_tlv(
+            client,
+            client_fd,
+            stream,
+            MessageKind::ExecOpen,
+            remote_exec::wire::ExecOpen::start(invalid_workdir)
+        );
+        MessageKind kind = MessageKind::Error;
+        std::vector<std::uint8_t> body;
+        TEST_ASSERT(read_one(client, client_fd, stream, &kind, &body));
+        TEST_ASSERT_EQ((kind), (MessageKind::Error));
+        const auto error = decode_tlv<remote_exec::wire::Error>(body);
+        TEST_ASSERT_EQ((error.code), ("invalid_workdir"));
+        const auto reason = error.details.get("reason");
+        const auto workdir = error.details.get("workdir");
+        TEST_ASSERT(reason && workdir);
+        std::string decoded_reason;
+        std::string decoded_workdir;
+        TEST_ASSERT(reason->get(remote_exec::id_tlv::ExtensionKind::String, &decoded_reason));
+        TEST_ASSERT(workdir->get(remote_exec::id_tlv::ExtensionKind::String, &decoded_workdir));
+        TEST_ASSERT_EQ((decoded_reason), ("not_found"));
+        TEST_ASSERT_EQ((decoded_workdir), ((root / "missing-workdir").string()));
+    }
+
     remote_exec::wire::ExecStartRequest unpublished;
     unpublished.cmd = "sleep 30";
     unpublished.tty = false;

@@ -58,6 +58,11 @@ wire = "bad_request"
 kind = "invalid_input"
 
 [[error]]
+variant = "InvalidWorkdir"
+wire = "invalid_workdir"
+kind = "invalid_input"
+
+[[error]]
 variant = "Unauthorized"
 wire = "unauthorized"
 kind = "permission_denied"
