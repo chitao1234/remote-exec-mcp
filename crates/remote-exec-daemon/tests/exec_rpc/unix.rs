@@ -208,7 +208,7 @@ async fn exec_start_rejects_explicit_login_when_disabled_by_config() {
     );
 
     assert_eq!(err.wire_code(), "login_shell_disabled");
-    assert!(err.message.is_empty());
+    assert_eq!(err.message, "login shells are disabled by daemon config");
 }
 
 #[tokio::test]
@@ -270,7 +270,7 @@ deny = ["/"]
     );
 
     assert_eq!(err.wire_code(), "sandbox_denied");
-    assert!(err.message.is_empty());
+    assert!(!err.message.is_empty());
 }
 
 #[tokio::test]
@@ -674,7 +674,7 @@ async fn exec_write_rejects_zero_pty_size() {
     );
 
     assert_eq!(err.wire_code(), "invalid_pty_size");
-    assert!(err.message.is_empty());
+    assert_eq!(err.message, "PTY rows and cols must be greater than zero");
 }
 
 #[tokio::test]

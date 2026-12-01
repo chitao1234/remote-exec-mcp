@@ -358,7 +358,7 @@ async fn write_stdin_keeps_session_after_retryable_daemon_error() {
         &first,
         "write_stdin",
         Some(DEFAULT_TEST_TARGET),
-        "request_timeout (timeout): temporary failure",
+        "request_timeout (timeout): The request timed out. temporary failure",
     );
     assert!(first.contains("request_timeout"));
 

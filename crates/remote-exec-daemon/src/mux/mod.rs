@@ -555,7 +555,7 @@ async fn prepare_forward(
                 &ForwardRegisterAck {
                     forward_id,
                     listen_endpoint,
-                    error: error.as_ref().map(|error| error.to_wire_facts()),
+                    error: error.as_ref().map(remote_exec_mux::domain_to_wire),
                 },
                 minor,
             )?)

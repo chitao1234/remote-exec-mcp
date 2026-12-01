@@ -501,7 +501,7 @@ mod export_terminal_tests {
         let error = message_codec::decode::<msg::Error>(&body, peer.protocol_minor()).unwrap();
         let error = remote_exec_mux::wire_to_domain(&error);
         assert_eq!(error.code.as_str(), RpcErrorCode::Internal.wire_value());
-        assert!(error.message.is_empty());
+        assert_eq!(error.message, "transfer export stream ended unexpectedly");
         assert!(matches!(
             read_frame(&mut peer).await,
             Err(remote_exec_mux::FrameError::Eof)

@@ -1,9 +1,9 @@
 use super::*;
-use remote_exec_mux::write_message;
+use remote_exec_mux::{write_error, write_message};
 use remote_exec_proto::generated::messages::message as msg;
 use std::pin::Pin;
 
-use remote_exec_mux::{FrameWrite, Framed, MuxError, read_frame, write_frame};
+use remote_exec_mux::{Framed, read_frame, write_frame};
 use remote_exec_proto::wire_contract::{Roots, TransferWarning};
 use tokio::io::DuplexStream;
 
@@ -205,16 +205,8 @@ fn unknown_unavailable() -> DomainError {
     error
 }
 
-async fn write_error<W: FrameWrite + ?Sized>(
-    stream: &mut W,
-    error: &DomainError,
-) -> Result<(), MuxError> {
-    let facts = DomainError::from_wire(&error.to_wire_facts());
-    remote_exec_mux::write_error(stream, &facts).await
-}
-
 fn wire_result(error: DomainError) -> DomainError {
-    DomainError::from_wire(&error.to_wire_facts())
+    DomainError::from_wire(&remote_exec_mux::domain_to_wire(&error))
 }
 
 #[tokio::test]
@@ -306,7 +298,7 @@ async fn source_error_receives_one_authoritative_destination_partial() {
     let (kind, body) = read_frame(&mut destination_peer).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
     let echoed = decode_wire_error(&body, 0).unwrap();
-    assert_eq!(echoed, DomainError::from_wire(&cause.to_wire_facts()));
+    assert_eq!(echoed, cause);
     let partial = TransferComplete {
         destination_state: DestinationState::Partial,
         committed_roots: vec![],

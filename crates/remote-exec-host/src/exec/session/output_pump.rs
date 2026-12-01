@@ -517,13 +517,12 @@ impl SessionOutput {
     }
 
     async fn fail_capture(&self, error: DomainError) {
-        let mut error = if error.operation.is_none() {
+        let error = if error.operation.is_none() {
             error.with_operation("exec_capture")
         } else {
             error
         };
         tracing::error!(%error, operation = ?error.operation, "exec capture failed");
-        error.message.clear();
         self.request_stop();
         if let Err(stop_error) = self.stop_process().await {
             tracing::error!(error = %format!("{stop_error:#}"), "failed to stop process after capture failure");
@@ -1220,7 +1219,7 @@ mod tests {
         };
         assert_eq!(failure.error.code, "file_read_failed");
         assert_eq!(failure.error.operation.as_deref(), Some("exec_capture"));
-        assert!(failure.error.message.is_empty());
+        assert_eq!(failure.error.message, "ReadFile failed: device error 1234");
         assert_eq!(failure.process_exit, Some(super::ProcessExit::Code(17)));
     }
 

@@ -103,6 +103,27 @@ void test_typed_message_binding() {
     const auto failed = MuxRpc::Result::failure(failure, 0U);
     TEST_ASSERT(failed.error() && failed.error()->code == failure.code);
     TEST_ASSERT_EQ((failed.error()->message), (failure.message));
+    failure.transfer.has = true;
+    failure.transfer.value.cleanup_error.has = true;
+    auto& cleanup = failure.transfer.value.cleanup_error.value;
+    cleanup.kind = "internal";
+    cleanup.code = "file_write_failed";
+    cleanup.message = "flushing destination failed: native device error";
+    failure.forward_cleanup.has = true;
+    remote_exec::wire::ForwardUnconfirmed side;
+    side.side = "listen";
+    side.roles.push_back(remote_exec::wire::ForwardRole::Listen);
+    side.error = cleanup;
+    failure.forward_cleanup.value.unconfirmed.push_back(side);
+    const auto error_message = encode_message<MessageKind::Error>(failure, 0U);
+    const auto decoded_error =
+        test_mux_peer::decode_tlv<remote_exec::wire::Error>(error_message.body());
+    TEST_ASSERT_EQ((decoded_error.message), (failure.message));
+    TEST_ASSERT_EQ((decoded_error.transfer.value.cleanup_error.value.message), (cleanup.message));
+    TEST_ASSERT_EQ(
+        (decoded_error.forward_cleanup.value.unconfirmed[0].error.message),
+        (cleanup.message)
+    );
     remote_exec::wire::Error not_directory;
     attach_errno(not_directory, ENOTDIR);
     TEST_ASSERT(not_directory.system.has);
@@ -2724,7 +2745,8 @@ void test_transfer_roundtrip_over_mux() {
     );
     send_tlv(client, client_fd, id, MessageKind::Error, upstream);
     const auto error = expect_error(id, upstream.code);
-    TEST_ASSERT(error.kind == upstream.kind && error.message == "");
+    TEST_ASSERT_EQ((error.kind), (upstream.kind));
+    TEST_ASSERT_EQ((error.message), (upstream.message));
     TEST_ASSERT_EQ((error.retryable), (true));
     TEST_ASSERT_EQ((extension_string(error.details, "original")), ("preserved"));
     TEST_ASSERT_EQ((extension_string(error.details, "partial")), ("upstream extension"));

@@ -921,6 +921,17 @@ async fn cpp_file_read_reports_missing_file() {
     )
     .await;
     assert_tool_error(&result, "file_missing");
+    let error = &result.structured_content["error"];
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("The file was not found.")
+    );
+    let native = error["details"]["native_message"].as_str().unwrap();
+    assert!(native.contains("does-not-exist.txt"), "{native}");
+    assert_eq!(error["details"]["system_error"], "not_found");
+    assert!(error["details"]["os_code"].is_number());
     fixture.shutdown().await;
 }
 

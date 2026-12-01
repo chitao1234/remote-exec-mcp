@@ -127,7 +127,7 @@ inline void test_image_path_errors_over_mux() {
             TEST_FAIL_MESSAGE(
                 "image " + path.filename().string() + ": " + error.code + ": " + error.message
             );
-        TEST_ASSERT(error.message == "");
+        TEST_ASSERT(!error.message.empty());
         TEST_ASSERT(
             extension_string(error.details, "path").find(path.filename().string())
             != std::string::npos
@@ -382,7 +382,10 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT_EQ((fragments), (2U));
-        TEST_ASSERT_EQ((failure.message), (""));
+        TEST_ASSERT_NE(
+            (failure.message.find("source ended before its declared size")),
+            (std::string::npos)
+        );
         TEST_ASSERT(failure.details.get("reason") != nullptr);
         TEST_ASSERT(failure.details.get("path") != nullptr);
         TEST_ASSERT(failure.details.get("offset") != nullptr);

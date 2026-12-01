@@ -453,7 +453,7 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
             wire::decode(&body, stream.protocol_minor()).unwrap();
         assert_eq!(error.code, cause.code.as_str());
         assert_eq!(error.kind, cause.kind.as_str());
-        assert!(error.message.is_empty());
+        assert_eq!(error.message, cause.message);
         assert_eq!(error.retryable, cause.retryable);
         assert_eq!(error.details.to_json()["origin"], "source");
         assert_eq!(error.details.to_json()["retry_context"], 7);
@@ -574,7 +574,7 @@ async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
         let error: remote_exec_proto::wire_contract::Error =
             wire::decode(&body, export.protocol_minor()).unwrap();
         assert_eq!(error.code, code);
-        assert!(error.message.is_empty(), "{error:?}");
+        assert!(!error.message.is_empty(), "{error:?}");
         assert_eq!(
             error.details.get("reason").and_then(|v| v.as_str()),
             Some(reason)
@@ -679,7 +679,7 @@ async fn export_rejects_an_unexpected_frame_after_data_and_keeps_the_link_usable
         };
         let error = remote_exec_mux::wire_to_domain(&error);
         assert_eq!(error.code.as_str(), "bad_request");
-        assert!(error.message.is_empty());
+        assert_eq!(error.message, "unexpected transfer export frame RawData");
         let target = fixture.workdir.join("retry");
         let summary = run_transfer(
             &mux,

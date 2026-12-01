@@ -721,7 +721,13 @@ async fn tcp_forward_register_reports_unresolvable_endpoint() {
         .expect("resolution failure should carry system context");
     assert_eq!(system.endpoint.as_deref(), Some(endpoint.as_str()));
     assert!(!system.kind.is_empty());
-    assert!(error.details.is_empty());
+    assert!(
+        error
+            .details
+            .get("native_message")
+            .and_then(|value| value.as_str())
+            .is_some_and(|text| !text.is_empty())
+    );
 }
 
 #[tokio::test]

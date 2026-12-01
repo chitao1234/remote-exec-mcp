@@ -240,7 +240,7 @@ async fn relay<
             // Dropping the source resets it; no producer continues after abort.
             source.take();
             if !abort_queued && !destination.frame_pending() {
-                let wire = error.to_wire_facts();
+                let wire = remote_exec_mux::domain_to_wire(error);
                 if let Err(cleanup_error) =
                     queue_tlv::<msg::Error, _>(&mut destination, &wire, destination_minor)
                 {
@@ -273,15 +273,8 @@ async fn relay<
         };
         match event {
             Event::Destination(Ok((MessageKind::Error, body))) => {
-                let mut result = decode_wire_error(&body, destination_minor)
+                let result = decode_wire_error(&body, destination_minor)
                     .unwrap_or_else(|error| unconfirmed(error, None));
-                if abort_queued && result.message.is_empty() {
-                    if let Some(cause) = failure.filter(|cause| {
-                        cause.code == result.code && cause.details == result.details
-                    }) {
-                        result.message = cause.message;
-                    }
-                }
                 return Err(result);
             }
             Event::Destination(Ok((MessageKind::TransferComplete, body))) => {

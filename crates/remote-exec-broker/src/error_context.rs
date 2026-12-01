@@ -24,12 +24,14 @@ pub(crate) fn domain_error(error: &anyhow::Error) -> Option<Error> {
 
 /// Render an error at the broker's public result boundary.
 pub(crate) fn render(mut error: Error) -> Error {
-    if error.message.is_empty() {
-        error.message = message(
+    let known = RpcErrorCode::from_wire_value(error.code.as_str()).is_some();
+    if known || error.message.is_empty() {
+        error.message = message_with_native_context(
             error.code.as_str(),
             error.operation.as_deref(),
-            &error.details,
+            &mut error.details,
             error.system.as_ref(),
+            &error.message,
         );
         if let Some(serde_json::Value::Array(paths)) = error
             .details
@@ -63,14 +65,37 @@ pub(crate) fn render(mut error: Error) -> Error {
 }
 
 fn render_summary(error: &mut ErrorSummary) {
-    if error.message.is_empty() {
-        error.message = message(
+    if RpcErrorCode::from_wire_value(&error.code).is_some() || error.message.is_empty() {
+        error.message = message_with_native_context(
             &error.code,
             error.operation.as_deref(),
-            &error.details,
+            &mut error.details,
             error.system.as_ref(),
+            &error.message,
         );
     }
+}
+
+// Presentation belongs to the broker, but endpoint diagnostics cannot be
+// reconstructed from the error catalogue. Keep them alongside the typed facts.
+fn message_with_native_context(
+    code: &str,
+    operation: Option<&str>,
+    details: &mut Extensions,
+    system: Option<&SystemContext>,
+    diagnostic: &str,
+) -> String {
+    if !diagnostic.is_empty() && details.get("native_message").is_none() {
+        details.insert("native_message", ExtensionValue::string(diagnostic));
+    }
+    let mut rendered = message(code, operation, details, system);
+    // An endpoint may already provide a separate native message. Keep the
+    // operation's diagnostic too when it carries additional context.
+    if !diagnostic.is_empty() && !rendered.contains(diagnostic) {
+        rendered.push(' ');
+        rendered.push_str(diagnostic);
+    }
+    rendered
 }
 
 fn message(
@@ -411,7 +436,7 @@ mod tests {
     use remote_exec_proto::wire_contract::SystemContext;
 
     #[test]
-    fn renders_machine_code_with_facts_and_preserves_legacy_text() {
+    fn renders_known_codes_and_keeps_endpoint_diagnostics() {
         let structured = Error::new(RpcErrorCode::FileMissing, "")
             .with_extension("path", ExtensionValue::string("/tmp/missing.txt"));
         let rendered = render(structured);
@@ -420,8 +445,40 @@ mod tests {
             "The file was not found. File `/tmp/missing.txt`."
         );
 
-        let legacy = Error::new(RpcErrorCode::StdinClosed, "legacy daemon detail");
-        assert_eq!(render(legacy.clone()).message, legacy.message);
+        let cause = "WriteFile failed: handle 123, device error 987";
+        let cleanup = Error::new(
+            RpcErrorCode::FileWriteFailed,
+            "FlushFileBuffers failed: device error 654",
+        );
+        let error =
+            Error::new(RpcErrorCode::StdinClosed, cause).with_transfer_unconfirmed(Some(&cleanup));
+        let rendered = render(error);
+        assert_eq!(
+            rendered.message,
+            format!("Input is closed for this session. {cause}")
+        );
+        assert_eq!(
+            rendered
+                .details
+                .get("native_message")
+                .and_then(ExtensionValue::as_str),
+            Some(cause)
+        );
+        let cleanup_summary = rendered.transfer.unwrap().cleanup_error.unwrap();
+        assert_eq!(
+            cleanup_summary.message,
+            format!("Could not write the file. {}", cleanup.message)
+        );
+        assert_eq!(
+            cleanup_summary
+                .details
+                .get("native_message")
+                .and_then(ExtensionValue::as_str),
+            Some(cleanup.message.as_str())
+        );
+
+        let unknown = Error::unknown("custom_backend_error", cause);
+        assert_eq!(render(unknown.clone()), unknown);
     }
 
     #[test]

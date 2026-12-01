@@ -86,4 +86,33 @@ mod tests {
         let mapped = domain_to_wire(&wire_to_domain(&decoded));
         assert_eq!(encode(&mapped, 0).unwrap(), body);
     }
+
+    #[test]
+    fn wire_mapping_preserves_primary_and_cleanup_diagnostics() {
+        use remote_exec_proto::wire_contract::{
+            ForwardCleanupContext, ForwardRole, ForwardUnconfirmed,
+        };
+
+        let cleanup = DomainError::new(
+            remote_exec_proto::rpc::RpcErrorCode::FileWriteFailed,
+            "flushing destination failed: native device error",
+        );
+        let mut error = DomainError::new(
+            remote_exec_proto::rpc::RpcErrorCode::TransferFailed,
+            "source read failed at offset 1234",
+        )
+        .with_transfer_unconfirmed(Some(&cleanup));
+        error.forward_cleanup = Some(ForwardCleanupContext {
+            listen_endpoint: "127.0.0.1:1234".into(),
+            connect_endpoint: "127.0.0.1:5678".into(),
+            unconfirmed: vec![ForwardUnconfirmed {
+                side: "listen".into(),
+                roles: vec![ForwardRole::Listen],
+                error: cleanup.summary(),
+            }],
+        });
+        let body = encode(&domain_to_wire(&error), 0).unwrap();
+        let wire: WireError = decode(&body, 0).unwrap();
+        assert_eq!(wire_to_domain(&wire), error);
+    }
 }

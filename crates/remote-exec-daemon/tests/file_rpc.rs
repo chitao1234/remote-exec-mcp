@@ -182,7 +182,7 @@ allow = {write_allow}
             .await,
     );
     assert_eq!(read.wire_code(), "sandbox_denied");
-    assert!(read.message.is_empty());
+    assert!(!read.message.is_empty());
 
     let write = crate::support::rpc_codec::remote_error(
         fixture
@@ -194,7 +194,7 @@ allow = {write_allow}
             .await,
     );
     assert_eq!(write.wire_code(), "sandbox_denied");
-    assert!(write.message.is_empty());
+    assert!(!write.message.is_empty());
 
     let edit = crate::support::rpc_codec::remote_error(
         fixture
@@ -208,7 +208,7 @@ allow = {write_allow}
             .await,
     );
     assert_eq!(edit.wire_code(), "sandbox_denied");
-    assert!(edit.message.is_empty());
+    assert!(!edit.message.is_empty());
 }
 
 #[tokio::test]

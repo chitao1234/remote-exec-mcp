@@ -199,7 +199,10 @@ async fn cpp_posix_filename_encoding_crosses_mcp_and_rust_transfer_boundaries() 
         .await
         .unwrap();
     assert!(rejected.is_error);
-    assert_eq!(rejected.structured_content["error"]["code"], "bad_request");
+    assert_eq!(
+        rejected.structured_content["error"]["code"],
+        "invalid_workdir"
+    );
     assert_eq!(
         rejected.structured_content["error"]["details"]["reason"],
         "filename_encoding"

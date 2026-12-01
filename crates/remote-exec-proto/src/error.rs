@@ -146,25 +146,6 @@ impl Error {
         }
     }
 
-    /// Encode an inter-process error with its structured facts only.
-    pub fn to_wire_facts(&self) -> crate::wire_contract::Error {
-        let mut wire = crate::wire_contract::Error::from(self);
-        wire.message.clear();
-        if let Some(cleanup) = wire
-            .transfer
-            .as_mut()
-            .and_then(|transfer| transfer.cleanup_error.as_mut())
-        {
-            cleanup.message.clear();
-        }
-        if let Some(cleanup) = &mut wire.forward_cleanup {
-            for side in &mut cleanup.unconfirmed {
-                side.error.message.clear();
-            }
-        }
-        wire
-    }
-
     /// Attach structured details.
     pub fn with_details(mut self, details: serde_json::Value) -> Self {
         self.details = Extensions::from_json_object(&details).unwrap_or_else(|_| {

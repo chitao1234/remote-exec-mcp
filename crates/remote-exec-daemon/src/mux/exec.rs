@@ -470,7 +470,7 @@ async fn serve_output(opened: OpenedOutput) {
                         reply::report_failure("exec_output_encode", &error);
                         match message_codec::encode::<msg::ExecReadFailure>(
                             &remote_exec_proto::wire_contract::ExecReadFailure {
-                                error: error.to_wire_facts(),
+                                error: remote_exec_mux::domain_to_wire(&error),
                                 known_terminal: output.state().terminal,
                             }, minor) {
                             Ok(message) => message.into(),
