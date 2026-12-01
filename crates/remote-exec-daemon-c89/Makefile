@@ -2,9 +2,16 @@ TARGET ?= posix
 BUILD_DIR ?= build
 CC ?= cc
 
+CC_WEXTRA := $(shell printf 'int x;\n' | $(CC) -std=gnu89 -Wextra -Werror -x c -c -o /dev/null - >/dev/null 2>&1 && echo -Wextra)
+CC_MP := $(shell if printf 'int x;\n' | $(CC) -std=gnu89 -MP -Werror -x c -c -o /dev/null - 2>&1 | grep -q .; then :; else echo -MP; fi)
+
+WARN_FLAGS = -Wall $(CC_WEXTRA)
+DEP_FLAGS = -Wp,-MMD,$(@:.o=.d) $(CC_MP)
+POSIX_FEATURE_FLAGS = -D_GNU_SOURCE -D_POSIX_C_SOURCE=200112L
+
 REX_GENERATED_DIR = $(BUILD_DIR)/generated
-REX_BUILD_VERSION_HEADER = $(REX_GENERATED_DIR)/rex/rex_build_version.h
-REX_BUILD_VERSION_SCRIPT = scripts/write_build_version_header.sh
+REX_BUILD_METADATA_HEADER = $(REX_GENERATED_DIR)/rex/rex_build_metadata.h
+REX_BUILD_METADATA_SCRIPT = scripts/write_build_version_header.sh
 
 WATCOM ?= /opt/openwatcom-v2
 WCC ?= $(WATCOM)/binl64/wcc386
@@ -43,15 +50,15 @@ POSIX_BACKEND_SRCS = src/port/posix/port_posix.c src/port/posix/fs_posix.c src/c
 FAKE_BACKEND_SRCS = src/port/fake/port_fake.c src/port/posix/fs_posix.c src/core/mutex_fake.c $(NET_POSIX_SRCS)
 OS2_BACKEND_SRCS = src/port/os2/port_os2.c src/port/os2/encoding_os2.c src/port/os2/fs_os2.c src/core/mutex_os2.c $(NET_OS2_SRCS)
 
-POSIX_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -I$(REX_GENERATED_DIR) -D_POSIX_C_SOURCE=200112L -pthread -MMD -MP
+POSIX_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(REX_GENERATED_DIR) -Iinclude $(POSIX_FEATURE_FLAGS) -pthread
 POSIX_OBJS = $(patsubst %.c,$(BUILD_DIR)/posix/%.o,$(COMMON_SRCS) $(POSIX_BACKEND_SRCS))
 POSIX_BIN = $(BUILD_DIR)/remote-exec-daemon-c89
 
-FAKE_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -I$(REX_GENERATED_DIR) -MMD -MP
+FAKE_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(REX_GENERATED_DIR) -Iinclude $(POSIX_FEATURE_FLAGS)
 FAKE_OBJS = $(patsubst %.c,$(BUILD_DIR)/fake/%.o,$(COMMON_SRCS) $(FAKE_BACKEND_SRCS))
 FAKE_BIN = $(BUILD_DIR)/remote-exec-daemon-c89-fake
 
-WIRE_TEST_CFLAGS = -std=gnu89 -Wall -Wextra -O2 -g -Iinclude -I$(REX_GENERATED_DIR) -D_POSIX_C_SOURCE=200112L -pthread -DREX_PORT_TEST -MMD -MP
+WIRE_TEST_CFLAGS = -std=gnu89 $(WARN_FLAGS) -O2 -g -I$(REX_GENERATED_DIR) -Iinclude $(POSIX_FEATURE_FLAGS) -pthread -DREX_PORT_TEST
 WIRE_TEST_SRCS = tests/test_wire.c src/core/error.c src/core/buf.c $(WIRE_SRCS)
 WIRE_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(WIRE_TEST_SRCS))
 WIRE_TEST_BIN = $(BUILD_DIR)/test-wire
@@ -115,7 +122,7 @@ YAMUX_PEER_BIN = $(BUILD_DIR)/test-yamux-peer
 
 OS2TK_INCLUDE = $(BUILD_DIR)/os2tk-h
 OS2_CFLAGS = -bt=OS2 -q -w4 -ox -of+ \
-	-i=include -i=$(REX_GENERATED_DIR) -i=$(OS2TK_INCLUDE) \
+	-i=$(REX_GENERATED_DIR) -i=include -i=$(OS2TK_INCLUDE) \
 	-i=$(WATCOM)/h -i=$(WATCOM)/h/os2 \
 	-DTCPV40HDRS -DBSD_SELECT -DINCL_NOPMAPI
 # -add keeps the source path; -adt makes the target match the .o rule.
@@ -226,14 +233,14 @@ OS2_RUNNER_BIN = $(OS2_TEST_BIN_DIR)/run-tests.exe
 POSIX_TEST_MANIFEST = $(BUILD_DIR)/tests.txt
 
 SUPERVISOR_HOST_CFLAGS = \
-	-std=gnu89 -Wall -Wextra -O2 -g -I$(SUPERVISOR_DIR)
+	-std=gnu89 $(WARN_FLAGS) -O2 -g -I$(SUPERVISOR_DIR)
 SUPERVISOR_HOST_TEST_SRCS = tests/test_supervisor.c $(SUPERVISOR_DIR)/sup_core.c
 SUPERVISOR_HOST_TEST_OBJS = \
 	$(patsubst %.c,$(BUILD_DIR)/test/supervisor/%.o,$(SUPERVISOR_HOST_TEST_SRCS))
 SUPERVISOR_HOST_TEST_BIN = $(BUILD_DIR)/test-supervisor
 
 NET_TEST_CFLAGS = \
-	-std=gnu89 -Wall -Wextra -O2 -g -Iinclude -D_POSIX_C_SOURCE=200112L -pthread -DREX_NET_TEST
+	-std=gnu89 $(WARN_FLAGS) -O2 -g -Iinclude $(POSIX_FEATURE_FLAGS) -pthread -DREX_NET_TEST
 NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/net/net_posix.c
 NET_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/net-test/%.o,$(NET_TEST_SRCS))
 NET_TEST_BIN = $(BUILD_DIR)/test-net
@@ -250,16 +257,9 @@ format-check:
 
 force-build-version:
 
-ifneq ($(wildcard $(REX_BUILD_VERSION_SCRIPT)),)
-$(REX_BUILD_VERSION_HEADER): $(REX_BUILD_VERSION_SCRIPT) force-build-version
+$(REX_BUILD_METADATA_HEADER): $(REX_BUILD_METADATA_SCRIPT) force-build-version
 	@mkdir -p $(dir $@)
-	@sh $(REX_BUILD_VERSION_SCRIPT) "$@"
-else
-# A standalone C89 source bundle may not include the parent Cargo workspace.
-$(REX_BUILD_VERSION_HEADER):
-	@mkdir -p $(dir $@)
-	@printf '#ifndef REX_BUILD_VERSION_H\n#define REX_BUILD_VERSION_H\n\n#define REX_BUILD_VERSION "0.0.0+c89.standalone"\n\n#endif\n' > "$@"
-endif
+	-@sh $(REX_BUILD_METADATA_SCRIPT) "$@"
 
 posix: $(POSIX_BIN)
 fake: $(FAKE_BIN)
@@ -289,16 +289,16 @@ dist-os2-supervisor: supervisor supervisor-test
 $(POSIX_BIN): $(POSIX_OBJS)
 	$(CC) $(POSIX_CFLAGS) -o $@ $(POSIX_OBJS)
 
-$(BUILD_DIR)/posix/%.o: %.c $(REX_BUILD_VERSION_HEADER)
+$(BUILD_DIR)/posix/%.o: %.c $(REX_BUILD_METADATA_HEADER)
 	@mkdir -p $(dir $@)
-	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
+	$(CC) $(POSIX_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
 
 $(FAKE_BIN): $(FAKE_OBJS)
 	$(CC) $(FAKE_CFLAGS) -o $@ $(FAKE_OBJS)
 
-$(BUILD_DIR)/fake/%.o: %.c $(REX_BUILD_VERSION_HEADER)
+$(BUILD_DIR)/fake/%.o: %.c $(REX_BUILD_METADATA_HEADER)
 	@mkdir -p $(dir $@)
-	$(CC) $(FAKE_CFLAGS) -c -o $@ $<
+	$(CC) $(FAKE_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
 
 $(OS2TK_INCLUDE)/.stamp:
 	@rm -rf $(OS2TK_INCLUDE)
@@ -315,11 +315,11 @@ $(OS2_BIN): $(OS2_OBJS) $(OS2_NET_LIBS)
 	@printf 'lib os2386\n' >> $(BUILD_DIR)/os2/link.lnk
 	$(WLINK) @$(BUILD_DIR)/os2/link.lnk
 
-$(BUILD_DIR)/os2/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_VERSION_HEADER)
+$(BUILD_DIR)/os2/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_METADATA_HEADER)
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
-$(OS2_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_VERSION_HEADER)
+$(OS2_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_METADATA_HEADER)
 	@mkdir -p $(dir $@)
 	$(WCC) $(OS2_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
 
@@ -350,14 +350,14 @@ $(SUPERVISOR_OS2_TEST_BIN): $(SUPERVISOR_OS2_TEST_OBJS)
 
 $(BUILD_DIR)/test/supervisor/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(SUPERVISOR_HOST_CFLAGS) -c -o $@ $<
+	$(CC) $(SUPERVISOR_HOST_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
 
 $(SUPERVISOR_HOST_TEST_BIN): $(SUPERVISOR_HOST_TEST_OBJS)
 	$(CC) $(SUPERVISOR_HOST_CFLAGS) -o $@ $(SUPERVISOR_HOST_TEST_OBJS)
 
 $(BUILD_DIR)/net-test/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(NET_TEST_CFLAGS) -c -o $@ $<
+	$(CC) $(NET_TEST_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
 
 $(NET_TEST_BIN): $(NET_TEST_OBJS)
 	$(CC) $(NET_TEST_CFLAGS) -o $@ $(NET_TEST_OBJS)
@@ -447,7 +447,7 @@ $(POSIX_RUNNER_BIN): $(POSIX_RUNNER_OBJS)
 
 $(BUILD_DIR)/runner/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
+	$(CC) $(POSIX_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
 
 $(POSIX_TEST_MANIFEST): tests/posix-tests.txt
 	@mkdir -p $(dir $@)
@@ -455,7 +455,7 @@ $(POSIX_TEST_MANIFEST): tests/posix-tests.txt
 
 $(BUILD_DIR)/peer/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(POSIX_CFLAGS) -c -o $@ $<
+	$(CC) $(POSIX_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
 
 test: $(POSIX_BIN) $(CORE_TEST_BIN) $(RUNTIME_TEST_BIN) $(TRANSFER_TEST_BIN) $(POSIX_PORT_TEST_BIN) $(WIRE_TEST_BIN) $(YAMUX_TEST_BIN) $(POSIX_PEER_BIN) $(POSIX_RUNNER_BIN) $(NET_TEST_BIN) $(POSIX_TEST_MANIFEST)
 	./$(POSIX_RUNNER_BIN)
@@ -508,16 +508,16 @@ $(YAMUX_TEST_BIN): $(YAMUX_TEST_OBJS)
 
 $(BUILD_DIR)/yamux-test/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(YAMUX_TEST_CFLAGS) -c -o $@ $<
+	$(CC) $(YAMUX_TEST_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
 
-$(BUILD_DIR)/test/%.o: %.c $(REX_BUILD_VERSION_HEADER)
+$(BUILD_DIR)/test/%.o: %.c $(REX_BUILD_METADATA_HEADER)
 	@mkdir -p $(dir $@)
-	$(CC) $(WIRE_TEST_CFLAGS) -c -o $@ $<
+	$(CC) $(WIRE_TEST_CFLAGS) $(DEP_FLAGS) -c -o $@ $<
 
 test-fake: fake
 	./$(FAKE_BIN) --self-test config/daemon-c89.example.ini
 
-# Generated by POSIX -MMD -MP and Watcom -ad.  Reading them here makes header
+# Generated by POSIX dependency flags and Watcom -ad.  Reading them here makes header
 # edits rebuild every object that includes the header, so struct layout changes
 # cannot leave stale objects behind.
 REX_DEPS := $(shell find $(BUILD_DIR) -name '*.d' 2>/dev/null)

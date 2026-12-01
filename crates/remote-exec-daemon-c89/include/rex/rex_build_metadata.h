@@ -1,0 +1,6 @@
+#ifndef REX_BUILD_METADATA_H
+#define REX_BUILD_METADATA_H
+
+#define REX_BUILD_VERSION_METADATA "+c89.unknown"
+
+#endif
