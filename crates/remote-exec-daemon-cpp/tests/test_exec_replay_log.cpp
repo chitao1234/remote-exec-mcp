@@ -705,6 +705,71 @@ void test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status()
     }
 }
 
+void test_transcript_rotation_preserves_retained_gap_marker_mapping() {
+    const auto root = make_root("cpp-transcript-rotation-gap-marker");
+    TranscriptStore::Config config;
+    config.dir = root.string();
+    config.per_session_bytes = 128U;
+    std::string error;
+    const std::string expected_marker(
+        "\n[remote-exec: output gap 80..100; 20 bytes unavailable; sink_outage]\n"
+    );
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        TEST_ASSERT(store.create_session("test-broker", "rotate-gap", &opened, &error));
+        TEST_ASSERT(store.append("test-broker", "rotate-gap", 0U, std::string(80U, 'p'), &error));
+        TEST_ASSERT(
+            store.record_gap("test-broker", "rotate-gap", 80U, 100U, "sink_outage", &error)
+        );
+        TEST_ASSERT(store.append("test-broker", "rotate-gap", 100U, std::string(60U, 't'), &error));
+        TEST_ASSERT(store.open_session("test-broker", "rotate-gap", &opened, &error));
+        TEST_ASSERT_EQ((opened.gaps.size()), (1U));
+        TEST_ASSERT_EQ((opened.gaps[0].marker_bytes), (expected_marker.size()));
+
+        std::string bytes;
+        std::uint64_t from, total, earliest, file;
+        TEST_ASSERT(store.read(
+            "test-broker",
+            "rotate-gap",
+            100U,
+            60U,
+            &bytes,
+            &from,
+            &total,
+            &earliest,
+            &error,
+            &file
+        ));
+        TEST_ASSERT(bytes == std::string(60U, 't') && from == 100U);
+        TEST_ASSERT_EQ((file), (opened.gaps[0].marker_bytes + (80U - opened.earliest_offset)));
+    }
+    {
+        TranscriptStore store(config);
+        TranscriptOpenResult opened;
+        TEST_ASSERT(store.open_session("test-broker", "rotate-gap", &opened, &error));
+        TEST_ASSERT_EQ((opened.gaps.size()), (1U));
+        TEST_ASSERT_EQ((opened.gaps[0].marker_bytes), (expected_marker.size()));
+        std::string bytes;
+        std::uint64_t from, total, earliest, file;
+        TEST_ASSERT(store.read(
+            "test-broker",
+            "rotate-gap",
+            100U,
+            60U,
+            &bytes,
+            &from,
+            &total,
+            &earliest,
+            &error,
+            &file
+        ));
+        TEST_ASSERT(bytes == std::string(60U, 't') && from == 100U);
+        TEST_ASSERT_EQ((file), (opened.gaps[0].marker_bytes + (80U - opened.earliest_offset)));
+    }
+    test_fs::remove_all(root);
+}
+
 void test_transcript_future_minor_fields_survive_reopen_checkpoint() {
     const auto root = make_root("cpp-transcript-future-minor");
     TranscriptStore::Config config;
@@ -1360,6 +1425,7 @@ int main() {
     if (test_fs::transcript_store_supported()) {
         test_transcript_root_lock_has_a_short_name_and_one_owner();
         test_transcript_logical_gaps_preserve_physical_prefix_and_terminal_status();
+        test_transcript_rotation_preserves_retained_gap_marker_mapping();
         test_transcript_future_minor_fields_survive_reopen_checkpoint();
         test_transcript_unknown_major_and_legacy_metadata_are_rejected();
         test_transcript_control_characters_survive_metadata_reopen();

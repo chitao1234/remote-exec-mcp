@@ -23,6 +23,8 @@ pub struct TranscriptGap {
     pub to_offset: u64,
     pub reason: TranscriptGapReason,
     #[serde(skip)]
+    marker_bytes: u64,
+    #[serde(skip)]
     persistent_fields: Record,
 }
 
@@ -430,6 +432,7 @@ impl TranscriptStore {
         }
         entry = self.recover_pending_append(archive.clone(), entry).await?;
         if entry.gap_markers == 0
+            || entry.gaps.iter().any(|gap| gap.marker_bytes == 0)
             || std::fs::metadata(&entry.path)
                 .is_ok_and(|metadata| metadata.len() != physical_bytes(&entry))
         {
@@ -820,6 +823,7 @@ impl TranscriptStore {
                 from_offset: from,
                 to_offset,
                 reason,
+                marker_bytes: gap_marker_len(from, to_offset, reason),
                 persistent_fields: Record::default(),
             });
             entry.total_bytes = to_offset;
@@ -1354,8 +1358,7 @@ impl TranscriptStore {
                 let missing_final_marker = entry.gap_markers != 0
                     && actual < saved
                     && entry.gaps.last().is_some_and(|gap| {
-                        gap.to_offset == entry.total_bytes
-                            && saved - actual <= gap_marker(gap).len() as u64
+                        gap.to_offset == entry.total_bytes && saved - actual <= gap.marker_bytes
                     });
                 if (actual < saved && !missing_final_marker)
                     || (entry.seal.is_some() && actual != saved && !missing_final_marker)
@@ -1649,6 +1652,7 @@ fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
                 TranscriptGapReason::ReplayOverflow => layout::GapReason::ReplayOverflow,
                 TranscriptGapReason::SinkOutage => layout::GapReason::SinkOutage,
             },
+            marker_bytes: gap.marker_bytes,
             persistent_fields: &gap.persistent_fields,
         })
         .collect::<Vec<_>>();
@@ -1692,6 +1696,7 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
             "invalid transcript retained base",
         ));
     }
+    let has_gap_markers = record.gap_markers != 0;
     let gaps = record
         .gaps
         .into_iter()
@@ -1702,6 +1707,16 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
                 layout::GapReason::TranscriptTrim => TranscriptGapReason::TranscriptTrim,
                 layout::GapReason::ReplayOverflow => TranscriptGapReason::ReplayOverflow,
                 layout::GapReason::SinkOutage => TranscriptGapReason::SinkOutage,
+            },
+            marker_bytes: if gap.marker_bytes == 0 && has_gap_markers {
+                let reason = match gap.reason {
+                    layout::GapReason::TranscriptTrim => TranscriptGapReason::TranscriptTrim,
+                    layout::GapReason::ReplayOverflow => TranscriptGapReason::ReplayOverflow,
+                    layout::GapReason::SinkOutage => TranscriptGapReason::SinkOutage,
+                };
+                gap_marker_len(gap.from_offset, gap.to_offset, reason)
+            } else {
+                gap.marker_bytes
             },
             persistent_fields: gap.persistent_fields,
         })
@@ -1773,19 +1788,26 @@ fn complete_utf8_tail(path: &Path, size: u64) -> std::io::Result<u64> {
 }
 
 fn gap_marker(gap: &TranscriptGap) -> Vec<u8> {
-    let reason = match gap.reason {
+    gap_marker_text(gap.from_offset, gap.to_offset, gap.reason).into_bytes()
+}
+
+fn gap_marker_len(from_offset: u64, to_offset: u64, reason: TranscriptGapReason) -> u64 {
+    gap_marker_text(from_offset, to_offset, reason).len() as u64
+}
+
+pub fn gap_marker_text(from_offset: u64, to_offset: u64, reason: TranscriptGapReason) -> String {
+    let reason = match reason {
         TranscriptGapReason::TranscriptTrim => "transcript_trim",
         TranscriptGapReason::ReplayOverflow => "replay_overflow",
         TranscriptGapReason::SinkOutage => "sink_outage",
     };
     format!(
         "\n[remote-exec: output gap {}..{}; {} bytes unavailable; {}]\n",
-        gap.from_offset,
-        gap.to_offset,
-        gap.to_offset.saturating_sub(gap.from_offset),
+        from_offset,
+        to_offset,
+        to_offset.saturating_sub(from_offset),
         reason
     )
-    .into_bytes()
 }
 
 fn old_physical_offset(entry: &Entry, logical: u64) -> u64 {
@@ -1811,7 +1833,7 @@ fn physical_offset(entry: &Entry, logical: u64) -> u64 {
             .gaps
             .iter()
             .filter(|gap| gap.to_offset > entry.earliest_offset && gap.to_offset <= end)
-            .map(|gap| gap_marker(gap).len() as u64)
+            .map(|gap| gap.marker_bytes)
             .sum()
     };
     old_physical_offset(entry, end) + marker_bytes
@@ -1825,7 +1847,7 @@ fn physical_bytes(entry: &Entry) -> u64 {
             .gaps
             .iter()
             .filter(|gap| gap.to_offset > entry.earliest_offset)
-            .map(|gap| gap_marker(gap).len() as u64)
+            .map(|gap| gap.marker_bytes)
             .sum()
     };
     retained_bytes(entry) + marker_bytes
@@ -1846,7 +1868,7 @@ fn logical_offset(entry: &Entry, physical: u64) -> u64 {
         }
         physical_cursor = marker_start;
         if entry.gap_markers != 0 {
-            let marker_end = physical_cursor + gap_marker(gap).len() as u64;
+            let marker_end = physical_cursor + gap.marker_bytes;
             if physical < marker_end {
                 return gap.to_offset;
             }
@@ -1902,8 +1924,16 @@ fn open_result(entry: &Entry) -> TranscriptOpenResult {
 fn ensure_gap_markers(entry: &mut Entry) -> std::io::Result<()> {
     use std::io::{Read, Seek, Write};
 
-    if entry.gap_markers == 0 {
+    let markers_were_missing = entry.gap_markers == 0;
+    if markers_were_missing {
         entry.gap_markers = 1;
+    }
+    if markers_were_missing || entry.gaps.iter().any(|gap| gap.marker_bytes == 0) {
+        for gap in &mut entry.gaps {
+            if gap.marker_bytes == 0 {
+                gap.marker_bytes = gap_marker_len(gap.from_offset, gap.to_offset, gap.reason);
+            }
+        }
         entry.schema_minor = entry.schema_minor.max(layout::CURRENT_MINOR);
         checkpoint_entry(entry)?;
     }
@@ -1975,7 +2005,7 @@ fn ensure_gap_markers(entry: &mut Entry) -> std::io::Result<()> {
         .find(|gap| gap.to_offset > entry.earliest_offset);
     if let Some(gap) = last_gap {
         let marker = gap_marker(gap);
-        let marker_start = expected.saturating_sub(marker.len() as u64);
+        let marker_start = expected.saturating_sub(gap.marker_bytes);
         if actual >= marker_start && actual < expected && gap.to_offset == entry.total_bytes {
             let mut file = std::fs::OpenOptions::new().write(true).open(&entry.path)?;
             file.set_len(marker_start)?;
@@ -2222,7 +2252,7 @@ fn now_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{TranscriptConfig, TranscriptGapReason, TranscriptStore};
+    use super::{TranscriptConfig, TranscriptGapReason, TranscriptStore, gap_marker_text};
     use remote_exec_proto::generated::store_layouts::rust_transcript as layout;
     use std::time::Duration;
 
@@ -3302,6 +3332,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(3, 100, TranscriptGapReason::ReplayOverflow)]
         );
+        let marker = gap_marker_text(3, 100, TranscriptGapReason::ReplayOverflow);
+        assert_eq!(opened.gaps[0].marker_bytes, marker.len() as u64);
         assert_eq!(
             (opened.received_offset, opened.seal.as_ref()),
             (103, Some(&seal))
@@ -3369,6 +3401,44 @@ mod tests {
         let read = store.read_chunk("rotate-gap", 0, 32).await.unwrap();
         assert_eq!((read.from_offset, read.file_offset), (101, 0));
         assert_eq!(read.bytes, b"CDE");
+    }
+
+    #[tokio::test]
+    async fn rotation_preserves_marker_mapping_for_a_retained_gap() {
+        let root = tempfile::tempdir().unwrap();
+        let mut limits = config(root.path());
+        limits.per_session_bytes = 128;
+        limits.total_bytes = 256;
+        let store = TranscriptStore::open(limits.clone()).await.unwrap();
+        let opened = store.create_session("rotate-keeps-gap").await.unwrap();
+        store
+            .append("rotate-keeps-gap", 0, &[b'p'; 80])
+            .await
+            .unwrap();
+        store
+            .record_gap("rotate-keeps-gap", 80, 100, TranscriptGapReason::SinkOutage)
+            .await
+            .unwrap();
+        store
+            .append("rotate-keeps-gap", 100, &[b't'; 60])
+            .await
+            .unwrap();
+
+        let transcript = std::fs::read_to_string(&opened.path).unwrap();
+        let marker = gap_marker_text(80, 100, TranscriptGapReason::SinkOutage);
+        assert!(transcript.contains(&marker));
+        drop(store);
+
+        let reopened = TranscriptStore::open(limits).await.unwrap();
+        let metadata = reopened.open_session("rotate-keeps-gap").await.unwrap();
+        assert_eq!(metadata.earliest_offset, 44);
+        assert_eq!(metadata.gaps[0].marker_bytes, marker.len() as u64);
+        let tail = reopened
+            .read_chunk("rotate-keeps-gap", 100, 60)
+            .await
+            .unwrap();
+        assert_eq!(tail.bytes, vec![b't'; 60]);
+        assert_eq!(tail.file_offset, 36 + marker.len() as u64);
     }
 
     #[tokio::test]

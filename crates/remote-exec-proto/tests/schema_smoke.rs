@@ -6,8 +6,11 @@ fn command_result_schema_has_no_original_command_metadata() {
     let schema = serde_json::to_value(schema).unwrap();
     let properties = schema["properties"].as_object().unwrap();
     assert!(!properties.contains_key("session_command"));
-    for name in ["target", "session_id", "output", "status", "next_offset"] {
+    for name in ["target", "session_id", "output", "status"] {
         assert!(properties.contains_key(name));
+    }
+    for removed in ["next_offset", "total_bytes", "earliest_offset", "gap"] {
+        assert!(!properties.contains_key(removed));
     }
 }
 

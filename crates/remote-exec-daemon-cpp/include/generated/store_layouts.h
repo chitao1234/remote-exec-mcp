@@ -8,22 +8,25 @@ namespace cpp_transcript {
 using id_tlv::store::Record;
 const char MAGIC[8] = {82, 69, 88, 84, 82, 83, 67, 0};
 const std::uint16_t MAJOR = 1;
-const std::uint16_t CURRENT_MINOR = 1U;
+const std::uint16_t CURRENT_MINOR = 2U;
 struct GapRef;
 struct Gap {
     std::uint64_t from_offset{};
     std::uint64_t to_offset{};
     std::string reason{};
+    std::uint64_t marker_bytes{};
     // Unknown fields plus immutable raw payloads, not a second known record.
     Record persistent_fields;
     static const std::uint32_t FROM_OFFSET = 1U;
     static const std::uint32_t TO_OFFSET = 2U;
     static const std::uint32_t REASON = 3U;
+    static const std::uint32_t MARKER_BYTES = 4U;
     static bool known_field(std::uint32_t id) {
         switch (id) {
         case 1U:
         case 2U:
         case 3U:
+        case 4U:
             return true;
         default:
             return false;
@@ -43,6 +46,7 @@ struct GapRef {
     std::uint64_t from_offset;
     std::uint64_t to_offset;
     const std::string& reason;
+    std::uint64_t marker_bytes;
     const Record& persistent_fields;
     std::vector<std::uint8_t> encode() const;
 };
@@ -57,15 +61,20 @@ inline bool Gap::decode(id_tlv::View bytes, Gap* out, std::string* error) {
         return false;
     if (!fields.get(3U, &value.reason, error))
         return false;
+    if (fields.has(4U)) {
+        if (!fields.get(4U, &value.marker_bytes, error))
+            return false;
+    }
     fields.remove(1U);
     fields.remove(2U);
     fields.remove(3U);
+    fields.remove(4U);
     value.persistent_fields = std::move(fields);
     *out = std::move(value);
     return true;
 }
 inline GapRef Gap::as_ref() const {
-    return GapRef{from_offset, to_offset, reason, persistent_fields};
+    return GapRef{from_offset, to_offset, reason, marker_bytes, persistent_fields};
 }
 inline std::vector<std::uint8_t> Gap::encode() const {
     return as_ref().encode();
@@ -75,6 +84,7 @@ inline std::vector<std::uint8_t> GapRef::encode() const {
     fields.set(1U, from_offset);
     fields.set(2U, to_offset);
     fields.set(3U, reason);
+    fields.set(4U, marker_bytes);
     return fields.bytes();
 }
 struct RootRef;

@@ -213,9 +213,15 @@ async fn replay_gap_uses_source_cursor_and_retires_once_for_both_archive_endpoin
             "target": if relay { "local" } else { "builder-a" }, "cmd":"replay fixture", "yield_time_ms":250,
         })).await;
         assert_eq!(result.structured_content["status"], "exited");
-        assert_eq!(result.structured_content["next_offset"], 103);
-        assert_eq!(result.structured_content["total_bytes"], 103);
-        assert_eq!(result.structured_content["gap"], true);
+        for removed in ["gap", "earliest_offset", "next_offset", "total_bytes"] {
+            assert!(result.structured_content.get(removed).is_none());
+        }
+        assert!(
+            result.structured_content["output"]
+                .as_str()
+                .unwrap()
+                .contains("output gap")
+        );
         assert_eq!(
             result.structured_content["output"]
                 .as_str()
@@ -228,11 +234,15 @@ async fn replay_gap_uses_source_cursor_and_retires_once_for_both_archive_endpoin
         let archived = std::fs::read_to_string(path).unwrap();
         assert!(archived.contains("output gap 0..100"));
         assert!(archived.ends_with("END"));
+        let marker = archived
+            .lines()
+            .find(|line| line.contains("output gap 0..100"))
+            .unwrap();
         assert!(
             result.structured_content["output"]
                 .as_str()
                 .unwrap()
-                .contains("output gap 0..100")
+                .contains(marker)
         );
         let retired = poll_until_ready(
             Duration::from_secs(1),
@@ -311,7 +321,12 @@ async fn terminal_capture_failure_is_visible_with_preserved_output_and_no_succes
             )
             .await;
         assert_eq!(next.structured_content["status"], "exited");
-        assert_eq!(next.structured_content["next_offset"], 103);
+        assert!(
+            next.structured_content["output"]
+                .as_str()
+                .unwrap()
+                .contains("output gap")
+        );
         fixture.shutdown().await;
     }
 }
@@ -419,7 +434,12 @@ async fn permanent_archive_failure_abandons_capture_and_next_exec_recovers_witho
         .await
         .expect("archive failure must release admission without restarting broker");
         assert_eq!(recovered.structured_content["status"], "exited");
-        assert_eq!(recovered.structured_content["next_offset"], 103);
+        assert!(
+            recovered.structured_content["output"]
+                .as_str()
+                .unwrap()
+                .contains("output gap")
+        );
         fixture.shutdown().await;
     }
 }
@@ -441,7 +461,6 @@ async fn zero_output_terminal_delivery_waits_for_release_after_a_retryable_error
     .await
     .expect("source retirement must not delay the terminal MCP result");
     assert_eq!(result.structured_content["status"], "exited");
-    assert_eq!(result.structured_content["next_offset"], 0);
     assert_eq!(result.structured_content["output"], "");
     assert_eq!(result.structured_content["exit_code"], 0);
     let retried = poll_until_ready(

@@ -1808,8 +1808,8 @@ async fn replay_window_gap_is_reported_after_an_outage() {
                             }),
                         )
                         .await;
-                    saw_gap |= result.structured_content["gap"].as_bool() == Some(true);
                     if let Some(output) = result.structured_content["output"].as_str() {
+                        saw_gap |= output.contains("output gap");
                         collected.push_str(output);
                     }
                     if result.structured_content["exit_code"].as_i64() == Some(0) {
@@ -1822,13 +1822,6 @@ async fn replay_window_gap_is_reported_after_an_outage() {
         assert!(
             saw_gap,
             "expected replay gap; last={:?} collected={collected:?}",
-            last.structured_content
-        );
-        assert!(
-            last.structured_content["earliest_offset"]
-                .as_u64()
-                .is_some_and(|offset| offset > 5),
-            "{:?}",
             last.structured_content
         );
         assert!(
@@ -2442,7 +2435,6 @@ async fn removed_exec_endpoint_after_restart_returns_lost_with_its_saved_output(
             .await;
         assert_eq!(lost.structured_content["status"], "lost");
         assert_eq!(lost.structured_content["error"]["code"], "unavailable");
-        assert_eq!(lost.structured_content["next_offset"], 5);
         assert_eq!(std::fs::read_to_string(output_path).unwrap(), "saved");
         let metadata: serde_json::Value = remote_exec_test_support::store_fixture::transcript_metadata(
             &std::path::Path::new(output_path).with_extension("tlv"),

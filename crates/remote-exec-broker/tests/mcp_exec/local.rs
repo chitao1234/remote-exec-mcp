@@ -324,7 +324,7 @@ async fn exec_command_local_pipe_mode_preserves_stdout_stderr_order() {
 }
 
 #[tokio::test]
-async fn exec_output_is_archived_and_reports_offsets() {
+async fn exec_output_is_archived_with_a_text_preview() {
     let fixture = support::spawners::spawn_broker_with_local_target().await;
     let started = fixture
         .call_tool(
@@ -363,7 +363,6 @@ async fn exec_output_is_archived_and_reports_offsets() {
         std::path::Path::new(&output_path).exists(),
         "transcript should exist at {output_path}"
     );
-    assert!(started.structured_content["total_bytes"].as_u64().unwrap() >= 5);
 
     let mut polled = started;
     for _ in 0..20 {
@@ -384,13 +383,6 @@ async fn exec_output_is_archived_and_reports_offsets() {
 
     assert_eq!(polled.structured_content["status"], "exited");
     assert_eq!(polled.structured_content["exit_code"], 0);
-    assert_eq!(polled.structured_content["gap"], false);
-    let total = polled.structured_content["total_bytes"].as_u64().unwrap();
-    let next = polled.structured_content["next_offset"].as_u64().unwrap();
-    assert!(
-        next <= total,
-        "next_offset {next} must not exceed total {total}"
-    );
     let transcript = std::fs::read_to_string(&output_path).unwrap();
     assert!(transcript.contains("first"), "transcript: {transcript}");
     assert!(transcript.contains("second"), "transcript: {transcript}");
@@ -496,7 +488,6 @@ async fn broker_previews_pushed_output_and_keeps_the_full_transcript() {
         }
         let path = result.structured_content["output_path"].as_str().unwrap();
         assert_eq!(std::fs::read(path).unwrap(), vec![b'a'; bytes]);
-        assert_eq!(result.structured_content["next_offset"], bytes);
     }
     fixture.shutdown().await;
 }
@@ -530,7 +521,6 @@ async fn write_stdin_waits_for_its_budget_while_the_session_is_running() {
             .contains("received:ping")
     );
     assert!(written.structured_content["session_id"].is_string());
-    let delivered = written.structured_content["next_offset"].as_u64().unwrap();
     tokio::fs::write(fixture.local_workdir().join("release-output"), b"release")
         .await
         .unwrap();
@@ -539,7 +529,7 @@ async fn write_stdin_waits_for_its_budget_while_the_session_is_running() {
     support::exec_observation::wait_for_session_record(
         &fixture,
         id,
-        |record| record["captured_through"].as_u64().unwrap_or(0) >= delivered + 8,
+        |record| record["captured_through"].as_u64().unwrap_or(0) >= 21,
         "the gated second output must be captured before polling",
     )
     .await;
@@ -760,10 +750,12 @@ async fn completed_undelivered_session_survives_restart_after_its_archive_expire
     assert!(!result.is_error, "{}", result.text_output());
     assert_eq!(result.structured_content["status"], "exited");
     assert_eq!(result.structured_content["exit_code"], 7);
-    assert_eq!(result.structured_content["output"], "");
-    assert_eq!(result.structured_content["gap"], true);
-    assert_eq!(result.structured_content["next_offset"], 8);
-    assert_eq!(result.structured_content["earliest_offset"], 8);
+    assert!(
+        result.structured_content["output"]
+            .as_str()
+            .unwrap()
+            .contains("output gap")
+    );
     assert!(result.structured_content["output_path"].is_null());
     assert!(
         !path.exists(),

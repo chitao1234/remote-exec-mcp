@@ -84,21 +84,23 @@ mod baseline_tests {
         let rust = rust_transcript::Root {
             id: "s".into(), total_bytes: 9, earliest_offset: 0, seal: None,
             gaps: vec![rust_transcript::Gap { from_offset: 3, to_offset: 8,
-                reason: rust_transcript::GapReason::SinkOutage, persistent_fields: Record::default() }],
+                reason: rust_transcript::GapReason::SinkOutage, marker_bytes: 0,
+                persistent_fields: Record::default() }],
             gap_markers: 0,
             persistent_fields: Record::default(),
         };
-        let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
+        let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0e\x01\x0c\x01\x01\x03\x02\x01\x08\x03\x01\x03\x04\x01\0";
         assert_eq!(rust.encode_file(0).unwrap(), rust_bytes);
         assert_eq!(rust_transcript::Root::decode_file(rust_bytes).unwrap().1, rust);
         let cpp = cpp_transcript::Root {
             id: "s".into(), total_bytes: 9, earliest_offset: 0, seal: None,
             gaps: vec![cpp_transcript::Gap { from_offset: 3, to_offset: 8,
-                reason: "gap".into(), persistent_fields: Record::default() }],
+                reason: "gap".into(), marker_bytes: 0,
+                persistent_fields: Record::default() }],
             gap_markers: 0,
             persistent_fields: Record::default(),
         };
-        let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0d\x01\x0b\x01\x01\x03\x02\x01\x08\x03\x03gap";
+        let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x10\x01\x0e\x01\x01\x03\x02\x01\x08\x03\x03gap\x04\x01\0";
         assert_eq!(cpp.encode_file(0).unwrap(), cpp_bytes);
         assert_eq!(cpp_transcript::Root::decode_file(cpp_bytes).unwrap().1, cpp);
 
@@ -110,7 +112,8 @@ mod baseline_tests {
         preserved.persistent_fields.set(5, &5u64).unwrap();
         preserved.persistent_fields.set(6, &6u64).unwrap();
         assert_eq!(decoded, preserved);
-        assert_eq!(decoded.encode_file(minor).unwrap(), legacy);
+        let rewritten = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x05\x01\x05\x06\x01\x06\x07\x0e\x01\x0c\x01\x01\x03\x02\x01\x08\x03\x01\x03\x04\x01\0";
+        assert_eq!(decoded.encode_file(minor).unwrap(), rewritten);
     }
 
     #[test]
@@ -130,7 +133,8 @@ mod baseline_tests {
         let mut gap_preserved = Record::default();
         gap_preserved.set_raw(101, vec![2, 253, 1]);
         let gap = rust_transcript::Gap {from_offset: 3, to_offset: 8,
-            reason: rust_transcript::GapReason::SinkOutage, persistent_fields: gap_preserved};
+            reason: rust_transcript::GapReason::SinkOutage, marker_bytes: 0,
+            persistent_fields: gap_preserved};
         let gaps = [gap.as_ref()];
         let writer = rust_transcript::RootRef {id: &id, total_bytes: 9, earliest_offset: 0,
             seal: Some(&seal), gaps: &gaps, gap_markers: 0, persistent_fields: &preserved};

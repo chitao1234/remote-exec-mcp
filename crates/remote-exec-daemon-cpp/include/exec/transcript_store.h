@@ -19,13 +19,14 @@
 #include "platform/scoped_file.h"
 
 struct TranscriptGap {
-    TranscriptGap() : from_offset(0U), to_offset(0U), reason() {}
+    TranscriptGap() : from_offset(0U), to_offset(0U), reason(), marker_bytes(0U) {}
     TranscriptGap(std::uint64_t from, std::uint64_t to, const std::string& why)
-        : from_offset(from), to_offset(to), reason(why) {}
+        : from_offset(from), to_offset(to), reason(why), marker_bytes(0U) {}
 
     std::uint64_t from_offset;
     std::uint64_t to_offset;
     std::string reason;
+    std::uint64_t marker_bytes;
     remote_exec::id_tlv::store::Record persistent_fields;
 };
 

@@ -6,7 +6,7 @@ use crate::target::TargetBackend;
 use crate::transcript_sink::RemoteTranscriptSink;
 use futures_util::FutureExt;
 use remote_exec_host::exec::transcript_store::{
-    TranscriptConfig, TranscriptGapReason, TranscriptStore,
+    TranscriptConfig, TranscriptGapReason, TranscriptStore, gap_marker_text,
 };
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::generated::contract::limits;
@@ -98,25 +98,15 @@ fn archive_operation_error(
 struct ArchiveOpen {
     path: Option<String>,
     received: u64,
-    total: u64,
     earliest: u64,
     seal: Option<TranscriptSeal>,
     gaps: Option<Vec<GapInfo>>,
 }
 impl ArchiveOpen {
-    fn expired(record: &SessionRecord, seal: Option<TranscriptSeal>, through: u64) -> Self {
-        let completion = seal
-            .as_ref()
-            .map(|seal| &seal.completion)
-            .or(record.completion.as_ref());
-        let terminal = completion.and_then(|completion| match completion {
-            BrokerCompletion::Captured(terminal) => Some(terminal),
-            BrokerCompletion::SourceLost(lost) => lost.known_terminal.as_ref(),
-        });
+    fn expired(seal: Option<TranscriptSeal>, through: u64) -> Self {
         Self {
             path: None,
             received: through,
-            total: terminal.map_or(through, |terminal| through.max(terminal.final_offset)),
             earliest: through,
             seal,
             gaps: None,
@@ -144,13 +134,12 @@ async fn open_archive(
             ArchiveOpen {
                 path: None,
                 received: 0,
-                total: 0,
                 earliest: 0,
                 seal: None,
                 gaps: Some(Vec::new()),
             }
         } else {
-            ArchiveOpen::expired(record, None, record.captured_through)
+            ArchiveOpen::expired(None, record.captured_through)
         }),
         ViewTranscript::Local(store) => {
             let opened = if create_new {
@@ -175,7 +164,6 @@ async fn open_archive(
             Ok(ArchiveOpen {
                 path: Some(opened.path.display().to_string()),
                 received: opened.received_offset,
-                total: opened.total_bytes,
                 earliest: opened.earliest_offset,
                 seal: opened.seal,
                 gaps: Some(
@@ -206,7 +194,6 @@ async fn open_archive(
             Ok(ArchiveOpen {
                 path: Some(opened.path),
                 received: opened.received_offset,
-                total: opened.total_bytes,
                 earliest: opened.earliest_offset,
                 seal: opened.seal,
                 gaps: opened.gaps,
@@ -216,17 +203,7 @@ async fn open_archive(
 }
 struct PreviewCache {
     delta: DeltaBuffer,
-    total: u64,
     earliest: u64,
-    gap_generation: u64,
-    reported_gap: u64,
-    // Sorted, non-overlapping logical ranges; insertions preserve this order.
-    gaps: Vec<PendingGap>,
-}
-#[derive(Debug, Clone)]
-struct PendingGap {
-    generation: u64,
-    info: GapInfo,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExecViewStatus {
@@ -278,13 +255,9 @@ fn projection(
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ExecFetch {
     pub(crate) text: String,
-    pub(crate) from_offset: u64,
     pub(crate) to_offset: u64,
-    pub(crate) total_bytes: u64,
-    pub(crate) earliest_offset: u64,
     pub(crate) delta_token_count: u64,
     pub(crate) truncated: bool,
-    pub(crate) gap: bool,
     pub(crate) output_path: Option<String>,
     pub(crate) status: ExecViewStatus,
     pub(crate) exit_code: Option<i32>,
@@ -342,7 +315,6 @@ impl ExecView {
     async fn observe_replay(&self, replay: &ReplayInfo) {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.earliest = cache.earliest.max(replay.earliest_offset);
-        cache.total = cache.total.max(replay.total_bytes);
     }
     #[cfg(test)]
     async fn append(&self, from: u64, text: &str) -> anyhow::Result<()> {
@@ -386,18 +358,10 @@ impl ExecView {
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         let previous = cache.earliest;
         cache.earliest = cache.earliest.max(earliest);
+        let mut trim_gap = None;
         if earliest > delivered {
             if earliest > previous {
-                let from_offset = delivered.max(previous);
-                let generation = cache.gap_generation.wrapping_add(1);
-                if insert_uncovered_retention_gaps(
-                    &mut cache.gaps,
-                    from_offset,
-                    earliest,
-                    generation,
-                ) {
-                    cache.gap_generation = generation;
-                }
+                trim_gap = Some(delivered.max(previous));
             }
             // A cumulative receipt may cover several queued appends. Apply its
             // retained base to each published slice, including earlier slices.
@@ -406,6 +370,11 @@ impl ExecView {
                 cache.delta.discard_through(end);
             }
         }
+        if let Some(from) = trim_gap {
+            cache
+                .delta
+                .insert_gap(from, earliest, GapReason::TranscriptTrim);
+        }
     }
 
     fn publish_append(&self, through: u64, text: &[u8]) {
@@ -413,7 +382,6 @@ impl ExecView {
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             cache.delta.push(through, text);
-            cache.total = cache.total.max(end);
         }
         self.sessions.capture(&self.public_session_id, end);
     }
@@ -468,17 +436,10 @@ impl ExecView {
             }
             cache.delta.break_at_gap(gap.to_offset);
             cache.delta.advance_to(gap.to_offset);
-            cache.total = cache.total.max(gap.to_offset);
             cache.earliest = cache.earliest.max(gap.to_offset);
-            cache.gap_generation = cache.gap_generation.wrapping_add(1);
-            let generation = cache.gap_generation;
-            insert_pending_gap(
-                &mut cache.gaps,
-                PendingGap {
-                    generation,
-                    info: gap,
-                },
-            );
+            cache
+                .delta
+                .insert_gap(gap.from_offset, gap.to_offset, gap.reason);
         }
         self.sessions.capture(&self.public_session_id, gap_end);
         Ok(())
@@ -573,27 +534,18 @@ impl ExecView {
                 )
             })?;
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let rendered = cache.delta.render(
-            self.transcript_path.as_deref(),
-            max,
-            &cache.gaps,
-            cache.reported_gap,
-        );
+        let rendered = cache.delta.render(self.transcript_path.as_deref(), max);
         let (status, exit_code, error, wall) = projection(record.completion.as_ref());
         let fetch = ExecFetch {
             text: rendered.text,
-            from_offset: rendered.from_offset,
             to_offset: record.captured_through,
-            total_bytes: cache.total.max(record.captured_through),
-            earliest_offset: cache.earliest,
-            delta_token_count: output_bytes_between_pending(
+            delta_token_count: output_bytes_between_ranges(
                 record.delivery.through_offset(),
                 record.captured_through,
-                &cache.gaps,
+                cache.delta.gaps(),
             )
             .div_ceil(BYTES_PER_TOKEN),
             truncated: rendered.omitted > 0,
-            gap: cache.gap_generation > cache.reported_gap,
             output_path: self.transcript_path.clone(),
             status,
             exit_code,
@@ -608,7 +560,6 @@ impl ExecView {
         let receipt = ExecDeliveryReceipt {
             through: fetch.to_offset,
             terminal: !fetch.running,
-            gap_generation: cache.gap_generation,
             view: self.clone(),
             _gate: gate,
             creation: None,
@@ -643,7 +594,6 @@ impl ExecFetchHandoff {
 pub(crate) struct ExecDeliveryReceipt {
     through: u64,
     terminal: bool,
-    gap_generation: u64,
     view: Arc<ExecView>,
     _gate: OwnedMutexGuard<()>,
     creation: Option<ExecCreationInterest>,
@@ -657,10 +607,7 @@ impl ExecDeliveryReceipt {
         );
         let mut cache = self.view.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.delta.discard_through(self.through);
-        cache.reported_gap = cache.reported_gap.max(self.gap_generation);
-        cache
-            .gaps
-            .retain(|gap| gap.generation > self.gap_generation);
+        cache.delta.discard_gaps_through(self.through);
         if let Some(creation) = self.creation.take() {
             creation.accept();
         }
@@ -694,7 +641,6 @@ impl Drop for ExecCreationInterest {
 use anyhow::Context;
 struct Rendered {
     text: String,
-    from_offset: u64,
     omitted: u64,
 }
 
@@ -702,9 +648,17 @@ struct Rendered {
 struct DeltaBuffer {
     head: Vec<u8>,
     tail: VecDeque<u8>,
+    markers: Vec<PreviewMarker>,
     start_offset: u64,
     tail_start_offset: u64,
     end_offset: u64,
+}
+
+#[derive(Debug, Clone)]
+struct PreviewMarker {
+    from: u64,
+    to: u64,
+    text: String,
 }
 
 impl DeltaBuffer {
@@ -728,6 +682,7 @@ impl DeltaBuffer {
         Self {
             head,
             tail: tail.into_iter().collect(),
+            markers: Vec::new(),
             start_offset,
             tail_start_offset,
             end_offset,
@@ -750,6 +705,34 @@ impl DeltaBuffer {
     fn break_at_gap(&mut self, offset: u64) {
         self.tail.clear();
         self.tail_start_offset = offset;
+    }
+
+    fn insert_gap(&mut self, from: u64, to: u64, reason: GapReason) {
+        for gap in uncovered_gap_ranges(
+            self.markers.iter().map(|marker| (marker.from, marker.to)),
+            from,
+            to,
+            reason,
+        ) {
+            let marker = PreviewMarker {
+                from: gap.from_offset,
+                to: gap.to_offset,
+                text: gap_marker(gap.from_offset, gap.to_offset, gap.reason),
+            };
+            let index = self
+                .markers
+                .partition_point(|existing| existing.from <= marker.from);
+            self.markers.insert(index, marker);
+        }
+        self.end_offset = self.end_offset.max(to);
+    }
+
+    fn gaps(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.markers.iter().map(|marker| (marker.from, marker.to))
+    }
+
+    fn discard_gaps_through(&mut self, offset: u64) {
+        self.markers.retain(|marker| marker.to > offset);
     }
 
     fn push(&mut self, from: u64, bytes: &[u8]) {
@@ -805,6 +788,10 @@ impl DeltaBuffer {
             .min(self.tail.len() as u64);
         self.tail.drain(..tail_remove as usize);
         self.tail_start_offset += tail_remove;
+        for marker in &mut self.markers {
+            marker.from = marker.from.max(offset);
+        }
+        self.markers.retain(|marker| marker.to > offset);
         self.start_offset = offset;
         if offset >= head_end && self.tail_start_offset == offset {
             let take = self.tail.len().min(max_head_bytes());
@@ -813,28 +800,43 @@ impl DeltaBuffer {
         }
     }
 
-    fn render(
-        &self,
-        path: Option<&str>,
-        max_output_tokens: Option<u32>,
-        gaps: &[PendingGap],
-        reported_gap: u64,
-    ) -> Rendered {
+    fn render(&self, path: Option<&str>, max_output_tokens: Option<u32>) -> Rendered {
+        let visible_marker_start = self.markers.iter().map(|marker| marker.from).min();
+        let render_start = self.start_offset;
+        let content_start =
+            visible_marker_start.map_or(render_start, |from| from.min(render_start));
         let limit_tokens = u64::from(max_output_tokens.unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS as u32))
             .min(limits::MAX_PREVIEW_TOKENS);
         let budget = (limit_tokens * BYTES_PER_TOKEN) as usize;
-        if budget == 0 && !gaps.iter().any(|gap| gap.generation > reported_gap) {
+        if budget == 0 && self.markers.is_empty() {
             return Rendered {
                 text: String::new(),
-                from_offset: self.start_offset,
-                omitted: output_bytes_between_pending(self.start_offset, self.end_offset, gaps),
+                omitted: output_bytes_between_ranges(content_start, self.end_offset, self.gaps()),
             };
         }
         let head_len = self.head.len().min(budget / 2);
-        let tail_len = self.tail.len().min(budget - head_len);
-        let tail_skip = self.tail.len() - tail_len;
-        let tail_from = self.tail_start_offset + tail_skip as u64;
-        let tail: Vec<u8> = self.tail.iter().copied().skip(tail_skip).collect();
+        let tail_budget = budget.saturating_sub(head_len);
+        let head_end = self.start_offset + self.head.len() as u64;
+        let tail_is_contiguous_with_head = self.tail_start_offset == head_end
+            || (self.tail.is_empty() && self.end_offset == head_end);
+        let borrowable_head = if tail_is_contiguous_with_head {
+            self.head.len().saturating_sub(head_len)
+        } else {
+            0
+        };
+        let tail_len = tail_budget.min(self.tail.len().saturating_add(borrowable_head));
+        let tail_skip = self.tail.len().saturating_sub(tail_len);
+        let mut tail_from = self.tail_start_offset + tail_skip as u64;
+        let mut tail: Vec<u8> = self.tail.iter().copied().skip(tail_skip).collect();
+        if tail.len() < tail_len && tail_is_contiguous_with_head {
+            let borrow = tail_len - tail.len();
+            let head_start = self.head.len() - borrow;
+            let mut combined = Vec::with_capacity(tail_len);
+            combined.extend_from_slice(&self.head[head_start..]);
+            combined.extend_from_slice(&tail);
+            tail = combined;
+            tail_from = head_end - borrow as u64;
+        }
         let mut parts = Vec::new();
         if head_len > 0 {
             parts.push(PreviewPart::Output {
@@ -850,27 +852,26 @@ impl DeltaBuffer {
                 text: String::from_utf8_lossy(&tail).into_owned(),
             });
         }
-        for gap in gaps
-            .iter()
-            .filter(|gap| gap.generation > reported_gap)
-            .map(|gap| &gap.info)
-        {
-            let from = gap.from_offset.max(self.start_offset);
-            let to = gap.to_offset.min(self.end_offset);
+        for marker in &self.markers {
+            let from = marker.from;
+            let to = marker.to.min(self.end_offset);
             if to > from {
-                parts.push(PreviewPart::Gap(from, to, gap.reason));
+                parts.push(PreviewPart::Marker {
+                    from,
+                    to,
+                    text: marker.text.clone(),
+                });
             }
         }
         parts.sort_by_key(PreviewPart::from);
 
         let mut text = String::new();
-        let mut cursor = self.start_offset;
+        let mut cursor = content_start;
         let mut omitted = 0u64;
-        let mut gap_cursor = 0;
         for part in parts {
             let from = part.from().max(cursor);
             if from > cursor {
-                let bytes = output_bytes_between_pending_from(cursor, from, gaps, &mut gap_cursor);
+                let bytes = output_bytes_between_ranges(cursor, from, self.gaps());
                 if bytes > 0 {
                     omitted += bytes;
                     text.push_str(&omitted_marker(path, bytes, cursor, from));
@@ -885,165 +886,57 @@ impl DeltaBuffer {
                         cursor = to;
                     }
                 }
-                PreviewPart::Gap(from, to, reason) => {
+                PreviewPart::Marker {
+                    to, text: marker, ..
+                } => {
                     if to > cursor {
-                        let from = from.max(cursor);
-                        text.push_str(&gap_marker(from, to, reason));
+                        text.push_str(&marker);
                         cursor = to;
                     }
                 }
             }
         }
         if cursor < self.end_offset {
-            let bytes =
-                output_bytes_between_pending_from(cursor, self.end_offset, gaps, &mut gap_cursor);
+            let bytes = output_bytes_between_ranges(cursor, self.end_offset, self.gaps());
             if bytes > 0 {
                 omitted += bytes;
                 text.push_str(&omitted_marker(path, bytes, cursor, self.end_offset));
             }
         }
-        Rendered {
-            text,
-            from_offset: self.start_offset,
-            omitted,
-        }
+        Rendered { text, omitted }
     }
 }
 
 enum PreviewPart {
     Output { from: u64, to: u64, text: String },
-    Gap(u64, u64, GapReason),
+    Marker { from: u64, to: u64, text: String },
 }
 
 impl PreviewPart {
     fn from(&self) -> u64 {
         match self {
-            Self::Output { from, .. } | Self::Gap(from, ..) => *from,
+            Self::Output { from, .. } | Self::Marker { from, .. } => *from,
         }
     }
 }
 
-fn output_bytes_between_pending(from: u64, to: u64, gaps: &[PendingGap]) -> u64 {
-    let mut cursor = 0;
-    output_bytes_between_pending_from(from, to, gaps, &mut cursor)
-}
-
-/// Count retained payload in an increasing interval, using the already sorted
-/// gap list. `next_gap` lets preview rendering sweep the ranges once instead
-/// of rescanning every gap for each omitted output part.
-fn output_bytes_between_pending_from(
-    from: u64,
-    to: u64,
-    gaps: &[PendingGap],
-    next_gap: &mut usize,
-) -> u64 {
+fn output_bytes_between_ranges(from: u64, to: u64, gaps: impl Iterator<Item = (u64, u64)>) -> u64 {
     if to <= from {
         return 0;
     }
-    while *next_gap < gaps.len() && gaps[*next_gap].info.to_offset <= from {
-        *next_gap += 1;
-    }
     let mut missing = 0u64;
     let mut cursor = from;
-    let mut index = *next_gap;
-    while index < gaps.len() {
-        let gap = &gaps[index].info;
-        if gap.from_offset >= to {
+    for (gap_from, gap_to) in gaps {
+        if gap_from >= to {
             break;
         }
-        if gap.to_offset > cursor {
-            let end = gap.to_offset.min(to);
-            missing = missing.saturating_add(end - gap.from_offset.max(cursor));
+        if gap_to > cursor {
+            let end = gap_to.min(to);
+            missing = missing.saturating_add(end - gap_from.max(cursor));
             cursor = end;
         }
-        if gap.to_offset <= to {
-            index += 1;
-        } else {
-            break;
-        }
     }
-    *next_gap = index;
     to - from - missing
-}
-
-fn fill_gap_range(gaps: &mut Vec<GapInfo>, from: u64, to: u64, reason: GapReason) {
-    let uncovered = uncovered_gap_ranges(
-        gaps.iter().map(|gap| (gap.from_offset, gap.to_offset)),
-        from,
-        to,
-        reason,
-    );
-    gaps.extend(uncovered);
-}
-
-fn pending_gap_key(gap: &PendingGap) -> (u64, u64, u64) {
-    (gap.info.from_offset, gap.info.to_offset, gap.generation)
-}
-
-fn insert_pending_gap(gaps: &mut Vec<PendingGap>, gap: PendingGap) {
-    let key = pending_gap_key(&gap);
-    let index = gaps.partition_point(|existing| pending_gap_key(existing) <= key);
-    gaps.insert(index, gap);
-}
-
-/// Merge two offset-sorted gap lists without re-sorting or changing their
-/// publication generations. Retention additions are disjoint from existing
-/// gaps and are emitted in offset order by `uncovered_gap_ranges`.
-fn merge_pending_gap_ranges(
-    existing: &[PendingGap],
-    additions: Vec<PendingGap>,
-) -> Vec<PendingGap> {
-    let mut existing = existing.iter().cloned().peekable();
-    let mut additions = additions.into_iter().peekable();
-    let mut merged = Vec::with_capacity(existing.len() + additions.len());
-
-    while existing.peek().is_some() && additions.peek().is_some() {
-        match (existing.peek(), additions.peek()) {
-            (Some(left), Some(right)) if pending_gap_key(left) <= pending_gap_key(right) => {
-                merged.push(existing.next().expect("peeked existing gap"));
-            }
-            (Some(_), Some(_)) => {
-                merged.push(additions.next().expect("peeked retention gap"));
-            }
-            _ => unreachable!("both gap lists were checked as non-empty"),
-        }
-    }
-    merged.extend(existing);
-    merged.extend(additions);
-    merged
-}
-
-fn insert_uncovered_retention_gaps(
-    gaps: &mut Vec<PendingGap>,
-    from: u64,
-    to: u64,
-    generation: u64,
-) -> bool {
-    if to <= from {
-        return false;
-    }
-    // Retention only advances. Binary-search directly to the portion that can
-    // overlap this newly lost range; ordinary trims then append at the end
-    // without walking or rebuilding older pending gaps.
-    let start = gaps.partition_point(|gap| gap.info.to_offset <= from);
-    let end = start + gaps[start..].partition_point(|gap| gap.info.from_offset < to);
-    let additions = uncovered_gap_ranges(
-        gaps[start..end]
-            .iter()
-            .map(|gap| (gap.info.from_offset, gap.info.to_offset)),
-        from,
-        to,
-        GapReason::TranscriptTrim,
-    )
-    .into_iter()
-    .map(|info| PendingGap { generation, info })
-    .collect::<Vec<_>>();
-    if additions.is_empty() {
-        return false;
-    }
-    let replacement = merge_pending_gap_ranges(&gaps[start..end], additions);
-    gaps.splice(start..end, replacement);
-    true
 }
 
 fn uncovered_gap_ranges(
@@ -1100,14 +993,11 @@ fn omitted_marker(path: Option<&str>, bytes: u64, from: u64, to: u64) -> String 
 
 fn gap_marker(from: u64, to: u64, reason: GapReason) -> String {
     let reason = match reason {
-        GapReason::ReplayOverflow => "replay_overflow",
-        GapReason::SinkOutage => "sink_outage",
-        GapReason::TranscriptTrim => "transcript_trim",
+        GapReason::ReplayOverflow => TranscriptGapReason::ReplayOverflow,
+        GapReason::SinkOutage => TranscriptGapReason::SinkOutage,
+        GapReason::TranscriptTrim => TranscriptGapReason::TranscriptTrim,
     };
-    format!(
-        "\n[... output gap {from}..{to} ({} bytes unavailable; {reason}) ...]\n",
-        to.saturating_sub(from)
-    )
+    gap_marker_text(from, to, reason)
 }
 
 async fn recover_preview<F, Fut, E>(
@@ -1115,20 +1005,14 @@ async fn recover_preview<F, Fut, E>(
     received_offset: u64,
     initial_delivered: Option<u64>,
     mut read: F,
-) -> anyhow::Result<(u64, Vec<u8>, u64, Vec<u8>, bool)>
+) -> anyhow::Result<(u64, Vec<u8>, u64, Vec<u8>)>
 where
     F: FnMut(u64, u64) -> Fut,
     Fut: std::future::Future<Output = Result<(u64, Vec<u8>), E>>,
     E: Into<anyhow::Error>,
 {
     let Some(delivered) = initial_delivered else {
-        return Ok((
-            received_offset,
-            Vec::new(),
-            received_offset,
-            Vec::new(),
-            false,
-        ));
+        return Ok((received_offset, Vec::new(), received_offset, Vec::new()));
     };
     if delivered > received_offset {
         return Err(std::io::Error::new(
@@ -1139,9 +1023,8 @@ where
     }
 
     let mut start = delivered.max(earliest_offset);
-    let gap = delivered < earliest_offset;
     if start >= received_offset {
-        return Ok((start, Vec::new(), start, Vec::new(), gap));
+        return Ok((start, Vec::new(), start, Vec::new()));
     }
 
     let head_limit = max_head_bytes() as u64;
@@ -1149,7 +1032,6 @@ where
     let (actual, mut head) = read(start, (received_offset - start).min(head_limit))
         .await
         .map_err(Into::into)?;
-    let mut found_gap = gap || actual > start;
     start = actual;
     let mut cursor = actual + head.len() as u64;
     let mut tail = Vec::new();
@@ -1166,7 +1048,6 @@ where
         .map_err(Into::into)?;
         anyhow::ensure!(actual >= cursor, "transcript read moved backwards");
         if actual > cursor {
-            found_gap = true;
             tail.clear();
             tail_start = actual;
         }
@@ -1187,7 +1068,7 @@ where
         }
         cursor = next;
     }
-    Ok((start, head, tail_start, tail, found_gap))
+    Ok((start, head, tail_start, tail))
 }
 
 fn max_head_bytes() -> usize {
@@ -1435,7 +1316,7 @@ impl ExecTranscripts {
                 Err(error)
                     if !create_new && record.completion.is_some() && archive_missing(&error) =>
                 {
-                    ArchiveOpen::expired(record, None, record.captured_through)
+                    ArchiveOpen::expired(None, record.captured_through)
                 }
                 Err(error) => {
                     return Err(archive_operation_error(
@@ -1449,100 +1330,89 @@ impl ExecTranscripts {
         let delivered = record.delivery.through_offset();
         let read_earliest = std::sync::atomic::AtomicU64::new(opened.earliest);
         let read_earliest = &read_earliest;
-        let (start, head, tail_start, tail, inferred_gap) =
-            if matches!(&transcript, ViewTranscript::Memory) {
-                let start = opened.received;
-                (
-                    start,
-                    Vec::new(),
-                    start,
-                    Vec::new(),
-                    delivered < start || opened.total > start,
-                )
-            } else {
-                loop {
-                    let recovered = recover_preview(
-                        opened.earliest,
-                        opened.received,
-                        Some(delivered),
-                        |offset, max_bytes| {
-                            let transcript = transcript.clone();
-                            let id = record.session_id.clone();
-                            async move {
-                                match transcript {
-                                    ViewTranscript::Memory => {
-                                        anyhow::bail!("memory-only exec output has no archive")
-                                    }
-                                    ViewTranscript::Local(store) => {
-                                        let chunk = store
-                                            .read_chunk(&id, offset, max_bytes as usize)
-                                            .await?;
-                                        read_earliest.fetch_max(
-                                            chunk.earliest_offset,
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
-                                        anyhow::Ok((chunk.from_offset, chunk.bytes))
-                                    }
-                                    ViewTranscript::Remote(sink) => {
-                                        let (result, bytes) = sink.read(offset, max_bytes).await?;
-                                        read_earliest.fetch_max(
-                                            result.earliest_offset,
-                                            std::sync::atomic::Ordering::Relaxed,
-                                        );
-                                        Ok((result.from_offset, bytes))
-                                    }
+        let (start, head, tail_start, tail) = if matches!(&transcript, ViewTranscript::Memory) {
+            let start = opened.received;
+            (start, Vec::new(), start, Vec::new())
+        } else {
+            loop {
+                let recovered = recover_preview(
+                    opened.earliest,
+                    opened.received,
+                    Some(delivered),
+                    |offset, max_bytes| {
+                        let transcript = transcript.clone();
+                        let id = record.session_id.clone();
+                        async move {
+                            match transcript {
+                                ViewTranscript::Memory => {
+                                    anyhow::bail!("memory-only exec output has no archive")
+                                }
+                                ViewTranscript::Local(store) => {
+                                    let chunk =
+                                        store.read_chunk(&id, offset, max_bytes as usize).await?;
+                                    read_earliest.fetch_max(
+                                        chunk.earliest_offset,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    anyhow::Ok((chunk.from_offset, chunk.bytes))
+                                }
+                                ViewTranscript::Remote(sink) => {
+                                    let (result, bytes) = sink.read(offset, max_bytes).await?;
+                                    read_earliest.fetch_max(
+                                        result.earliest_offset,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                    Ok((result.from_offset, bytes))
                                 }
                             }
-                        },
-                    )
-                    .await;
-                    match recovered {
-                        Ok(recovered) => break recovered,
-                        Err(error) if archive_missing(&error) => {
-                            // Retention can win between open and read. A known seal
-                            // remains authoritative even before its broker commit.
-                            if record.completion.is_some() || opened.seal.is_some() {
-                                opened = ArchiveOpen::expired(record, opened.seal, opened.received);
-                            } else {
-                                opened = open_archive(record, &transcript, false, opened.received)
-                                    .await
-                                    .map_err(|error| {
-                                        archive_operation_error(
-                                            &transcript,
-                                            error,
-                                            None,
-                                            RpcErrorCode::FileReadFailed,
-                                        )
-                                    })?;
-                            }
                         }
-                        Err(error) => {
-                            let terminal =
-                                opened
-                                    .seal
-                                    .as_ref()
-                                    .and_then(|seal| match &seal.completion {
-                                        BrokerCompletion::Captured(terminal) => {
-                                            Some(terminal.clone())
-                                        }
-                                        BrokerCompletion::SourceLost(lost) => {
-                                            lost.known_terminal.clone()
-                                        }
-                                    });
-                            return Err(archive_operation_error(
-                                &transcript,
-                                error,
-                                terminal,
-                                RpcErrorCode::FileReadFailed,
-                            ));
+                    },
+                )
+                .await;
+                match recovered {
+                    Ok(recovered) => break recovered,
+                    Err(error) if archive_missing(&error) => {
+                        // Retention can win between open and read. A known seal
+                        // remains authoritative even before its broker commit.
+                        if record.completion.is_some() || opened.seal.is_some() {
+                            opened = ArchiveOpen::expired(opened.seal, opened.received);
+                        } else {
+                            opened = open_archive(record, &transcript, false, opened.received)
+                                .await
+                                .map_err(|error| {
+                                    archive_operation_error(
+                                        &transcript,
+                                        error,
+                                        None,
+                                        RpcErrorCode::FileReadFailed,
+                                    )
+                                })?;
                         }
                     }
+                    Err(error) => {
+                        let terminal =
+                            opened
+                                .seal
+                                .as_ref()
+                                .and_then(|seal| match &seal.completion {
+                                    BrokerCompletion::Captured(terminal) => Some(terminal.clone()),
+                                    BrokerCompletion::SourceLost(lost) => {
+                                        lost.known_terminal.clone()
+                                    }
+                                });
+                        return Err(archive_operation_error(
+                            &transcript,
+                            error,
+                            terminal,
+                            RpcErrorCode::FileReadFailed,
+                        ));
+                    }
                 }
-            };
+            }
+        };
         opened.earliest = opened
             .earliest
             .max(read_earliest.load(std::sync::atomic::Ordering::Relaxed));
-        let explicit_gap_support = opened.gaps.is_some();
         let mut preview_gaps: Vec<GapInfo> = opened
             .gaps
             .unwrap_or_default()
@@ -1550,15 +1420,17 @@ impl ExecTranscripts {
             .filter(|gap| gap.to_offset > delivered)
             .collect();
         if delivered < opened.earliest {
-            fill_gap_range(
-                &mut preview_gaps,
+            let inferred = uncovered_gap_ranges(
+                preview_gaps
+                    .iter()
+                    .map(|gap| (gap.from_offset, gap.to_offset)),
                 delivered,
                 opened.earliest,
                 GapReason::TranscriptTrim,
             );
+            preview_gaps.extend(inferred);
         }
         preview_gaps.sort_by_key(|gap| gap.from_offset);
-        let gap = !preview_gaps.is_empty() || (!explicit_gap_support && inferred_gap);
         // The archive can be ahead of the asynchronously persisted broker record.
         // Align the memory authority before publishing a cache containing those bytes.
         sessions.capture(&record.session_id, opened.received);
@@ -1573,6 +1445,10 @@ impl ExecTranscripts {
                 )
                 .await?;
         }
+        let mut delta = DeltaBuffer::recovered(start, opened.received, head, tail_start, tail);
+        for info in &preview_gaps {
+            delta.insert_gap(info.from_offset, info.to_offset, info.reason);
+        }
         let view = Arc::new(ExecView {
             public_session_id: record.session_id.clone(),
             target: record.target.clone(),
@@ -1581,18 +1457,8 @@ impl ExecTranscripts {
             transcript_path: opened.path,
             started_at: Instant::now(),
             cache: StdMutex::new(PreviewCache {
-                delta: DeltaBuffer::recovered(start, opened.received, head, tail_start, tail),
-                total: opened.total,
+                delta,
                 earliest: opened.earliest,
-                gap_generation: u64::from(gap),
-                reported_gap: 0,
-                gaps: preview_gaps
-                    .into_iter()
-                    .map(|info| PendingGap {
-                        generation: u64::from(gap),
-                        info,
-                    })
-                    .collect(),
             }),
             capture_lock: Mutex::new(()),
             fetch_gate: Arc::new(Mutex::new(())),
@@ -2300,8 +2166,6 @@ async fn relay_stream(
                         "source terminal does not match saved logical cursor"
                     );
                 }
-                view.cache.lock().unwrap_or_else(|p| p.into_inner()).total =
-                    terminal.final_offset.max(view.received());
                 view.commit_completion(BrokerCompletion::Captured(terminal))
                     .await?;
                 return Ok(false);
@@ -2684,8 +2548,7 @@ mod tests {
             .await
             .unwrap();
         let fetched = offer(&restored).await;
-        assert!(fetched.fetch().text.is_empty());
-        assert!(fetched.fetch().gap);
+        assert!(fetched.fetch().text.contains("output gap"));
         assert!(fetched.fetch().output_path.is_none());
         transcripts.shutdown().await;
     }
@@ -2773,8 +2636,7 @@ mod tests {
         let fetched = offer(&restored).await;
         assert_eq!(fetched.fetch().exit_code, Some(7));
         assert_eq!(fetched.fetch().to_offset, 8);
-        assert!(fetched.fetch().gap);
-        assert!(fetched.fetch().text.is_empty());
+        assert!(fetched.fetch().text.contains("output gap"));
         assert!(fetched.fetch().output_path.is_none());
         drop(fetched);
         drop(restored);
@@ -2889,7 +2751,7 @@ mod tests {
                 assert_eq!(fetched.fetch().text, "restored");
                 assert_eq!(fetched.fetch().to_offset, 8);
                 assert_eq!(fetched.fetch().output_path.as_deref(), Some("restored.log"));
-                assert!(!fetched.fetch().gap);
+                assert!(!fetched.fetch().text.contains("output gap"));
             } else {
                 let Err(error) = restored else {
                     panic!("an unavailable archive must not publish a view");
@@ -3259,15 +3121,13 @@ mod tests {
             assert!(!fetched.fetch().running);
             assert_eq!(fetched.fetch().exit_code, Some(7));
             assert!(fetched.fetch().error.is_none());
-            assert!(fetched.fetch().text.is_empty());
+            assert_eq!(fetched.fetch().text.contains("output gap"), !delivered);
             assert_eq!(fetched.fetch().to_offset, 8);
-            assert_eq!(fetched.fetch().earliest_offset, 8);
-            assert_eq!(fetched.fetch().gap, !delivered);
             assert!(fetched.fetch().output_path.is_none());
             fetched.accept();
             let next = offer(&restored).await;
             assert!(next.fetch().text.is_empty());
-            assert!(!next.fetch().gap);
+            assert!(!next.fetch().text.contains("output gap"));
             assert_eq!(next.fetch().exit_code, Some(7));
             assert!(next.fetch().output_path.is_none());
             assert_eq!(
@@ -3320,21 +3180,14 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"tail");
         let fetched = offer(&view).await;
         assert_eq!(fetched.fetch().status, ExecViewStatus::Running);
-        assert_eq!(fetched.fetch().text, "tail");
-        assert_eq!(
-            (
-                fetched.fetch().from_offset,
-                fetched.fetch().to_offset,
-                fetched.fetch().earliest_offset
-            ),
-            (6, 10, 6)
-        );
-        assert!(fetched.fetch().gap);
+        assert!(fetched.fetch().text.ends_with("tail"));
+        assert!(fetched.fetch().text.contains("output gap"));
+        assert_eq!(fetched.fetch().to_offset, 10);
         assert_eq!(fetched.fetch().output_path.as_deref(), path.to_str());
         fetched.accept();
         let next = offer(&view).await;
         assert!(next.fetch().text.is_empty());
-        assert!(!next.fetch().gap);
+        assert!(!next.fetch().text.contains("output gap"));
         assert_eq!(next.fetch().to_offset, 10);
         assert_eq!(
             sessions
@@ -3366,15 +3219,8 @@ mod tests {
         let fetched = offer(&view).await;
         assert_eq!(fetched.fetch().delta_token_count, 1);
         assert!(fetched.fetch().text.ends_with("ail"));
-        let ranges: Vec<_> = view
-            .cache
-            .lock()
-            .unwrap()
-            .gaps
-            .iter()
-            .map(|gap| (gap.info.from_offset, gap.info.to_offset))
-            .collect();
-        assert_eq!(ranges, [(0, 6), (6, 100), (100, 101)]);
+        let ranges: Vec<_> = view.cache.lock().unwrap().delta.gaps().collect();
+        assert_eq!(ranges, [(0, 101)]);
     }
 
     #[tokio::test]
@@ -3393,7 +3239,6 @@ mod tests {
             .await
             .unwrap();
         let first = offer(&view).await;
-        assert!(first.fetch().gap);
         assert!(first.fetch().text.contains("output gap 3..100"));
         assert_eq!(first.fetch().to_offset, 103);
         assert_eq!(first.fetch().exit_code, Some(7));
@@ -3412,7 +3257,7 @@ mod tests {
         );
         let next = offer(&view).await;
         assert!(next.fetch().text.is_empty());
-        assert!(!next.fetch().gap);
+        assert!(!next.fetch().text.contains("output gap"));
     }
     #[tokio::test]
     async fn zero_output_terminal_delivery_is_explicit() {
@@ -3450,7 +3295,7 @@ mod tests {
         first.accept();
         let next = offer(&view).await;
         assert!(next.fetch().text.contains(" second") && next.fetch().text.ends_with("tail"));
-        assert!(next.fetch().gap);
+        assert!(next.fetch().text.contains("output gap 12..100"));
         assert_eq!(next.fetch().to_offset, 104);
     }
     #[tokio::test]
@@ -3806,13 +3651,11 @@ mod tests {
             // any consumer can render the restored bytes with an older cursor.
             let offered = offer(&restored).await;
             assert_eq!(offered.fetch().text, "restored");
-            assert_eq!(offered.fetch().from_offset, 5);
             assert_eq!(offered.fetch().to_offset, 13);
             assert_eq!(offered.fetch().running, !sealed);
             offered.accept();
             let next = offer(&restored).await;
             assert!(next.fetch().text.is_empty());
-            assert_eq!(next.fetch().from_offset, 13);
         }
     }
     #[test]
@@ -3821,12 +3664,54 @@ mod tests {
         delta.push(10, b"head");
         delta.push(14, &vec![b'x'; 3 * 1024 * 1024]);
         delta.push(14 + (3 * 1024 * 1024) as u64, b"tail");
-        let rendered = delta.render(Some("archive"), Some(10), &[], 0);
+        let rendered = delta.render(Some("archive"), Some(10));
         assert!(rendered.text.starts_with("head") && rendered.text.ends_with("tail"));
-        assert_eq!(rendered.from_offset, 10);
         assert!(rendered.omitted > 0);
         delta.discard_through(delta.end_offset());
         assert_eq!(delta.start_offset(), delta.end_offset());
+    }
+
+    #[test]
+    fn bounded_preview_shows_head_and_tail_for_output_smaller_than_cache_limits() {
+        let mut delta = DeltaBuffer::new(0);
+        let output = (0..9_797)
+            .map(|index| b'a' + (index % 26) as u8)
+            .collect::<Vec<_>>();
+        delta.push(0, &output);
+
+        let rendered = delta.render(Some("archive"), Some(800));
+        assert!(
+            rendered
+                .text
+                .starts_with(std::str::from_utf8(&output[..1_600]).unwrap())
+        );
+        assert!(
+            rendered
+                .text
+                .ends_with(std::str::from_utf8(&output[output.len() - 1_600..]).unwrap())
+        );
+        assert!(rendered.text.contains("6597 output bytes omitted"));
+    }
+
+    #[test]
+    fn bounded_preview_borrows_tail_bytes_from_the_contiguous_head_cache() {
+        let mut delta = DeltaBuffer::new(0);
+        let output = (0..max_head_bytes() + 1_024)
+            .map(|index| b'a' + (index % 26) as u8)
+            .collect::<Vec<_>>();
+        delta.push(0, &output);
+
+        let rendered = delta.render(Some("archive"), Some(5_000));
+        assert!(
+            rendered
+                .text
+                .starts_with(std::str::from_utf8(&output[..10_000]).unwrap())
+        );
+        assert!(
+            rendered
+                .text
+                .ends_with(std::str::from_utf8(&output[output.len() - 10_000..]).unwrap())
+        );
     }
 
     #[test]
@@ -3837,22 +3722,20 @@ mod tests {
         delta.break_at_gap(3);
         delta.advance_to(100);
         delta.push(100, b"tail");
-        let gaps = [PendingGap {
-            generation: 1,
-            info: GapInfo {
-                from_offset: 3,
-                to_offset: 100,
-                reason: GapReason::ReplayOverflow,
-            },
+        let gaps = [GapInfo {
+            from_offset: 3,
+            to_offset: 100,
+            reason: GapReason::ReplayOverflow,
         }];
+        delta.insert_gap(gaps[0].from_offset, gaps[0].to_offset, gaps[0].reason);
 
-        let empty_budget = delta.render(None, Some(0), &gaps, 0);
+        let empty_budget = delta.render(None, Some(0));
         assert!(empty_budget.text.contains("output gap 3..100"));
         assert!(empty_budget.text.contains("3 output bytes omitted"));
         assert!(empty_budget.text.contains("4 output bytes omitted"));
         assert!(!empty_budget.text.contains("97 output bytes omitted"));
 
-        let visible_output = delta.render(None, Some(100), &gaps, 0);
+        let visible_output = delta.render(None, Some(100));
         assert!(visible_output.text.starts_with("pre"));
         assert!(visible_output.text.contains("output gap 3..100"));
         assert!(visible_output.text.ends_with("tail"));
@@ -3862,33 +3745,32 @@ mod tests {
     #[test]
     fn output_byte_count_sweeps_sorted_gaps_across_adjacent_ranges() {
         let gaps = [
-            PendingGap {
-                generation: 1,
-                info: GapInfo {
-                    from_offset: 2,
-                    to_offset: 3,
-                    reason: GapReason::ReplayOverflow,
-                },
+            GapInfo {
+                from_offset: 2,
+                to_offset: 3,
+                reason: GapReason::ReplayOverflow,
             },
-            PendingGap {
-                generation: 2,
-                info: GapInfo {
-                    from_offset: 6,
-                    to_offset: 8,
-                    reason: GapReason::TranscriptTrim,
-                },
+            GapInfo {
+                from_offset: 6,
+                to_offset: 8,
+                reason: GapReason::TranscriptTrim,
             },
         ];
-        let mut next_gap = 0;
         assert_eq!(
-            output_bytes_between_pending_from(0, 5, &gaps, &mut next_gap),
+            output_bytes_between_ranges(
+                0,
+                5,
+                gaps.iter().map(|gap| (gap.from_offset, gap.to_offset))
+            ),
             4
         );
-        assert_eq!(next_gap, 1);
         assert_eq!(
-            output_bytes_between_pending_from(5, 10, &gaps, &mut next_gap),
+            output_bytes_between_ranges(
+                5,
+                10,
+                gaps.iter().map(|gap| (gap.from_offset, gap.to_offset))
+            ),
             3
         );
-        assert_eq!(next_gap, 2);
     }
 }

@@ -1819,7 +1819,6 @@ mod recovery_tests {
             offered.accept();
             assert_eq!(fetch.text, "tail");
             assert_eq!(fetch.to_offset, 9);
-            assert_eq!(fetch.total_bytes, 9);
             assert!(!fetch.running);
             if terminal.is_some() {
                 assert_eq!(fetch.status, ExecViewStatus::Exited);

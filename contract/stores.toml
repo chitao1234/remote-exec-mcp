@@ -61,7 +61,7 @@ fields = [
 module = "rust_transcript"
 magic = "REXTRSR\u0000"
 major = 1
-minor = 1
+minor = 2
 root = "Root"
 # Unix timestamps and a closed numeric gap reason are specific to this store.
 
@@ -75,6 +75,7 @@ fields = [
   { name = "from_offset", id = 1, type = "u64", presence = "required" },
   { name = "to_offset", id = 2, type = "u64", presence = "required" },
   { name = "reason", id = 3, type = "GapReason", presence = "required" },
+  { name = "marker_bytes", id = 4, type = "u64", presence = "defaulted" },
 ]
 
 [[store.RustTranscript.record]]
@@ -93,7 +94,7 @@ fields = [
 module = "cpp_transcript"
 magic = "REXTRSC\u0000"
 major = 1
-minor = 1
+minor = 2
 root = "Root"
 cpp = true
 # C++ retains monotonic timestamps and string reasons. Do not merge this store
@@ -105,6 +106,7 @@ fields = [
   { name = "from_offset", id = 1, type = "u64", presence = "required" },
   { name = "to_offset", id = 2, type = "u64", presence = "required" },
   { name = "reason", id = 3, type = "string", presence = "required" },
+  { name = "marker_bytes", id = 4, type = "u64", presence = "defaulted" },
 ]
 
 [[store.CppTranscript.record]]

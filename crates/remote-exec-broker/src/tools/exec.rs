@@ -202,10 +202,6 @@ fn push_output(
         status: fetch.status.wire_value().to_string(),
         error: fetch.error.map(crate::error_context::render),
         output_path: fetch.output_path,
-        next_offset: fetch.to_offset,
-        total_bytes: fetch.total_bytes,
-        gap: fetch.gap,
-        earliest_offset: fetch.earliest_offset,
         warnings,
     };
     let text = prepend_warning_text(

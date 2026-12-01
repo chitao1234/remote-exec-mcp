@@ -484,7 +484,7 @@ std::uint64_t TranscriptStore::physical_bytes(const Entry& entry) const {
     if (entry.gap_markers) {
         for (const auto& gap : entry.gaps) {
             if (gap.to_offset > entry.earliest_offset)
-                bytes += gap_marker(gap).size();
+                bytes += gap.marker_bytes;
         }
     }
     return bytes;
@@ -810,8 +810,18 @@ bool TranscriptStore::ensure_gap_markers(Entry& entry, std::string* error) {
         return failed(error, file_failure("inspect transcript gap markers", entry.path, errno));
     const bool old_payload =
         !entry.gap_markers || (!entry.gaps.empty() && metadata.size == retained_bytes(entry));
-    if (entry.gap_markers == 0U) {
+    const bool markers_were_missing = entry.gap_markers == 0U;
+    bool marker_lengths_missing = false;
+    for (auto& gap : entry.gaps) {
+        if (gap.marker_bytes == 0U) {
+            gap.marker_bytes = gap_marker(gap).size();
+            marker_lengths_missing = true;
+        }
+    }
+    if (markers_were_missing) {
         entry.gap_markers = 1U;
+    }
+    if (markers_were_missing || marker_lengths_missing) {
         entry.schema_minor = std::max(entry.schema_minor, layout::CURRENT_MINOR);
         if (!persist(entry, error))
             return false;
@@ -837,7 +847,7 @@ bool TranscriptStore::ensure_gap_markers(Entry& entry, std::string* error) {
             cleanup.owned = true;
             auto copy_range = [&](std::uint64_t logical, std::uint64_t length) {
                 source.clear();
-                source.seekg(static_cast<std::streamoff>(physical_offset(entry, logical)));
+                source.seekg(static_cast<std::streamoff>(old_physical_offset(entry, logical)));
                 if (!source)
                     return false;
                 char buffer[64U * 1024U];
@@ -871,7 +881,10 @@ bool TranscriptStore::ensure_gap_markers(Entry& entry, std::string* error) {
                 logical = gap.to_offset;
             }
             if (logical < entry.total_bytes
-                && !copy_range(logical, retained_bytes(entry) - physical_offset(entry, logical)))
+                && !copy_range(
+                    logical,
+                    retained_bytes(entry) - old_physical_offset(entry, logical)
+                ))
                 return failed(error, "failed copying transcript tail during gap marker migration");
             output.flush();
             if (!output)
@@ -907,7 +920,9 @@ bool TranscriptStore::ensure_gap_markers(Entry& entry, std::string* error) {
     }
     const auto last_gap = entry.gaps.empty() ? nullptr : &entry.gaps.back();
     const auto marker = last_gap ? gap_marker(*last_gap) : std::string();
-    const auto marker_start = expected >= marker.size() ? expected - marker.size() : 0U;
+    const auto marker_start = expected >= (last_gap ? last_gap->marker_bytes : 0U)
+                                  ? expected - (last_gap ? last_gap->marker_bytes : 0U)
+                                  : 0U;
     if (metadata.size >= marker_start && metadata.size < expected && last_gap
         && last_gap->to_offset == entry.total_bytes
         && last_gap->to_offset > entry.earliest_offset) {
@@ -1032,6 +1047,7 @@ bool TranscriptStore::record_gap_locked(
         return false;
     }
     entry.gaps.push_back(TranscriptGap(entry.total_bytes, to_offset, reason));
+    entry.gaps.back().marker_bytes = gap_marker(entry.gaps.back()).size();
     entry.total_bytes = to_offset;
     entry.last_touched_ms = wall_time_ms();
     entry.gap_markers = 1U;
@@ -1273,6 +1289,9 @@ void TranscriptStore::load_existing() {
                 gap.from_offset = saved_gap.from_offset;
                 gap.to_offset = saved_gap.to_offset;
                 gap.reason = std::move(saved_gap.reason);
+                gap.marker_bytes = saved_gap.marker_bytes;
+                if (gap.marker_bytes == 0U && entry.gap_markers)
+                    gap.marker_bytes = gap_marker(gap).size();
                 gap.persistent_fields = std::move(saved_gap.persistent_fields);
                 entry.gaps.push_back(std::move(gap));
             }
@@ -1311,7 +1330,7 @@ void TranscriptStore::load_existing() {
                 entry.gap_markers ? physical_bytes(entry) : retained_bytes(entry);
             const bool missing_final_marker =
                 entry.gap_markers && file_size < expected_size && !entry.gaps.empty()
-                && expected_size - file_size <= gap_marker(entry.gaps.back()).size()
+                && expected_size - file_size <= entry.gaps.back().marker_bytes
                 && entry.gaps.back().to_offset == entry.total_bytes;
             if (entry.earliest_offset > entry.total_bytes
                 || (file_size < expected_size && !missing_final_marker)
@@ -1386,7 +1405,7 @@ std::uint64_t TranscriptStore::physical_offset(const Entry& entry, std::uint64_t
     if (entry.gap_markers) {
         for (const auto& gap : entry.gaps) {
             if (gap.to_offset > entry.earliest_offset && gap.to_offset <= end)
-                result += gap_marker(gap).size();
+                result += gap.marker_bytes;
         }
     }
     return result;
@@ -1404,7 +1423,7 @@ std::uint64_t TranscriptStore::logical_offset(const Entry& entry, std::uint64_t 
             return std::min(logical + physical - cursor, entry.total_bytes);
         cursor = marker_start;
         if (entry.gap_markers) {
-            const auto marker_end = cursor + gap_marker(gap).size();
+            const auto marker_end = cursor + gap.marker_bytes;
             if (physical < marker_end)
                 return gap.to_offset;
             cursor = marker_end;
@@ -1498,7 +1517,13 @@ bool TranscriptStore::persist(Entry& entry, std::string* error) const {
         gaps.reserve(entry.gaps.size());
         for (const auto& gap : entry.gaps)
             gaps.push_back(
-                layout::GapRef{gap.from_offset, gap.to_offset, gap.reason, gap.persistent_fields}
+                layout::GapRef{
+                    gap.from_offset,
+                    gap.to_offset,
+                    gap.reason,
+                    gap.marker_bytes,
+                    gap.persistent_fields
+                }
             );
         bytes =
             layout::RootRef{
