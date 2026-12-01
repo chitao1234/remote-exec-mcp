@@ -247,7 +247,7 @@ static void test_config(void)
     CHECK(file != NULL);
     if (file == NULL)
         return;
-    fprintf(file, "workdir = /peer/work\n");
+    fprintf(file, "workdir = .\n");
     fprintf(file, "default_shell = /bin/sh\n");
     fprintf(file, "log_level = trace\n");
     fprintf(file, "broker_disconnect_ttl_seconds = 120\n");
@@ -261,7 +261,7 @@ static void test_config(void)
 
     rex_error_clear(&err);
     CHECK(rex_config_load(&config, path, &err) == REX_OK);
-    CHECK(strcmp(config.workdir, "/peer/work") == 0);
+    CHECK(strcmp(config.workdir, ".") == 0);
     CHECK(strcmp(config.default_shell, "/bin/sh") == 0);
     CHECK(config.log_level == REX_LOG_TRACE);
     CHECK(config.broker_disconnect_ttl_seconds == 120U);
@@ -271,6 +271,21 @@ static void test_config(void)
     CHECK(config.transfer_max_entry_bytes == 524288U);
     CHECK(config.transfer_max_entries == 12345U);
     CHECK(config.transfer_max_path_bytes == 4096U);
+
+    remove("c89-test-missing-workdir");
+    CHECK(config_load_fails("workdir = c89-test-missing-workdir\n"));
+    {
+        FILE *missing = fopen("c89-test-config.ini", "w");
+
+        CHECK(missing != NULL);
+        if (missing != NULL) {
+            fprintf(missing, "workdir = c89-test-config.ini\n");
+            CHECK(fclose(missing) == 0);
+            CHECK(rex_config_load(&config, "c89-test-config.ini", &err)
+                == REX_ERR_INVALID);
+            CHECK(strstr(err.message, "is not a directory") != NULL);
+        }
+    }
 
     file = fopen(path, "w");
     CHECK(file != NULL);

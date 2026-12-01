@@ -1,5 +1,6 @@
 #include "rex/rex_config.h"
 #include "rex/rex_buf.h"
+#include "rex/rex_fs.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -23,6 +24,37 @@ static char *rex_trim(char *text)
     }
     *end = '\0';
     return start;
+}
+
+static rex_result validate_workdir(const rex_config *config, rex_error *err)
+{
+    rex_fs_meta metadata;
+    rex_fs_error fs_error;
+    char message[256];
+    rex_result result;
+
+    if (config->workdir[0] == '\0')
+        return REX_OK;
+    result = rex_fs_stat(config->workdir, &metadata, &fs_error);
+    if (result != REX_OK) {
+        if (fs_error.reason == REX_FS_REASON_NOT_FOUND) {
+            snprintf(message, sizeof(message), "workdir '%s' does not exist",
+                config->workdir);
+        } else {
+            snprintf(message, sizeof(message),
+                "cannot access workdir '%s' (filesystem error %d)",
+                config->workdir, fs_error.native);
+        }
+        rex_error_set(err, REX_ERR_INVALID, message);
+        return REX_ERR_INVALID;
+    }
+    if (metadata.kind != REX_FS_KIND_DIRECTORY) {
+        snprintf(message, sizeof(message), "workdir '%s' is not a directory",
+            config->workdir);
+        rex_error_set(err, REX_ERR_INVALID, message);
+        return REX_ERR_INVALID;
+    }
+    return REX_OK;
 }
 
 static void rex_strip_quotes(char *text)
@@ -384,5 +416,5 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
         rex_error_set(err, REX_ERR_INVALID, "invalid config limits");
         return REX_ERR_INVALID;
     }
-    return REX_OK;
+    return validate_workdir(config, err);
 }

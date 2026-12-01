@@ -87,6 +87,7 @@ CORE_TEST_SRCS = \
 	src/core/log.c \
 	src/core/config.c \
 	src/core/core.c \
+	src/port/posix/fs_posix.c \
 	src/wire/wire.c \
 	src/port/fake/port_fake.c
 
@@ -153,6 +154,7 @@ OS2_TEST_CORE_SRCS = \
 	src/core/log.c \
 	src/core/config.c \
 	src/core/core.c \
+	src/port/os2/fs_os2.c \
 	src/wire/wire.c \
 	src/port/fake/port_fake.c
 OS2_TEST_WIRE_SRCS = \
