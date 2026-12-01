@@ -220,6 +220,7 @@ struct PreviewCache {
     earliest: u64,
     gap_generation: u64,
     reported_gap: u64,
+    // Sorted, non-overlapping logical ranges; insertions preserve this order.
     gaps: Vec<PendingGap>,
 }
 #[derive(Debug, Clone)]
@@ -388,21 +389,14 @@ impl ExecView {
         if earliest > delivered {
             if earliest > previous {
                 let from_offset = delivered.max(previous);
-                let gaps = uncovered_gap_ranges(
-                    cache
-                        .gaps
-                        .iter()
-                        .map(|gap| (gap.info.from_offset, gap.info.to_offset)),
+                let generation = cache.gap_generation.wrapping_add(1);
+                if insert_uncovered_retention_gaps(
+                    &mut cache.gaps,
                     from_offset,
                     earliest,
-                    GapReason::TranscriptTrim,
-                );
-                if !gaps.is_empty() {
-                    cache.gap_generation = cache.gap_generation.wrapping_add(1);
-                    let generation = cache.gap_generation;
-                    for info in gaps {
-                        cache.gaps.push(PendingGap { generation, info });
-                    }
+                    generation,
+                ) {
+                    cache.gap_generation = generation;
                 }
             }
             // A cumulative receipt may cover several queued appends. Apply its
@@ -478,10 +472,13 @@ impl ExecView {
             cache.earliest = cache.earliest.max(gap.to_offset);
             cache.gap_generation = cache.gap_generation.wrapping_add(1);
             let generation = cache.gap_generation;
-            cache.gaps.push(PendingGap {
-                generation,
-                info: gap,
-            });
+            insert_pending_gap(
+                &mut cache.gaps,
+                PendingGap {
+                    generation,
+                    info: gap,
+                },
+            );
         }
         self.sessions.capture(&self.public_session_id, gap_end);
         Ok(())
@@ -869,10 +866,11 @@ impl DeltaBuffer {
         let mut text = String::new();
         let mut cursor = self.start_offset;
         let mut omitted = 0u64;
+        let mut gap_cursor = 0;
         for part in parts {
             let from = part.from().max(cursor);
             if from > cursor {
-                let bytes = output_bytes_between_pending(cursor, from, gaps);
+                let bytes = output_bytes_between_pending_from(cursor, from, gaps, &mut gap_cursor);
                 if bytes > 0 {
                     omitted += bytes;
                     text.push_str(&omitted_marker(path, bytes, cursor, from));
@@ -897,7 +895,8 @@ impl DeltaBuffer {
             }
         }
         if cursor < self.end_offset {
-            let bytes = output_bytes_between_pending(cursor, self.end_offset, gaps);
+            let bytes =
+                output_bytes_between_pending_from(cursor, self.end_offset, gaps, &mut gap_cursor);
             if bytes > 0 {
                 omitted += bytes;
                 text.push_str(&omitted_marker(path, bytes, cursor, self.end_offset));
@@ -925,32 +924,46 @@ impl PreviewPart {
 }
 
 fn output_bytes_between_pending(from: u64, to: u64, gaps: &[PendingGap]) -> u64 {
-    output_bytes_between_ranges(
-        from,
-        to,
-        gaps.iter()
-            .map(|gap| (gap.info.from_offset, gap.info.to_offset)),
-    )
+    let mut cursor = 0;
+    output_bytes_between_pending_from(from, to, gaps, &mut cursor)
 }
 
-fn output_bytes_between_ranges(from: u64, to: u64, gaps: impl Iterator<Item = (u64, u64)>) -> u64 {
-    let mut missing_ranges: Vec<_> = gaps
-        .filter_map(|(gap_from, gap_to)| {
-            let start = gap_from.max(from);
-            let end = gap_to.min(to);
-            (end > start).then_some((start, end))
-        })
-        .collect();
-    missing_ranges.sort_unstable();
+/// Count retained payload in an increasing interval, using the already sorted
+/// gap list. `next_gap` lets preview rendering sweep the ranges once instead
+/// of rescanning every gap for each omitted output part.
+fn output_bytes_between_pending_from(
+    from: u64,
+    to: u64,
+    gaps: &[PendingGap],
+    next_gap: &mut usize,
+) -> u64 {
+    if to <= from {
+        return 0;
+    }
+    while *next_gap < gaps.len() && gaps[*next_gap].info.to_offset <= from {
+        *next_gap += 1;
+    }
     let mut missing = 0u64;
     let mut cursor = from;
-    for (start, end) in missing_ranges {
-        if end > cursor {
-            missing = missing.saturating_add(end - start.max(cursor));
+    let mut index = *next_gap;
+    while index < gaps.len() {
+        let gap = &gaps[index].info;
+        if gap.from_offset >= to {
+            break;
+        }
+        if gap.to_offset > cursor {
+            let end = gap.to_offset.min(to);
+            missing = missing.saturating_add(end - gap.from_offset.max(cursor));
             cursor = end;
         }
+        if gap.to_offset <= to {
+            index += 1;
+        } else {
+            break;
+        }
     }
-    to.saturating_sub(from).saturating_sub(missing)
+    *next_gap = index;
+    to - from - missing
 }
 
 fn fill_gap_range(gaps: &mut Vec<GapInfo>, from: u64, to: u64, reason: GapReason) {
@@ -963,6 +976,76 @@ fn fill_gap_range(gaps: &mut Vec<GapInfo>, from: u64, to: u64, reason: GapReason
     gaps.extend(uncovered);
 }
 
+fn pending_gap_key(gap: &PendingGap) -> (u64, u64, u64) {
+    (gap.info.from_offset, gap.info.to_offset, gap.generation)
+}
+
+fn insert_pending_gap(gaps: &mut Vec<PendingGap>, gap: PendingGap) {
+    let key = pending_gap_key(&gap);
+    let index = gaps.partition_point(|existing| pending_gap_key(existing) <= key);
+    gaps.insert(index, gap);
+}
+
+/// Merge two offset-sorted gap lists without re-sorting or changing their
+/// publication generations. Retention additions are disjoint from existing
+/// gaps and are emitted in offset order by `uncovered_gap_ranges`.
+fn merge_pending_gap_ranges(
+    existing: &[PendingGap],
+    additions: Vec<PendingGap>,
+) -> Vec<PendingGap> {
+    let mut existing = existing.iter().cloned().peekable();
+    let mut additions = additions.into_iter().peekable();
+    let mut merged = Vec::with_capacity(existing.len() + additions.len());
+
+    while existing.peek().is_some() && additions.peek().is_some() {
+        match (existing.peek(), additions.peek()) {
+            (Some(left), Some(right)) if pending_gap_key(left) <= pending_gap_key(right) => {
+                merged.push(existing.next().expect("peeked existing gap"));
+            }
+            (Some(_), Some(_)) => {
+                merged.push(additions.next().expect("peeked retention gap"));
+            }
+            _ => unreachable!("both gap lists were checked as non-empty"),
+        }
+    }
+    merged.extend(existing);
+    merged.extend(additions);
+    merged
+}
+
+fn insert_uncovered_retention_gaps(
+    gaps: &mut Vec<PendingGap>,
+    from: u64,
+    to: u64,
+    generation: u64,
+) -> bool {
+    if to <= from {
+        return false;
+    }
+    // Retention only advances. Binary-search directly to the portion that can
+    // overlap this newly lost range; ordinary trims then append at the end
+    // without walking or rebuilding older pending gaps.
+    let start = gaps.partition_point(|gap| gap.info.to_offset <= from);
+    let end = start + gaps[start..].partition_point(|gap| gap.info.from_offset < to);
+    let additions = uncovered_gap_ranges(
+        gaps[start..end]
+            .iter()
+            .map(|gap| (gap.info.from_offset, gap.info.to_offset)),
+        from,
+        to,
+        GapReason::TranscriptTrim,
+    )
+    .into_iter()
+    .map(|info| PendingGap { generation, info })
+    .collect::<Vec<_>>();
+    if additions.is_empty() {
+        return false;
+    }
+    let replacement = merge_pending_gap_ranges(&gaps[start..end], additions);
+    gaps.splice(start..end, replacement);
+    true
+}
+
 fn uncovered_gap_ranges(
     gaps: impl Iterator<Item = (u64, u64)>,
     from: u64,
@@ -972,17 +1055,19 @@ fn uncovered_gap_ranges(
     if to <= from {
         return Vec::new();
     }
-    let mut existing: Vec<(u64, u64)> = gaps
-        .filter_map(|(gap_from, gap_to)| {
-            let start = gap_from.max(from);
-            let end = gap_to.min(to);
-            (end > start).then_some((start, end))
-        })
-        .collect();
-    existing.sort_unstable();
+    // Callers provide gaps sorted by offset. Walking that list directly avoids
+    // allocating and sorting all existing ranges on each retention update.
     let mut cursor = from;
     let mut uncovered = Vec::new();
-    for (start, end) in existing {
+    for (gap_from, gap_to) in gaps {
+        if gap_to <= cursor {
+            continue;
+        }
+        if gap_from >= to {
+            break;
+        }
+        let start = gap_from.max(from);
+        let end = gap_to.min(to);
         if start > cursor {
             uncovered.push(GapInfo {
                 from_offset: cursor,
@@ -3281,7 +3366,7 @@ mod tests {
         let fetched = offer(&view).await;
         assert_eq!(fetched.fetch().delta_token_count, 1);
         assert!(fetched.fetch().text.ends_with("ail"));
-        let mut ranges: Vec<_> = view
+        let ranges: Vec<_> = view
             .cache
             .lock()
             .unwrap()
@@ -3289,7 +3374,6 @@ mod tests {
             .iter()
             .map(|gap| (gap.info.from_offset, gap.info.to_offset))
             .collect();
-        ranges.sort_unstable();
         assert_eq!(ranges, [(0, 6), (6, 100), (100, 101)]);
     }
 
@@ -3773,5 +3857,38 @@ mod tests {
         assert!(visible_output.text.contains("output gap 3..100"));
         assert!(visible_output.text.ends_with("tail"));
         assert_eq!(visible_output.omitted, 0);
+    }
+
+    #[test]
+    fn output_byte_count_sweeps_sorted_gaps_across_adjacent_ranges() {
+        let gaps = [
+            PendingGap {
+                generation: 1,
+                info: GapInfo {
+                    from_offset: 2,
+                    to_offset: 3,
+                    reason: GapReason::ReplayOverflow,
+                },
+            },
+            PendingGap {
+                generation: 2,
+                info: GapInfo {
+                    from_offset: 6,
+                    to_offset: 8,
+                    reason: GapReason::TranscriptTrim,
+                },
+            },
+        ];
+        let mut next_gap = 0;
+        assert_eq!(
+            output_bytes_between_pending_from(0, 5, &gaps, &mut next_gap),
+            4
+        );
+        assert_eq!(next_gap, 1);
+        assert_eq!(
+            output_bytes_between_pending_from(5, 10, &gaps, &mut next_gap),
+            3
+        );
+        assert_eq!(next_gap, 2);
     }
 }
