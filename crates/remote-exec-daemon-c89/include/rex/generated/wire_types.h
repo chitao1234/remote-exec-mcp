@@ -1549,10 +1549,14 @@ rex_result rex_wire_TranscriptOpenMode_write(rex_buf *out, const rex_wire_Transc
 #define REX_ID_TRANSCRIPT_OPEN_FROM_OFFSET 4U
 #define REX_PRESENCE_TRANSCRIPT_OPEN_FROM_OFFSET 2U
 #define REX_SINCE_TRANSCRIPT_OPEN_FROM_OFFSET 0U
+#define REX_ID_TRANSCRIPT_OPEN_GAPS_FROM_OFFSET 5U
+#define REX_PRESENCE_TRANSCRIPT_OPEN_GAPS_FROM_OFFSET 2U
+#define REX_SINCE_TRANSCRIPT_OPEN_GAPS_FROM_OFFSET 2U
 typedef struct rex_wire_TranscriptOpen {
     rex_str public_session_id;
     rex_wire_TranscriptOpenMode mode;
     rex_u64 from_offset;
+    rex_u64 gaps_from_offset;
 } rex_wire_TranscriptOpen;
 rex_result rex_wire_TranscriptOpen_decode(rex_view bytes, rex_wire_TranscriptOpen *out, rex_arena *arena, rex_u16 minor, rex_error *err);
 rex_size rex_wire_TranscriptOpen_size(const rex_wire_TranscriptOpen *value, rex_u16 minor);
@@ -1589,6 +1593,9 @@ rex_result rex_wire_TranscriptSeal_write(rex_buf *out, const rex_wire_Transcript
 #define REX_ID_TRANSCRIPT_OPEN_RESULT_SEAL 5U
 #define REX_PRESENCE_TRANSCRIPT_OPEN_RESULT_SEAL 1U
 #define REX_SINCE_TRANSCRIPT_OPEN_RESULT_SEAL 0U
+#define REX_ID_TRANSCRIPT_OPEN_RESULT_GAPS 6U
+#define REX_PRESENCE_TRANSCRIPT_OPEN_RESULT_GAPS 1U
+#define REX_SINCE_TRANSCRIPT_OPEN_RESULT_GAPS 2U
 typedef struct rex_wire_TranscriptOpenResult {
     rex_str path;
     rex_u64 received_offset;
@@ -1596,6 +1603,8 @@ typedef struct rex_wire_TranscriptOpenResult {
     rex_u64 earliest_offset;
     rex_bool has_seal;
     rex_wire_TranscriptSeal seal;
+    rex_bool has_gaps;
+    rex_vec gaps;
 } rex_wire_TranscriptOpenResult;
 rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_TranscriptOpenResult *out, rex_arena *arena, rex_u16 minor, rex_error *err);
 rex_size rex_wire_TranscriptOpenResult_size(const rex_wire_TranscriptOpenResult *value, rex_u16 minor);

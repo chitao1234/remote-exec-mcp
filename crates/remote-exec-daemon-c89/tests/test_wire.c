@@ -409,6 +409,11 @@ static void test_contract_tables(void)
     CHECK(spec != NULL);
     CHECK(spec != NULL && spec->kind == REX_ERROR_KIND_INVALID_INPUT);
     CHECK(spec != NULL && !spec->retryable);
+    spec = rex_error_spec_by_wire("invalid_workdir");
+    CHECK(spec != NULL && spec->kind == REX_ERROR_KIND_INVALID_INPUT);
+    CHECK(spec != NULL && !spec->retryable);
+    spec = rex_error_spec_by_wire("transcript_sink_disabled");
+    CHECK(spec != NULL && spec->kind == REX_ERROR_KIND_UNSUPPORTED);
     CHECK(strcmp(rex_error_kind_name(REX_ERROR_KIND_INVALID_INPUT), "invalid_input") == 0);
 }
 
@@ -560,6 +565,101 @@ static void test_import_minor_one(void)
     rex_buf_free(&encoded);
 }
 
+static void test_transcript_gaps_minor_two(void)
+{
+    static const rex_u8 open_minor_two[] = {
+        1U, 3U, 's', 'i', 'd',
+        3U, 1U, REX_WIRE_TRANSCRIPT_OPEN_MODE_RESUME,
+        4U, 1U, 7U,
+        5U, 1U, 9U
+    };
+    static const rex_u8 result_minor_two[] = {
+        1U, 1U, 'x',
+        2U, 1U, 16U,
+        3U, 1U, 20U,
+        4U, 1U, 0U,
+        6U, 11U, 1U, 9U,
+        1U, 1U, 4U,
+        2U, 1U, 8U,
+        3U, 1U, REX_WIRE_GAP_REASON_REPLAY_OVERFLOW
+    };
+    rex_wire_TranscriptOpen open;
+    rex_wire_TranscriptOpen decoded_open;
+    rex_wire_TranscriptOpenResult result;
+    rex_wire_TranscriptOpenResult decoded_result;
+    rex_wire_GapInfo gap;
+    rex_arena arena;
+    rex_buf encoded;
+
+    memset(&open, 0, sizeof(open));
+    open.public_session_id.data = "sid";
+    open.public_session_id.len = 3U;
+    open.mode = REX_WIRE_TRANSCRIPT_OPEN_MODE_RESUME;
+    open.from_offset = 7U;
+    open.gaps_from_offset = 9U;
+    rex_buf_init(&encoded);
+    CHECK(rex_wire_TranscriptOpen_write(&encoded, &open, 2U, NULL) == REX_OK);
+    CHECK(encoded.len == sizeof(open_minor_two));
+    CHECK(memcmp(encoded.data, open_minor_two, sizeof(open_minor_two)) == 0);
+    CHECK(rex_wire_TranscriptOpen_size(&open, 2U) == sizeof(open_minor_two));
+
+    rex_arena_init(&arena);
+    CHECK(rex_wire_TranscriptOpen_decode(view_of(open_minor_two,
+        sizeof(open_minor_two)), &decoded_open, &arena, 2U, NULL) == REX_OK);
+    CHECK(decoded_open.gaps_from_offset == 9U);
+    rex_arena_reset(&arena);
+    CHECK(rex_wire_TranscriptOpen_decode(view_of(open_minor_two,
+        sizeof(open_minor_two)), &decoded_open, &arena, 1U, NULL) == REX_OK);
+    CHECK(decoded_open.gaps_from_offset == 0U);
+    rex_arena_reset(&arena);
+    rex_buf_clear(&encoded);
+    CHECK(rex_wire_TranscriptOpen_write(&encoded, &open, 1U, NULL) == REX_OK);
+    CHECK(encoded.len + 3U == sizeof(open_minor_two));
+    CHECK(rex_wire_TranscriptOpen_size(&open, 1U) == encoded.len);
+
+    memset(&result, 0, sizeof(result));
+    result.path.data = "x";
+    result.path.len = 1U;
+    result.received_offset = 16U;
+    result.total_bytes = 20U;
+    result.has_gaps = REX_TRUE;
+    gap.from_offset = 4U;
+    gap.to_offset = 8U;
+    gap.reason = REX_WIRE_GAP_REASON_REPLAY_OVERFLOW;
+    result.gaps.items = &gap;
+    result.gaps.count = 1U;
+    rex_buf_clear(&encoded);
+    CHECK(rex_wire_TranscriptOpenResult_write(&encoded, &result, 2U, NULL) == REX_OK);
+    CHECK(encoded.len == sizeof(result_minor_two));
+    CHECK(memcmp(encoded.data, result_minor_two, sizeof(result_minor_two)) == 0);
+    CHECK(rex_wire_TranscriptOpenResult_size(&result, 2U) == sizeof(result_minor_two));
+    CHECK(rex_wire_TranscriptOpenResult_size(&result, 1U)
+        == sizeof(result_minor_two) - 13U);
+    rex_buf_clear(&encoded);
+    CHECK(rex_wire_TranscriptOpenResult_write(&encoded, &result, 1U, NULL) == REX_OK);
+    CHECK(encoded.len == sizeof(result_minor_two) - 13U);
+    CHECK(rex_wire_TranscriptOpenResult_size(&result, 1U) == encoded.len);
+
+    rex_arena_reset(&arena);
+    CHECK(rex_wire_TranscriptOpenResult_decode(view_of(result_minor_two,
+        sizeof(result_minor_two)), &decoded_result, &arena, 2U, NULL) == REX_OK);
+    CHECK(decoded_result.has_gaps);
+    CHECK(decoded_result.gaps.count == 1U);
+    if (decoded_result.gaps.count == 1U) {
+        rex_wire_GapInfo *decoded_gap = (rex_wire_GapInfo *)decoded_result.gaps.items;
+        CHECK(decoded_gap[0].from_offset == 4U);
+        CHECK(decoded_gap[0].to_offset == 8U);
+        CHECK(decoded_gap[0].reason == REX_WIRE_GAP_REASON_REPLAY_OVERFLOW);
+    }
+    rex_arena_reset(&arena);
+    CHECK(rex_wire_TranscriptOpenResult_decode(view_of(result_minor_two,
+        sizeof(result_minor_two)), &decoded_result, &arena, 1U, NULL) == REX_OK);
+    CHECK(!decoded_result.has_gaps);
+    rex_arena_reset(&arena);
+
+    rex_buf_free(&encoded);
+}
+
 int main(void)
 {
     test_varint();
@@ -572,6 +672,7 @@ int main(void)
     test_empty_envelope();
     test_vector_trailing_bytes();
     test_import_minor_one();
+    test_transcript_gaps_minor_two();
     if (failures != 0) {
         fprintf(stderr, "%d wire test failure(s)\n", failures);
         return 1;

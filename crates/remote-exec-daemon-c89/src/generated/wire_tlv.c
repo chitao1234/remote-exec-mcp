@@ -10948,7 +10948,7 @@ rex_result rex_wire_TranscriptOpen_decode(rex_view bytes, rex_wire_TranscriptOpe
     rex_tlv_reader reader;
     rex_tlv_field field;
     rex_tlv_result next;
-    rex_u8 seen[3];
+    rex_u8 seen[4];
     (void)arena;
     (void)minor;
     memset(out, 0, sizeof(*out));
@@ -11006,6 +11006,22 @@ rex_result rex_wire_TranscriptOpen_decode(rex_view bytes, rex_wire_TranscriptOpe
             }
             break;
         }
+        case 5U: {
+            if (minor < 2U) break;
+            if (seen[3]) {
+                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
+                return REX_ERR_INVALID;
+            }
+            seen[3] = 1U;
+            {
+                rex_view view;
+                view.data = field.payload;
+                view.len = field.len;
+                result = rex_wire_u64_decode(view, &(out->gaps_from_offset), err);
+                if (result != REX_OK) return result;
+            }
+            break;
+        }
         default:
             break;
         }
@@ -11043,6 +11059,15 @@ rex_size rex_wire_TranscriptOpen_size(const rex_wire_TranscriptOpen *value, rex_
             total += rex_wire_field_size(4U, payload);
         }
     }
+    if (minor >= 2U) {
+        if ((value->gaps_from_offset) != 0) {
+            {
+                rex_size payload = 0U;
+                payload += rex_uvarint_size((rex_u64)(value->gaps_from_offset));
+                total += rex_wire_field_size(5U, payload);
+            }
+        }
+    }
     return total;
 }
 
@@ -11077,6 +11102,18 @@ rex_result rex_wire_TranscriptOpen_write(rex_buf *out, const rex_wire_Transcript
             if (result != REX_OK) return result;
             result = rex_uvarint_write(out, (rex_u64)(value->from_offset), err);
             if (result != REX_OK) return result;
+        }
+    }
+    if (minor >= 2U) {
+        if ((value->gaps_from_offset) != 0) {
+            {
+                rex_size payload = 0U;
+                payload += rex_uvarint_size((rex_u64)(value->gaps_from_offset));
+                result = rex_wire_field_header(out, 5U, payload, err);
+                if (result != REX_OK) return result;
+                result = rex_uvarint_write(out, (rex_u64)(value->gaps_from_offset), err);
+                if (result != REX_OK) return result;
+            }
         }
     }
     return REX_OK;
@@ -11196,7 +11233,7 @@ rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_Transcr
     rex_tlv_reader reader;
     rex_tlv_field field;
     rex_tlv_result next;
-    rex_u8 seen[5];
+    rex_u8 seen[6];
     (void)arena;
     (void)minor;
     memset(out, 0, sizeof(*out));
@@ -11285,6 +11322,49 @@ rex_result rex_wire_TranscriptOpenResult_decode(rex_view bytes, rex_wire_Transcr
             }
             break;
         }
+        case 6U: {
+            if (minor < 2U) break;
+            if (seen[5]) {
+                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
+                return REX_ERR_INVALID;
+            }
+            seen[5] = 1U;
+            {
+                rex_view view;
+                view.data = field.payload;
+                view.len = field.len;
+                out->has_gaps = REX_TRUE;
+                {
+                    rex_size count = 0U;
+                    rex_size offset = 0U;
+                    rex_size elem_len = 0U;
+                    rex_view elem;
+                    rex_size i;
+                    result = rex_wire_vec_begin(view, &count, &offset, err);
+                    if (result != REX_OK) return result;
+                    if (count != 0U) {
+                        if (count > REX_SIZE_MAX / sizeof(rex_wire_GapInfo)) {
+                            rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
+                            return REX_ERR_NOMEM;
+                        }
+                        (out->gaps).items = rex_arena_alloc(arena, count * sizeof(rex_wire_GapInfo), 8U, err);
+                        if ((out->gaps).items == NULL) return REX_ERR_NOMEM;
+                    }
+                    (out->gaps).count = count;
+                    for (i = 0U; i < count; ++i) {
+                        result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
+                        if (result != REX_OK) return result;
+                        result = rex_wire_GapInfo_decode(elem, &(((rex_wire_GapInfo *)(out->gaps).items)[i]), arena, minor, err);
+                        if (result != REX_OK) return result;
+                    }
+                    if (offset != view.len) {
+                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
+                        return REX_ERR_INVALID;
+                    }
+                }
+            }
+            break;
+        }
         default:
             break;
         }
@@ -11340,6 +11420,25 @@ rex_size rex_wire_TranscriptOpenResult_size(const rex_wire_TranscriptOpenResult 
             total += rex_wire_field_size(5U, payload);
         }
     }
+    if (minor >= 2U) {
+        if (value->has_gaps) {
+            {
+                rex_size payload = 0U;
+                payload += rex_uvarint_size((rex_u64)(value->gaps).count);
+                {
+                    rex_size i;
+                    rex_size n;
+                    for (i = 0U; i < (value->gaps).count; ++i) {
+                        rex_wire_GapInfo *e = &((rex_wire_GapInfo *)(value->gaps).items)[i];
+                        n = 0U;
+                        n += rex_wire_GapInfo_size(&((*e)), minor);
+                        payload += rex_uvarint_size(n) + n;
+                    }
+                }
+                total += rex_wire_field_size(6U, payload);
+            }
+        }
+    }
     return total;
 }
 
@@ -11390,6 +11489,41 @@ rex_result rex_wire_TranscriptOpenResult_write(rex_buf *out, const rex_wire_Tran
             if (result != REX_OK) return result;
             result = rex_wire_TranscriptSeal_write(out, &(value->seal), minor, err);
             if (result != REX_OK) return result;
+        }
+    }
+    if (minor >= 2U) {
+        if (value->has_gaps) {
+            {
+                rex_size payload = 0U;
+                payload += rex_uvarint_size((rex_u64)(value->gaps).count);
+                {
+                    rex_size i;
+                    rex_size n;
+                    for (i = 0U; i < (value->gaps).count; ++i) {
+                        rex_wire_GapInfo *e = &((rex_wire_GapInfo *)(value->gaps).items)[i];
+                        n = 0U;
+                        n += rex_wire_GapInfo_size(&((*e)), minor);
+                        payload += rex_uvarint_size(n) + n;
+                    }
+                }
+                result = rex_wire_field_header(out, 6U, payload, err);
+                if (result != REX_OK) return result;
+                result = rex_uvarint_write(out, (rex_u64)(value->gaps).count, err);
+                if (result != REX_OK) return result;
+                {
+                    rex_size i;
+                    rex_size n;
+                    for (i = 0U; i < (value->gaps).count; ++i) {
+                        rex_wire_GapInfo *e = &((rex_wire_GapInfo *)(value->gaps).items)[i];
+                        n = 0U;
+                        n += rex_wire_GapInfo_size(&((*e)), minor);
+                        result = rex_uvarint_write(out, (rex_u64)n, err);
+                        if (result != REX_OK) return result;
+                        result = rex_wire_GapInfo_write(out, &((*e)), minor, err);
+                        if (result != REX_OK) return result;
+                    }
+                }
+            }
         }
     }
     return REX_OK;

@@ -23,10 +23,11 @@ const char *rex_error_kind_name(rex_error_kind kind)
     return "";
 }
 
-#define REX_ERROR_SPEC_COUNT 66U
+#define REX_ERROR_SPEC_COUNT 68U
 
 static const rex_error_spec kErrorSpecs[] = {
     { "bad_request", REX_ERROR_KIND_INVALID_INPUT, REX_FALSE },
+    { "invalid_workdir", REX_ERROR_KIND_INVALID_INPUT, REX_FALSE },
     { "unauthorized", REX_ERROR_KIND_PERMISSION_DENIED, REX_FALSE },
     { "unknown_session", REX_ERROR_KIND_NOT_FOUND, REX_FALSE },
     { "exec_session_lock_timeout", REX_ERROR_KIND_TIMEOUT, REX_TRUE },
@@ -64,6 +65,7 @@ static const rex_error_spec kErrorSpecs[] = {
     { "exec_disabled", REX_ERROR_KIND_UNSUPPORTED, REX_FALSE },
     { "patch_disabled", REX_ERROR_KIND_UNSUPPORTED, REX_FALSE },
     { "file_tools_disabled", REX_ERROR_KIND_UNSUPPORTED, REX_FALSE },
+    { "transcript_sink_disabled", REX_ERROR_KIND_UNSUPPORTED, REX_FALSE },
     { "invalid_detail", REX_ERROR_KIND_INVALID_INPUT, REX_FALSE },
     { "image_missing", REX_ERROR_KIND_NOT_FOUND, REX_FALSE },
     { "image_not_file", REX_ERROR_KIND_INVALID_INPUT, REX_FALSE },

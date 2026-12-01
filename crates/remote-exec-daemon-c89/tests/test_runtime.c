@@ -1709,8 +1709,9 @@ static void test_protocol_minor_negotiation(void)
         rex_u16 max;
         int selected;
     } cases[] = {
-        {0U, 0U, 0}, {0U, 1U, 1}, {1U, 1U, 1}, {0U, 9U, 1},
-        {2U, 9U, -1}, {1U, 0U, -1}, {2U, 1U, -1}
+        {0U, 0U, 0}, {0U, 1U, 1}, {1U, 1U, 1},
+        {0U, 9U, 2}, {2U, 2U, 2}, {2U, 9U, 2},
+        {3U, 9U, -1}, {1U, 0U, -1}, {2U, 1U, -1}
     };
     unsigned index;
 
