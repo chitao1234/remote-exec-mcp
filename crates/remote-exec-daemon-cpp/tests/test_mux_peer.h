@@ -95,8 +95,6 @@ const char* event_type_name(EventType type) {
         return "StreamReset";
     case EventType::StreamWritable:
         return "StreamWritable";
-    case EventType::Ping:
-        return "Ping";
     case EventType::PingAck:
         return "PingAck";
     case EventType::ConnectionClosed:

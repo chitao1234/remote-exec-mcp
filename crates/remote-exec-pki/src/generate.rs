@@ -47,8 +47,6 @@ pub struct GeneratedDevInitBundle {
     pub ca: GeneratedPemPair,
     pub broker: GeneratedPemPair,
     pub daemons: BTreeMap<String, GeneratedPemPair>,
-    pub reverse_broker: GeneratedPemPair,
-    pub reverse_daemons: BTreeMap<String, GeneratedPemPair>,
     pub broker_sans: Vec<SubjectAltName>,
 }
 
@@ -119,38 +117,6 @@ impl CertificateAuthority {
         self.issue(daemon_params(daemon)?, options)
     }
 
-    pub fn issue_reverse_broker_cert_with_principal(
-        &self,
-        common_name: &str,
-        broker_id: Option<&str>,
-    ) -> anyhow::Result<GeneratedPemPair> {
-        let mut params = CertificateParams::new(vec![common_name.to_string()])?;
-        params
-            .distinguished_name
-            .push(DnType::CommonName, common_name);
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-        if let Some(broker_id) = broker_id {
-            params.subject_alt_names.push(SanType::URI(
-                crate::Principal::broker(broker_id).uri()?.try_into()?,
-            ));
-        }
-        self.issue(params, &CertificateOptions::default())
-    }
-
-    pub fn issue_reverse_daemon_cert_with_principal(
-        &self,
-        target: &str,
-        daemon_id: &str,
-    ) -> anyhow::Result<GeneratedPemPair> {
-        let mut params = CertificateParams::new(Vec::new())?;
-        params.subject_alt_names.push(SanType::URI(
-            crate::Principal::daemon(daemon_id).uri()?.try_into()?,
-        ));
-        params.distinguished_name.push(DnType::CommonName, target);
-        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
-        self.issue(params, &CertificateOptions::default())
-    }
-
     fn issue(
         &self,
         mut params: CertificateParams,
@@ -209,22 +175,17 @@ pub fn build_dev_init_bundle_from_ca_with_options(
         broker_sans,
         options,
     )?;
-    let reverse_broker = broker.clone();
     let mut daemons = BTreeMap::new();
-    let mut reverse_daemons = BTreeMap::new();
 
     for daemon in &spec.daemon_specs {
         let pair = ca.issue_daemon_cert_with_options(daemon, options)?;
-        daemons.insert(daemon.target.clone(), pair.clone());
-        reverse_daemons.insert(daemon.target.clone(), pair);
+        daemons.insert(daemon.target.clone(), pair);
     }
 
     Ok(GeneratedDevInitBundle {
         ca: ca.pem_pair.clone(),
         broker,
         daemons,
-        reverse_broker,
-        reverse_daemons,
         broker_sans: if broker_sans.is_empty() {
             vec![match spec.broker_common_name.parse() {
                 Ok(ip) => SubjectAltName::Ip(ip),

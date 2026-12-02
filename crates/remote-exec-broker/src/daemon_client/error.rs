@@ -40,16 +40,7 @@ impl DaemonClientError {
             )),
             Self::Transport(error) => error.context("daemon transport error"),
             Self::ConnectionRejected(error) => error.context("daemon connection rejected"),
-            Self::Decode(error) => {
-                if error
-                    .to_string()
-                    .starts_with("daemon returned malformed exec response: ")
-                {
-                    error
-                } else {
-                    error.context("daemon decode error")
-                }
-            }
+            Self::Decode(error) => error.context("daemon decode error"),
         }
     }
 }
@@ -60,14 +51,7 @@ impl std::fmt::Display for DaemonClientError {
             Self::Transport(err) => write!(f, "daemon transport error: {err:#}"),
             Self::RequestTimeout(err) => write!(f, "daemon request timeout: {err:#}"),
             Self::ConnectionRejected(err) => write!(f, "daemon connection rejected: {err:#}"),
-            Self::Decode(err) => {
-                let message = format!("{err:#}");
-                if message.starts_with("daemon returned malformed exec response: ") {
-                    f.write_str(&message)
-                } else {
-                    write!(f, "daemon decode error: {message}")
-                }
-            }
+            Self::Decode(err) => write!(f, "daemon decode error: {err:#}"),
             Self::Rpc { error } => write!(f, "{error}"),
         }
     }

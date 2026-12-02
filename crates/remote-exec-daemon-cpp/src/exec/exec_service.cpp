@@ -259,9 +259,6 @@ ExecService::ExecService(
 ExecService::~ExecService() {
     cancel_all();
 }
-bool ExecService::supports_pty() const {
-    return process_session_supports_pty();
-}
 std::shared_ptr<ExecSession> ExecService::find_session(const std::string& id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = sessions_.find(id);

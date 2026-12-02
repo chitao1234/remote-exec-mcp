@@ -87,15 +87,6 @@ std::string make_instance_id() {
     return out.str();
 }
 
-DaemonCapabilities reactor_capabilities(const DaemonConfig& config) {
-    DaemonCapabilities capabilities = detect_daemon_capabilities(config);
-    capabilities.supports_exec = config.allow_exec;
-    capabilities.supports_pty = process_session_supports_pty();
-    capabilities.supports_port_forward = true;
-    capabilities.supports_file_tools = true;
-    return capabilities;
-}
-
 SOCKET create_listener_socket(const DaemonConfig& config) {
     char port_buffer[16];
     std::snprintf(port_buffer, sizeof(port_buffer), "%d", config.listen_port);
@@ -677,7 +668,7 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
     metadata_.hostname = platform::hostname();
     metadata_.default_shell =
         platform::resolve_default_shell(config_.default_shell, config_.windows_posix_root);
-    metadata_.capabilities = reactor_capabilities(config_);
+    metadata_.capabilities = detect_daemon_capabilities(config_);
     sandbox_.enabled = config_.sandbox_configured;
     if (sandbox_.enabled) {
         sandbox_.compiled =

@@ -479,21 +479,6 @@ static void validate_daemon_config(const DaemonConfig& config) {
     validate_transfer_limits(config.transfer_limits);
 }
 
-unsigned long resolve_yield_time_ms(
-    const YieldTimeOperationConfig& config,
-    bool has_requested_ms,
-    unsigned long requested_ms
-) {
-    unsigned long value = has_requested_ms ? requested_ms : config.default_ms;
-    if (value < config.min_ms) {
-        value = config.min_ms;
-    }
-    if (value > config.max_ms) {
-        value = config.max_ms;
-    }
-    return value;
-}
-
 namespace {
 
 std::string read_text(const std::string& path) {

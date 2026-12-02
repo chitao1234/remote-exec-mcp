@@ -120,9 +120,7 @@ pub fn write_rsa_test_certs_for_spec(
         [(daemon_spec.target.clone(), daemon)].into_iter().collect();
     let bundle = GeneratedDevInitBundle {
         ca: ca.pem_pair().clone(),
-        broker: broker.clone(),
-        reverse_broker: broker,
-        reverse_daemons: daemons.clone(),
+        broker,
         daemons,
         broker_sans: vec![SubjectAltName::Dns(spec.broker_common_name.clone())],
     };

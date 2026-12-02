@@ -120,7 +120,6 @@ public:
     );
 
     void cancel_all();
-    bool supports_pty() const;
 
     // A single registry lookup authorizes a source and returns its output.
     // Creation responsibility remains with the Start guard until Takeover;

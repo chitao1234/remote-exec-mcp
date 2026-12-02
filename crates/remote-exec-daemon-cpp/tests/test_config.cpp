@@ -929,33 +929,6 @@ int main() {
     TEST_ASSERT(empty_allow_config.sandbox.read.allow.empty());
     TEST_ASSERT(!empty_allow_config.sandbox.write.allow_present);
 
-    const YieldTimeConfig defaults = YieldTimeConfig();
-    TEST_ASSERT_EQ(
-        (resolve_yield_time_ms(defaults.exec_command, false, 0UL)),
-        (DEFAULT_YIELD_TIME_EXEC_COMMAND_DEFAULT_MS)
-    );
-    TEST_ASSERT_EQ((resolve_yield_time_ms(defaults.exec_command, true, 1UL)), (250UL));
-    TEST_ASSERT_EQ(
-        (resolve_yield_time_ms(defaults.write_stdin_poll, false, 0UL)),
-        (DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_DEFAULT_MS)
-    );
-    TEST_ASSERT_EQ(
-        (resolve_yield_time_ms(defaults.write_stdin_poll, true, 1UL)),
-        (DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MIN_MS)
-    );
-    TEST_ASSERT_EQ(
-        (resolve_yield_time_ms(defaults.write_stdin_poll, true, 400000UL)),
-        (DEFAULT_YIELD_TIME_WRITE_STDIN_POLL_MAX_MS)
-    );
-    TEST_ASSERT_EQ(
-        (resolve_yield_time_ms(defaults.write_stdin_input, false, 0UL)),
-        (DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_DEFAULT_MS)
-    );
-    TEST_ASSERT_EQ(
-        (resolve_yield_time_ms(defaults.write_stdin_input, true, 50000UL)),
-        (DEFAULT_YIELD_TIME_WRITE_STDIN_INPUT_MAX_MS)
-    );
-
     assert_config_rejection_matrix(root, default_workdir);
 
     const fs::path empty_daemon_id_path = root / "empty-daemon-id.ini";

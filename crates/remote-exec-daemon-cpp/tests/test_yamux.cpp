@@ -351,10 +351,7 @@ void test_ping_pong() {
     TEST_ASSERT(client.ping(0x01020304U));
     pump(client, server);
     std::vector<Event> events = server.take_events();
-    TEST_ASSERT_EQ((events.size()), (1U));
-    TEST_ASSERT_EQ((events[0].type), (EventType::Ping));
-    TEST_ASSERT_EQ((events[0].ping_value), (0x01020304U));
-    TEST_ASSERT_EQ((events[0].stream_id), (0U));
+    TEST_ASSERT(events.empty());
 
     pump(server, client);
     events = client.take_events();
@@ -365,9 +362,7 @@ void test_ping_pong() {
     TEST_ASSERT(server.ping(0xffffffffU));
     pump(server, client);
     events = client.take_events();
-    TEST_ASSERT_EQ((events.size()), (1U));
-    TEST_ASSERT_EQ((events[0].type), (EventType::Ping));
-    TEST_ASSERT_EQ((events[0].ping_value), (0xffffffffU));
+    TEST_ASSERT(events.empty());
 
     pump(client, server);
     events = server.take_events();
@@ -478,7 +473,6 @@ void test_max_streams() {
     feed(server, established_data);
     events = server.take_events();
     TEST_ASSERT_NE((find_event(events, EventType::StreamData, 1U)), (nullptr));
-    TEST_ASSERT_NE((find_event(events, EventType::Ping, 0U)), (nullptr));
     TEST_ASSERT_EQ((find_event(events, EventType::StreamData, 1U)->data.flatten()), (payload));
     const auto pong = server.take_output();
     FrameHeader pong_header;

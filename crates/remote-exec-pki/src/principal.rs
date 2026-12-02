@@ -174,16 +174,6 @@ mod tests {
                     .is_err(),
                 "{id:?}"
             );
-            assert!(
-                ca.issue_reverse_broker_cert_with_principal("localhost", Some(id))
-                    .is_err(),
-                "{id:?}"
-            );
-            assert!(
-                ca.issue_reverse_daemon_cert_with_principal("builder-a", id)
-                    .is_err(),
-                "{id:?}"
-            );
             for prefix in [
                 "remote-exec://remote-exec.invalid/broker/",
                 "remote-exec://remote-exec.invalid/daemon/",
@@ -256,10 +246,10 @@ mod tests {
     }
 
     #[test]
-    fn reverse_certificates_preserve_ids_and_optional_broker_principal() {
+    fn broker_and_daemon_certificates_preserve_principals() {
         let ca = crate::generate_ca("test-ca").unwrap();
         let broker = ca
-            .issue_reverse_broker_cert_with_principal("localhost", Some("Broker-A"))
+            .issue_broker_cert_with_principal("localhost", Some("Broker-A"))
             .unwrap();
         assert_eq!(
             required_principal_id(
@@ -271,7 +261,10 @@ mod tests {
             "Broker-A"
         );
         let daemon = ca
-            .issue_reverse_daemon_cert_with_principal("builder-a", "Daemon-A")
+            .issue_daemon_cert(&crate::DaemonCertSpec {
+                daemon_id: Some("Daemon-A".to_string()),
+                ..crate::DaemonCertSpec::localhost("builder-a")
+            })
             .unwrap();
         assert_eq!(
             required_principal_id(
@@ -282,17 +275,12 @@ mod tests {
             .unwrap(),
             "Daemon-A"
         );
-        for broker in [
-            ca.issue_broker_cert("broker").unwrap(),
-            ca.issue_reverse_broker_cert_with_principal("localhost", None)
-                .unwrap(),
-        ] {
-            assert!(
-                certificate_principals(&pem_cert_der(&broker.cert_pem))
-                    .unwrap()
-                    .is_empty()
-            );
-        }
+        let broker_without_id = ca.issue_broker_cert("broker").unwrap();
+        assert!(
+            certificate_principals(&pem_cert_der(&broker_without_id.cert_pem))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn certificate_with_uris(uris: &[&str]) -> Vec<u8> {

@@ -44,8 +44,6 @@ pub struct DevInitManifest {
     pub broker_sans: Vec<SubjectAltName>,
     pub broker_id: String,
     pub daemons: BTreeMap<String, DaemonManifestEntry>,
-    pub reverse_broker: KeyPairPaths,
-    pub reverse_daemons: BTreeMap<String, KeyPairPaths>,
 }
 
 pub fn build_manifest(
@@ -86,12 +84,10 @@ pub fn build_manifest(
         created_unix_seconds,
         out_dir,
         ca,
-        reverse_broker: broker.clone(),
         broker,
         broker_common_name: spec.broker_common_name.clone(),
         broker_id: spec.broker_id.clone().unwrap_or_default(),
         daemons: daemon_entries,
-        reverse_daemons: daemons.clone(),
         broker_sans,
     })
 }

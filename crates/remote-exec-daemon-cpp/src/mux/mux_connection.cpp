@@ -614,8 +614,6 @@ void MuxConnection::dispatch_events() {
         case remote_exec::mux::EventType::StreamWritable:
             notify_writable(event.stream_id);
             break;
-        case remote_exec::mux::EventType::Ping:
-            break;
         case remote_exec::mux::EventType::PingAck:
             if (pending_ping_ != 0U && event.ping_value == pending_ping_) {
                 pending_ping_ = 0U;

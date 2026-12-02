@@ -64,7 +64,6 @@ enum class EventType {
     StreamClosed,
     StreamReset,
     StreamWritable,
-    Ping,
     PingAck,
     ConnectionClosed,
     Error
@@ -154,11 +153,13 @@ public:
     bool failed() const;
     std::string last_error() const;
 
-    Mode mode() const;
+#ifdef REMOTE_EXEC_CPP_TESTING
     std::size_t stream_count() const;
-    bool has_stream(std::uint32_t id) const;
+#endif
     std::uint32_t send_window(std::uint32_t stream_id) const;
+#ifdef REMOTE_EXEC_CPP_TESTING
     std::uint32_t recv_window(std::uint32_t stream_id) const;
+#endif
 
 private:
     struct StreamState {

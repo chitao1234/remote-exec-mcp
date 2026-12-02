@@ -542,10 +542,6 @@ bool MuxSession::closed() const {
     return closed_;
 }
 
-bool MuxSession::hello_complete() const {
-    return handshake_ == Handshake::Active;
-}
-
 void MuxSession::process_handshake_stream() {
     for (;;) {
         remote_exec::mux::Envelope message;

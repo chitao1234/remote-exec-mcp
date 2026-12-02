@@ -166,10 +166,4 @@ struct DaemonConfig {
     std::string posix_filename_encoding = "UTF-8";
 };
 
-unsigned long resolve_yield_time_ms(
-    const YieldTimeOperationConfig& config,
-    bool has_requested_ms,
-    unsigned long requested_ms
-);
-
 DaemonConfig load_config(const std::string& path);
