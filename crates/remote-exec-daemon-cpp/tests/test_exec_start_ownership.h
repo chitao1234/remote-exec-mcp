@@ -1,6 +1,8 @@
 #pragma once
 #include "platform/platform_macro.h"
 
+#include <atomic>
+
 #include "rpc/exec_request_utils.h"
 #include "test_commands.h"
 #include "test_mux_peer.h"
@@ -253,9 +255,20 @@ inline void test_exec_start_payload_ownership() {
         }
 
         // Reuse the sole session slot after the cancelled spawn is retired.
+        std::atomic<std::size_t> start_workers(0U);
+        exec.start_worker_for_testing = [&]() { start_workers.fetch_add(1U); };
         remote_exec::wire::ExecStartRequest request;
+        request.cmd = "invalid-fast-start";
+        request.login.has = true;
+        request.login.value = true;
+        const auto invalid_fast = start(std::move(request));
+        TEST_ASSERT(invalid_fast.has_error && invalid_fast.error.code == "login_shell_disabled");
+        TEST_ASSERT_EQ((start_workers.load()), (1U));
+        start_workers.store(0U);
+
         request = test_commands::delay_request(30000U);
         const auto first = start(std::move(request));
+        TEST_ASSERT_EQ((start_workers.load()), (1U));
         TEST_ASSERT(!first.has_error);
         const auto id = first.response.daemon_session_id;
         TEST_ASSERT(exec.adopt_session(id, broker));
@@ -318,6 +331,7 @@ inline void test_exec_start_payload_ownership() {
 
         request = remote_exec::wire::ExecStartRequest();
         request.cmd = "echo spawn-owned-once";
+        start_workers.store(0U);
         const auto done = std::make_shared<std::promise<ExecRpcOutcome>>();
         auto ready = done->get_future();
         const auto interest = exec.start_async(
@@ -326,6 +340,7 @@ inline void test_exec_start_payload_ownership() {
             [done](const ExecRpcOutcome& value) { done->set_value(value); }
         );
         const auto prepared = wait_prepared(interest);
+        TEST_ASSERT_EQ((start_workers.load()), (1U));
         source->unsubscribe(subscription);
         const auto released = std::make_shared<std::promise<void>>();
         auto release_ready = released->get_future();
@@ -335,6 +350,7 @@ inline void test_exec_start_payload_ownership() {
             (std::future_status::ready)
         );
         const auto spawned = outcome(ready);
+        TEST_ASSERT_EQ((start_workers.load()), (2U));
         TEST_ASSERT(!spawned.has_error);
         TEST_ASSERT(prepared.expired());
         const auto spawned_id = spawned.response.daemon_session_id;

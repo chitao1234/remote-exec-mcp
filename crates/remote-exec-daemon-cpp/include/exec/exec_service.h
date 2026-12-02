@@ -134,6 +134,7 @@ public:
 #ifdef REMOTE_EXEC_CPP_TESTING
     std::function<void(const std::shared_ptr<ExecReplayLog>&)> spawned_for_testing;
     std::function<std::unique_ptr<ProcessSession>()> process_for_testing;
+    std::function<void()> start_worker_for_testing;
     // Call on the session loop, after the real exit waiter publishes its result.
     bool process_exited_for_testing(const std::string& id) const;
     // Call on the session loop. Only waiting preparations are observable;

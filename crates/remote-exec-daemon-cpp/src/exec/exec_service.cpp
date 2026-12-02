@@ -157,6 +157,7 @@ struct ExecStartWork {
     ExecCallback done;
     std::shared_ptr<ExecRequestInterest> interest;
     bool running = false;
+    bool slot_reserved = false;
     std::weak_ptr<ExecSession> victim;
 };
 struct ExecCloseRequest {
@@ -389,31 +390,58 @@ void ExecService::admit_starts() {
             );
             continue;
         }
-        if (!work->prepared) {
-            work->running = true;
-            launch_start(work);
-            ++index;
-            continue;
-        }
         std::vector<std::shared_ptr<ExecSession>> sessions;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             for (const auto& entry : sessions_)
                 sessions.push_back(entry.second);
         }
-        std::size_t pending = 0U, same_pending = 0U, same = 0U;
+        std::size_t reserved = 0U, same_reserved = 0U;
+        std::size_t confirmed = 0U, same_confirmed = 0U, same = 0U;
+        std::size_t same_tentative = 0U;
         for (const auto& start : starts_)
-            if (start->running && start->prepared) {
-                ++pending;
+            if (start->slot_reserved) {
+                ++reserved;
                 if (start->owner == work->owner)
-                    ++same_pending;
+                    ++same_reserved;
+                if (start->prepared) {
+                    ++confirmed;
+                    if (start->owner == work->owner)
+                        ++same_confirmed;
+                } else if (start->owner == work->owner) {
+                    ++same_tentative;
+                }
             }
         for (const auto& session : sessions)
             if (session->owner == work->owner)
                 ++same;
-        const bool global_full = sessions.size() + pending >= max_open_sessions_;
-        const bool owner_full = same + same_pending >= owner_capacity_;
+        const bool global_full = sessions.size() + reserved >= max_open_sessions_;
+        const bool owner_full = same + same_reserved >= owner_capacity_;
+
+        if (!work->prepared) {
+            // With a slot available, reserve it before dispatch so concurrent
+            // starts cannot over-admit, then prepare and spawn in one worker.
+            // At capacity, validate first and retain only the prepared spec.
+            if (!global_full && !owner_full)
+                work->slot_reserved = true;
+            work->running = true;
+            launch_start(work);
+            ++index;
+            continue;
+        }
+
         if (global_full || owner_full) {
+            // A tentative reservation is not yet a valid session request. If
+            // it alone makes capacity appear full, wait for it to commit or
+            // release its slot instead of evicting or rejecting this request.
+            const bool global_full_without_tentative =
+                sessions.size() + confirmed >= max_open_sessions_;
+            const bool owner_full_without_tentative = same + same_confirmed >= owner_capacity_;
+            if ((global_full && !global_full_without_tentative)
+                || (owner_full && !owner_full_without_tentative)) {
+                ++index;
+                continue;
+            }
             if (const auto victim = work->victim.lock()) {
                 if (find_session(victim->id)) {
                     ++index;
@@ -454,7 +482,7 @@ void ExecService::admit_starts() {
             for (const auto& session : sessions)
                 if (session->owner == work->owner && (session->close || session->retirement))
                     cleaning = true;
-            if (cleaning || same_pending) {
+            if (cleaning || same_confirmed || same_tentative) {
                 ++index;
                 continue;
             }
@@ -467,6 +495,7 @@ void ExecService::admit_starts() {
             work->done(error);
             continue;
         }
+        work->slot_reserved = true;
         work->running = true;
         launch_start(work);
         ++index;
@@ -480,19 +509,23 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
         admit_starts();
         return;
     }
-    const bool preparing = !work->prepared;
-    const bool posted = pool_->post([this, work, preparing]() {
+    const bool combined = !work->prepared && work->slot_reserved;
+    const bool preparing = !work->prepared && !combined;
+    const bool posted = pool_->post([this, work, preparing, combined]() {
         std::shared_ptr<ExecLaunch> launch;
         std::shared_ptr<ExecStartRequestSpec> prepared;
         ExecRpcOutcome error;
         try {
+#ifdef REMOTE_EXEC_CPP_TESTING
+            if (start_worker_for_testing)
+                start_worker_for_testing();
+#endif
             error = request_availability(work->owner, work->lease);
             if (!error.has_error && (cancelled_.load() || work->interest->cancelled.load()))
                 error = catalog_error("request_timeout", "exec creation was cancelled");
             // A queued pool job may outlive the connection which admitted it.
             if (!error.has_error) {
-                if (preparing) {
-                    // Own the immutable wire payload only through preparation.
+                const auto prepare_request = [this, &work]() {
                     // Capacity waits retain the validated spawn inputs alone.
                     const auto request = std::move(work->request);
                     const auto start = request.as_start();
@@ -502,9 +535,24 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
                             "bad_request",
                             "exec start requires a Start payload"
                         );
-                    prepared = std::make_shared<ExecStartRequestSpec>(
-                        prepare_exec_start_request(request_, *start)
-                    );
+                    return prepare_exec_start_request(request_, *start);
+                };
+                if (preparing) {
+                    prepared = std::make_shared<ExecStartRequestSpec>(prepare_request());
+                } else if (combined) {
+                    // The wire request is destroyed by prepare_request before
+                    // process creation. Recheck lifetime after path validation.
+                    auto spec = prepare_request();
+                    error = request_availability(work->owner, work->lease);
+                    if (!error.has_error && (cancelled_.load() || work->interest->cancelled.load()))
+                        error = catalog_error("request_timeout", "exec creation was cancelled");
+                    if (!error.has_error) {
+                        launch = spawn_session(std::move(spec));
+#ifdef REMOTE_EXEC_CPP_TESTING
+                        if (spawned_for_testing)
+                            spawned_for_testing(launch->session->output);
+#endif
+                    }
                 } else {
                     // Keep the nonempty prepared pointer as the existing spawn
                     // reservation, but consume its strings on this worker.
@@ -530,6 +578,7 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
             const auto found = std::find(starts_.begin(), starts_.end(), work);
             if (found != starts_.end())
                 starts_.erase(found);
+            work->slot_reserved = false;
             work->prepared.reset();
             if (!launch)
                 work->done(error);
