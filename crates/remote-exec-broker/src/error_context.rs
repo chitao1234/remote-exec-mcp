@@ -3,6 +3,86 @@ use remote_exec_proto::id_tlv::extensions::{ExtensionValue, Extensions};
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{ErrorSummary, SystemContext};
 
+/// Context that callers add to a shared transport-error classification.
+#[derive(Clone, Copy)]
+pub(crate) struct TransportFailureContext<'a> {
+    pub(crate) operation: &'static str,
+    pub(crate) side: &'a str,
+    pub(crate) phase: &'a str,
+    /// Endpoint for frame I/O `SystemContext`; separate from operation side.
+    pub(crate) frame_io_endpoint: Option<&'a str>,
+}
+
+fn transport_failure(
+    context: TransportFailureContext<'_>,
+    code: RpcErrorCode,
+    reason: &'static str,
+) -> Error {
+    Error::new(code, "")
+        .with_operation(context.operation)
+        .with_extension("side", ExtensionValue::string(context.side))
+        .with_extension("phase", ExtensionValue::string(context.phase))
+        .with_extension("reason", ExtensionValue::string(reason))
+}
+
+/// Project mux framing failures into the common broker transport error shape.
+pub(crate) fn frame_failure(
+    context: TransportFailureContext<'_>,
+    error: remote_exec_mux::FrameError,
+) -> Error {
+    use remote_exec_mux::FrameError;
+
+    let (code, reason, io_error) = match error {
+        FrameError::Eof => (RpcErrorCode::DaemonUnavailable, "eof", None),
+        FrameError::Truncated => (RpcErrorCode::DaemonUnavailable, "truncated", None),
+        FrameError::Io(error) => (RpcErrorCode::DaemonUnavailable, "io", Some(error)),
+        FrameError::Unusable => (RpcErrorCode::DaemonUnavailable, "unusable", None),
+        FrameError::UnexpectedInput => (RpcErrorCode::BadRequest, "unexpected_input", None),
+        FrameError::TooLarge => (RpcErrorCode::BadRequest, "frame_too_large", None),
+        FrameError::InvalidKind => (RpcErrorCode::BadRequest, "invalid_kind", None),
+        FrameError::InvalidVarint => (RpcErrorCode::BadRequest, "invalid_length", None),
+        FrameError::UnsupportedMinor { .. } => {
+            (RpcErrorCode::BadRequest, "unsupported_message", None)
+        }
+        FrameError::Encode(_) => (RpcErrorCode::Internal, "frame_encode", None),
+        FrameError::WritePending => (RpcErrorCode::Internal, "write_pending", None),
+    };
+    let failure = transport_failure(context, code, reason);
+    match io_error {
+        Some(error) => {
+            remote_exec_proto::system_error::with_io(failure, context.frame_io_endpoint, &error)
+        }
+        None => failure,
+    }
+}
+
+/// Project daemon-client failures into the common broker transport error shape.
+/// Daemon RPC errors are already authoritative and pass through unchanged.
+pub(crate) fn daemon_client_failure(
+    context: TransportFailureContext<'_>,
+    error: crate::daemon_client::DaemonClientError,
+) -> Error {
+    use crate::daemon_client::DaemonClientError;
+
+    let (code, reason, cause) = match error {
+        DaemonClientError::Rpc { error } => return error,
+        DaemonClientError::RequestTimeout(cause) => {
+            (RpcErrorCode::RequestTimeout, "timeout", cause)
+        }
+        DaemonClientError::Transport(cause) => {
+            (RpcErrorCode::DaemonUnavailable, "transport", cause)
+        }
+        DaemonClientError::ConnectionRejected(cause) => (
+            RpcErrorCode::DaemonUnavailable,
+            "connection_rejected",
+            cause,
+        ),
+        DaemonClientError::Decode(cause) => (RpcErrorCode::Internal, "invalid_response", cause),
+    };
+    let failure = transport_failure(context, code, reason);
+    attach_native_io(failure, &cause)
+}
+
 pub(crate) fn attach_native_io(error: Error, cause: &anyhow::Error) -> Error {
     if let Some(cause) = cause
         .chain()
@@ -430,6 +510,9 @@ fn message(
 #[cfg(test)]
 mod tests {
     use super::render;
+    use super::{TransportFailureContext, daemon_client_failure, frame_failure};
+    use crate::daemon_client::DaemonClientError;
+    use remote_exec_mux::FrameError;
     use remote_exec_proto::error::Error;
     use remote_exec_proto::id_tlv::extensions::ExtensionValue;
     use remote_exec_proto::rpc::RpcErrorCode;
@@ -593,6 +676,136 @@ mod tests {
         assert_eq!(
             render(archive).message,
             "Could not save the exec output archive."
+        );
+    }
+
+    #[test]
+    fn shared_frame_projection_preserves_call_site_context_and_io_endpoint() {
+        let transfer = frame_failure(
+            TransportFailureContext {
+                operation: "transfer",
+                side: "destination",
+                phase: "write",
+                frame_io_endpoint: None,
+            },
+            FrameError::Io(std::io::Error::from_raw_os_error(32)),
+        );
+        let sink = frame_failure(
+            TransportFailureContext {
+                operation: "transcript_sink",
+                side: "local",
+                phase: "append_write",
+                frame_io_endpoint: Some("local"),
+            },
+            FrameError::Io(std::io::Error::from_raw_os_error(32)),
+        );
+
+        for (error, operation, side, phase) in [
+            (&transfer, "transfer", "destination", "write"),
+            (&sink, "transcript_sink", "local", "append_write"),
+        ] {
+            assert_eq!(
+                error.code.as_str(),
+                RpcErrorCode::DaemonUnavailable.wire_value()
+            );
+            assert_eq!(error.operation.as_deref(), Some(operation));
+            assert_eq!(
+                error.details.get("side").and_then(ExtensionValue::as_str),
+                Some(side)
+            );
+            assert_eq!(
+                error.details.get("phase").and_then(ExtensionValue::as_str),
+                Some(phase)
+            );
+            assert_eq!(
+                error.details.get("reason").and_then(ExtensionValue::as_str),
+                Some("io")
+            );
+            assert_eq!(
+                error.system.as_ref().and_then(|system| system.os_code),
+                Some(32)
+            );
+        }
+        assert_eq!(transfer.system.as_ref().unwrap().endpoint, None);
+        assert_eq!(
+            sink.system.as_ref().unwrap().endpoint.as_deref(),
+            Some("local")
+        );
+
+        let malformed = frame_failure(
+            TransportFailureContext {
+                operation: "transfer",
+                side: "source",
+                phase: "read",
+                frame_io_endpoint: None,
+            },
+            FrameError::InvalidVarint,
+        );
+        assert_eq!(
+            malformed.code.as_str(),
+            RpcErrorCode::BadRequest.wire_value()
+        );
+        assert_eq!(
+            malformed
+                .details
+                .get("reason")
+                .and_then(ExtensionValue::as_str),
+            Some("invalid_length")
+        );
+    }
+
+    #[test]
+    fn shared_daemon_client_projection_preserves_classification_and_rpc_errors() {
+        let context = TransportFailureContext {
+            operation: "transcript_sink",
+            side: "local",
+            phase: "open",
+            frame_io_endpoint: None,
+        };
+        for (error, code, reason) in [
+            (
+                DaemonClientError::RequestTimeout(anyhow::anyhow!("timeout")),
+                RpcErrorCode::RequestTimeout,
+                "timeout",
+            ),
+            (
+                DaemonClientError::Transport(anyhow::anyhow!("transport")),
+                RpcErrorCode::DaemonUnavailable,
+                "transport",
+            ),
+            (
+                DaemonClientError::ConnectionRejected(anyhow::anyhow!("rejected")),
+                RpcErrorCode::DaemonUnavailable,
+                "connection_rejected",
+            ),
+            (
+                DaemonClientError::Decode(anyhow::anyhow!("decode")),
+                RpcErrorCode::Internal,
+                "invalid_response",
+            ),
+        ] {
+            let projected = daemon_client_failure(context, error);
+            assert_eq!(projected.code.as_str(), code.wire_value());
+            assert_eq!(projected.operation.as_deref(), Some("transcript_sink"));
+            assert_eq!(
+                projected
+                    .details
+                    .get("reason")
+                    .and_then(ExtensionValue::as_str),
+                Some(reason)
+            );
+        }
+
+        let original = Error::new(RpcErrorCode::BadRequest, "remote RPC failure")
+            .with_extension("remote_fact", ExtensionValue::string("preserved"));
+        assert_eq!(
+            daemon_client_failure(
+                context,
+                DaemonClientError::Rpc {
+                    error: original.clone(),
+                },
+            ),
+            original
         );
     }
 }

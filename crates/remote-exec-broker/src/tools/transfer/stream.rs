@@ -468,53 +468,27 @@ fn queue_tlv<M: TlvMessage, W: FrameWrite>(
 }
 
 fn client_error(error: DaemonClientError, side: &str, phase: &str) -> DomainError {
-    match error {
-        DaemonClientError::Rpc { error } => error,
-        DaemonClientError::RequestTimeout(error) => crate::error_context::attach_native_io(
-            transfer_failure(RpcErrorCode::RequestTimeout, side, phase, "timeout"),
-            &error,
-        ),
-        DaemonClientError::Transport(error) => crate::error_context::attach_native_io(
-            transfer_failure(RpcErrorCode::DaemonUnavailable, side, phase, "transport"),
-            &error,
-        ),
-        DaemonClientError::ConnectionRejected(error) => crate::error_context::attach_native_io(
-            transfer_failure(
-                RpcErrorCode::DaemonUnavailable,
-                side,
-                phase,
-                "connection_rejected",
-            ),
-            &error,
-        ),
-        DaemonClientError::Decode(error) => crate::error_context::attach_native_io(
-            transfer_failure(RpcErrorCode::Internal, side, phase, "invalid_response"),
-            &error,
-        ),
-    }
+    crate::error_context::daemon_client_failure(
+        crate::error_context::TransportFailureContext {
+            operation: "transfer",
+            side,
+            phase,
+            frame_io_endpoint: None,
+        },
+        error,
+    )
 }
 
 fn frame_error(side: &str, phase: &str, error: FrameError) -> DomainError {
-    let (code, reason, io_error) = match error {
-        FrameError::Eof => (RpcErrorCode::DaemonUnavailable, "eof", None),
-        FrameError::Truncated => (RpcErrorCode::DaemonUnavailable, "truncated", None),
-        FrameError::Io(error) => (RpcErrorCode::DaemonUnavailable, "io", Some(error)),
-        FrameError::Unusable => (RpcErrorCode::DaemonUnavailable, "unusable", None),
-        FrameError::UnexpectedInput => (RpcErrorCode::BadRequest, "unexpected_input", None),
-        FrameError::TooLarge => (RpcErrorCode::BadRequest, "frame_too_large", None),
-        FrameError::InvalidKind => (RpcErrorCode::BadRequest, "invalid_kind", None),
-        FrameError::InvalidVarint => (RpcErrorCode::BadRequest, "invalid_length", None),
-        FrameError::UnsupportedMinor { .. } => {
-            (RpcErrorCode::BadRequest, "unsupported_message", None)
-        }
-        FrameError::Encode(_) => (RpcErrorCode::Internal, "frame_encode", None),
-        FrameError::WritePending => (RpcErrorCode::Internal, "write_pending", None),
-    };
-    let mut result = transfer_failure(code, side, phase, reason);
-    if let Some(error) = io_error {
-        result = remote_exec_proto::system_error::with_io(result, None, &error);
-    }
-    result
+    crate::error_context::frame_failure(
+        crate::error_context::TransportFailureContext {
+            operation: "transfer",
+            side,
+            phase,
+            frame_io_endpoint: None,
+        },
+        error,
+    )
 }
 
 fn transfer_failure(code: RpcErrorCode, side: &str, phase: &str, reason: &str) -> DomainError {

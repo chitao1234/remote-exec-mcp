@@ -33,63 +33,32 @@ fn sink_failure(code: RpcErrorCode, phase: &str, reason: &str) -> remote_exec_pr
 }
 
 fn sink_frame_failure(phase: &str, error: FrameError) -> anyhow::Error {
-    let (code, reason, io_error) = match error {
-        FrameError::Eof => (RpcErrorCode::DaemonUnavailable, "eof", None),
-        FrameError::Truncated => (RpcErrorCode::DaemonUnavailable, "truncated", None),
-        FrameError::Io(error) => (RpcErrorCode::DaemonUnavailable, "io", Some(error)),
-        FrameError::Unusable => (RpcErrorCode::DaemonUnavailable, "unusable", None),
-        FrameError::UnexpectedInput => (RpcErrorCode::BadRequest, "unexpected_input", None),
-        FrameError::TooLarge => (RpcErrorCode::BadRequest, "frame_too_large", None),
-        FrameError::InvalidKind => (RpcErrorCode::BadRequest, "invalid_kind", None),
-        FrameError::InvalidVarint => (RpcErrorCode::BadRequest, "invalid_length", None),
-        FrameError::UnsupportedMinor { .. } => {
-            (RpcErrorCode::BadRequest, "unsupported_message", None)
-        }
-        FrameError::Encode(_) => (RpcErrorCode::Internal, "frame_encode", None),
-        FrameError::WritePending => (RpcErrorCode::Internal, "write_pending", None),
-    };
-    let failure = sink_failure(code, phase, reason);
-    match io_error {
-        Some(error) => {
-            remote_exec_proto::system_error::with_io(failure, Some("local"), &error).into()
-        }
-        None => failure.into(),
-    }
+    crate::error_context::frame_failure(
+        crate::error_context::TransportFailureContext {
+            operation: "transcript_sink",
+            side: "local",
+            phase,
+            frame_io_endpoint: Some("local"),
+        },
+        error,
+    )
+    .into()
 }
 
 fn sink_client_failure(
     error: crate::daemon_client::DaemonClientError,
     phase: &str,
 ) -> anyhow::Error {
-    use crate::daemon_client::DaemonClientError;
-
-    match error {
-        DaemonClientError::Rpc { error } => error.into(),
-        DaemonClientError::RequestTimeout(cause) => crate::error_context::attach_native_io(
-            sink_failure(RpcErrorCode::RequestTimeout, phase, "timeout"),
-            &cause,
-        )
-        .into(),
-        DaemonClientError::Transport(cause) => crate::error_context::attach_native_io(
-            sink_failure(RpcErrorCode::DaemonUnavailable, phase, "transport"),
-            &cause,
-        )
-        .into(),
-        DaemonClientError::ConnectionRejected(cause) => crate::error_context::attach_native_io(
-            sink_failure(
-                RpcErrorCode::DaemonUnavailable,
-                phase,
-                "connection_rejected",
-            ),
-            &cause,
-        )
-        .into(),
-        DaemonClientError::Decode(cause) => crate::error_context::attach_native_io(
-            sink_failure(RpcErrorCode::Internal, phase, "invalid_response"),
-            &cause,
-        )
-        .into(),
-    }
+    crate::error_context::daemon_client_failure(
+        crate::error_context::TransportFailureContext {
+            operation: "transcript_sink",
+            side: "local",
+            phase,
+            frame_io_endpoint: None,
+        },
+        error,
+    )
+    .into()
 }
 
 fn sink_protocol_failure(phase: &str, reason: &str, kind: MessageKind) -> anyhow::Error {
