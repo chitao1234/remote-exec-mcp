@@ -1,4 +1,5 @@
 use std::sync::Arc;
+#[cfg(all(test, unix))]
 use std::time::Duration;
 use std::{io, path::Path};
 
@@ -12,21 +13,8 @@ use crate::{AppState, HostRpcError, error::logged_bad_request, sandbox::SandboxA
 use super::{
     policy::{ensure_resolved_sandbox_access, internal_error, resolve_workdir_for_operation},
     session, shell,
-    store::{ExecOwner, SessionLease, SessionLockError, SessionStore},
+    store::{ExecOwner, SessionRef},
 };
-
-const EXEC_WRITE_SESSION_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-
-fn input_control_rejection(output: &session::SessionOutput) -> Option<HostRpcError> {
-    let code = if output.exit_status().is_some() {
-        RpcErrorCode::ExecSessionExited
-    } else if output.control_is_closed() {
-        RpcErrorCode::ExecSessionClosing
-    } else {
-        return None;
-    };
-    Some(HostRpcError::new(code, ""))
-}
 
 pub async fn exec_start_local(
     state: Arc<AppState>,
@@ -89,8 +77,7 @@ pub async fn exec_start_prepared_local_for_owner(
 /// buffer their few bytes until FIN.
 pub struct ExecInput {
     response: ExecControlResponse,
-    sessions: SessionStore,
-    output: session::SessionOutput,
+    source: SessionRef,
     writer: session::output_pump::SessionWriter,
     _serial: Option<tokio::sync::OwnedMutexGuard<()>>,
     _permit: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -140,7 +127,7 @@ impl ExecInput {
             return logged_bad_request(RpcErrorCode::RequestTimeout, "session input was cancelled");
         }
         if queued || self.pending_input() {
-            if let Some(error) = input_control_rejection(&self.output) {
+            if let Some(error) = self.source.input_rejection() {
                 return error;
             }
         }
@@ -160,7 +147,7 @@ impl ExecInput {
             _ = self.connection.cancelled() => {},
             _ = self.owner.expired() => {},
             _ = async {
-                if self.pending_input() { self.output.control_cancelled().await }
+                if self.pending_input() { self.source.output.control_cancelled().await }
                 else { std::future::pending().await }
             } => {},
             _ = tokio::time::sleep_until(self.deadline) => {},
@@ -171,7 +158,7 @@ impl ExecInput {
     pub async fn write_chunk(&mut self, bytes: &[u8]) -> Result<(), HostRpcError> {
         check_execution(&self.owner, &self.connection)?;
         if self.request.is_cancelled()
-            || (self.pending_input() && self.output.control_is_closed())
+            || (self.pending_input() && self.source.output.control_is_closed())
             || tokio::time::Instant::now() >= self.deadline
         {
             return Err(self.interruption_error(false));
@@ -236,9 +223,9 @@ impl ExecInput {
             return Ok(());
         }
         self.started = true;
-        let writing = self
-            .writer
-            .write_unserialized(&normalized, self.deadline, &self.output);
+        let writing =
+            self.writer
+                .write_unserialized(&normalized, self.deadline, &self.source.output);
         tokio::pin!(writing);
         let result = tokio::select! {
             biased;
@@ -263,7 +250,7 @@ impl ExecInput {
     }
 
     async fn stop_after_input_failure(&self) {
-        if let Err(error) = self.output.stop_process().await {
+        if let Err(error) = self.source.output.stop_process().await {
             tracing::error!(error = %format!("{error:#}"), "failed to stop exec after stdin interruption");
         }
     }
@@ -292,24 +279,11 @@ impl ExecInput {
             self.abort().await;
             return Err(error);
         }
-        // Empty polls do not hold a physical control permit. An independent
-        // release may therefore remove the source while this request awaits FIN.
-        let present = match self
-            .sessions
-            .authorized_output(&self.response.daemon_session_id, &self.owner)
-        {
-            Ok(source) => source.is_some(),
-            Err(error) => {
-                self.abort().await;
-                return Err(error);
-            }
-        };
-        if !present {
+        // Polls and interrupt candidates can outlive registry removal while
+        // waiting for FIN. Their reference retains this exact source's token.
+        if let Err(error) = self.source.check_present() {
             self.abort().await;
-            return Err(logged_bad_request(
-                RpcErrorCode::UnknownSession,
-                "Unknown daemon session",
-            ));
+            return Err(error);
         }
         // Every declared byte and resize has already succeeded. Process exit
         // or stop may close later input while FIN is in flight; it cannot undo
@@ -320,7 +294,7 @@ impl ExecInput {
             return Err(error);
         }
         if let Some(interrupt) = self.interrupt {
-            if let Some(error) = input_control_rejection(&self.output) {
+            if let Some(error) = self.source.input_rejection() {
                 return Err(error);
             }
             let bytes = &interrupt[..self.received as usize];
@@ -331,7 +305,7 @@ impl ExecInput {
             {
                 return Err(HostRpcError::new(RpcErrorCode::InvalidNonPtyInput, ""));
             }
-            self.output.interrupt_process();
+            self.source.output.interrupt_process();
         }
         Ok(self.response)
     }
@@ -353,23 +327,21 @@ pub async fn prepare_exec_input(
     }
     check_execution(&owner, &connection)?;
     let id = &metadata.daemon_session_id;
-    let output = state
-        .sessions
-        .authorized_output(id, &owner)?
-        .ok_or_else(|| {
-            logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
-        })?;
+    let (source, permit) = state.sessions.admit_input(
+        id,
+        &owner,
+        metadata.content_bytes != 0 || metadata.pty_size.is_some(),
+    )?;
     let mut input = ExecInput {
         response: ExecControlResponse {
             daemon_session_id: id.clone(),
             daemon_instance_id: state.daemon_instance_id.clone(),
             warnings: Vec::new(),
         },
-        sessions: state.sessions.clone(),
-        output,
+        source,
         writer: session::output_pump::SessionWriter::Closed,
         _serial: None,
-        _permit: None,
+        _permit: permit,
         owner,
         connection,
         request,
@@ -382,16 +354,11 @@ pub async fn prepare_exec_input(
         started: false,
     };
     if metadata.content_bytes == 0 && metadata.pty_size.is_none() {
-        state.touch_exec_session(id).await;
         return Ok(input);
     }
-    if let Some(error) = input_control_rejection(&input.output) {
-        return Err(error);
-    }
-    if !input.output.has_pty() {
+    if !input.source.output.has_pty() {
         if metadata.pty_size.is_none() && matches!(metadata.content_bytes, 1 | 2 | 6) {
             input.interrupt = Some([0; b"Ctrl+C".len()]);
-            state.touch_exec_session(id).await;
             return Ok(input);
         }
         return Err(if metadata.content_bytes > 0 {
@@ -403,47 +370,36 @@ pub async fn prepare_exec_input(
             )
         });
     }
-    input._permit = Some(state.sessions.reserve_control(id).await.map_err(
-        |error| match error {
-            SessionLockError::UnknownSession => {
-                logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
-            }
-            SessionLockError::TimedOut => {
-                logged_bad_request(RpcErrorCode::DaemonBusy, "session control queue is full")
-            }
-        },
-    )?);
+    let output = &input.source.output;
     let prepare = async {
-        // Inspect and release the source lock before waiting on its input lane.
-        let source = state
-            .sessions
-            .lock_with_timeout(id, EXEC_WRITE_SESSION_LOCK_TIMEOUT)
-            .await
-            .map_err(|_| {
-                logged_bad_request(
-                    RpcErrorCode::ExecSessionLockTimeout,
-                    "session control queue deadline expired",
-                )
-            })?;
-        let writer = source.input_writer();
-        drop(source);
+        let writer = output.input_writer();
         let serial = writer
-            .acquire(deadline, &input.output)
+            .acquire(deadline, output)
             .await
             .map_err(|error| input_write_error(error, true))?;
-        let _source = prepare_exec_write_session(
-            &state.sessions,
-            &metadata,
-            &input.owner,
-            &input.connection,
-            &input.request,
-        )
-        .await?;
+        check_execution(&input.owner, &input.connection)?;
+        if input.request.is_cancelled() || tokio::time::Instant::now() >= deadline {
+            return Err(input.interruption_error(true));
+        }
+        if let Some(error) = input.source.input_rejection() {
+            return Err(error);
+        }
+        if let Some(size) = metadata.pty_size {
+            if size.rows == 0 || size.cols == 0 {
+                return Err(logged_bad_request(
+                    RpcErrorCode::InvalidPtySize,
+                    "PTY rows and cols must be greater than zero",
+                ));
+            }
+            output
+                .resize_pty(size)
+                .map_err(|err| logged_bad_request(RpcErrorCode::TtyUnsupported, err.to_string()))?;
+        }
         Ok::<_, HostRpcError>((writer, serial))
     };
     let (writer, serial) = tokio::select! {
         biased;
-        _ = input.output.control_cancelled() => return Err(input.interruption_error(true)),
+        _ = input.source.output.control_cancelled() => return Err(input.interruption_error(true)),
         _ = input.cancelled() => return Err(input.interruption_error(true)),
         result = prepare => result?,
     };
@@ -483,67 +439,6 @@ pub async fn exec_stop_for_owner(
         .spawn_background_task("exec-stop", async move { output.stop_process().await })
         .await;
     Ok(ExecStopped {})
-}
-
-async fn prepare_exec_write_session(
-    sessions: &super::store::SessionStore,
-    req: &remote_exec_proto::wire_contract::ExecWriteStart,
-    owner: &ExecOwner,
-    connection: &CancellationToken,
-    request: &CancellationToken,
-) -> Result<SessionLease, HostRpcError> {
-    let mut session = match sessions
-        .lock_with_timeout(&req.daemon_session_id, EXEC_WRITE_SESSION_LOCK_TIMEOUT)
-        .await
-    {
-        Ok(session) => session,
-        Err(SessionLockError::UnknownSession) => {
-            return Err(logged_bad_request(
-                RpcErrorCode::UnknownSession,
-                "Unknown daemon session",
-            ));
-        }
-        Err(SessionLockError::TimedOut) => {
-            return Err(crate::error::bad_request(
-                RpcErrorCode::ExecSessionLockTimeout,
-                format!(
-                    "Timed out waiting for daemon session `{}` lock",
-                    req.daemon_session_id
-                ),
-            ));
-        }
-    };
-
-    check_execution(owner, connection)?;
-    if request.is_cancelled() {
-        return Err(logged_bad_request(
-            RpcErrorCode::RequestTimeout,
-            "session control request was cancelled before execution",
-        ));
-    }
-    let output = sessions
-        .authorized_output(&req.daemon_session_id, owner)?
-        .ok_or_else(|| {
-            logged_bad_request(RpcErrorCode::UnknownSession, "Unknown daemon session")
-        })?;
-    if let Some(error) = input_control_rejection(&output) {
-        return Err(error);
-    }
-
-    if let Some(size) = req.pty_size {
-        if size.rows == 0 || size.cols == 0 {
-            return Err(logged_bad_request(
-                RpcErrorCode::InvalidPtySize,
-                "PTY rows and cols must be greater than zero",
-            ));
-        }
-        session
-            .resize_pty(size)
-            .await
-            .map_err(|err| logged_bad_request(RpcErrorCode::TtyUnsupported, err.to_string()))?;
-    }
-
-    Ok(session)
 }
 
 fn local_owner(state: &AppState) -> ExecOwner {
@@ -817,8 +712,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn stdin_control_rejects_a_full_queue_and_a_wait_expiry_then_reuses_the_lane() {
+    async fn input_test_state() -> (tempfile::TempDir, Arc<AppState>) {
         let temp = tempfile::tempdir().unwrap();
         let state = Arc::new(
             crate::build_runtime_state(crate::HostRuntimeConfig {
@@ -857,6 +751,12 @@ mod tests {
         state
             .sessions
             .insert_reserved("queued".into(), process, reservation);
+        (temp, state)
+    }
+
+    #[tokio::test]
+    async fn stdin_control_rejects_a_full_queue_and_a_wait_expiry_then_reuses_the_lane() {
+        let (_temp, state) = input_test_state().await;
         let owner = ExecOwner::new("owner".into(), CancellationToken::new(), 1);
         let prepare = |budget| {
             prepare_exec_input(
@@ -883,35 +783,43 @@ mod tests {
         assert_eq!(error.code.as_str(), RpcErrorCode::DaemonBusy.wire_value());
         drop(permits);
 
-        let held = state.sessions.lock("queued").await.unwrap();
+        let held = prepare(Duration::from_secs(2)).await.unwrap();
         let Err(error) = prepare(Duration::from_millis(100)).await else {
-            panic!("control was accepted while the source lock was held");
+            panic!("control was accepted while the input lane was held");
         };
         assert_eq!(
             error.code.as_str(),
             RpcErrorCode::ExecSessionLockTimeout.wire_value()
         );
         drop(held);
+        // Input uses its resolved native source, not LiveSession's legacy
+        // mutable read cursor or its mutex.
+        let held_session = state.sessions.lock("queued").await.unwrap();
         let control = prepare(Duration::from_secs(2)).await.unwrap();
         assert_eq!(control.finish().await.unwrap().daemon_session_id, "queued");
+        drop(held_session);
 
         state.sessions.evict("queued").await.unwrap();
     }
 
     #[tokio::test]
     async fn queued_control_rechecks_owner_connection_and_request_before_resize() {
-        for invalidation in ["owner", "connection", "request"] {
-            let sessions = super::super::store::SessionStore::new(1);
-            let process = session::spawn_test_session(
-                &["/bin/sh".into(), "-c".into(), "sleep 30".into()],
-                &std::env::current_dir().unwrap(),
-                true,
-                &crate::config::ProcessEnvironment::capture_current(),
+        for invalidation in ["owner", "connection", "request", "stop"] {
+            let (_temp, state) = input_test_state().await;
+            let held_control = prepare_exec_input(
+                state.clone(),
+                remote_exec_proto::wire_contract::ExecWriteStart {
+                    daemon_session_id: "queued".into(),
+                    content_bytes: 0,
+                    pty_size: Some(remote_exec_proto::rpc::ExecPtySize { rows: 32, cols: 96 }),
+                },
+                ExecOwner::new("owner".into(), CancellationToken::new(), 1),
+                CancellationToken::new(),
+                CancellationToken::new(),
+                tokio::time::Instant::now() + Duration::from_secs(5),
             )
+            .await
             .unwrap();
-            let reservation = sessions.reserve_slot("owner").await.unwrap();
-            sessions.insert_reserved("queued".into(), process, reservation);
-            let held_control = sessions.lock("queued").await.unwrap();
             let expiry = CancellationToken::new();
             let owner = ExecOwner::new("owner".into(), expiry.clone(), 1);
             let connection = CancellationToken::new();
@@ -924,8 +832,14 @@ mod tests {
                     cols: 101,
                 }),
             };
-            let preparing =
-                prepare_exec_write_session(&sessions, &input, &owner, &connection, &request);
+            let preparing = prepare_exec_input(
+                state.clone(),
+                input,
+                owner,
+                connection.clone(),
+                request.clone(),
+                tokio::time::Instant::now() + Duration::from_secs(5),
+            );
             tokio::pin!(preparing);
             std::future::poll_fn(|cx| {
                 assert!(preparing.as_mut().poll(cx).is_pending());
@@ -936,6 +850,7 @@ mod tests {
                 "owner" => expiry.cancel(),
                 "connection" => connection.cancel(),
                 "request" => request.cancel(),
+                "stop" => held_control.source.output.request_stop(),
                 _ => unreachable!(),
             }
             drop(held_control);
@@ -947,11 +862,13 @@ mod tests {
                 error.code.as_str(),
                 if invalidation == "request" {
                     RpcErrorCode::RequestTimeout.wire_value()
+                } else if invalidation == "stop" {
+                    RpcErrorCode::ExecSessionClosing.wire_value()
                 } else {
                     RpcErrorCode::DaemonUnavailable.wire_value()
                 }
             );
-            sessions.evict("queued").await.unwrap();
+            state.sessions.evict("queued").await.unwrap();
         }
     }
 }

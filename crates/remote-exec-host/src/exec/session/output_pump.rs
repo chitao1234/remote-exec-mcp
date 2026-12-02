@@ -287,6 +287,21 @@ impl SessionOutput {
         matches!(self.inner.writer, SessionWriter::Native(_))
     }
 
+    pub(crate) fn input_writer(&self) -> SessionWriter {
+        self.inner.writer.clone()
+    }
+
+    pub(crate) fn resize_pty(
+        &self,
+        size: remote_exec_proto::rpc::ExecPtySize,
+    ) -> anyhow::Result<()> {
+        self.inner
+            .process
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("exec resources are closed"))?
+            .resize(size)
+    }
+
     pub(crate) fn interrupt_process(&self) {
         // A held lock already means another interrupt or an explicit stop
         // owns termination. Do not delay acknowledgement on that work.

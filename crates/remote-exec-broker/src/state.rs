@@ -461,15 +461,9 @@ impl BrokerState {
         requested_target: Option<&str>,
         wants_control: bool,
     ) -> anyhow::Result<SessionRecord> {
-        let record = self.sessions.get(session_id).await.ok_or_else(|| {
-            Error::new(
-                RpcErrorCode::UnknownSession,
-                format!(
-                    "write_stdin failed: {}",
-                    unknown_process_id_message(session_id)
-                ),
-            )
-        })?;
+        let record = self
+            .sessions
+            .record_for_request(session_id, wants_control)?;
         crate::request_context::set_current_target(&record.target);
         if let Some(target) = requested_target {
             let handle = self.configured_target(target)?;
@@ -483,17 +477,6 @@ impl BrokerState {
                 "session does not belong to target `{target}`"
             );
         }
-        if record.intent.is_some() {
-            if wants_control {
-                return Err(Error::new(RpcErrorCode::ExecSessionClosing, "").into());
-            }
-            return Err(Error::new(
-                RpcErrorCode::UnknownSession,
-                format!("session `{session_id}` is being retired"),
-            )
-            .into());
-        }
-        self.sessions.record_use(session_id);
         Ok(record)
     }
 
@@ -672,21 +655,12 @@ impl BrokerState {
         }
     }
 
-    pub(crate) async fn target_daemon_identity(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<(String, String)> {
-        let target = self.verified_target(name).await?;
-        let info = target.info();
-        Ok((info.daemon_id.clone(), info.daemon_instance_id.clone()))
-    }
-
     /// None means that the verified daemon has a new instance. Unavailable or
     /// unverified endpoints remain errors so a later request can recover them.
     async fn resolve_session_target(
         &self,
         record: &SessionRecord,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<(String, VerifiedTarget<'_>)>> {
         let (name, target) = self
             .ready_target_for_daemon(&record.daemon_id)
             .await?
@@ -708,7 +682,7 @@ impl BrokerState {
         if daemon_instance_id != &record.daemon_instance_id {
             return Ok(None);
         }
-        Ok(Some(name))
+        Ok(Some((name, target)))
     }
 
     async fn transcript_endpoint_for(
@@ -989,30 +963,33 @@ impl BrokerState {
             .await;
     }
 
-    pub(crate) async fn exec_view(
-        &self,
-        public_session_id: &str,
-    ) -> Result<Option<std::sync::Arc<crate::exec_transcripts::ExecView>>, Error> {
-        self.exec_view_inner(public_session_id, false).await
-    }
-
     async fn exec_view_inner(
         &self,
         public_session_id: &str,
         allow_evicting: bool,
     ) -> Result<Option<std::sync::Arc<crate::exec_transcripts::ExecView>>, Error> {
-        let Some(transcripts) = self.exec_transcripts.as_ref() else {
-            return Ok(None);
-        };
         let Some(record) = self.sessions.get(public_session_id).await else {
             return Ok(None);
         };
-        if record.intent.is_some() && !allow_evicting {
+        self.exec_view_for_record(&record, allow_evicting).await
+    }
+
+    pub(crate) async fn exec_view_for_record(
+        &self,
+        record: &SessionRecord,
+        allow_evicting: bool,
+    ) -> Result<Option<std::sync::Arc<crate::exec_transcripts::ExecView>>, Error> {
+        let Some(transcripts) = self.exec_transcripts.as_ref() else {
+            return Ok(None);
+        };
+        if !allow_evicting && self.sessions.check_use(&record.session_id, false).is_err() {
             return Ok(None);
         }
+        let record = record.clone();
+        let public_session_id = record.session_id.clone();
         let state = self.clone();
         transcripts
-            .get_or_start(public_session_id, async move {
+            .get_or_start(&public_session_id, async move {
                 state.prepare_exec_resume(record).await
             })
             .await
@@ -1021,7 +998,7 @@ impl BrokerState {
 
     async fn prepare_exec_resume(
         &self,
-        mut record: SessionRecord,
+        record: SessionRecord,
     ) -> Result<
         crate::exec_transcripts::ExecRuntimeStart,
         crate::exec_transcripts::ExecInitializationFailure,
@@ -1030,6 +1007,13 @@ impl BrokerState {
         let unavailable = |message: &str| {
             ExecInitializationFailure::retry(Error::new(RpcErrorCode::DaemonUnavailable, message))
         };
+        // This runs only when creating/recovering an observer, not on ordinary
+        // writes. Restore from current committed progress, since the request's
+        // routing snapshot may predate delivery or completion.
+        let mut record = self
+            .sessions
+            .snapshot(&record.session_id)
+            .ok_or_else(|| unavailable("execution session was removed before observer recovery"))?;
         let transcripts = self
             .exec_transcripts
             .as_ref()
@@ -1099,39 +1083,17 @@ impl BrokerState {
 
     pub(crate) async fn write_exec_session(
         &self,
-        public_session_id: &str,
-        requested_target: Option<&str>,
+        record: &SessionRecord,
         chars: String,
         pty_size: Option<remote_exec_proto::rpc::ExecPtySize>,
     ) -> anyhow::Result<ExecSessionWrite> {
-        let Some(mut record) = self.sessions.get(public_session_id).await else {
-            return Err(Error::new(
-                RpcErrorCode::UnknownSession,
-                format!(
-                    "write_stdin failed: {}",
-                    unknown_process_id_message(public_session_id)
-                ),
-            )
-            .into());
-        };
-        if record.intent.is_some() {
-            return Err(Error::new(RpcErrorCode::ExecSessionClosing, "").into());
-        }
-        let Some(target_name) = self.resolve_session_target(&record).await? else {
+        let Some((target_name, target)) = self.resolve_session_target(record).await? else {
             return Err(Error::new(RpcErrorCode::ExecSessionLost, "").into());
         };
-        record.target = target_name.clone();
         crate::request_context::set_current_target(target_name.as_str());
-
-        if let Some(requested_target) = requested_target {
-            let (requested_daemon_id, _) = self.target_daemon_identity(requested_target).await?;
-            anyhow::ensure!(
-                requested_daemon_id == record.daemon_id,
-                "session does not belong to target `{requested_target}`"
-            );
-        }
-
-        let target = self.verified_target(&target_name).await?;
+        // The binding was resolved once by the caller. Only mutable authority
+        // needs rechecking after endpoint recovery; the snapshot is not a lease.
+        self.sessions.check_use(&record.session_id, true)?;
         let info = target.info();
         if !info.capabilities.supports_exec {
             return Err(Error::new(
@@ -1148,20 +1110,7 @@ impl BrokerState {
             chars,
             pty_size,
         };
-        let identity = (record.daemon_id.clone(), record.daemon_instance_id.clone());
         let link = target.link();
-        let current = target.info();
-        anyhow::ensure!(
-            current.daemon_id == identity.0,
-            "execution endpoint selects another daemon principal"
-        );
-        if current.daemon_instance_id != identity.1 {
-            return Err(Error::new(
-                RpcErrorCode::UnknownSession,
-                "execution daemon instance changed",
-            )
-            .into());
-        }
         let response = link.exec_write(&request, target.request_timeout()).await;
         let response = match response {
             Ok(response) => response,
@@ -1382,7 +1331,7 @@ mod recovery_tests {
                 .await
                 .unwrap();
             let Err(error) = state
-                .write_exec_session(&record.session_id, None, "must not be sent".into(), None)
+                .write_exec_session(&record, "must not be sent".into(), None)
                 .await
             else {
                 panic!("stdin accepted a session with unavailable exec");
@@ -1392,6 +1341,34 @@ mod recovery_tests {
             } else {
                 let error = error.downcast_ref::<Error>().unwrap();
                 assert_eq!(error.code.as_str(), RpcErrorCode::ExecDisabled.wire_value());
+
+                // Resolved metadata remains a snapshot. Reusing it must still
+                // observe a later close/removal in the authority before send.
+                assert!(record.intent.is_none());
+                state
+                    .sessions
+                    .set_intent(&record.session_id, ExecCloseCause::Abandoned)
+                    .await
+                    .unwrap();
+                let error = state
+                    .write_exec_session(&record, "must not be sent".into(), None)
+                    .await
+                    .err()
+                    .expect("stale snapshot ignored close intent");
+                assert_eq!(
+                    error.downcast_ref::<Error>().unwrap().code.as_str(),
+                    RpcErrorCode::ExecSessionClosing.wire_value()
+                );
+                state.sessions.remove(&record.session_id).await.unwrap();
+                let error = state
+                    .write_exec_session(&record, "must not be sent".into(), None)
+                    .await
+                    .err()
+                    .expect("stale snapshot ignored removal");
+                assert_eq!(
+                    error.downcast_ref::<Error>().unwrap().code.as_str(),
+                    RpcErrorCode::UnknownSession.wire_value()
+                );
             }
             assert!(matches!(
                 inbound.try_recv(),
@@ -1813,7 +1790,7 @@ mod recovery_tests {
                 .await
                 .unwrap();
             let view = restarted
-                .exec_view(&record.session_id)
+                .exec_view_for_record(&record, false)
                 .await
                 .unwrap()
                 .unwrap();

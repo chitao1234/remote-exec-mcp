@@ -101,10 +101,6 @@ impl HostRuntimeState {
         self.sessions.output(session_id).await
     }
 
-    pub async fn touch_exec_session(&self, session_id: &str) {
-        self.sessions.touch(session_id).await;
-    }
-
     /// Configure the daemon-side transcript sink store.
     #[cfg(feature = "transcript-store")]
     pub fn set_transcript_config(&self, config: crate::exec::transcript_store::TranscriptConfig) {

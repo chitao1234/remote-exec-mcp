@@ -562,6 +562,41 @@ async fn source_eviction_interrupts_stdin_without_waiting_for_the_session_contro
 }
 
 #[tokio::test]
+async fn resolved_input_is_revoked_by_removal_without_retaining_source_capacity() {
+    let store = SessionStore::new(1);
+    store
+        .insert_for_test("source".into(), spawn_pipe_session(&sleep_script(30)))
+        .await;
+    let owner = ExecOwner::new("test".into(), Default::default(), 1);
+    let other = ExecOwner::new("other".into(), Default::default(), 1);
+    let Err(error) = store.admit_input("source", &other, false) else {
+        panic!("another owner acquired a session reference");
+    };
+    assert_eq!(error.code.as_str(), "unauthorized");
+    let (source, permit) = store.admit_input("source", &owner, false).unwrap();
+    assert!(permit.is_none());
+    source.check_present().unwrap();
+    store.evict("source").await.unwrap();
+    assert_eq!(
+        source.check_present().unwrap_err().code.as_str(),
+        "unknown_session"
+    );
+
+    // Retaining the old reference neither consumes live quota nor redirects
+    // operations to a later registry entry with the same key.
+    let reservation = store.reserve_slot("other").await.unwrap();
+    store.insert_reserved(
+        "source".into(),
+        spawn_pipe_session(&sleep_script(30)),
+        reservation,
+    );
+    let (replacement, _) = store.admit_input("source", &other, false).unwrap();
+    replacement.check_present().unwrap();
+    assert!(source.check_present().is_err());
+    store.evict("source").await.unwrap();
+}
+
+#[tokio::test]
 async fn control_queue_admission_is_bounded_and_reusable() {
     let store = SessionStore::new(1);
     store

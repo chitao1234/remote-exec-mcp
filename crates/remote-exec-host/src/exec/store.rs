@@ -31,6 +31,60 @@ struct SessionEntry {
     retirement: Option<ExecSourceRetirement>,
 }
 
+impl SessionEntry {
+    fn reference(&self) -> SessionRef {
+        SessionRef {
+            output: self.output.clone(),
+            controls: self.controls.clone(),
+            removed: self.removed.clone(),
+        }
+    }
+
+    fn check_owner(&self, owner: &ExecOwner) -> Result<(), HostRpcError> {
+        if self.owner != owner.token {
+            return Err(HostRpcError::new(
+                RpcErrorCode::Unauthorized,
+                "source belongs to another broker resource owner",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A resolved resource, not a registry key. Holding it keeps the Rust objects
+/// alive; removal and native cleanup still invalidate their use independently.
+pub(super) struct SessionRef {
+    pub(super) output: SessionOutput,
+    controls: Arc<tokio::sync::Semaphore>,
+    removed: CancellationToken,
+}
+
+impl SessionRef {
+    pub(super) fn check_present(&self) -> Result<(), HostRpcError> {
+        if self.removed.is_cancelled() {
+            return Err(HostRpcError::new(
+                RpcErrorCode::UnknownSession,
+                "Unknown daemon session",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn input_rejection(&self) -> Option<HostRpcError> {
+        if let Err(error) = self.check_present() {
+            return Some(error);
+        }
+        let code = if self.output.exit_status().is_some() {
+            RpcErrorCode::ExecSessionExited
+        } else if self.output.control_is_closed() {
+            RpcErrorCode::ExecSessionClosing
+        } else {
+            return None;
+        };
+        Some(HostRpcError::new(code, ""))
+    }
+}
+
 /// Receipt for one actual source retirement, shared by concurrent admissions.
 #[derive(Clone)]
 pub struct ExecSourceRetirement {
@@ -51,7 +105,7 @@ impl ExecSourceRetirement {
 
 pub(crate) struct RetirementWork {
     receipt: ExecSourceRetirement,
-    output: SessionOutput,
+    source: SessionRef,
     mode: RetirementMode,
 }
 
@@ -361,6 +415,39 @@ impl SessionStore {
             .map(|entry| entry.output.clone()))
     }
 
+    /// Authorize once and admit physical input before releasing the table lock.
+    /// Polls and non-PTY interrupt candidates need no physical control permit.
+    pub(super) fn admit_input(
+        &self,
+        session_id: &str,
+        owner: &ExecOwner,
+        wants_control: bool,
+    ) -> Result<(SessionRef, Option<tokio::sync::OwnedSemaphorePermit>), HostRpcError> {
+        owner.check_active()?;
+        let mut table = self.table();
+        let entry = table.sessions.get_mut(session_id).ok_or_else(|| {
+            HostRpcError::new(RpcErrorCode::UnknownSession, "Unknown daemon session")
+        })?;
+        entry.check_owner(owner)?;
+        let source = entry.reference();
+        let permit = if wants_control {
+            if let Some(error) = source.input_rejection() {
+                return Err(error);
+            }
+            if source.output.has_pty() {
+                Some(source.controls.clone().try_acquire_owned().map_err(|_| {
+                    HostRpcError::new(RpcErrorCode::DaemonBusy, "session control queue is full")
+                })?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        entry.last_touched_at = Instant::now();
+        Ok((source, permit))
+    }
+
     fn authorized_entry<'a>(
         sessions: &'a HashMap<String, SessionEntry>,
         session_id: &str,
@@ -370,12 +457,7 @@ impl SessionStore {
         let Some(entry) = sessions.get(session_id) else {
             return Ok(None);
         };
-        if entry.owner != owner.token {
-            return Err(HostRpcError::new(
-                RpcErrorCode::Unauthorized,
-                "source belongs to another broker resource owner",
-            ));
-        }
+        entry.check_owner(owner)?;
         Ok(Some(entry))
     }
 
@@ -432,12 +514,13 @@ impl SessionStore {
             receipt.clone(),
             Some(RetirementWork {
                 receipt,
-                output: entry.output.clone(),
+                source: entry.reference(),
                 mode,
             }),
         )))
     }
 
+    #[cfg(test)]
     pub async fn reserve_control(
         &self,
         session_id: &str,
@@ -451,14 +534,6 @@ impl SessionStore {
         controls
             .try_acquire_owned()
             .map_err(|_| SessionLockError::TimedOut)
-    }
-
-    pub async fn touch(&self, session_id: &str) {
-        let mut table = self.table();
-        let sessions = &mut table.sessions;
-        if let Some(entry) = sessions.get_mut(session_id) {
-            entry.last_touched_at = Instant::now();
-        }
     }
 
     pub async fn len(&self) -> usize {
@@ -531,7 +606,7 @@ impl SessionStore {
             receipt.clone(),
             Some(RetirementWork {
                 receipt,
-                output: entry.output.clone(),
+                source: entry.reference(),
                 mode: RetirementMode::Capacity,
             }),
         ))
@@ -539,7 +614,7 @@ impl SessionStore {
 
     pub(crate) async fn complete_retirement(&self, victim: RetirementWork) {
         let id = victim.receipt.session_id();
-        let output = &victim.output;
+        let output = &victim.source.output;
         let stop_failure = output.stop_process().await.err();
         if let Some(error) = &stop_failure {
             tracing::warn!(session_id = id, error = %format_args!("{error:#}"), "exec process may still be running");
@@ -556,7 +631,13 @@ impl SessionStore {
                 }
             }
         }
-        let _controls = self.drain_controls(id).await;
+        let _controls = victim
+            .source
+            .controls
+            .clone()
+            .acquire_many_owned(CONTROL_QUEUE_LIMIT)
+            .await
+            .expect("session control semaphore is never closed");
         output.join_capture().await;
         let deletion_failure = output.cleanup().await.err();
         if let Some(error) = &deletion_failure {
@@ -674,11 +755,6 @@ impl SessionStore {
             receipt.wait().await?;
         }
         Ok(true)
-    }
-
-    async fn drain_controls(&self, session_id: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        let controls = self.table().sessions.get(session_id)?.controls.clone();
-        controls.acquire_many_owned(CONTROL_QUEUE_LIMIT).await.ok()
     }
 
     pub async fn remove(&self, session_id: &str) {

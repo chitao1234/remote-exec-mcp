@@ -244,6 +244,57 @@ impl SessionStore {
     pub async fn get(&self, id: &str) -> Option<SessionRecord> {
         self.snapshot(id)
     }
+    pub(crate) fn record_for_request(
+        &self,
+        id: &str,
+        wants_control: bool,
+    ) -> Result<SessionRecord, remote_exec_proto::error::Error> {
+        let mut file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::record_for_use(&file, id, wants_control)?;
+        file.next_use_order = file.next_use_order.saturating_add(1);
+        let order = file.next_use_order;
+        let record = file.sessions.get_mut(id).expect("checked session");
+        record.last_used_order = order;
+        Ok(record.clone())
+    }
+
+    /// Read current membership/close intent without cloning a metadata snapshot.
+    pub(crate) fn check_use(
+        &self,
+        id: &str,
+        wants_control: bool,
+    ) -> Result<(), remote_exec_proto::error::Error> {
+        let file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::record_for_use(&file, id, wants_control).map(|_| ())
+    }
+
+    fn record_for_use<'a>(
+        file: &'a StoreFile,
+        id: &str,
+        wants_control: bool,
+    ) -> Result<&'a SessionRecord, remote_exec_proto::error::Error> {
+        use remote_exec_proto::{error::Error, rpc::RpcErrorCode};
+        let record = file.sessions.get(id).ok_or_else(|| {
+            Error::new(
+                RpcErrorCode::UnknownSession,
+                format!(
+                    "write_stdin failed: {}",
+                    crate::state::unknown_process_id_message(id)
+                ),
+            )
+        })?;
+        if record.intent.is_some() {
+            return Err(if wants_control {
+                Error::new(RpcErrorCode::ExecSessionClosing, "")
+            } else {
+                Error::new(
+                    RpcErrorCode::UnknownSession,
+                    format!("session `{id}` is being retired"),
+                )
+            });
+        }
+        Ok(record)
+    }
     pub(crate) fn is_running(&self, id: &str) -> bool {
         self.inner
             .lock()
@@ -679,6 +730,7 @@ impl SessionStore {
         tokio::task::spawn_blocking(move || persist_file(&path, &candidate)).await??;
         Ok(())
     }
+    #[cfg(test)]
     pub fn record_use(&self, id: &str) {
         {
             let mut file = self.inner.lock().unwrap_or_else(|p| p.into_inner());

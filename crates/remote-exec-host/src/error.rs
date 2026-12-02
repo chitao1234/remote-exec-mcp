@@ -35,10 +35,6 @@ pub(crate) fn io_context(error: std::io::Error, operation: impl Into<String>) ->
 
 pub type HostRpcError = Error;
 
-pub(crate) fn bad_request(code: RpcErrorCode, message: impl Into<String>) -> HostRpcError {
-    HostRpcError::new(code, message)
-}
-
 pub(crate) fn logged_bad_request(code: RpcErrorCode, message: impl Into<String>) -> HostRpcError {
     let message = message.into();
     tracing::warn!(code = code.wire_value(), %message, "daemon request rejected");

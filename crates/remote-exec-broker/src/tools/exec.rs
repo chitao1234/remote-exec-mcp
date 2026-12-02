@@ -116,15 +116,18 @@ async fn write_stdin_inner(
     let record = state
         .record_exec_use(&input.session_id, input.target.as_deref(), wants_control)
         .await?;
-    let view = state.exec_view(&input.session_id).await?.ok_or_else(|| {
-        DomainError::new(
-            RpcErrorCode::DaemonUnavailable,
-            format!(
-                "exec output is temporarily unavailable for session `{}`; retry write_stdin",
-                input.session_id
-            ),
-        )
-    })?;
+    let view = state
+        .exec_view_for_record(&record, false)
+        .await?
+        .ok_or_else(|| {
+            DomainError::new(
+                RpcErrorCode::DaemonUnavailable,
+                format!(
+                    "exec output is temporarily unavailable for session `{}`; retry write_stdin",
+                    input.session_id
+                ),
+            )
+        })?;
     let mut warnings = Vec::new();
     if wants_control {
         let rejection = match view.status() {
@@ -137,12 +140,7 @@ async fn write_stdin_inner(
             return Err(DomainError::new(code, "").into());
         }
         let written = state
-            .write_exec_session(
-                &input.session_id,
-                input.target.as_deref(),
-                chars,
-                input.pty_size,
-            )
+            .write_exec_session(&record, chars, input.pty_size)
             .await?;
         warnings = written.response.warnings;
     } else {
