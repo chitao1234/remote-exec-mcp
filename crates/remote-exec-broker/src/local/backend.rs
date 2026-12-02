@@ -188,8 +188,9 @@ impl LocalDaemonClient {
     pub async fn file_read(
         &self,
         req: &FileReadRequest,
+        max_response_bytes: u64,
     ) -> Result<FileReadResponse, DaemonClientError> {
-        remote_exec_host::file::read_file_local(self.state.clone(), req.clone())
+        remote_exec_host::file::read_file_local(self.state.clone(), req.clone(), max_response_bytes)
             .await
             .map_err(map_local_file_error)
     }

@@ -418,14 +418,13 @@ bool check_borrowed_request_views() {
     edit.old_string.assign(128U * 1024U, 'a');
     edit.new_string = "replacement🙂";
     edit.replace_all = true;
-    edit.max_bytes = 16U * 1024U * 1024U;
     const auto bytes = id_tlv::encode(edit, 0U);
     id_tlv::FileEditRequestView view;
     std::string error;
     if (!id_tlv::decode_view(ByteView(bytes.data(), bytes.size()), &view, 0U, &error)
         || !matches(view.path, edit.path) || !matches(view.old_string, edit.old_string)
         || !matches(view.new_string, edit.new_string) || !view.replace_all
-        || view.max_bytes != edit.max_bytes || view.old_string.data < bytes.data()
+        || view.old_string.data < bytes.data()
         || view.old_string.data + view.old_string.size > bytes.data() + bytes.size())
         return false;
     const auto declared_payload = view.old_string.data;

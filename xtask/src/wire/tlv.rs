@@ -25,6 +25,16 @@ struct StructSchema {
     since_minor: u16,
     #[serde(default)]
     fields: BTreeMap<String, FieldSchema>,
+    // Retired trailing fields still required by older receivers.
+    #[serde(default)]
+    legacy_u64: Vec<LegacyU64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LegacyU64 {
+    id: u32,
+    value: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,6 +158,16 @@ fn validate(schema: &Schema, model: &Model, max_minor: u16) -> Result<()> {
                     field.name
                 );
             }
+        }
+        let mut last = ids.last().copied().unwrap_or_default();
+        for field in &spec.legacy_u64 {
+            if item.newtype || field.id <= last {
+                bail!(
+                    "{}: legacy field IDs must follow active IDs in order",
+                    item.name
+                );
+            }
+            last = field.id;
         }
     }
     for item in &model.enums {

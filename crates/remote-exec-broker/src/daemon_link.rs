@@ -1199,16 +1199,31 @@ impl DaemonLink {
     pub(crate) async fn file_read_with_timeout(
         &self,
         request: &remote_exec_proto::rpc::FileReadRequest,
+        max_response_bytes: u64,
         deadline: tokio::time::Instant,
         idle_timeout: Duration,
     ) -> Result<remote_exec_proto::rpc::FileReadResponse, DaemonClientError> {
         let (mut stream, mut abort) = self
             .open_read_request::<msg::FileReadRequest>(request, deadline, idle_timeout)
             .await?;
-        let result = remote_exec_mux::file::read_file_response(&mut stream, request.max_bytes)
-            .await
-            .map_err(map_streaming_error);
-        finish_terminal_result(&mut abort, &mut stream, result, "file read RPC").await
+        let result =
+            remote_exec_mux::file::read_file_response(&mut stream, max_response_bytes).await;
+        if let Err(RpcError::Local(error)) = result {
+            // The producer may still be sending. The abort guard resets this stream.
+            return Err(DaemonClientError::Rpc {
+                error: error.with_extension(
+                    "path",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string(&request.path),
+                ),
+            });
+        }
+        finish_terminal_result(
+            &mut abort,
+            &mut stream,
+            result.map_err(map_streaming_error),
+            "file read RPC",
+        )
+        .await
     }
 
     pub(crate) async fn file_write_with_timeout(
@@ -1879,8 +1894,8 @@ mod tests {
                     path: "slow.txt".to_string(),
                     offset: None,
                     limit: 1,
-                    max_bytes: 1024,
                 },
+                1024,
                 tokio::time::Instant::now() + Duration::from_millis(50),
                 Duration::from_millis(50),
             )
@@ -2671,7 +2686,7 @@ fn map_streaming_error(error: RpcError) -> DaemonClientError {
 
 fn map_rpc_error(error: RpcError) -> DaemonClientError {
     match error {
-        RpcError::Remote(error) => DaemonClientError::Rpc { error },
+        RpcError::Remote(error) | RpcError::Local(error) => DaemonClientError::Rpc { error },
         RpcError::Transport(error) => DaemonClientError::Transport(error.into()),
         RpcError::Protocol(message) => DaemonClientError::Decode(anyhow::anyhow!(message)),
     }

@@ -19,7 +19,6 @@ async fn read_file_formats_line_numbers_and_reminders() {
             path: "sample.txt".to_string(),
             offset: Some(0),
             limit: 2,
-            max_bytes: 1024,
         })
         .await
         .unwrap();
@@ -41,7 +40,6 @@ async fn write_and_edit_file_update_default_workdir_paths() {
         .file_write(&FileWriteRequest {
             path: "demo.txt".to_string(),
             content: "red blue red\n".to_string(),
-            max_bytes: 1024,
         })
         .await
         .unwrap();
@@ -55,7 +53,6 @@ async fn write_and_edit_file_update_default_workdir_paths() {
                 old_string: "red".to_string(),
                 new_string: "green".to_string(),
                 replace_all: false,
-                max_bytes: 1024,
             })
             .await,
     );
@@ -67,7 +64,6 @@ async fn write_and_edit_file_update_default_workdir_paths() {
             old_string: "red".to_string(),
             new_string: "green".to_string(),
             replace_all: true,
-            max_bytes: 1024,
         })
         .await
         .unwrap();
@@ -82,30 +78,17 @@ async fn write_and_edit_file_update_default_workdir_paths() {
 }
 
 #[tokio::test]
-async fn read_write_and_edit_enforce_existing_file_size_limit() {
+async fn write_and_edit_enforce_the_local_source_limit_while_read_selects_lines() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
-    tokio::fs::write(fixture.workdir.join("large.txt"), "0123456789\n")
-        .await
-        .unwrap();
-
-    let read = crate::support::rpc_codec::remote_error(
-        fixture
-            .file_read(&FileReadRequest {
-                path: "large.txt".to_string(),
-                offset: None,
-                limit: 10,
-                max_bytes: 4,
-            })
-            .await,
-    );
-    assert_eq!(read.wire_code(), "file_too_large");
+    let path = fixture.workdir.join("large.txt");
+    let original = format!("first\n{}", "0".repeat(4 * 1024 * 1024));
+    tokio::fs::write(&path, &original).await.unwrap();
 
     let write = crate::support::rpc_codec::remote_error(
         fixture
             .file_write(&FileWriteRequest {
                 path: "large.txt".to_string(),
                 content: "small\n".to_string(),
-                max_bytes: 4,
             })
             .await,
     );
@@ -118,28 +101,21 @@ async fn read_write_and_edit_enforce_existing_file_size_limit() {
                 old_string: "0".to_string(),
                 new_string: "x".to_string(),
                 replace_all: false,
-                max_bytes: 4,
             })
             .await,
     );
     assert_eq!(edit.wire_code(), "file_too_large");
-    assert_eq!(
-        tokio::fs::read_to_string(fixture.workdir.join("large.txt"))
-            .await
-            .unwrap(),
-        "0123456789\n"
-    );
+    assert_eq!(tokio::fs::read_to_string(&path).await.unwrap(), original);
     let exact = fixture
         .file_read(&FileReadRequest {
             path: "large.txt".to_string(),
             offset: None,
-            limit: 10,
-            max_bytes: 128,
+            limit: 1,
         })
         .await
         .unwrap();
-    assert!(exact.output.contains("0123456789"));
-    assert!(exact.eof);
+    assert!(exact.output.starts_with("1: first\n"));
+    assert!(!exact.eof);
 }
 
 #[tokio::test]
@@ -177,7 +153,6 @@ allow = {write_allow}
                 path: "blocked-read.txt".to_string(),
                 offset: None,
                 limit: 10,
-                max_bytes: 1024,
             })
             .await,
     );
@@ -189,7 +164,6 @@ allow = {write_allow}
             .file_write(&FileWriteRequest {
                 path: "blocked-write.txt".to_string(),
                 content: "updated\n".to_string(),
-                max_bytes: 1024,
             })
             .await,
     );
@@ -203,7 +177,6 @@ allow = {write_allow}
                 old_string: "blocked".to_string(),
                 new_string: "updated".to_string(),
                 replace_all: false,
-                max_bytes: 1024,
             })
             .await,
     );
@@ -225,7 +198,6 @@ async fn edit_rejects_empty_old_string() {
                 old_string: String::new(),
                 new_string: "updated".to_string(),
                 replace_all: false,
-                max_bytes: 1024,
             })
             .await,
     );
@@ -235,17 +207,16 @@ async fn edit_rejects_empty_old_string() {
 }
 
 #[tokio::test]
-async fn file_tools_reject_zero_limits_and_invalid_targets_without_mutation() {
+async fn file_tools_reject_invalid_requests_without_mutation() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let existing = fixture.workdir.join("existing.txt");
     tokio::fs::write(&existing, b"original").await.unwrap();
-    for (path, limit, max_bytes, code) in [
-        ("existing.txt", 0, 128, "bad_request"),
-        ("existing.txt", 1, 0, "bad_request"),
-        (".", 1, 128, "file_not_file"),
-        ("missing.txt", 1, 128, "file_missing"),
+    for (path, limit, code) in [
+        ("existing.txt", 0, "bad_request"),
+        (".", 1, "file_not_file"),
+        ("missing.txt", 1, "file_missing"),
         #[cfg(unix)]
-        ("existing.txt/child", 1, 128, "file_read_failed"),
+        ("existing.txt/child", 1, "file_read_failed"),
     ] {
         let error = crate::support::rpc_codec::remote_error(
             fixture
@@ -253,33 +224,28 @@ async fn file_tools_reject_zero_limits_and_invalid_targets_without_mutation() {
                     path: path.into(),
                     offset: None,
                     limit,
-                    max_bytes,
                 })
                 .await,
         );
         assert_eq!(error.wire_code(), code);
     }
-    for (path, max_bytes, code) in [
-        ("existing.txt", 0, "bad_request"),
-        ("new.txt", 0, "bad_request"),
-        (".", 128, "file_not_file"),
-        ("existing.txt/child", 128, "file_write_failed"),
+    for (path, code) in [
+        (".", "file_not_file"),
+        ("existing.txt/child", "file_write_failed"),
     ] {
         let error = crate::support::rpc_codec::remote_error(
             fixture
                 .file_write(&FileWriteRequest {
                     path: path.into(),
                     content: "replacement".into(),
-                    max_bytes,
                 })
                 .await,
         );
         assert_eq!(error.wire_code(), code);
     }
-    for (path, max_bytes, code) in [
-        ("existing.txt", 0, "bad_request"),
-        (".", 128, "file_not_file"),
-        ("existing.txt", 128, "file_old_string_not_found"),
+    for (path, code) in [
+        (".", "file_not_file"),
+        ("existing.txt", "file_old_string_not_found"),
     ] {
         let error = crate::support::rpc_codec::remote_error(
             fixture
@@ -288,14 +254,12 @@ async fn file_tools_reject_zero_limits_and_invalid_targets_without_mutation() {
                     old_string: "absent".into(),
                     new_string: "replacement".into(),
                     replace_all: false,
-                    max_bytes,
                 })
                 .await,
         );
         assert_eq!(error.wire_code(), code);
     }
     assert_eq!(tokio::fs::read(existing).await.unwrap(), b"original");
-    assert!(!fixture.workdir.join("new.txt").exists());
 }
 
 #[tokio::test]
@@ -310,7 +274,6 @@ async fn malformed_utf16_is_rejected_in_both_byte_orders() {
         path: "malformed.txt".into(),
         offset: None,
         limit: 1,
-        max_bytes: 128,
     };
     for little_endian in [false, true] {
         let bom = if little_endian {
@@ -369,7 +332,6 @@ async fn read_write_and_edit_preserve_autodetected_utf16le_encoding() {
             path: "utf16.txt".to_string(),
             offset: None,
             limit: 10,
-            max_bytes: 1024,
         })
         .await
         .unwrap();
@@ -384,7 +346,6 @@ async fn read_write_and_edit_preserve_autodetected_utf16le_encoding() {
             old_string: "world".to_string(),
             new_string: "there".to_string(),
             replace_all: false,
-            max_bytes: 1024,
         })
         .await
         .unwrap();
@@ -397,7 +358,6 @@ async fn read_write_and_edit_preserve_autodetected_utf16le_encoding() {
         .file_write(&FileWriteRequest {
             path: "utf16.txt".to_string(),
             content: "done\n".to_string(),
-            max_bytes: 1024,
         })
         .await
         .unwrap();
@@ -424,7 +384,6 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
             .file_write(&FileWriteRequest {
                 path: "shift-jis.txt".to_string(),
                 content: "価格 😀\n".to_string(),
-                max_bytes: 1024,
             })
             .await,
     );
@@ -444,7 +403,6 @@ async fn write_and_edit_report_write_failure_for_unencodable_detected_text() {
                 old_string: "価格".to_string(),
                 new_string: "価格 😀".to_string(),
                 replace_all: false,
-                max_bytes: 1024,
             })
             .await,
     );
@@ -468,7 +426,6 @@ async fn edit_expands_from_borrowed_pieces_without_applying_the_read_limit_to_th
             old_string: "a".into(),
             new_string: replacement.clone(),
             replace_all: true,
-            max_bytes: 4096,
         })
         .await
         .unwrap();
@@ -501,7 +458,6 @@ async fn range_read_skips_large_lines_and_stops_before_unselected_invalid_bytes(
             path: "large.txt".into(),
             offset: Some(2),
             limit: 1,
-            max_bytes: 128,
         })
         .await
         .unwrap();
@@ -535,7 +491,6 @@ async fn range_read_counts_only_when_it_reaches_real_eof() {
                 path: "range.txt".into(),
                 offset: Some(offset),
                 limit: 1,
-                max_bytes: 128,
             })
             .await
             .unwrap();
@@ -561,7 +516,6 @@ async fn range_read_streams_bom_utf16_across_native_read_boundaries() {
             path: "range.txt".into(),
             offset: Some(2),
             limit: 1,
-            max_bytes: 128,
         })
         .await
         .unwrap();
@@ -595,7 +549,6 @@ async fn legacy_range_read_uses_the_returned_budget_without_buffering_the_source
             path: "legacy.txt".into(),
             offset: Some(2),
             limit: 1,
-            max_bytes: 128,
         })
         .await
         .unwrap();
@@ -621,7 +574,6 @@ async fn write_probes_large_old_encoding_and_rejects_invalid_sources_before_trun
         .file_write(&FileWriteRequest {
             path: "old.txt".into(),
             content: "更新した価格\n".into(),
-            max_bytes: 1024 * 1024,
         })
         .await
         .unwrap();
@@ -636,7 +588,6 @@ async fn write_probes_large_old_encoding_and_rejects_invalid_sources_before_trun
                 .file_write(&FileWriteRequest {
                     path: "old.txt".into(),
                     content: "must not replace invalid input".into(),
-                    max_bytes: 1024,
                 })
                 .await,
         );
@@ -657,7 +608,6 @@ async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
                 path: "legacy.txt".into(),
                 offset: None,
                 limit: 8,
-                max_bytes: 1024,
             })
             .await,
     );
@@ -667,7 +617,6 @@ async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
             .file_write(&FileWriteRequest {
                 path: "legacy.txt".into(),
                 content: "must not replace encoded input".into(),
-                max_bytes: 1024,
             })
             .await,
     );
@@ -690,11 +639,10 @@ async fn write_budget_counts_the_encoded_utf16_output() {
         fixture
             .file_write(&FileWriteRequest {
                 path: "utf16.txt".into(),
-                content: "abc".into(),
-                max_bytes: 5,
+                content: "a".repeat(2 * 1024 * 1024),
             })
             .await,
     );
     assert_eq!(error.wire_code(), "file_too_large");
-    assert!(tokio::fs::metadata(path).await.unwrap().len() <= 5);
+    assert!(tokio::fs::metadata(path).await.unwrap().len() <= 4 * 1024 * 1024);
 }

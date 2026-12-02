@@ -483,13 +483,11 @@ inline void send_file_write(
     SOCKET fd,
     std::uint32_t stream_id,
     const std::string& path,
-    const std::string& content,
-    std::uint64_t max_bytes
+    const std::string& content
 ) {
     remote_exec::wire::FileWriteStart start;
     start.path = path;
     start.content_bytes = content.size();
-    start.max_bytes = max_bytes;
     send_tlv(client, fd, stream_id, MessageKind::FileWriteStart, start);
     for (std::size_t offset = 0U; offset < content.size();) {
         const auto count = std::min<std::size_t>(64U * 1024U, content.size() - offset);

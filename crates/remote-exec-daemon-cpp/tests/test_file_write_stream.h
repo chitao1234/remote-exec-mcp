@@ -8,7 +8,6 @@ inline std::vector<std::uint8_t> start(const std::string& path, std::uint64_t le
     remote_exec::wire::FileWriteStart request;
     request.path = path;
     request.content_bytes = length;
-    request.max_bytes = length + 1024U;
     return remote_exec::mux::encode_envelope(
         MessageKind::FileWriteStart,
         remote_exec::id_tlv::encode(request, 0U)

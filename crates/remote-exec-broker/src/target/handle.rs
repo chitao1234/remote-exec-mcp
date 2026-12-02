@@ -204,12 +204,18 @@ impl<'a> VerifiedTarget<'a> {
     pub(crate) async fn file_read(
         &self,
         req: &FileReadRequest,
+        max_response_bytes: u64,
     ) -> Result<FileReadResponse, DaemonClientError> {
         if self.handle.local_info.is_some() {
-            self.handle.backend.file_read(req).await
+            self.handle.backend.file_read(req, max_response_bytes).await
         } else {
             self.link
-                .file_read_with_timeout(req, self.deadline, self.handle.request_timeout())
+                .file_read_with_timeout(
+                    req,
+                    max_response_bytes,
+                    self.deadline,
+                    self.handle.request_timeout(),
+                )
                 .await
         }
     }

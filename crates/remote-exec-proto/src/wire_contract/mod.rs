@@ -193,7 +193,6 @@ pub struct FileReadComplete {
 pub struct FileWriteStart {
     pub path: String,
     pub content_bytes: u64,
-    pub max_bytes: u64,
 }
 
 /// Commits one image after all independently framed image bytes were read.

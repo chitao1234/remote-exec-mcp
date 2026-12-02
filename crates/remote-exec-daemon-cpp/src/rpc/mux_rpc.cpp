@@ -21,6 +21,9 @@
 
 namespace {
 
+constexpr std::uint64_t MAX_FILE_WRITE_BYTES = 4U * 1024U * 1024U;
+constexpr std::uint64_t MAX_FILE_EDIT_SOURCE_BYTES = 4U * 1024U * 1024U;
+
 class ImageResponseProducer : public MuxRpc::Result::Producer {
 public:
     ImageResponseProducer(
@@ -307,7 +310,7 @@ MuxRpc::Result MuxRpc::file_read(
         spec.has_offset = request.offset.has;
         spec.offset = request.offset.value;
         spec.limit = request.limit;
-        spec.max_bytes = request.max_bytes;
+        spec.max_bytes = UINT64_MAX;
         return Result::produced(
             std::make_shared<TextReadProducer>(open_file_read(paths_, text_decode_, spec), minor)
         );
@@ -325,7 +328,7 @@ std::unique_ptr<FileWriteStream> MuxRpc::open_file_write(
         paths_,
         text_decode_,
         request.path,
-        request.max_bytes,
+        MAX_FILE_WRITE_BYTES,
         request.content_bytes
     );
 }
@@ -346,7 +349,7 @@ MuxRpc::Result MuxRpc::file_edit(
             request.new_string.size
         );
         spec.replace_all = request.replace_all;
-        spec.max_bytes = request.max_bytes;
+        spec.max_bytes = MAX_FILE_EDIT_SOURCE_BYTES;
         const FileEditOutcome outcome = edit_file_text(paths_, text_decode_, spec);
 
         remote_exec::wire::FileEditResponse response;

@@ -53,7 +53,6 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     remote_exec::wire::FileReadRequest read;
     read.path = test_fs::name_string("allowed/marker.txt");
     read.limit = 10U;
-    read.max_bytes = 1024U;
     auto stream = send_request(client, fd, MessageKind::FileReadRequest, read);
     const auto text = read_reply(client, fd, stream, MessageKind::RawData);
     TEST_ASSERT_NE(
@@ -70,7 +69,7 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     expect_error(client, fd, stream, "sandbox_denied");
 
     TEST_ASSERT(client.open_stream(&stream));
-    send_file_write(client, fd, stream, test_fs::name_string("allowed/new.txt"), "before\n", 1024U);
+    send_file_write(client, fd, stream, test_fs::name_string("allowed/new.txt"), "before\n");
     const auto write = decode_tlv<remote_exec::wire::FileWriteResponse>(
         read_reply(client, fd, stream, MessageKind::FileWriteResponse)
     );
@@ -78,7 +77,7 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     TEST_ASSERT_EQ((test_fs::read_file_bytes(root / "allowed" / "new.txt")), ("before\n"));
 
     TEST_ASSERT(client.open_stream(&stream));
-    send_file_write(client, fd, stream, test_fs::name_string("blocked/new.txt"), "denied\n", 1024U);
+    send_file_write(client, fd, stream, test_fs::name_string("blocked/new.txt"), "denied\n");
     expect_error(client, fd, stream, "sandbox_denied");
     TEST_ASSERT(!test_fs::exists(root / "blocked" / "new.txt"));
 
@@ -86,7 +85,6 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     edit.path = test_fs::name_string("allowed/new.txt");
     edit.old_string = "before";
     edit.new_string = "after";
-    edit.max_bytes = 1024U;
     stream = send_request(client, fd, MessageKind::FileEditRequest, edit);
     const auto edited = decode_tlv<remote_exec::wire::FileEditResponse>(
         read_reply(client, fd, stream, MessageKind::FileEditResponse)

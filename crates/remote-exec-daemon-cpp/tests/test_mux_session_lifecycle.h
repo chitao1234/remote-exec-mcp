@@ -98,7 +98,6 @@ void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
             remote_exec::wire::FileWriteStart request;
             request.path = "cancelled";
             request.content_bytes = 8U;
-            request.max_bytes = 1024U;
             session->on_stream_data(
                 3U,
                 remote_exec::mux::encode_envelope(

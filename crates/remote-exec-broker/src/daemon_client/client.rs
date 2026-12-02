@@ -281,10 +281,12 @@ impl DaemonClient {
     pub async fn file_read(
         &self,
         req: &FileReadRequest,
+        max_response_bytes: u64,
     ) -> Result<FileReadResponse, DaemonClientError> {
         self.rpc_link()?
             .file_read_with_timeout(
                 req,
+                max_response_bytes,
                 tokio::time::Instant::now() + self.request_timeout,
                 self.request_timeout,
             )
@@ -620,9 +622,8 @@ mod tests {
             path: "unused".into(),
             offset: None,
             limit: 1,
-            max_bytes: 1024,
         };
-        assert!(resolved.file_read(&request).await.is_err());
+        assert!(resolved.file_read(&request, 1024).await.is_err());
         assert!(Arc::ptr_eq(
             &target.resolve_ready().await.unwrap().link(),
             &new

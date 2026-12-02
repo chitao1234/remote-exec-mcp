@@ -766,7 +766,7 @@ async fn hidden_file_tools_work_against_real_cpp_daemon() {
 
 #[tokio::test]
 #[ignore = "requires a built C++ daemon; run this target with --ignored"]
-async fn cpp_file_tools_stream_content_larger_than_an_rpc_envelope() {
+async fn cpp_file_tools_stream_large_reads_and_apply_local_mutation_limits() {
     let config = CPP_HIDDEN_FILE_TOOLS_BROKER_CONFIG
         .replace("max_read_bytes = 1048576", "max_read_bytes = 16777216");
     let fixture = CppDaemonBrokerFixture::spawn_mux_with_broker_config(&config).await;
@@ -778,11 +778,10 @@ async fn cpp_file_tools_stream_content_larger_than_an_rpc_envelope() {
         serde_json::json!({"file_path": "large.txt", "content": content}),
     )
     .await;
-    assert_tool_ok(&write, "large streamed write");
-    assert_eq!(
-        std::fs::read_to_string(fixture.daemon_workdir().join("large.txt")).unwrap(),
-        content
-    );
+    assert_tool_error(&write, "file_too_large");
+    let path = fixture.daemon_workdir().join("large.txt");
+    assert!(!path.exists());
+    std::fs::write(&path, &content).unwrap();
 
     let read = file_tool(
         &fixture,
@@ -803,7 +802,7 @@ async fn cpp_file_tools_stream_content_larger_than_an_rpc_envelope() {
         }),
     )
     .await;
-    assert_tool_ok(&edit, "edit streamed file");
+    assert_tool_error(&edit, "file_too_large");
     let tail = file_tool(
         &fixture,
         "read",
@@ -811,7 +810,7 @@ async fn cpp_file_tools_stream_content_larger_than_an_rpc_envelope() {
     )
     .await;
     assert_tool_ok(&tail, "read edited tail");
-    assert!(tail.text_output().contains("2: edited-tail-λ"));
+    assert!(tail.text_output().contains("2: streamed-tail-λ"));
     fixture.shutdown().await;
 }
 

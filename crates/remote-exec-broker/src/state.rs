@@ -1200,7 +1200,10 @@ impl BrokerState {
         req: &FileReadRequest,
     ) -> anyhow::Result<FileReadResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(name, target.file_read(req).await)
+        self.normalize_target_result(
+            name,
+            target.file_read(req, self.tools.file.max_read_bytes).await,
+        )
     }
 
     pub(crate) async fn file_write(

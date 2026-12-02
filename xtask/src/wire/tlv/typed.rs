@@ -237,6 +237,16 @@ fn render_owned_struct(
             );
         }
     }
+    for field in &spec.legacy_u64 {
+        rust.push_str(&format!(
+            "field(&mut metadata, {}, &{}u64, _minor);\n",
+            field.id, field.value
+        ));
+        cpp.push_str(&format!(
+            "field(&metadata, {}U, std::uint64_t({}ULL), minor);\n",
+            field.id, field.value
+        ));
+    }
     rust.push_str("if !metadata.is_empty() { chunks.push(bytes::Bytes::from(metadata)); }\nOk(crate::message_codec::MessageBody::from_chunks(chunks))\n}\n}\n");
     cpp.push_str("body.append(OwnedBytes(std::move(metadata)));\nreturn body;\n}\n");
     Ok(())
@@ -395,7 +405,7 @@ fn render_rust_struct(out: &mut String, item: &StructDef, spec: &StructSchema, p
     out.push_str("Ok(())\n}\nfn value_len(&self, _minor: u16) -> usize {\n");
     if item.newtype {
         out.push_str("self.0.value_len(_minor)\n");
-    } else if item.fields.is_empty() {
+    } else if item.fields.is_empty() && spec.legacy_u64.is_empty() {
         out.push_str("0\n");
     } else {
         out.push_str("let mut length = 0;\n");
@@ -407,6 +417,12 @@ fn render_rust_struct(out: &mut String, item: &StructDef, spec: &StructSchema, p
                 slot,
                 &format!("length += field_len({}, value, _minor);", slot.id),
             );
+        }
+        for field in &spec.legacy_u64 {
+            out.push_str(&format!(
+                "length += field_len({}, &{}u64, _minor);\n",
+                field.id, field.value
+            ));
         }
         out.push_str("length\n");
     }
@@ -422,6 +438,12 @@ fn render_rust_struct(out: &mut String, item: &StructDef, spec: &StructSchema, p
                 slot,
                 &format!("field(_output, {}, value, _minor);", slot.id),
             );
+        }
+        for field in &spec.legacy_u64 {
+            out.push_str(&format!(
+                "field(_output, {}, &{}u64, _minor);\n",
+                field.id, field.value
+            ));
         }
     }
     out.push_str("}\nfn read_value(_bytes: &[u8], _minor: u16) -> Result<Self, CodecError> {\n");
@@ -696,6 +718,12 @@ fn render_cpp_struct(
                 &format!("length += field_size({}U, @VALUE@, minor);", slot.id),
             );
         }
+        for field in &spec.legacy_u64 {
+            out.push_str(&format!(
+                "length += field_size({}U, std::uint64_t({}ULL), minor);\n",
+                field.id, field.value
+            ));
+        }
         out.push_str("return length;\n");
     }
     out.push_str("}\n");
@@ -715,6 +743,7 @@ fn render_cpp_struct(
                 &format!("field(out, {}U, @VALUE@, minor);", slot.id),
             );
         }
+        render_cpp_legacy_fields(out, spec);
     }
     out.push_str("}\n");
     cpp_method(out, "read", "bool", false);
@@ -748,10 +777,21 @@ fn render_cpp_struct(
                     );
                 }
             }
+            if !before {
+                render_cpp_legacy_fields(out, spec);
+            }
             out.push_str("}\n");
         }
     }
     out.push_str("};\n");
+}
+fn render_cpp_legacy_fields(out: &mut String, spec: &StructSchema) {
+    for field in &spec.legacy_u64 {
+        out.push_str(&format!(
+            "field(out, {}U, std::uint64_t({}ULL), minor);\n",
+            field.id, field.value
+        ));
+    }
 }
 fn render_cpp_read(out: &mut String, item: &StructDef, spec: &StructSchema, borrowed: bool) {
     minor_check(out, spec.since_minor, true);

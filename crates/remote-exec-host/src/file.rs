@@ -17,11 +17,15 @@ use crate::path_authority::PathAuthority;
 use crate::sandbox::SandboxAccess;
 use crate::text_file::{TextFile, TextFileError, TextWriter, probe_file_encoding};
 
+const MAX_FILE_WRITE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_FILE_EDIT_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+
 pub async fn read_file_local(
     state: Arc<AppState>,
     req: FileReadRequest,
+    max_response_bytes: u64,
 ) -> Result<FileReadResponse, FileError> {
-    let mut source = open_file_read(state, req).await?;
+    let mut source = open_file_read(state, req, max_response_bytes).await?;
     let mut output = String::new();
     while let Some(chunk) = source.next_chunk().await? {
         output.push_str(&chunk);
@@ -73,10 +77,11 @@ enum ReadEncoding {
 pub async fn open_file_read(
     state: Arc<AppState>,
     req: FileReadRequest,
+    max_response_bytes: u64,
 ) -> Result<FileReadStream, FileError> {
-    if req.limit == 0 || req.max_bytes == 0 {
+    if req.limit == 0 {
         return Err(FileError::invalid_request(
-            "read.limit and read.max_bytes must be greater than zero",
+            "read.limit must be greater than zero",
         ));
     }
     let authority = PathAuthority::for_state(&state);
@@ -139,7 +144,7 @@ pub async fn open_file_read(
         input_len,
         encoding,
         legacy,
-        selection: ReadSelection::new(req.offset, req.limit, req.max_bytes),
+        selection: ReadSelection::new(req.offset, req.limit, max_response_bytes),
         summary: None,
     })
 }
@@ -409,7 +414,7 @@ pub async fn write_file_local(
     req: FileWriteRequest,
 ) -> Result<FileWriteResponse, FileError> {
     let mut source =
-        open_file_write(state, req.path, req.max_bytes, req.content.len() as u64).await?;
+        open_file_write_cancellable(state, req.path, req.content.len() as u64, None).await?;
     for chunk in req.content.as_bytes().chunks(32 * 1024) {
         source.write_chunk(chunk).await?;
     }
@@ -427,29 +432,15 @@ pub struct FileWriteStream {
     created: bool,
 }
 
-pub async fn open_file_write(
-    state: Arc<AppState>,
-    path: String,
-    max_bytes: u64,
-    content_bytes: u64,
-) -> Result<FileWriteStream, FileError> {
-    open_file_write_cancellable(state, path, max_bytes, content_bytes, None).await
-}
-
 /// Cancellation blocks mutation after asynchronous encoding detection. The
 /// final check deliberately does not promise to interrupt an accepted OS open.
 pub async fn open_file_write_cancellable(
     state: Arc<AppState>,
     path: String,
-    max_bytes: u64,
     content_bytes: u64,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) -> Result<FileWriteStream, FileError> {
-    if max_bytes == 0 {
-        return Err(FileError::invalid_request(
-            "write.max_bytes must be greater than zero",
-        ));
-    }
+    let max_bytes = MAX_FILE_WRITE_BYTES;
     enforce_max_bytes(Path::new(&path), content_bytes, max_bytes)?;
     let authority = PathAuthority::for_state(&state);
     let resolved = resolve_file_path(&authority, &path, SandboxAccess::Write)?;
@@ -582,15 +573,10 @@ pub async fn edit_file_local(
         old_string_len = req.old_string.len(),
         new_string_len = req.new_string.len(),
         replace_all = req.replace_all,
-        max_bytes = req.max_bytes,
+        max_bytes = MAX_FILE_EDIT_SOURCE_BYTES,
         "file edit received"
     );
 
-    if req.max_bytes == 0 {
-        return Err(FileError::invalid_request(
-            "edit.max_bytes must be greater than zero",
-        ));
-    }
     if req.old_string.is_empty() {
         return Err(
             FileError::invalid_request("edit.old_string must not be empty")
@@ -611,10 +597,15 @@ pub async fn edit_file_local(
             path.display()
         )));
     }
-    enforce_max_bytes(path, metadata.len(), req.max_bytes)?;
+    enforce_max_bytes(path, metadata.len(), MAX_FILE_EDIT_SOURCE_BYTES)?;
 
-    let text =
-        read_text_file_with_max_bytes(&state, &authority, &resolved_path, req.max_bytes).await?;
+    let text = read_text_file_with_max_bytes(
+        &state,
+        &authority,
+        &resolved_path,
+        MAX_FILE_EDIT_SOURCE_BYTES,
+    )
+    .await?;
     let matches = text.text.match_indices(&req.old_string).count();
     match matches {
         0 => {

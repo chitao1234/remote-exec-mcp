@@ -95,7 +95,6 @@ pub(super) async fn read_file_write(
                     path: start.path,
                     content: String::from_utf8(content)
                         .map_err(|error| invalid(error.to_string()))?,
-                    max_bytes: start.max_bytes,
                 });
             }
             Ok(_) => return Err(invalid("unexpected file write frame".into())),

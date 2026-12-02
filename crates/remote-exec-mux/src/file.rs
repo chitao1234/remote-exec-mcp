@@ -2,8 +2,10 @@
 
 use remote_exec_proto::generated::{contract::MessageKind, messages::message};
 use remote_exec_proto::{
+    error::Error,
+    id_tlv::extensions::ExtensionValue,
     message_codec,
-    rpc::{FileReadResponse, FileWriteRequest, FileWriteResponse},
+    rpc::{FileReadResponse, FileWriteRequest, FileWriteResponse, RpcErrorCode},
     wire_contract::{FileReadComplete, FileWriteStart},
 };
 use tokio::io::AsyncWrite;
@@ -28,15 +30,24 @@ pub async fn read_file_response(
     stream: &mut impl FrameRead,
     max_bytes: u64,
 ) -> Result<FileReadResponse, RpcError> {
-    stream.set_raw_data_limit(max_bytes);
     let minor = stream.protocol_minor();
     let mut output = Vec::new();
     loop {
         let piece = read_frame_piece(stream).await?;
         match piece.kind {
             MessageKind::RawData => {
-                if piece.body.len() as u64 > max_bytes.saturating_sub(output.len() as u64) {
-                    return Err(protocol("file read exceeds requested returned-byte budget"));
+                let actual = (output.len() as u64).saturating_add(piece.body.len() as u64);
+                if actual > max_bytes {
+                    return Err(RpcError::Local(
+                        Error::new(RpcErrorCode::FileTooLarge, "")
+                            .with_operation("file_read")
+                            .with_extension("actual_bytes", ExtensionValue::uint(actual))
+                            .with_extension("limit_bytes", ExtensionValue::uint(max_bytes))
+                            .with_extension(
+                                "limit_resource",
+                                ExtensionValue::string("formatted_bytes"),
+                            ),
+                    ));
                 }
                 if output.is_empty() {
                     output = piece.body;
@@ -78,7 +89,6 @@ pub async fn send_file_write(
 fn write_start(request: &FileWriteRequest) -> FileWriteStart {
     FileWriteStart {
         path: request.path.clone(),
-        max_bytes: request.max_bytes,
         content_bytes: request.content.len() as u64,
     }
 }

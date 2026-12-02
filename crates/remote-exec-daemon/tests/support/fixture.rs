@@ -156,8 +156,7 @@ impl DaemonFixture {
             .try_write_request::<message::FileReadRequest>(request)
             .await?;
         let abort = stream.abort_guard();
-        let result =
-            remote_exec_mux::file::read_file_response(&mut stream, request.max_bytes).await;
+        let result = remote_exec_mux::file::read_file_response(&mut stream, 16 * 1024 * 1024).await;
         if matches!(&result, Ok(_) | Err(RpcError::Remote(_))) {
             abort.disarm();
         }

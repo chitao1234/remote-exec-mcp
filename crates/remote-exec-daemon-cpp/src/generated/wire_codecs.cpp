@@ -2404,15 +2404,6 @@ bool decode(const Json& value, FileEditRequest* out, std::string* error) {
             return false;
         }
     }
-    {
-        const auto it = value.find("max_bytes");
-        if (it == value.end()) {
-            return fail("FileEditRequest.max_bytes is required", error);
-        }
-        if (!decode_u64(*it, &out->max_bytes, "FileEditRequest.max_bytes", error)) {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -2422,7 +2413,6 @@ Json encode(const FileEditRequest& value) {
     out["old_string"] = value.old_string;
     out["new_string"] = value.new_string;
     out["replace_all"] = value.replace_all;
-    out["max_bytes"] = value.max_bytes;
     return out;
 }
 
@@ -2533,15 +2523,6 @@ bool decode(const Json& value, FileReadRequest* out, std::string* error) {
             return false;
         }
     }
-    {
-        const auto it = value.find("max_bytes");
-        if (it == value.end()) {
-            return fail("FileReadRequest.max_bytes is required", error);
-        }
-        if (!decode_u64(*it, &out->max_bytes, "FileReadRequest.max_bytes", error)) {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -2552,7 +2533,6 @@ Json encode(const FileReadRequest& value) {
         out["offset"] = value.offset.value;
     }
     out["limit"] = value.limit;
-    out["max_bytes"] = value.max_bytes;
     return out;
 }
 
@@ -2610,15 +2590,6 @@ bool decode(const Json& value, FileWriteStart* out, std::string* error) {
             return false;
         }
     }
-    {
-        const auto it = value.find("max_bytes");
-        if (it == value.end()) {
-            return fail("FileWriteStart.max_bytes is required", error);
-        }
-        if (!decode_u64(*it, &out->max_bytes, "FileWriteStart.max_bytes", error)) {
-            return false;
-        }
-    }
     return true;
 }
 
@@ -2626,7 +2597,6 @@ Json encode(const FileWriteStart& value) {
     Json out = Json::object();
     out["path"] = value.path;
     out["content_bytes"] = value.content_bytes;
-    out["max_bytes"] = value.max_bytes;
     return out;
 }
 

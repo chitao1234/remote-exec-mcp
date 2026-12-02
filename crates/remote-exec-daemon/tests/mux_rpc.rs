@@ -294,7 +294,6 @@ async fn streamed_write_start_and_data_resume_at_every_byte_boundary_until_fin()
         &FileWriteStart {
             path: path.display().to_string(),
             content_bytes: contents.len() as u64,
-            max_bytes: 128,
         },
         remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR,
     );
@@ -366,7 +365,6 @@ async fn streamed_write_reset_or_short_fin_never_publishes_success_and_recovers(
                 &FileWriteStart {
                     path: path.display().to_string(),
                     content_bytes: 8,
-                    max_bytes: 128,
                 },
             )
             .await;
@@ -394,7 +392,6 @@ async fn streamed_write_reset_or_short_fin_never_publishes_success_and_recovers(
         let request = FileWriteRequest {
             path: path.display().to_string(),
             content: "recovered\n".into(),
-            max_bytes: 128,
         };
         let mut recovered = mux.file_write(&request).await;
         let response: FileWriteResponse = read_reply::<
@@ -454,7 +451,6 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
                 &FileWriteStart {
                     path: path.into(),
                     content_bytes: 6,
-                    max_bytes: 64,
                 },
             )
             .await;
@@ -483,7 +479,6 @@ async fn rejected_write_frames_leave_only_the_accepted_prefix_and_allow_a_retry(
             .file_write(&FileWriteRequest {
                 path: path.into(),
                 content: "recovered\n".into(),
-                max_bytes: 64,
             })
             .await;
         let recovered: FileWriteResponse = tokio::time::timeout(
@@ -515,7 +510,6 @@ async fn streamed_write_retains_unicode_decoder_state_between_data_messages() {
             &FileWriteStart {
                 path: "split.txt".into(),
                 content_bytes: 8,
-                max_bytes: 128,
             },
         )
         .await;
@@ -549,7 +543,6 @@ async fn complete_rpc_request_with_fin_still_executes_and_returns_its_response()
     let request = FileWriteRequest {
         path: path.display().to_string(),
         content: "a complete request survives request-side FIN".into(),
-        max_bytes: 100,
     };
     let mut stream = mux.file_write(&request).await;
     stream.shutdown().await.unwrap();
@@ -573,13 +566,12 @@ async fn one_large_raw_frame_streams_to_disk_without_waiting_for_its_whole_body(
     use tokio::io::AsyncWriteExt;
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-large-write-frame").await;
-    let bytes = vec![b'x'; 8 * 1024 * 1024 - 1];
+    let bytes = vec![b'x'; 4 * 1024 * 1024];
     let mut stream = mux
         .write_request::<remote_exec_proto::generated::messages::message::FileWriteStart>(
             &FileWriteStart {
                 path: "large-frame.txt".into(),
                 content_bytes: bytes.len() as u64,
-                max_bytes: 16 * 1024 * 1024,
             },
         )
         .await;

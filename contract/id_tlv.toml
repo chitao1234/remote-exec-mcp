@@ -19,6 +19,8 @@ id = 2
 presence = "required"
 
 [struct.FileReadRequest]
+# Deprecated policy field. Encode the old default for older peers.
+legacy_u64 = [{ id = 4, value = 4194304 }]
 [struct.FileReadRequest.fields.path]
 id = 1
 presence = "required"
@@ -27,9 +29,6 @@ id = 2
 presence = "optional"
 [struct.FileReadRequest.fields.limit]
 id = 3
-presence = "required"
-[struct.FileReadRequest.fields.max_bytes]
-id = 4
 presence = "required"
 
 [struct.FileWriteResponse]
@@ -41,6 +40,7 @@ id = 2
 presence = "required"
 
 [struct.FileEditRequest]
+legacy_u64 = [{ id = 5, value = 4194304 }]
 [struct.FileEditRequest.fields.path]
 id = 1
 presence = "required"
@@ -52,9 +52,6 @@ id = 3
 presence = "required"
 [struct.FileEditRequest.fields.replace_all]
 id = 4
-presence = "required"
-[struct.FileEditRequest.fields.max_bytes]
-id = 5
 presence = "required"
 
 [struct.FileEditResponse]
@@ -1012,14 +1009,12 @@ presence = "optional"
 id = 3
 presence = "required"
 [struct.FileWriteStart]
+legacy_u64 = [{ id = 3, value = 4194304 }]
 [struct.FileWriteStart.fields.path]
 id = 1
 presence = "required"
 [struct.FileWriteStart.fields.content_bytes]
 id = 2
-presence = "required"
-[struct.FileWriteStart.fields.max_bytes]
-id = 3
 presence = "required"
 
 [struct.ImageReadComplete]

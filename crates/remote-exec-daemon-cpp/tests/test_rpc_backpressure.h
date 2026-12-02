@@ -102,7 +102,6 @@ void test_export_reads_one_block_while_an_unrelated_rpc_advances() {
         remote_exec::wire::FileReadRequest request;
         request.path = "missing";
         request.limit = 1U;
-        request.max_bytes = 1024U;
         return request;
     }());
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
@@ -181,7 +180,6 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
         remote_exec::wire::FileReadRequest request;
         request.path = "missing";
         request.limit = 1U;
-        request.max_bytes = 1024U;
         return request;
     }());
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
@@ -337,7 +335,6 @@ void test_rpc_reply_reset_and_connection_close_release_pending_ownership() {
             remote_exec::wire::FileReadRequest request;
             request.path = "missing";
             request.limit = 1U;
-            request.max_bytes = 1024U;
             return request;
         }());
         TEST_ASSERT_ATOMIC_TRUE((blocked), (3000U));

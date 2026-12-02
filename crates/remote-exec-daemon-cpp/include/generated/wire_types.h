@@ -560,7 +560,6 @@ struct FileEditRequest {
     std::string old_string{};
     std::string new_string{};
     bool replace_all{};
-    std::uint64_t max_bytes{};
 };
 
 struct FileEditResponse {
@@ -578,7 +577,6 @@ struct FileReadRequest {
     std::string path{};
     Optional<std::uint64_t> offset{};
     std::uint64_t limit{};
-    std::uint64_t max_bytes{};
 };
 
 struct FileWriteResponse {
@@ -589,7 +587,6 @@ struct FileWriteResponse {
 struct FileWriteStart {
     std::string path{};
     std::uint64_t content_bytes{};
-    std::uint64_t max_bytes{};
 };
 
 // Open a forwarded TCP stream on the listen side.

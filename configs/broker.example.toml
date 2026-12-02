@@ -193,8 +193,7 @@ allow_insecure_http = true
 
 # --- Optional text file tools ---
 # read/write/edit are hidden unless enabled here. Local use also needs a local
-# target. max_read_bytes caps the returned page, including line numbers, rather
-# than source-file size; it also sets the write/edit file-size limit.
+# target. max_read_bytes caps the returned page, including line numbers.
 #[tools.file]
 #read = false
 #write = false

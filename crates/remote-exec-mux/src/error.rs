@@ -44,6 +44,9 @@ pub enum RpcError {
     /// The peer returned a structured error.
     #[error("rpc remote error: {0}")]
     Remote(DomainError),
+    /// The caller stopped collecting a response at its local resource limit.
+    #[error("rpc local error: {0}")]
+    Local(DomainError),
     /// The response did not match the request.
     #[error("rpc protocol error: {0}")]
     Protocol(String),

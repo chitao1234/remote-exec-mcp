@@ -467,7 +467,6 @@ void test_file_write_idle_tracks_received_body_bytes() {
     remote_exec::wire::FileWriteStart request;
     request.path = "stream.txt";
     request.content_bytes = 4U;
-    request.max_bytes = 128U;
     send_tlv(fixture.client, fixture.peer.get(), stream, MessageKind::FileWriteStart, request);
 
     // Deliver one RawData envelope in pieces. The stream stays active while

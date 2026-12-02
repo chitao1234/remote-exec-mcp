@@ -946,7 +946,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     auto queue_write = [&](Connection& client, SOCKET fd, const std::string& path) {
         std::uint32_t stream;
         TEST_ASSERT(client.open_stream(&stream));
-        send_file_write(client, fd, stream, test_fs::name_string(path), "obsolete", 1024U);
+        send_file_write(client, fd, stream, test_fs::name_string(path), "obsolete");
         native_ping(client, fd, 881U); // Request was admitted while its worker is held.
         return stream;
     };
@@ -1382,8 +1382,7 @@ void test_handshake_control_and_metadata() {
         client_fd,
         write_stream,
         test_fs::name_string("mux-file.txt"),
-        "alpha\nbeta\n",
-        1024U
+        "alpha\nbeta\n"
     );
     MessageKind write_kind = MessageKind::Error;
     std::vector<std::uint8_t> write_body;
@@ -1398,7 +1397,6 @@ void test_handshake_control_and_metadata() {
     remote_exec::wire::FileReadRequest read_request;
     read_request.path = test_fs::name_string("mux-file.txt");
     read_request.limit = 10U;
-    read_request.max_bytes = 1024U;
     send_tlv(client, client_fd, read_stream, MessageKind::FileReadRequest, read_request);
     MessageKind read_kind = MessageKind::Error;
     std::vector<std::uint8_t> read_body;
@@ -1805,7 +1803,6 @@ void test_handshake_control_and_metadata() {
     remote_exec::wire::FileWriteStart mutation_request;
     mutation_request.path = test_fs::name_string("uncommitted.txt");
     mutation_request.content_bytes = 5U;
-    mutation_request.max_bytes = 1024U;
     const auto mutation = remote_exec::mux::encode_envelope(
         MessageKind::FileWriteStart,
         remote_exec::id_tlv::encode(mutation_request, remote_exec::contract::kMaxProtocolMinor)
@@ -2076,7 +2073,6 @@ void test_transcript_sink_over_mux() {
     missing.path = "missing-large-metadata";
     missing.old_string = std::string(512U * 1024U, 'z');
     missing.new_string = "replacement";
-    missing.max_bytes = 1024U * 1024U;
     send_windowed_frame(
         client,
         client_fd,

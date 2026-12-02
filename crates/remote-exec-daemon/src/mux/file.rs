@@ -26,7 +26,7 @@ pub(super) async fn serve_read(
     let mut guard = stream.abort_guard();
     let setup_deadline = Instant::now() + timeout;
     let prepare = async {
-        let mut source = remote_exec_host::file::open_file_read(state, request)
+        let mut source = remote_exec_host::file::open_file_read(state, request, u64::MAX)
             .await
             .map_err(Error::from)?;
         let first = source.next_chunk().await.map_err(Error::from)?;
@@ -111,7 +111,6 @@ pub(super) async fn serve_write(
     let prepare = remote_exec_host::file::open_file_write_cancellable(
         state,
         request.path.clone(),
-        request.max_bytes,
         request.content_bytes,
         Some(&prepare_cancel),
     );
@@ -280,7 +279,6 @@ mod tests {
         let request = FileWriteStart {
             path: "stream.txt".into(),
             content_bytes: 4,
-            max_bytes: 128,
         };
         let mut caller = client.open_stream().await.unwrap();
         remote_exec_mux::write_message::<message::FileWriteStart>(&mut caller, &request)
@@ -337,7 +335,7 @@ mod tests {
             let (client_io, server_io) = tokio::io::duplex(4096);
             let (client, _, _) = remote_exec_mux::start_client(Box::new(client_io), yamux::Config::default());
             let (server, mut inbound, _) = remote_exec_mux::start_server(Box::new(server_io), yamux::Config::default());
-            let request = FileWriteStart { path: "deadline.txt".into(), content_bytes: 1, max_bytes: 128 };
+            let request = FileWriteStart { path: "deadline.txt".into(), content_bytes: 1 };
             let mut caller = client.open_stream().await.unwrap();
             remote_exec_mux::write_message::<message::FileWriteStart>(&mut caller, &request).await.unwrap();
             let mut accepted = inbound.recv().await.unwrap();
