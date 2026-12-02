@@ -56,7 +56,7 @@ enum WriterOperation {
 
 struct WriterCommand {
     operation: WriterOperation,
-    ack: oneshot::Sender<Result<(), DomainError>>,
+    ack: Option<oneshot::Sender<Result<(), DomainError>>>,
 }
 
 type ImportOutcome = Result<TransferComplete, DomainError>;
@@ -101,6 +101,24 @@ impl ImportWriter {
         })
         .await
     }
+    /// Queue a data piece without waiting for its filesystem write to finish.
+    /// The caller observes write failures through `completed` while the
+    /// bounded command channel preserves ordering and backpressure.
+    pub async fn queue_data_piece(
+        &self,
+        bytes: Vec<u8>,
+        body_bytes: usize,
+        first: bool,
+        end: bool,
+    ) -> Result<(), DomainError> {
+        self.enqueue(WriterOperation::Data {
+            bytes,
+            body_bytes,
+            first,
+            end,
+        })
+        .await
+    }
     pub async fn end_entry(&self) -> Result<(), DomainError> {
         self.command(WriterOperation::EndEntry).await
     }
@@ -110,11 +128,10 @@ impl ImportWriter {
     }
     pub fn cancel(&self) {
         self.stop.cancel();
-        let (ack, _) = oneshot::channel();
         // Wake an idle blocking receiver. A full queue is already a wakeup.
         let _ = self.command_tx.try_send(WriterCommand {
             operation: WriterOperation::Wake,
-            ack,
+            ack: None,
         });
     }
     pub async fn completed(&self) -> ImportOutcome {
@@ -151,7 +168,10 @@ impl ImportWriter {
         let (ack, rx) = oneshot::channel();
         if self
             .command_tx
-            .send(WriterCommand { operation, ack })
+            .send(WriterCommand {
+                operation,
+                ack: Some(ack),
+            })
             .await
             .is_err()
         {
@@ -161,6 +181,23 @@ impl ImportWriter {
             Ok(result) => result,
             Err(_) => self.completed().await.map(|_| ()),
         }
+    }
+    async fn enqueue(&self, operation: WriterOperation) -> Result<(), DomainError> {
+        if let Some(result) = self.outcome.borrow().as_ref() {
+            return result.clone().map(|_| ());
+        }
+        if self
+            .command_tx
+            .send(WriterCommand {
+                operation,
+                ack: None,
+            })
+            .await
+            .is_err()
+        {
+            return self.completed().await.map(|_| ());
+        }
+        Ok(())
     }
 }
 
@@ -713,12 +750,17 @@ impl Writer {
 
     fn run(&mut self, mut rx: mpsc::Receiver<WriterCommand>) -> ImportOutcome {
         while let Some(command) = rx.blocking_recv() {
-            if self.stop.is_cancelled() || command.ack.is_closed() {
+            if self.stop.is_cancelled()
+                || command.ack.as_ref().is_some_and(oneshot::Sender::is_closed)
+            {
                 let error = self.failure(cancelled_error());
-                let _ = command.ack.send(Err(error.clone()));
+                if let Some(ack) = command.ack {
+                    let _ = ack.send(Err(error.clone()));
+                }
                 return Err(error);
             }
-            let result = match command.operation {
+            let WriterCommand { operation, ack } = command;
+            let result = match operation {
                 WriterOperation::BeginRoot(index, name) => self.begin_root(index, &name),
                 WriterOperation::BeginEntry(entry) => self.begin_entry(entry),
                 WriterOperation::Data {
@@ -730,25 +772,31 @@ impl Writer {
                 WriterOperation::EndEntry => self.end_entry(),
                 WriterOperation::Finish => {
                     let result = self.finish().map_err(|error| self.failure(error.into()));
-                    let _ = command
-                        .ack
-                        .send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                    if let Some(ack) = ack {
+                        let _ = ack.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                    }
                     return result;
                 }
                 WriterOperation::Stop(error) => {
                     let error = self.failure(error);
-                    let _ = command.ack.send(Err(error.clone()));
+                    if let Some(ack) = ack {
+                        let _ = ack.send(Err(error.clone()));
+                    }
                     return Err(error);
                 }
                 WriterOperation::Wake => Err(TransferError::failed("transfer cancelled")),
             };
             match result {
                 Ok(()) => {
-                    let _ = command.ack.send(Ok(()));
+                    if let Some(ack) = ack {
+                        let _ = ack.send(Ok(()));
+                    }
                 }
                 Err(error) => {
                     let error = self.failure(error.into());
-                    let _ = command.ack.send(Err(error.clone()));
+                    if let Some(ack) = ack {
+                        let _ = ack.send(Err(error.clone()));
+                    }
                     return Err(error);
                 }
             }

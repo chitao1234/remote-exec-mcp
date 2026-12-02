@@ -308,11 +308,25 @@ pub(crate) async fn serve_import(
     if !accepted {
         return;
     }
+    enum InputStep {
+        Cancelled,
+        Frame(Result<remote_exec_mux::FramePiece, remote_exec_mux::FrameError>),
+        WriterEnded(Result<TransferComplete, DomainError>),
+    }
     loop {
-        let frame = tokio::select! {
+        let step = tokio::select! {
             biased;
-            _ = cancel.cancelled() => break,
-            frame = remote_exec_mux::read_frame_piece(&mut stream) => frame,
+            _ = cancel.cancelled() => InputStep::Cancelled,
+            outcome = writer.completed() => InputStep::WriterEnded(outcome),
+            frame = remote_exec_mux::read_frame_piece(&mut stream) => InputStep::Frame(frame),
+        };
+        let frame = match step {
+            InputStep::Cancelled => break,
+            InputStep::WriterEnded(outcome) => {
+                reject_transfer(&mut guard, &mut stream, import_writer_ended(outcome)).await;
+                return;
+            }
+            InputStep::Frame(frame) => frame,
         };
         let piece = match frame {
             Ok(piece) => piece,
@@ -357,6 +371,19 @@ pub(crate) async fn serve_import(
     let _ = writer.completed().await;
 }
 
+fn import_writer_ended(outcome: Result<TransferComplete, DomainError>) -> DomainError {
+    match outcome {
+        Err(error) => error,
+        Ok(summary) => remote_exec_proto::transfer::with_partial(
+            DomainError::new(
+                RpcErrorCode::TransferFailed,
+                "transfer writer completed before the input stream",
+            ),
+            &summary,
+        ),
+    }
+}
+
 async fn apply_import_frame(
     writer: &remote_exec_host::transfer::stream::ImportWriter,
     piece: remote_exec_mux::FramePiece,
@@ -392,7 +419,7 @@ async fn apply_import_frame(
         }
         MessageKind::RawData => {
             writer
-                .write_data_piece(body, body_bytes, first, end)
+                .queue_data_piece(body, body_bytes, first, end)
                 .await?
         }
         MessageKind::EntryEnd => {

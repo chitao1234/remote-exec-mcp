@@ -430,6 +430,33 @@ async fn malformed_compressed_pieces_never_publish_unfinished_bytes() {
     }
 }
 
+#[tokio::test]
+async fn queued_import_data_pieces_are_written_in_order_before_completion() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("destination");
+    let open = request(&destination, 1);
+    let (accept, writer) = prepare_import(&context(), open).await.unwrap();
+
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(6)).await.unwrap();
+    writer
+        .queue_data_piece(b"abc".to_vec(), 6, true, false)
+        .await
+        .unwrap();
+    writer
+        .queue_data_piece(b"def".to_vec(), 6, false, true)
+        .await
+        .unwrap();
+    writer.end_entry().await.unwrap();
+
+    let summary = writer.finish().await.unwrap();
+    assert_eq!(summary.bytes, 6);
+    assert_eq!(std::fs::read(destination).unwrap(), b"abcdef");
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn destination_metadata_io_failure_is_not_treated_as_absence() {

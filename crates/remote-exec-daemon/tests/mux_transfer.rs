@@ -418,6 +418,55 @@ async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success
 }
 
 #[tokio::test]
+async fn import_writer_failure_is_reported_while_input_is_idle() {
+    use remote_exec_proto::wire_contract::{EntryKind, EntryStart, RootStart};
+    use std::time::Duration;
+
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-idle-import-error").await;
+    let destination = fixture.workdir.join("idle-import-error");
+    let (mut stream, accept) =
+        open_single_root_import(&mux, &destination, TransferCompression::Zstd).await;
+
+    write_message::<msg::RootStart>(
+        &mut stream,
+        &RootStart {
+            root_index: 0,
+            name: accept.root_plan[0].clone(),
+        },
+    )
+    .await
+    .unwrap();
+    write_message::<msg::EntryStart>(
+        &mut stream,
+        &EntryStart {
+            root_index: 0,
+            rel_path: String::new(),
+            kind: EntryKind::File,
+            size: 4,
+            mode: None,
+            symlink_target: None,
+        },
+    )
+    .await
+    .unwrap();
+    write_frame(&mut stream, MessageKind::RawData, b"invalid zstd frame")
+        .await
+        .unwrap();
+
+    let (kind, body) = tokio::time::timeout(Duration::from_secs(5), read_frame(&mut stream))
+        .await
+        .expect("writer failure should interrupt the idle input read")
+        .unwrap();
+    assert_eq!(kind, MessageKind::Error);
+    let error: remote_exec_proto::wire_contract::Error =
+        wire::decode(&body, stream.protocol_minor()).unwrap();
+    assert_eq!(error.code, "bad_request");
+    assert_eq!(destination_snapshot(&error).bytes, 0);
+    mux.assert_alive().await;
+}
+
+#[tokio::test]
 async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
     use remote_exec_proto::error::Error;
     use remote_exec_proto::rpc::RpcErrorCode;
