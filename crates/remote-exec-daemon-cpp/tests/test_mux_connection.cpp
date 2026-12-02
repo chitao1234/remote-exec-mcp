@@ -1189,7 +1189,7 @@ void test_handshake_control_and_metadata() {
     config.yield_time.exec_command = YieldTimeOperationConfig(1234UL, 7000UL, 100UL);
 
     AppMetadata metadata;
-    metadata.daemon_instance_id = "cpp-mux-instance";
+    metadata.daemon_instance_id = "inst_0123456789abcdef0123456789abcdef";
     metadata.hostname = "cpp-mux-host";
     metadata.capabilities = detect_daemon_capabilities(config);
     metadata.capabilities.supports_pty = false;
@@ -1316,6 +1316,27 @@ void test_handshake_control_and_metadata() {
     TEST_ASSERT(remote_exec::mux::handshake_codec::decode_welcome(welcome_body, &welcome));
     TEST_ASSERT_EQ((welcome.protocol_minor), (remote_exec::contract::kMaxProtocolMinor));
     TEST_ASSERT_EQ((welcome.daemon_id), ("cpp-mux-daemon"));
+    const std::uint8_t expected_instance_id[16] = {
+        0x01U,
+        0x23U,
+        0x45U,
+        0x67U,
+        0x89U,
+        0xabU,
+        0xcdU,
+        0xefU,
+        0x01U,
+        0x23U,
+        0x45U,
+        0x67U,
+        0x89U,
+        0xabU,
+        0xcdU,
+        0xefU,
+    };
+    for (std::size_t index = 0U; index < 16U; ++index) {
+        TEST_ASSERT_EQ((welcome.instance_id.value[index]), (expected_instance_id[index]));
+    }
     TEST_ASSERT(!welcome.connection_id.empty());
     TEST_ASSERT(!welcome.metadata.capabilities.supports_exec);
     TEST_ASSERT(!welcome.metadata.capabilities.supports_apply_patch);
@@ -1368,7 +1389,7 @@ void test_handshake_control_and_metadata() {
     const auto target = welcome.metadata;
 
     TEST_ASSERT_EQ((target.target), ("cpp-mux-test"));
-    TEST_ASSERT_EQ((target.daemon_instance_id), ("cpp-mux-instance"));
+    TEST_ASSERT_EQ((target.daemon_instance_id), ("inst_0123456789abcdef0123456789abcdef"));
     const auto wait_policy = target.exec_yield_policy.exec_command;
     TEST_ASSERT_EQ((wait_policy.default_ms), (1234UL));
     TEST_ASSERT_EQ((wait_policy.min_ms), (100UL));

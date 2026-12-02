@@ -208,6 +208,27 @@ namespace {
 
 remote_exec::wire::InstanceId instance_id_from_string(const std::string& value) {
     remote_exec::wire::InstanceId id;
+    if (value.compare(0U, 5U, "inst_") == 0 && value.size() == 37U) {
+        const auto hex_digit = [](char digit) -> std::uint8_t {
+            if (digit >= '0' && digit <= '9') {
+                return static_cast<std::uint8_t>(digit - '0');
+            }
+            if (digit >= 'a' && digit <= 'f') {
+                return static_cast<std::uint8_t>(digit - 'a' + 10);
+            }
+            if (digit >= 'A' && digit <= 'F') {
+                return static_cast<std::uint8_t>(digit - 'A' + 10);
+            }
+            return 0U;
+        };
+        for (std::size_t i = 0U; i < id.value.size(); ++i) {
+            const std::size_t offset = 5U + i * 2U;
+            id.value[i] = static_cast<std::uint8_t>(
+                (hex_digit(value[offset]) << 4U) | hex_digit(value[offset + 1U])
+            );
+        }
+        return id;
+    }
     for (std::size_t i = 0U; i < id.value.size(); ++i) {
         id.value[i] = i < value.size() ? static_cast<std::uint8_t>(value[i]) : 0U;
     }

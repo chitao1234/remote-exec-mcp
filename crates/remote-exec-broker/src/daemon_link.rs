@@ -2339,7 +2339,7 @@ mod tests {
 
 #[cfg(test)]
 mod instance_id_tests {
-    use super::hex_id;
+    use super::{hex_id, metadata_instance_id};
 
     #[test]
     fn welcome_instance_id_renders_the_startup_id_shape() {
@@ -2347,10 +2347,9 @@ mod instance_id_tests {
             0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
             0xcd, 0xef,
         ];
-        assert_eq!(
-            format!("inst_{}", hex_id(&bytes)),
-            "inst_0123456789abcdef0123456789abcdef"
-        );
+        let value = format!("inst_{}", hex_id(&bytes));
+        assert_eq!(value, "inst_0123456789abcdef0123456789abcdef");
+        assert_eq!(metadata_instance_id(&value), bytes);
     }
 }
 

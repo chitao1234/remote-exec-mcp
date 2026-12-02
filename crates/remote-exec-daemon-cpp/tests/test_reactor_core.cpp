@@ -466,7 +466,12 @@ void test_reverse_bootstrap_rejections_retry_and_preserve_yamux_boundary() {
         remote_exec::wire::ReverseRegistration registration;
         TEST_ASSERT(remote_exec::id_tlv::decode(read_exact(size), &registration, 0U, &error));
         TEST_ASSERT_EQ((registration.target), (config.target));
-        TEST_ASSERT(!registration.daemon_instance_id.empty());
+        TEST_ASSERT(registration.daemon_instance_id.compare(0U, 5U, "inst_") == 0);
+        TEST_ASSERT_EQ((registration.daemon_instance_id.size()), (37U));
+        for (std::size_t index = 5U; index < registration.daemon_instance_id.size(); ++index) {
+            const char digit = registration.daemon_instance_id[index];
+            TEST_ASSERT((digit >= '0' && digit <= '9') || (digit >= 'a' && digit <= 'f'));
+        }
         if (attempt < failures.size()) {
             const auto& bytes = failures[attempt];
             for (std::size_t sent = 0U; sent < bytes.size();) {

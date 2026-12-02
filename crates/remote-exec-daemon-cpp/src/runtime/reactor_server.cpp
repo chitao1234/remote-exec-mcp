@@ -6,7 +6,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -16,6 +15,7 @@
 #include "core/event_loop.h"
 #include "core/exception_message.h"
 #include "core/logging.h"
+#include "core/uuid.h"
 #include "exec/exec_service.h"
 #include "exec/process_session.h"
 #include "mux/handshake_codec.h"
@@ -82,9 +82,15 @@ bool split_host_port(const std::string& address, std::string* host, std::string*
 }
 
 std::string make_instance_id() {
-    std::ostringstream out;
-    out << platform::monotonic_ms();
-    return out.str();
+    const std::string uuid = generate_uuid();
+    std::string instance_id = "inst_";
+    instance_id.reserve(instance_id.size() + 32U);
+    for (const char value : uuid) {
+        if (value != '-') {
+            instance_id.push_back(value);
+        }
+    }
+    return instance_id;
 }
 
 SOCKET create_listener_socket(const DaemonConfig& config) {
