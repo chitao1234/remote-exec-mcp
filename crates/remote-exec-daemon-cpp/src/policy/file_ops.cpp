@@ -165,7 +165,7 @@ DetectedTextEncoding probe_encoding(
     std::uint64_t max_bytes
 ) {
     try {
-        return detect_file_encoding(file, settings.allow_encoding_autodetect, max_bytes);
+        return probe_file_encoding(file, settings.allow_encoding_autodetect, max_bytes);
     } catch (const TextFileError& error) {
         if (error.kind() == TextFileError::TOO_LARGE)
             throw FileFailure(
@@ -238,42 +238,6 @@ std::string format_u64(std::uint64_t value) {
     return out.str();
 }
 
-bool valid_utf8_prefix(const char* bytes, std::size_t size) {
-    for (std::size_t at = 0U; at < size;) {
-        const auto lead = static_cast<unsigned char>(bytes[at]);
-        const auto width = utf8_text::sequence_length(lead);
-        if (!width)
-            return false;
-        for (std::size_t i = 1U; i < width && at + i < size; ++i)
-            if (!utf8_text::is_valid_sequence_byte(
-                    lead,
-                    i,
-                    static_cast<unsigned char>(bytes[at + i])
-                ))
-                return false;
-        at += width;
-    }
-    return true;
-}
-
-void append_codepoint(std::uint32_t value, std::string* out) {
-    if (value < 0x80U)
-        out->push_back(static_cast<char>(value));
-    else if (value < 0x800U) {
-        out->push_back(static_cast<char>(0xc0U | (value >> 6)));
-        out->push_back(static_cast<char>(0x80U | (value & 63U)));
-    } else if (value < 0x10000U) {
-        out->push_back(static_cast<char>(0xe0U | (value >> 12)));
-        out->push_back(static_cast<char>(0x80U | ((value >> 6) & 63U)));
-        out->push_back(static_cast<char>(0x80U | (value & 63U)));
-    } else {
-        out->push_back(static_cast<char>(0xf0U | (value >> 18)));
-        out->push_back(static_cast<char>(0x80U | ((value >> 12) & 63U)));
-        out->push_back(static_cast<char>(0x80U | ((value >> 6) & 63U)));
-        out->push_back(static_cast<char>(0x80U | (value & 63U)));
-    }
-}
-
 std::size_t count_occurrences(const std::string& haystack, TextView needle) {
     if (needle.empty()) {
         return 0U;
@@ -295,8 +259,6 @@ struct FileReadStream::Impl {
     std::array<char, 32U * 1024U> input;
     std::size_t input_at = 0U;
     std::size_t input_size = 0U;
-    bool utf16 = false;
-    bool little_endian = false;
     std::unique_ptr<TextDecoder> decoder;
     std::string decoded;
     std::size_t decoded_at = 0U;
@@ -321,24 +283,16 @@ struct FileReadStream::Impl {
           start(normalize_offset(request.has_offset, request.offset)),
           end(start + std::min(request.limit - 1U, UINT64_MAX - start)),
           max_bytes(request.max_bytes) {
-        input_size = stdio_retry::fread_some(file.get(), input.data(), input.size());
-        if (std::ferror(file.get()))
-            read_failed();
-        if (settings.allow_encoding_autodetect && input_size >= 2U
-            && ((static_cast<unsigned char>(input[0]) == 0xffU
-                 && static_cast<unsigned char>(input[1]) == 0xfeU)
-                || (static_cast<unsigned char>(input[0]) == 0xfeU
-                    && static_cast<unsigned char>(input[1]) == 0xffU))) {
-            utf16 = true;
-            little_endian = static_cast<unsigned char>(input[0]) == 0xffU;
-            input_at = 2U;
-        } else if (settings.allow_encoding_autodetect
-                   && !valid_utf8_prefix(input.data(), input_size)) {
-            // Detection validates the source with bounded scratch and rewinds
-            // this actual descriptor. The tool budget applies to the selected
-            // formatted output, so it must not reject a larger source file.
-            decoder.reset(new TextDecoder(probe_encoding(file.get(), settings, path, UINT64_MAX)));
-            input_at = input_size;
+        if (!settings.allow_encoding_autodetect)
+            return;
+        try {
+            const auto encoding = detect_file_encoding(file.get());
+            if (encoding.kind_id != 0U)
+                decoder.reset(new TextDecoder(encoding));
+        } catch (const TextFileError& error) {
+            if (error.kind() == TextFileError::READ_FAILED)
+                throw FileFailure(FileRpcCode::ReadFailed, error.what(), path);
+            decode_failed(error.what());
         }
     }
     void read_failed() const { file_io_failed(FileRpcCode::ReadFailed, "open for read", path); }
@@ -400,22 +354,6 @@ struct FileReadStream::Impl {
             assert(width && width - 1U <= decoded.size() - decoded_at);
             text->append(decoded.data() + decoded_at - 1U, width);
             decoded_at += width - 1U;
-            return true;
-        }
-        if (utf16) {
-            const auto second = required_byte();
-            const auto unit = little_endian ? static_cast<unsigned>(first) | (second << 8)
-                                            : (static_cast<unsigned>(first) << 8) | second;
-            std::uint32_t value = unit;
-            if (unit >= 0xd800U && unit <= 0xdbffU) {
-                const auto a = required_byte(), b = required_byte();
-                const auto trail = little_endian ? a | (b << 8) : (a << 8) | b;
-                if (trail < 0xdc00U || trail > 0xdfffU)
-                    decode_failed();
-                value = 0x10000U + ((unit - 0xd800U) << 10) + trail - 0xdc00U;
-            } else if (unit >= 0xdc00U && unit <= 0xdfffU)
-                decode_failed();
-            append_codepoint(value, text);
             return true;
         }
         const auto width = utf8_text::sequence_length(static_cast<unsigned char>(first));
@@ -722,7 +660,8 @@ std::unique_ptr<FileWriteStream> open_file_write(
     if (exists) {
         if (!metadata.is_regular_file)
             throw FileFailure(FileRpcCode::NotFile, "file path `" + path + "` is not a file");
-        enforce_max_bytes(path, metadata.size, max_bytes, "file_bytes", "prepare");
+        if (!settings.allow_encoding_autodetect)
+            enforce_max_bytes(path, metadata.size, max_bytes, "file_bytes", "prepare");
         // Old contents are needed only to determine a safe encoding. Keep the
         // read descriptor and detection scratch inside this scope so neither
         // survives opening/truncating the output on Windows or POSIX.

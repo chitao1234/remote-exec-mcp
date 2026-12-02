@@ -115,7 +115,7 @@ static void test_encoding_probe_preserves_native_read_failures() {
     TEST_ASSERT(input);
     std::string failure;
     try {
-        (void)detect_file_encoding(input, true, 1024U);
+        (void)probe_file_encoding(input, true, 1024U);
     } catch (const TextFileError& error) {
         TEST_ASSERT_EQ((error.kind()), (TextFileError::READ_FAILED));
         failure = error.what();
@@ -131,7 +131,7 @@ static void test_encoding_probe_preserves_native_read_failures() {
     TEST_ASSERT(output);
     failure.clear();
     try {
-        (void)detect_file_encoding(output, true, 1024U);
+        (void)probe_file_encoding(output, true, 1024U);
     } catch (const TextFileError& error) {
         TEST_ASSERT_EQ((error.kind()), (TextFileError::READ_FAILED));
         failure = error.what();
@@ -233,19 +233,19 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     ScopedFile file(fs::open_file(path, "rb"));
     TEST_ASSERT(file.valid());
     TEST_ASSERT_EQ((std::fseek(file.get(), 3L, SEEK_SET)), (0));
-    const auto found = detect_file_encoding(file.get(), true, raw.size());
+    const auto found = probe_file_encoding(file.get(), true, raw.size());
     TEST_ASSERT(found.kind_id == utf16le.kind_id && found.bom == utf16le.bom);
     TEST_ASSERT_EQ((std::ftell(file.get())), (0L));
     bool limited = false;
     try {
-        detect_file_encoding(file.get(), true, raw.size() - 1U);
+        probe_file_encoding(file.get(), false, raw.size() - 1U);
     } catch (const TextFileError& error) {
         limited = error.kind() == TextFileError::TOO_LARGE;
     }
     TEST_ASSERT(limited && std::ftell(file.get()) == 0L);
     bool rejected = false;
     try {
-        detect_file_encoding(file.get(), false, raw.size());
+        probe_file_encoding(file.get(), false, raw.size());
     } catch (const TextFileError& error) {
         rejected = error.kind() == TextFileError::DECODE_FAILED;
     }
@@ -255,12 +255,29 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     file.reset(fs::open_file(path, "rb"));
     rejected = false;
     try {
-        detect_file_encoding(file.get(), true, 100U);
+        probe_file_encoding(file.get(), true, 100U);
     } catch (const TextFileError& error) {
         rejected = error.kind() == TextFileError::BINARY;
     }
     TEST_ASSERT(rejected);
     file.close();
+
+    const auto replacement_path = root / "replace-encoded.txt";
+    const auto sample = encode_text(utf16le, std::string(512U * 1024U - 2U, 'x') + "🙂");
+    write_repeated_text(replacement_path, sample, '\0', 16U * 1024U * 1024U, "x");
+    PatchApplyOptions options;
+    options.allow_encoding_autodetect = true;
+    apply_patch_with_options(
+        root.string(),
+        "*** Begin Patch\n*** Add File: replace-encoded.txt\n+replacement\n*** End Patch\n",
+        nullptr,
+        std::string(),
+        options
+    );
+    TEST_ASSERT_EQ(
+        (fs::read_file_bytes(replacement_path)),
+        (encode_text(utf16le, "replacement\n"))
+    );
 
 #ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
     for (const char* label : {"GBK", "GB2312"}) {
@@ -335,7 +352,7 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     write_text(path, long_iso_bytes);
     file.reset(fs::open_file(path, "rb"));
     TEST_ASSERT(file.valid());
-    const auto detected_iso = detect_file_encoding(file.get(), true, long_iso_bytes.size());
+    const auto detected_iso = probe_file_encoding(file.get(), true, long_iso_bytes.size());
     TEST_ASSERT_EQ((detected_iso.kind_id), (3U));
     TEST_ASSERT_EQ((detected_iso.legacy.id), (LEGACY_ENCODING_ISO_2022_JP));
     TEST_ASSERT_EQ((std::ftell(file.get())), (0L));

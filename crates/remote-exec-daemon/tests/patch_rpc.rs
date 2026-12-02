@@ -216,43 +216,37 @@ async fn add_file_ignores_old_bytes_without_autodetect_but_keeps_target_checks()
 }
 
 #[tokio::test]
-async fn add_file_only_limits_old_file_size_when_preserving_its_encoding() {
-    for autodetect in [false, true] {
-        let fixture = support::spawn::spawn_daemon_with_extra_config(
-            DEFAULT_TEST_TARGET,
-            &format!("experimental_apply_patch_target_encoding_autodetect = {autodetect}\n"),
-        )
-        .await;
-        let path = fixture.workdir.join("oversized.txt");
-        let old_len = 16 * 1024 * 1024 + 1;
-        tokio::fs::File::create(&path)
-            .await
-            .unwrap()
-            .set_len(old_len)
-            .await
-            .unwrap();
-        let request = PatchApplyRequest {
+async fn add_file_preserves_encoding_when_the_old_file_exceeds_the_patch_limit() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        support::ENCODING_AUTODETECT_CONFIG,
+    )
+    .await;
+    let path = fixture.workdir.join("oversized.txt");
+    // End the sample on the high surrogate, and leave invalid old data after it.
+    let prefix = utf16le_bom_bytes(&format!("{}🙂", "x".repeat(512 * 1024 - 2)));
+    tokio::fs::write(&path, prefix).await.unwrap();
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .await
+        .unwrap()
+        .set_len(16 * 1024 * 1024 + 1)
+        .await
+        .unwrap();
+    let response = fixture
+        .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&PatchApplyRequest {
             patch: "*** Begin Patch\n*** Add File: oversized.txt\n+replacement\n*** End Patch\n"
                 .into(),
             workdir: None,
-        };
-        if autodetect {
-            let error = crate::support::rpc_codec::remote_error(
-                fixture
-                    .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&request)
-                    .await,
-            );
-            assert_eq!(error.wire_code(), "patch_limit_exceeded");
-            assert_eq!(tokio::fs::metadata(&path).await.unwrap().len(), old_len);
-        } else {
-            let response = fixture
-                .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(&request)
-                .await
-                .unwrap();
-            assert_eq!(response.updated_paths, ["A oversized.txt"]);
-            assert_eq!(tokio::fs::read(&path).await.unwrap(), b"replacement\n");
-        }
-    }
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.updated_paths, ["A oversized.txt"]);
+    assert_eq!(
+        tokio::fs::read(&path).await.unwrap(),
+        utf16le_bom_bytes("replacement\n")
+    );
 }
 
 #[cfg(unix)]

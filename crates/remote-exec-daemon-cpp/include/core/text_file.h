@@ -57,8 +57,7 @@ public:
     // experimental_apply_patch_target_encoding_autodetect behavior; when false
     // only UTF-8 is accepted.
     static TextFile from_bytes(std::string bytes, bool allow_autodetect);
-    // The caller owns the descriptor. UTF-8 reuses the first read's allocation;
-    // other encodings release raw bytes before rereading into decoded text.
+    // The caller owns the descriptor. Decode directly into the owned source text.
     static TextFile load(
         FILE* file,
         bool allow_autodetect,
@@ -136,10 +135,12 @@ private:
     bool needs_encoding_;
 };
 
-// Scan the same descriptor with bounded buffers and rewind it for its caller.
-// Legacy detection samples the same 1 MiB prefix as the in-memory detector;
-// decoded-text and exact round-trip checks cover the complete file.
-DetectedTextEncoding detect_file_encoding(
+// Select an encoding using a bounded prefix, then rewind the descriptor.
+DetectedTextEncoding detect_file_encoding(FILE* file);
+
+// Check the old content before a full replacement. Autodetection checks only
+// the sample. With autodetection disabled, enforce the whole-source UTF-8 policy.
+DetectedTextEncoding probe_file_encoding(
     FILE* file,
     bool allow_autodetect,
     std::uint64_t max_bytes

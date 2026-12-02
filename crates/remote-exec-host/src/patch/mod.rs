@@ -209,7 +209,6 @@ async fn add_file(
                 // need to read or bound the old document.
                 TextEncoding::Utf8
             } else {
-                enforce_patch_file_bytes(path, metadata.len())?;
                 let mut original = authority.open_read(&resolved_path).await?;
                 crate::text_file::probe_file_encoding(
                     &mut original,

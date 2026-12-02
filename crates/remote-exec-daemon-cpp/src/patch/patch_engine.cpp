@@ -1018,13 +1018,7 @@ void execute_action(
             ScopedFile existing = authority.open_read(source);
             if (!existing.valid())
                 throw std::runtime_error("unable to read " + source + ": " + system_error_detail());
-            try {
-                encoding = detect_file_encoding(existing.get(), true, PATCH_MAX_FILE_BYTES);
-            } catch (const TextFileError& error) {
-                if (error.kind() == TextFileError::TOO_LARGE)
-                    throw PatchLimitError(exception_message(std::current_exception()));
-                throw;
-            }
+            encoding = probe_file_encoding(existing.get(), true, PATCH_MAX_FILE_BYTES);
         }
         NewTextValidator validator(encoding);
         validate_introduced(action.lines, &validator);

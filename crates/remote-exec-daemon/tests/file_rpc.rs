@@ -597,6 +597,82 @@ async fn write_probes_large_old_encoding_and_rejects_invalid_sources_before_trun
 }
 
 #[tokio::test]
+async fn autodetected_read_and_overwrite_do_not_validate_the_unsampled_tail() {
+    let fixture = support::spawn::spawn_daemon_with_extra_config(
+        DEFAULT_TEST_TARGET,
+        support::ENCODING_AUTODETECT_CONFIG,
+    )
+    .await;
+    let path = fixture.workdir.join("sampled.txt");
+    let mut source =
+        utf16le_bom_bytes(&format!("first café\n{}\n", "x".repeat(512 * 1024))).split_off(2);
+    source.push(b'x'); // A truncated UTF-16 code unit beyond the detection window.
+    tokio::fs::write(&path, &source).await.unwrap();
+
+    let first = fixture
+        .file_read(&FileReadRequest {
+            path: "sampled.txt".into(),
+            offset: None,
+            limit: 1,
+        })
+        .await
+        .unwrap();
+    assert!(first.output.starts_with("1: first café\n"));
+    let tail = crate::support::rpc_codec::remote_error(
+        fixture
+            .file_read(&FileReadRequest {
+                path: "sampled.txt".into(),
+                offset: Some(3),
+                limit: 1,
+            })
+            .await,
+    );
+    assert_eq!(tail.wire_code(), "file_decode_failed");
+    let edit = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::FileEdit>(&FileEditRequest {
+                path: "sampled.txt".into(),
+                old_string: "first".into(),
+                new_string: "changed".into(),
+                replace_all: false,
+            })
+            .await,
+    );
+    assert_eq!(edit.wire_code(), "file_decode_failed");
+    let patch = crate::support::rpc_codec::remote_error(
+        fixture
+            .rpc::<remote_exec_proto::generated::messages::rpc::PatchApply>(
+                &remote_exec_proto::rpc::PatchApplyRequest {
+                    patch: "*** Begin Patch\n*** Update File: sampled.txt\n@@\n-first café\n+changed\n*** End Patch\n".into(),
+                    workdir: None,
+                },
+            ).await,
+    );
+    assert_eq!(patch.wire_code(), "patch_failed");
+    assert!(tokio::fs::read(&path).await.unwrap() == source);
+
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .await
+        .unwrap()
+        .set_len(4 * 1024 * 1024 + 1)
+        .await
+        .unwrap();
+    fixture
+        .file_write(&FileWriteRequest {
+            path: "sampled.txt".into(),
+            content: "replacement\n".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        tokio::fs::read(path).await.unwrap(),
+        utf16le_bom_bytes("replacement\n")[2..]
+    );
+}
+
+#[tokio::test]
 async fn write_without_autodetection_rejects_old_non_utf8_before_truncating() {
     let fixture = support::spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let path = fixture.workdir.join("legacy.txt");

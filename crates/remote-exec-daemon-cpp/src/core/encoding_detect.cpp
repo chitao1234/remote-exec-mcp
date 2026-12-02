@@ -10,14 +10,12 @@
 
 namespace {
 
-const std::size_t MAX_DETECTION_BYTES = 1024U * 1024U;
-
 // The detector's window. Feeding a bounded prefix keeps detection cost flat
 // for large files while still covering far more text than the detector's own
 // sampling window uses.
 void feed_detector(uchardet_t detector, const std::string& bytes) {
     const std::size_t limit =
-        bytes.size() < MAX_DETECTION_BYTES ? bytes.size() : MAX_DETECTION_BYTES;
+        bytes.size() < MAX_ENCODING_SAMPLE_BYTES ? bytes.size() : MAX_ENCODING_SAMPLE_BYTES;
     if (limit > 0U) {
         uchardet_handle_data(detector, bytes.data(), limit);
     }
@@ -33,7 +31,7 @@ LegacyEncodingDetector::~LegacyEncodingDetector() {
         uchardet_delete(static_cast<uchardet_t>(detector_));
 }
 void LegacyEncodingDetector::feed(const char* bytes, std::size_t size) {
-    const auto count = std::min(size, MAX_DETECTION_BYTES - sampled_);
+    const auto count = std::min(size, MAX_ENCODING_SAMPLE_BYTES - sampled_);
     if (detector_ && count)
         uchardet_handle_data(static_cast<uchardet_t>(detector_), bytes, count);
     sampled_ += count;

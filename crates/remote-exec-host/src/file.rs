@@ -15,7 +15,9 @@ use crate::error::FileError;
 use crate::host_path::ResolvedHostPath;
 use crate::path_authority::PathAuthority;
 use crate::sandbox::SandboxAccess;
-use crate::text_file::{TextFile, TextFileError, TextWriter, probe_file_encoding};
+use crate::text_file::{
+    TextEncoding, TextFile, TextFileError, TextWriter, detect_file_encoding, probe_file_encoding,
+};
 
 const MAX_FILE_WRITE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_FILE_EDIT_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
@@ -54,7 +56,6 @@ pub struct FileReadStream {
     input: Box<[u8]>,
     input_at: usize,
     input_len: usize,
-    encoding: ReadEncoding,
     legacy: Option<LegacyReadDecoder>,
     selection: ReadSelection,
     summary: Option<FileReadSummary>,
@@ -66,12 +67,6 @@ struct LegacyReadDecoder {
     at: usize,
     len: usize,
     finished: bool,
-}
-
-#[derive(Clone, Copy)]
-enum ReadEncoding {
-    Utf8,
-    Utf16 { little_endian: bool },
 }
 
 pub async fn open_file_read(
@@ -101,58 +96,40 @@ pub async fn open_file_read(
         .open_read(&resolved)
         .await
         .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
-    let mut input = vec![0; 32 * 1024].into_boxed_slice();
-    let input_len = file
-        .read(&mut input)
-        .await
-        .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
     let autodetect = state
         .config
         .experimental_apply_patch_target_encoding_autodetect;
-    let mut input_at = 0;
-    let mut encoding = ReadEncoding::Utf8;
     let mut legacy = None;
-    // ISO-2022-JP bytes can also be valid UTF-8. An escape in the initial
-    // block therefore needs the same encoding probe as malformed UTF-8.
-    if autodetect && input_len >= 2 && matches!(&input[..2], [0xff, 0xfe] | [0xfe, 0xff]) {
-        encoding = ReadEncoding::Utf16 {
-            little_endian: input[0] == 0xff,
-        };
-        input_at = 2;
-    } else if should_probe_file_encoding(&input[..input_len], autodetect) {
-        let descriptor = probe_file_encoding(&mut file, true, u64::MAX, None)
+    if autodetect {
+        let descriptor = detect_file_encoding(&mut file)
             .await
             .map_err(|err| text_read_error(&path, err))?;
-        let bom = descriptor.bom().len() as u64;
-        file.seek(std::io::SeekFrom::Start(bom))
-            .await
-            .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
-        legacy = Some(LegacyReadDecoder {
-            decoder: descriptor.decoder(),
-            output: vec![0; 32 * 1024].into_boxed_slice(),
-            at: 0,
-            len: 0,
-            finished: false,
-        });
-        input_at = input_len;
+        if !matches!(descriptor, TextEncoding::Utf8) {
+            let bom = descriptor.bom().len() as u64;
+            if bom != 0 {
+                file.seek(std::io::SeekFrom::Start(bom))
+                    .await
+                    .map_err(|err| text_read_error(&path, TextFileError::Io(err)))?;
+            }
+            legacy = Some(LegacyReadDecoder {
+                decoder: descriptor.decoder(),
+                output: vec![0; 32 * 1024].into_boxed_slice(),
+                at: 0,
+                len: 0,
+                finished: false,
+            });
+        }
     }
     Ok(FileReadStream {
         file,
         path,
-        input,
-        input_at,
-        input_len,
-        encoding,
+        input: vec![0; 32 * 1024].into_boxed_slice(),
+        input_at: 0,
+        input_len: 0,
         legacy,
         selection: ReadSelection::new(req.offset, req.limit, max_response_bytes),
         summary: None,
     })
-}
-
-fn should_probe_file_encoding(bytes: &[u8], allow_autodetect: bool) -> bool {
-    allow_autodetect
-        && (std::str::from_utf8(bytes).is_err_and(|err| err.error_len().is_some())
-            || crate::text_file::may_be_iso2022_jp(bytes))
 }
 
 impl FileReadStream {
@@ -227,34 +204,6 @@ impl FileReadStream {
         let Some(first) = self.next_byte().await? else {
             return Ok(None);
         };
-        if let ReadEncoding::Utf16 { little_endian } = self.encoding {
-            if self.legacy.is_none() {
-                let second = self.next_byte().await?.ok_or_else(|| self.invalid_text())?;
-                let unit = if little_endian {
-                    u16::from_le_bytes([first, second])
-                } else {
-                    u16::from_be_bytes([first, second])
-                };
-                let codepoint = if (0xd800..=0xdbff).contains(&unit) {
-                    let a = self.next_byte().await?.ok_or_else(|| self.invalid_text())?;
-                    let b = self.next_byte().await?.ok_or_else(|| self.invalid_text())?;
-                    let trail = if little_endian {
-                        u16::from_le_bytes([a, b])
-                    } else {
-                        u16::from_be_bytes([a, b])
-                    };
-                    if !(0xdc00..=0xdfff).contains(&trail) {
-                        return Err(self.invalid_text());
-                    }
-                    0x10000 + ((u32::from(unit) - 0xd800) << 10) + u32::from(trail) - 0xdc00
-                } else {
-                    u32::from(unit)
-                };
-                return char::from_u32(codepoint)
-                    .map(Some)
-                    .ok_or_else(|| self.invalid_text());
-            }
-        }
         if first < 0x80 {
             return Ok(Some(char::from(first)));
         }
@@ -444,7 +393,12 @@ pub async fn open_file_write_cancellable(
     enforce_max_bytes(Path::new(&path), content_bytes, max_bytes)?;
     let authority = PathAuthority::for_state(&state);
     let resolved = resolve_file_path(&authority, &path, SandboxAccess::Write)?;
-    let target = ensure_writable_file_target(&authority, &resolved, max_bytes).await?;
+    let autodetect = state
+        .config
+        .experimental_apply_patch_target_encoding_autodetect;
+    let target =
+        ensure_writable_file_target(&authority, &resolved, (!autodetect).then_some(max_bytes))
+            .await?;
     let encoding = if target.created {
         crate::text_file::TextEncoding::Utf8
     } else {
@@ -452,16 +406,9 @@ pub async fn open_file_write_cancellable(
             .open_read(&resolved)
             .await
             .map_err(|err| text_read_error(resolved.path(), TextFileError::Io(err)))?;
-        probe_file_encoding(
-            &mut original,
-            state
-                .config
-                .experimental_apply_patch_target_encoding_autodetect,
-            max_bytes,
-            cancel,
-        )
-        .await
-        .map_err(|err| text_read_error(resolved.path(), err))?
+        probe_file_encoding(&mut original, autodetect, max_bytes, cancel)
+            .await
+            .map_err(|err| text_read_error(resolved.path(), err))?
     };
     let path = resolved.path().to_path_buf();
     if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
@@ -697,12 +644,14 @@ fn resolve_file_path(
 async fn ensure_writable_file_target(
     authority: &PathAuthority<'_>,
     resolved: &ResolvedHostPath,
-    max_bytes: u64,
+    max_source_bytes: Option<u64>,
 ) -> Result<WritableFileTarget, FileError> {
     let path = resolved.path();
     match authority.stat(resolved).await {
         Ok(metadata) if metadata.is_file() => {
-            enforce_max_bytes(path, metadata.len(), max_bytes)?;
+            if let Some(limit) = max_source_bytes {
+                enforce_max_bytes(path, metadata.len(), limit)?;
+            }
             Ok(WritableFileTarget { created: false })
         }
         Ok(_) => Err(
@@ -842,22 +791,12 @@ fn write_error(path: &Path, err: std::io::Error) -> FileError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReadSelection, count_lines, should_probe_file_encoding};
+    use super::{ReadSelection, count_lines};
     use remote_exec_proto::id_tlv::extensions::ExtensionValue;
-
-    #[test]
-    fn read_probe_considers_ascii_compatible_iso2022_jp_signatures() {
-        let bytes = encoding_rs::ISO_2022_JP.encode("日本語\n").0.into_owned();
-        assert!(std::str::from_utf8(&bytes).is_ok());
-        assert!(should_probe_file_encoding(&bytes, true));
-        assert!(should_probe_file_encoding(b"ASCII prefix\x1b", true));
-        assert!(!should_probe_file_encoding(&bytes, false));
-        assert!(!should_probe_file_encoding(b"ordinary utf8 text", true));
-    }
 
     #[tokio::test]
     async fn truncated_legacy_character_maps_to_file_decode_failed() {
-        use super::{FileReadStream, LegacyReadDecoder, ReadEncoding};
+        use super::{FileReadStream, LegacyReadDecoder};
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("legacy.txt");
         let expected_path = path.to_string_lossy().into_owned();
@@ -868,7 +807,6 @@ mod tests {
             input: vec![0; 32].into_boxed_slice(),
             input_at: 0,
             input_len: 0,
-            encoding: ReadEncoding::Utf8,
             legacy: Some(LegacyReadDecoder {
                 decoder: encoding_rs::SHIFT_JIS.new_decoder_without_bom_handling(),
                 output: vec![0; 32].into_boxed_slice(),

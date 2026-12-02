@@ -46,6 +46,8 @@ allow_login_shell = true
 #pty = "auto"
 #default_shell = "/bin/sh"
 #windows_posix_root = "C:\\msys64"
+# When enabled, text file tools and apply_patch detect encoding from at most the
+# first 1 MiB. Whole-file replacements use that sample to preserve the encoding.
 #experimental_apply_patch_target_encoding_autodetect = false
 
 # --- Request handling and disconnected brokers ---
