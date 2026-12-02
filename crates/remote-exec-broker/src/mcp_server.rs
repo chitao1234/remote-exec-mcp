@@ -13,6 +13,7 @@ use rmcp::{
 };
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -162,27 +163,29 @@ fn format_correlated_error(
 #[derive(Clone)]
 pub struct BrokerServer {
     state: crate::BrokerState,
-    tool_router: ToolRouter<Self>,
+    tool_router: Arc<ToolRouter<Self>>,
 }
 
 impl BrokerServer {
-    pub(crate) fn new(state: crate::BrokerState) -> Self {
-        let mut tool_router = Self::tool_router(state.prepend_tool_names);
-        for tool in BrokerTool::ALL {
-            if !tool.enabled_by_config(&state.tools) {
-                tool_router.remove_route(&tool.mcp_name(state.prepend_tool_names));
-            }
-        }
-
+    pub(crate) fn new(state: crate::BrokerState, tool_router: Arc<ToolRouter<Self>>) -> Self {
         Self { state, tool_router }
     }
 
-    fn tool_router(prepend_tool_names: bool) -> ToolRouter<Self> {
+    fn tool_router(
+        prepend_tool_names: bool,
+        tools: &crate::config::BrokerToolsConfig,
+    ) -> ToolRouter<Self> {
         let mut tool_router = ToolRouter::new();
-        for tool in BrokerTool::ALL.iter().copied() {
-            tool_router.add_route(tool_route(tool, prepend_tool_names));
+        for tool in BrokerTool::ALL {
+            if tool.enabled_by_config(tools) {
+                tool_router.add_route(tool_route(*tool, prepend_tool_names));
+            }
         }
         tool_router
+    }
+
+    fn shared_tool_router(state: &crate::BrokerState) -> Arc<ToolRouter<Self>> {
+        Arc::new(Self::tool_router(state.prepend_tool_names, &state.tools))
     }
 
     fn include_structured_content(&self) -> bool {
@@ -367,12 +370,18 @@ impl ServerHandler for BrokerServer {
 
 #[cfg(test)]
 mod tool_router_contract_tests {
+    use std::sync::Arc;
+
     use super::BrokerServer;
     use crate::tools::registry::BrokerTool;
 
     #[test]
     fn tool_router_matches_registry_names() {
-        let router = BrokerServer::tool_router(true);
+        let mut tools = crate::config::BrokerToolsConfig::default();
+        tools.file.read = true;
+        tools.file.write = true;
+        tools.file.edit = true;
+        let router = BrokerServer::tool_router(true, &tools);
         let mut actual: Vec<_> = router
             .list_all()
             .into_iter()
@@ -389,7 +398,11 @@ mod tool_router_contract_tests {
 
     #[test]
     fn tool_router_metadata_matches_registry() {
-        let router = BrokerServer::tool_router(true);
+        let mut tools = crate::config::BrokerToolsConfig::default();
+        tools.file.read = true;
+        tools.file.write = true;
+        tools.file.edit = true;
+        let router = BrokerServer::tool_router(true, &tools);
         for tool in BrokerTool::ALL {
             let name = tool.mcp_name(true);
             let route = router.get(&name).expect("registered tool is routed");
@@ -432,7 +445,7 @@ mod tool_router_contract_tests {
             targets: Default::default(),
             reverse_transport: None,
         });
-        let router = BrokerServer::new(state.clone()).tool_router;
+        let router = BrokerServer::shared_tool_router(&state);
         let names: std::collections::BTreeSet<_> = router
             .list_all()
             .into_iter()
@@ -443,6 +456,43 @@ mod tool_router_contract_tests {
         assert!(!names.contains("remote_write"));
         assert!(!names.contains("remote_edit"));
     }
+
+    #[tokio::test]
+    async fn broker_servers_share_the_prebuilt_tool_router() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = crate::session_store::SessionStore::load(
+            root.path().join(crate::session_store::STORE_FILE_NAME),
+            "broker-test",
+            64,
+        )
+        .await
+        .unwrap();
+        let state = crate::BrokerState::new(crate::state::BrokerStateInit {
+            broker_id: "test-broker".into(),
+            admin_enabled: false,
+            admin_password: None,
+            enable_transfer_compression: true,
+            exec_transcripts: None,
+            local_endpoint: crate::state::LocalEndpoint::None,
+            connection_rotate_after: None,
+            disable_structured_content: false,
+            prepend_tool_names: true,
+            tools: Default::default(),
+            port_forward_limits: Default::default(),
+            sessions,
+            state_lock: std::sync::Arc::new(
+                remote_exec_host::state_lock::StateLock::acquire(root.path()).unwrap(),
+            ),
+            port_forwards: Default::default(),
+            targets: Default::default(),
+            reverse_transport: None,
+        });
+        let router = BrokerServer::shared_tool_router(&state);
+        let first = BrokerServer::new(state.clone(), router.clone());
+        let second = BrokerServer::new(state, router.clone());
+        assert!(Arc::ptr_eq(&first.tool_router, &second.tool_router));
+        assert!(Arc::ptr_eq(&router, &second.tool_router));
+    }
 }
 
 async fn serve_stdio(
@@ -450,7 +500,8 @@ async fn serve_stdio(
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     tracing::info!("starting broker MCP stdio service");
-    let server = BrokerServer::new(state.clone());
+    let tool_router = BrokerServer::shared_tool_router(&state);
+    let server = BrokerServer::new(state.clone(), tool_router);
     let cancel = CancellationToken::new();
     let service = async {
         use rmcp::service::ServerInitializeError;
@@ -508,11 +559,12 @@ pub async fn serve(
 
             let cancellation_token = CancellationToken::new();
             let server_state = state.clone();
+            let tool_router = BrokerServer::shared_tool_router(&state);
             let service: StreamableHttpService<
                 _,
                 rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
             > = StreamableHttpService::new(
-                move || Ok(BrokerServer::new(server_state.clone())),
+                move || Ok(BrokerServer::new(server_state.clone(), tool_router.clone())),
                 Default::default(),
                 StreamableHttpServerConfig::default()
                     .with_sse_keep_alive(sse_keep_alive)
