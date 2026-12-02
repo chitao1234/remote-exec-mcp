@@ -2398,6 +2398,7 @@ void test_transfer_roundtrip_over_mux() {
     config.default_workdir = root.string();
     config.allow_exec = false;
     config.allow_apply_patch = false;
+    config.transfer_limits.max_entry_bytes = 16U;
 
     AppMetadata metadata;
     metadata.daemon_instance_id = "cpp-mux-transfer-instance";
@@ -2706,9 +2707,35 @@ void test_transfer_roundtrip_over_mux() {
     root_start(id, 0U, accepted.root_plan[0]);
     entry.size = config.transfer_limits.max_entry_bytes + 1U;
     send_tlv(client, client_fd, id, MessageKind::EntryStart, entry);
+    send_tlv(client, client_fd, id, MessageKind::EntryEnd, remote_exec::wire::EntryEnd());
+    send_tlv(
+        client,
+        client_fd,
+        id,
+        MessageKind::TransferComplete,
+        remote_exec::wire::TransferComplete()
+    );
+    std::vector<std::uint8_t> size_hint_received;
+    MessageKind size_hint_kind = MessageKind::Error;
+    std::vector<std::uint8_t> size_hint_body;
+    TEST_ASSERT(
+        read_buffered(client, client_fd, id, &size_hint_received, &size_hint_kind, &size_hint_body)
+    );
+    TEST_ASSERT_EQ((size_hint_kind), (MessageKind::TransferComplete));
+    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::TransferComplete>(size_hint_body).bytes), (0U));
+
+    id = open_import(request, &accepted);
+    root_start(id, 0U, accepted.root_plan[0]);
+    entry.size = 0U;
+    send_tlv(client, client_fd, id, MessageKind::EntryStart, entry);
+    const auto excess = remote_exec::mux::encode_envelope(
+        MessageKind::RawData,
+        string_bytes(std::string(config.transfer_limits.max_entry_bytes + 1U, 'x'))
+    );
+    TEST_ASSERT(client.write_stream(id, excess.data(), excess.size()));
     const auto limited = expect_error(id, "transfer_limit_exceeded");
     TEST_ASSERT_EQ((limited.kind), ("resource_exhausted"));
-    TEST_ASSERT_EQ((limited.transfer.value.outcome.as_snapshot()->files), (0U));
+    TEST_ASSERT_EQ((limited.transfer.value.outcome.as_snapshot()->bytes), (0U));
     entry.size = 5U;
 
     id = open_import(request, &accepted);

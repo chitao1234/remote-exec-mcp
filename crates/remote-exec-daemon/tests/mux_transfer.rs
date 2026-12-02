@@ -467,6 +467,69 @@ async fn import_writer_failure_is_reported_while_input_is_idle() {
 }
 
 #[tokio::test]
+async fn import_ends_files_by_entry_end_not_the_initial_size_hint() {
+    use remote_exec_proto::wire_contract::{EntryKind, EntryStart, RootStart};
+
+    let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
+    let mux = support::mux_client::connect(fixture.addr, "broker-size-hint").await;
+    let destination = fixture.workdir.join("size-hint-import");
+    let (mut stream, accept) =
+        open_single_root_import(&mux, &destination, TransferCompression::None).await;
+    write_message::<msg::RootStart>(
+        &mut stream,
+        &RootStart {
+            root_index: 0,
+            name: accept.root_plan[0].clone(),
+        },
+    )
+    .await
+    .unwrap();
+    write_message::<msg::EntryStart>(
+        &mut stream,
+        &EntryStart {
+            root_index: 0,
+            rel_path: String::new(),
+            kind: EntryKind::File,
+            size: 1,
+            mode: None,
+            symlink_target: None,
+        },
+    )
+    .await
+    .unwrap();
+    write_frame(&mut stream, MessageKind::RawData, b"actual bytes")
+        .await
+        .unwrap();
+    write_message::<msg::EntryEnd>(&mut stream, &remote_exec_proto::wire_contract::EntryEnd {})
+        .await
+        .unwrap();
+    write_message::<msg::TransferComplete>(
+        &mut stream,
+        &TransferComplete {
+            entries: 1,
+            files: 1,
+            directories: 0,
+            bytes: 12,
+            destination_state: DestinationState::Merged,
+            committed_roots: Vec::new(),
+            warnings: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::io::AsyncWriteExt::shutdown(&mut stream)
+        .await
+        .unwrap();
+
+    let (kind, body) = read_frame(&mut stream).await.unwrap();
+    assert_eq!(kind, MessageKind::TransferComplete);
+    let complete: TransferComplete = wire::decode(&body, stream.protocol_minor()).unwrap();
+    assert_eq!(complete.bytes, 12);
+    assert_eq!(std::fs::read(destination).unwrap(), b"actual bytes");
+    mux.assert_alive().await;
+}
+
+#[tokio::test]
 async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
     use remote_exec_proto::error::Error;
     use remote_exec_proto::rpc::RpcErrorCode;

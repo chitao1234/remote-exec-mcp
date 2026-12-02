@@ -717,9 +717,7 @@ enum CurrentEntry {
 }
 
 struct FileEntry {
-    rel_path: String,
     path: PathBuf,
-    size: u64,
     written: u64,
     file: fs::File,
     mode: Option<u32>,
@@ -881,9 +879,6 @@ impl Writer {
                 "transfer entry referenced an unknown root",
             ));
         }
-        if entry.size > self.plan.limits.max_entry_bytes {
-            return Err(TransferError::limit("max_entry_bytes"));
-        }
         self.entries_started = self
             .entries_started
             .checked_add(1)
@@ -965,9 +960,7 @@ impl Writer {
                 let file = fs::File::create(&path)
                     .map_err(|error| destination_path_error_at(&path, error))?;
                 self.current = Some(CurrentEntry::File(FileEntry {
-                    rel_path: entry.rel_path,
                     path: path.clone(),
-                    size: entry.size,
                     written: 0,
                     file,
                     mode: entry.mode,
@@ -1015,10 +1008,12 @@ impl Writer {
                 "transfer data arrived without a file entry",
             ));
         };
-        let entry_remaining = current
-            .size
+        let entry_remaining = self
+            .plan
+            .limits
+            .max_entry_bytes
             .checked_sub(current.written)
-            .ok_or_else(|| TransferError::invalid_sequence("entry exceeds declared bytes"))?;
+            .ok_or_else(|| TransferError::limit_exceeded("entry byte limit exhausted"))?;
         let total_remaining = self
             .plan
             .limits
@@ -1028,9 +1023,7 @@ impl Writer {
         let data = match self.plan.compression {
             TransferCompression::None => {
                 if first && body_bytes as u64 > entry_remaining {
-                    return Err(TransferError::invalid_sequence(
-                        "transfer entry received more bytes than declared",
-                    ));
+                    return Err(TransferError::limit("max_entry_bytes"));
                 }
                 if first && body_bytes as u64 > total_remaining {
                     return Err(TransferError::limit("max_archive_bytes"));
@@ -1056,9 +1049,7 @@ impl Writer {
             }
         };
         if data.len() as u64 > entry_remaining {
-            return Err(TransferError::invalid_sequence(
-                "transfer entry received more bytes than declared",
-            ));
+            return Err(TransferError::limit("max_entry_bytes"));
         }
         if data.len() as u64 > total_remaining {
             return Err(TransferError::limit("max_archive_bytes"));
@@ -1092,12 +1083,6 @@ impl Writer {
             TransferError::invalid_sequence("transfer entry ended without starting")
         })? {
             CurrentEntry::File(mut current) => {
-                if current.written != current.size {
-                    return Err(TransferError::invalid_sequence(format!(
-                        "transfer entry `{}` ended at {} bytes but declared {}",
-                        current.rel_path, current.written, current.size
-                    )));
-                }
                 current
                     .file
                     .flush()

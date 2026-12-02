@@ -663,7 +663,7 @@ async fn transfer_files_round_trips_a_large_file() {
 }
 
 #[tokio::test]
-async fn transfer_files_enforces_local_runtime_limits_and_reports_confirmed_snapshot() {
+async fn transfer_files_enforces_actual_local_byte_limits_and_reports_partial_snapshot() {
     let fixture = support::spawners::spawn_broker_with_local_target_and_extra_config(
         "[local.transfer_limits]\nmax_archive_bytes = 4\nmax_entry_bytes = 2",
     )
@@ -683,10 +683,10 @@ async fn transfer_files_enforces_local_runtime_limits_and_reports_confirmed_snap
         "resource_exhausted"
     );
     let partial = &result.structured_content["error"]["details"]["partial"];
-    assert_eq!(partial["destination_state"], "unchanged");
+    assert_eq!(partial["destination_state"], "partial");
     assert_eq!(partial["files"], 0);
     assert_eq!(partial["bytes"], 0);
-    assert!(!destination.exists());
+    assert_eq!(std::fs::read(&destination).unwrap(), b"");
     fixture.shutdown().await;
 }
 

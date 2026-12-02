@@ -462,7 +462,7 @@ ExportStream::ExportStream(
       warnings_(std::move(warnings)), matcher_(new transfer_glob::Matcher(export_request.exclude)),
       dir_stack_(), ancestor_inodes_(), root_index_(0U), root_started_(false),
       root_entry_emitted_(false), entry_phase_(EntryPhase::None), entry_path_(), file_(nullptr),
-      entry_remaining_(0U), bytes_(0U), entries_(0U),
+      entry_size_hint_(0U), entry_bytes_(0U), bytes_(0U), entries_(0U),
       max_bytes_(export_request.limits.max_archive_bytes),
       max_entry_bytes_(export_request.limits.max_entry_bytes), pending_entries_(0U),
       complete_(false) {
@@ -511,7 +511,7 @@ bool ExportStream::begin_next_root(ExportStep* step) {
     return true;
 }
 
-bool ExportStream::next_entry(ExportStep* step, std::string* error) {
+bool ExportStream::next_entry(ExportStep* step) {
     for (;;) {
         check_stop(export_request_.stop);
         std::string path;
@@ -671,14 +671,6 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
             add_skipped_unsupported(&warnings_, wire_relative);
             continue;
         }
-        if (metadata.size > max_entry_bytes_) {
-            throw TransferFailure(
-                TransferRpcCode::LimitExceeded,
-                "transfer entry exceeds transfer_limits.max_entry_bytes",
-                "limit_resource",
-                "max_entry_bytes"
-            );
-        }
         check_stop(export_request_.stop);
         file_ = path_utils::open_file(path, "rb");
         if (file_ == nullptr) {
@@ -698,7 +690,8 @@ bool ExportStream::next_entry(ExportStep* step, std::string* error) {
         start_entry(wire_relative);
         entry_phase_ = EntryPhase::File;
         entry_path_ = path;
-        entry_remaining_ = metadata.size;
+        entry_size_hint_ = metadata.size;
+        entry_bytes_ = 0U;
         return true;
     }
 }
@@ -733,21 +726,51 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
             return true;
         }
         if (entry_phase_ != EntryPhase::None) {
-            if (entry_phase_ == EntryPhase::File && entry_remaining_ > 0U) {
-                const std::size_t wanted = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(entry_remaining_, EXPORT_CHUNK_BYTES)
-                );
+            if (entry_phase_ == EntryPhase::File) {
+                const std::uint64_t remaining_hint =
+                    entry_size_hint_ > entry_bytes_ ? entry_size_hint_ - entry_bytes_ : 0U;
+                const std::size_t wanted =
+                    remaining_hint > 0U
+                        ? static_cast<std::size_t>(
+                              std::min<std::uint64_t>(remaining_hint, EXPORT_CHUNK_BYTES)
+                          )
+                        : (entry_bytes_ == entry_size_hint_ ? 1U : EXPORT_CHUNK_BYTES);
                 std::vector<std::uint8_t> buffer(wanted);
                 const std::size_t received =
                     stdio_retry::fread_some(file_, reinterpret_cast<char*>(buffer.data()), wanted);
                 if (received == 0U) {
-                    const int native_code = errno;
-                    throw transfer_io_failure(
-                        TransferRpcCode::Internal,
-                        "unable to read transfer source file",
-                        entry_path_,
-                        "source_read",
-                        native_code
+                    if (std::ferror(file_)) {
+                        const int native_code = errno;
+                        throw transfer_io_failure(
+                            TransferRpcCode::Internal,
+                            "unable to read transfer source file",
+                            entry_path_,
+                            "source_read",
+                            native_code
+                        );
+                    }
+                    std::fclose(file_);
+                    file_ = nullptr;
+                    if (entry_bytes_ != entry_size_hint_) {
+                        warn(
+                            &warnings_,
+                            "transfer_source_size_changed",
+                            "Source entry `" + entry_path_ + "` reported "
+                                + std::to_string(entry_size_hint_) + " bytes but transferred "
+                                + std::to_string(entry_bytes_) + " bytes."
+                        );
+                    }
+                    entry_phase_ = EntryPhase::None;
+                    entry_path_.clear();
+                    step->kind = ExportStep::EntryEnd;
+                    return true;
+                }
+                if (entry_bytes_ > max_entry_bytes_ || received > max_entry_bytes_ - entry_bytes_) {
+                    throw TransferFailure(
+                        TransferRpcCode::LimitExceeded,
+                        "transfer entry exceeds transfer_limits.max_entry_bytes",
+                        "limit_resource",
+                        "max_entry_bytes"
                     );
                 }
                 if (bytes_ > max_bytes_ || received > max_bytes_ - bytes_) {
@@ -759,7 +782,7 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
                     );
                 }
                 bytes_ += static_cast<std::uint64_t>(received);
-                entry_remaining_ -= static_cast<std::uint64_t>(received);
+                entry_bytes_ += static_cast<std::uint64_t>(received);
                 step->kind = ExportStep::Data;
                 buffer.resize(received);
                 step->data = std::move(buffer);
@@ -775,7 +798,7 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
             return true;
         }
         if (!root_entry_emitted_) {
-            if (next_entry(step, error)) {
+            if (next_entry(step)) {
                 return true;
             }
             if (!error->empty()) {
@@ -783,7 +806,7 @@ bool ExportStream::next(ExportStep* step, std::string* error) {
             }
         }
         if (!dir_stack_.empty()) {
-            if (next_entry(step, error)) {
+            if (next_entry(step)) {
                 return true;
             }
             if (!error->empty()) {
@@ -1042,10 +1065,9 @@ PreparedImport prepare_import(
 ImportWriter::ImportWriter(const PreparedImport& plan)
     : plan_(plan), roots_started_(plan.root_paths.size(), false), written_(plan.root_paths.size()),
       current_root_(0U), has_current_root_(false), entry_phase_(EntryPhase::None),
-      current_file_(nullptr), current_path_(), current_rel_(), current_size_(0U),
-      current_written_(0U), current_has_mode_(false), current_mode_(0U), entries_(0U),
-      accepted_entries_(0U), files_(0U), directories_(0U), bytes_(0U), committed_roots_(),
-      modified_(false), finished_(false),
+      current_file_(nullptr), current_path_(), current_rel_(), current_written_(0U),
+      current_has_mode_(false), current_mode_(0U), entries_(0U), accepted_entries_(0U), files_(0U),
+      directories_(0U), bytes_(0U), committed_roots_(), modified_(false), finished_(false),
       terminal_state_(remote_exec::wire::DestinationState::Unchanged),
       names_(new DestinationNames(plan.limits)), pending_directories_(plan.root_paths.size()),
       warnings_() {
@@ -1192,14 +1214,6 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
             "limit_resource",
             "max_entries"
         );
-    if (entry.size > plan_.limits.max_entry_bytes) {
-        throw TransferFailure(
-            TransferRpcCode::LimitExceeded,
-            "transfer entry exceeds transfer_limits.max_entry_bytes",
-            "limit_resource",
-            "max_entry_bytes"
-        );
-    }
     if (transfer_filesystem::is_absolute_path(entry.rel_path)) {
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry path must be relative");
     }
@@ -1230,7 +1244,6 @@ void ImportWriter::begin_entry(const remote_exec::wire::EntryStart& entry) {
     ensure_parent(path);
     current_path_ = path;
     current_rel_ = rel;
-    current_size_ = entry.size;
     current_written_ = 0U;
     current_has_mode_ = entry.mode.has;
     current_mode_ = entry.mode.has ? entry.mode.value : 0U;
@@ -1353,9 +1366,16 @@ void ImportWriter::data(const std::vector<std::uint8_t>& bytes) {
 }
 void ImportWriter::validate_data_length(std::uint64_t length) const {
     check_active();
-    if (entry_phase_ != EntryPhase::File || current_file_ == nullptr
-        || length > current_size_ - current_written_)
-        throw TransferFailure(TransferRpcCode::BadRequest, "transfer data exceeds its file entry");
+    if (entry_phase_ != EntryPhase::File || current_file_ == nullptr)
+        throw TransferFailure(TransferRpcCode::BadRequest, "transfer data has no open file entry");
+    if (current_written_ > plan_.limits.max_entry_bytes
+        || length > plan_.limits.max_entry_bytes - current_written_)
+        throw TransferFailure(
+            TransferRpcCode::LimitExceeded,
+            "transfer entry exceeds transfer_limits.max_entry_bytes",
+            "limit_resource",
+            "max_entry_bytes"
+        );
     if (bytes_ > plan_.limits.max_archive_bytes || length > plan_.limits.max_archive_bytes - bytes_)
         throw TransferFailure(
             TransferRpcCode::LimitExceeded,
@@ -1376,12 +1396,14 @@ void ImportWriter::data(ByteView bytes) {
             "transfer data arrived without a file entry"
         );
     }
-    if (bytes.size > current_size_ - current_written_) {
+    if (current_written_ > plan_.limits.max_entry_bytes
+        || bytes.size > plan_.limits.max_entry_bytes - current_written_)
         throw TransferFailure(
-            TransferRpcCode::BadRequest,
-            "transfer entry received more bytes than declared"
+            TransferRpcCode::LimitExceeded,
+            "transfer entry exceeds transfer_limits.max_entry_bytes",
+            "limit_resource",
+            "max_entry_bytes"
         );
-    }
     if (bytes_ > plan_.limits.max_archive_bytes
         || bytes.size > plan_.limits.max_archive_bytes - bytes_) {
         throw TransferFailure(
@@ -1431,12 +1453,6 @@ void ImportWriter::end_entry() {
         throw TransferFailure(TransferRpcCode::BadRequest, "transfer entry ended without starting");
     }
     if (entry_phase_ == EntryPhase::File) {
-        if (current_written_ != current_size_) {
-            throw TransferFailure(
-                TransferRpcCode::BadRequest,
-                "transfer entry ended before all declared bytes arrived"
-            );
-        }
         close_current(true);
     }
     if (entry_phase_ == EntryPhase::Directory) {

@@ -681,6 +681,7 @@ presence = "required"
 [struct.EntryStart.fields.kind]
 id = 3
 presence = "required"
+# Initial source size observation; EntryEnd delimits the actual file bytes.
 [struct.EntryStart.fields.size]
 id = 4
 presence = "required"

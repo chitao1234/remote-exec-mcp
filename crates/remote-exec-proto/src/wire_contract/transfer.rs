@@ -189,7 +189,7 @@ pub struct EntryStart {
     pub rel_path: String,
     /// Entry kind.
     pub kind: EntryKind,
-    /// Size in bytes.
+    /// Initial source size in bytes. The actual byte count ends at `EntryEnd`.
     pub size: u64,
     /// Unix mode, when known.
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -338,7 +338,7 @@ async fn import_rejects_wrong_root_and_escaping_entries_before_writing() {
 }
 
 #[tokio::test]
-async fn import_rejects_entry_boundaries_and_an_oversize_entry() {
+async fn import_rejects_entry_boundaries_and_enforces_actual_entry_limits() {
     let temp = tempfile::tempdir().unwrap();
     let destination = temp.path().join("destination");
     let mut context = context();
@@ -364,12 +364,30 @@ async fn import_rejects_entry_boundaries_and_an_oversize_entry() {
         .begin_root(0, accept.root_plan[0].clone())
         .await
         .unwrap();
-    let error = writer.begin_entry(file(4)).await.unwrap_err();
+    writer.begin_entry(file(0)).await.unwrap();
+    let error = writer.write_data(b"four".to_vec()).await.unwrap_err();
     assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
-    assert!(!destination.exists());
+    assert_eq!(partial(&error).bytes, 0);
+    assert_eq!(std::fs::read(&destination).unwrap(), b"");
     assert_eq!(writer.completed().await.unwrap_err(), error);
 
-    let (accept, writer) = prepare_import(&context, request(&destination, 2))
+    let smaller = temp.path().join("smaller-than-size-hint");
+    let (accept, writer) = prepare_import(&context, request(&smaller, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(4)).await.unwrap();
+    writer.write_data(b"ok".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    let summary = writer.finish().await.unwrap();
+    assert_eq!(summary.bytes, 2);
+    assert_eq!(std::fs::read(smaller).unwrap(), b"ok");
+
+    let multiple_destination = temp.path().join("multiple-destination");
+    let (accept, writer) = prepare_import(&context, request(&multiple_destination, 2))
         .await
         .unwrap();
     writer
@@ -387,8 +405,11 @@ async fn import_rejects_entry_boundaries_and_an_oversize_entry() {
     assert_eq!(partial(&error).bytes, 2);
     assert!(partial(&error).committed_roots.is_empty());
     assert_eq!(writer.completed().await.unwrap_err(), error);
-    assert_eq!(std::fs::read(destination.join("root-0")).unwrap(), b"ab");
-    assert!(!destination.join("root-1").exists());
+    assert_eq!(
+        std::fs::read(multiple_destination.join("root-0")).unwrap(),
+        b"ab"
+    );
+    assert!(!multiple_destination.join("root-1").exists());
 }
 
 #[tokio::test]
@@ -523,10 +544,10 @@ async fn first_collision_keeps_typed_cause_without_counting_an_unwritten_file() 
 }
 
 #[tokio::test]
-async fn incomplete_file_keeps_actual_bytes_and_the_original_terminal_error() {
+async fn entry_size_is_a_hint_and_entry_end_commits_the_actual_bytes() {
     let temp = tempfile::tempdir().unwrap();
-    let destination = temp.path().join("partial");
-    let (accept, writer) = prepare_import(&context(), request(&destination, 1))
+    let shorter = temp.path().join("shorter");
+    let (accept, writer) = prepare_import(&context(), request(&shorter, 1))
         .await
         .unwrap();
     writer
@@ -535,13 +556,26 @@ async fn incomplete_file_keeps_actual_bytes_and_the_original_terminal_error() {
         .unwrap();
     writer.begin_entry(file(8)).await.unwrap();
     writer.write_data(b"half".to_vec()).await.unwrap();
-    let error = writer.end_entry().await.unwrap_err();
-    assert_eq!(error.code.as_str(), "bad_request");
-    assert_eq!(partial(&error).bytes, 4);
-    assert_eq!(partial(&error).files, 0);
-    assert_eq!(partial(&error).destination_state, DestinationState::Partial);
-    assert_eq!(writer.finish().await.unwrap_err(), error);
-    assert_eq!(std::fs::read(destination).unwrap(), b"half");
+    writer.end_entry().await.unwrap();
+    let summary = writer.finish().await.unwrap();
+    assert_eq!(summary.bytes, 4);
+    assert_eq!(summary.files, 1);
+    assert_eq!(std::fs::read(shorter).unwrap(), b"half");
+
+    let longer = temp.path().join("longer");
+    let (accept, writer) = prepare_import(&context(), request(&longer, 1))
+        .await
+        .unwrap();
+    writer
+        .begin_root(0, accept.root_plan[0].clone())
+        .await
+        .unwrap();
+    writer.begin_entry(file(1)).await.unwrap();
+    writer.write_data(b"actual bytes".to_vec()).await.unwrap();
+    writer.end_entry().await.unwrap();
+    let summary = writer.finish().await.unwrap();
+    assert_eq!(summary.bytes, 12);
+    assert_eq!(std::fs::read(longer).unwrap(), b"actual bytes");
 }
 
 #[tokio::test]
@@ -1630,7 +1664,7 @@ async fn closing_an_export_with_backpressure_waits_for_its_producer_and_file_han
 }
 
 #[tokio::test]
-async fn source_size_changes_during_streaming_do_not_commit_the_destination_root() {
+async fn source_size_changes_during_streaming_are_copied_and_reported_as_warnings() {
     use remote_exec_host::transfer::stream::{ExportEvent, prepare_export, stream_export};
     use remote_exec_proto::transfer::{TRANSFER_CHUNK_BYTES, TransferSymlinkMode};
 
@@ -1656,58 +1690,62 @@ async fn source_size_changes_during_streaming_do_not_commit_the_destination_root
         let (accept, writer) = prepare_import(&context(), open).await.unwrap();
         let mut stream = stream_export(prepared, accept.root_plan, TransferCompression::None);
 
-        let error = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let mut started_data = false;
-            loop {
-                let result = match stream.recv().await.unwrap().unwrap() {
-                    ExportEvent::RootStart { root_index, name } => {
-                        writer.begin_root(root_index, name).await
-                    }
-                    ExportEvent::EntryStart(entry) => {
-                        assert_eq!(entry.size, declared);
-                        writer.begin_entry(entry).await
-                    }
-                    ExportEvent::Data(bytes) => {
-                        if !started_data {
-                            source_file
-                                .set_len(if grow { declared + 1 } else { 0 })
-                                .unwrap();
-                            started_data = true;
+        let (transferred, warnings) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                let mut started_data = false;
+                let mut transferred = 0u64;
+                loop {
+                    match stream.recv().await.unwrap().unwrap() {
+                        ExportEvent::RootStart { root_index, name } => {
+                            writer.begin_root(root_index, name).await.unwrap();
                         }
-                        writer.write_data(bytes).await
+                        ExportEvent::EntryStart(entry) => {
+                            assert_eq!(entry.size, declared);
+                            writer.begin_entry(entry).await.unwrap();
+                        }
+                        ExportEvent::Data(bytes) => {
+                            if !started_data {
+                                source_file
+                                    .set_len(if grow { declared + 1 } else { 0 })
+                                    .unwrap();
+                                started_data = true;
+                            }
+                            transferred += bytes.len() as u64;
+                            writer.write_data(bytes).await.unwrap();
+                        }
+                        ExportEvent::EntryEnd => writer.end_entry().await.unwrap(),
+                        ExportEvent::Complete { warnings, .. } => {
+                            break (transferred, warnings);
+                        }
                     }
-                    ExportEvent::EntryEnd => writer.end_entry().await,
-                    ExportEvent::Complete { .. } => {
-                        panic!("transfer completed after the source changed")
-                    }
-                };
-                if let Err(error) = result {
-                    stream.stop().await;
-                    break error;
                 }
-            }
-        })
-        .await
-        .expect("source and destination workers must finish after a size mismatch");
-        assert_eq!(error.code.as_str(), "bad_request");
-        assert_eq!(writer.completed().await.unwrap_err(), error);
-        let snapshot = partial(&error);
-        assert_eq!(snapshot.destination_state, DestinationState::Partial);
-        assert_eq!(snapshot.files, 0);
-        assert!(snapshot.committed_roots.is_empty());
+            })
+            .await
+            .expect("source and destination workers must finish after the source size changes");
+        let summary = writer.finish().await.unwrap();
+        assert_eq!(summary.bytes, transferred);
+        assert_eq!(summary.files, 1);
+        assert_eq!(std::fs::metadata(&destination).unwrap().len(), transferred);
         assert_eq!(
-            std::fs::metadata(destination).unwrap().len(),
-            snapshot.bytes
+            std::fs::read(&destination).unwrap().len() as u64,
+            transferred
+        );
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "transfer_source_size_changed");
+        assert!(
+            warnings[0]
+                .message
+                .contains(&format!("reported {declared} bytes"))
+        );
+        assert!(
+            warnings[0]
+                .message
+                .contains(&format!("transferred {transferred} bytes"))
         );
         if grow {
-            assert!(
-                error.message.contains("more bytes than declared"),
-                "{error}"
-            );
-            assert_eq!(snapshot.bytes, declared);
+            assert_eq!(transferred, declared + 1);
         } else {
-            assert!(error.message.contains("declared"), "{error}");
-            assert!((1..declared).contains(&snapshot.bytes));
+            assert!((1..declared).contains(&transferred));
         }
     }
 }
@@ -1857,7 +1895,7 @@ async fn replace_prune_failure_keeps_completed_bytes_but_does_not_commit_the_roo
 }
 
 #[tokio::test]
-async fn raw_pieces_validate_plain_length_before_write_and_wait_for_compressed_end() {
+async fn raw_pieces_enforce_local_byte_limits_and_wait_for_compressed_end() {
     for compression in [TransferCompression::None, TransferCompression::Zstd] {
         let temp = tempfile::tempdir().unwrap();
         let destination = temp.path().join("pieces");
@@ -1897,7 +1935,9 @@ async fn raw_pieces_validate_plain_length_before_write_and_wait_for_compressed_e
     }
     let temp = tempfile::tempdir().unwrap();
     let destination = temp.path().join("length");
-    let (accept, writer) = prepare_import(&context(), request(&destination, 1))
+    let mut limits = context();
+    limits.limits.max_entry_bytes = 3;
+    let (accept, writer) = prepare_import(&limits, request(&destination, 1))
         .await
         .unwrap();
     writer

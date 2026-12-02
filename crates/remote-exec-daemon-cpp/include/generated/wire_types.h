@@ -349,7 +349,7 @@ struct EntryStart {
     std::string rel_path{};
     // Entry kind.
     EntryKind kind{};
-    // Size in bytes.
+    // Initial source size in bytes. The actual byte count ends at `EntryEnd`.
     std::uint64_t size{};
     // Unix mode, when known.
     Optional<std::uint32_t> mode{};
