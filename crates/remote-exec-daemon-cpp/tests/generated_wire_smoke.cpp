@@ -21,7 +21,7 @@
 using remote_exec::contract::MessageKind;
 using remote_exec::wire::EntryEnd;
 using remote_exec::wire::EntryStart;
-using remote_exec::wire::Error;
+using remote_exec::wire::ErrorReply;
 using remote_exec::wire::ExecOutputChunk;
 using remote_exec::wire::ForwardRegister;
 using remote_exec::wire::Hello;
@@ -341,10 +341,9 @@ bool check_fixed_error_vectors(const std::string& dir) {
         std::vector<std::uint8_t> bytes;
         if (!hex_decode(text, &bytes))
             return false;
-        remote_exec::wire::Error value;
+        remote_exec::wire::ErrorReply value;
         std::string error;
-        if (!remote_exec::id_tlv::decode(bytes, &value, 0U, &error)
-            || remote_exec::id_tlv::encode(value, 0U) != bytes)
+        if (!remote_exec::id_tlv::decode(bytes, &value, 0U, &error))
             return false;
         const auto opaque = value.details.get("future");
         if (!opaque || opaque->kind() != 200U
@@ -356,24 +355,25 @@ bool check_fixed_error_vectors(const std::string& dir) {
             if (!value.system.has || value.system.value.kind != "address_in_use"
                 || !value.system.value.os_code.has || value.system.value.os_code.value != 98)
                 return false;
+            if (remote_exec::id_tlv::encode(value, 0U) != bytes)
+                return false;
         } else if (name == "quota") {
             if (!value.quota.has || value.quota.value.scope != "broker"
                 || !value.quota.value.same_owner_sessions.has
                 || value.quota.value.same_owner_sessions.value != 3U)
                 return false;
+            if (remote_exec::id_tlv::encode(value, 0U) != bytes)
+                return false;
         } else if (name == "snapshot") {
-            if (!value.transfer.has || !value.transfer.value.outcome.as_snapshot()
-                || value.transfer.value.outcome.as_snapshot()->bytes != 3U
-                || !value.transfer.value.cleanup_error.has)
+            if (!value.transfer_result.has || !value.transfer_result.value.outcome.as_snapshot()
+                || value.transfer_result.value.outcome.as_snapshot()->bytes != 3U)
                 return false;
         } else if (name == "unconfirmed") {
-            if (!value.transfer.has || !value.transfer.value.outcome.as_unconfirmed()
-                || !value.transfer.value.cleanup_error.has)
+            if (!value.transfer_result.has || !value.transfer_result.value.outcome.as_unconfirmed())
                 return false;
         } else if (name == "forward") {
-            if (value.code != "port_read_failed" || !value.forward_cleanup.has
-                || value.forward_cleanup.value.unconfirmed.size() != 1U
-                || value.forward_cleanup.value.unconfirmed[0].roles.size() != 2U)
+            if (value.code != "port_read_failed" || value.transfer_result.has
+                || remote_exec::id_tlv::encode(value, 0U) == bytes)
                 return false;
         } else
             return false;
@@ -955,7 +955,7 @@ int main(int argc, char** argv) {
     );
     checked("check_integer_boundaries()", check_integer_boundaries());
     checked("check_closed_union_moves_large_payloads()", check_closed_union_moves_large_payloads());
-    checked("check<Error>(wire + \"/error.json\")", check<Error>(wire + "/error.json"));
+    checked("check<ErrorReply>(wire + \"/error.json\")", check<ErrorReply>(wire + "/error.json"));
     checked("check<Hello>(wire + \"/hello.json\")", check<Hello>(wire + "/hello.json"));
     checked("check<Welcome>(wire + \"/welcome.json\")", check<Welcome>(wire + "/welcome.json"));
     checked(

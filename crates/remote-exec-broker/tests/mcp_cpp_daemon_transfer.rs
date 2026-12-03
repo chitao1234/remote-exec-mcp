@@ -466,7 +466,7 @@ async fn transfer_files_cpp_rejects_equivalent_roots_before_mutation() {
         assert!(result.is_error, "{}", result.text_output());
         assert_eq!(result.structured_content["error"]["kind"], "conflict");
         assert_eq!(
-            result.structured_content["error"]["details"]["partial"]["destination_state"],
+            result.structured_content["transfer"]["destination"]["value"]["destination_state"],
             "unchanged"
         );
     }
@@ -587,7 +587,7 @@ async fn transfer_files_cpp_replaces_symlink_leaf_and_fail_preserves_dangling_li
     assert!(result.is_error, "{}", result.text_output());
     assert_eq!(result.structured_content["error"]["kind"], "conflict");
     assert_eq!(
-        result.structured_content["error"]["details"]["partial"]["destination_state"],
+        result.structured_content["transfer"]["destination"]["value"]["destination_state"],
         "unchanged"
     );
     assert!(
@@ -913,7 +913,7 @@ async fn transfer_files_entry_budget_is_enforced_by_the_endpoint_that_owns_it() 
             "{}",
             result.text_output()
         );
-        let partial = &result.structured_content["error"]["details"]["partial"];
+        let partial = &result.structured_content["transfer"]["destination"]["value"];
         assert!(partial.is_object(), "{}", result.structured_content);
         let completed_files = partial["files"].as_u64().unwrap();
         assert!(completed_files <= 1, "{}", result.structured_content);
@@ -998,7 +998,7 @@ async fn transfer_files_cpp_path_budget_applies_at_source_and_destination() {
             "{}",
             result.text_output()
         );
-        assert!(result.structured_content["error"]["details"]["partial"].is_object());
+        assert!(result.structured_content["transfer"]["destination"]["value"].is_object());
         assert!(!destination.join("long").exists());
         fixture.shutdown().await;
     }

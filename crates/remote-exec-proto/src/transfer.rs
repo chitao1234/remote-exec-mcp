@@ -3,16 +3,96 @@ use serde::{Deserialize, Serialize};
 
 use crate::wire;
 
+/// A transfer operation failure keeps its cause separate from destination and
+/// broker cleanup outcomes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransferFailure {
+    pub cause: crate::error::Error,
+    pub destination: crate::wire_contract::TransferOutcome,
+    /// Local failure while obtaining the destination result.
+    pub cleanup_error: Option<crate::error::Error>,
+}
+
+#[derive(Debug)]
+pub enum TransferReply {
+    Error(crate::error::Error),
+    Failure(TransferFailure),
+}
+
+impl TransferReply {
+    pub fn decode(body: &[u8], minor: u16) -> Result<Self, crate::id_tlv::value::CodecError> {
+        use crate::generated::messages::message;
+        crate::message_codec::decode::<message::Error>(body, minor).map(Self::from_error_reply)
+    }
+
+    pub fn from_error_reply(reply: crate::wire_contract::ErrorReply) -> Self {
+        let cause = crate::error::Error::from_wire(&reply);
+        match reply.transfer_result {
+            Some(result) => Self::Failure(TransferFailure {
+                cause,
+                destination: result.outcome,
+                cleanup_error: None,
+            }),
+            None => Self::Error(cause),
+        }
+    }
+
+    pub fn into_cause(self) -> crate::error::Error {
+        match self {
+            Self::Error(cause) => cause,
+            Self::Failure(failure) => failure.cause,
+        }
+    }
+}
+
+impl TransferFailure {
+    pub fn with_snapshot(
+        cause: crate::error::Error,
+        snapshot: crate::wire_contract::TransferComplete,
+    ) -> Self {
+        Self {
+            cause,
+            destination: crate::wire_contract::TransferOutcome::Snapshot(snapshot),
+            cleanup_error: None,
+        }
+    }
+
+    pub fn unconfirmed(
+        cause: crate::error::Error,
+        cleanup_error: Option<crate::error::Error>,
+    ) -> Self {
+        Self {
+            cause,
+            destination: crate::wire_contract::TransferOutcome::Unconfirmed(
+                crate::wire_contract::TransferUnconfirmed {},
+            ),
+            cleanup_error,
+        }
+    }
+
+    pub fn into_error_reply(self) -> crate::wire_contract::ErrorReply {
+        let mut reply: crate::wire_contract::ErrorReply = self.cause.into();
+        reply.transfer_result = Some(crate::wire_contract::TransferResult {
+            outcome: self.destination,
+        });
+        reply
+    }
+}
+
+impl std::fmt::Display for TransferFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.cause.fmt(formatter)
+    }
+}
+
+impl std::error::Error for TransferFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 mod warnings;
 pub use warnings::WarningAccumulator;
-
-/// Attach an authoritative destination snapshot without replacing the cause.
-pub fn with_partial(
-    error: crate::error::Error,
-    partial: &crate::wire_contract::TransferComplete,
-) -> crate::error::Error {
-    error.with_transfer_snapshot(partial.clone())
-}
 
 pub const DEFAULT_TRANSFER_MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 pub const DEFAULT_TRANSFER_MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;

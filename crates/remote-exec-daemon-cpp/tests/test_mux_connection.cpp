@@ -96,35 +96,19 @@ void test_typed_message_binding() {
     );
     TEST_ASSERT_EQ((decoded.daemon_session_id), (response.daemon_session_id));
 
-    remote_exec::wire::Error failure;
+    remote_exec::wire::ErrorReply failure;
     failure.kind = "invalid_input";
     failure.code = "bad_request";
     failure.message = "invalid request";
     const auto failed = MuxRpc::Result::failure(failure, 0U);
     TEST_ASSERT(failed.error() && failed.error()->code == failure.code);
     TEST_ASSERT_EQ((failed.error()->message), (failure.message));
-    failure.transfer.has = true;
-    failure.transfer.value.cleanup_error.has = true;
-    auto& cleanup = failure.transfer.value.cleanup_error.value;
-    cleanup.kind = "internal";
-    cleanup.code = "file_write_failed";
-    cleanup.message = "flushing destination failed: native device error";
-    failure.forward_cleanup.has = true;
-    remote_exec::wire::ForwardUnconfirmed side;
-    side.side = "listen";
-    side.roles.push_back(remote_exec::wire::ForwardRole::Listen);
-    side.error = cleanup;
-    failure.forward_cleanup.value.unconfirmed.push_back(side);
     const auto error_message = encode_message<MessageKind::Error>(failure, 0U);
     const auto decoded_error =
-        test_mux_peer::decode_tlv<remote_exec::wire::Error>(error_message.body());
+        test_mux_peer::decode_tlv<remote_exec::wire::ErrorReply>(error_message.body());
     TEST_ASSERT_EQ((decoded_error.message), (failure.message));
-    TEST_ASSERT_EQ((decoded_error.transfer.value.cleanup_error.value.message), (cleanup.message));
-    TEST_ASSERT_EQ(
-        (decoded_error.forward_cleanup.value.unconfirmed[0].error.message),
-        (cleanup.message)
-    );
-    remote_exec::wire::Error not_directory;
+    TEST_ASSERT(!decoded_error.transfer_result.has);
+    remote_exec::wire::ErrorReply not_directory;
     attach_errno(not_directory, ENOTDIR);
     TEST_ASSERT(not_directory.system.has);
     TEST_ASSERT_EQ((not_directory.system.value.kind), ("not_a_directory"));
@@ -974,7 +958,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(old, old_fd, timed_out, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(body).code), ("request_timeout"));
+        TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::ErrorReply>(body).code), ("request_timeout"));
         gate.release();
         const auto drained = std::make_shared<std::promise<void>>();
         auto ready = drained->get_future();
@@ -1309,7 +1293,7 @@ void test_handshake_control_and_metadata() {
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, client_fd, stream, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(body).code), ("exec_disabled"));
+        TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::ErrorReply>(body).code), ("exec_disabled"));
     }
 
     remote_exec::wire::Welcome welcome;
@@ -1359,7 +1343,7 @@ void test_handshake_control_and_metadata() {
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, client_fd, stream, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        const auto error = decode_tlv<remote_exec::wire::Error>(body);
+        const auto error = decode_tlv<remote_exec::wire::ErrorReply>(body);
         TEST_ASSERT_EQ((error.code), ("transcript_sink_disabled"));
         TEST_ASSERT_EQ((error.kind), ("unsupported"));
         Event closed;
@@ -1452,7 +1436,7 @@ void test_handshake_control_and_metadata() {
         remote_exec::mux::decode_envelope(error_event.data, &error_kind, &error_body, &consumed)
     );
     TEST_ASSERT_EQ((error_kind), (MessageKind::Error));
-    auto error = decode_tlv<remote_exec::wire::Error>(error_body);
+    auto error = decode_tlv<remote_exec::wire::ErrorReply>(error_body);
 
     TEST_ASSERT_EQ((error.kind), ("invalid_input"));
     TEST_ASSERT_EQ((error.code), ("bad_request"));
@@ -2001,7 +1985,7 @@ void test_transcript_sink_over_mux() {
     std::vector<std::uint8_t> pending;
     TEST_ASSERT(read_buffered(client, client_fd, sink, &pending, &kind, &body));
     if (kind == MessageKind::Error) {
-        const auto error = decode_tlv<remote_exec::wire::Error>(body);
+        const auto error = decode_tlv<remote_exec::wire::ErrorReply>(body);
         TEST_FAIL_MESSAGE(error.code + ": " + error.message);
     }
     TEST_ASSERT_EQ((kind), (MessageKind::TranscriptOpenResult));
@@ -2637,9 +2621,9 @@ void test_transfer_roundtrip_over_mux() {
             read_buffered(client, client_fd, id, &received, &received_kind, &received_body)
         );
         TEST_ASSERT_EQ((received_kind), (MessageKind::Error));
-        const auto error = decode_tlv<remote_exec::wire::Error>(received_body);
+        const auto error = decode_tlv<remote_exec::wire::ErrorReply>(received_body);
         TEST_ASSERT_EQ((error.code), (code));
-        TEST_ASSERT(error.transfer.has && error.transfer.value.outcome.as_snapshot());
+        TEST_ASSERT(error.transfer_result.has && error.transfer_result.value.outcome.as_snapshot());
 
         return error;
     };
@@ -2675,7 +2659,9 @@ void test_transfer_roundtrip_over_mux() {
         remote_exec::wire::TransferComplete()
     );
     TEST_ASSERT_EQ(
-        (expect_error(id, "bad_request").transfer.value.outcome.as_snapshot()->destination_state),
+        (expect_error(id, "bad_request")
+             .transfer_result.value.outcome.as_snapshot()
+             ->destination_state),
         (remote_exec::wire::DestinationState::Unchanged)
     );
     TEST_ASSERT(!test_fs::exists(root / "invalid-import"));
@@ -2720,7 +2706,7 @@ void test_transfer_roundtrip_over_mux() {
     send_tlv(client, client_fd, id, MessageKind::EntryStart, entry);
     send_tlv(client, client_fd, id, MessageKind::EntryEnd, std::vector<std::uint8_t>{0U});
     TEST_ASSERT_EQ(
-        (expect_error(id, "bad_request").transfer.value.outcome.as_snapshot()->files),
+        (expect_error(id, "bad_request").transfer_result.value.outcome.as_snapshot()->files),
         (0U)
     );
 
@@ -2756,7 +2742,7 @@ void test_transfer_roundtrip_over_mux() {
     TEST_ASSERT(client.write_stream(id, excess.data(), excess.size()));
     const auto limited = expect_error(id, "transfer_limit_exceeded");
     TEST_ASSERT_EQ((limited.kind), ("resource_exhausted"));
-    TEST_ASSERT_EQ((limited.transfer.value.outcome.as_snapshot()->bytes), (0U));
+    TEST_ASSERT_EQ((limited.transfer_result.value.outcome.as_snapshot()->bytes), (0U));
     entry.size = 5U;
 
     id = open_import(request, &accepted);
@@ -2765,7 +2751,7 @@ void test_transfer_roundtrip_over_mux() {
     TEST_ASSERT(client.finish_stream(id));
     pump(client, client_fd);
     TEST_ASSERT_EQ(
-        (expect_error(id, "bad_request").transfer.value.outcome.as_snapshot()->files),
+        (expect_error(id, "bad_request").transfer_result.value.outcome.as_snapshot()->files),
         (0U)
     );
 
@@ -2777,7 +2763,7 @@ void test_transfer_roundtrip_over_mux() {
     send_tlv(client, client_fd, id, MessageKind::EntryStart, entry);
     const auto data = remote_exec::mux::encode_envelope(MessageKind::RawData, string_bytes("abc"));
     TEST_ASSERT(client.write_stream(id, data.data(), data.size()));
-    remote_exec::wire::Error upstream;
+    remote_exec::wire::ErrorReply upstream;
     upstream.kind = "unavailable";
     upstream.code = "source_test_failure";
     upstream.message = "original source failure";
@@ -2794,8 +2780,8 @@ void test_transfer_roundtrip_over_mux() {
     TEST_ASSERT_EQ((error.retryable), (true));
     TEST_ASSERT_EQ((extension_string(error.details, "original")), ("preserved"));
     TEST_ASSERT_EQ((extension_string(error.details, "partial")), ("upstream extension"));
-    TEST_ASSERT_EQ((error.transfer.value.outcome.as_snapshot()->bytes), (3U));
-    TEST_ASSERT_EQ((error.transfer.value.outcome.as_snapshot()->files), (0U));
+    TEST_ASSERT_EQ((error.transfer_result.value.outcome.as_snapshot()->bytes), (3U));
+    TEST_ASSERT_EQ((error.transfer_result.value.outcome.as_snapshot()->files), (0U));
     TEST_ASSERT_EQ((read_text_file(root / "partial-import")), ("abc"));
 
     request.destination = (destination / "source" / "a.txt").string();
@@ -2806,10 +2792,10 @@ void test_transfer_roundtrip_over_mux() {
     const auto collision = expect_error(id, "transfer_destination_exists");
     TEST_ASSERT_EQ((collision.kind), ("conflict"));
     TEST_ASSERT_EQ(
-        (collision.transfer.value.outcome.as_snapshot()->destination_state),
+        (collision.transfer_result.value.outcome.as_snapshot()->destination_state),
         (remote_exec::wire::DestinationState::Unchanged)
     );
-    TEST_ASSERT_EQ((collision.transfer.value.outcome.as_snapshot()->files), (0U));
+    TEST_ASSERT_EQ((collision.transfer_result.value.outcome.as_snapshot()->files), (0U));
     TEST_ASSERT_EQ((read_text_file(destination / "source" / "a.txt")), ("hello"));
 
     // A queued ImportOpen remains read-only after reset, even though the pool
@@ -2985,7 +2971,7 @@ void test_exec_rpc_over_mux() {
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(client, client_fd, stream, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        const auto error = decode_tlv<remote_exec::wire::Error>(body);
+        const auto error = decode_tlv<remote_exec::wire::ErrorReply>(body);
         TEST_ASSERT_EQ((error.code), ("invalid_workdir"));
         TEST_ASSERT(error.system.has);
         TEST_ASSERT_EQ((error.system.value.kind), ("not_found"));
@@ -3155,7 +3141,7 @@ void test_exec_rpc_over_mux() {
         );
         TEST_ASSERT(read_one(client, client_fd, starting, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(body).code), ("request_timeout"));
+        TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::ErrorReply>(body).code), ("request_timeout"));
         const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
         while (exec.find_output(response.daemon_session_id) && platform::monotonic_ms() < deadline)
             platform::sleep_ms(1UL);
@@ -3401,7 +3387,10 @@ void test_exec_rpc_over_mux() {
     send_tlv(client, client_fd, incomplete_stream, MessageKind::ExecRelease, incomplete);
     TEST_ASSERT(read_one(client, client_fd, incomplete_stream, &terminal_kind, &terminal_body));
     TEST_ASSERT_EQ((terminal_kind), (MessageKind::Error));
-    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(terminal_body).code), ("bad_request"));
+    TEST_ASSERT_EQ(
+        (decode_tlv<remote_exec::wire::ErrorReply>(terminal_body).code),
+        ("bad_request")
+    );
     TEST_ASSERT(exec.find_output(terminal_session.daemon_session_id));
     const auto terminal_recovered =
         collect_exec(client, client_fd, terminal_session.daemon_session_id);
@@ -3431,7 +3420,10 @@ void test_exec_rpc_over_mux() {
     std::vector<std::uint8_t> body;
     TEST_ASSERT(read_one(client, client_fd, closed_stdin_stream, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
-    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(body).code), ("invalid_non_pty_input"));
+    TEST_ASSERT_EQ(
+        (decode_tlv<remote_exec::wire::ErrorReply>(body).code),
+        ("invalid_non_pty_input")
+    );
     {
         std::ofstream released(gate.string().c_str());
         released << "ready";
@@ -3466,7 +3458,7 @@ void test_exec_rpc_over_mux() {
         );
         TEST_ASSERT(read_one(client, client_fd, retired_stream, &kind, &body));
         if (kind == MessageKind::Error) {
-            retired = decode_tlv<remote_exec::wire::Error>(body).code == "unknown_session";
+            retired = decode_tlv<remote_exec::wire::ErrorReply>(body).code == "unknown_session";
         } else {
             TEST_ASSERT(client.reset_stream(retired_stream));
             pump(client, client_fd);
@@ -3483,7 +3475,7 @@ void test_exec_rpc_over_mux() {
     send_exec_write(client, client_fd, unknown_stream, write);
     TEST_ASSERT(read_one(client, client_fd, unknown_stream, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
-    const auto unknown = decode_tlv<remote_exec::wire::Error>(body);
+    const auto unknown = decode_tlv<remote_exec::wire::ErrorReply>(body);
     TEST_ASSERT_EQ((unknown.kind), ("not_found"));
     TEST_ASSERT_EQ((unknown.code), ("unknown_session"));
 
@@ -3523,7 +3515,7 @@ void test_exec_rpc_over_mux() {
     send_exec_write(client, client_fd, resize_stream, tty_write);
     TEST_ASSERT(read_one(client, client_fd, resize_stream, &kind, &body));
     TEST_ASSERT_EQ((kind), (MessageKind::Error));
-    const auto resize_error = decode_tlv<remote_exec::wire::Error>(body);
+    const auto resize_error = decode_tlv<remote_exec::wire::ErrorReply>(body);
     TEST_ASSERT_EQ((resize_error.code), ("tty_unsupported"));
 #endif
     tty_write.pty_size.has = false;
@@ -3628,7 +3620,7 @@ void test_exec_rpc_over_mux() {
     send_tlv(client, client_fd, release_stream, MessageKind::ExecRelease, abandoned);
     TEST_ASSERT(read_one(client, client_fd, release_stream, &kind, &body));
     TEST_ASSERT_EQ(kind, MessageKind::Error);
-    remote_exec::wire::Error cleanup_error;
+    remote_exec::wire::ErrorReply cleanup_error;
     TEST_ASSERT(
         remote_exec::id_tlv::decode(
             body,
@@ -4959,7 +4951,7 @@ void test_exec_global_cap_reports_daemon_details() {
             );
         });
         TEST_ASSERT(!provisional.has_error);
-        remote_exec::wire::Error error;
+        remote_exec::wire::ErrorReply error;
         const auto output =
             exec.authorized_output(provisional.response.daemon_session_id, owner_a, &error);
         TEST_ASSERT(output);
@@ -5004,7 +4996,7 @@ void test_exec_global_cap_reports_daemon_details() {
     }
     const auto first = start("sleep 30", owner_a);
     TEST_ASSERT(!first.has_error);
-    remote_exec::wire::Error auth_error;
+    remote_exec::wire::ErrorReply auth_error;
     TEST_ASSERT(exec.authorized_output(first.response.daemon_session_id, owner_a, &auth_error));
     TEST_ASSERT(!exec.authorized_output(first.response.daemon_session_id, owner_b, &auth_error));
     TEST_ASSERT_EQ((auth_error.code), ("unauthorized"));

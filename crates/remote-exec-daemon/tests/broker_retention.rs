@@ -55,7 +55,7 @@ async fn owner_expiry_joins_reader_while_escaped_descendant_keeps_the_pipe_open(
                 break;
             }
             assert_eq!(kind, MessageKind::Error);
-            let error: remote_exec_proto::wire_contract::Error =
+            let error: remote_exec_proto::wire_contract::ErrorReply =
                 remote_exec_test_support::wire::decode(&body, attempt.protocol_minor()).unwrap();
             assert_eq!(error.code, "exec_session_limit_exceeded");
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -90,7 +90,7 @@ async fn disconnected_owner_expiry_reclaims_running_and_unacknowledged_finished_
         let mut denied = create(&other, "true").await;
         let (kind, body) = read_frame(&mut denied).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
-        let error: remote_exec_proto::wire_contract::Error =
+        let error: remote_exec_proto::wire_contract::ErrorReply =
             remote_exec_test_support::wire::decode(&body, denied.protocol_minor()).unwrap();
         assert_eq!(error.code, "exec_session_limit_exceeded");
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -153,7 +153,7 @@ async fn an_unactivated_candidate_does_not_renew_disconnected_resource_retention
                 break;
             }
             assert_eq!(kind, MessageKind::Error);
-            let error: remote_exec_proto::wire_contract::Error =
+            let error: remote_exec_proto::wire_contract::ErrorReply =
                 remote_exec_test_support::wire::decode(&body, attempt.protocol_minor()).unwrap();
             assert_eq!(error.code, "exec_session_limit_exceeded");
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -246,7 +246,7 @@ async fn owner_expiry_returns_capacity_when_replay_removal_fails() {
                 break;
             }
             assert_eq!(kind, MessageKind::Error);
-            let error: remote_exec_proto::wire_contract::Error =
+            let error: remote_exec_proto::wire_contract::ErrorReply =
                 remote_exec_test_support::wire::decode(&body, attempt.protocol_minor()).unwrap();
             assert_eq!(error.code, "exec_session_limit_exceeded");
             tokio::time::sleep(Duration::from_millis(25)).await;

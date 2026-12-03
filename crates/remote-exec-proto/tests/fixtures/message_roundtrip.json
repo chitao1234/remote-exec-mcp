@@ -4,7 +4,7 @@
   "DatagramHeader": [{"peer": "127.0.0.1:59213", "length": 17}],
   "EntryEnd": [{}],
   "EntryStart": [{"root_index": 0, "rel_path": "a/b.txt", "kind": "file", "size": 5}, {"root_index": 0, "rel_path": "a/link", "kind": "symlink", "size": 0, "mode": 511, "symlink_target": "b.txt"}],
-  "Error": [{"kind": "invalid_input", "code": "bad_request", "message": "nope", "details": {"field": "path"}, "retryable": true, "retry_after_ms": 25, "target": "builder-a", "instance_id": "00112233445566778899aabbccddeeff", "operation": "exec_command", "request_id": "req_1"}],
+  "Error": [{"kind": "invalid_input", "code": "bad_request", "message": "nope", "details": {"field": "path"}, "retryable": true, "retry_after_ms": 25, "target": "builder-a", "instance_id": "00112233445566778899aabbccddeeff", "operation": "exec_command", "request_id": "req_1"}, {"kind": "invalid_input", "code": "transfer_failed", "message": "destination rejected input", "details": {}, "retryable": false, "transfer_result": {"outcome": {"kind": "snapshot", "value": {"entries": 1, "files": 1, "directories": 0, "bytes": 3, "destination_state": "partial", "committed_roots": ["a"]}}}}, {"kind": "unavailable", "code": "transfer_failed", "message": "destination outcome unknown", "details": {}, "retryable": true, "transfer_result": {"outcome": {"kind": "unconfirmed", "value": {}}}}],
   "ExecGap": [{"from_offset": 3, "to_offset": 100, "reason": "replay_overflow"}],
   "ExecOpen": [{"kind": "start", "value": {"cmd": "printf END", "tty": false}}, {"kind": "resume", "value": {"daemon_session_id": "private-session", "from_offset": 100}}],
   "ExecOpened": [{"daemon_session_id": "source-1", "daemon_instance_id": "inst_00000000000000000000000000000001", "warnings": [{"code": "quota", "message": "near limit"}]}],

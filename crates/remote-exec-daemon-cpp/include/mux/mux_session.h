@@ -153,7 +153,7 @@ private:
     void run_file_write(std::uint32_t stream_id);
     void close_file_write(std::uint32_t stream_id);
     void cancel_file_write(std::uint32_t stream_id);
-    void fail_file_write(std::uint32_t stream_id, const remote_exec::wire::Error& error);
+    void fail_file_write(std::uint32_t stream_id, const remote_exec::wire::ErrorReply& error);
     void dispatch_typed_rpc(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
@@ -213,7 +213,7 @@ private:
     void process_exec_input(std::uint32_t stream_id);
     void close_exec_input(std::uint32_t stream_id);
     void cancel_exec_input(std::uint32_t stream_id);
-    void fail_exec_input(std::uint32_t stream_id, const remote_exec::wire::Error& error);
+    void fail_exec_input(std::uint32_t stream_id, const remote_exec::wire::ErrorReply& error);
     void dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecOpen start);
     void dispatch_exec_control(
         std::uint32_t stream_id,
@@ -233,7 +233,7 @@ private:
         const std::string& message,
         bool retryable
     );
-    void send_wire_error(std::uint32_t stream_id, const remote_exec::wire::Error& error);
+    void send_wire_error(std::uint32_t stream_id, const remote_exec::wire::ErrorReply& error);
     void send_stream(
         std::uint32_t stream_id,
         mux_session_detail::EncodedMessage message,

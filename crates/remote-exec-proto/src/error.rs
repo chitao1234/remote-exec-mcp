@@ -9,10 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::generated::contract::ErrorKind;
 use crate::id_tlv::extensions::{ExtensionValue, Extensions};
 use crate::rpc::RpcErrorCode;
-use crate::wire_contract::{
-    ErrorSummary, ForwardCleanupContext, QuotaContext, SystemContext, TransferContext,
-    TransferOutcome, TransferUnconfirmed,
-};
+use crate::wire_contract::{QuotaContext, SystemContext};
 
 /// Stable wire code, or an opaque code that is not in the catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -78,12 +75,6 @@ pub struct Error {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     pub quota: Option<QuotaContext>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
-    pub transfer: Option<TransferContext>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(skip)]
-    pub forward_cleanup: Option<ForwardCleanupContext>,
 }
 
 impl Error {
@@ -102,8 +93,6 @@ impl Error {
             request_id: None,
             system: None,
             quota: None,
-            transfer: None,
-            forward_cleanup: None,
         }
     }
 
@@ -125,7 +114,7 @@ impl Error {
     }
 
     /// Decode the transport-neutral wire error into the richer host error.
-    pub fn from_wire(wire: &crate::wire_contract::Error) -> Self {
+    pub fn from_wire(wire: &crate::wire_contract::ErrorReply) -> Self {
         Self {
             kind: ErrorKind::from_wire_value(&wire.kind)
                 .or_else(|| RpcErrorCode::from_wire_value(&wire.code).map(RpcErrorCode::kind))
@@ -141,8 +130,6 @@ impl Error {
             request_id: wire.request_id.clone(),
             system: wire.system.clone(),
             quota: wire.quota.clone(),
-            transfer: wire.transfer.clone(),
-            forward_cleanup: wire.forward_cleanup.clone(),
         }
     }
 
@@ -181,112 +168,9 @@ impl Error {
         });
         self
     }
-    pub fn with_transfer_snapshot(
-        mut self,
-        snapshot: crate::wire_contract::TransferComplete,
-    ) -> Self {
-        let cleanup_error = self
-            .transfer
-            .take()
-            .and_then(|context| context.cleanup_error);
-        self.transfer = Some(TransferContext {
-            outcome: TransferOutcome::Snapshot(snapshot),
-            cleanup_error,
-        });
-        self
-    }
-    pub fn with_transfer_unconfirmed(mut self, cleanup_error: Option<&Self>) -> Self {
-        let cleanup_error = cleanup_error.map(Self::summary).or_else(|| {
-            self.transfer
-                .take()
-                .and_then(|context| context.cleanup_error)
-        });
-        self.transfer = Some(TransferContext {
-            outcome: TransferOutcome::Unconfirmed(TransferUnconfirmed {}),
-            cleanup_error,
-        });
-        self
-    }
-    /// Secondary cleanup diagnostics are leaves; the primary error remains the
-    /// owner of transfer/forward outcomes and is never replaced by this summary.
-    pub fn summary(&self) -> ErrorSummary {
-        ErrorSummary {
-            kind: self.kind.as_str().into(),
-            code: self.code.as_str().into(),
-            message: self.message.clone(),
-            retryable: self.retryable,
-            retry_after_ms: self.retry_after_ms,
-            target: self.target.clone(),
-            instance_id: self.instance_id.clone(),
-            operation: self.operation.clone(),
-            request_id: self.request_id.clone(),
-            details: self.details.clone(),
-            system: self.system.clone(),
-            quota: self.quota.clone(),
-        }
-    }
-
-    /// MCP/CLI projection. Internal codecs keep the fixed contexts typed and
-    /// never serialize these compatibility aliases.
+    /// MCP/CLI projection of error facts.
     pub fn public_details(&self) -> serde_json::Value {
-        let mut details = base_details(&self.details, self.system.as_ref(), self.quota.as_ref());
-        if let Some(context) = &self.transfer {
-            for name in [
-                "partial",
-                "entries_copied",
-                "files_copied",
-                "directories_copied",
-                "bytes_copied",
-                "destination_state",
-                "committed_paths",
-                "destination_outcome",
-                "destination_may_have_changed",
-                "cleanup_error",
-            ] {
-                details.remove(name);
-            }
-            match &context.outcome {
-                TransferOutcome::Snapshot(partial) => {
-                    details.insert("partial".into(), serde_json::json!(partial));
-                    details.insert("entries_copied".into(), partial.entries.into());
-                    details.insert("files_copied".into(), partial.files.into());
-                    details.insert("directories_copied".into(), partial.directories.into());
-                    details.insert("bytes_copied".into(), partial.bytes.into());
-                    details.insert(
-                        "destination_state".into(),
-                        serde_json::json!(partial.destination_state),
-                    );
-                    details.insert(
-                        "committed_paths".into(),
-                        serde_json::json!(partial.committed_roots),
-                    );
-                }
-                TransferOutcome::Unconfirmed(_) => {
-                    details.insert("destination_outcome".into(), "unconfirmed".into());
-                    details.insert("destination_may_have_changed".into(), true.into());
-                }
-            }
-            if let Some(cleanup) = &context.cleanup_error {
-                details.insert("cleanup_error".into(), summary_public(cleanup));
-            }
-        }
-        if let Some(context) = &self.forward_cleanup {
-            let pending: Vec<_> = context.unconfirmed.iter().map(|entry| {
-                let endpoint = if entry.roles.contains(&crate::wire_contract::ForwardRole::Listen) { &context.listen_endpoint } else { &context.connect_endpoint };
-                serde_json::json!({"side": entry.side, "roles": entry.roles, "endpoint": endpoint,
-                    "listen_endpoint": context.listen_endpoint, "connect_endpoint": context.connect_endpoint,
-                    "error": summary_public(&entry.error)})
-            }).collect();
-            if self.code.as_str() == RpcErrorCode::ForwardCleanupUnconfirmed.wire_value() {
-                details.insert("unconfirmed".into(), pending.into());
-            } else {
-                let code = RpcErrorCode::ForwardCleanupUnconfirmed;
-                details.insert("cleanup".into(), serde_json::json!({"kind": code.kind().as_str(), "code":code.wire_value(),
-                    "message":"local forward ended; remote resource release is unconfirmed", "retryable":code.retryable(),
-                    "details":{"unconfirmed":pending}}));
-            }
-        }
-        details.into()
+        base_details(&self.details, self.system.as_ref(), self.quota.as_ref()).into()
     }
 
     /// Attach the caller-selected target.
@@ -382,23 +266,6 @@ fn public_detail_value(details: serde_json::Value) -> Option<serde_json::Value> 
         .is_some_and(|fields| !fields.is_empty())
         .then_some(details)
 }
-fn summary_public(error: &ErrorSummary) -> serde_json::Value {
-    serde_json::to_value(PublicError {
-        kind: &error.kind,
-        code: &error.code,
-        message: &error.message,
-        details: public_detail_value(
-            base_details(&error.details, error.system.as_ref(), error.quota.as_ref()).into(),
-        ),
-        retryable: error.retryable,
-        retry_after_ms: error.retry_after_ms,
-        target: error.target.as_deref(),
-        instance_id: error.instance_id.as_deref(),
-        operation: error.operation.as_deref(),
-        request_id: error.request_id.as_deref(),
-    })
-    .expect("public error contains only JSON-compatible fields")
-}
 impl Serialize for Error {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         PublicError {
@@ -427,7 +294,7 @@ impl fmt::Display for Error {
     }
 }
 
-impl From<Error> for crate::wire_contract::Error {
+impl From<Error> for crate::wire_contract::ErrorReply {
     fn from(error: Error) -> Self {
         Self {
             kind: error.kind.as_str().into(),
@@ -442,13 +309,12 @@ impl From<Error> for crate::wire_contract::Error {
             request_id: error.request_id,
             system: error.system,
             quota: error.quota,
-            transfer: error.transfer,
-            forward_cleanup: error.forward_cleanup,
+            transfer_result: None,
         }
     }
 }
 
-impl From<&Error> for crate::wire_contract::Error {
+impl From<&Error> for crate::wire_contract::ErrorReply {
     fn from(error: &Error) -> Self {
         error.clone().into()
     }
@@ -460,7 +326,7 @@ impl std::error::Error for Error {}
 mod tests {
     use super::Error;
     use crate::generated::contract::ErrorKind;
-    use crate::wire_contract::Error as WireError;
+    use crate::wire_contract::ErrorReply as WireError;
 
     fn wire_error(kind: &str, code: &str, details: serde_json::Value) -> WireError {
         WireError {
@@ -476,8 +342,7 @@ mod tests {
             request_id: Some("req_1".to_string()),
             system: None,
             quota: None,
-            transfer: None,
-            forward_cleanup: None,
+            transfer_result: None,
         }
     }
 

@@ -395,35 +395,35 @@ presence = "required"
 id = 1
 presence = "required"
 
-[struct.Error]
-[struct.Error.fields.kind]
+[struct.ErrorReply]
+[struct.ErrorReply.fields.kind]
 id = 1
 presence = "required"
-[struct.Error.fields.code]
+[struct.ErrorReply.fields.code]
 id = 2
 presence = "required"
-[struct.Error.fields.message]
+[struct.ErrorReply.fields.message]
 id = 3
 presence = "required"
-[struct.Error.fields.details]
+[struct.ErrorReply.fields.details]
 id = 4
 presence = "defaulted"
-[struct.Error.fields.retryable]
+[struct.ErrorReply.fields.retryable]
 id = 5
 presence = "required"
-[struct.Error.fields.retry_after_ms]
+[struct.ErrorReply.fields.retry_after_ms]
 id = 6
 presence = "optional"
-[struct.Error.fields.target]
+[struct.ErrorReply.fields.target]
 id = 7
 presence = "optional"
-[struct.Error.fields.instance_id]
+[struct.ErrorReply.fields.instance_id]
 id = 8
 presence = "optional"
-[struct.Error.fields.operation]
+[struct.ErrorReply.fields.operation]
 id = 9
 presence = "optional"
-[struct.Error.fields.request_id]
+[struct.ErrorReply.fields.request_id]
 id = 10
 presence = "optional"
 
@@ -887,18 +887,16 @@ id = 4
 id = 5
 
 
-[struct.Error.fields.system]
+[struct.ErrorReply.fields.system]
 id = 11
 presence = "optional"
-[struct.Error.fields.quota]
+[struct.ErrorReply.fields.quota]
 id = 12
 presence = "optional"
-[struct.Error.fields.transfer]
+[struct.ErrorReply.fields.transfer_result]
 id = 13
 presence = "optional"
-[struct.Error.fields.forward_cleanup]
-id = 14
-presence = "optional"
+# Field 14 was broker-local forward cleanup state.
 
 [struct.SystemContext]
 [struct.SystemContext.fields.kind]
@@ -922,75 +920,14 @@ presence = "required"
 id = 3
 presence = "optional"
 
-[struct.ErrorSummary]
-[struct.ErrorSummary.fields.kind]
-id = 1
-presence = "required"
-[struct.ErrorSummary.fields.code]
-id = 2
-presence = "required"
-[struct.ErrorSummary.fields.message]
-id = 3
-presence = "required"
-[struct.ErrorSummary.fields.retryable]
-id = 4
-presence = "required"
-[struct.ErrorSummary.fields.retry_after_ms]
-id = 5
-presence = "optional"
-[struct.ErrorSummary.fields.target]
-id = 6
-presence = "optional"
-[struct.ErrorSummary.fields.instance_id]
-id = 7
-presence = "optional"
-[struct.ErrorSummary.fields.operation]
-id = 8
-presence = "optional"
-[struct.ErrorSummary.fields.request_id]
-id = 9
-presence = "optional"
-[struct.ErrorSummary.fields.system]
-id = 10
-presence = "optional"
-[struct.ErrorSummary.fields.quota]
-id = 11
-presence = "optional"
-[struct.ErrorSummary.fields.details]
-id = 12
-presence = "defaulted"
-
 [struct.TransferUnconfirmed]
 
-[struct.TransferContext]
-[struct.TransferContext.fields.outcome]
+[struct.TransferResult]
+[struct.TransferResult.fields.outcome]
 id = 1
 presence = "required"
-[struct.TransferContext.fields.cleanup_error]
-id = 2
-presence = "optional"
+# Field 2 was a secondary cleanup error.
 
-[struct.ForwardUnconfirmed]
-[struct.ForwardUnconfirmed.fields.side]
-id = 1
-presence = "required"
-[struct.ForwardUnconfirmed.fields.roles]
-id = 2
-presence = "required"
-[struct.ForwardUnconfirmed.fields.error]
-id = 3
-presence = "required"
-
-[struct.ForwardCleanupContext]
-[struct.ForwardCleanupContext.fields.listen_endpoint]
-id = 1
-presence = "required"
-[struct.ForwardCleanupContext.fields.connect_endpoint]
-id = 2
-presence = "required"
-[struct.ForwardCleanupContext.fields.unconfirmed]
-id = 3
-presence = "required"
 
 [enum.TransferOutcome]
 openness = "closed"

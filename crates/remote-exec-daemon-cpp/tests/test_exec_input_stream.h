@@ -67,7 +67,7 @@ inline void test_finite_exec_input_over_mux() {
                     + remote_exec::contract::message_kind_name(kind)
                     + "; body=" + std::to_string(body.size()) + " bytes";
                 if (kind == MessageKind::Error) {
-                    const auto error = decode_tlv<remote_exec::wire::Error>(body);
+                    const auto error = decode_tlv<remote_exec::wire::ErrorReply>(body);
                     diagnostic += "; " + error.code + ": " + error.message;
                 }
                 TEST_FAIL_MESSAGE(diagnostic);
@@ -76,7 +76,7 @@ inline void test_finite_exec_input_over_mux() {
         };
         const auto rejected_interrupt = [&](std::uint32_t stream) {
             const auto error =
-                decode_tlv<remote_exec::wire::Error>(response(stream, MessageKind::Error));
+                decode_tlv<remote_exec::wire::ErrorReply>(response(stream, MessageKind::Error));
             TEST_ASSERT_EQ((error.code), ("invalid_non_pty_input"));
             TEST_ASSERT_EQ((error.message), (""));
         };
@@ -113,7 +113,7 @@ inline void test_finite_exec_input_over_mux() {
         TEST_ASSERT(client.write_stream(truncated, raw_header.data(), 1U));
         finish(truncated);
         const auto truncated_error =
-            decode_tlv<remote_exec::wire::Error>(response(truncated, MessageKind::Error));
+            decode_tlv<remote_exec::wire::ErrorReply>(response(truncated, MessageKind::Error));
         TEST_ASSERT_EQ(
             (extension_string(truncated_error.details, "reason")),
             ("invalid_stdin_stream")
@@ -122,14 +122,15 @@ inline void test_finite_exec_input_over_mux() {
         write_data(short_body, "xxxxx");
         finish(short_body);
         const auto short_error =
-            decode_tlv<remote_exec::wire::Error>(response(short_body, MessageKind::Error));
+            decode_tlv<remote_exec::wire::ErrorReply>(response(short_body, MessageKind::Error));
         TEST_ASSERT(short_error.details.get("reason"));
         TEST_ASSERT_EQ((extension_string(short_error.details, "reason")), ("stdin_length"));
         const auto oversized_frame = begin(running.daemon_session_id, 0U);
         write_data(oversized_frame, "x");
         finish(oversized_frame);
-        const auto oversized_error =
-            decode_tlv<remote_exec::wire::Error>(response(oversized_frame, MessageKind::Error));
+        const auto oversized_error = decode_tlv<remote_exec::wire::ErrorReply>(
+            response(oversized_frame, MessageKind::Error)
+        );
         TEST_ASSERT_EQ(
             (extension_string(oversized_error.details, "reason")),
             ("stdin_frame_limit")
@@ -139,8 +140,9 @@ inline void test_finite_exec_input_over_mux() {
         unexpected.through_offset = 0U;
         send_tlv(client, peer.get(), unexpected_frame, MessageKind::ExecProgress, unexpected);
         finish(unexpected_frame);
-        const auto unexpected_error =
-            decode_tlv<remote_exec::wire::Error>(response(unexpected_frame, MessageKind::Error));
+        const auto unexpected_error = decode_tlv<remote_exec::wire::ErrorReply>(
+            response(unexpected_frame, MessageKind::Error)
+        );
         TEST_ASSERT_EQ(
             (extension_string(unexpected_error.details, "reason")),
             ("unexpected_stdin_frame")
@@ -281,7 +283,7 @@ inline void test_finite_exec_input_over_mux() {
             response(input, MessageKind::ExecWriteResponse);
             const auto late_input = begin(completed.daemon_session_id, 1U);
             const auto late_error =
-                decode_tlv<remote_exec::wire::Error>(response(late_input, MessageKind::Error));
+                decode_tlv<remote_exec::wire::ErrorReply>(response(late_input, MessageKind::Error));
             TEST_ASSERT_EQ((late_error.code), ("exec_session_exited"));
             TEST_ASSERT_EQ((late_error.message), (""));
             const auto captured = collect_exec(client, peer.get(), completed.daemon_session_id);

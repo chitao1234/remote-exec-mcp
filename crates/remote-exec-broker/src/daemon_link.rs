@@ -20,6 +20,7 @@ use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MI
 use remote_exec_proto::generated::messages::{Rpc, RpcRequest, RpcResponse, TlvMessage};
 use remote_exec_proto::id_tlv::value::{CodecError, Value};
 use remote_exec_proto::message_codec;
+use remote_exec_proto::transfer::{TransferFailure, TransferReply};
 use remote_exec_proto::wire_contract::{
     Activate, Activated, ExecOpen, ExecProgress, ExecRelease, ExecReleased, ExecResume, ExecStop,
     ExecStopped, ExecTakeover, ExportOpen, ForwardAccept, ForwardRegister, ForwardRegisterAck,
@@ -234,6 +235,18 @@ impl ForwardAcknowledgement for ForwardRegisterAck {
 impl ForwardAcknowledgement for ForwardRemoveAck {
     fn forward_id(&self) -> &str {
         &self.forward_id
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum TransferImportError {
+    Client(DaemonClientError),
+    Failure(TransferFailure),
+}
+
+impl From<DaemonClientError> for TransferImportError {
+    fn from(error: DaemonClientError) -> Self {
+        Self::Client(error)
     }
 }
 
@@ -625,7 +638,12 @@ impl DaemonLink {
                         .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
                     Ok((stream, roots))
                 }
-                MessageKind::Error => Err(transfer_wire_error(&body, minor)),
+                MessageKind::Error => match TransferReply::decode(&body, minor) {
+                    Ok(reply) => Err(DaemonClientError::Rpc {
+                        error: reply.into_cause(),
+                    }),
+                    Err(error) => Err(DaemonClientError::Decode(error.into())),
+                },
                 other => Err(DaemonClientError::Decode(anyhow::anyhow!(
                     "unexpected transfer export response {}",
                     other.name()
@@ -642,7 +660,7 @@ impl DaemonLink {
         &self,
         open: &ImportOpen,
         deadline: tokio::time::Instant,
-    ) -> Result<(TrackedMuxStream, TransferAccept), DaemonClientError> {
+    ) -> Result<(TrackedMuxStream, TransferAccept), TransferImportError> {
         let minor = self.protocol_minor;
         tokio::time::timeout_at(deadline, async {
             let mut stream = self.open_stream().await?;
@@ -655,14 +673,20 @@ impl DaemonLink {
             match kind {
                 MessageKind::TransferAccept => {
                     let accept = message_codec::decode::<msg::TransferAccept>(&body, minor)
-                        .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
+                        .map_err(|error| DaemonClientError::Decode(error.into()))?;
                     Ok((stream, accept))
                 }
-                MessageKind::Error => Err(transfer_wire_error(&body, minor)),
+                MessageKind::Error => match TransferReply::decode(&body, minor)
+                    .map_err(|error| DaemonClientError::Decode(error.into()))?
+                {
+                    TransferReply::Error(error) => Err(DaemonClientError::Rpc { error }.into()),
+                    TransferReply::Failure(failure) => Err(TransferImportError::Failure(failure)),
+                },
                 other => Err(DaemonClientError::Decode(anyhow::anyhow!(
                     "unexpected transfer import response {}",
                     other.name()
-                ))),
+                ))
+                .into()),
             }
         })
         .await
@@ -713,7 +737,7 @@ impl DaemonLink {
                 Ok(Some((stream, result)))
             }
             MessageKind::Error => {
-                let error: remote_exec_proto::wire_contract::Error =
+                let error: remote_exec_proto::wire_contract::ErrorReply =
                     message_codec::decode::<msg::Error>(&body, minor)
                         .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
                 Err(DaemonClientError::Rpc {
@@ -1611,15 +1635,6 @@ fn hex_id(bytes: &[u8; 16]) -> String {
         text.push(DIGITS[(byte & 0x0f) as usize] as char);
     }
     text
-}
-
-fn transfer_wire_error(body: &[u8], minor: u16) -> DaemonClientError {
-    match message_codec::decode::<msg::Error>(body, minor) {
-        Ok(error) => DaemonClientError::Rpc {
-            error: remote_exec_proto::error::Error::from_wire(&error),
-        },
-        Err(error) => DaemonClientError::Decode(anyhow::Error::from(error)),
-    }
 }
 
 fn remote_wire_error(body: &[u8], minor: u16) -> DaemonClientError {

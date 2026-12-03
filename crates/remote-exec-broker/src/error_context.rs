@@ -1,7 +1,7 @@
 use remote_exec_proto::error::Error;
 use remote_exec_proto::id_tlv::extensions::{ExtensionValue, Extensions};
 use remote_exec_proto::rpc::RpcErrorCode;
-use remote_exec_proto::wire_contract::{ErrorSummary, SystemContext};
+use remote_exec_proto::wire_contract::SystemContext;
 
 /// Context that callers add to a shared transport-error classification.
 #[derive(Clone, Copy)]
@@ -102,6 +102,15 @@ pub(crate) fn domain_error(error: &anyhow::Error) -> Option<Error> {
         .cloned()
 }
 
+pub(crate) fn transfer_failure(
+    error: &anyhow::Error,
+) -> Option<remote_exec_proto::transfer::TransferFailure> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<remote_exec_proto::transfer::TransferFailure>())
+        .cloned()
+}
+
 /// Render an error at the broker's public result boundary.
 pub(crate) fn render(mut error: Error) -> Error {
     let known = RpcErrorCode::from_wire_value(error.code.as_str()).is_some();
@@ -129,31 +138,7 @@ pub(crate) fn render(mut error: Error) -> Error {
             }
         }
     }
-    if let Some(cleanup) = error
-        .transfer
-        .as_mut()
-        .and_then(|result| result.cleanup_error.as_mut())
-    {
-        render_summary(cleanup);
-    }
-    if let Some(cleanup) = &mut error.forward_cleanup {
-        for side in &mut cleanup.unconfirmed {
-            render_summary(&mut side.error);
-        }
-    }
     error
-}
-
-fn render_summary(error: &mut ErrorSummary) {
-    if RpcErrorCode::from_wire_value(&error.code).is_some() || error.message.is_empty() {
-        error.message = message_with_native_context(
-            &error.code,
-            error.operation.as_deref(),
-            &mut error.details,
-            error.system.as_ref(),
-            &error.message,
-        );
-    }
 }
 
 // Presentation belongs to the broker, but endpoint diagnostics cannot be
@@ -533,8 +518,7 @@ mod tests {
             RpcErrorCode::FileWriteFailed,
             "FlushFileBuffers failed: device error 654",
         );
-        let error =
-            Error::new(RpcErrorCode::StdinClosed, cause).with_transfer_unconfirmed(Some(&cleanup));
+        let error = Error::new(RpcErrorCode::StdinClosed, cause);
         let rendered = render(error);
         assert_eq!(
             rendered.message,
@@ -547,13 +531,13 @@ mod tests {
                 .and_then(ExtensionValue::as_str),
             Some(cause)
         );
-        let cleanup_summary = rendered.transfer.unwrap().cleanup_error.unwrap();
+        let rendered_cleanup = render(cleanup.clone());
         assert_eq!(
-            cleanup_summary.message,
+            rendered_cleanup.message,
             format!("Could not write the file. {}", cleanup.message)
         );
         assert_eq!(
-            cleanup_summary
+            rendered_cleanup
                 .details
                 .get("native_message")
                 .and_then(ExtensionValue::as_str),

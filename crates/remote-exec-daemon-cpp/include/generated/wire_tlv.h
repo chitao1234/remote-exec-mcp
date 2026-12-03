@@ -842,313 +842,14 @@ template <> struct Codec<wire::TransferOutcome> {
         }
     }
 };
-template <> struct Codec<wire::ErrorSummary> {
-    using Type = wire::ErrorSummary;
-    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        (void)value;
-        (void)error;
-        if (!Codec<std::string>::check(value.kind, minor, error))
-            return false;
-        if (!Codec<std::string>::check(value.code, minor, error))
-            return false;
-        if (!Codec<std::string>::check(value.message, minor, error))
-            return false;
-        if (!Codec<bool>::check(value.retryable, minor, error))
-            return false;
-        if (value.retry_after_ms.has) {
-            if (!Codec<std::uint32_t>::check(value.retry_after_ms.value, minor, error))
-                return false;
-        }
-        if (value.target.has) {
-            if (!Codec<std::string>::check(value.target.value, minor, error))
-                return false;
-        }
-        if (value.instance_id.has) {
-            if (!Codec<std::string>::check(value.instance_id.value, minor, error))
-                return false;
-        }
-        if (value.operation.has) {
-            if (!Codec<std::string>::check(value.operation.value, minor, error))
-                return false;
-        }
-        if (value.request_id.has) {
-            if (!Codec<std::string>::check(value.request_id.value, minor, error))
-                return false;
-        }
-        if (value.system.has) {
-            if (!Codec<wire::SystemContext>::check(value.system.value, minor, error))
-                return false;
-        }
-        if (value.quota.has) {
-            if (!Codec<wire::QuotaContext>::check(value.quota.value, minor, error))
-                return false;
-        }
-        if (!value.details.empty()) {
-            if (!Codec<remote_exec::id_tlv::Extensions>::check(value.details, minor, error))
-                return false;
-        }
-        return true;
-    }
-    static std::size_t size(const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        std::size_t length = 0U;
-        length += field_size(1U, value.kind, minor);
-        length += field_size(2U, value.code, minor);
-        length += field_size(3U, value.message, minor);
-        length += field_size(4U, value.retryable, minor);
-        if (value.retry_after_ms.has) {
-            length += field_size(5U, value.retry_after_ms.value, minor);
-        }
-        if (value.target.has) {
-            length += field_size(6U, value.target.value, minor);
-        }
-        if (value.instance_id.has) {
-            length += field_size(7U, value.instance_id.value, minor);
-        }
-        if (value.operation.has) {
-            length += field_size(8U, value.operation.value, minor);
-        }
-        if (value.request_id.has) {
-            length += field_size(9U, value.request_id.value, minor);
-        }
-        if (value.system.has) {
-            length += field_size(10U, value.system.value, minor);
-        }
-        if (value.quota.has) {
-            length += field_size(11U, value.quota.value, minor);
-        }
-        if (!value.details.empty()) {
-            length += field_size(12U, value.details, minor);
-        }
-        return length;
-    }
-    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        (void)out;
-        field(out, 1U, value.kind, minor);
-        field(out, 2U, value.code, minor);
-        field(out, 3U, value.message, minor);
-        field(out, 4U, value.retryable, minor);
-        if (value.retry_after_ms.has) {
-            field(out, 5U, value.retry_after_ms.value, minor);
-        }
-        if (value.target.has) {
-            field(out, 6U, value.target.value, minor);
-        }
-        if (value.instance_id.has) {
-            field(out, 7U, value.instance_id.value, minor);
-        }
-        if (value.operation.has) {
-            field(out, 8U, value.operation.value, minor);
-        }
-        if (value.request_id.has) {
-            field(out, 9U, value.request_id.value, minor);
-        }
-        if (value.system.has) {
-            field(out, 10U, value.system.value, minor);
-        }
-        if (value.quota.has) {
-            field(out, 11U, value.quota.value, minor);
-        }
-        if (!value.details.empty()) {
-            field(out, 12U, value.details, minor);
-        }
-    }
-    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        Type value;
-        bool seen[12] = {};
-        Reader reader(bytes.data, bytes.size);
-        Field item;
-        for (;;) {
-            const auto result = reader.next(&item);
-            if (result == Result::End)
-                break;
-            if (result == Result::Invalid)
-                return invalid(error, "invalid field framing");
-            switch (item.id) {
-            case 1U:
-                if (seen[0])
-                    return invalid(error, "duplicate ErrorSummary.kind");
-                seen[0] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.kind,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 2U:
-                if (seen[1])
-                    return invalid(error, "duplicate ErrorSummary.code");
-                seen[1] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.code,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 3U:
-                if (seen[2])
-                    return invalid(error, "duplicate ErrorSummary.message");
-                seen[2] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.message,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 4U:
-                if (seen[3])
-                    return invalid(error, "duplicate ErrorSummary.retryable");
-                seen[3] = true;
-                if (!Codec<bool>::read(
-                        View{item.payload, item.length},
-                        &value.retryable,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 5U:
-                if (seen[4])
-                    return invalid(error, "duplicate ErrorSummary.retry_after_ms");
-                seen[4] = true;
-                if (!Codec<std::uint32_t>::read(
-                        View{item.payload, item.length},
-                        &value.retry_after_ms.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.retry_after_ms.has = true;
-                break;
-            case 6U:
-                if (seen[5])
-                    return invalid(error, "duplicate ErrorSummary.target");
-                seen[5] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.target.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.target.has = true;
-                break;
-            case 7U:
-                if (seen[6])
-                    return invalid(error, "duplicate ErrorSummary.instance_id");
-                seen[6] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.instance_id.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.instance_id.has = true;
-                break;
-            case 8U:
-                if (seen[7])
-                    return invalid(error, "duplicate ErrorSummary.operation");
-                seen[7] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.operation.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.operation.has = true;
-                break;
-            case 9U:
-                if (seen[8])
-                    return invalid(error, "duplicate ErrorSummary.request_id");
-                seen[8] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.request_id.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.request_id.has = true;
-                break;
-            case 10U:
-                if (seen[9])
-                    return invalid(error, "duplicate ErrorSummary.system");
-                seen[9] = true;
-                if (!Codec<wire::SystemContext>::read(
-                        View{item.payload, item.length},
-                        &value.system.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.system.has = true;
-                break;
-            case 11U:
-                if (seen[10])
-                    return invalid(error, "duplicate ErrorSummary.quota");
-                seen[10] = true;
-                if (!Codec<wire::QuotaContext>::read(
-                        View{item.payload, item.length},
-                        &value.quota.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.quota.has = true;
-                break;
-            case 12U:
-                if (seen[11])
-                    return invalid(error, "duplicate ErrorSummary.details");
-                seen[11] = true;
-                if (!Codec<remote_exec::id_tlv::Extensions>::read(
-                        View{item.payload, item.length},
-                        &value.details,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            default:
-                break;
-            }
-        }
-        if (!seen[0])
-            return invalid(error, "missing ErrorSummary.kind");
-        if (!seen[1])
-            return invalid(error, "missing ErrorSummary.code");
-        if (!seen[2])
-            return invalid(error, "missing ErrorSummary.message");
-        if (!seen[3])
-            return invalid(error, "missing ErrorSummary.retryable");
-        *out = std::move(value);
-        return true;
-    }
-};
-template <> struct Codec<wire::TransferContext> {
-    using Type = wire::TransferContext;
+template <> struct Codec<wire::TransferResult> {
+    using Type = wire::TransferResult;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
         (void)minor;
         (void)value;
         (void)error;
         if (!Codec<wire::TransferOutcome>::check(value.outcome, minor, error))
             return false;
-        if (value.cleanup_error.has) {
-            if (!Codec<wire::ErrorSummary>::check(value.cleanup_error.value, minor, error))
-                return false;
-        }
         return true;
     }
     static std::size_t size(const Type& value, std::uint16_t minor) {
@@ -1156,9 +857,6 @@ template <> struct Codec<wire::TransferContext> {
         (void)value;
         std::size_t length = 0U;
         length += field_size(1U, value.outcome, minor);
-        if (value.cleanup_error.has) {
-            length += field_size(2U, value.cleanup_error.value, minor);
-        }
         return length;
     }
     static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
@@ -1166,14 +864,11 @@ template <> struct Codec<wire::TransferContext> {
         (void)value;
         (void)out;
         field(out, 1U, value.outcome, minor);
-        if (value.cleanup_error.has) {
-            field(out, 2U, value.cleanup_error.value, minor);
-        }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[2] = {};
+        bool seen[1] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -1185,7 +880,7 @@ template <> struct Codec<wire::TransferContext> {
             switch (item.id) {
             case 1U:
                 if (seen[0])
-                    return invalid(error, "duplicate TransferContext.outcome");
+                    return invalid(error, "duplicate TransferResult.outcome");
                 seen[0] = true;
                 if (!Codec<wire::TransferOutcome>::read(
                         View{item.payload, item.length},
@@ -1195,277 +890,18 @@ template <> struct Codec<wire::TransferContext> {
                     ))
                     return false;
                 break;
-            case 2U:
-                if (seen[1])
-                    return invalid(error, "duplicate TransferContext.cleanup_error");
-                seen[1] = true;
-                if (!Codec<wire::ErrorSummary>::read(
-                        View{item.payload, item.length},
-                        &value.cleanup_error.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.cleanup_error.has = true;
-                break;
             default:
                 break;
             }
         }
         if (!seen[0])
-            return invalid(error, "missing TransferContext.outcome");
+            return invalid(error, "missing TransferResult.outcome");
         *out = std::move(value);
         return true;
     }
 };
-template <> struct Codec<wire::ForwardRole> {
-    using Type = wire::ForwardRole;
-    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        (void)value;
-        (void)error;
-        switch (value) {
-        case Type::Listen:
-            return true;
-        case Type::Connect:
-            return true;
-        }
-        return invalid(error, "invalid closed enum value");
-    }
-    static std::size_t size(const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        switch (value) {
-        case Type::Listen:
-            return varint_size(1U);
-        case Type::Connect:
-            return varint_size(2U);
-        }
-        throw std::invalid_argument("invalid closed enum value");
-    }
-    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        (void)out;
-        switch (value) {
-        case Type::Listen:
-            write_uvarint(out, 1U);
-            return;
-        case Type::Connect:
-            write_uvarint(out, 2U);
-            return;
-        }
-        throw std::invalid_argument("invalid closed enum value");
-    }
-    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        std::uint64_t id;
-        if (!scalar(bytes, &id, error))
-            return false;
-        switch (id) {
-        case 1U: {
-            *out = Type::Listen;
-            return true;
-        }
-        case 2U: {
-            *out = Type::Connect;
-            return true;
-        }
-        default:
-            return invalid(error, "unknown closed enum value");
-        }
-    }
-};
-template <> struct Codec<wire::ForwardUnconfirmed> {
-    using Type = wire::ForwardUnconfirmed;
-    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        (void)value;
-        (void)error;
-        if (!Codec<std::string>::check(value.side, minor, error))
-            return false;
-        if (!Codec<std::vector<wire::ForwardRole>>::check(value.roles, minor, error))
-            return false;
-        if (!Codec<wire::ErrorSummary>::check(value.error, minor, error))
-            return false;
-        return true;
-    }
-    static std::size_t size(const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        std::size_t length = 0U;
-        length += field_size(1U, value.side, minor);
-        length += field_size(2U, value.roles, minor);
-        length += field_size(3U, value.error, minor);
-        return length;
-    }
-    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        (void)out;
-        field(out, 1U, value.side, minor);
-        field(out, 2U, value.roles, minor);
-        field(out, 3U, value.error, minor);
-    }
-    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        Type value;
-        bool seen[3] = {};
-        Reader reader(bytes.data, bytes.size);
-        Field item;
-        for (;;) {
-            const auto result = reader.next(&item);
-            if (result == Result::End)
-                break;
-            if (result == Result::Invalid)
-                return invalid(error, "invalid field framing");
-            switch (item.id) {
-            case 1U:
-                if (seen[0])
-                    return invalid(error, "duplicate ForwardUnconfirmed.side");
-                seen[0] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.side,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 2U:
-                if (seen[1])
-                    return invalid(error, "duplicate ForwardUnconfirmed.roles");
-                seen[1] = true;
-                if (!Codec<std::vector<wire::ForwardRole>>::read(
-                        View{item.payload, item.length},
-                        &value.roles,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 3U:
-                if (seen[2])
-                    return invalid(error, "duplicate ForwardUnconfirmed.error");
-                seen[2] = true;
-                if (!Codec<wire::ErrorSummary>::read(
-                        View{item.payload, item.length},
-                        &value.error,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            default:
-                break;
-            }
-        }
-        if (!seen[0])
-            return invalid(error, "missing ForwardUnconfirmed.side");
-        if (!seen[1])
-            return invalid(error, "missing ForwardUnconfirmed.roles");
-        if (!seen[2])
-            return invalid(error, "missing ForwardUnconfirmed.error");
-        *out = std::move(value);
-        return true;
-    }
-};
-template <> struct Codec<wire::ForwardCleanupContext> {
-    using Type = wire::ForwardCleanupContext;
-    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        (void)value;
-        (void)error;
-        if (!Codec<std::string>::check(value.listen_endpoint, minor, error))
-            return false;
-        if (!Codec<std::string>::check(value.connect_endpoint, minor, error))
-            return false;
-        if (!Codec<std::vector<wire::ForwardUnconfirmed>>::check(value.unconfirmed, minor, error))
-            return false;
-        return true;
-    }
-    static std::size_t size(const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        std::size_t length = 0U;
-        length += field_size(1U, value.listen_endpoint, minor);
-        length += field_size(2U, value.connect_endpoint, minor);
-        length += field_size(3U, value.unconfirmed, minor);
-        return length;
-    }
-    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
-        (void)minor;
-        (void)value;
-        (void)out;
-        field(out, 1U, value.listen_endpoint, minor);
-        field(out, 2U, value.connect_endpoint, minor);
-        field(out, 3U, value.unconfirmed, minor);
-    }
-    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
-        (void)minor;
-        Type value;
-        bool seen[3] = {};
-        Reader reader(bytes.data, bytes.size);
-        Field item;
-        for (;;) {
-            const auto result = reader.next(&item);
-            if (result == Result::End)
-                break;
-            if (result == Result::Invalid)
-                return invalid(error, "invalid field framing");
-            switch (item.id) {
-            case 1U:
-                if (seen[0])
-                    return invalid(error, "duplicate ForwardCleanupContext.listen_endpoint");
-                seen[0] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.listen_endpoint,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 2U:
-                if (seen[1])
-                    return invalid(error, "duplicate ForwardCleanupContext.connect_endpoint");
-                seen[1] = true;
-                if (!Codec<std::string>::read(
-                        View{item.payload, item.length},
-                        &value.connect_endpoint,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            case 3U:
-                if (seen[2])
-                    return invalid(error, "duplicate ForwardCleanupContext.unconfirmed");
-                seen[2] = true;
-                if (!Codec<std::vector<wire::ForwardUnconfirmed>>::read(
-                        View{item.payload, item.length},
-                        &value.unconfirmed,
-                        minor,
-                        error
-                    ))
-                    return false;
-                break;
-            default:
-                break;
-            }
-        }
-        if (!seen[0])
-            return invalid(error, "missing ForwardCleanupContext.listen_endpoint");
-        if (!seen[1])
-            return invalid(error, "missing ForwardCleanupContext.connect_endpoint");
-        if (!seen[2])
-            return invalid(error, "missing ForwardCleanupContext.unconfirmed");
-        *out = std::move(value);
-        return true;
-    }
-};
-template <> struct Codec<wire::Error> {
-    using Type = wire::Error;
+template <> struct Codec<wire::ErrorReply> {
+    using Type = wire::ErrorReply;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
         (void)minor;
         (void)value;
@@ -1510,16 +946,8 @@ template <> struct Codec<wire::Error> {
             if (!Codec<wire::QuotaContext>::check(value.quota.value, minor, error))
                 return false;
         }
-        if (value.transfer.has) {
-            if (!Codec<wire::TransferContext>::check(value.transfer.value, minor, error))
-                return false;
-        }
-        if (value.forward_cleanup.has) {
-            if (!Codec<wire::ForwardCleanupContext>::check(
-                    value.forward_cleanup.value,
-                    minor,
-                    error
-                ))
+        if (value.transfer_result.has) {
+            if (!Codec<wire::TransferResult>::check(value.transfer_result.value, minor, error))
                 return false;
         }
         return true;
@@ -1556,11 +984,8 @@ template <> struct Codec<wire::Error> {
         if (value.quota.has) {
             length += field_size(12U, value.quota.value, minor);
         }
-        if (value.transfer.has) {
-            length += field_size(13U, value.transfer.value, minor);
-        }
-        if (value.forward_cleanup.has) {
-            length += field_size(14U, value.forward_cleanup.value, minor);
+        if (value.transfer_result.has) {
+            length += field_size(13U, value.transfer_result.value, minor);
         }
         return length;
     }
@@ -1596,17 +1021,14 @@ template <> struct Codec<wire::Error> {
         if (value.quota.has) {
             field(out, 12U, value.quota.value, minor);
         }
-        if (value.transfer.has) {
-            field(out, 13U, value.transfer.value, minor);
-        }
-        if (value.forward_cleanup.has) {
-            field(out, 14U, value.forward_cleanup.value, minor);
+        if (value.transfer_result.has) {
+            field(out, 13U, value.transfer_result.value, minor);
         }
     }
     static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
         (void)minor;
         Type value;
-        bool seen[14] = {};
+        bool seen[13] = {};
         Reader reader(bytes.data, bytes.size);
         Field item;
         for (;;) {
@@ -1618,7 +1040,7 @@ template <> struct Codec<wire::Error> {
             switch (item.id) {
             case 1U:
                 if (seen[0])
-                    return invalid(error, "duplicate Error.kind");
+                    return invalid(error, "duplicate ErrorReply.kind");
                 seen[0] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
@@ -1630,7 +1052,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 2U:
                 if (seen[1])
-                    return invalid(error, "duplicate Error.code");
+                    return invalid(error, "duplicate ErrorReply.code");
                 seen[1] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
@@ -1642,7 +1064,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 3U:
                 if (seen[2])
-                    return invalid(error, "duplicate Error.message");
+                    return invalid(error, "duplicate ErrorReply.message");
                 seen[2] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
@@ -1654,7 +1076,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 4U:
                 if (seen[3])
-                    return invalid(error, "duplicate Error.details");
+                    return invalid(error, "duplicate ErrorReply.details");
                 seen[3] = true;
                 if (!Codec<remote_exec::id_tlv::Extensions>::read(
                         View{item.payload, item.length},
@@ -1666,7 +1088,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 5U:
                 if (seen[4])
-                    return invalid(error, "duplicate Error.retryable");
+                    return invalid(error, "duplicate ErrorReply.retryable");
                 seen[4] = true;
                 if (!Codec<bool>::read(
                         View{item.payload, item.length},
@@ -1678,7 +1100,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 6U:
                 if (seen[5])
-                    return invalid(error, "duplicate Error.retry_after_ms");
+                    return invalid(error, "duplicate ErrorReply.retry_after_ms");
                 seen[5] = true;
                 if (!Codec<std::uint32_t>::read(
                         View{item.payload, item.length},
@@ -1691,7 +1113,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 7U:
                 if (seen[6])
-                    return invalid(error, "duplicate Error.target");
+                    return invalid(error, "duplicate ErrorReply.target");
                 seen[6] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
@@ -1704,7 +1126,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 8U:
                 if (seen[7])
-                    return invalid(error, "duplicate Error.instance_id");
+                    return invalid(error, "duplicate ErrorReply.instance_id");
                 seen[7] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
@@ -1717,7 +1139,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 9U:
                 if (seen[8])
-                    return invalid(error, "duplicate Error.operation");
+                    return invalid(error, "duplicate ErrorReply.operation");
                 seen[8] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
@@ -1730,7 +1152,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 10U:
                 if (seen[9])
-                    return invalid(error, "duplicate Error.request_id");
+                    return invalid(error, "duplicate ErrorReply.request_id");
                 seen[9] = true;
                 if (!Codec<std::string>::read(
                         View{item.payload, item.length},
@@ -1743,7 +1165,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 11U:
                 if (seen[10])
-                    return invalid(error, "duplicate Error.system");
+                    return invalid(error, "duplicate ErrorReply.system");
                 seen[10] = true;
                 if (!Codec<wire::SystemContext>::read(
                         View{item.payload, item.length},
@@ -1756,7 +1178,7 @@ template <> struct Codec<wire::Error> {
                 break;
             case 12U:
                 if (seen[11])
-                    return invalid(error, "duplicate Error.quota");
+                    return invalid(error, "duplicate ErrorReply.quota");
                 seen[11] = true;
                 if (!Codec<wire::QuotaContext>::read(
                         View{item.payload, item.length},
@@ -1769,42 +1191,29 @@ template <> struct Codec<wire::Error> {
                 break;
             case 13U:
                 if (seen[12])
-                    return invalid(error, "duplicate Error.transfer");
+                    return invalid(error, "duplicate ErrorReply.transfer_result");
                 seen[12] = true;
-                if (!Codec<wire::TransferContext>::read(
+                if (!Codec<wire::TransferResult>::read(
                         View{item.payload, item.length},
-                        &value.transfer.value,
+                        &value.transfer_result.value,
                         minor,
                         error
                     ))
                     return false;
-                value.transfer.has = true;
-                break;
-            case 14U:
-                if (seen[13])
-                    return invalid(error, "duplicate Error.forward_cleanup");
-                seen[13] = true;
-                if (!Codec<wire::ForwardCleanupContext>::read(
-                        View{item.payload, item.length},
-                        &value.forward_cleanup.value,
-                        minor,
-                        error
-                    ))
-                    return false;
-                value.forward_cleanup.has = true;
+                value.transfer_result.has = true;
                 break;
             default:
                 break;
             }
         }
         if (!seen[0])
-            return invalid(error, "missing Error.kind");
+            return invalid(error, "missing ErrorReply.kind");
         if (!seen[1])
-            return invalid(error, "missing Error.code");
+            return invalid(error, "missing ErrorReply.code");
         if (!seen[2])
-            return invalid(error, "missing Error.message");
+            return invalid(error, "missing ErrorReply.message");
         if (!seen[4])
-            return invalid(error, "missing Error.retryable");
+            return invalid(error, "missing ErrorReply.retryable");
         *out = std::move(value);
         return true;
     }
@@ -1815,7 +1224,7 @@ template <> struct Codec<wire::CaptureFailure> {
         (void)minor;
         (void)value;
         (void)error;
-        if (!Codec<wire::Error>::check(value.error, minor, error))
+        if (!Codec<wire::ErrorReply>::check(value.error, minor, error))
             return false;
         if (value.process_exit.has) {
             if (!Codec<wire::ProcessExit>::check(value.process_exit.value, minor, error))
@@ -1859,7 +1268,7 @@ template <> struct Codec<wire::CaptureFailure> {
                 if (seen[0])
                     return invalid(error, "duplicate CaptureFailure.error");
                 seen[0] = true;
-                if (!Codec<wire::Error>::read(
+                if (!Codec<wire::ErrorReply>::read(
                         View{item.payload, item.length},
                         &value.error,
                         minor,
@@ -2160,7 +1569,7 @@ template <> struct Codec<wire::ExecSourceLost> {
         if (!Codec<wire::ExecLossReason>::check(value.reason, minor, error))
             return false;
         if (value.error.has) {
-            if (!Codec<wire::Error>::check(value.error.value, minor, error))
+            if (!Codec<wire::ErrorReply>::check(value.error.value, minor, error))
                 return false;
         }
         if (value.known_terminal.has) {
@@ -2223,7 +1632,7 @@ template <> struct Codec<wire::ExecSourceLost> {
                 if (seen[1])
                     return invalid(error, "duplicate ExecSourceLost.error");
                 seen[1] = true;
-                if (!Codec<wire::Error>::read(
+                if (!Codec<wire::ErrorReply>::read(
                         View{item.payload, item.length},
                         &value.error.value,
                         minor,
@@ -3628,7 +3037,7 @@ template <> struct Codec<wire::ExecReadFailure> {
         (void)minor;
         (void)value;
         (void)error;
-        if (!Codec<wire::Error>::check(value.error, minor, error))
+        if (!Codec<wire::ErrorReply>::check(value.error, minor, error))
             return false;
         if (value.known_terminal.has) {
             if (!Codec<wire::SourceTerminal>::check(value.known_terminal.value, minor, error))
@@ -3672,7 +3081,7 @@ template <> struct Codec<wire::ExecReadFailure> {
                 if (seen[0])
                     return invalid(error, "duplicate ExecReadFailure.error");
                 seen[0] = true;
-                if (!Codec<wire::Error>::read(
+                if (!Codec<wire::ErrorReply>::read(
                         View{item.payload, item.length},
                         &value.error,
                         minor,
@@ -5449,6 +4858,64 @@ template <> struct Codec<wire::ForwardProtocol> {
         }
     }
 };
+template <> struct Codec<wire::ForwardRole> {
+    using Type = wire::ForwardRole;
+    static bool check(const Type& value, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        (void)value;
+        (void)error;
+        switch (value) {
+        case Type::Listen:
+            return true;
+        case Type::Connect:
+            return true;
+        }
+        return invalid(error, "invalid closed enum value");
+    }
+    static std::size_t size(const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        switch (value) {
+        case Type::Listen:
+            return varint_size(1U);
+        case Type::Connect:
+            return varint_size(2U);
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static void write(std::vector<std::uint8_t>* out, const Type& value, std::uint16_t minor) {
+        (void)minor;
+        (void)value;
+        (void)out;
+        switch (value) {
+        case Type::Listen:
+            write_uvarint(out, 1U);
+            return;
+        case Type::Connect:
+            write_uvarint(out, 2U);
+            return;
+        }
+        throw std::invalid_argument("invalid closed enum value");
+    }
+    static bool read(View bytes, Type* out, std::uint16_t minor, std::string* error) {
+        (void)minor;
+        std::uint64_t id;
+        if (!scalar(bytes, &id, error))
+            return false;
+        switch (id) {
+        case 1U: {
+            *out = Type::Listen;
+            return true;
+        }
+        case 2U: {
+            *out = Type::Connect;
+            return true;
+        }
+        default:
+            return invalid(error, "unknown closed enum value");
+        }
+    }
+};
 template <> struct Codec<wire::ForwardRegister> {
     using Type = wire::ForwardRegister;
     static bool check(const Type& value, std::uint16_t minor, std::string* error) {
@@ -5592,7 +5059,7 @@ template <> struct Codec<wire::ForwardRegisterAck> {
                 return false;
         }
         if (value.error.has) {
-            if (!Codec<wire::Error>::check(value.error.value, minor, error))
+            if (!Codec<wire::ErrorReply>::check(value.error.value, minor, error))
                 return false;
         }
         return true;
@@ -5664,7 +5131,7 @@ template <> struct Codec<wire::ForwardRegisterAck> {
                 if (seen[2])
                     return invalid(error, "duplicate ForwardRegisterAck.error");
                 seen[2] = true;
-                if (!Codec<wire::Error>::read(
+                if (!Codec<wire::ErrorReply>::read(
                         View{item.payload, item.length},
                         &value.error.value,
                         minor,

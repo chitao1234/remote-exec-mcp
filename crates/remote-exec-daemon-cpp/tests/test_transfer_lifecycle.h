@@ -246,7 +246,7 @@ void test_transfer_reply_encoding_never_truncates_a_destination_snapshot() {
     warning.code = "kept_warning";
     warning.message = "keep the destination warning";
     snapshot.warnings.push_back(warning);
-    remote_exec::wire::Error error;
+    remote_exec::wire::ErrorReply error;
     error.kind = "unavailable";
     error.code = "source_test_failure";
     error.retryable = true;
@@ -254,37 +254,40 @@ void test_transfer_reply_encoding_never_truncates_a_destination_snapshot() {
     error.system.value.kind = "other";
     error.system.value.os_code.has = true;
     error.system.value.os_code.value = EIO;
-    error.transfer.has = true;
-    error.transfer.value.outcome = remote_exec::wire::TransferOutcome::snapshot(snapshot);
+    error.transfer_result.has = true;
+    error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::snapshot(snapshot);
     // Model a native diagnostic which cannot be serialized, independently of
     // path conversion. The filesystem result itself is fully representable.
     error.message.assign(1U, char(0xff));
     const auto message = mux_session_detail::encode_transfer_error(error, 0U, 3U);
-    const auto decoded = decode_tlv<remote_exec::wire::Error>(message.body());
+    const auto decoded = decode_tlv<remote_exec::wire::ErrorReply>(message.body());
     TEST_ASSERT_EQ((decoded.kind), (error.kind));
     TEST_ASSERT_EQ((decoded.code), (error.code));
     TEST_ASSERT_EQ((decoded.retryable), (error.retryable));
     TEST_ASSERT(decoded.system.has && decoded.system.value.os_code.has);
     TEST_ASSERT_EQ((decoded.system.value.os_code.value), (EIO));
-    TEST_ASSERT(decoded.transfer.has && decoded.transfer.value.outcome.as_snapshot());
+    TEST_ASSERT(decoded.transfer_result.has && decoded.transfer_result.value.outcome.as_snapshot());
     TEST_ASSERT_EQ(
-        (remote_exec::id_tlv::encode(*decoded.transfer.value.outcome.as_snapshot(), 0U)),
+        (remote_exec::id_tlv::encode(*decoded.transfer_result.value.outcome.as_snapshot(), 0U)),
         (remote_exec::id_tlv::encode(snapshot, 0U))
     );
 
     // An unrepresentable result is reported as unconfirmed, never as a
     // truncated authoritative snapshot. No protocol or codec fault hook is used.
     snapshot.committed_roots[0].assign(1U, char(0xff));
-    error.transfer.value.outcome = remote_exec::wire::TransferOutcome::snapshot(snapshot);
+    error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::snapshot(snapshot);
     const auto unencodable = mux_session_detail::encode_transfer_error(error, 0U, 3U);
-    const auto unconfirmed = decode_tlv<remote_exec::wire::Error>(unencodable.body());
+    const auto unconfirmed = decode_tlv<remote_exec::wire::ErrorReply>(unencodable.body());
     TEST_ASSERT_EQ((unconfirmed.code), (error.code));
-    TEST_ASSERT(unconfirmed.transfer.value.outcome.as_unconfirmed());
+    TEST_ASSERT(unconfirmed.transfer_result.value.outcome.as_unconfirmed());
     TEST_ASSERT_EQ(
         (extension_string(unconfirmed.details, "reason")),
         ("transfer_result_encode_failed")
     );
-    TEST_ASSERT_EQ((error.transfer.value.outcome.as_snapshot()->committed_roots.size()), (1U));
+    TEST_ASSERT_EQ(
+        (error.transfer_result.value.outcome.as_snapshot()->committed_roots.size()),
+        (1U)
+    );
 }
 
 void test_large_transfer_error_keeps_committed_roots_and_releases_the_writer() {
@@ -324,12 +327,13 @@ void test_large_transfer_error_keeps_committed_roots_and_releases_the_writer() {
         if (importing)
             released->fetch_add(1U);
     });
-    remote_exec::wire::Error error;
+    remote_exec::wire::ErrorReply error;
     error.kind = "unavailable";
     error.code = "source_test_failure";
     error.retryable = true;
     const auto limit = static_cast<std::size_t>(remote_exec::contract::limits::kMaxEnvelopeBytes);
-    const auto overhead = remote_exec::id_tlv::Codec<remote_exec::wire::Error>::size(error, 0U);
+    const auto overhead =
+        remote_exec::id_tlv::Codec<remote_exec::wire::ErrorReply>::size(error, 0U);
     // Leave room for the message field's larger length varint. The endpoint's
     // destination snapshot takes the valid incoming Error past the frame limit.
     error.message.assign(limit - overhead - 8U, 'x');
@@ -337,10 +341,10 @@ void test_large_transfer_error_keeps_committed_roots_and_releases_the_writer() {
     const auto reply = fixture.reply(3U);
     TEST_ASSERT_EQ((reply.kind), (MessageKind::Error));
     TEST_ASSERT(reply.finish);
-    const auto failure = decode_tlv<remote_exec::wire::Error>(reply.body);
+    const auto failure = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
     TEST_ASSERT_EQ((failure.code), (error.code));
     TEST_ASSERT_EQ((failure.kind), (error.kind));
-    const auto snapshot = failure.transfer.value.outcome.as_snapshot();
+    const auto snapshot = failure.transfer_result.value.outcome.as_snapshot();
     TEST_ASSERT(snapshot);
     TEST_ASSERT_EQ((snapshot->files), (1U));
     TEST_ASSERT_EQ((snapshot->bytes), (4U));
@@ -514,7 +518,7 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
     on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
     const auto failed = fixture.reply(3U);
     TEST_ASSERT(failed.kind == MessageKind::Error && failed.finish);
-    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(failed.body).code), ("bad_request"));
+    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::ErrorReply>(failed.body).code), ("bad_request"));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         // The transfer handler has retired. A decoded suffix or queued wake
@@ -657,7 +661,7 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
             );
             if (reply.kind != MessageKind::Error)
                 continue;
-            const auto failure = decode_tlv<remote_exec::wire::Error>(reply.body);
+            const auto failure = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
             TEST_ASSERT(reply.finish);
             TEST_ASSERT_EQ((failure.code), ("transfer_source_unsupported"));
             std::string path;
@@ -693,7 +697,7 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
     });
     const auto reply = fixture.reply(3U);
     TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
-    const auto failure = decode_tlv<remote_exec::wire::Error>(reply.body);
+    const auto failure = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
     TEST_ASSERT_EQ((failure.code), ("sandbox_denied"));
     TEST_ASSERT_NE((extension_string(failure.details, "path").find("\\xFF")), (std::string::npos));
     fixture.import(5U);
@@ -713,7 +717,7 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
     const auto source_error = canonical.reply(3U);
     TEST_ASSERT_EQ((source_error.kind), (MessageKind::Error));
     TEST_ASSERT_EQ(
-        (decode_tlv<remote_exec::wire::Error>(source_error.body).code),
+        (decode_tlv<remote_exec::wire::ErrorReply>(source_error.body).code),
         ("transfer_source_unsupported")
     );
     remote_exec::wire::ImportOpen destination;
@@ -732,11 +736,11 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
     });
     const auto destination_error = canonical.reply(5U);
     TEST_ASSERT_EQ((destination_error.kind), (MessageKind::Error));
-    const auto rejected = decode_tlv<remote_exec::wire::Error>(destination_error.body);
+    const auto rejected = decode_tlv<remote_exec::wire::ErrorReply>(destination_error.body);
     TEST_ASSERT_EQ((rejected.code), ("transfer_destination_unsupported"));
-    TEST_ASSERT(rejected.transfer.has);
+    TEST_ASSERT(rejected.transfer_result.has);
     TEST_ASSERT_EQ(
-        (rejected.transfer.value.outcome.as_snapshot()->destination_state),
+        (rejected.transfer_result.value.outcome.as_snapshot()->destination_state),
         (remote_exec::wire::DestinationState::Unchanged)
     );
     TEST_ASSERT(!test_fs::exists(test_fs::path::physical(native_root.string() + "/new")));
@@ -855,11 +859,11 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
     fixture.feed(7U, MessageKind::EntryStart, entry);
     const auto rejected_reply = fixture.reply(7U);
     TEST_ASSERT_EQ((rejected_reply.kind), (MessageKind::Error));
-    const auto rejected = decode_tlv<remote_exec::wire::Error>(rejected_reply.body);
+    const auto rejected = decode_tlv<remote_exec::wire::ErrorReply>(rejected_reply.body);
     TEST_ASSERT_EQ((rejected.code), ("transfer_destination_unsupported"));
-    TEST_ASSERT(rejected.transfer.has);
+    TEST_ASSERT(rejected.transfer_result.has);
     TEST_ASSERT_EQ(
-        (rejected.transfer.value.outcome.as_snapshot()->destination_state),
+        (rejected.transfer_result.value.outcome.as_snapshot()->destination_state),
         (remote_exec::wire::DestinationState::Unchanged)
     );
     TEST_ASSERT_EQ((test_fs::read_file_bytes(kept)), ("keep"));

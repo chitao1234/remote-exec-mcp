@@ -885,7 +885,7 @@ async fn unconfirmed_close_releases_live_quota_and_preserves_the_terminal_result
         )
         .await;
     assert_eq!(
-        terminal.structured_content["forwards"][0]["error"]["code"],
+        terminal.structured_content["forwards"][0]["cleanup"]["unconfirmed"][0]["error"]["code"],
         "forward_cleanup_unconfirmed"
     );
     let listener = tokio::net::TcpListener::bind(endpoint)

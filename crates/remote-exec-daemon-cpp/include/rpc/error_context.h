@@ -12,9 +12,9 @@
 #include "rpc/file_request_utils.h"
 #include "rpc/rpc_failures.h"
 
-inline remote_exec::wire::Error rpc_failure(const char* code, const std::string& cause) {
+inline remote_exec::wire::ErrorReply rpc_failure(const char* code, const std::string& cause) {
     const auto spec = rpc_error_spec(code);
-    remote_exec::wire::Error error;
+    remote_exec::wire::ErrorReply error;
     error.kind = remote_exec::contract::error_kind_name(spec->kind);
     error.code = spec->wire;
     error.retryable = spec->retryable;
@@ -22,7 +22,7 @@ inline remote_exec::wire::Error rpc_failure(const char* code, const std::string&
     return error;
 }
 
-inline void attach_error_path(remote_exec::wire::Error& error, const std::string& path) {
+inline void attach_error_path(remote_exec::wire::ErrorReply& error, const std::string& path) {
     if (!path.empty() && !error.details.get("path"))
         error.details.set(
             "path",
@@ -30,7 +30,7 @@ inline void attach_error_path(remote_exec::wire::Error& error, const std::string
         );
 }
 
-inline void attach_errno(remote_exec::wire::Error& error, int code) {
+inline void attach_errno(remote_exec::wire::ErrorReply& error, int code) {
     if (!code)
         return;
     error.system.has = true;
@@ -47,7 +47,7 @@ inline void attach_errno(remote_exec::wire::Error& error, int code) {
 
 // Only the boundary which owns the result maps exceptions. Preserve domain
 // codes here; formatting an exception must not change its classification.
-inline remote_exec::wire::Error rpc_failure(const std::exception_ptr& failure) {
+inline remote_exec::wire::ErrorReply rpc_failure(const std::exception_ptr& failure) {
     try {
         if (failure)
             std::rethrow_exception(failure);
@@ -129,7 +129,7 @@ inline remote_exec::wire::Error rpc_failure(const std::exception_ptr& failure) {
 inline void report_rpc_failure(
     const char* component,
     std::uint32_t stream_id,
-    const remote_exec::wire::Error& error,
+    const remote_exec::wire::ErrorReply& error,
     const std::string& resource = {}
 ) {
     if (error.kind != "internal" || !log_enabled(LOG_ERROR))

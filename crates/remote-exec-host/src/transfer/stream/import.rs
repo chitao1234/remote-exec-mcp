@@ -9,7 +9,9 @@ use std::path::{Component, Path, PathBuf};
 
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::rpc::RpcErrorCode;
-use remote_exec_proto::transfer::{TransferCompression, TransferLimits, TransferOverwrite};
+use remote_exec_proto::transfer::{
+    TransferCompression, TransferFailure, TransferLimits, TransferOverwrite,
+};
 use remote_exec_proto::wire_contract::{
     DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferAccept,
     TransferComplete, TransferDestinationSymlinkMode, TransferMode,
@@ -59,7 +61,7 @@ struct WriterCommand {
     ack: Option<oneshot::Sender<Result<(), DomainError>>>,
 }
 
-type ImportOutcome = Result<TransferComplete, DomainError>;
+type ImportOutcome = Result<TransferComplete, TransferFailure>;
 
 /// Dropping the caller requests stopping; the supervised blocking worker owns
 /// closing files and publishing its immutable outcome after it actually exits.
@@ -123,8 +125,13 @@ impl ImportWriter {
         self.command(WriterOperation::EndEntry).await
     }
     pub async fn finish(&self) -> ImportOutcome {
-        self.command(WriterOperation::Finish).await?;
-        self.completed().await
+        match self.command(WriterOperation::Finish).await {
+            Ok(()) => self.completed().await,
+            Err(cause) => match self.completed().await {
+                Err(failure) => Err(failure),
+                Ok(snapshot) => Err(TransferFailure::with_snapshot(cause, snapshot)),
+            },
+        }
     }
     pub fn cancel(&self) {
         self.stop.cancel();
@@ -141,29 +148,32 @@ impl ImportWriter {
                 return result;
             }
             if outcome.changed().await.is_err() {
-                return Err(DomainError::internal(
-                    RpcErrorCode::Internal,
-                    "transfer writer outcome unavailable",
+                return Err(TransferFailure::unconfirmed(
+                    DomainError::internal(
+                        RpcErrorCode::Internal,
+                        "transfer writer outcome unavailable",
+                    ),
+                    None,
                 ));
             }
         }
     }
-    pub async fn fail(&self, error: DomainError) -> DomainError {
+    pub async fn fail(&self, error: DomainError) -> TransferFailure {
         let _ = self.command(WriterOperation::Stop(error)).await;
         match self.completed().await {
             Err(error) => error,
-            Ok(summary) => remote_exec_proto::transfer::with_partial(
+            Ok(summary) => TransferFailure::with_snapshot(
                 DomainError::new(
                     RpcErrorCode::TransferFailed,
                     "transfer ended before failure was received",
                 ),
-                &summary,
+                summary,
             ),
         }
     }
     async fn command(&self, operation: WriterOperation) -> Result<(), DomainError> {
         if let Some(result) = self.outcome.borrow().as_ref() {
-            return result.clone().map(|_| ());
+            return result.clone().map(|_| ()).map_err(|failure| failure.cause);
         }
         let (ack, rx) = oneshot::channel();
         if self
@@ -175,16 +185,24 @@ impl ImportWriter {
             .await
             .is_err()
         {
-            return self.completed().await.map(|_| ());
+            return self
+                .completed()
+                .await
+                .map(|_| ())
+                .map_err(|failure| failure.cause);
         }
         match rx.await {
             Ok(result) => result,
-            Err(_) => self.completed().await.map(|_| ()),
+            Err(_) => self
+                .completed()
+                .await
+                .map(|_| ())
+                .map_err(|failure| failure.cause),
         }
     }
     async fn enqueue(&self, operation: WriterOperation) -> Result<(), DomainError> {
         if let Some(result) = self.outcome.borrow().as_ref() {
-            return result.clone().map(|_| ());
+            return result.clone().map(|_| ()).map_err(|failure| failure.cause);
         }
         if self
             .command_tx
@@ -195,7 +213,11 @@ impl ImportWriter {
             .await
             .is_err()
         {
-            return self.completed().await.map(|_| ());
+            return self
+                .completed()
+                .await
+                .map(|_| ())
+                .map_err(|failure| failure.cause);
         }
         Ok(())
     }
@@ -217,7 +239,7 @@ fn check_cancel(stop: &CancellationToken) -> Result<(), TransferError> {
 pub async fn prepare_import(
     context: &TransferContext,
     request: ImportOpen,
-) -> Result<(TransferAccept, ImportWriter), DomainError> {
+) -> Result<(TransferAccept, ImportWriter), TransferFailure> {
     let context = context.clone();
     let (command_tx, command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -228,8 +250,7 @@ pub async fn prepare_import(
         let plan = match prepare_plan(&context, request, &worker_stop) {
             Ok(plan) => plan,
             Err(error) => {
-                let error =
-                    remote_exec_proto::transfer::with_partial(error.into(), &empty_partial(false));
+                let error = TransferFailure::with_snapshot(error.into(), empty_partial(false));
                 let _ = ready_tx.send(Err(error.clone()));
                 return Err(error);
             }
@@ -245,9 +266,12 @@ pub async fn prepare_import(
     // keeps the blocking task owned until all in-flight filesystem calls return.
     tokio::spawn(async move {
         let result = task.await.unwrap_or_else(|error| {
-            Err(DomainError::internal(
-                RpcErrorCode::Internal,
-                format!("transfer writer task failed: {error}"),
+            Err(TransferFailure::unconfirmed(
+                DomainError::internal(
+                    RpcErrorCode::Internal,
+                    format!("transfer writer task failed: {error}"),
+                ),
+                None,
             ))
         });
         outcome_tx.send_replace(Some(result));
@@ -257,9 +281,12 @@ pub async fn prepare_import(
         stop,
         outcome,
     };
-    let accept = ready_rx
-        .await
-        .map_err(|_| DomainError::internal(RpcErrorCode::Internal, "transfer prepare stopped"))??;
+    let accept = ready_rx.await.map_err(|_| {
+        TransferFailure::unconfirmed(
+            DomainError::internal(RpcErrorCode::Internal, "transfer prepare stopped"),
+            None,
+        )
+    })??;
     Ok((accept, writer))
 }
 
@@ -753,7 +780,7 @@ impl Writer {
             {
                 let error = self.failure(cancelled_error());
                 if let Some(ack) = command.ack {
-                    let _ = ack.send(Err(error.clone()));
+                    let _ = ack.send(Err(error.cause.clone()));
                 }
                 return Err(error);
             }
@@ -771,14 +798,19 @@ impl Writer {
                 WriterOperation::Finish => {
                     let result = self.finish().map_err(|error| self.failure(error.into()));
                     if let Some(ack) = ack {
-                        let _ = ack.send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                        let _ = ack.send(
+                            result
+                                .as_ref()
+                                .map(|_| ())
+                                .map_err(|failure| failure.cause.clone()),
+                        );
                     }
                     return result;
                 }
                 WriterOperation::Stop(error) => {
                     let error = self.failure(error);
                     if let Some(ack) = ack {
-                        let _ = ack.send(Err(error.clone()));
+                        let _ = ack.send(Err(error.cause.clone()));
                     }
                     return Err(error);
                 }
@@ -793,7 +825,7 @@ impl Writer {
                 Err(error) => {
                     let error = self.failure(error.into());
                     if let Some(ack) = ack {
-                        let _ = ack.send(Err(error.clone()));
+                        let _ = ack.send(Err(error.cause.clone()));
                     }
                     return Err(error);
                 }
@@ -802,7 +834,7 @@ impl Writer {
         Err(self.failure(cancelled_error()))
     }
 
-    fn failure(&mut self, error: DomainError) -> DomainError {
+    fn failure(&mut self, error: DomainError) -> TransferFailure {
         self.current.take();
         // Best-effort mode restoration releases what this failed operation
         // still owns. It must not revise the already determined partial result.
@@ -821,7 +853,7 @@ impl Writer {
                 }
             }
         }
-        remote_exec_proto::transfer::with_partial(error, &partial)
+        TransferFailure::with_snapshot(error, partial)
     }
 
     fn begin_root(&mut self, root_index: u32, name: &str) -> Result<(), TransferError> {

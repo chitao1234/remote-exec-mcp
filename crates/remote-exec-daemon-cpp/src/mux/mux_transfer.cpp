@@ -40,20 +40,20 @@ typename remote_exec::contract::MessageTraits<Kind>::Payload decode_body(
     return value;
 }
 
-remote_exec::wire::Error error_value(TransferRpcCode code, const std::string& message) {
-    remote_exec::wire::Error error;
+remote_exec::wire::ErrorReply error_value(TransferRpcCode code, const std::string& message) {
+    remote_exec::wire::ErrorReply error;
     error.kind = remote_exec::contract::error_kind_name(transfer_error_kind(code));
     error.code = transfer_error_code_name(code);
     error.message = utf8_text::diagnostic(message);
     return error;
 }
 
-void add_partial(
-    remote_exec::wire::Error& error,
+void set_destination_result(
+    remote_exec::wire::ErrorReply& error,
     const remote_exec::wire::TransferComplete& partial
 ) {
-    error.transfer.has = true;
-    error.transfer.value.outcome = remote_exec::wire::TransferOutcome::snapshot(partial);
+    error.transfer_result.has = true;
+    error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::snapshot(partial);
 }
 
 using TransferFrame = PendingSend;
@@ -259,11 +259,11 @@ private:
         const auto done = work->done;
         loop->post([work, result, done]() { done(work, result); });
     }
-    void failed(TransferResult& result, remote_exec::wire::Error error) {
+    void failed(TransferResult& result, remote_exec::wire::ErrorReply error) {
         if (importing) {
             if (writer) {
                 try {
-                    add_partial(error, writer->abort());
+                    set_destination_result(error, writer->abort());
                 } catch (...) {
                     REMOTE_EXEC_CPP_LOG(
                         LOG_WARN,
@@ -271,14 +271,14 @@ private:
                         std::string("partial summary failed: ")
                             + exception_message(std::current_exception())
                     );
-                    error.transfer.has = true;
-                    error.transfer.value.outcome =
+                    error.transfer_result.has = true;
+                    error.transfer_result.value.outcome =
                         remote_exec::wire::TransferOutcome::unconfirmed({});
                 }
             } else {
                 remote_exec::wire::TransferComplete partial;
                 partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
-                add_partial(error, partial);
+                set_destination_result(error, partial);
             }
         }
         error.operation.has = true;
@@ -407,7 +407,7 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
         error.retryable = true;
         remote_exec::wire::TransferComplete partial;
         partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
-        add_partial(error, partial);
+        set_destination_result(error, partial);
         send_wire_error(stream_id, error);
         streams_.erase(stream_id);
         return;
@@ -415,12 +415,12 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
     remote_exec::wire::ImportOpen open;
     try {
         open = decode_body<remote_exec::contract::MessageKind::ImportOpen>(body, protocol_minor_);
-    } catch (const std::exception& failure) {
+    } catch (const std::exception&) {
         auto error =
             error_value(TransferRpcCode::BadRequest, exception_message(std::current_exception()));
         remote_exec::wire::TransferComplete partial;
         partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
-        add_partial(error, partial);
+        set_destination_result(error, partial);
         send_wire_error(stream_id, error);
         streams_.erase(stream_id);
         return;
@@ -837,7 +837,8 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                         body,
                         backend.protocol_minor
                     );
-                    add_partial(error, backend.writer->abort());
+                    error.transfer_result = {};
+                    set_destination_result(error, backend.writer->abort());
                     result.kind = TransferResult::Kind::Failed;
                     result.output.reset(new TransferFrame(frame(
                         encode_transfer_error(

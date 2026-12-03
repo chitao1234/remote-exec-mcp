@@ -854,7 +854,7 @@ void test_transcript_create_conflict_is_a_stream_error_and_resume_remains_usable
     fixture.open(5U, "collision", false);
     const auto rejected = fixture.reply(5U);
     TEST_ASSERT_EQ((rejected.kind), (MessageKind::Error));
-    const auto error = decode_tlv<remote_exec::wire::Error>(rejected.body);
+    const auto error = decode_tlv<remote_exec::wire::ErrorReply>(rejected.body);
     TEST_ASSERT(error.code == "transcript_exists" && error.kind == "conflict");
     fixture.append(3U, 0U, "kept");
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
@@ -900,7 +900,7 @@ void test_transcript_open_sink_continues_after_retention_and_reports_retained_ba
     const auto missing = fixture.reply(7U);
     TEST_ASSERT_EQ((missing.kind), (MessageKind::Error));
     TEST_ASSERT_EQ(
-        (decode_tlv<remote_exec::wire::Error>(missing.body).code),
+        (decode_tlv<remote_exec::wire::ErrorReply>(missing.body).code),
         ("transcript_not_found")
     );
     TEST_ASSERT(!test_fs::exists(owner / "unavailable.log"));
@@ -927,7 +927,7 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
                  }()));
     const auto missing = fixture.reply(3U);
     TEST_ASSERT_EQ((missing.kind), (MessageKind::Error));
-    const auto missing_error = decode_tlv<remote_exec::wire::Error>(missing.body);
+    const auto missing_error = decode_tlv<remote_exec::wire::ErrorReply>(missing.body);
     TEST_ASSERT(missing_error.code == "transcript_not_found" && missing_error.kind == "not_found");
     TEST_ASSERT(!test_fs::exists(owner / "expired-read.log"));
 
@@ -959,7 +959,7 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
         const auto damaged = fixture.reply(request.first);
         TEST_ASSERT_EQ((damaged.kind), (MessageKind::Error));
         TEST_ASSERT_EQ(
-            (decode_tlv<remote_exec::wire::Error>(damaged.body).code),
+            (decode_tlv<remote_exec::wire::ErrorReply>(damaged.body).code),
             ("internal_error")
         );
     }

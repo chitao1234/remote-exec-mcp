@@ -13,12 +13,12 @@ use remote_exec_proto::port_forward::{
     ForwardId, PortForwardProtoError, ensure_nonzero_connect_endpoint, normalize_endpoint,
 };
 use remote_exec_proto::public::{
-    ForwardPortProtocol as PublicForwardPortProtocol, ForwardPortSpec,
+    ForwardCleanupResult, ForwardPortProtocol as PublicForwardPortProtocol, ForwardPortSpec,
+    ForwardUnconfirmed,
 };
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
-    DatagramHeader, ForwardCleanupContext, ForwardDial, ForwardProtocol, ForwardRegister,
-    ForwardRole, ForwardUnconfirmed,
+    DatagramHeader, ForwardDial, ForwardProtocol, ForwardRegister, ForwardRole,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
@@ -445,7 +445,7 @@ async fn cleanup_forward(
     record: Arc<super::super::store::ForwardRecordPermit>,
     deadline: tokio::time::Instant,
     registration: &MuxForwardRegistration,
-) -> Option<DomainError> {
+) -> Option<ForwardCleanupResult> {
     let listen_receipt = receipts
         .listen
         .lock()
@@ -496,21 +496,14 @@ async fn cleanup_forward(
             unconfirmed.push(ForwardUnconfirmed {
                 side: side.name().into(),
                 roles,
-                error: error.summary(),
+                error,
             });
         }
     }
-    (!unconfirmed.is_empty()).then(|| {
-        let mut error = DomainError::new(
-            RpcErrorCode::ForwardCleanupUnconfirmed,
-            "local forward ended; remote resource release is unconfirmed",
-        );
-        error.forward_cleanup = Some(ForwardCleanupContext {
-            listen_endpoint: registration.listen_endpoint.clone(),
-            connect_endpoint: registration.connect_endpoint.clone(),
-            unconfirmed,
-        });
-        error
+    (!unconfirmed.is_empty()).then(|| ForwardCleanupResult {
+        listen_endpoint: registration.listen_endpoint.clone(),
+        connect_endpoint: registration.connect_endpoint.clone(),
+        unconfirmed,
     })
 }
 

@@ -421,7 +421,7 @@ encoding = "bootstrap"
 [[message]]
 name = "Error"
 id = 3
-payload = "wire_contract::Error"
+payload = "wire_contract::ErrorReply"
 
 [[message]]
 name = "ExecOutputChunk"

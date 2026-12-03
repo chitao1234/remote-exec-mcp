@@ -108,8 +108,18 @@ impl ToolCallOutput {
 
 pub fn tool_error(error: Error) -> CallToolResult {
     let context = crate::request_context::current();
+    let error = render_tool_error(error, context.as_ref());
+    let mut result = error_content(error.render_text(), context.as_ref());
+    result.structured_content = Some(serde_json::json!({ "error": error }));
+    result
+}
+
+fn render_tool_error(
+    error: Error,
+    context: Option<&crate::request_context::RequestContextSnapshot>,
+) -> Error {
     let mut error = crate::error_context::render(error);
-    if let Some(context) = &context {
+    if let Some(context) = context {
         error.operation = Some(context.tool().to_string());
         if error.target.is_none() {
             error.target = context.target().map(str::to_string);
@@ -118,24 +128,83 @@ pub fn tool_error(error: Error) -> CallToolResult {
             error.request_id = Some(context.request_id().to_string());
         }
     }
-    let text = match &context {
-        Some(context) => format_correlated_error(&error.render_text(), context),
-        None => error.render_text(),
+    error
+}
+
+fn error_content(
+    text: String,
+    context: Option<&crate::request_context::RequestContextSnapshot>,
+) -> CallToolResult {
+    let text = match context {
+        Some(context) => format_correlated_error(&text, context),
+        None => text,
     };
-    let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
-    result.structured_content = Some(serde_json::json!({ "error": error }));
-    result
+    CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
 fn format_tool_error_without_logging(
     err: anyhow::Error,
     include_structured_content: bool,
 ) -> CallToolResult {
+    if let Some(failure) = crate::error_context::transfer_failure(&err) {
+        return format_transfer_failure(failure, include_structured_content);
+    }
     let mut result = tool_error(extract_error(&err));
     if !include_structured_content {
         result.structured_content = None;
     }
     result
+}
+
+fn format_transfer_failure(
+    failure: remote_exec_proto::transfer::TransferFailure,
+    include_structured_content: bool,
+) -> CallToolResult {
+    let context = crate::request_context::current();
+    let error = render_tool_error(failure.cause, context.as_ref());
+    let cleanup_error = failure.cleanup_error.map(crate::error_context::render);
+    let mut text = error.render_text();
+    text.push('\n');
+    text.push_str(&transfer_destination_text(&failure.destination));
+    if let Some(cleanup) = &cleanup_error {
+        text.push_str("\nBroker cleanup failed: ");
+        text.push_str(&cleanup.render_text());
+    }
+    let mut result = error_content(text, context.as_ref());
+    if include_structured_content {
+        result.structured_content = Some(serde_json::json!({
+            "error": error,
+            "transfer": {
+                "destination": failure.destination,
+                "cleanup_error": cleanup_error,
+            }
+        }));
+    }
+    result
+}
+
+fn transfer_destination_text(
+    destination: &remote_exec_proto::wire_contract::TransferOutcome,
+) -> String {
+    use remote_exec_proto::wire_contract::{DestinationState, TransferOutcome};
+
+    match destination {
+        TransferOutcome::Snapshot(snapshot) => format!(
+            "Destination result: {} after copying {} files, {} directories, and {} bytes. Committed roots: {}.",
+            match snapshot.destination_state {
+                DestinationState::Unchanged => "unchanged",
+                DestinationState::Created => "created",
+                DestinationState::Merged => "merged",
+                DestinationState::Replaced => "replaced",
+                DestinationState::Partial => "partial",
+            },
+            snapshot.files,
+            snapshot.directories,
+            snapshot.bytes,
+            snapshot.committed_roots.join(", ")
+        ),
+        TransferOutcome::Unconfirmed(_) => "Destination result is unconfirmed.".to_string(),
+    }
 }
 
 fn extract_error(err: &anyhow::Error) -> Error {

@@ -50,7 +50,7 @@ pub mod message {
     #[derive(Debug, Clone, Copy)]
     pub struct Error;
     impl Message for Error {
-        type Payload = crate::wire_contract::Error;
+        type Payload = crate::wire_contract::ErrorReply;
         const KIND: MessageKind = MessageKind::Error;
     }
     impl TlvMessage for Error {}

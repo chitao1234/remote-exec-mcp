@@ -109,7 +109,7 @@ inline void test_fin_must_match_declared_content_and_complete_frame() {
         on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
         const auto reply = fixture.reply(3U);
         TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
-        const auto error = decode_tlv<remote_exec::wire::Error>(reply.body);
+        const auto error = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
         TEST_ASSERT_EQ((error.code), ("bad_request"));
         TEST_ASSERT_EQ(
             (extension_string(error.details, "reason")),

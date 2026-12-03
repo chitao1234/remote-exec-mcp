@@ -45,6 +45,7 @@ fn add(store: &PortForwardStore, name: &str, state: RuntimeState) -> ForwardId {
 fn finished(reason: FinishReason) -> RuntimeState {
     RuntimeState::Finished {
         reason,
+        cleanup: None,
         expires_at: None,
     }
 }
@@ -311,6 +312,7 @@ async fn shutdown_closes_live_owner_when_expired_finished_history_exists() {
         "expired",
         RuntimeState::Finished {
             reason: FinishReason::RequestedClose,
+            cleanup: None,
             expires_at: Some(Instant::now() - Duration::from_secs(1)),
         },
     );
@@ -358,32 +360,25 @@ async fn unconfirmed_cleanup_finishes_once_and_preserves_original_failure() {
                 .map(FinishReason::Failed)
                 .unwrap_or(FinishReason::RequestedClose),
         );
-        let mut cleanup = DomainError::new(
-            RpcErrorCode::ForwardCleanupUnconfirmed,
-            "remote removal is unconfirmed",
-        );
-        cleanup.forward_cleanup = Some(remote_exec_proto::wire_contract::ForwardCleanupContext {
+        let cleanup = remote_exec_proto::public::ForwardCleanupResult {
             listen_endpoint: "127.0.0.1:1".into(),
             connect_endpoint: "127.0.0.1:2".into(),
-            unconfirmed: vec![remote_exec_proto::wire_contract::ForwardUnconfirmed {
+            unconfirmed: vec![remote_exec_proto::public::ForwardUnconfirmed {
                 side: "listen".into(),
                 roles: vec![remote_exec_proto::wire_contract::ForwardRole::Listen],
-                error: DomainError::new(RpcErrorCode::DaemonUnavailable, "disconnected").summary(),
+                error: DomainError::new(RpcErrorCode::DaemonUnavailable, "disconnected"),
             }],
-        });
+        };
         store.finished(&id, Some(cleanup.clone()));
         let terminal = store.list(&all()).await;
         assert_eq!(terminal[0].phase, ForwardPortPhase::Failed);
-        let error = terminal[0].error.as_ref().unwrap();
+        assert_eq!(terminal[0].cleanup.as_ref().unwrap().unconfirmed.len(), 1);
         if let Some(original) = original {
+            let error = terminal[0].error.as_ref().unwrap();
             assert_eq!(error.code, original.code);
             assert_eq!(error.public_details()["source"], "relay");
-            assert_eq!(
-                error.public_details()["cleanup"]["code"],
-                "forward_cleanup_unconfirmed"
-            );
         } else {
-            assert_eq!(*error, cleanup);
+            assert!(terminal[0].error.is_none());
         }
         assert!(!store.has_forward_involving("listen").await);
         store.finished(&id, None);

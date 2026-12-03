@@ -26,12 +26,12 @@ public:
             Chunk(
                 OwnedBytes bytes = {},
                 bool finish = false,
-                std::unique_ptr<remote_exec::wire::Error> error = {}
+                std::unique_ptr<remote_exec::wire::ErrorReply> error = {}
             )
                 : bytes(std::move(bytes)), finish(finish), error(std::move(error)) {}
             OwnedBytes bytes;
             bool finish;
-            std::unique_ptr<remote_exec::wire::Error> error;
+            std::unique_ptr<remote_exec::wire::ErrorReply> error;
         };
         class Producer {
         public:
@@ -57,7 +57,7 @@ public:
             );
         }
 
-        static Result failure(const remote_exec::wire::Error& error, std::uint16_t) {
+        static Result failure(const remote_exec::wire::ErrorReply& error, std::uint16_t) {
             return Result(error);
         }
 
@@ -75,7 +75,7 @@ public:
             );
         }
 
-        const remote_exec::wire::Error* error() const { return error_.get(); }
+        const remote_exec::wire::ErrorReply* error() const { return error_.get(); }
         mux_session_detail::EncodedMessage take_message() { return std::move(*message_); }
         std::shared_ptr<Producer> take_producer() { return std::move(producer_); }
         // Arrange descriptor destruction on a cleanup worker, including when a
@@ -86,12 +86,12 @@ public:
         explicit Result(mux_session_detail::EncodedMessage message)
             : message_(new mux_session_detail::EncodedMessage(std::move(message))) {}
         explicit Result(std::shared_ptr<Producer> producer) : producer_(std::move(producer)) {}
-        explicit Result(const remote_exec::wire::Error& error)
-            : error_(new remote_exec::wire::Error(error)) {}
+        explicit Result(const remote_exec::wire::ErrorReply& error)
+            : error_(new remote_exec::wire::ErrorReply(error)) {}
 
         std::unique_ptr<mux_session_detail::EncodedMessage> message_;
         std::shared_ptr<Producer> producer_;
-        std::unique_ptr<remote_exec::wire::Error> error_;
+        std::unique_ptr<remote_exec::wire::ErrorReply> error_;
     };
 
     MuxRpc(const DaemonConfig& config, const AppMetadata& metadata, const AppSandboxState& sandbox);

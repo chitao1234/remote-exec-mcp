@@ -76,7 +76,7 @@ struct ExecSession {
     std::shared_ptr<ExecFinalizeWork> finalize;
     std::shared_ptr<ExecRetirementWork> retirement;
     std::shared_ptr<ExecReaderWork> reader;
-    std::shared_ptr<const remote_exec::wire::Error> capture_failure;
+    std::shared_ptr<const remote_exec::wire::ErrorReply> capture_failure;
     int output_fd = -1;
     bool output_registered = false;
     EventLoop::Timer drain_timer;

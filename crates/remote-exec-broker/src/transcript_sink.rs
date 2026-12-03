@@ -361,7 +361,7 @@ async fn seal_archive(
         .await
         .map_err(|error| sink_frame_failure("seal_read", error))?;
     if kind == MessageKind::Error {
-        let error: remote_exec_proto::wire_contract::Error =
+        let error: remote_exec_proto::wire_contract::ErrorReply =
             message_codec::decode::<msg::Error>(&body, minor).map_err(|_| {
                 sink_failure(RpcErrorCode::Internal, "seal_read", "invalid_error_frame")
             })?;
@@ -399,10 +399,10 @@ async fn record_gap(manager: &mut Manager, gap: &GapInfo) -> anyhow::Result<Tran
         MessageKind::TranscriptAck => message_codec::decode::<msg::TranscriptAck>(&body, minor)
             .map_err(|_| sink_failure(RpcErrorCode::Internal, "gap_read", "invalid_ack"))?,
         MessageKind::Error => {
-            let error: remote_exec_proto::wire_contract::Error =
-                message_codec::decode::<msg::Error>(&body, minor).map_err(|_| {
-                    sink_failure(RpcErrorCode::Internal, "gap_read", "invalid_error_frame")
-                })?;
+            let error: remote_exec_proto::wire_contract::ErrorReply = message_codec::decode::<
+                msg::Error,
+            >(&body, minor)
+            .map_err(|_| sink_failure(RpcErrorCode::Internal, "gap_read", "invalid_error_frame"))?;
             return Err(remote_exec_mux::wire_to_domain(&error).into());
         }
         other => {
@@ -496,7 +496,7 @@ async fn read_once(manager: &mut Manager, from_offset: u64, max_bytes: u64) -> S
             Ok((result, bytes))
         }
         MessageKind::Error => {
-            let error: remote_exec_proto::wire_contract::Error =
+            let error: remote_exec_proto::wire_contract::ErrorReply =
                 message_codec::decode::<msg::Error>(&body, minor).map_err(|_| {
                     sink_failure(RpcErrorCode::Internal, "read_header", "invalid_error_frame")
                 })?;
@@ -713,7 +713,7 @@ async fn append_pipeline(
                     let (kind, body) =
                         frame.map_err(|error| sink_frame_failure("append_read", error))?;
                     if kind == MessageKind::Error {
-                        let error: remote_exec_proto::wire_contract::Error =
+                        let error: remote_exec_proto::wire_contract::ErrorReply =
                             message_codec::decode::<msg::Error>(&body, minor).map_err(|_| {
                                 sink_failure(
                                     RpcErrorCode::Internal,

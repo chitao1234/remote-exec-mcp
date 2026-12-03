@@ -249,6 +249,21 @@ pub struct TransferComplete {
     pub warnings: Vec<TransferWarning>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TransferOutcome {
+    Snapshot(TransferComplete),
+    Unconfirmed(TransferUnconfirmed),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TransferUnconfirmed {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TransferResult {
+    pub outcome: TransferOutcome,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

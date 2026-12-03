@@ -31,8 +31,8 @@ pub use transcript::{
 pub use transfer::{
     DestinationState, EntryEnd, EntryKind, EntryStart, ExportOpen, ImportOpen, Root, RootKind,
     RootStart, Roots, TransferAccept, TransferComplete, TransferCompression,
-    TransferDestinationSymlinkMode, TransferMode, TransferOverwrite, TransferSymlinkMode,
-    TransferWarning,
+    TransferDestinationSymlinkMode, TransferMode, TransferOutcome, TransferOverwrite,
+    TransferResult, TransferSymlinkMode, TransferUnconfirmed, TransferWarning,
 };
 
 mod hex_id {
@@ -99,7 +99,7 @@ impl<'de> Deserialize<'de> for InstanceId {
 
 /// A protocol error.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct Error {
+pub struct ErrorReply {
     /// Error kind, for example `invalid_input`.
     pub kind: String,
     /// Stable wire code.
@@ -131,9 +131,7 @@ pub struct Error {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota: Option<QuotaContext>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub transfer: Option<TransferContext>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub forward_cleanup: Option<ForwardCleanupContext>,
+    pub transfer_result: Option<TransferResult>,
 }
 
 /// First message on a broker-daemon connection.

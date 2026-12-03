@@ -1,22 +1,28 @@
-use remote_exec_host::transfer::stream::{TransferContext, prepare_import};
+use remote_exec_host::transfer::stream::{ImportWriter, TransferContext, prepare_import};
 use remote_exec_proto::generated::contract::ErrorKind;
 use remote_exec_proto::transfer::{
-    TransferCompression, TransferDestinationSymlinkMode, TransferLimits, TransferOverwrite,
+    TransferCompression, TransferDestinationSymlinkMode, TransferFailure, TransferLimits,
+    TransferOverwrite,
 };
 use remote_exec_proto::wire_contract::{
     DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferComplete,
     TransferMode, TransferOutcome,
 };
 
-fn partial(error: &remote_exec_proto::error::Error) -> &TransferComplete {
-    let context = error
-        .transfer
-        .as_ref()
-        .expect("destination failure has a typed outcome");
-    let TransferOutcome::Snapshot(partial) = &context.outcome else {
+fn partial(error: &TransferFailure) -> &TransferComplete {
+    let TransferOutcome::Snapshot(partial) = &error.destination else {
         panic!("destination owner must return its authoritative snapshot");
     };
     partial
+}
+
+async fn completed_failure(
+    writer: &ImportWriter,
+    cause: remote_exec_proto::error::Error,
+) -> TransferFailure {
+    let failure = writer.completed().await.unwrap_err();
+    assert_eq!(failure.cause, cause);
+    failure
 }
 
 fn context() -> TransferContext {
@@ -140,8 +146,8 @@ async fn invalid_import_plans_leave_the_destination_untouched() {
         let Err(error) = prepare_import(&context, open).await else {
             panic!("accepted invalid import plan: {case}");
         };
-        assert_eq!(error.code.as_str(), code, "{case}");
-        assert!(error.message.contains(message), "{case}: {error}");
+        assert_eq!(error.cause.code.as_str(), code, "{case}");
+        assert!(error.cause.message.contains(message), "{case}: {error}");
         let snapshot = partial(&error);
         assert_eq!(
             snapshot.destination_state,
@@ -280,8 +286,8 @@ async fn hardlinked_destination_roots_are_rejected_during_preparation() {
     let Err(error) = prepare_import(&context(), open).await else {
         panic!("destination roots that alias each other were accepted");
     };
-    assert_eq!(error.code.as_str(), "transfer_destination_exists");
-    assert!(error.message.contains("destination roots overlap"));
+    assert_eq!(error.cause.code.as_str(), "transfer_destination_exists");
+    assert!(error.cause.message.contains("destination roots overlap"));
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -302,9 +308,10 @@ async fn import_rejects_wrong_root_and_escaping_entries_before_writing() {
         let (_, writer) = prepare_import(&context(), request(&destination, 1))
             .await
             .unwrap();
-        let error = writer.begin_root(index, "wrong".into()).await.unwrap_err();
-        assert_eq!(error.code.as_str(), "bad_request");
-        assert!(error.message.contains(message), "{error}");
+        let cause = writer.begin_root(index, "wrong".into()).await.unwrap_err();
+        let error = completed_failure(&writer, cause).await;
+        assert_eq!(error.cause.code.as_str(), "bad_request");
+        assert!(error.cause.message.contains(message), "{error}");
         assert_eq!(
             partial(&error).destination_state,
             DestinationState::Unchanged
@@ -319,14 +326,15 @@ async fn import_rejects_wrong_root_and_escaping_entries_before_writing() {
             .begin_root(0, accept.root_plan[0].clone())
             .await
             .unwrap();
-        let error = writer
+        let cause = writer
             .begin_entry(EntryStart {
                 rel_path: path,
                 ..file(4)
             })
             .await
             .unwrap_err();
-        assert_eq!(error.code.as_str(), "bad_request");
+        let error = completed_failure(&writer, cause).await;
+        assert_eq!(error.cause.code.as_str(), "bad_request");
         assert_eq!(
             partial(&error).destination_state,
             DestinationState::Unchanged
@@ -351,9 +359,10 @@ async fn import_rejects_entry_boundaries_and_enforces_actual_entry_limits() {
         .begin_root(0, accept.root_plan[0].clone())
         .await
         .unwrap();
-    let error = writer.end_entry().await.unwrap_err();
-    assert_eq!(error.code.as_str(), "bad_request");
-    assert!(error.message.contains("ended without starting"));
+    let cause = writer.end_entry().await.unwrap_err();
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.code.as_str(), "bad_request");
+    assert!(error.cause.message.contains("ended without starting"));
     assert!(!destination.exists());
     assert_eq!(writer.completed().await.unwrap_err(), error);
 
@@ -365,8 +374,9 @@ async fn import_rejects_entry_boundaries_and_enforces_actual_entry_limits() {
         .await
         .unwrap();
     writer.begin_entry(file(0)).await.unwrap();
-    let error = writer.write_data(b"four".to_vec()).await.unwrap_err();
-    assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
+    let cause = writer.write_data(b"four".to_vec()).await.unwrap_err();
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.code.as_str(), "transfer_limit_exceeded");
     assert_eq!(partial(&error).bytes, 0);
     assert_eq!(std::fs::read(&destination).unwrap(), b"");
     assert_eq!(writer.completed().await.unwrap_err(), error);
@@ -396,12 +406,18 @@ async fn import_rejects_entry_boundaries_and_enforces_actual_entry_limits() {
         .unwrap();
     writer.begin_entry(file(3)).await.unwrap();
     writer.write_data(b"ab".to_vec()).await.unwrap();
-    let error = writer
+    let cause = writer
         .begin_root(1, accept.root_plan[1].clone())
         .await
         .unwrap_err();
-    assert_eq!(error.code.as_str(), "bad_request");
-    assert!(error.message.contains("root changed during an open entry"));
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.code.as_str(), "bad_request");
+    assert!(
+        error
+            .cause
+            .message
+            .contains("root changed during an open entry")
+    );
     assert_eq!(partial(&error).bytes, 2);
     assert!(partial(&error).committed_roots.is_empty());
     assert_eq!(writer.completed().await.unwrap_err(), error);
@@ -438,12 +454,13 @@ async fn malformed_compressed_pieces_never_publish_unfinished_bytes() {
                 .unwrap();
             assert_eq!(std::fs::metadata(&destination).unwrap().len(), 0);
         }
-        let error = writer
+        let cause = writer
             .write_data_piece(frame.clone(), frame.len(), overlap, true)
             .await
             .unwrap_err();
-        assert_eq!(error.code.as_str(), "bad_request");
-        assert!(error.message.contains(message), "{error}");
+        let error = completed_failure(&writer, cause).await;
+        assert_eq!(error.cause.code.as_str(), "bad_request");
+        assert!(error.cause.message.contains(message), "{error}");
         assert_eq!(partial(&error).bytes, 0);
         assert!(partial(&error).committed_roots.is_empty());
         assert_eq!(writer.completed().await.unwrap_err(), error);
@@ -490,16 +507,24 @@ async fn destination_metadata_io_failure_is_not_treated_as_absence() {
         Ok(_) => panic!("non-directory ancestor must fail preparation"),
         Err(error) => error,
     };
-    assert!(error.message.is_empty(), "{error}");
+    assert!(error.cause.message.is_empty(), "{error}");
     assert_eq!(
-        error.details.get("path").and_then(|value| value.as_str()),
+        error
+            .cause
+            .details
+            .get("path")
+            .and_then(|value| value.as_str()),
         Some(destination.to_string_lossy().as_ref())
     );
     assert_eq!(
-        error.details.get("phase").and_then(|value| value.as_str()),
+        error
+            .cause
+            .details
+            .get("phase")
+            .and_then(|value| value.as_str()),
         Some("destination_io")
     );
-    assert!(error.system.is_some());
+    assert!(error.cause.system.is_some());
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -519,9 +544,10 @@ async fn first_collision_keeps_typed_cause_without_counting_an_unwritten_file() 
         .begin_root(0, accept.root_plan[0].clone())
         .await
         .unwrap();
-    let error = writer.begin_entry(file(4)).await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Conflict);
-    assert_eq!(error.code.as_str(), "transfer_destination_exists");
+    let cause = writer.begin_entry(file(4)).await.unwrap_err();
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.kind, ErrorKind::Conflict);
+    assert_eq!(error.cause.code.as_str(), "transfer_destination_exists");
     for alias in [
         "partial",
         "bytes_copied",
@@ -529,7 +555,7 @@ async fn first_collision_keeps_typed_cause_without_counting_an_unwritten_file() 
         "committed_paths",
     ] {
         assert!(
-            error.details.get(alias).is_none(),
+            error.cause.details.get(alias).is_none(),
             "fixed outcome duplicated as {alias}"
         );
     }
@@ -639,44 +665,45 @@ async fn invalid_import_sequence_keeps_written_bytes_and_skips_replace_pruning()
         let mut entry = file(8);
         entry.rel_path = "payload".into();
         let (error, bytes, files) = match scenario {
-            Scenario::DataWithoutFile => (
-                writer.write_data(b"stray".to_vec()).await.unwrap_err(),
-                b"".as_slice(),
-                0,
-            ),
+            Scenario::DataWithoutFile => {
+                let cause = writer.write_data(b"stray".to_vec()).await.unwrap_err();
+                (completed_failure(&writer, cause).await, b"".as_slice(), 0)
+            }
             Scenario::Duplicate => {
                 writer.begin_entry(entry.clone()).await.unwrap();
                 writer.write_data(b"complete".to_vec()).await.unwrap();
                 writer.end_entry().await.unwrap();
+                let cause = writer.begin_entry(entry).await.unwrap_err();
                 (
-                    writer.begin_entry(entry).await.unwrap_err(),
+                    completed_failure(&writer, cause).await,
                     b"complete".as_slice(),
                     1,
                 )
             }
             Scenario::EntryForInactiveRoot => {
                 entry.root_index = 1;
-                (
-                    writer.begin_entry(entry).await.unwrap_err(),
-                    b"".as_slice(),
-                    0,
-                )
+                let cause = writer.begin_entry(entry).await.unwrap_err();
+                (completed_failure(&writer, cause).await, b"".as_slice(), 0)
             }
             Scenario::EntryWhileOpen | Scenario::FinishWhileOpen => {
                 writer.begin_entry(entry.clone()).await.unwrap();
                 writer.write_data(b"half".to_vec()).await.unwrap();
-                let error = if matches!(scenario, Scenario::EntryWhileOpen) {
+                let failure = if matches!(scenario, Scenario::EntryWhileOpen) {
                     entry.rel_path = "unexpected".into();
-                    writer.begin_entry(entry).await.unwrap_err()
+                    let cause = writer.begin_entry(entry).await.unwrap_err();
+                    completed_failure(&writer, cause).await
                 } else {
                     writer.finish().await.unwrap_err()
                 };
-                (error, b"half".as_slice(), 0)
+                (failure, b"half".as_slice(), 0)
             }
         };
         let snapshot = partial(&error);
-        assert_eq!(error.code.as_str(), code, "{scenario:?}");
-        assert!(error.message.contains(message), "{scenario:?}: {error}");
+        assert_eq!(error.cause.code.as_str(), code, "{scenario:?}");
+        assert!(
+            error.cause.message.contains(message),
+            "{scenario:?}: {error}"
+        );
         assert_eq!(snapshot.bytes, bytes.len() as u64);
         assert_eq!(snapshot.files, files);
         assert!(snapshot.committed_roots.is_empty());
@@ -709,9 +736,15 @@ async fn missing_symlink_target_is_rejected_before_replacing_an_existing_entry()
         .unwrap();
     let mut entry = file(0);
     entry.kind = EntryKind::Symlink;
-    let error = writer.begin_entry(entry).await.unwrap_err();
-    assert_eq!(error.code.as_str(), "bad_request");
-    assert!(error.message.contains("symlink entry is missing a target"));
+    let cause = writer.begin_entry(entry).await.unwrap_err();
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.code.as_str(), "bad_request");
+    assert!(
+        error
+            .cause
+            .message
+            .contains("symlink entry is missing a target")
+    );
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -766,9 +799,9 @@ async fn plain_archive_budget_counts_across_roots_and_preserves_earlier_commits(
             );
             assert_eq!(std::fs::read(second).unwrap(), b"cd");
         } else {
-            let error = result.unwrap_err();
-            assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
-            assert!(error.message.contains("max_archive_bytes"));
+            let error = completed_failure(&writer, result.unwrap_err()).await;
+            assert_eq!(error.cause.code.as_str(), "transfer_limit_exceeded");
+            assert!(error.cause.message.contains("max_archive_bytes"));
             assert_eq!(partial(&error).bytes, 2);
             assert_eq!(partial(&error).files, 1);
             assert_eq!(partial(&error).destination_state, DestinationState::Partial);
@@ -816,10 +849,11 @@ async fn destination_name_scan_obeys_the_metadata_budget_before_overwriting() {
             assert_eq!(writer.finish().await.unwrap().files, 1);
             assert_eq!(std::fs::read(existing).unwrap(), b"new");
         } else {
-            let error = result.unwrap_err();
-            assert_eq!(error.code.as_str(), "transfer_limit_exceeded");
+            let error = completed_failure(&writer, result.unwrap_err()).await;
+            assert_eq!(error.cause.code.as_str(), "transfer_limit_exceeded");
             assert_eq!(
                 error
+                    .cause
                     .details
                     .get("limit_resource")
                     .and_then(|value| value.as_str()),
@@ -854,14 +888,15 @@ async fn destination_write_failure_never_commits_a_file_or_publishes_success() {
         .await
         .unwrap();
     writer.begin_entry(file(4)).await.unwrap();
-    let error = writer.write_data(b"full".to_vec()).await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Internal);
+    let cause = writer.write_data(b"full".to_vec()).await.unwrap_err();
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.kind, ErrorKind::Internal);
     assert_eq!(partial(&error).entries, 0);
     assert_eq!(partial(&error).files, 0);
     assert_eq!(partial(&error).bytes, 0);
     assert!(partial(&error).committed_roots.is_empty());
     assert_eq!(writer.completed().await.unwrap_err(), error);
-    assert_eq!(writer.end_entry().await.unwrap_err(), error);
+    assert_eq!(writer.end_entry().await.unwrap_err(), error.cause.clone());
     assert_eq!(writer.finish().await.unwrap_err(), error);
 }
 
@@ -880,7 +915,7 @@ async fn finish_failure_returns_its_snapshot_without_a_second_abort() {
     writer.write_data(b"done".to_vec()).await.unwrap();
     writer.end_entry().await.unwrap();
     let error = writer.finish().await.unwrap_err();
-    assert_eq!(error.code.as_str(), "bad_request");
+    assert_eq!(error.cause.code.as_str(), "bad_request");
     assert_eq!(partial(&error).files, 1);
     assert_eq!(partial(&error).bytes, 4);
     assert_eq!(writer.completed().await.unwrap_err(), error);
@@ -929,8 +964,8 @@ async fn cancelled_import_reports_the_written_prefix_and_can_retry() {
         .await
         .unwrap()
         .unwrap_err();
-    assert_eq!(error.code.as_str(), "transfer_failed");
-    assert!(error.message.contains("cancelled"));
+    assert_eq!(error.cause.code.as_str(), "transfer_failed");
+    assert!(error.cause.message.contains("cancelled"));
     assert_eq!(partial(&error).destination_state, DestinationState::Partial);
     assert_eq!(partial(&error).bytes, 3);
     assert!(partial(&error).committed_roots.is_empty());
@@ -962,7 +997,10 @@ async fn windows_import_rejects_device_and_aliased_names_without_overwriting() {
         let Err(error) = prepare_import(&context(), open).await else {
             panic!("Windows accepted the destination name {name:?}");
         };
-        assert_eq!(error.code.as_str(), "transfer_destination_unsupported");
+        assert_eq!(
+            error.cause.code.as_str(),
+            "transfer_destination_unsupported"
+        );
         assert_eq!(
             partial(&error).destination_state,
             DestinationState::Unchanged
@@ -974,7 +1012,7 @@ async fn windows_import_rejects_device_and_aliased_names_without_overwriting() {
     let Err(error) = prepare_import(&context(), open).await else {
         panic!("Windows accepted two roots for the same entry");
     };
-    assert_eq!(error.code.as_str(), "transfer_destination_exists");
+    assert_eq!(error.cause.code.as_str(), "transfer_destination_exists");
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -1007,7 +1045,7 @@ async fn transfer_sandbox_denies_destination_roots_and_source_entries() {
     let Err(error) = prepare_import(&context, open).await else {
         panic!("sandbox allowed import over the sentinel");
     };
-    assert_eq!(error.code.as_str(), "sandbox_denied");
+    assert_eq!(error.cause.code.as_str(), "sandbox_denied");
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -1050,7 +1088,7 @@ async fn create_parent_false_keeps_placement_and_result_semantics() {
         Ok(_) => panic!("missing outer parent must be rejected"),
         Err(error) => error,
     };
-    assert_eq!(error.code.as_str(), "transfer_parent_missing");
+    assert_eq!(error.cause.code.as_str(), "transfer_parent_missing");
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -1121,11 +1159,12 @@ async fn root_start_remains_unique_when_no_entry_has_been_written() {
         .begin_root(0, accept.root_plan[0].clone())
         .await
         .unwrap();
-    let error = writer
+    let cause = writer
         .begin_root(0, accept.root_plan[0].clone())
         .await
         .unwrap_err();
-    assert_eq!(error.code.as_str(), "bad_request");
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.code.as_str(), "bad_request");
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -1152,11 +1191,12 @@ async fn root_alias_created_after_prepare_is_rejected_before_overwriting_an_earl
     let first = destination.join("root-0");
     let second = destination.join("root-1");
     std::fs::hard_link(&first, &second).unwrap();
-    let error = writer
+    let cause = writer
         .begin_root(1, accept.root_plan[1].clone())
         .await
         .unwrap_err();
-    assert_eq!(error.code.as_str(), "transfer_destination_exists");
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.code.as_str(), "transfer_destination_exists");
     assert_eq!(partial(&error).bytes, 4);
     assert_eq!(partial(&error).files, 1);
     assert_eq!(partial(&error).destination_state, DestinationState::Partial);
@@ -1200,7 +1240,7 @@ async fn same_instance_root_hardlink_is_rejected_before_truncation() {
         Err(error) => error,
         Ok(_) => panic!("a same-instance root hardlink must not be accepted"),
     };
-    assert_eq!(error.kind, ErrorKind::Conflict);
+    assert_eq!(error.cause.kind, ErrorKind::Conflict);
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -1298,7 +1338,7 @@ async fn directory_finalize_failure_retains_earlier_commits_and_completed_file_b
     let second = destination.join("root-1");
     std::fs::remove_dir(second.join("removed-before-finalize")).unwrap();
     let error = writer.finish().await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Internal);
+    assert_eq!(error.cause.kind, ErrorKind::Internal);
     assert_eq!(partial(&error).files, 2);
     assert_eq!(partial(&error).directories, 0);
     assert_eq!(partial(&error).entries, 2);
@@ -1334,8 +1374,9 @@ async fn compressed_expansion_obeys_byte_and_chunk_budgets_before_writing() {
             .unwrap();
         writer.begin_entry(file(budget)).await.unwrap();
         let compressed = zstd::stream::encode_all(&vec![b'x'; 16 * 1024 * 1024][..], 3).unwrap();
-        let error = writer.write_data(compressed).await.unwrap_err();
-        assert_eq!(error.kind, ErrorKind::ResourceExhausted);
+        let cause = writer.write_data(compressed).await.unwrap_err();
+        let error = completed_failure(&writer, cause).await;
+        assert_eq!(error.cause.kind, ErrorKind::ResourceExhausted);
         assert_eq!(partial(&error).bytes, 0);
         assert_eq!(std::fs::metadata(destination).unwrap().len(), 0);
     }
@@ -1357,9 +1398,10 @@ async fn compressed_payload_rejects_truncation_and_trailing_garbage_before_writi
             .await
             .unwrap();
         writer.begin_entry(file(16)).await.unwrap();
-        let error = writer.write_data(compressed).await.unwrap_err();
-        assert_eq!(error.kind, ErrorKind::InvalidInput);
-        assert_eq!(error.code.as_str(), "bad_request");
+        let cause = writer.write_data(compressed).await.unwrap_err();
+        let error = completed_failure(&writer, cause).await;
+        assert_eq!(error.cause.kind, ErrorKind::InvalidInput);
+        assert_eq!(error.cause.code.as_str(), "bad_request");
         assert_eq!(partial(&error).bytes, 0);
         assert_eq!(std::fs::metadata(destination).unwrap().len(), 0);
     }
@@ -1410,8 +1452,9 @@ async fn entry_limits_accumulate_across_roots_including_empty_files() {
     let mut extra = file(0);
     extra.root_index = 1;
     extra.rel_path = "extra".into();
-    let error = writer.begin_entry(extra).await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::ResourceExhausted);
+    let cause = writer.begin_entry(extra).await.unwrap_err();
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.kind, ErrorKind::ResourceExhausted);
     assert_eq!(partial(&error).files, 2);
     assert_eq!(partial(&error).bytes, 0);
 }
@@ -1430,8 +1473,9 @@ async fn relative_path_limit_counts_utf8_bytes_and_rejects_before_mutation() {
         .unwrap();
     let mut entry = file(0);
     entry.rel_path = "中文x".into();
-    let error = writer.begin_entry(entry).await.unwrap_err();
-    assert_eq!(error.kind, ErrorKind::ResourceExhausted);
+    let cause = writer.begin_entry(entry).await.unwrap_err();
+    let error = completed_failure(&writer, cause).await;
+    assert_eq!(error.cause.kind, ErrorKind::ResourceExhausted);
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged
@@ -1881,7 +1925,7 @@ async fn replace_prune_failure_keeps_completed_bytes_but_does_not_commit_the_roo
         }
         let error = writer.finish().await.unwrap_err();
         std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(error.kind, ErrorKind::Internal);
+        assert_eq!(error.cause.kind, ErrorKind::Internal);
         assert_eq!(partial(&error).files, u64::from(write_entry));
         assert_eq!(partial(&error).bytes, if write_entry { 4 } else { 0 });
         assert_eq!(partial(&error).destination_state, DestinationState::Partial);
@@ -2045,7 +2089,10 @@ async fn canonical_non_utf8_root_locations_fail_before_import_changes_anything()
     let Err(error) = prepare_import(&context(), request(&alias.join("new-file"), 1)).await else {
         panic!("a lossy destination root location was accepted")
     };
-    assert_eq!(error.code.as_str(), "transfer_destination_unsupported");
+    assert_eq!(
+        error.cause.code.as_str(),
+        "transfer_destination_unsupported"
+    );
     assert_eq!(
         partial(&error).destination_state,
         DestinationState::Unchanged

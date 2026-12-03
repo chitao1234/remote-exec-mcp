@@ -47,7 +47,7 @@ struct TranscriptJob {
         bool retryable = false
     ) {
         output.clear();
-        remote_exec::wire::Error error;
+        remote_exec::wire::ErrorReply error;
         error.kind = remote_exec::contract::error_kind_name(kind);
         error.code = code;
         error.message = message;

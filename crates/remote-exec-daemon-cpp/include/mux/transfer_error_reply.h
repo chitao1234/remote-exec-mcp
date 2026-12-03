@@ -9,7 +9,7 @@ namespace mux_session_detail {
 // Encoding diagnostics may fail after the destination has committed files.
 // Never turn an incomplete description into an authoritative empty snapshot.
 inline EncodedMessage encode_transfer_error(
-    remote_exec::wire::Error error,
+    remote_exec::wire::ErrorReply error,
     std::uint16_t minor,
     std::uint32_t stream_id
 ) {
@@ -48,10 +48,8 @@ inline EncodedMessage encode_transfer_error(
     // If the actual result cannot be represented, the receiver cannot confirm
     // destination changes. Retain the primary classification, never a fabricated
     // Snapshot with its committed roots removed.
-    if (error.transfer.has) {
-        error.transfer.value.outcome = remote_exec::wire::TransferOutcome::unconfirmed({});
-        error.transfer.value.cleanup_error = {};
-    }
+    if (error.transfer_result.has)
+        error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::unconfirmed({});
     error.message = "transfer result could not be encoded; destination outcome is unconfirmed";
     error.details.set(
         "reason",

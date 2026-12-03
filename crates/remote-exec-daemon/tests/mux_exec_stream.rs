@@ -6,6 +6,7 @@ use remote_exec_proto::generated::contract::MessageKind;
 #[cfg(unix)]
 use remote_exec_proto::rpc::ExecWriteRequest;
 use remote_exec_proto::rpc::{ExecControlResponse, ExecStartRequest};
+use remote_exec_proto::wire_contract::ErrorReply as Error;
 use remote_exec_proto::wire_contract::*;
 mod support;
 

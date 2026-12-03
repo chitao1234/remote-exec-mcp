@@ -20,6 +20,7 @@ use remote_exec_proto::generated::contract::MessageKind;
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::id_tlv::value::CodecError;
 use remote_exec_proto::rpc::RpcErrorCode;
+use remote_exec_proto::transfer::{TransferFailure, TransferReply};
 use remote_exec_proto::wire_contract::{
     EntryEnd, ExportOpen, ImportOpen, RootStart, Roots, TransferAccept, TransferComplete,
 };
@@ -296,7 +297,7 @@ pub(crate) async fn serve_import(
     let (accept, writer) = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
-            reject_transfer(&mut guard, &mut stream, error).await;
+            reject_import_failure(&mut guard, &mut stream, error).await;
             return;
         }
     };
@@ -311,7 +312,7 @@ pub(crate) async fn serve_import(
     enum InputStep {
         Cancelled,
         Frame(Result<remote_exec_mux::FramePiece, remote_exec_mux::FrameError>),
-        WriterEnded(Result<TransferComplete, DomainError>),
+        WriterEnded(Result<TransferComplete, TransferFailure>),
     }
     loop {
         let step = tokio::select! {
@@ -323,7 +324,7 @@ pub(crate) async fn serve_import(
         let frame = match step {
             InputStep::Cancelled => break,
             InputStep::WriterEnded(outcome) => {
-                reject_transfer(&mut guard, &mut stream, import_writer_ended(outcome)).await;
+                reject_import_failure(&mut guard, &mut stream, import_writer_ended(outcome)).await;
                 return;
             }
             InputStep::Frame(frame) => frame,
@@ -338,7 +339,7 @@ pub(crate) async fn serve_import(
                         format!("transfer input ended before completion: {error}"),
                     ))
                     .await;
-                reject_transfer(&mut guard, &mut stream, error).await;
+                reject_import_failure(&mut guard, &mut stream, error).await;
                 return;
             }
         };
@@ -346,7 +347,16 @@ pub(crate) async fn serve_import(
             biased;
             _ = cancel.cancelled() => break,
             _ = std::future::poll_fn(|cx| stream.get_ref().get_ref().poll_closed(cx)) => break,
-            result = apply_import_frame(&writer, piece, minor) => result,
+            result = async {
+                let kind = piece.kind;
+                if let Err(error) = apply_import_frame(&writer, piece, minor).await {
+                    return Err(writer.fail(error).await);
+                }
+                if kind == MessageKind::TransferComplete {
+                    return writer.finish().await.map(Some);
+                }
+                Ok(None)
+            } => result,
         };
         match result {
             Ok(Some(summary)) => {
@@ -361,8 +371,7 @@ pub(crate) async fn serve_import(
             }
             Ok(None) => {}
             Err(error) => {
-                let error = writer.fail(error).await;
-                reject_transfer(&mut guard, &mut stream, error).await;
+                reject_import_failure(&mut guard, &mut stream, error).await;
                 return;
             }
         }
@@ -371,15 +380,15 @@ pub(crate) async fn serve_import(
     let _ = writer.completed().await;
 }
 
-fn import_writer_ended(outcome: Result<TransferComplete, DomainError>) -> DomainError {
+fn import_writer_ended(outcome: Result<TransferComplete, TransferFailure>) -> TransferFailure {
     match outcome {
         Err(error) => error,
-        Ok(summary) => remote_exec_proto::transfer::with_partial(
+        Ok(summary) => TransferFailure::with_snapshot(
             DomainError::new(
                 RpcErrorCode::TransferFailed,
                 "transfer writer completed before the input stream",
             ),
-            &summary,
+            summary,
         ),
     }
 }
@@ -388,17 +397,18 @@ async fn apply_import_frame(
     writer: &remote_exec_host::transfer::stream::ImportWriter,
     piece: remote_exec_mux::FramePiece,
     minor: u16,
-) -> Result<Option<TransferComplete>, DomainError> {
+) -> Result<(), DomainError> {
+    fn invalid_message(error: CodecError) -> DomainError {
+        DomainError::new(
+            RpcErrorCode::BadRequest,
+            format!("invalid transfer message: {error}"),
+        )
+    }
     fn decode<M: remote_exec_proto::generated::messages::TlvMessage>(
         body: &[u8],
         minor: u16,
     ) -> Result<M::Payload, DomainError> {
-        message_codec::decode::<M>(body, minor).map_err(|error| {
-            DomainError::new(
-                RpcErrorCode::BadRequest,
-                format!("invalid transfer message: {error}"),
-            )
-        })
+        message_codec::decode::<M>(body, minor).map_err(invalid_message)
     }
     let remote_exec_mux::FramePiece {
         kind,
@@ -410,39 +420,29 @@ async fn apply_import_frame(
     match kind {
         MessageKind::RootStart => {
             let frame = decode::<msg::RootStart>(&body, minor)?;
-            writer.begin_root(frame.root_index, frame.name).await?;
+            writer.begin_root(frame.root_index, frame.name).await
         }
         MessageKind::EntryStart => {
-            writer
-                .begin_entry(decode::<msg::EntryStart>(&body, minor)?)
-                .await?
+            let entry = decode::<msg::EntryStart>(&body, minor)?;
+            writer.begin_entry(entry).await
         }
-        MessageKind::RawData => {
-            writer
-                .queue_data_piece(body, body_bytes, first, end)
-                .await?
-        }
+        MessageKind::RawData => writer.queue_data_piece(body, body_bytes, first, end).await,
         MessageKind::EntryEnd => {
             let _: EntryEnd = decode::<msg::EntryEnd>(&body, minor)?;
-            writer.end_entry().await?;
+            writer.end_entry().await
         }
         MessageKind::TransferComplete => {
             let _: TransferComplete = decode::<msg::TransferComplete>(&body, minor)?;
-            return writer.finish().await.map(Some);
+            Ok(())
         }
-        MessageKind::Error => {
-            let error: remote_exec_proto::wire_contract::Error =
-                decode::<msg::Error>(&body, minor)?;
-            return Err(remote_exec_proto::error::Error::from_wire(&error));
-        }
-        other => {
-            return Err(DomainError::new(
-                RpcErrorCode::BadRequest,
-                format!("unexpected transfer frame {}", other.name()),
-            ));
-        }
+        MessageKind::Error => Err(TransferReply::decode(&body, minor)
+            .map_err(invalid_message)?
+            .into_cause()),
+        other => Err(DomainError::new(
+            RpcErrorCode::BadRequest,
+            format!("unexpected transfer frame {}", other.name()),
+        )),
     }
-    Ok(None)
 }
 
 async fn reject_transfer(
@@ -451,6 +451,18 @@ async fn reject_transfer(
     error: impl Into<DomainError>,
 ) {
     let _ = super::reply::send_error(guard, stream, &error.into()).await;
+}
+
+async fn reject_import_failure(
+    guard: &mut StreamAbortGuard,
+    stream: &mut MuxStream,
+    failure: TransferFailure,
+) {
+    super::reply::report_failure("transfer_import", &failure.cause);
+    let reply = failure.into_error_reply();
+    if write_message::<msg::Error>(stream, &reply).await.is_ok() {
+        let _ = guard.finish_terminal_ref(stream).await;
+    }
 }
 
 async fn reject_invalid(
@@ -469,9 +481,7 @@ async fn reject_invalid(
 }
 
 fn log_remote_error(body: &[u8], minor: u16) -> Result<(), CodecError> {
-    let error: remote_exec_proto::wire_contract::Error =
-        message_codec::decode::<msg::Error>(body, minor)?;
-    let error = remote_exec_proto::error::Error::from_wire(&error);
+    let error = TransferReply::decode(body, minor)?.into_cause();
     tracing::debug!(code = %error.code.as_str(), message = %error.message, "peer reported a transfer error");
     Ok(())
 }

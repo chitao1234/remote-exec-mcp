@@ -3,11 +3,18 @@ use remote_exec_mux::{write_error, write_message};
 use remote_exec_proto::generated::messages::message as msg;
 use std::pin::Pin;
 
-use remote_exec_mux::{Framed, read_frame, write_frame};
+use remote_exec_mux::{FrameError, Framed, read_frame, write_frame};
 use remote_exec_proto::wire_contract::{Roots, TransferWarning};
 use tokio::io::DuplexStream;
 
 type TestStream = Framed<DuplexStream>;
+
+async fn write_transfer_failure(
+    stream: &mut TestStream,
+    failure: &remote_exec_proto::transfer::TransferFailure,
+) -> Result<(), FrameError> {
+    write_message::<msg::Error>(stream, &failure.clone().into_error_reply()).await
+}
 
 #[test]
 fn endpoint_error_projection_keeps_full_cause_and_remote_partial_fields() {
@@ -37,7 +44,7 @@ fn endpoint_error_projection_keeps_full_cause_and_remote_partial_fields() {
         projected.system.as_ref().and_then(|system| system.os_code),
         Some(13)
     );
-    let original = remote_exec_proto::transfer::with_partial(unknown_unavailable(), &complete());
+    let original = unknown_unavailable();
     assert_eq!(
         client_error(
             DaemonClientError::Rpc {
@@ -228,9 +235,9 @@ async fn destination_failure_is_read_while_source_accept_is_blocked() {
             )
             .await
         });
-        let expected = remote_exec_proto::transfer::with_partial(
+        let expected = remote_exec_proto::transfer::TransferFailure::with_snapshot(
             wire_result(cause),
-            &TransferComplete {
+            TransferComplete {
                 destination_state: DestinationState::Unchanged,
                 bytes: 0,
                 files: 0,
@@ -239,7 +246,7 @@ async fn destination_failure_is_read_while_source_accept_is_blocked() {
                 ..complete()
             },
         );
-        write_error(&mut peer, &expected).await.unwrap();
+        write_transfer_failure(&mut peer, &expected).await.unwrap();
         assert_eq!(result(task).await.unwrap_err(), expected);
     }
 }
@@ -267,11 +274,16 @@ async fn destination_failure_is_read_during_outbound_data_backpressure() {
     write_frame(&mut source_peer, MessageKind::RawData, &[b'x'; 64 * 1024])
         .await
         .unwrap();
-    let expected = wire_result(DomainError::new(
-        RpcErrorCode::SandboxDenied,
-        "destination denied",
-    ));
-    write_error(&mut destination_peer, &expected).await.unwrap();
+    let expected = remote_exec_proto::transfer::TransferFailure::unconfirmed(
+        wire_result(DomainError::new(
+            RpcErrorCode::SandboxDenied,
+            "destination denied",
+        )),
+        None,
+    );
+    write_transfer_failure(&mut destination_peer, &expected)
+        .await
+        .unwrap();
     assert_eq!(result(task).await.unwrap_err(), expected);
 }
 
@@ -297,15 +309,19 @@ async fn source_error_receives_one_authoritative_destination_partial() {
         .unwrap();
     let (kind, body) = read_frame(&mut destination_peer).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let echoed = decode_wire_error(&body, 0).unwrap();
+    let TransferReply::Error(echoed) = TransferReply::decode(&body, 0).unwrap() else {
+        panic!("the source must send only the cause of the abort");
+    };
     assert_eq!(echoed, cause);
     let partial = TransferComplete {
         destination_state: DestinationState::Partial,
         committed_roots: vec![],
         ..complete()
     };
-    let expected = remote_exec_proto::transfer::with_partial(cause, &partial);
-    write_error(&mut destination_peer, &expected).await.unwrap();
+    let expected = remote_exec_proto::transfer::TransferFailure::with_snapshot(cause, partial);
+    write_transfer_failure(&mut destination_peer, &expected)
+        .await
+        .unwrap();
     assert_eq!(result(task).await.unwrap_err(), expected);
 }
 
@@ -330,11 +346,14 @@ async fn lost_source_and_silent_abort_return_retryable_unconfirmed_outcome() {
         MessageKind::Error
     );
     let error = result(task).await.unwrap_err();
-    assert_eq!(error.code.as_str(), "unavailable");
-    assert!(error.retryable);
-    assert_eq!(error.public_details()["destination_outcome"], "unconfirmed");
-    assert!(error.details.get("bytes_copied").is_none());
-    assert!(error.details.get("partial").is_none());
+    assert_eq!(error.cause.code.as_str(), "unavailable");
+    assert!(error.cause.retryable);
+    assert!(matches!(
+        error.destination,
+        remote_exec_proto::wire_contract::TransferOutcome::Unconfirmed(_)
+    ));
+    assert!(error.cause.details.get("bytes_copied").is_none());
+    assert!(error.cause.details.get("partial").is_none());
 }
 
 #[tokio::test]
@@ -360,7 +379,10 @@ async fn caller_cancellation_resets_both_streams_despite_outbound_backpressure()
     tokio::task::yield_now().await;
     cancel.cancel();
     let error = result(task).await.unwrap_err();
-    assert_eq!(error.public_details()["destination_outcome"], "unconfirmed");
+    assert!(matches!(
+        error.destination,
+        remote_exec_proto::wire_contract::TransferOutcome::Unconfirmed(_)
+    ));
     assert!(read_frame(&mut source_peer).await.is_err());
     assert!(read_frame(&mut destination_peer).await.is_err());
 }
@@ -390,10 +412,10 @@ async fn caller_cancellation_resets_destination_while_finish_is_running() {
         MessageKind::TransferComplete
     );
     cancel.cancel();
-    assert_eq!(
-        result(task).await.unwrap_err().public_details()["destination_outcome"],
-        "unconfirmed"
-    );
+    assert!(matches!(
+        result(task).await.unwrap_err().destination,
+        remote_exec_proto::wire_contract::TransferOutcome::Unconfirmed(_)
+    ));
     assert!(read_frame(&mut destination_peer).await.is_err());
 }
 
@@ -502,17 +524,19 @@ async fn source_fin_failure_still_waits_for_authoritative_destination_success_or
             "source FIN failure must not decide the destination outcome"
         );
         if partial {
-            let expected = remote_exec_proto::transfer::with_partial(
+            let expected = remote_exec_proto::transfer::TransferFailure::with_snapshot(
                 wire_result(DomainError::new(
                     RpcErrorCode::FileWriteFailed,
                     "destination failed after one file",
                 )),
-                &TransferComplete {
+                TransferComplete {
                     destination_state: DestinationState::Partial,
                     ..complete()
                 },
             );
-            write_error(&mut destination_peer, &expected).await.unwrap();
+            write_transfer_failure(&mut destination_peer, &expected)
+                .await
+                .unwrap();
             assert_eq!(result(task).await.unwrap_err(), expected);
         } else {
             let expected = complete();
@@ -544,14 +568,14 @@ async fn source_completion_body_is_validated_before_forwarding() {
         .unwrap();
     let (kind, body) = read_frame(&mut destination_peer).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error = decode_wire_error(&body, 0).unwrap();
+    let error = TransferReply::decode(&body, 0).unwrap().into_cause();
     assert!(error.message.is_empty());
     assert_eq!(
         error.details.get("reason").and_then(|value| value.as_str()),
         Some("invalid_source_completion")
     );
     write_error(&mut destination_peer, &error).await.unwrap();
-    assert_eq!(result(task).await.unwrap_err(), error);
+    assert_eq!(result(task).await.unwrap_err().cause, error);
 }
 
 #[tokio::test]
@@ -584,7 +608,7 @@ async fn malformed_source_entries_abort_the_relay_and_keep_the_destination_snaps
                 .unwrap()
                 .unwrap();
         assert_eq!(reply, MessageKind::Error, "{kind:?}");
-        let cause = decode_wire_error(&body, 0).unwrap();
+        let cause = TransferReply::decode(&body, 0).unwrap().into_cause();
         assert_eq!(cause.code.as_str(), "bad_request");
         assert!(cause.message.is_empty());
         assert_eq!(
@@ -599,8 +623,10 @@ async fn malformed_source_entries_abort_the_relay_and_keep_the_destination_snaps
             destination_state: DestinationState::Partial,
             ..complete()
         };
-        let expected = remote_exec_proto::transfer::with_partial(cause, &snapshot);
-        write_error(&mut destination_peer, &expected).await.unwrap();
+        let expected = remote_exec_proto::transfer::TransferFailure::with_snapshot(cause, snapshot);
+        write_transfer_failure(&mut destination_peer, &expected)
+            .await
+            .unwrap();
         assert_eq!(result(task).await.unwrap_err(), expected);
     }
 }
@@ -687,7 +713,9 @@ async fn import_setup_timeout_leaves_connection_usable() {
     );
     assert!(matches!(
         result(task).await,
-        Err(DaemonClientError::RequestTimeout(_))
+        Err(TransferImportError::Client(
+            DaemonClientError::RequestTimeout(_)
+        ))
     ));
     assert!(!link.is_closed());
     let requester = link.clone();
@@ -704,7 +732,10 @@ async fn import_setup_timeout_leaves_connection_usable() {
     let expected = wire_result(unknown_unavailable());
     write_error(&mut next, &expected).await.unwrap();
     match result(task).await {
-        Err(DaemonClientError::Rpc { error }) => assert_eq!(error, expected),
-        _ => panic!("expected the endpoint's structured setup error"),
+        Err(TransferImportError::Client(DaemonClientError::Rpc { error })) => {
+            assert_eq!(error, expected);
+        }
+        Err(error) => panic!("expected the endpoint's structured setup error, got {error:?}"),
+        Ok(_) => panic!("expected the endpoint's structured setup error"),
     }
 }

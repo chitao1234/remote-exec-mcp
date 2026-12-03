@@ -682,7 +682,11 @@ async fn transfer_files_enforces_actual_local_byte_limits_and_reports_partial_sn
         result.structured_content["error"]["kind"],
         "resource_exhausted"
     );
-    let partial = &result.structured_content["error"]["details"]["partial"];
+    assert_eq!(
+        result.structured_content["transfer"]["destination"]["kind"],
+        "snapshot"
+    );
+    let partial = &result.structured_content["transfer"]["destination"]["value"];
     assert_eq!(partial["destination_state"], "partial");
     assert_eq!(partial["files"], 0);
     assert_eq!(partial["bytes"], 0);
@@ -706,7 +710,7 @@ async fn transfer_files_rejects_equivalent_local_file_before_truncating_eight_mi
     assert!(result.is_error, "{}", result.text_output());
     assert_eq!(result.structured_content["error"]["kind"], "conflict");
     assert_eq!(
-        result.structured_content["error"]["details"]["partial"]["destination_state"],
+        result.structured_content["transfer"]["destination"]["value"]["destination_state"],
         "unchanged"
     );
     #[cfg(unix)]
@@ -754,7 +758,7 @@ async fn transfer_files_rejects_directory_overlap_before_creating_parent_or_prun
         assert!(result.is_error, "{}", result.text_output());
         assert_eq!(result.structured_content["error"]["kind"], "conflict");
         assert_eq!(
-            result.structured_content["error"]["details"]["partial"]["destination_state"],
+            result.structured_content["transfer"]["destination"]["value"]["destination_state"],
             "unchanged"
         );
         assert_eq!(std::fs::read(tree.join("keep.txt")).unwrap(), b"keep");
@@ -919,7 +923,7 @@ async fn transfer_files_fail_treats_a_dangling_destination_symlink_as_existing()
     assert!(result.is_error, "{}", result.text_output());
     assert_eq!(result.structured_content["error"]["kind"], "conflict");
     assert_eq!(
-        result.structured_content["error"]["details"]["partial"]["destination_state"],
+        result.structured_content["transfer"]["destination"]["value"]["destination_state"],
         "unchanged"
     );
     assert!(
@@ -1116,7 +1120,7 @@ async fn transfer_files_counts_empty_entries_across_roots_and_keeps_limits_priva
         "{}",
         result.text_output()
     );
-    assert!(result.structured_content["error"]["details"]["partial"].is_object());
+    assert!(result.structured_content["transfer"]["destination"]["value"].is_object());
     assert_eq!(
         std::fs::metadata(root.join("multi/first/empty.txt"))
             .unwrap()
@@ -1231,7 +1235,7 @@ async fn transfer_files_path_budget_counts_wire_utf8_bytes() {
         "{}",
         result.text_output()
     );
-    assert!(result.structured_content["error"]["details"]["partial"].is_object());
+    assert!(result.structured_content["transfer"]["destination"]["value"].is_object());
     assert!(!root.join("e/éé").exists());
     fixture.shutdown().await;
 }

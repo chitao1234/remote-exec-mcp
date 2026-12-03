@@ -126,8 +126,8 @@ public:
             return {
                 OwnedBytes(),
                 true,
-                std::unique_ptr<remote_exec::wire::Error>(
-                    new remote_exec::wire::Error(rpc_failure(std::current_exception()))
+                std::unique_ptr<remote_exec::wire::ErrorReply>(
+                    new remote_exec::wire::ErrorReply(rpc_failure(std::current_exception()))
                 )
             };
         }

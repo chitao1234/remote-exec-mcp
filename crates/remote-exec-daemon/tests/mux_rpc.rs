@@ -240,7 +240,7 @@ async fn exec_attach_rejects_an_unknown_owner_handle() {
         .await;
     let error = match remote_exec_mux::read_frame(&mut stream).await {
         Ok((MessageKind::Error, body)) => {
-            let wire: remote_exec_proto::wire_contract::Error =
+            let wire: remote_exec_proto::wire_contract::ErrorReply =
                 remote_exec_test_support::wire::decode(&body, stream.protocol_minor()).unwrap();
             remote_exec_proto::error::Error::from_wire(&wire)
         }

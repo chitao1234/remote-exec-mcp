@@ -1,7 +1,7 @@
 //! Mux transport and RPC errors.
 
 use remote_exec_proto::error::Error as DomainError;
-use remote_exec_proto::wire_contract::Error as WireError;
+use remote_exec_proto::wire_contract::ErrorReply as WireError;
 
 use crate::frame::FrameError;
 
@@ -91,31 +91,34 @@ mod tests {
     }
 
     #[test]
-    fn wire_mapping_preserves_primary_and_cleanup_diagnostics() {
+    fn transfer_result_uses_the_existing_error_reply_frame() {
+        use remote_exec_proto::transfer::{TransferFailure, TransferReply};
         use remote_exec_proto::wire_contract::{
-            ForwardCleanupContext, ForwardRole, ForwardUnconfirmed,
+            DestinationState, TransferComplete, TransferOutcome,
         };
 
-        let cleanup = DomainError::new(
-            remote_exec_proto::rpc::RpcErrorCode::FileWriteFailed,
-            "flushing destination failed: native device error",
-        );
-        let mut error = DomainError::new(
+        let cause = DomainError::new(
             remote_exec_proto::rpc::RpcErrorCode::TransferFailed,
             "source read failed at offset 1234",
-        )
-        .with_transfer_unconfirmed(Some(&cleanup));
-        error.forward_cleanup = Some(ForwardCleanupContext {
-            listen_endpoint: "127.0.0.1:1234".into(),
-            connect_endpoint: "127.0.0.1:5678".into(),
-            unconfirmed: vec![ForwardUnconfirmed {
-                side: "listen".into(),
-                roles: vec![ForwardRole::Listen],
-                error: cleanup.summary(),
-            }],
-        });
-        let body = encode(&domain_to_wire(&error), 0).unwrap();
+        );
+        let failure = TransferFailure::with_snapshot(
+            cause.clone(),
+            TransferComplete {
+                entries: 1,
+                files: 1,
+                directories: 0,
+                bytes: 3,
+                destination_state: DestinationState::Partial,
+                committed_roots: vec!["root".into()],
+                warnings: Vec::new(),
+            },
+        );
+        let body = encode(&failure.into_error_reply(), 0).unwrap();
         let wire: WireError = decode(&body, 0).unwrap();
-        assert_eq!(wire_to_domain(&wire), error);
+        assert_eq!(wire_to_domain(&wire), cause);
+        let TransferReply::Failure(transfer) = TransferReply::from_error_reply(wire) else {
+            panic!("transfer result should decode as a transfer failure");
+        };
+        assert!(matches!(transfer.destination, TransferOutcome::Snapshot(_)));
     }
 }

@@ -46,7 +46,7 @@ struct ExecRpcOutcome {
 
     bool has_error;
     remote_exec::wire::ExecControlResponse response;
-    remote_exec::wire::Error error;
+    remote_exec::wire::ErrorReply error;
 };
 
 using ExecCallback = std::function<void(const ExecRpcOutcome&)>;
@@ -127,7 +127,7 @@ public:
     std::shared_ptr<ExecReplayLog> authorized_output(
         const std::string& id,
         const ExecOwner& owner,
-        remote_exec::wire::Error* error
+        remote_exec::wire::ErrorReply* error
     ) const;
     // Internal creation/test access; ordinary Resume uses authorized_output.
     std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
@@ -175,7 +175,7 @@ private:
     std::shared_ptr<ExecSession> authorized_session(
         const std::string& id,
         const ExecOwner& owner,
-        remote_exec::wire::Error* error,
+        remote_exec::wire::ErrorReply* error,
         const std::shared_ptr<MuxConnectionLease>& lease = {}
     ) const;
     std::shared_ptr<ExecLaunch> spawn_session(ExecStartRequestSpec spec);

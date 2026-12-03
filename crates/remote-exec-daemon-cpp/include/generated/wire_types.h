@@ -146,50 +146,12 @@ private:
     std::shared_ptr<const void> payload_;
 };
 
-// A leaf diagnostic for a secondary cleanup failure. It cannot recursively
-// carry another transfer or forward-cleanup result.
-struct ErrorSummary {
-    std::string kind{};
-    std::string code{};
-    std::string message{};
-    bool retryable{};
-    Optional<std::uint32_t> retry_after_ms{};
-    Optional<std::string> target{};
-    Optional<std::string> instance_id{};
-    Optional<std::string> operation{};
-    Optional<std::string> request_id{};
-    Optional<SystemContext> system{};
-    Optional<QuotaContext> quota{};
-    remote_exec::id_tlv::Extensions details{};
-};
-
-struct TransferContext {
+struct TransferResult {
     TransferOutcome outcome{};
-    Optional<ErrorSummary> cleanup_error{};
-};
-
-// Role of this daemon for a forward.
-enum class ForwardRole {
-    // Bind the listen endpoint and open streams on accept.
-    Listen,
-    // Dial the destination when the broker opens a stream.
-    Connect,
-};
-
-struct ForwardUnconfirmed {
-    std::string side{};
-    std::vector<ForwardRole> roles{};
-    ErrorSummary error{};
-};
-
-struct ForwardCleanupContext {
-    std::string listen_endpoint{};
-    std::string connect_endpoint{};
-    std::vector<ForwardUnconfirmed> unconfirmed{};
 };
 
 // A protocol error.
-struct Error {
+struct ErrorReply {
     // Error kind, for example `invalid_input`.
     std::string kind{};
     // Stable wire code.
@@ -212,12 +174,11 @@ struct Error {
     Optional<std::string> request_id{};
     Optional<SystemContext> system{};
     Optional<QuotaContext> quota{};
-    Optional<TransferContext> transfer{};
-    Optional<ForwardCleanupContext> forward_cleanup{};
+    Optional<TransferResult> transfer_result{};
 };
 
 struct CaptureFailure {
-    Error error{};
+    ErrorReply error{};
     Optional<ProcessExit> process_exit{};
 };
 
@@ -272,7 +233,7 @@ enum class ExecLossReason {
 
 struct ExecSourceLost {
     ExecLossReason reason{};
-    Optional<Error> error{};
+    Optional<ErrorReply> error{};
     Optional<SourceTerminal> known_terminal{};
 };
 
@@ -444,7 +405,7 @@ struct ExecPtySize {
 
 // A replay read failure does not rewrite an already committed source result.
 struct ExecReadFailure {
-    Error error{};
+    ErrorReply error{};
     Optional<SourceTerminal> known_terminal{};
 };
 
@@ -617,6 +578,14 @@ enum class ForwardProtocol {
     Udp,
 };
 
+// Role of this daemon for a forward.
+enum class ForwardRole {
+    // Bind the listen endpoint and open streams on accept.
+    Listen,
+    // Dial the destination when the broker opens a stream.
+    Connect,
+};
+
 // Register a forward.
 struct ForwardRegister {
     // Opaque forward identifier.
@@ -638,7 +607,7 @@ struct ForwardRegisterAck {
     // Bound listen endpoint selected by the daemon, when this was the listen side.
     Optional<std::string> listen_endpoint{};
     // Failure, or `None` when registration succeeded.
-    Optional<Error> error{};
+    Optional<ErrorReply> error{};
 };
 
 // Remove a forward.

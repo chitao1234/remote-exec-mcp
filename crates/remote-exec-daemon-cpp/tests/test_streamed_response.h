@@ -122,7 +122,7 @@ inline void test_image_path_errors_over_mux() {
         std::vector<std::uint8_t> body;
         TEST_ASSERT(read_one(harness.client, harness.peer.get(), stream, &kind, &body));
         TEST_ASSERT_EQ((kind), (MessageKind::Error));
-        const auto error = decode_tlv<remote_exec::wire::Error>(body);
+        const auto error = decode_tlv<remote_exec::wire::ErrorReply>(body);
         if (error.code != code)
             TEST_FAIL_MESSAGE(
                 "image " + path.filename().string() + ": " + error.code + ": " + error.message
@@ -340,7 +340,7 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
     std::atomic<bool> sent(false);
     std::size_t queued = 0U;
     unsigned fragments = 0U;
-    remote_exec::wire::Error failure;
+    remote_exec::wire::ErrorReply failure;
     auto image = image_limit_tests::png(1U, 1U);
     image.resize(2U * 64U * 1024U, 0x55U);
     TransferHarness fixture;
@@ -355,7 +355,7 @@ void test_image_response_truncation_returns_error_without_publishing_success() {
                 std::size_t consumed;
                 TEST_ASSERT(remote_exec::mux::decode_envelope(bytes, &kind, &body, &consumed));
                 TEST_ASSERT_EQ((kind), (MessageKind::Error));
-                const auto error = decode_tlv<remote_exec::wire::Error>(body);
+                const auto error = decode_tlv<remote_exec::wire::ErrorReply>(body);
                 TEST_ASSERT_EQ((error.code), ("internal_error"));
                 failure = error;
             }

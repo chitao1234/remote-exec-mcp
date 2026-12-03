@@ -1296,7 +1296,7 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
         return;
     }
     if (streams_[stream_id].exec_input) {
-        remote_exec::wire::Error error;
+        remote_exec::wire::ErrorReply error;
         error.kind = "timeout";
         error.code = "request_timeout";
         error.message = "exec input exceeded the daemon timeout";
@@ -1305,7 +1305,7 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
         return;
     }
     if (streams_[stream_id].file_write) {
-        remote_exec::wire::Error error;
+        remote_exec::wire::ErrorReply error;
         error.kind = "timeout";
         error.code = "request_timeout";
         error.message = idle_write ? "file write stream made no progress"
@@ -1365,7 +1365,7 @@ void MuxSession::dispatch_exec_attach(
         return;
     }
 
-    remote_exec::wire::Error auth_error;
+    remote_exec::wire::ErrorReply auth_error;
     const auto output = options_.exec->authorized_output(
         attach.daemon_session_id,
         options_.broker_owner,
@@ -1710,7 +1710,7 @@ void MuxSession::dispatch_exec_input(std::uint32_t id, const OwnedBytes& body) {
             &error
         )
         || !options_.exec || !options_.loop) {
-        remote_exec::wire::Error failure;
+        remote_exec::wire::ErrorReply failure;
         failure.kind = "invalid_input";
         failure.code = "bad_request";
         failure.message = error.empty() ? "exec service unavailable" : error;
@@ -1779,7 +1779,7 @@ void MuxSession::dispatch_exec_input(std::uint32_t id, const OwnedBytes& body) {
 void MuxSession::append_exec_input(std::uint32_t id, OwnedBytes bytes) {
     const auto state = streams_.find(id)->second.exec_input;
     if (!state->input.owner()->append(std::move(bytes))) {
-        remote_exec::wire::Error error;
+        remote_exec::wire::ErrorReply error;
         error.kind = "invalid_input";
         error.code = "bad_request";
         error.message = "exec input buffer exceeds its stream budget";
@@ -1801,7 +1801,7 @@ void MuxSession::process_exec_input(std::uint32_t id) {
     if (step == Step::Waiting)
         return;
     if (step != Step::Data && step != Step::End) {
-        remote_exec::wire::Error error;
+        remote_exec::wire::ErrorReply error;
         error.kind = "invalid_input";
         error.code = "bad_request";
         error.message = step == Step::LengthMismatch
@@ -1876,7 +1876,7 @@ void MuxSession::cancel_exec_input(std::uint32_t id) {
     if (found != streams_.end() && found->second.exec_input && found->second.interest)
         found->second.interest->cancel();
 }
-void MuxSession::fail_exec_input(std::uint32_t id, const remote_exec::wire::Error& error) {
+void MuxSession::fail_exec_input(std::uint32_t id, const remote_exec::wire::ErrorReply& error) {
     const auto found = streams_.find(id);
     if (found == streams_.end())
         return;
@@ -2114,7 +2114,7 @@ void MuxSession::send_error(
     const std::string& message,
     bool retryable
 ) {
-    remote_exec::wire::Error error;
+    remote_exec::wire::ErrorReply error;
     error.kind = remote_exec::contract::error_kind_name(kind);
     error.code = code;
     error.message = message;
@@ -2122,7 +2122,10 @@ void MuxSession::send_error(
     send_wire_error(stream_id, error);
 }
 
-void MuxSession::send_wire_error(std::uint32_t stream_id, const remote_exec::wire::Error& error) {
+void MuxSession::send_wire_error(
+    std::uint32_t stream_id,
+    const remote_exec::wire::ErrorReply& error
+) {
     if (closed_) {
         return;
     }
@@ -2262,7 +2265,7 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
                 throw std::runtime_error("streamed response source made no progress");
         } catch (...) {
             work->chunk.error.reset(
-                new remote_exec::wire::Error(rpc_failure(std::current_exception()))
+                new remote_exec::wire::ErrorReply(rpc_failure(std::current_exception()))
             );
             work->chunk.finish = true;
         }

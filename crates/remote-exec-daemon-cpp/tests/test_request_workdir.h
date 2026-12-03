@@ -34,15 +34,16 @@ inline std::vector<std::uint8_t> read_reply(
     TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
     if (kind != expected) {
         if (kind == MessageKind::Error)
-            TEST_FAIL_MESSAGE(decode_tlv<remote_exec::wire::Error>(body).message);
+            TEST_FAIL_MESSAGE(decode_tlv<remote_exec::wire::ErrorReply>(body).message);
         TEST_FAIL_MESSAGE("unexpected mux reply kind " + std::to_string(static_cast<int>(kind)));
     }
     return body;
 }
 
 inline void expect_error(Connection& client, SOCKET fd, std::uint32_t stream, const char* code) {
-    const auto error =
-        decode_tlv<remote_exec::wire::Error>(read_reply(client, fd, stream, MessageKind::Error));
+    const auto error = decode_tlv<remote_exec::wire::ErrorReply>(
+        read_reply(client, fd, stream, MessageKind::Error)
+    );
     if (error.code != code)
         TEST_FAIL_MESSAGE(
             "expected " + std::string(code) + ", received " + error.code + ": " + error.message

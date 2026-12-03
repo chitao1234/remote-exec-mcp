@@ -201,7 +201,8 @@ void ExecService::record_capture_failure(
     error.operation.value = operation;
     error.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
     attach_errno(error, native_code);
-    session->capture_failure = std::make_shared<const remote_exec::wire::Error>(std::move(error));
+    session->capture_failure =
+        std::make_shared<const remote_exec::wire::ErrorReply>(std::move(error));
     REMOTE_EXEC_CPP_LOG(
         LOG_ERROR,
         "exec_service",
@@ -272,7 +273,7 @@ std::shared_ptr<ExecReplayLog> ExecService::find_output(const std::string& id) c
 std::shared_ptr<ExecSession> ExecService::authorized_session(
     const std::string& id,
     const ExecOwner& owner,
-    remote_exec::wire::Error* error,
+    remote_exec::wire::ErrorReply* error,
     const std::shared_ptr<MuxConnectionLease>& lease
 ) const {
     const auto available = request_availability(owner, lease);
@@ -294,7 +295,7 @@ std::shared_ptr<ExecSession> ExecService::authorized_session(
 std::shared_ptr<ExecReplayLog> ExecService::authorized_output(
     const std::string& id,
     const ExecOwner& owner,
-    remote_exec::wire::Error* error
+    remote_exec::wire::ErrorReply* error
 ) const {
     const auto session = authorized_session(id, owner, error);
     if (!session)

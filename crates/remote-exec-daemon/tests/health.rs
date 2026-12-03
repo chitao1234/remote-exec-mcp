@@ -31,7 +31,7 @@ async fn compiled_out_sink_rejects_only_its_stream_and_does_not_create_storage()
     request.shutdown().await.unwrap();
     let (kind, body) = read_frame(&mut request).await.unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error: remote_exec_proto::wire_contract::Error =
+    let error: remote_exec_proto::wire_contract::ErrorReply =
         remote_exec_test_support::wire::decode(&body, request.protocol_minor()).unwrap();
     assert_eq!(error.code, "transcript_sink_disabled");
     assert_eq!(error.kind, "unsupported");

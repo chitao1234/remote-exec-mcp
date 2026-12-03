@@ -2221,7 +2221,7 @@ async fn close_during_connect_side_outage_releases_the_listener() {
         )
         .await;
         assert_eq!(
-            terminal.structured_content["forwards"][0]["error"]["code"],
+            terminal.structured_content["forwards"][0]["cleanup"]["unconfirmed"][0]["error"]["code"],
             "forward_cleanup_unconfirmed"
         );
 

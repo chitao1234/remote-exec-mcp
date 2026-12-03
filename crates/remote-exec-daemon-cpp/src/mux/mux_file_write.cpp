@@ -39,9 +39,9 @@ std::shared_ptr<FileWriteBackend> make_backend(BlockingPool* pool) {
     );
 }
 
-remote_exec::wire::Error write_error(const char* code, const std::string& message) {
+remote_exec::wire::ErrorReply write_error(const char* code, const std::string& message) {
     const auto spec = rpc_error_spec(code);
-    remote_exec::wire::Error error;
+    remote_exec::wire::ErrorReply error;
     error.kind = remote_exec::contract::error_kind_name(spec->kind);
     error.code = spec->wire;
     error.retryable = spec->retryable;
@@ -56,7 +56,7 @@ struct FileWriteWork {
     OwnedBytes bytes;
     std::size_t credit = 0U;
     std::unique_ptr<EncodedMessage> response;
-    std::unique_ptr<remote_exec::wire::Error> error;
+    std::unique_ptr<remote_exec::wire::ErrorReply> error;
 };
 
 } // namespace
@@ -177,7 +177,7 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
             if (backend->cancelled.load())
                 return;
             if (!lease->valid.load() || lease->owner->expired.load())
-                work->error.reset(new remote_exec::wire::Error(
+                work->error.reset(new remote_exec::wire::ErrorReply(
                     write_error("unavailable", "file write connection owner is no longer active")
                 ));
             else
@@ -211,7 +211,7 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
                     }
                 } catch (...) {
                     work->error.reset(
-                        new remote_exec::wire::Error(rpc_failure(std::current_exception()))
+                        new remote_exec::wire::ErrorReply(rpc_failure(std::current_exception()))
                     );
                     work->error->operation.has = true;
                     work->error->operation.value =
@@ -286,7 +286,10 @@ void MuxSession::cancel_file_write(std::uint32_t stream_id) {
     }
 }
 
-void MuxSession::fail_file_write(std::uint32_t stream_id, const remote_exec::wire::Error& error) {
+void MuxSession::fail_file_write(
+    std::uint32_t stream_id,
+    const remote_exec::wire::ErrorReply& error
+) {
     const auto found = streams_.find(stream_id);
     if (found == streams_.end())
         return;

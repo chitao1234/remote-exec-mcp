@@ -16,13 +16,13 @@ mod support;
 use support::spawn;
 use support::test_helpers::DEFAULT_TEST_TARGET;
 
-fn destination_snapshot(error: &remote_exec_proto::wire_contract::Error) -> &TransferComplete {
-    match &error
-        .transfer
-        .as_ref()
-        .expect("destination context")
-        .outcome
-    {
+fn destination_snapshot(error: &remote_exec_proto::wire_contract::ErrorReply) -> TransferComplete {
+    let remote_exec_proto::transfer::TransferReply::Failure(failure) =
+        remote_exec_proto::transfer::TransferReply::from_error_reply(error.clone())
+    else {
+        panic!("transfer failure frame must include a destination result");
+    };
+    match failure.destination {
         TransferOutcome::Snapshot(snapshot) => snapshot,
         TransferOutcome::Unconfirmed(_) => panic!("destination should have confirmed its result"),
     }
@@ -314,7 +314,7 @@ async fn truncated_transfer_payload_cannot_complete_or_prune_the_destination() {
         MessageKind::Error,
         "a truncated payload cannot complete"
     );
-    let error: remote_exec_proto::wire_contract::Error =
+    let error: remote_exec_proto::wire_contract::ErrorReply =
         wire::decode(&body, import.protocol_minor()).unwrap();
     assert_eq!(error.code, "bad_request");
     assert_eq!(destination_snapshot(&error).bytes, 0);
@@ -405,7 +405,7 @@ async fn invalid_transfer_end_and_sequence_return_error_without_claiming_success
         write_frame(&mut stream, kind, &body).await.unwrap();
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
-        let error: remote_exec_proto::wire_contract::Error =
+        let error: remote_exec_proto::wire_contract::ErrorReply =
             wire::decode(&body, stream.protocol_minor()).unwrap();
         assert_eq!(error.code, "bad_request");
         assert_eq!(
@@ -459,7 +459,7 @@ async fn import_writer_failure_is_reported_while_input_is_idle() {
         .expect("writer failure should interrupt the idle input read")
         .unwrap();
     assert_eq!(kind, MessageKind::Error);
-    let error: remote_exec_proto::wire_contract::Error =
+    let error: remote_exec_proto::wire_contract::ErrorReply =
         wire::decode(&body, stream.protocol_minor()).unwrap();
     assert_eq!(error.code, "bad_request");
     assert_eq!(destination_snapshot(&error).bytes, 0);
@@ -561,7 +561,7 @@ async fn source_error_intent_retains_cause_details_and_destination_snapshot() {
             .unwrap();
         let (kind, body) = read_frame(&mut stream).await.unwrap();
         assert_eq!(kind, MessageKind::Error);
-        let error: remote_exec_proto::wire_contract::Error =
+        let error: remote_exec_proto::wire_contract::ErrorReply =
             wire::decode(&body, stream.protocol_minor()).unwrap();
         assert_eq!(error.code, cause.code.as_str());
         assert_eq!(error.kind, cause.kind.as_str());
@@ -618,7 +618,7 @@ async fn export_rejects_a_second_accept_but_keeps_legal_request_half_close() {
             match kind {
                 MessageKind::Error => {
                     assert!(duplicate);
-                    let error: remote_exec_proto::wire_contract::Error =
+                    let error: remote_exec_proto::wire_contract::ErrorReply =
                         wire::decode(&body, export.protocol_minor()).unwrap();
                     assert_eq!(error.code, "bad_request");
                     break;
@@ -683,7 +683,7 @@ async fn invalid_export_accept_and_reset_leave_the_connection_usable() {
             .unwrap()
             .unwrap();
         assert_eq!(kind, MessageKind::Error);
-        let error: remote_exec_proto::wire_contract::Error =
+        let error: remote_exec_proto::wire_contract::ErrorReply =
             wire::decode(&body, export.protocol_minor()).unwrap();
         assert_eq!(error.code, code);
         assert!(!error.message.is_empty(), "{error:?}");
@@ -781,7 +781,7 @@ async fn export_rejects_an_unexpected_frame_after_data_and_keeps_the_link_usable
         let error = loop {
             let (kind, body) = read_frame(&mut export).await.unwrap();
             if kind == MessageKind::Error {
-                break wire::decode::<remote_exec_proto::wire_contract::Error>(
+                break wire::decode::<remote_exec_proto::wire_contract::ErrorReply>(
                     &body,
                     export.protocol_minor(),
                 )
@@ -1065,7 +1065,7 @@ async fn compressed_import_keeps_original_raw_boundaries_across_native_pieces() 
             assert_eq!(std::fs::read(&destination).unwrap(), original);
         } else {
             assert_eq!(kind, MessageKind::Error);
-            let error: remote_exec_proto::wire_contract::Error =
+            let error: remote_exec_proto::wire_contract::ErrorReply =
                 wire::decode(&body, stream.protocol_minor()).unwrap();
             assert_eq!(destination_snapshot(&error).bytes, 0);
             assert_eq!(std::fs::metadata(&destination).unwrap().len(), 0);

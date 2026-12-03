@@ -108,7 +108,7 @@ inline void test_exec_native_lifecycle_over_mux() {
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), queued.back(), &kind, &body));
             TEST_ASSERT_EQ((kind), (MessageKind::Error));
-            const auto error = decode_tlv<remote_exec::wire::Error>(body);
+            const auto error = decode_tlv<remote_exec::wire::ErrorReply>(body);
             TEST_ASSERT_EQ((error.code), ("busy"));
             TEST_ASSERT_EQ((error.retryable), (true));
             trace_exec_native_phase(trace_started, "queued_start_busy_confirmed");
