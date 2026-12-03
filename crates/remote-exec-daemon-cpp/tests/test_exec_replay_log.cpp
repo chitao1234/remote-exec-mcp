@@ -150,7 +150,6 @@ void test_live_file_append_preserves_replay_and_utf8_boundaries() {
     const auto subscription = log.subscribe([]() {});
     const std::string text = "\xc3\xa9" + std::string(24U, 'x');
     std::string captured = text;
-    log.expect_file_append(0U);
     TEST_ASSERT(log.append(std::move(captured)));
     TEST_ASSERT(captured.empty());
     TEST_ASSERT_EQ((log.read(0U, text.size()).bytes), (text));
@@ -158,7 +157,6 @@ void test_live_file_append_preserves_replay_and_utf8_boundaries() {
 
     const auto offset = log.total_bytes();
     captured = text;
-    log.expect_file_append(offset);
     TEST_ASSERT(log.append(std::move(captured)));
     TEST_ASSERT(captured.empty());
     const auto partial = log.read(offset, 1U);
@@ -172,11 +170,10 @@ void test_live_file_append_preserves_replay_and_utf8_boundaries() {
     const auto unrequested_offset = log.total_bytes();
     captured = text;
     TEST_ASSERT(log.append(std::move(captured)));
-    TEST_ASSERT_EQ((captured), (text));
+    TEST_ASSERT(captured.empty());
     TEST_ASSERT_EQ((log.read(unrequested_offset, text.size()).bytes), (text));
 
     const auto pending_offset = log.total_bytes();
-    log.expect_file_append(pending_offset);
     captured = text;
     TEST_ASSERT(log.append(std::move(captured)));
     TEST_ASSERT(captured.empty());
@@ -189,6 +186,27 @@ void test_live_file_append_preserves_replay_and_utf8_boundaries() {
     }
     TEST_ASSERT(read_failed);
     log.unsubscribe(subscription);
+}
+
+void test_live_file_cache_survives_reads_before_latest_append() {
+    const auto root = make_root("cpp-replay-latest-append");
+    ExecReplayLog log((root / "00000000.bin").string(), 64U);
+    const auto subscription = log.subscribe([]() {});
+    std::string first("first");
+    TEST_ASSERT(log.append(std::move(first)));
+    std::string latest("second");
+    TEST_ASSERT(log.append(std::move(latest)));
+    TEST_ASSERT(latest.empty());
+
+    TEST_ASSERT_EQ((log.read(0U, 5U).bytes), ("first"));
+    TEST_ASSERT_EQ((log.read(5U, 6U).bytes), ("second"));
+    TEST_ASSERT_EQ((log.read(5U, 6U).bytes), ("second"));
+
+    log.unsubscribe(subscription);
+    std::string uncached("third");
+    TEST_ASSERT(log.append(std::move(uncached)));
+    TEST_ASSERT_EQ((uncached), ("third"));
+    TEST_ASSERT_EQ((log.read(11U, 5U).bytes), ("third"));
 }
 
 void test_memory_replay_is_bounded_and_notified_without_creating_a_file() {
@@ -1438,6 +1456,7 @@ int main() {
     test_circular_replay_wraps_utf8_and_acknowledges_without_rewriting();
     test_large_appends_keep_a_small_private_file();
     TEST_RUN(test_live_file_append_preserves_replay_and_utf8_boundaries());
+    TEST_RUN(test_live_file_cache_survives_reads_before_latest_append());
     test_memory_replay_is_bounded_and_notified_without_creating_a_file();
     test_memory_replay_root_does_not_create_its_configured_directory();
     test_tiny_replay_windows_keep_complete_unicode_characters();
