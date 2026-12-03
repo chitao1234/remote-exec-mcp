@@ -363,6 +363,17 @@ fn render_rust(contract: &Contract) -> String {
         ));
     }
     out.push_str("        }\n    }\n\n");
+    out.push_str(
+        "    pub fn from_wire_value(value: &str) -> Option<Self> {\n        match value {\n",
+    );
+    for kind in &contract.error_kind {
+        out.push_str(&format!(
+            "            \"{}\" => Some(Self::{}),\n",
+            kind.name,
+            pascal(&kind.name)
+        ));
+    }
+    out.push_str("            _ => None,\n        }\n    }\n\n");
     out.push_str("}\n\n");
 
     out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");

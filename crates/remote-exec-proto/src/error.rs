@@ -127,8 +127,8 @@ impl Error {
     /// Decode the transport-neutral wire error into the richer host error.
     pub fn from_wire(wire: &crate::wire_contract::Error) -> Self {
         Self {
-            kind: RpcErrorCode::from_wire_value(&wire.code)
-                .map(RpcErrorCode::kind)
+            kind: ErrorKind::from_wire_value(&wire.kind)
+                .or_else(|| RpcErrorCode::from_wire_value(&wire.code).map(RpcErrorCode::kind))
                 .unwrap_or(ErrorKind::Internal),
             code: DomainCode::raw(wire.code.clone()),
             message: wire.message.clone(),
@@ -462,9 +462,9 @@ mod tests {
     use crate::generated::contract::ErrorKind;
     use crate::wire_contract::Error as WireError;
 
-    fn wire_error(code: &str, details: serde_json::Value) -> WireError {
+    fn wire_error(kind: &str, code: &str, details: serde_json::Value) -> WireError {
         WireError {
-            kind: "invalid_input".to_string(),
+            kind: kind.to_string(),
             code: code.to_string(),
             message: "boom".to_string(),
             details: crate::id_tlv::extensions::Extensions::from_json_object(&details).unwrap(),
@@ -484,6 +484,7 @@ mod tests {
     #[test]
     fn known_wire_errors_preserve_structured_fields() {
         let decoded = Error::from_wire(&wire_error(
+            "invalid_input",
             "bad_request",
             serde_json::json!({"field": "x"}),
         ));
@@ -499,9 +500,13 @@ mod tests {
     }
 
     #[test]
-    fn unknown_wire_errors_keep_one_opaque_code() {
-        let decoded = Error::from_wire(&wire_error("mystery", serde_json::json!({"field": "x"})));
-        assert_eq!(decoded.kind, ErrorKind::Internal);
+    fn unknown_wire_errors_preserve_the_wire_kind_and_opaque_code() {
+        let decoded = Error::from_wire(&wire_error(
+            "invalid_input",
+            "mystery",
+            serde_json::json!({"field": "x"}),
+        ));
+        assert_eq!(decoded.kind, ErrorKind::InvalidInput);
         assert_eq!(decoded.code.as_str(), "mystery");
         assert_eq!(decoded.details.to_json(), serde_json::json!({"field": "x"}));
         assert_eq!(decoded.operation.as_deref(), Some("exec_command"));
@@ -509,8 +514,42 @@ mod tests {
 
     #[test]
     fn unknown_wire_errors_need_no_duplicate_detail() {
-        let decoded = Error::from_wire(&wire_error("mystery", serde_json::Value::Null));
-        assert_eq!(decoded.kind, ErrorKind::Internal);
+        let decoded = Error::from_wire(&wire_error(
+            "invalid_input",
+            "mystery",
+            serde_json::Value::Null,
+        ));
+        assert_eq!(decoded.kind, ErrorKind::InvalidInput);
         assert_eq!(decoded.details.to_json(), serde_json::json!({}));
+    }
+
+    #[test]
+    fn valid_wire_kind_is_authoritative_over_the_local_code_catalogue() {
+        let decoded = Error::from_wire(&wire_error(
+            "unavailable",
+            "bad_request",
+            serde_json::Value::Null,
+        ));
+        assert_eq!(decoded.kind, ErrorKind::Unavailable);
+    }
+
+    #[test]
+    fn unknown_wire_kind_falls_back_to_the_known_code_catalogue() {
+        let decoded = Error::from_wire(&wire_error(
+            "future_kind",
+            "bad_request",
+            serde_json::Value::Null,
+        ));
+        assert_eq!(decoded.kind, ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn unknown_wire_kind_and_code_fall_back_to_internal() {
+        let decoded = Error::from_wire(&wire_error(
+            "future_kind",
+            "future_code",
+            serde_json::Value::Null,
+        ));
+        assert_eq!(decoded.kind, ErrorKind::Internal);
     }
 }

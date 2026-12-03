@@ -601,7 +601,7 @@ fn cancelled() -> DomainError {
 
 fn decode_wire_error(body: &[u8], minor: u16) -> Result<DomainError, DomainError> {
     message_codec::decode::<msg::Error>(body, minor)
-        .map(|error| remote_exec_proto::transfer::error_from_wire(&error))
+        .map(|error| remote_exec_proto::error::Error::from_wire(&error))
         .map_err(|_| {
             DomainError::new(RpcErrorCode::BadRequest, "")
                 .with_operation("transfer")

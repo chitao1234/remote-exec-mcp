@@ -1616,7 +1616,7 @@ fn hex_id(bytes: &[u8; 16]) -> String {
 fn transfer_wire_error(body: &[u8], minor: u16) -> DaemonClientError {
     match message_codec::decode::<msg::Error>(body, minor) {
         Ok(error) => DaemonClientError::Rpc {
-            error: remote_exec_proto::transfer::error_from_wire(&error),
+            error: remote_exec_proto::error::Error::from_wire(&error),
         },
         Err(error) => DaemonClientError::Decode(anyhow::Error::from(error)),
     }

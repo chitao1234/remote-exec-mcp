@@ -433,7 +433,7 @@ async fn apply_import_frame(
         MessageKind::Error => {
             let error: remote_exec_proto::wire_contract::Error =
                 decode::<msg::Error>(&body, minor)?;
-            return Err(remote_exec_proto::transfer::error_from_wire(&error));
+            return Err(remote_exec_proto::error::Error::from_wire(&error));
         }
         other => {
             return Err(DomainError::new(
@@ -471,7 +471,7 @@ async fn reject_invalid(
 fn log_remote_error(body: &[u8], minor: u16) -> Result<(), CodecError> {
     let error: remote_exec_proto::wire_contract::Error =
         message_codec::decode::<msg::Error>(body, minor)?;
-    let error = remote_exec_proto::transfer::error_from_wire(&error);
+    let error = remote_exec_proto::error::Error::from_wire(&error);
     tracing::debug!(code = %error.code.as_str(), message = %error.message, "peer reported a transfer error");
     Ok(())
 }
