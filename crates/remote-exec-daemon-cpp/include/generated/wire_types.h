@@ -50,7 +50,8 @@ public:
     }
 
 private:
-    ProcessExit(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(payload) {}
+    ProcessExit(Kind kind, std::shared_ptr<const void> payload)
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -141,7 +142,7 @@ public:
 
 private:
     TransferOutcome(Kind kind, std::shared_ptr<const void> payload)
-        : kind_(kind), payload_(payload) {}
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -209,7 +210,7 @@ public:
 
 private:
     SourceOutcome(Kind kind, std::shared_ptr<const void> payload)
-        : kind_(kind), payload_(payload) {}
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -269,7 +270,7 @@ public:
 
 private:
     BrokerCompletion(Kind kind, std::shared_ptr<const void> payload)
-        : kind_(kind), payload_(payload) {}
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -381,7 +382,8 @@ public:
     }
 
 private:
-    ExecOpen(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(payload) {}
+    ExecOpen(Kind kind, std::shared_ptr<const void> payload)
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -440,7 +442,7 @@ public:
 
 private:
     ExecReleaseMode(Kind kind, std::shared_ptr<const void> payload)
-        : kind_(kind), payload_(payload) {}
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };

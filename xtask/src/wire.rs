@@ -578,7 +578,7 @@ fn render_sum_type(out: &mut String, item: &EnumDef) {
         out.push_str(&format!("    static {name} {factory}({ty} value) {{ return {name}(Kind::{kind}, std::make_shared<const {ty}>(std::move(value))); }}\n"));
         out.push_str(&format!("    const {ty}* as_{factory}() const {{ return kind_ == Kind::{kind} ? static_cast<const {ty}*>(payload_.get()) : nullptr; }}\n"));
     }
-    out.push_str(&format!("private:\n    {name}(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(payload) {{}}\n    Kind kind_;\n    std::shared_ptr<const void> payload_;\n}};\n\n"));
+    out.push_str(&format!("private:\n    {name}(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(std::move(payload)) {{}}\n    Kind kind_;\n    std::shared_ptr<const void> payload_;\n}};\n\n"));
 }
 
 fn render_struct_type(out: &mut String, item: &StructDef) {
