@@ -410,10 +410,14 @@ mod tests {
     fn allowlisted_broker_principal_is_accepted() {
         let verifier = PrincipalClientCertificateVerifier::new(
             Arc::new(AcceptAny),
-            Some(vec!["broker-a".to_string()]),
+            Some(vec!["00000000-0000-4000-8000-0000000000a1".to_string()]),
         );
         verifier
-            .verify_client_cert(&broker_certificate("broker-a"), &[], UnixTime::now())
+            .verify_client_cert(
+                &broker_certificate("00000000-0000-4000-8000-0000000000a1"),
+                &[],
+                UnixTime::now(),
+            )
             .expect("allowlisted broker should verify");
     }
 
@@ -421,10 +425,14 @@ mod tests {
     fn unlisted_broker_principal_is_rejected() {
         let verifier = PrincipalClientCertificateVerifier::new(
             Arc::new(AcceptAny),
-            Some(vec!["broker-a".to_string()]),
+            Some(vec!["00000000-0000-4000-8000-0000000000a1".to_string()]),
         );
         let error = verifier
-            .verify_client_cert(&broker_certificate("broker-b"), &[], UnixTime::now())
+            .verify_client_cert(
+                &broker_certificate("00000000-0000-4000-8000-0000000000b2"),
+                &[],
+                UnixTime::now(),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("not allowlisted"));
     }
@@ -443,7 +451,10 @@ mod tests {
                 broker_id: Some(broker_id.into()),
                 ca_common_name: "test-ca".into(),
                 broker_common_name: "test-broker".into(),
-                daemon_specs: vec![remote_exec_pki::DaemonCertSpec::localhost("builder-a")],
+                daemon_specs: vec![remote_exec_pki::DaemonCertSpec::localhost(
+                    "builder-a",
+                    "00000000-0000-4000-8000-0000000000b1",
+                )],
             },
         );
         let valid = std::fs::read(&certs.client_cert).unwrap();

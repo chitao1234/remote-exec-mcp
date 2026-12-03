@@ -65,10 +65,7 @@ pub fn build_manifest(
                 daemon.target.clone(),
                 DaemonManifestEntry {
                     paths: paths.clone(),
-                    daemon_id: daemon
-                        .daemon_id
-                        .clone()
-                        .unwrap_or_else(|| daemon.target.clone()),
+                    daemon_id: daemon.daemon_id.clone(),
                     sans: daemon.sans.clone(),
                 },
             ))
@@ -105,7 +102,7 @@ mod tests {
                 cert_pem: PathBuf::from(r"C:\remote-exec\fixtures\builder-a.pem"),
                 key_pem: PathBuf::from(r"C:\remote-exec\fixtures\builder-a-key.pem"),
             },
-            daemon_id: "daemon-a".to_string(),
+            daemon_id: "00000000-0000-4000-8000-0000000000a1".to_string(),
             sans: vec![SubjectAltName::Dns("builder-a".to_string())],
         };
         let value = serde_json::to_value(entry).expect("daemon manifest entry should serialize");

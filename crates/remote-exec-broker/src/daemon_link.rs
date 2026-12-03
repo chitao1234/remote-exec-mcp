@@ -2191,14 +2191,15 @@ mod tests {
                 broker_common_name: "remote-exec-broker".to_string(),
                 daemon_specs: vec![DaemonCertSpec {
                     target: "builder-a".to_string(),
-                    daemon_id: Some("daemon-a".to_string()),
+                    daemon_id: "00000000-0000-4000-8000-0000000000b1".to_string(),
                     sans: vec![SubjectAltName::Dns("localhost".to_string())],
                 }],
             },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut daemon = daemon_config(tempdir.path(), addr, "daemon-a");
+        let mut daemon =
+            daemon_config(tempdir.path(), addr, "00000000-0000-4000-8000-0000000000b1");
         daemon.transport = remote_exec_daemon::config::DaemonTransport::Tls;
         daemon.tls = Some(remote_exec_daemon::config::TlsConfig {
             cert_pem: certs.daemon_cert,
@@ -2227,7 +2228,7 @@ mod tests {
             skip_server_name_verification: false,
             pinned_server_cert_pem: None,
             expected_daemon_name: Some("builder-a".to_string()),
-            expected_daemon_id: Some("daemon-a".to_string()),
+            expected_daemon_id: Some("00000000-0000-4000-8000-0000000000b1".to_string()),
         };
         let rejected = DaemonLink::connect_candidate(
             "builder-a",
@@ -2244,7 +2245,7 @@ mod tests {
         let link = DaemonLink::connect("builder-a", &config, "broker-test")
             .await
             .unwrap();
-        assert_eq!(link.daemon_id(), "daemon-a");
+        assert_eq!(link.daemon_id(), "00000000-0000-4000-8000-0000000000b1");
 
         let _ = shutdown_tx.send(());
         let _ = server.await;

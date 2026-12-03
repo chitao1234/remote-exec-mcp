@@ -6,17 +6,12 @@ use x509_parser::extensions::GeneralName;
 pub const BROKER_URI_PREFIX: &str = "remote-exec://remote-exec.invalid/broker/";
 pub const DAEMON_URI_PREFIX: &str = "remote-exec://remote-exec.invalid/daemon/";
 
-/// Principal IDs occupy one URI path segment, without escaping or normalization.
+/// Principal IDs use the canonical bare UUID spelling in URI SANs.
 pub fn validate_principal_id(id: &str) -> anyhow::Result<()> {
+    let parsed = uuid::Uuid::parse_str(id).context("principal ID must be a UUID")?;
     ensure!(
-        !id.is_empty()
-            && id != "."
-            && id != ".."
-            && id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric()
-                    || matches!(byte, b'-' | b'_' | b'.' | b'~')),
-        "principal ID must be a nonempty URI path segment containing only ASCII letters, digits, '-', '_', '.', or '~', and must not be '.' or '..'"
+        parsed.hyphenated().to_string() == id,
+        "principal ID must use the canonical bare UUID format"
     );
     Ok(())
 }
@@ -119,8 +114,8 @@ mod tests {
                 "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-000000000001",
             ),
             (
-                Principal::daemon("Daemon-a_1.2~"),
-                "remote-exec://remote-exec.invalid/daemon/Daemon-a_1.2~",
+                Principal::daemon("00000000-0000-4000-8000-000000000002"),
+                "remote-exec://remote-exec.invalid/daemon/00000000-0000-4000-8000-000000000002",
             ),
         ] {
             assert_eq!(principal.uri().unwrap(), uri);
@@ -158,16 +153,33 @@ mod tests {
     fn invalid_ids_fail_both_issuance_and_certificate_parsing() {
         let ca = crate::generate_ca("test-ca").unwrap();
         for id in [
-            "", ".", "..", "a/b", "a/", "a?b", "a#b", "a%2Fb", "%41", "a:b", "a b", "a\0b", "a\nb",
-            "a\\b", "\u{00e9}",
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a/",
+            "a?b",
+            "a#b",
+            "a%2Fb",
+            "%41",
+            "a:b",
+            "a b",
+            "a\0b",
+            "a\nb",
+            "a\\b",
+            "\u{00e9}",
+            "daemon-a",
+            "00000000000040008000000000000001",
+            "00000000-0000-4000-8000-00000000000A",
+            "{00000000-0000-4000-8000-000000000001}",
+            "urn:uuid:00000000-0000-4000-8000-000000000001",
+            "00000000_0000-4000-8000-000000000001",
+            "00000000-0000-4000-8000-00000000000g",
         ] {
             for principal in [Principal::broker(id), Principal::daemon(id)] {
                 assert!(principal.uri().is_err(), "{principal:?}");
             }
-            let spec = crate::DaemonCertSpec {
-                daemon_id: Some(id.to_string()),
-                ..crate::DaemonCertSpec::localhost("builder-a")
-            };
+            let spec = crate::DaemonCertSpec::localhost("builder-a", id);
             assert!(ca.issue_daemon_cert(&spec).is_err(), "{id:?}");
             assert!(
                 ca.issue_broker_cert_with_principal("broker", Some(id))
@@ -192,20 +204,25 @@ mod tests {
 
     #[test]
     fn required_role_is_unique_and_invalid_companions_are_not_ignored() {
-        let broker = "remote-exec://remote-exec.invalid/broker/broker-a";
-        let daemon = "remote-exec://remote-exec.invalid/daemon/daemon-a";
+        let broker =
+            "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-000000000001";
+        let daemon =
+            "remote-exec://remote-exec.invalid/daemon/00000000-0000-4000-8000-000000000002";
         let der = certificate_with_uris(&["https://example.invalid/other", broker, daemon]);
         assert_eq!(
             required_principal_id(&der, Principal::broker(""), "broker").unwrap(),
-            "broker-a"
+            "00000000-0000-4000-8000-000000000001"
         );
         assert_eq!(
             required_principal_id(&der, Principal::daemon(""), "daemon").unwrap(),
-            "daemon-a"
+            "00000000-0000-4000-8000-000000000002"
         );
         for uris in [
             vec![broker, broker],
-            vec![broker, "remote-exec://remote-exec.invalid/broker/other"],
+            vec![
+                broker,
+                "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-000000000003",
+            ],
             vec![broker, "remote-exec://remote-exec.invalid/broker/"],
             vec![broker, "remote-exec://remote-exec.invalid/broker/a/b"],
         ] {
@@ -217,39 +234,38 @@ mod tests {
     #[test]
     fn generated_broker_certificate_carries_its_principal() {
         let ca = crate::generate_ca("test-ca").unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
         let pair = ca
-            .issue_broker_cert_with_principal("broker", Some("broker-id"))
+            .issue_broker_cert_with_principal("broker", Some(id))
             .unwrap();
         let der = pem_cert_der(&pair.cert_pem);
         let principals = certificate_principals(&der).unwrap();
-        assert_eq!(principals, vec![Principal::Broker("broker-id".to_string())]);
+        assert_eq!(principals, vec![Principal::Broker(id.to_string())]);
         assert_eq!(
             required_principal_id(&der, Principal::Broker(String::new()), "broker").unwrap(),
-            "broker-id"
+            id
         );
     }
 
     #[test]
     fn generated_daemon_certificate_carries_its_principal() {
         let ca = crate::generate_ca("test-ca").unwrap();
-        let spec = crate::DaemonCertSpec {
-            target: "builder-a".to_string(),
-            daemon_id: Some("daemon-id".to_string()),
-            sans: crate::DaemonCertSpec::localhost("builder-a").sans,
-        };
+        let id = "00000000-0000-4000-8000-000000000002";
+        let spec = crate::DaemonCertSpec::localhost("builder-a", id);
         let pair = ca.issue_daemon_cert(&spec).unwrap();
         let der = pem_cert_der(&pair.cert_pem);
         assert_eq!(
             required_principal_id(&der, Principal::Daemon(String::new()), "daemon").unwrap(),
-            "daemon-id"
+            id
         );
     }
 
     #[test]
     fn broker_and_daemon_certificates_preserve_principals() {
         let ca = crate::generate_ca("test-ca").unwrap();
+        let broker_id = "00000000-0000-4000-8000-000000000003";
         let broker = ca
-            .issue_broker_cert_with_principal("localhost", Some("Broker-A"))
+            .issue_broker_cert_with_principal("localhost", Some(broker_id))
             .unwrap();
         assert_eq!(
             required_principal_id(
@@ -258,13 +274,11 @@ mod tests {
                 "broker"
             )
             .unwrap(),
-            "Broker-A"
+            broker_id
         );
+        let daemon_id = "00000000-0000-4000-8000-000000000004";
         let daemon = ca
-            .issue_daemon_cert(&crate::DaemonCertSpec {
-                daemon_id: Some("Daemon-A".to_string()),
-                ..crate::DaemonCertSpec::localhost("builder-a")
-            })
+            .issue_daemon_cert(&crate::DaemonCertSpec::localhost("builder-a", daemon_id))
             .unwrap();
         assert_eq!(
             required_principal_id(
@@ -273,7 +287,7 @@ mod tests {
                 "daemon"
             )
             .unwrap(),
-            "Daemon-A"
+            daemon_id
         );
         let broker_without_id = ca.issue_broker_cert("broker").unwrap();
         assert!(

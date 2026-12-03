@@ -195,10 +195,9 @@ impl CppDaemonBrokerFixture {
             broker_id: Some(certificate_broker_id.to_string()),
             ca_common_name: "remote-exec-ca".to_string(),
             broker_common_name: "remote-exec-broker".to_string(),
-            daemon_specs: vec![remote_exec_pki::DaemonCertSpec {
-                daemon_id: Some(daemon_id.to_string()),
-                ..remote_exec_pki::DaemonCertSpec::localhost(CPP_TARGET)
-            }],
+            daemon_specs: vec![remote_exec_pki::DaemonCertSpec::localhost(
+                CPP_TARGET, daemon_id,
+            )],
         };
         let certs = write_certs(cert_dir.path(), &spec);
         let daemon_extra =
@@ -892,10 +891,7 @@ impl CppReverseBrokerFixture {
                     broker_id: Some(broker_id.into()),
                     ca_common_name: "reverse-tls-test-ca".into(),
                     broker_common_name: server_name.into(),
-                    daemon_specs: vec![remote_exec_pki::DaemonCertSpec {
-                        daemon_id: Some(daemon_id.into()),
-                        ..remote_exec_pki::DaemonCertSpec::localhost(target)
-                    }],
+                    daemon_specs: vec![remote_exec_pki::DaemonCertSpec::localhost(target, daemon_id)],
                 },
             );
             let broker_identity = format!("broker_id = \"{broker_id}\"\n");

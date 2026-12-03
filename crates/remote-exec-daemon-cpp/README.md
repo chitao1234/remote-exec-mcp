@@ -268,8 +268,9 @@ Generate certificates with `remote-exec-admin certs` to include the required
 owner identities. Externally issued identity certificates use URI SANs
 `remote-exec://remote-exec.invalid/broker/<id>` or
 `remote-exec://remote-exec.invalid/daemon/<id>`, in addition to endpoint DNS/IP
-SANs. Certificates with the former `urn:remote-exec:...` identity SANs must be
-reissued before using an ID policy. Keep the same owner IDs and update exact
+SANs. The `<id>` must be a lowercase, hyphenated UUID. Certificates with non-UUID
+IDs or the former `urn:remote-exec:...` identity SANs must be reissued before
+using an ID policy. Preserve an existing UUID owner ID and update exact
 certificate pins when replacing certificates. Do not keep the old URN as an
 additional SAN: LibreSSL 3.5.x rejects those authority-less URIs even when a
 valid new principal SAN is also present.

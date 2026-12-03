@@ -147,7 +147,7 @@ inline void run_tls_peer_policy_tests() {
     TEST_ASSERT(dns_rejected(wildcard_certificate, "node.example.test.invalid"));
     TEST_ASSERT(dns_rejected(ip_certificate, "localhost"));
     const std::string prefix = "remote-exec://remote-exec.invalid/broker/";
-    const std::string broker = prefix + "broker-a";
+    const std::string broker = prefix + "00000000-0000-4000-8000-0000000000a1";
     const Bytes good = certificate(std::vector<std::string>(1U, broker));
     const Bytes anonymous = certificate(std::vector<std::string>());
     TlsPeerPolicy policy;
@@ -156,8 +156,8 @@ inline void run_tls_peer_policy_tests() {
     TEST_ASSERT(authorize_tls_peer(policy, good).empty());
     TEST_ASSERT(rejected(policy, anonymous));
     policy.pinned_leaf_der.clear();
-    policy.expected_broker_id = "broker-a";
-    TEST_ASSERT_EQ((authorize_tls_peer(policy, good)), ("broker-a"));
+    policy.expected_broker_id = "00000000-0000-4000-8000-0000000000a1";
+    TEST_ASSERT_EQ((authorize_tls_peer(policy, good)), ("00000000-0000-4000-8000-0000000000a1"));
     TEST_ASSERT(rejected(policy, anonymous));
     TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(2U, broker))));
     TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(1U, broker), true)));
@@ -169,7 +169,7 @@ inline void run_tls_peer_policy_tests() {
         "remote-exec://remote-exec.invalid:443/broker/broker-a",
         "remote-exec://user@remote-exec.invalid/broker/broker-a",
         "remote-exec://REMOTE-EXEC.INVALID/broker/broker-a",
-        "remote-exec://remote-exec.invalid/daemon/broker-a",
+        "remote-exec://remote-exec.invalid/daemon/00000000-0000-4000-8000-0000000000b2",
         "remote-exec://remote-exec.invalid/broker-a",
         "https://remote-exec.invalid/broker/broker-a"
     };
@@ -191,26 +191,48 @@ inline void run_tls_peer_policy_tests() {
         "a\tb",
         "a\nb",
         "a+b",
-        "a=b"
+        "a=b",
+        "broker-a",
+        "a",
+        "A-Z_a.z~09-",
+        ".a",
+        "a.",
+        "...",
+        "~",
+        "000000000000400080000000000000a1",
+        "00000000-0000-4000-8000-0000000000A1",
+        "{00000000-0000-4000-8000-0000000000a1}",
+        "urn:uuid:00000000-0000-4000-8000-0000000000a1",
+        "00000000-0000-4000-8000-0000000000g1",
+        "00000000_0000-4000-8000-0000000000a1",
+        "00000000-0000-4000-8000-0000000000a1/"
     };
     for (const auto id : invalid_ids) {
         policy.expected_broker_id = id;
         // Even a policy which happens to match malformed text cannot turn it
         // into a principal. A valid companion must not conceal that error.
-        policy.allowed_broker_ids = {"broker-a"};
+        policy.allowed_broker_ids = {"00000000-0000-4000-8000-0000000000a1"};
         const auto malformed = prefix + id;
         TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(1U, malformed))));
-        policy.expected_broker_id = "broker-a";
+        policy.expected_broker_id = "00000000-0000-4000-8000-0000000000a1";
         TEST_ASSERT(rejected(policy, certificate({broker, malformed})));
     }
     policy.allowed_broker_ids.clear();
-    const char* valid_ids[] = {"a", "A-Z_a.z~09-", ".a", "a.", "...", "~"};
+    const char* valid_ids[] = {
+        "00000000-0000-4000-8000-0000000000a1",
+        "00000000-0000-4000-8000-0000000000b2",
+        "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        "00000000-0000-0000-0000-000000000000"
+    };
     for (const auto id : valid_ids) {
         policy.expected_broker_id = id;
         TEST_ASSERT_EQ((authorize_tls_peer(policy, certificate({prefix + id}))), (id));
     }
-    policy.expected_broker_id = "broker-a";
-    TEST_ASSERT_EQ((authorize_tls_peer(policy, certificate({broker, unrelated[6]}))), ("broker-a"));
+    policy.expected_broker_id = "00000000-0000-4000-8000-0000000000a1";
+    TEST_ASSERT_EQ(
+        (authorize_tls_peer(policy, certificate({broker, unrelated[6]}))),
+        ("00000000-0000-4000-8000-0000000000a1")
+    );
     TEST_ASSERT(
         rejected(policy, certificate({broker, "remote-exec://remote-exec.invalid/daemon/.."}))
     );
@@ -220,24 +242,26 @@ inline void run_tls_peer_policy_tests() {
     TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(1U, invalid))));
     invalid = broker + static_cast<char>(0xffU);
     TEST_ASSERT(rejected(policy, certificate(std::vector<std::string>(1U, invalid))));
-    policy.allowed_broker_ids.push_back("broker-b");
+    policy.allowed_broker_ids.push_back("00000000-0000-4000-8000-0000000000b2");
     TEST_ASSERT(rejected(policy, good));
     policy.expected_broker_id.clear();
     TEST_ASSERT(rejected(policy, good));
-    policy.allowed_broker_ids.push_back("broker-a");
-    TEST_ASSERT_EQ((authorize_tls_peer(policy, good)), ("broker-a"));
-    policy.expected_broker_id = "broker-b";
+    policy.allowed_broker_ids.push_back("00000000-0000-4000-8000-0000000000a1");
+    TEST_ASSERT_EQ((authorize_tls_peer(policy, good)), ("00000000-0000-4000-8000-0000000000a1"));
+    policy.expected_broker_id = "00000000-0000-4000-8000-0000000000b2";
     TEST_ASSERT(rejected(policy, good));
     policy.allowed_broker_ids.clear();
     policy.expected_broker_id = std::string(200U, 'b');
     const Bytes long_id =
         certificate(std::vector<std::string>(1U, prefix + policy.expected_broker_id));
-    TEST_ASSERT_EQ((authorize_tls_peer(policy, long_id)), (policy.expected_broker_id));
-    policy.expected_broker_id = "broker-a";
+    TEST_ASSERT(rejected(policy, long_id));
+    policy.expected_broker_id = "00000000-0000-4000-8000-0000000000a1";
     // Every truncated certificate, including a partial long-form length, fails
     // without reading beyond the bytes supplied by the TLS provider.
     for (std::size_t size = 0; size < good.size(); ++size)
         TEST_ASSERT(rejected(policy, Bytes(good.begin(), good.begin() + size)));
+    for (std::size_t size = 0; size < long_id.size(); ++size)
+        TEST_ASSERT(rejected(policy, Bytes(long_id.begin(), long_id.begin() + size)));
     Bytes trailing = good;
     trailing.push_back(0U);
     TEST_ASSERT(rejected(policy, trailing));

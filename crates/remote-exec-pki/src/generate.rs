@@ -327,14 +327,9 @@ fn daemon_params(daemon: &DaemonCertSpec) -> anyhow::Result<CertificateParams> {
         ExtendedKeyUsagePurpose::ClientAuth,
     ];
     params.subject_alt_names.push(SanType::URI(
-        crate::Principal::daemon(
-            daemon
-                .daemon_id
-                .as_deref()
-                .unwrap_or(daemon.target.as_str()),
-        )
-        .uri()?
-        .try_into()?,
+        crate::Principal::daemon(&daemon.daemon_id)
+            .uri()?
+            .try_into()?,
     ));
 
     for san in &daemon.sans {
@@ -368,7 +363,11 @@ mod tests {
 
     #[test]
     fn daemon_params_use_server_and_client_auth_and_copy_sans() {
-        let params = daemon_params(&DaemonCertSpec::localhost("builder-a")).expect("daemon params");
+        let params = daemon_params(&DaemonCertSpec::localhost(
+            "builder-a",
+            "00000000-0000-4000-8000-0000000000b1",
+        ))
+        .expect("daemon params");
         assert_eq!(
             params.extended_key_usages,
             vec![

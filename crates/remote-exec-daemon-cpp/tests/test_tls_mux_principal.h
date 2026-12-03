@@ -40,7 +40,8 @@ inline void write_client_certificate(const std::string& key_path, const test_fs:
         (1)
     );
     TEST_ASSERT_EQ((X509_set_issuer_name(cert, subject)), (1));
-    char san[] = "URI:remote-exec://remote-exec.invalid/broker/broker-a";
+    char san[] =
+        "URI:remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000a1";
     std::unique_ptr<X509_EXTENSION, decltype(&X509_EXTENSION_free)> names(
         X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, san),
         &X509_EXTENSION_free
@@ -80,7 +81,12 @@ inline void check_hello(
     std::thread owner([&]() { loop.run(); });
 
     TEST_ASSERT(tls_timeout_test::native_ping(peer));
-    on_loop(loop, [&]() { TEST_ASSERT_EQ((server->authenticated_broker_id()), ("broker-a")); });
+    on_loop(loop, [&]() {
+        TEST_ASSERT_EQ(
+            (server->authenticated_broker_id()),
+            ("00000000-0000-4000-8000-0000000000a1")
+        );
+    });
 
     Connection client(Mode::Client);
     std::uint32_t control;
@@ -139,12 +145,27 @@ inline void run() {
     config.reverse_tls_cert_pem = certificate.string();
     config.daemon_id = "tls-principal-daemon";
     auto client_config = config;
-    // Both Hello IDs pass the allowlist. The certificate binds only broker-a.
-    config.allowed_brokers = {"broker-a", "broker-b"};
+    // Both Hello IDs pass the allowlist. The certificate binds only the first.
+    config.allowed_brokers = {
+        "00000000-0000-4000-8000-0000000000a1",
+        "00000000-0000-4000-8000-0000000000b2"
+    };
     const auto server_context = make_tls_server_context(config);
     const auto client_context = make_tls_client_context(client_config);
-    check_hello(server_context, client_context, config, "broker-a", true);
-    check_hello(server_context, client_context, config, "broker-b", false);
+    check_hello(
+        server_context,
+        client_context,
+        config,
+        "00000000-0000-4000-8000-0000000000a1",
+        true
+    );
+    check_hello(
+        server_context,
+        client_context,
+        config,
+        "00000000-0000-4000-8000-0000000000b2",
+        false
+    );
     test_fs::remove_all(root);
 }
 

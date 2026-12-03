@@ -284,8 +284,8 @@ mod tests {
         for (skip_name, principal) in [
             (false, None),
             (true, None),
-            (false, Some("daemon-a")),
-            (true, Some("daemon-a")),
+            (false, Some("00000000-0000-4000-8000-0000000000a1")),
+            (true, Some("00000000-0000-4000-8000-0000000000a1")),
         ] {
             config.skip_server_name_verification = skip_name;
             config.expected_daemon_id = principal.map(str::to_owned);
@@ -320,7 +320,10 @@ mod tests {
         .unwrap();
         let ca = remote_exec_pki::load_ca_from_pem(&ca_pem, &ca_key).unwrap();
         let alternate = ca
-            .issue_daemon_cert(&remote_exec_pki::DaemonCertSpec::localhost("builder-a"))
+            .issue_daemon_cert(&remote_exec_pki::DaemonCertSpec::localhost(
+                "builder-a",
+                "00000000-0000-4000-8000-0000000000b1",
+            ))
             .unwrap();
         let other_pin = temp.path().join("other.pem");
         std::fs::write(&other_pin, alternate.cert_pem).unwrap();
@@ -431,11 +434,7 @@ mod tests {
     fn daemon_certificate(daemon_id: &str) -> (CertificateDer<'static>, RootCertStore) {
         crate::broker_tls::install_crypto_provider().unwrap();
         let ca = remote_exec_pki::generate_ca("test-ca").unwrap();
-        let spec = remote_exec_pki::DaemonCertSpec {
-            target: "builder-a".to_string(),
-            daemon_id: Some(daemon_id.to_string()),
-            sans: remote_exec_pki::DaemonCertSpec::localhost("builder-a").sans,
-        };
+        let spec = remote_exec_pki::DaemonCertSpec::localhost("builder-a", daemon_id);
         let pair = ca.issue_daemon_cert(&spec).unwrap();
         let mut reader = std::io::Cursor::new(pair.cert_pem.as_bytes());
         let cert = rustls_pemfile::certs(&mut reader).next().unwrap().unwrap();
@@ -449,12 +448,12 @@ mod tests {
 
     #[test]
     fn expected_daemon_principal_matches_the_certificate_uri_san() {
-        let (cert, roots) = daemon_certificate("daemon-a");
+        let (cert, roots) = daemon_certificate("00000000-0000-4000-8000-0000000000a1");
         let verifier = PinnedServerCertificateVerifier::new(
             roots,
             true,
             Vec::new(),
-            Some("daemon-a".to_string()),
+            Some("00000000-0000-4000-8000-0000000000a1".to_string()),
         )
         .unwrap();
         verifier
@@ -470,12 +469,12 @@ mod tests {
 
     #[test]
     fn mismatched_daemon_principal_is_rejected() {
-        let (cert, roots) = daemon_certificate("daemon-a");
+        let (cert, roots) = daemon_certificate("00000000-0000-4000-8000-0000000000a1");
         let verifier = PinnedServerCertificateVerifier::new(
             roots,
             true,
             Vec::new(),
-            Some("daemon-b".to_string()),
+            Some("00000000-0000-4000-8000-0000000000b2".to_string()),
         )
         .unwrap();
         let error = verifier

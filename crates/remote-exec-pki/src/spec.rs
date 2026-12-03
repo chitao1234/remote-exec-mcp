@@ -15,18 +15,16 @@ pub enum SubjectAltName {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonCertSpec {
     pub target: String,
-    /// Stable daemon principal carried as a URI SAN. Defaults to `target` when
-    /// omitted for backward-compatible local fixtures.
-    #[serde(default)]
-    pub daemon_id: Option<String>,
+    /// Stable daemon UUID carried as a URI SAN; target names are not identities.
+    pub daemon_id: String,
     pub sans: Vec<SubjectAltName>,
 }
 
 impl DaemonCertSpec {
-    pub fn localhost(target: impl Into<String>) -> Self {
+    pub fn localhost(target: impl Into<String>, daemon_id: impl Into<String>) -> Self {
         Self {
             target: target.into(),
-            daemon_id: None,
+            daemon_id: daemon_id.into(),
             sans: vec![
                 SubjectAltName::Dns("localhost".to_string()),
                 SubjectAltName::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
@@ -36,6 +34,7 @@ impl DaemonCertSpec {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_target(&self.target)?;
+        crate::validate_principal_id(&self.daemon_id)?;
         ensure!(
             !self.sans.is_empty(),
             "target `{}` must have at least one SAN",

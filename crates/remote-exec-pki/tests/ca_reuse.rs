@@ -39,7 +39,10 @@ fn load_ca_from_pem_accepts_generated_material_and_reuses_it_in_bundle_output() 
         broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
-        daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
+        daemon_specs: vec![DaemonCertSpec::localhost(
+            "builder-a",
+            "00000000-0000-4000-8000-0000000000b1",
+        )],
     };
 
     let bundle = build_dev_init_bundle_from_ca(&spec, &loaded).expect("bundle from loaded CA");
@@ -76,7 +79,10 @@ fn loaded_ca_can_issue_broker_and_daemon_leaf_certificates() {
         .issue_broker_cert("remote-exec-broker")
         .expect("broker cert");
     let daemon = loaded
-        .issue_daemon_cert(&DaemonCertSpec::localhost("builder-a"))
+        .issue_daemon_cert(&DaemonCertSpec::localhost(
+            "builder-a",
+            "00000000-0000-4000-8000-0000000000b1",
+        ))
         .expect("daemon cert");
 
     assert_eq!(basic_constraints(ca.cert_pem()), Some((true, Some(0))));

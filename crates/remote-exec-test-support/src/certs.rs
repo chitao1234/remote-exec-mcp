@@ -10,7 +10,13 @@ pub struct TestCerts {
 }
 
 pub fn write_test_certs(dir: &Path) -> TestCerts {
-    write_test_certs_for_daemon_spec(dir, remote_exec_pki::DaemonCertSpec::localhost("builder-a"))
+    write_test_certs_for_daemon_spec(
+        dir,
+        remote_exec_pki::DaemonCertSpec::localhost(
+            "builder-a",
+            "00000000-0000-4000-8000-0000000000b1",
+        ),
+    )
 }
 
 pub fn write_test_certs_for_daemon_spec(

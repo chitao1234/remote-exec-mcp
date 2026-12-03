@@ -201,10 +201,7 @@ pub async fn spawn_daemon_with_principals(
     super::install_test_crypto_provider();
 
     let tempdir = tempfile::tempdir().unwrap();
-    let daemon_spec = remote_exec_pki::DaemonCertSpec {
-        daemon_id: Some(daemon_id.to_string()),
-        ..remote_exec_pki::DaemonCertSpec::localhost(target)
-    };
+    let daemon_spec = remote_exec_pki::DaemonCertSpec::localhost(target, daemon_id);
     let spec = remote_exec_pki::DevInitSpec {
         broker_id: Some(broker_id.to_string()),
         ca_common_name: "remote-exec-ca".to_string(),

@@ -100,7 +100,7 @@ fn run_issue_daemon(args: IssueDaemonArgs) -> anyhow::Result<()> {
 
     println!("Wrote daemon cert: {}", paths.cert_pem.display());
     println!("Wrote daemon key: {}", paths.key_pem.display());
-    println!("Daemon id: {}", daemon.daemon_id.as_deref().unwrap_or("-"));
+    println!("Daemon id: {}", daemon.daemon_id);
     Ok(())
 }
 
@@ -206,16 +206,15 @@ fn build_daemon_specs(args: &DevInitArgs) -> anyhow::Result<Vec<remote_exec_pki:
     for target in &args.targets {
         let sans = sans_by_target.remove(target).unwrap_or_default();
         let daemon_id = principal_id(ids_by_target.remove(target).as_deref(), "daemon_id")?;
-        let mut spec = if sans.is_empty() {
-            remote_exec_pki::DaemonCertSpec::localhost(target)
+        let spec = if sans.is_empty() {
+            remote_exec_pki::DaemonCertSpec::localhost(target, daemon_id)
         } else {
             remote_exec_pki::DaemonCertSpec {
-                daemon_id: None,
+                daemon_id,
                 target: target.clone(),
                 sans,
             }
         };
-        spec.daemon_id = Some(daemon_id);
         daemon_specs.push(spec);
     }
 
@@ -268,20 +267,15 @@ fn load_ca_from_files(
 fn build_single_daemon_spec(
     args: &IssueDaemonArgs,
 ) -> anyhow::Result<remote_exec_pki::DaemonCertSpec> {
-    let sans = if args.sans.is_empty() {
-        remote_exec_pki::DaemonCertSpec::localhost(&args.target).sans
-    } else {
-        args.sans
+    let daemon_id = principal_id(args.daemon_id.as_deref(), "daemon_id")?;
+    let mut daemon = remote_exec_pki::DaemonCertSpec::localhost(&args.target, daemon_id);
+    if !args.sans.is_empty() {
+        daemon.sans = args
+            .sans
             .iter()
             .map(|san| parse_subject_alt_name(san))
-            .collect::<anyhow::Result<Vec<_>>>()?
-    };
-
-    let daemon = remote_exec_pki::DaemonCertSpec {
-        daemon_id: Some(principal_id(args.daemon_id.as_deref(), "daemon_id")?),
-        target: args.target.clone(),
-        sans,
-    };
+            .collect::<anyhow::Result<Vec<_>>>()?;
+    }
     daemon.validate()?;
     Ok(daemon)
 }
