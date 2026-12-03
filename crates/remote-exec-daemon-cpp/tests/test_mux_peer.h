@@ -19,12 +19,33 @@
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
 #include "mux/mux_service.h"
+#include "mux/mux_session.h"
 #include "mux/yamux.h"
 #include "platform/platform.h"
 #include "port_forward/port_forward_socket_ops.h"
 #include "test_assert.h"
 #include "test_filesystem.h"
 #include "test_socket.h"
+
+// Fault injection at the real completion boundary, without replacing the codec,
+// event loop, pending queue or transport ownership rules.
+struct MuxSessionTestAccess {
+    static void send_error(
+        MuxSession& session,
+        std::uint32_t stream_id,
+        const remote_exec::wire::ErrorReply& error
+    ) {
+        session.send_wire_error(stream_id, error);
+    }
+    static void produce(
+        MuxSession& session,
+        std::uint32_t stream_id,
+        std::shared_ptr<MuxRpc::Result::Producer> source
+    ) {
+        session.replies_[stream_id].source = std::move(source);
+        session.flush_replies(stream_id);
+    }
+};
 
 // Protocol peers and loop/pool rendezvous are shared by native business tests.
 // Production code retains ownership of every real session, worker and socket.

@@ -20,6 +20,7 @@
 #include "core/worker_notify.h"
 #include "exec/exec_service.h"
 #include "mux/envelope.h"
+#include "mux/error_reply.h"
 #include "mux/handshake_codec.h"
 #include "mux/mux_forward.h"
 #include "platform/deadline.h"
@@ -2076,16 +2077,26 @@ void MuxSession::send_wire_error(
     if (closed_) {
         return;
     }
-    send_stream(
-        stream_id,
-        encode_message<remote_exec::contract::MessageKind::Error>(error, protocol_minor_),
-        true
-    );
+    send_stream(stream_id, encode_error_response(error, protocol_minor_, stream_id), true);
 }
 
 void MuxSession::send_stream(std::uint32_t stream_id, EncodedMessage message, bool finish) {
     const auto kind = message.kind();
     if (closed_) {
+        return;
+    }
+    const auto existing = replies_.find(stream_id);
+    if (existing != replies_.end() && !existing->second.pending.empty()
+        && existing->second.pending.back().finish) {
+        REMOTE_EXEC_CPP_LOG(
+            LOG_WARN,
+            "mux",
+            LogMessageBuilder("reply rejected after terminal was queued")
+                .field("stream_id", stream_id)
+                .quoted_field("kind", remote_exec::contract::message_kind_name(kind))
+                .field("finish", finish)
+                .str()
+        );
         return;
     }
     if (!message_allowed(kind, protocol_minor_)) {
@@ -2097,22 +2108,10 @@ void MuxSession::send_stream(std::uint32_t stream_id, EncodedMessage message, bo
         return;
     }
     auto encoded = message.take_envelope(protocol_minor_);
-    if (encoded.empty()) {
-        if (kind != remote_exec::contract::MessageKind::Error) {
-            send_error(
-                stream_id,
-                remote_exec::contract::RpcErrorCode::ResponseTooLarge,
-                "mux response exceeds the envelope limit"
-            );
-        }
-        return;
-    }
     if (!options_.send)
         return;
-    const bool waiting = replies_.count(stream_id) != 0U;
+    const bool waiting = existing != replies_.end();
     auto& reply = replies_[stream_id];
-    if (!reply.pending.empty() && reply.pending.back().finish)
-        return;
     reply.pending.emplace_back(std::move(encoded), finish);
     if (!waiting)
         flush_replies(stream_id);
@@ -2226,12 +2225,10 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
             if (work->chunk.error) {
                 report_rpc_failure("mux_rpc", stream_id, *work->chunk.error);
                 work->had_error = true;
-                const auto error = to_wire_error(*work->chunk.error);
-                work->chunk.bytes = encode_message<remote_exec::contract::MessageKind::Error>(
-                                        error,
-                                        self->protocol_minor_
-                )
-                                        .take_envelope(self->protocol_minor_);
+                work->chunk.bytes =
+                    encode_error_response(*work->chunk.error, self->protocol_minor_, stream_id)
+                        .take_envelope(self->protocol_minor_);
+                work->chunk.finish = true;
                 work->chunk.error.reset();
             }
             auto& reply = found->second;

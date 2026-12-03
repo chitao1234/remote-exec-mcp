@@ -13,8 +13,8 @@
 #include "core/event_loop.h"
 #include "core/logging.h"
 #include "mux/envelope.h"
+#include "mux/error_reply.h"
 #include "mux/mux_session_io.h"
-#include "mux/transfer_error_reply.h"
 #include "rpc/error_context.h"
 #include "rpc/mux_rpc.h"
 #include "rpc/rpc_failures.h"
@@ -297,7 +297,7 @@ private:
         report_rpc_failure("transfer", stream_id, error);
         result.kind = TransferResult::Kind::Failed;
         result.output.reset(new TransferFrame(frame(
-            encode_transfer_error(std::move(error), protocol_minor, stream_id),
+            encode_error_response(std::move(error), protocol_minor, stream_id),
             protocol_minor,
             true
         )));
@@ -846,7 +846,7 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                     set_destination_result(error, backend.writer->abort());
                     result.kind = TransferResult::Kind::Failed;
                     result.output.reset(new TransferFrame(frame(
-                        encode_transfer_error(
+                        encode_error_response(
                             std::move(error),
                             backend.protocol_minor,
                             backend.stream_id

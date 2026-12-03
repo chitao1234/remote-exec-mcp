@@ -108,6 +108,9 @@ public:
     MuxSession& operator=(const MuxSession&) = delete;
 
 private:
+#ifdef REMOTE_EXEC_CPP_TESTING
+    friend struct MuxSessionTestAccess;
+#endif
     // Derived from the existing loop-owned handlers, never stored separately.
     enum class StreamRole : std::uint8_t {
         None,

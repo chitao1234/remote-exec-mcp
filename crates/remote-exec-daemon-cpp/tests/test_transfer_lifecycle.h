@@ -4,7 +4,7 @@
 #include <condition_variable>
 #include <mutex>
 
-#include "mux/transfer_error_reply.h"
+#include "mux/error_reply.h"
 #include "platform/path_encoding.h"
 #include "platform/scoped_file.h"
 #include "transfer/transfer_warnings.h"
@@ -259,11 +259,12 @@ void test_transfer_reply_encoding_never_truncates_a_destination_snapshot() {
     // Model a native diagnostic which cannot be serialized, independently of
     // path conversion. The filesystem result itself is fully representable.
     error.message.assign(1U, char(0xff));
-    const auto message = mux_session_detail::encode_transfer_error(error, 0U, 3U);
+    const auto message = mux_session_detail::encode_error_response(error, 0U, 3U);
     const auto decoded = decode_tlv<remote_exec::wire::ErrorReply>(message.body());
     TEST_ASSERT_EQ((decoded.kind), (error.kind));
     TEST_ASSERT_EQ((decoded.code), (error.code));
     TEST_ASSERT_EQ((decoded.retryable), (error.retryable));
+    TEST_ASSERT_EQ((decoded.message), ("\\xFF"));
     TEST_ASSERT(decoded.system.has && decoded.system.value.os_code.has);
     TEST_ASSERT_EQ((decoded.system.value.os_code.value), (EIO));
     TEST_ASSERT(decoded.transfer_result.has && decoded.transfer_result.value.outcome.as_snapshot());
@@ -276,7 +277,7 @@ void test_transfer_reply_encoding_never_truncates_a_destination_snapshot() {
     // truncated authoritative snapshot. No protocol or codec fault hook is used.
     snapshot.committed_roots[0].assign(1U, char(0xff));
     error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::snapshot(snapshot);
-    const auto unencodable = mux_session_detail::encode_transfer_error(error, 0U, 3U);
+    const auto unencodable = mux_session_detail::encode_error_response(error, 0U, 3U);
     const auto unconfirmed = decode_tlv<remote_exec::wire::ErrorReply>(unencodable.body());
     TEST_ASSERT_EQ((unconfirmed.code), (error.code));
     TEST_ASSERT(unconfirmed.transfer_result.value.outcome.as_unconfirmed());

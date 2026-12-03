@@ -9,6 +9,7 @@
 #include "core/blocking_pool.h"
 #include "core/worker_notify.h"
 #include "mux/envelope.h"
+#include "mux/error_reply.h"
 #include "mux/mux_session_io.h"
 #include "rpc/error_context.h"
 
@@ -49,7 +50,7 @@ struct TranscriptJob {
                                     ? "transcript"
                                     : remote_exec::contract::message_kind_name(this->kind);
         report_rpc_failure("transcript", stream_id, error, archive);
-        typed<MessageKind::Error>(to_wire_error(error), true);
+        frame(encode_error_response(error, minor, stream_id), true);
     }
 };
 

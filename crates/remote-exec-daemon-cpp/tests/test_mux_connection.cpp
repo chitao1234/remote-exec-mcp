@@ -259,6 +259,13 @@ void test_message_factories_reject_unsendable_payloads() {
     TEST_ASSERT(largest.take_envelope(0U).size() > limit);
     auto empty = EncodedMessage::raw_data(std::vector<std::uint8_t>());
     TEST_ASSERT(!empty.take_envelope(0U).empty());
+    bool consumed = false;
+    try {
+        (void)empty.take_envelope(0U);
+    } catch (const std::logic_error&) {
+        consumed = true;
+    }
+    TEST_ASSERT(consumed);
 }
 
 using namespace test_mux_peer;

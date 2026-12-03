@@ -455,7 +455,186 @@ void test_cancelled_queued_rpc_releases_its_unclaimed_request_body() {
     fixture.drain_work();
 }
 
+void test_error_reply_encoding_failure_stays_on_its_stream() {
+    TransferHarness fixture;
+    remote_exec::wire::ErrorReply failure;
+    failure.kind = "unavailable";
+    failure.code = "native_failure";
+    failure.retryable = true;
+    failure.message = std::string("native cause: ") + char(0xff);
+    failure.operation.has = true;
+    failure.operation.value = "file_read";
+    failure.details.set("phase", remote_exec::id_tlv::ExtensionValue::string("read"));
+    failure.system.has = true;
+    failure.system.value.kind = "other";
+    failure.system.value.os_code.has = true;
+    failure.system.value.os_code.value = EIO;
+    failure.system.value.endpoint.has = true;
+    failure.system.value.endpoint.value.assign(1U, char(0xff));
+    on_loop(fixture.loop, [&]() {
+        MuxSessionTestAccess::send_error(*fixture.session, 3U, failure);
+    });
+    const auto reply = fixture.reply(3U);
+    TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
+    const auto decoded = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
+    TEST_ASSERT_EQ((decoded.kind), (failure.kind));
+    TEST_ASSERT_EQ((decoded.code), (failure.code));
+    TEST_ASSERT_EQ((decoded.retryable), (failure.retryable));
+    TEST_ASSERT_EQ((decoded.message), ("native cause: \\xFF"));
+    TEST_ASSERT_EQ((decoded.operation.value), (failure.operation.value));
+    TEST_ASSERT_EQ((extension_string(decoded.details, "phase")), ("read"));
+    TEST_ASSERT_EQ((decoded.system.value.os_code.value), (EIO));
+    TEST_ASSERT_EQ((decoded.system.value.endpoint.value), ("\\xFF"));
+    // A valid error keeps all text and extensions exactly as supplied.
+    failure.message = "original native cause";
+    failure.system.value.endpoint.value = "original endpoint";
+    on_loop(fixture.loop, [&]() {
+        MuxSessionTestAccess::send_error(*fixture.session, 7U, failure);
+    });
+    TEST_ASSERT_EQ((fixture.reply(7U).body), (remote_exec::id_tlv::encode(failure, 0U)));
+    // A later real RPC still completes on this same loop/session.
+    on_loop(fixture.loop, [&]() { fixture.session->on_stream_opened(5U); });
+    fixture.feed(5U, MessageKind::FileReadRequest, [&]() {
+        remote_exec::wire::FileReadRequest request;
+        request.path = "missing";
+        request.limit = 1U;
+        return request;
+    }());
+    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
+}
+
+void test_oversized_error_reply_preserves_classification_and_native_context() {
+    if (test_assert::reduced_mux_profile_enabled()) {
+        std::fprintf(stderr, "[ SKIPPED ] full-envelope RPC error in REDUCED profile\n");
+        return;
+    }
+    TransferHarness fixture;
+    remote_exec::wire::ErrorReply failure;
+    failure.kind = "unavailable";
+    failure.code = "native_failure";
+    failure.retryable = true;
+    failure.message.assign(remote_exec::contract::limits::kMaxEnvelopeBytes, 'x');
+    failure.details.set("phase", remote_exec::id_tlv::ExtensionValue::string("read"));
+    failure.system.has = true;
+    failure.system.value.kind = "other";
+    failure.system.value.os_code.has = true;
+    failure.system.value.os_code.value = EIO;
+    on_loop(fixture.loop, [&]() {
+        MuxSessionTestAccess::send_error(*fixture.session, 3U, failure);
+    });
+    const auto reply = fixture.reply(3U);
+    TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
+    const auto decoded = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
+    TEST_ASSERT_EQ((decoded.kind), (failure.kind));
+    TEST_ASSERT_EQ((decoded.code), (failure.code));
+    TEST_ASSERT_EQ((decoded.retryable), (failure.retryable));
+    TEST_ASSERT_EQ((decoded.system.value.os_code.value), (EIO));
+    TEST_ASSERT_EQ((extension_string(decoded.details, "phase")), ("read"));
+    TEST_ASSERT(decoded.message.size() < 8192U);
+    TEST_ASSERT(decoded.message.find("truncated") != std::string::npos);
+    // Extension values are already valid at construction, but may be too large.
+    failure.message = "original native cause";
+    failure.details.set(
+        "large",
+        remote_exec::id_tlv::ExtensionValue::bytes(
+            std::vector<std::uint8_t>(remote_exec::contract::limits::kMaxEnvelopeBytes, 0U)
+        )
+    );
+    on_loop(fixture.loop, [&]() {
+        MuxSessionTestAccess::send_error(*fixture.session, 5U, failure);
+    });
+    const auto compact = decode_tlv<remote_exec::wire::ErrorReply>(fixture.reply(5U).body);
+    TEST_ASSERT_EQ((compact.message), (failure.message));
+    TEST_ASSERT_EQ((compact.code), (failure.code));
+    TEST_ASSERT_EQ((compact.system.value.os_code.value), (EIO));
+    TEST_ASSERT_EQ((extension_string(compact.details, "reason")), ("error_reply_encode_failed"));
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
+}
+
+void test_duplicate_terminal_keeps_the_first_backpressured_reply() {
+    TransferHarness fixture;
+    bool allow = false;
+    unsigned attempts = 0U;
+    remote_exec::wire::ErrorReply first;
+    first.kind = "invalid_input";
+    first.code = "bad_request";
+    first.message = "first terminal";
+    auto second = first;
+    second.message = "late terminal";
+    on_loop(fixture.loop, [&]() {
+        fixture.send_filter = [&](std::uint32_t id, OwnedBytes&, bool) {
+            if (id != 3U)
+                return MuxSendResult::Accepted;
+            ++attempts;
+            return allow ? MuxSendResult::Accepted : MuxSendResult::Backpressured;
+        };
+        MuxSessionTestAccess::send_error(*fixture.session, 3U, first);
+        TEST_ASSERT_EQ((attempts), (1U));
+        MuxSessionTestAccess::send_error(*fixture.session, 3U, second);
+        TEST_ASSERT_EQ((attempts), (1U));
+        allow = true;
+        fixture.session->on_stream_writable(3U);
+    });
+    const auto reply = fixture.reply(3U);
+    TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
+    TEST_ASSERT_EQ(
+        (decode_tlv<remote_exec::wire::ErrorReply>(reply.body).message),
+        (first.message)
+    );
+    on_loop(fixture.loop, [&]() {
+        fixture.session->on_stream_writable(3U);
+        TEST_ASSERT_EQ((attempts), (2U));
+    });
+    std::lock_guard<std::mutex> lock(fixture.mutex);
+    TEST_ASSERT(fixture.replies[3U].empty());
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
+}
+
+void test_streamed_error_encoding_failure_finishes_and_releases_the_source() {
+    struct Source : MuxRpc::Result::Producer {
+        explicit Source(std::shared_ptr<int> marker) : marker(std::move(marker)) {}
+        std::shared_ptr<int> marker;
+        MuxRpc::Result::Chunk next(std::size_t) override {
+            MuxRpc::Result::Chunk chunk;
+            chunk.error.reset(new RpcFailure(remote_exec::contract::RpcErrorCode::FileReadFailed));
+            chunk.error->message = "native read failed";
+            chunk.error->system.has = true;
+            chunk.error->system.value.kind = "other";
+            chunk.error->system.value.endpoint.has = true;
+            chunk.error->system.value.endpoint.value.assign(1U, char(0xff));
+            // Even a producer which forgot finish cannot leave an Error open.
+            return chunk;
+        }
+        const char* operation() const override { return "file_read"; }
+    };
+    TransferHarness fixture;
+    auto marker = std::make_shared<int>(1);
+    const std::weak_ptr<int> retained = marker;
+    auto source = std::make_shared<Source>(std::move(marker));
+    on_loop(fixture.loop, [&]() {
+        MuxSessionTestAccess::produce(*fixture.session, 3U, std::move(source));
+    });
+    const auto reply = fixture.reply(3U);
+    TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
+    const auto error = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
+    TEST_ASSERT_EQ((error.code), ("file_read_failed"));
+    TEST_ASSERT_EQ((error.message), ("native read failed"));
+    TEST_ASSERT_EQ((error.operation.value), ("file_read"));
+    TEST_ASSERT_EQ((error.system.value.endpoint.value), ("\\xFF"));
+    fixture.drain_work();
+    on_loop(fixture.loop, [&]() {
+        TEST_ASSERT(retained.expired());
+        TEST_ASSERT(!fixture.session->closed());
+        TEST_ASSERT_EQ((fixture.resets.load()), (0U));
+    });
+}
+
 void run_rpc_backpressure_tests() {
+    test_error_reply_encoding_failure_stays_on_its_stream();
+    test_oversized_error_reply_preserves_classification_and_native_context();
+    test_duplicate_terminal_keeps_the_first_backpressured_reply();
+    test_streamed_error_encoding_failure_finishes_and_releases_the_source();
     test_pending_send_commits_only_accepted_frames_and_keeps_backing();
     test_capacity_waiter_does_not_own_cancelled_work();
     if (test_assert::reduced_mux_profile_enabled()) {

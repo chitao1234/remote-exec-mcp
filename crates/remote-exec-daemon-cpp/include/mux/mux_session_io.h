@@ -83,8 +83,8 @@ public:
     OwnedBytes take_envelope(std::uint16_t minor) {
         if (!message_allowed(kind_, minor))
             throw std::invalid_argument("message kind requires a newer protocol minor");
-        if (frame_.size() - prefix_ >= remote_exec::contract::message_max_envelope_bytes(kind_))
-            return {};
+        if (frame_.empty())
+            throw std::logic_error("encoded message was already consumed");
         return std::move(frame_);
     }
 #ifdef REMOTE_EXEC_CPP_TESTING
