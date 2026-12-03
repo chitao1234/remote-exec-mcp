@@ -102,9 +102,16 @@ pub(crate) struct ExecSessionWrite {
     pub(crate) response: ExecControlResponse,
 }
 
-enum ExecEndpoint {
-    Configured(String),
-    AwaitingIdentity,
+enum DaemonEndpoint<'a> {
+    Configured {
+        name: &'a str,
+        target: &'a TargetHandle,
+    },
+    Verified {
+        name: String,
+        target: VerifiedTarget<'a>,
+    },
+    AwaitingIdentity(Vec<(&'a str, &'a TargetHandle)>),
     Removed,
 }
 
@@ -584,74 +591,101 @@ impl BrokerState {
 
     /// Resolve the unique configured target for a stable daemon principal.
     pub(crate) async fn target_for_daemon_id(&self, daemon_id: &str) -> Option<String> {
-        for (name, target) in &self.targets {
-            if target
-                .cached_daemon_info()
-                .await
-                .is_some_and(|info| info.daemon_id == daemon_id)
-            {
-                return Some(name.clone());
-            }
+        match self.classify_daemon_endpoint(daemon_id).await {
+            DaemonEndpoint::Configured { name, .. } => Some(name.to_owned()),
+            DaemonEndpoint::AwaitingIdentity(_) | DaemonEndpoint::Removed => None,
+            DaemonEndpoint::Verified { .. } => unreachable!("classification is cache-only"),
         }
-        None
     }
 
-    /// Resolve a saved principal during cold startup. Unknown candidates are
-    /// observed concurrently and the matching identity releases the caller
-    /// immediately; unrelated slow endpoints do not form another startup barrier.
+    /// Classify an identity using only already-cached facts. Configured daemon
+    /// identities win over unverified candidates; an unverified candidate is
+    /// never evidence that a saved endpoint was removed.
+    async fn classify_daemon_endpoint<'a>(&'a self, daemon_id: &str) -> DaemonEndpoint<'a> {
+        let mut candidates = Vec::new();
+        for (name, target) in &self.targets {
+            match target.cached_daemon_info().await {
+                Some(info) if info.daemon_id == daemon_id => {
+                    return DaemonEndpoint::Configured { name, target };
+                }
+                None if target.could_resolve_daemon(daemon_id) => {
+                    candidates.push((name.as_str(), target));
+                }
+                _ => {}
+            }
+        }
+        if candidates.is_empty() {
+            DaemonEndpoint::Removed
+        } else {
+            DaemonEndpoint::AwaitingIdentity(candidates)
+        }
+    }
+
+    /// Resolve a cached classification. Unknown candidates are observed
+    /// concurrently and the matching identity releases the caller immediately;
+    /// unrelated slow endpoints do not form another startup barrier.
+    async fn resolve_daemon_endpoint<'a>(
+        &'a self,
+        daemon_id: &str,
+        endpoint: DaemonEndpoint<'a>,
+    ) -> anyhow::Result<DaemonEndpoint<'a>> {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        match endpoint {
+            DaemonEndpoint::Configured { name, .. } => {
+                let target = self.verified_target(name).await?;
+                anyhow::ensure!(
+                    target.info().daemon_id == daemon_id,
+                    "daemon binding changed while connecting"
+                );
+                Ok(DaemonEndpoint::Verified {
+                    name: name.to_owned(),
+                    target,
+                })
+            }
+            DaemonEndpoint::AwaitingIdentity(candidates) => {
+                let pending = FuturesUnordered::new();
+                for (name, target) in candidates {
+                    pending.push(async move { (name, target.resolve_ready().await) });
+                }
+                tokio::pin!(pending);
+                let mut unavailable = None;
+                while let Some((name, resolved)) = pending.next().await {
+                    match resolved {
+                        Ok(target) if target.info().daemon_id == daemon_id => {
+                            return Ok(DaemonEndpoint::Verified {
+                                name: name.to_owned(),
+                                target,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(error) => unavailable = Some(error),
+                    }
+                }
+                if let Some(error) = unavailable {
+                    return Err(error.context(
+                        "saved daemon identity is not verified yet; recovery remains pending",
+                    ));
+                }
+                Ok(DaemonEndpoint::Removed)
+            }
+            endpoint @ (DaemonEndpoint::Verified { .. } | DaemonEndpoint::Removed) => Ok(endpoint),
+        }
+    }
+
+    /// Resolve a saved principal during cold startup.
     async fn ready_target_for_daemon(
         &self,
         daemon_id: &str,
     ) -> anyhow::Result<Option<(String, VerifiedTarget<'_>)>> {
-        use futures_util::{StreamExt, stream::FuturesUnordered};
-        if let Some(name) = self.target_for_daemon_id(daemon_id).await {
-            let target = self.verified_target(&name).await?;
-            anyhow::ensure!(
-                target.info().daemon_id == daemon_id,
-                "daemon binding changed while connecting"
-            );
-            return Ok(Some((name, target)));
-        }
-        let candidates = FuturesUnordered::new();
-        for (name, target) in &self.targets {
-            if target.cached_daemon_info().await.is_none() && target.could_resolve_daemon(daemon_id)
-            {
-                candidates.push(async move { (name, target.resolve_ready().await) });
+        match self
+            .resolve_daemon_endpoint(daemon_id, self.classify_daemon_endpoint(daemon_id).await)
+            .await?
+        {
+            DaemonEndpoint::Verified { name, target } => Ok(Some((name, target))),
+            DaemonEndpoint::Removed => Ok(None),
+            DaemonEndpoint::Configured { .. } | DaemonEndpoint::AwaitingIdentity(_) => {
+                unreachable!("resolution returns only verified or removed endpoints")
             }
-        }
-        tokio::pin!(candidates);
-        let mut unavailable = None;
-        while let Some((name, resolved)) = candidates.next().await {
-            match resolved {
-                Ok(target) if target.info().daemon_id == daemon_id => {
-                    return Ok(Some((name.clone(), target)));
-                }
-                Ok(_) => {}
-                Err(error) => unavailable = Some(error),
-            }
-        }
-        if let Some(error) = unavailable {
-            return Err(error
-                .context("saved daemon identity is not verified yet; recovery remains pending"));
-        }
-        Ok(None)
-    }
-
-    async fn exec_endpoint(&self, daemon_id: &str) -> ExecEndpoint {
-        let mut awaiting_identity = false;
-        for (name, target) in &self.targets {
-            match target.cached_daemon_info().await {
-                Some(info) if info.daemon_id == daemon_id => {
-                    return ExecEndpoint::Configured(name.clone());
-                }
-                None if target.could_resolve_daemon(daemon_id) => awaiting_identity = true,
-                _ => {}
-            }
-        }
-        if awaiting_identity {
-            ExecEndpoint::AwaitingIdentity
-        } else {
-            ExecEndpoint::Removed
         }
     }
 
@@ -1018,44 +1052,48 @@ impl BrokerState {
             .exec_transcripts
             .as_ref()
             .ok_or_else(|| unavailable("exec transcript recovery is unavailable"))?;
-        if record.completion.is_none()
-            && matches!(
-                self.exec_endpoint(&record.daemon_id).await,
-                ExecEndpoint::AwaitingIdentity
-            )
-        {
-            self.ready_target_for_daemon(&record.daemon_id)
+        let endpoint = self.classify_daemon_endpoint(&record.daemon_id).await;
+        let endpoint = match (record.completion.is_none(), endpoint) {
+            (true, endpoint @ DaemonEndpoint::AwaitingIdentity(_)) => self
+                .resolve_daemon_endpoint(&record.daemon_id, endpoint)
                 .await
                 .map_err(|error| {
                     unavailable(&format!("execution endpoint is unavailable: {error:#}"))
-                })?;
-        }
-        let endpoint = self.exec_endpoint(&record.daemon_id).await;
-        let backend = match endpoint {
-            ExecEndpoint::Configured(name) => {
-                if record.target != name {
-                    self.sessions
-                        .rebind_target(&record.session_id, &name)
-                        .await
-                        .map_err(|error| {
-                            unavailable(&format!("cannot update recovered exec target: {error:#}"))
-                        })?;
-                    record.target = name.clone();
-                }
-                Some(self.targets[&name].backend())
+                })?,
+            (_, endpoint) => endpoint,
+        };
+        let (target_name, backend) = match endpoint {
+            DaemonEndpoint::Configured { name, target } => {
+                (Some(name.to_owned()), Some(target.backend()))
             }
-            ExecEndpoint::AwaitingIdentity if record.completion.is_some() => self
-                .targets
-                .get(&record.target)
-                .filter(|target| target.could_resolve_daemon(&record.daemon_id))
-                .map(|target| target.backend()),
-            ExecEndpoint::AwaitingIdentity => {
+            DaemonEndpoint::Verified { name, target } => (Some(name), Some(target.backend())),
+            DaemonEndpoint::AwaitingIdentity(candidates) if record.completion.is_some() => {
+                match candidates
+                    .into_iter()
+                    .find(|(name, _)| *name == record.target)
+                {
+                    Some((name, target)) => (Some(name.to_owned()), Some(target.backend())),
+                    None => (None, None),
+                }
+            }
+            DaemonEndpoint::AwaitingIdentity(_) => {
                 return Err(unavailable(
                     "execution endpoint identity is not verified yet; recovery remains pending",
                 ));
             }
-            ExecEndpoint::Removed => None,
+            DaemonEndpoint::Removed => (None, None),
         };
+        if let Some(name) = target_name {
+            if record.target != name {
+                self.sessions
+                    .rebind_target(&record.session_id, &name)
+                    .await
+                    .map_err(|error| {
+                        unavailable(&format!("cannot update recovered exec target: {error:#}"))
+                    })?;
+                record.target = name;
+            }
+        }
         let transcript = self.view_transcript_for(&record).await.map_err(|error| {
             unavailable(&format!("exec archive endpoint is unavailable: {error:#}"))
         })?;
@@ -1652,8 +1690,8 @@ mod recovery_tests {
                 .unwrap();
             assert!(
                 matches!(
-                    state.exec_endpoint("missing-daemon").await,
-                    super::ExecEndpoint::AwaitingIdentity
+                    state.classify_daemon_endpoint("missing-daemon").await,
+                    super::DaemonEndpoint::AwaitingIdentity(_)
                 ) == expected.is_none()
             );
             state.shutdown_connections().await;
