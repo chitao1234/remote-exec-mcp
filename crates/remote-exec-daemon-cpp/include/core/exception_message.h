@@ -9,6 +9,8 @@ inline std::string exception_message(const std::exception_ptr& failure) {
     if (!failure)
         return "unknown C++ exception";
     try {
+        // rethrow_exception never returns normally; both handlers below return a message.
+        // cppcheck-suppress missingReturn
         std::rethrow_exception(failure);
     } catch (const std::exception& error) {
         std::string message = error.what();

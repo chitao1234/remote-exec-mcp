@@ -51,7 +51,8 @@ bool probe_unix_shell(const std::string& shell) {
     }
 
     int status = 0;
-    if (posix_process::wait_pid(pid, &status, 0) < 0) {
+    // The retry wrapper preserves -1 for errors other than EINTR.
+    if (posix_process::wait_pid(pid, &status, 0) < 0) { // NOLINT(bugprone-posix-return)
         return false;
     }
     return WIFEXITED(status) && WEXITSTATUS(status) == 0;

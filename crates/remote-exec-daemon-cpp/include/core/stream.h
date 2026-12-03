@@ -75,6 +75,8 @@ public:
 protected:
     void record_failure(std::string failure) {
         if (!failure_)
+            // The allocation is retained by the owning unique_ptr<const std::string>.
+            // cppcheck-suppress leakReturnValNotUsed
             failure_.reset(new const std::string(std::move(failure)));
     }
 

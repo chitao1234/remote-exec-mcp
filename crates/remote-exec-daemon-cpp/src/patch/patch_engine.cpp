@@ -512,6 +512,8 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
         const auto control = trim_patch_whitespace(current.view());
         if (equals(control, "*** End Patch")) {
             advance();
+            // advance() updates present by reference, including when it reaches EOF.
+            // cppcheck-suppress identicalInnerCondition
             if (present)
                 throw PatchDiagnostic("invalid_footer", "invalid patch footer");
             return parsed;

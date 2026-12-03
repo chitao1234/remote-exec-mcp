@@ -326,7 +326,9 @@ public:
                 throw ProcessStdinWriteTimeoutError("stdin write timed out");
             }
             struct pollfd fd = {input_write_.get(), POLLOUT, 0};
-            if (posix_eintr::poll_for_ms(&fd, 1U, deadline.remaining_ms()) < 0)
+            // The retry wrapper preserves -1 for errors other than EINTR.
+            if (posix_eintr::poll_for_ms(&fd, 1U, deadline.remaining_ms())
+                < 0) // NOLINT(bugprone-posix-return)
                 throw ProcessStdinClosedError("stdin poll failed");
             if (fd.revents & (POLLHUP | POLLERR | POLLNVAL))
                 throw ProcessStdinClosedError("stdin is closed");
@@ -675,7 +677,8 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
         }
 
         if (pid == 0) {
-            if (posix_process::create_session() < 0) {
+            // These EINTR wrappers preserve the native -1 error return.
+            if (posix_process::create_session() < 0) { // NOLINT(bugprone-posix-return)
                 _exit(126);
             }
             const int slave_fd = posix_fd::open_path(pty.slave_path.c_str(), O_RDWR);
@@ -691,9 +694,9 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
                 && !posix_fd::pty_window_size_unsupported(errno)) {
                 _exit(126);
             }
-            if (posix_fd::dup_to(slave_fd, STDIN_FILENO) < 0
-                || posix_fd::dup_to(slave_fd, STDOUT_FILENO) < 0
-                || posix_fd::dup_to(slave_fd, STDERR_FILENO) < 0) {
+            if (posix_fd::dup_to(slave_fd, STDIN_FILENO) < 0        // NOLINT(bugprone-posix-return)
+                || posix_fd::dup_to(slave_fd, STDOUT_FILENO) < 0    // NOLINT(bugprone-posix-return)
+                || posix_fd::dup_to(slave_fd, STDERR_FILENO) < 0) { // NOLINT(bugprone-posix-return)
                 _exit(126);
             }
             if (slave_fd > STDERR_FILENO) {
@@ -724,9 +727,12 @@ std::unique_ptr<ProcessSession> ProcessSession::launch(
         if (posix_process::set_process_group(0, 0) != 0) {
             _exit(126);
         }
-        if (posix_fd::dup_to(stdin_null.get(), STDIN_FILENO) < 0
-            || posix_fd::dup_to(stdout_pipe.write_end.get(), STDOUT_FILENO) < 0
-            || posix_fd::dup_to(stdout_pipe.write_end.get(), STDERR_FILENO) < 0) {
+        // These EINTR wrappers preserve the native -1 error return.
+        if (posix_fd::dup_to(stdin_null.get(), STDIN_FILENO) < 0 // NOLINT(bugprone-posix-return)
+            || posix_fd::dup_to(stdout_pipe.write_end.get(), STDOUT_FILENO)
+                   < 0 // NOLINT(bugprone-posix-return)
+            || posix_fd::dup_to(stdout_pipe.write_end.get(), STDERR_FILENO)
+                   < 0) { // NOLINT(bugprone-posix-return)
             _exit(126);
         }
 

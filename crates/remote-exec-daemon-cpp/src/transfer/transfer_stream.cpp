@@ -1075,6 +1075,8 @@ ImportWriter::ImportWriter(const PreparedImport& plan)
 }
 
 ImportWriter::~ImportWriter() {
+    // checked defaults to false; close_current only throws during checked finalization.
+    // cppcheck-suppress throwInNoexceptFunction
     close_current();
 #ifdef REMOTE_EXEC_CPP_TESTING
     observed_release(true);

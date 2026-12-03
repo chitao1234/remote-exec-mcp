@@ -164,7 +164,8 @@ std::shared_ptr<TlsContext> make_tls_context(
     policy.allowed_broker_ids = allowed_broker_ids;
     policy.expected_broker_id = expected_broker_id;
     const auto result = std::make_shared<TlsContext>(context.get(), policy);
-    (void)context.release();
+    // TlsContext owns the pointer; release only relinquishes this temporary owner.
+    (void)context.release(); // NOLINT(bugprone-unused-return-value)
     return result;
 }
 
