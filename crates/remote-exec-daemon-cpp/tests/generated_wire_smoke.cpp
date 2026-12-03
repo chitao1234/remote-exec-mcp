@@ -36,6 +36,21 @@ using remote_exec::wire::Welcome;
 
 namespace {
 
+bool check_bool_payloads() {
+    using namespace remote_exec::id_tlv;
+    bool value = true;
+    std::string error;
+    const std::uint8_t bytes[] = {0U, 1U, 2U};
+    for (const auto invalid :
+         {View{nullptr, 0U}, View{nullptr, 1U}, View{bytes, 2U}, View{bytes + 2U, 1U}}) {
+        if (Codec<bool>::read(invalid, &value, 0U, &error) || !value || error != "invalid bool")
+            return false;
+        error.clear();
+    }
+    return Codec<bool>::read(View{bytes, 1U}, &value, 0U, &error) && !value
+           && Codec<bool>::read(View{bytes + 1U, 1U}, &value, 0U, &error) && value;
+}
+
 bool check_closed_union_moves_large_payloads() {
     using namespace remote_exec;
     wire::ExecStartRequest request;
@@ -954,6 +969,7 @@ int main(int argc, char** argv) {
         check_id_tlv_vectors(dir + "/id_tlv_vectors.txt")
     );
     checked("check_integer_boundaries()", check_integer_boundaries());
+    checked("check_bool_payloads()", check_bool_payloads());
     checked("check_closed_union_moves_large_payloads()", check_closed_union_moves_large_payloads());
     checked("check<ErrorReply>(wire + \"/error.json\")", check<ErrorReply>(wire + "/error.json"));
     checked("check<Hello>(wire + \"/hello.json\")", check<Hello>(wire + "/hello.json"));

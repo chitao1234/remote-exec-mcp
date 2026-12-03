@@ -109,7 +109,7 @@ struct DaemonConfig {
     std::string daemon_id;
     std::string state_dir;
     std::string listen_host;
-    int listen_port;
+    int listen_port = 0;
     std::string test_bound_addr_file;
     std::string default_workdir;
     std::string windows_posix_root;

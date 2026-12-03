@@ -487,9 +487,6 @@ std::shared_ptr<Stream> make_tls_server_stream(
 ) {
     SSL* ssl = SSL_new(context->context());
     if (ssl == nullptr) {
-        if (ssl != nullptr) {
-            SSL_free(ssl);
-        }
         throw std::runtime_error(openssl_compat::error_string("creating TLS server stream"));
     }
     return std::make_shared<OpenSslStream>(std::move(socket), ssl, context, true);

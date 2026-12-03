@@ -850,15 +850,20 @@ void test_owned_bytes_inline_slice_and_multipart_append() {
     OwnedBytes multipart;
     multipart.append(OwnedBytes(std::string("left")));
     multipart.append(OwnedBytes(std::string("right")));
+    multipart.append(OwnedBytes(std::string("!")));
     TEST_ASSERT(!multipart.contiguous());
+    TEST_ASSERT_EQ((multipart.size()), (10U));
     TEST_ASSERT_EQ(
         (multipart.flatten()),
-        (std::vector<std::uint8_t>({'l', 'e', 'f', 't', 'r', 'i', 'g', 'h', 't'}))
+        (std::vector<std::uint8_t>({'l', 'e', 'f', 't', 'r', 'i', 'g', 'h', 't', '!'}))
     );
     auto middle = multipart.slice(2U, 5U);
     TEST_ASSERT_EQ((middle.flatten()), (std::vector<std::uint8_t>({'f', 't', 'r', 'i', 'g'})));
     multipart.consume(4U);
-    TEST_ASSERT_EQ((multipart.flatten()), (std::vector<std::uint8_t>({'r', 'i', 'g', 'h', 't'})));
+    TEST_ASSERT_EQ(
+        (multipart.flatten()),
+        (std::vector<std::uint8_t>({'r', 'i', 'g', 'h', 't', '!'}))
+    );
     multipart.clear();
     TEST_ASSERT(multipart.empty());
     multipart.append(OwnedBytes(std::string("reused")));

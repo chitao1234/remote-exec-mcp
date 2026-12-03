@@ -2170,13 +2170,13 @@ void MuxForwardManager::Impl::udp_handle_datagram(
     const std::string& peer,
     OwnedBytes data
 ) {
-    if (!relay || relay->closed) {
+    if (!relay || relay->closed || !relay->entry) {
         return;
     }
     data.make_contiguous();
     const auto view = data.front();
     if (relay->entry->role == ForwardRole::Listen) {
-        if (!relay->entry || !relay->entry->udp_socket.valid()) {
+        if (!relay->entry->udp_socket.valid()) {
             return;
         }
         try {
