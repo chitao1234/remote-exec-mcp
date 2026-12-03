@@ -36,7 +36,7 @@ constexpr std::uint64_t kMaxReverseRegistrationBytes = 16384ULL;
 
 constexpr std::uint64_t kMaxMessageBytes = 8388608ULL;
 
-enum class MessageKind {
+enum class MessageKind : std::uint8_t {
     Hello,
     Welcome,
     Error,
@@ -611,7 +611,7 @@ inline bool message_kind_from_id(std::uint8_t id, MessageKind* out) {
     return false;
 }
 
-enum class ErrorKind {
+enum class ErrorKind : std::uint8_t {
     InvalidInput,
     NotFound,
     PermissionDenied,

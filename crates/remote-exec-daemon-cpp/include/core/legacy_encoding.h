@@ -14,7 +14,7 @@
 
 // Stable identifiers for the encodings this module supports. The numeric
 // values are persisted only in memory; they are not a wire format.
-enum LegacyEncodingId {
+enum LegacyEncodingId : std::uint8_t {
     LEGACY_ENCODING_NONE = 0,
     LEGACY_ENCODING_SHIFT_JIS,
     LEGACY_ENCODING_EUC_JP,

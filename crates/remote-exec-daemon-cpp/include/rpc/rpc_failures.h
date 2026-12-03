@@ -7,7 +7,7 @@
 #include "core/id_tlv_extensions.h"
 #include "generated/contract.h"
 
-enum class TransferRpcCode {
+enum class TransferRpcCode : std::uint8_t {
     BadRequest,
     SandboxDenied,
     PathNotAbsolute,
@@ -22,7 +22,7 @@ enum class TransferRpcCode {
     LimitExceeded,
 };
 
-enum class ImageRpcCode {
+enum class ImageRpcCode : std::uint8_t {
     SandboxDenied,
     InvalidDetail,
     Missing,

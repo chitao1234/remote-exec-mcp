@@ -536,7 +536,9 @@ fn render_rust_enum(out: &mut String, item: &EnumDef, spec: &EnumSchema, path: &
             ""
         };
         out.push_str(&format!("Self::{}{pattern} => {{\n", variant.rust));
-        minor_check(out, slot.since_minor, false);
+        if slot.since_minor > spec.since_minor {
+            minor_check(out, slot.since_minor, false);
+        }
         if variant.payload.is_some() {
             out.push_str("value.check_minor(_minor)?;\n");
         }
@@ -582,7 +584,7 @@ fn render_rust_enum(out: &mut String, item: &EnumDef, spec: &EnumSchema, path: &
     out.push_str("match id {\n");
     for variant in &item.variants {
         let slot = &spec.variants[&variant.rust];
-        let guard = if slot.since_minor == 0 {
+        let guard = if slot.since_minor <= spec.since_minor {
             String::new()
         } else {
             format!(" if _minor >= {}", slot.since_minor)
@@ -876,7 +878,7 @@ fn render_cpp_enum(out: &mut String, item: &EnumDef, spec: &EnumSchema) {
                 if sum { "Kind::" } else { "" },
                 variant.rust
             ));
-            if method == "check" {
+            if method == "check" && slot.since_minor > spec.since_minor {
                 minor_check(out, slot.since_minor, true);
             }
             if let Some(ty) = &variant.payload {
@@ -922,7 +924,9 @@ fn render_cpp_enum(out: &mut String, item: &EnumDef, spec: &EnumSchema) {
     for variant in &item.variants {
         let slot = &spec.variants[&variant.rust];
         out.push_str(&format!("case {}U: {{\n", slot.id));
-        minor_check(out, slot.since_minor, true);
+        if slot.since_minor > spec.since_minor {
+            minor_check(out, slot.since_minor, true);
+        }
         if let Some(ty) = &variant.payload {
             out.push_str(&format!("{} value;\nif (!{}::read(View{{item.payload, item.length}}, &value, minor, error)) return false;\n*out = Type::{}(std::move(value));\n",cpp_qualified(ty),cpp_codec(ty),snake_case(&variant.rust)));
         } else {
@@ -931,4 +935,77 @@ fn render_cpp_enum(out: &mut String, item: &EnumDef, spec: &EnumSchema) {
         out.push_str("return true;\n}\n");
     }
     out.push_str("default: return invalid(error, \"unknown closed enum value\");\n} } };\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::{EnumDef, VariantDef};
+    use super::*;
+
+    #[test]
+    fn enum_introduction_minor_is_not_repeated_for_its_variants() {
+        let item = EnumDef {
+            name: "MinorMode".into(),
+            docs: Vec::new(),
+            variants: vec![
+                VariantDef {
+                    rust: "Existing".into(),
+                    wire: "existing".into(),
+                    docs: Vec::new(),
+                    payload: None,
+                },
+                VariantDef {
+                    rust: "AlsoExisting".into(),
+                    wire: "also_existing".into(),
+                    docs: Vec::new(),
+                    payload: None,
+                },
+                VariantDef {
+                    rust: "Future".into(),
+                    wire: "future".into(),
+                    docs: Vec::new(),
+                    payload: None,
+                },
+            ],
+            tagging: None,
+        };
+        let spec = EnumSchema {
+            openness: Openness::Closed,
+            since_minor: 1,
+            variants: BTreeMap::from([
+                (
+                    "Existing".into(),
+                    VariantSchema {
+                        id: 1,
+                        since_minor: 1,
+                    },
+                ),
+                (
+                    "AlsoExisting".into(),
+                    VariantSchema {
+                        id: 2,
+                        since_minor: 1,
+                    },
+                ),
+                (
+                    "Future".into(),
+                    VariantSchema {
+                        id: 3,
+                        since_minor: 2,
+                    },
+                ),
+            ]),
+        };
+
+        let mut cpp = String::new();
+        render_cpp_enum(&mut cpp, &item, &spec);
+        assert_eq!(cpp.matches("if (minor < 1U)").count(), 2);
+        assert_eq!(cpp.matches("if (minor < 2U)").count(), 2);
+
+        let mut rust = String::new();
+        render_rust_enum(&mut rust, &item, &spec, "wire::MinorMode");
+        assert_eq!(rust.matches("_minor < 1").count(), 2);
+        assert_eq!(rust.matches("_minor < 2").count(), 1);
+        assert_eq!(rust.matches("_minor >= 2").count(), 1);
+    }
 }

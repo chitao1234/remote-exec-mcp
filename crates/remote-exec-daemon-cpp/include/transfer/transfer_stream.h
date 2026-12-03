@@ -89,7 +89,7 @@ PreparedExport prepare_export(
 );
 
 struct ExportStep {
-    enum Kind {
+    enum Kind : std::uint8_t {
         RootStart,
         EntryStart,
         Data,
@@ -122,7 +122,7 @@ public:
     ExportStream& operator=(const ExportStream&) = delete;
 
 private:
-    enum class EntryPhase { None, DirectoryEnd, File, Symlink };
+    enum class EntryPhase : std::uint8_t { None, DirectoryEnd, File, Symlink };
     bool begin_next_root(ExportStep* step);
     bool next_entry(ExportStep* step);
     void start_entry(const std::string& relative);
@@ -177,7 +177,7 @@ public:
     ImportWriter& operator=(const ImportWriter&) = delete;
 
 private:
-    enum class EntryPhase { None, Directory, File, Symlink };
+    enum class EntryPhase : std::uint8_t { None, Directory, File, Symlink };
     struct PendingDirectory {
         std::string path;
         remote_exec::wire::Optional<std::uint32_t> mode;

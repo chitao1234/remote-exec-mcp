@@ -61,13 +61,21 @@ TransferFrame frame(EncodedMessage message, std::uint16_t minor, bool terminal) 
     return {message.take_envelope(minor), terminal};
 }
 struct TransferResult {
-    enum class Kind { Progress, Ready, Accepted, Output, Terminal, Failed, PeerError };
+    enum class Kind : std::uint8_t {
+        Progress,
+        Ready,
+        Accepted,
+        Output,
+        Terminal,
+        Failed,
+        PeerError
+    };
     Kind kind = Kind::Progress;
     std::unique_ptr<TransferFrame> output;
 };
 class TransferBackend;
 struct TransferWork {
-    enum class Phase { WaitingPool, Accepted, Complete };
+    enum class Phase : std::uint8_t { WaitingPool, Accepted, Complete };
     Phase phase = Phase::WaitingPool;
     std::function<void(TransferBackend&, TransferResult&)> run;
     std::function<
@@ -299,7 +307,7 @@ private:
 } // namespace
 
 struct TransferExportState {
-    enum class Phase { AwaitAccept, Streaming };
+    enum class Phase : std::uint8_t { AwaitAccept, Streaming };
     std::uint32_t stream_id;
     Phase phase = Phase::AwaitAccept;
     std::shared_ptr<TransferBackend> backend;

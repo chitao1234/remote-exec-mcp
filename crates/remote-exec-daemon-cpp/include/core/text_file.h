@@ -33,7 +33,7 @@ struct DetectedTextEncoding {
 
 class TextFileError : public std::runtime_error {
 public:
-    enum Kind {
+    enum Kind : std::uint8_t {
         READ_FAILED,
         TOO_LARGE,
         DECODE_FAILED,

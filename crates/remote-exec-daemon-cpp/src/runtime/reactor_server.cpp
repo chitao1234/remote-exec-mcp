@@ -1,5 +1,6 @@
 #include "runtime/reactor_server.h"
 #include "platform/platform_macro.h"
+#include <cstdint>
 #include <mutex>
 
 #include <algorithm>
@@ -145,7 +146,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         std::string service;
         std::size_t diagnostic_index;
     };
-    enum State {
+    enum State : std::uint8_t {
         Connecting,
         Handshaking,
         WritingRegistration,

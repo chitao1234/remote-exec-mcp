@@ -168,9 +168,9 @@ struct ExecFinalizeWork {
     remote_exec::wire::SourceTerminal terminal;
 };
 struct ExecRetirementWork {
-    enum class Policy { Committed, Abandon };
+    enum class Policy : std::uint8_t { Committed, Abandon };
     Policy policy = Policy::Committed;
-    enum class Phase { Waiting, Deleting };
+    enum class Phase : std::uint8_t { Waiting, Deleting };
     Phase phase = Phase::Waiting;
     std::vector<ExecCallback> done;
     std::vector<std::weak_ptr<ExecCallback>> waiters;

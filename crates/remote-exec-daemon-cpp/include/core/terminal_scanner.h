@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 #include "core/ansi_text.h"
@@ -9,7 +10,7 @@
 // models and interpret CSI parameters when a complete sequence is returned.
 class TerminalScanner {
 public:
-    enum class Token { None, Text, Control, Csi };
+    enum class Token : std::uint8_t { None, Text, Control, Csi };
     // Oversized CSI sequences are discarded through their final byte so their
     // tail cannot be interpreted as text or as a truncated valid command.
     static const std::size_t MAX_CSI_BYTES = 256U;
@@ -104,7 +105,7 @@ public:
     }
 
 private:
-    enum class State {
+    enum class State : std::uint8_t {
         Ground,
         Escape,
         EscapeIntermediate,

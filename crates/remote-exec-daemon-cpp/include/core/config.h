@@ -39,8 +39,8 @@ constexpr std::size_t DEFAULT_MAX_CONNECTIONS = 256UL;
 constexpr unsigned long DEFAULT_IO_THREADS = 1UL;
 constexpr unsigned long DEFAULT_BLOCKING_WORKERS = 16UL;
 
-enum class ConnectionMode { Listen, Reverse };
-enum class Transport { Http, Tls };
+enum class ConnectionMode : std::uint8_t { Listen, Reverse };
+enum class Transport : std::uint8_t { Http, Tls };
 
 struct YieldTimeOperationConfig {
     YieldTimeOperationConfig() : default_ms(0UL), max_ms(0UL), min_ms(0UL) {}
@@ -93,7 +93,7 @@ struct PortForwardLimitConfig {
     unsigned long connect_timeout_ms;
 };
 
-enum class ExecReplayStorage { File, Memory };
+enum class ExecReplayStorage : std::uint8_t { File, Memory };
 
 struct ExecReplayConfig {
     ExecReplayStorage storage = ExecReplayStorage::File;

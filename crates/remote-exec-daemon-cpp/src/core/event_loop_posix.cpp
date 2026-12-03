@@ -1,4 +1,5 @@
 #include "platform/platform_macro.h"
+#include <cstdint>
 #include <mutex>
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
@@ -63,7 +64,7 @@ struct EventLoop::Impl {
     std::mutex mutex;
     int wake_read;
     int wake_write;
-    enum class State { Open, StopRequested, Closed };
+    enum class State : std::uint8_t { Open, StopRequested, Closed };
     State state = State::Open;
     // Protected with posted/stop by mutex. Only a prepared native wait needs
     // notification; every native wake write runs under that same mutex.

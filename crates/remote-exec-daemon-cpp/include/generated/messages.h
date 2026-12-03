@@ -279,7 +279,7 @@ template <> struct MessageTraits<MessageKind::ImageReadComplete> {
     static constexpr bool kTlv = true;
 };
 
-enum class RpcOperation {
+enum class RpcOperation : std::uint8_t {
     ExecStop,
     PatchApply,
     FileEdit,

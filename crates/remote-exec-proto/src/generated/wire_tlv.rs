@@ -3911,18 +3911,8 @@ impl Value for crate::wire_contract::TransferDestinationSymlinkMode {
             return Err(CodecError::UnsupportedMinor(_minor));
         }
         match self {
-            Self::Follow => {
-                if _minor < 1 {
-                    return Err(CodecError::UnsupportedMinor(_minor));
-                }
-                Ok(())
-            }
-            Self::Replace => {
-                if _minor < 1 {
-                    return Err(CodecError::UnsupportedMinor(_minor));
-                }
-                Ok(())
-            }
+            Self::Follow => Ok(()),
+            Self::Replace => Ok(()),
         }
     }
     fn value_len(&self, _minor: u16) -> usize {
@@ -3943,8 +3933,8 @@ impl Value for crate::wire_contract::TransferDestinationSymlinkMode {
         }
         let id = u64::read_value(_bytes, _minor)?;
         match id {
-            1 if _minor >= 1 => Ok(Self::Follow),
-            2 if _minor >= 1 => Ok(Self::Replace),
+            1 => Ok(Self::Follow),
+            2 => Ok(Self::Replace),
             _ => Err(CodecError::UnknownVariant(id)),
         }
     }

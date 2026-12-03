@@ -459,13 +459,14 @@ static void validate_daemon_config(const DaemonConfig& config) {
     if (!config.exec_output_dir.empty()) {
         throw std::runtime_error("exec_output_dir requires a daemon built with TRANSCRIPT_SINK=on");
     }
-#endif
+#else
     if (!config.exec_output_dir.empty()) {
         if (config.exec_output_per_session_bytes == 0UL || config.exec_output_max_entries == 0UL
             || config.exec_output_total_bytes == 0UL) {
             throw std::runtime_error("exec_output byte and entry limits must be greater than zero");
         }
     }
+#endif
     if (config.max_connections == 0) {
         throw std::runtime_error("max_connections must be greater than zero");
     }

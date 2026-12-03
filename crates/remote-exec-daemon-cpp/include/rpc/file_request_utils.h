@@ -10,7 +10,7 @@
 
 // Wire error codes for the file tools. Names match remote-exec-proto's
 // RpcErrorCode wire values.
-enum class FileRpcCode {
+enum class FileRpcCode : std::uint8_t {
     InvalidRequest,
     SandboxDenied,
     Missing,

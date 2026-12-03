@@ -38,7 +38,7 @@ std::atomic<bool> force_hash_collision{false};
 #define PATCH_COUNT(field) ((void)0)
 #endif
 
-enum class PatchKind {
+enum class PatchKind : std::uint8_t {
     Add,
     Delete,
     Update,
@@ -46,7 +46,7 @@ enum class PatchKind {
 
 // Ranges borrow the request or one owned source file throughout this action.
 // No per-line strings or file-sized line-offset arrays are materialized.
-enum class LineSelection { All, Old, New, Added };
+enum class LineSelection : std::uint8_t { All, Old, New, Added };
 
 struct LineView {
     LineView() = default;
@@ -168,12 +168,12 @@ struct ParsedPatch {
     std::string environment_id;
 };
 
-enum class LineEndingKind {
+enum class LineEndingKind : std::uint8_t {
     Lf,
     Crlf,
 };
 
-enum class NormalizedPathKind {
+enum class NormalizedPathKind : std::uint8_t {
     Relative,
     Absolute,
 };

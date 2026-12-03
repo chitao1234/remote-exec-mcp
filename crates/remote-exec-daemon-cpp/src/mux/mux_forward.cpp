@@ -92,7 +92,7 @@ struct MuxForwardRole {
     UniqueSocket udp_socket;
     std::uint64_t next_stream_seq;
     enum class Phase { Preparing, Attached, Detaching, Detached, Removing, Closed };
-    enum class Retirement { Detach, Remove };
+    enum class Retirement : std::uint8_t { Detach, Remove };
     std::atomic<Phase> phase;
     std::size_t workers;
     std::uint64_t detached_at_ms;

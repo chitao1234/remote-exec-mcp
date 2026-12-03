@@ -475,7 +475,7 @@ private:
     bool server_;
     bool handshake_done_;
     bool failed_;
-    enum class Continuation { None, Read, Write };
+    enum class Continuation : std::uint8_t { None, Read, Write };
     int want_; // Compatibility for serial reverse registration, never mux dispatch.
     Continuation continuation_;
     int read_wait_;

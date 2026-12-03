@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -50,7 +51,7 @@ remote_exec::wire::ErrorReply write_error(const char* code, const std::string& m
 }
 
 struct FileWriteWork {
-    enum class Operation { Open, Write, Finish };
+    enum class Operation : std::uint8_t { Open, Write, Finish };
     explicit FileWriteWork(Operation operation) : operation(operation) {}
     const Operation operation;
     OwnedBytes bytes;

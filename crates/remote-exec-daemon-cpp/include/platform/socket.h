@@ -2,6 +2,7 @@
 #include "platform/platform_macro.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -21,7 +22,7 @@ typedef int SOCKET;
 const int INVALID_SOCKET = -1;
 #endif
 
-enum EventInterest {
+enum EventInterest : std::uint8_t {
     IO_READ = 1,
     IO_WRITE = 2,
 };
@@ -33,7 +34,7 @@ struct SocketReadyEvents {
     bool exceptional;
 };
 
-enum class SocketWaitStatus { Ready, TimedOut, Failed };
+enum class SocketWaitStatus : std::uint8_t { Ready, TimedOut, Failed };
 
 struct SocketWaitResult {
     SocketWaitResult() : status(SocketWaitStatus::TimedOut), events(), native_error(0) {}
@@ -42,7 +43,7 @@ struct SocketWaitResult {
     int native_error;
 };
 
-enum class SocketConnectStatus { Pending, Connected, Failed, TimedOut, Error };
+enum class SocketConnectStatus : std::uint8_t { Pending, Connected, Failed, TimedOut, Error };
 
 struct SocketConnectResult {
     SocketConnectResult() : status(SocketConnectStatus::Pending), native_error(0) {}

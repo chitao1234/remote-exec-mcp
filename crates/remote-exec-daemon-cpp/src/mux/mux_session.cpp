@@ -81,7 +81,7 @@ struct ExecStartup {
     ExecOwner owner;
     std::shared_ptr<MuxConnectionLease> lease;
     std::string session_id;
-    enum class Phase { Pending, Abandoned, Adopted };
+    enum class Phase : std::uint8_t { Pending, Abandoned, Adopted };
     Phase phase;
 };
 
@@ -1697,7 +1697,7 @@ struct ExecInputState {
     remote_exec::wire::ExecWriteStart request;
     remote_exec::mux::FiniteBodyInput input;
     std::shared_ptr<ExecControlWork> lease;
-    enum class Phase { Receiving, Writing, Finishing };
+    enum class Phase : std::uint8_t { Receiving, Writing, Finishing };
     Phase phase = Phase::Receiving;
 };
 

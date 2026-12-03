@@ -473,7 +473,10 @@ fn render_cpp(contract: &Contract) -> String {
         max_message_bytes(contract)
     ));
 
-    out.push_str("enum class MessageKind {\n");
+    out.push_str(&format!(
+        "enum class MessageKind : {} {{\n",
+        wire::cpp_enum_underlying_type(contract.message.len())
+    ));
     for message in &contract.message {
         out.push_str(&format!("    {},\n", message.name));
     }
@@ -527,7 +530,10 @@ fn render_cpp(contract: &Contract) -> String {
     }
     out.push_str("    }\n    return false;\n}\n\n");
 
-    out.push_str("enum class ErrorKind {\n");
+    out.push_str(&format!(
+        "enum class ErrorKind : {} {{\n",
+        wire::cpp_enum_underlying_type(contract.error_kind.len())
+    ));
     for kind in &contract.error_kind {
         out.push_str(&format!("    {},\n", pascal(&kind.name)));
     }
@@ -678,6 +684,8 @@ mod tests {
             toml::from_str(include_str!("../../contract/contract.toml")).unwrap();
         assert!(render_rust(&contract).contains("pub const UINT: u8 = 2"));
         assert!(render_cpp(&contract).contains("UInt = 2"));
+        assert!(render_cpp(&contract).contains("enum class MessageKind : std::uint8_t"));
+        assert!(render_cpp(&contract).contains("enum class ErrorKind : std::uint8_t"));
         contract.extension_kind.insert("Other".into(), 2);
         assert!(validate(&contract).is_err());
     }

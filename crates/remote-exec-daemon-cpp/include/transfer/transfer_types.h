@@ -5,13 +5,13 @@
 #include <string>
 #include <vector>
 
-enum class TransferSymlinkMode {
+enum class TransferSymlinkMode : std::uint8_t {
     Preserve,
     Follow,
     Skip,
 };
 
-enum class TransferOverwrite {
+enum class TransferOverwrite : std::uint8_t {
     Fail,
     Merge,
     Replace,

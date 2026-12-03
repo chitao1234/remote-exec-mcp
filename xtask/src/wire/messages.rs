@@ -459,7 +459,10 @@ fn render_cpp(contract: &Contract, welcome_minor_field: u32) -> String {
             message.name, payload, message.name, message.encoding == MessageEncoding::Tlv,
         ));
     }
-    out.push_str("\nenum class RpcOperation {\n");
+    out.push_str(&format!(
+        "\nenum class RpcOperation : {} {{\n",
+        super::cpp_enum_underlying_type(contract.rpc.len())
+    ));
     for rpc in &contract.rpc {
         out.push_str(&format!("{},\n", rpc.name));
     }
@@ -518,6 +521,11 @@ mod tests {
     fn payload_associations_resolve_and_may_share_a_type() {
         let (contract, model, schema) = setup();
         validate(&contract, &model, &schema).unwrap();
+        let cpp = render_cpp(
+            &contract,
+            schema.field_id("Welcome", "protocol_minor").unwrap(),
+        );
+        assert!(cpp.contains("enum class RpcOperation : std::uint8_t"));
         let payload = |name| {
             contract
                 .message

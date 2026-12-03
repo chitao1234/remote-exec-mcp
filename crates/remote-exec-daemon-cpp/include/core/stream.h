@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -8,9 +9,9 @@
 #include "core/event_loop.h"
 #include "platform/socket.h"
 
-enum class MuxSendResult { Accepted, Backpressured, Closed };
+enum class MuxSendResult : std::uint8_t { Accepted, Backpressured, Closed };
 
-enum class IoStatus {
+enum class IoStatus : std::uint8_t {
     Ok,
     Eof,
     WouldBlock,

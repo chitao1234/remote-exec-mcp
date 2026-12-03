@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <mutex>
 
 #include <deque>
@@ -15,8 +16,8 @@ struct ExecReaderWork;
 struct ExecRetirementWork;
 
 struct ExecControlWork {
-    enum class Kind { Write, Poll, InterruptCandidate };
-    enum class Phase { Queued, Active, WaitingPool, Running, Finished };
+    enum class Kind : std::uint8_t { Write, Poll, InterruptCandidate };
+    enum class Phase : std::uint8_t { Queued, Active, WaitingPool, Running, Finished };
     std::shared_ptr<ExecWriteRequestSpec> prepared;
     ExecCallback done;
     std::function<void(const std::shared_ptr<ExecControlWork>&)> ready;
@@ -45,7 +46,7 @@ struct ExecCaptureBatch {
     std::shared_ptr<ExecCaptureAcceptance> acceptance;
 };
 struct ExecCleanupWork {
-    enum class Phase { Running, Complete };
+    enum class Phase : std::uint8_t { Running, Complete };
     Phase phase = Phase::Running;
     std::thread worker;
     std::exception_ptr failure;

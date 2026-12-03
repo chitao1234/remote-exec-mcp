@@ -109,7 +109,7 @@ public:
 
 private:
     // Derived from the existing loop-owned handlers, never stored separately.
-    enum class StreamRole {
+    enum class StreamRole : std::uint8_t {
         None,
         Control,
         Request,
@@ -248,7 +248,7 @@ private:
     Options options_;
     bool closed_;
     bool handshake_stream_seen_;
-    enum class Handshake { Hello, Activate, Active };
+    enum class Handshake : std::uint8_t { Hello, Activate, Active };
     Handshake handshake_;
     std::uint16_t protocol_minor_;
     std::string candidate_id_;

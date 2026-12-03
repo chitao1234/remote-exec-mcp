@@ -3,11 +3,12 @@
 
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
+#include <cstdint>
 #include <string>
 #include <utility>
 #include <vector>
 
-enum class LocaleStrategyKind {
+enum class LocaleStrategyKind : std::uint8_t {
     Direct,
     HybridCType,
     LangCOnly,

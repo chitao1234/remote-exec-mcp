@@ -10,7 +10,7 @@
 namespace remote_exec {
 namespace mux {
 
-enum class EnvelopeStatus {
+enum class EnvelopeStatus : std::uint8_t {
     Ok,
     Truncated,
     Invalid,

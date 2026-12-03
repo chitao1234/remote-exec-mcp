@@ -65,6 +65,21 @@ struct VariantDef {
     payload: Option<TypeRef>,
 }
 
+// Generated C++ enums store local ordinals. Protocol IDs are encoded separately
+// by their explicit codec mappings, so choose the narrowest safe local type.
+pub(super) fn cpp_enum_underlying_type(variant_count: usize) -> &'static str {
+    let max_discriminant = variant_count.saturating_sub(1);
+    if max_discriminant <= u8::MAX as usize {
+        "std::uint8_t"
+    } else if max_discriminant <= u16::MAX as usize {
+        "std::uint16_t"
+    } else if max_discriminant <= u32::MAX as usize {
+        "std::uint32_t"
+    } else {
+        "std::uint64_t"
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TypeRef {
     String,
@@ -546,7 +561,11 @@ fn render_enum_type(out: &mut String, item: &EnumDef) {
         return;
     }
     render_docs(out, &item.docs, "");
-    out.push_str(&format!("enum class {} {{\n", item.name));
+    out.push_str(&format!(
+        "enum class {} : {} {{\n",
+        item.name,
+        cpp_enum_underlying_type(item.variants.len())
+    ));
     for variant in &item.variants {
         render_docs(out, &variant.docs, "    ");
         out.push_str(&format!("    {},\n", variant.rust));
@@ -558,7 +577,8 @@ fn render_sum_type(out: &mut String, item: &EnumDef) {
     render_docs(out, &item.docs, "");
     let name = &item.name;
     out.push_str(&format!(
-        "class {name} {{\npublic:\n    enum class Kind {{\n"
+        "class {name} {{\npublic:\n    enum class Kind : {} {{\n",
+        cpp_enum_underlying_type(item.variants.len())
     ));
     for variant in &item.variants {
         out.push_str(&format!("        {},\n", variant.rust));
@@ -1392,6 +1412,7 @@ mod tests {
             r#"
             #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
             pub enum Result { Exited(Exit), Failed(String) }
+            pub enum Mode { Fast, Safe }
             pub struct Exit { pub code: i32 }
             pub struct Envelope { pub result: Result }
             "#,
@@ -1410,12 +1431,23 @@ mod tests {
         let header = render_types(&ordered);
         assert!(header.find("struct Exit").unwrap() < header.find("class Result").unwrap());
         assert!(header.find("class Result").unwrap() < header.find("struct Envelope").unwrap());
+        assert!(header.contains("enum class Kind : std::uint8_t"));
+        assert!(header.contains("enum class Mode : std::uint8_t"));
         assert!(header.contains("const Exit* as_exited() const"));
         assert!(header.contains("std::shared_ptr<const void> payload_"));
         assert!(!header.contains("Optional<Exit>"));
         let codec = render_codecs_cpp(&ordered);
         assert!(codec.contains("Result::exited(std::move(decoded))"));
         assert!(codec.contains("unknown Result kind"));
+    }
+
+    #[test]
+    fn cpp_enum_underlying_type_fits_the_highest_discriminant() {
+        assert_eq!(cpp_enum_underlying_type(1), "std::uint8_t");
+        assert_eq!(cpp_enum_underlying_type(256), "std::uint8_t");
+        assert_eq!(cpp_enum_underlying_type(257), "std::uint16_t");
+        assert_eq!(cpp_enum_underlying_type(65_536), "std::uint16_t");
+        assert_eq!(cpp_enum_underlying_type(65_537), "std::uint32_t");
     }
 
     #[test]

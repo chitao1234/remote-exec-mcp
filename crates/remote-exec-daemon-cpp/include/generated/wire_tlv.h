@@ -6035,12 +6035,8 @@ template <> struct Codec<wire::TransferDestinationSymlinkMode> {
             return invalid(error, "unsupported protocol minor");
         switch (value) {
         case Type::Follow:
-            if (minor < 1U)
-                return invalid(error, "unsupported protocol minor");
             return true;
         case Type::Replace:
-            if (minor < 1U)
-                return invalid(error, "unsupported protocol minor");
             return true;
         }
         return invalid(error, "invalid closed enum value");
@@ -6079,14 +6075,10 @@ template <> struct Codec<wire::TransferDestinationSymlinkMode> {
             return false;
         switch (id) {
         case 1U: {
-            if (minor < 1U)
-                return invalid(error, "unsupported protocol minor");
             *out = Type::Follow;
             return true;
         }
         case 2U: {
-            if (minor < 1U)
-                return invalid(error, "unsupported protocol minor");
             *out = Type::Replace;
             return true;
         }
