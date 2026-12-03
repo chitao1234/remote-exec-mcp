@@ -251,7 +251,7 @@ std::shared_ptr<MuxForwardRole> MuxForwardRegistry::acquire(
     const Key key(broker, registration.forward_id, registration.role == ForwardRole::Connect);
     const auto found = entries_.find(key);
     if (found != entries_.end()) {
-        const auto role = found->second;
+        auto role = found->second;
         if (role->phase != MuxForwardRole::Phase::Detached) {
             *error = "forward role is still attached or retiring";
             return {};

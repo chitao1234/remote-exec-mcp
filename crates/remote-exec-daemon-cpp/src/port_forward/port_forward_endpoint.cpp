@@ -75,7 +75,7 @@ unsigned long parse_port_number(const std::string& value) {
 }
 
 std::string normalize_port_forward_endpoint(const std::string& endpoint) {
-    const std::string trimmed = trim_ascii(endpoint);
+    std::string trimmed = trim_ascii(endpoint);
     if (trimmed.empty()) {
         throw PortForwardError("invalid_endpoint", "endpoint must not be empty");
     }

@@ -281,7 +281,7 @@ std::shared_ptr<ExecSession> ExecService::authorized_session(
         *error = available.error;
         return {};
     }
-    const auto session = find_session(id);
+    auto session = find_session(id);
     if (!session) {
         *error = catalog_error("unknown_session", "Unknown daemon session").error;
         return {};

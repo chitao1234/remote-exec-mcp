@@ -612,7 +612,7 @@ ParsedPatch parse_patch(TextView patch_text, const std::string& windows_posix_ro
                         "update hunk with no changes",
                         action.path
                     );
-                action.chunks.push_back(std::move(chunk));
+                action.chunks.push_back(chunk);
             }
             if (action.chunks.empty())
                 throw PatchDiagnostic("empty_update", "update file hunk is empty", action.path);
@@ -642,7 +642,7 @@ public:
     };
     class Iterator {
     public:
-        Iterator(const std::vector<LineRange>& ranges, Position position)
+        Iterator(const std::vector<LineRange>& ranges, const Position& position)
             : ranges_(&ranges), position_(position) {
             normalize();
         }
@@ -717,9 +717,9 @@ public:
         return result;
     }
     Iterator cursor() const { return Iterator(ranges_, start()); }
-    Iterator cursor(Position position) const { return Iterator(ranges_, position); }
+    Iterator cursor(const Position& position) const { return Iterator(ranges_, position); }
 
-    bool find(const LineRange& needle, Position start, bool eof, Match* result) const {
+    bool find(const LineRange& needle, const Position& start, bool eof, Match* result) const {
         if (needle.count > count_ || start.row > count_ - needle.count)
             return false;
         auto scan = cursor(start);
@@ -765,7 +765,7 @@ public:
         }
         return false;
     }
-    bool find_context(TextView text, Position start, Position* result) const {
+    bool find_context(TextView text, const Position& start, Position* result) const {
         auto scan = cursor(start);
         LineView line;
         auto position = scan.position();

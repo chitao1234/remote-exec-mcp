@@ -1357,7 +1357,9 @@ std::string ImportWriter::entry_key(std::size_t index, const std::string& relati
             );
         }
         const std::string actual = names_->actual(path_utils::join_path(directory, component));
-        key = key.empty() ? actual : key + "/" + actual;
+        if (!key.empty())
+            key += '/';
+        key += actual;
         directory = path_utils::join_path(directory, actual);
     }
     return key;

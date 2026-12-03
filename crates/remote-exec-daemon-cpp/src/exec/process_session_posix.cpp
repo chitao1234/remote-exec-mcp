@@ -246,7 +246,9 @@ std::string resolve_exec_path(const std::string& program, const ExecEnvironment&
             continue;
         }
         const std::string dir = current.empty() ? "." : current;
-        const std::string candidate = dir + "/" + program;
+        std::string candidate = dir;
+        candidate += '/';
+        candidate += program;
         if (posix_fd::access_path(candidate.c_str(), X_OK) == 0) {
             return candidate;
         }

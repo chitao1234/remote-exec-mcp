@@ -29,7 +29,7 @@ void DestinationNames::admit_metadata(const std::string& name) {
 
 std::string DestinationNames::actual(const std::string& path) {
     const std::string parent = path_utils::parent_directory(path);
-    const std::string name = path_utils::leaf_name(path);
+    std::string name = path_utils::leaf_name(path);
     if (parent.empty() || name.empty())
         return name;
     Directory& directory = directories[parent];
