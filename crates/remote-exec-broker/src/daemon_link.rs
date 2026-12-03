@@ -367,25 +367,23 @@ impl DaemonLink {
             + config.timeouts.connect_timeout()
             + config.timeouts.startup_probe_timeout();
         tokio::time::timeout_at(deadline, async {
-        let io = connect_transport(config, address).await?;
-        let mut link = Self::connect_io_owned(target_name, io, broker_id, deadline, Some(identity)).await?;
-        if let Some(expected_daemon_id) = &config.expected_daemon_id {
-            if &link.info.daemon_id != expected_daemon_id {
-                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
-                    "daemon `{target_name}` welcomed as `{}` instead of expected `{expected_daemon_id}`",
-                    link.info.daemon_id
-                )));
-            }
-        }
-        link.initialize(target_name, config).await?;
-        let claim = identity.claim(&link.info.daemon_id)?;
-        link.activate().await?;
-        claim.commit();
-        identity.activate_candidate();
-        Ok(link)
-        }).await.map_err(|_| DaemonClientError::RequestTimeout(anyhow::anyhow!(
-            "daemon `{target_name}` connection admission timed out"
-        )))?
+            let io = connect_transport(config, address).await?;
+            let mut link =
+                Self::connect_io_owned(target_name, io, broker_id, deadline, Some(identity))
+                    .await?;
+            link.initialize(target_name, config).await?;
+            let claim = identity.claim(&link.info.daemon_id)?;
+            link.activate().await?;
+            claim.commit();
+            identity.activate_candidate();
+            Ok(link)
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!(
+                "daemon `{target_name}` connection admission timed out"
+            ))
+        })?
     }
 
     pub(crate) async fn initialize(
