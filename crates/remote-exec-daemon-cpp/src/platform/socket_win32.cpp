@@ -372,6 +372,10 @@ const char* socket_error_kind(int error) {
     }
 }
 
+bool socket_error_is_address_in_use(int error) {
+    return error == WSAEADDRINUSE;
+}
+
 std::string socket_error_message(const std::string& operation) {
     return socket_error_message_from_code(operation, last_socket_error());
 }

@@ -107,6 +107,7 @@ int last_socket_error();
 void set_last_socket_error(int error);
 int socket_timeout_error();
 const char* socket_error_kind(int error);
+bool socket_error_is_address_in_use(int error);
 bool would_block_error(int error);
 bool peer_disconnected_send_error(int error);
 bool udp_peer_unreachable_receive_error(int error);

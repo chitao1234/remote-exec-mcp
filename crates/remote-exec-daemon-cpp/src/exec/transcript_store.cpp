@@ -49,7 +49,7 @@ std::string marker_reason(const std::string& reason) {
 std::string gap_marker(const TranscriptGap& gap) {
     return "\n[remote-exec: output gap " + std::to_string(gap.from_offset) + ".."
            + std::to_string(gap.to_offset) + "; " + std::to_string(gap.to_offset - gap.from_offset)
-           + " bytes unavailable; " + marker_reason(gap.reason) + "]\n";
+           + " bytes unavailable; " + marker_reason(gap.reason.stored_value()) + "]\n";
 }
 // C++ retains private string gap reasons, so its store has a distinct magic.
 // Retention age is reconstructed from file times; no process clock is persisted.
@@ -1024,7 +1024,7 @@ bool TranscriptStore::record_gap_locked(
     Entry& entry,
     std::uint64_t from_offset,
     std::uint64_t to_offset,
-    const std::string& reason,
+    TranscriptGapReason reason,
     std::string* error
 ) {
     if (from_offset > to_offset) {
@@ -1046,7 +1046,7 @@ bool TranscriptStore::record_gap_locked(
             *error = "transcript is sealed";
         return false;
     }
-    entry.gaps.push_back(TranscriptGap(entry.total_bytes, to_offset, reason));
+    entry.gaps.push_back(TranscriptGap(entry.total_bytes, to_offset, std::move(reason)));
     entry.gaps.back().marker_bytes = gap_marker(entry.gaps.back()).size();
     entry.total_bytes = to_offset;
     entry.last_touched_ms = wall_time_ms();
@@ -1288,7 +1288,7 @@ void TranscriptStore::load_existing() {
                 TranscriptGap gap;
                 gap.from_offset = saved_gap.from_offset;
                 gap.to_offset = saved_gap.to_offset;
-                gap.reason = std::move(saved_gap.reason);
+                gap.reason = TranscriptGapReason(saved_gap.reason);
                 gap.marker_bytes = saved_gap.marker_bytes;
                 if (gap.marker_bytes == 0U && entry.gap_markers)
                     gap.marker_bytes = gap_marker(gap).size();
@@ -1520,7 +1520,7 @@ bool TranscriptStore::persist(Entry& entry, std::string* error) const {
                 layout::GapRef{
                     gap.from_offset,
                     gap.to_offset,
-                    gap.reason,
+                    gap.reason.stored_value(),
                     gap.marker_bytes,
                     gap.persistent_fields
                 }
@@ -1816,9 +1816,18 @@ bool TranscriptStore::Locked::record_gap(
     const std::string& reason,
     std::string* error
 ) {
+    return record_gap(id, from, to, TranscriptGapReason(reason), error);
+}
+bool TranscriptStore::Locked::record_gap(
+    const std::string& id,
+    std::uint64_t from,
+    std::uint64_t to,
+    TranscriptGapReason reason,
+    std::string* error
+) {
     if (id != entry_.id)
         throw std::logic_error("transcript operation crossed archive ownership");
-    return store_.record_gap_locked(entry_, from, to, reason, error);
+    return store_.record_gap_locked(entry_, from, to, std::move(reason), error);
 }
 bool TranscriptStore::Locked::read(
     const std::string& id,
@@ -1944,12 +1953,22 @@ bool TranscriptStore::record_gap(
     const std::string& reason,
     std::string* error
 ) {
+    return record_gap(broker_id, id, from, to, TranscriptGapReason(reason), error);
+}
+bool TranscriptStore::record_gap(
+    const std::string& broker_id,
+    const std::string& id,
+    std::uint64_t from,
+    std::uint64_t to,
+    TranscriptGapReason reason,
+    std::string* error
+) {
     bool ok = false;
     const bool performed = perform(
         broker_id,
         id,
         {},
-        [&](Locked& view) { ok = view.record_gap(id, from, to, reason, error); },
+        [&](Locked& view) { ok = view.record_gap(id, from, to, std::move(reason), error); },
         error
     );
     return performed && ok;

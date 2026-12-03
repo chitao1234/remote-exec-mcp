@@ -405,10 +405,8 @@ void MuxSession::on_stream_data(std::uint32_t stream_id, OwnedBytes data) {
         cancel_rpc_timer(stream_id);
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            "mux request envelope is too large",
-            false
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            "mux request envelope is too large"
         );
         streams_.erase(stream_id);
         return;
@@ -463,10 +461,8 @@ void MuxSession::on_stream_closed(std::uint32_t stream_id) {
             cancel_rpc_timer(stream_id);
             send_error(
                 stream_id,
-                remote_exec::contract::ErrorKind::InvalidInput,
-                "bad_request",
-                "mux request stream closed before a complete envelope",
-                false
+                remote_exec::contract::RpcErrorCode::BadRequest,
+                "mux request stream closed before a complete envelope"
             );
             streams_.erase(it);
         }
@@ -577,10 +573,8 @@ void MuxSession::process_handshake_stream() {
         if (status == remote_exec::mux::EnvelopeStatus::Invalid) {
             send_error(
                 handshake_stream_id_,
-                remote_exec::contract::ErrorKind::InvalidInput,
-                "bad_request",
-                "invalid mux control envelope",
-                false
+                remote_exec::contract::RpcErrorCode::BadRequest,
+                "invalid mux control envelope"
             );
             request_close();
             return;
@@ -734,10 +728,8 @@ void MuxSession::handle_forward_register(std::uint32_t stream_id, const OwnedByt
         || !forward_) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            "invalid forward registration",
-            false
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            "invalid forward registration"
         );
         streams_.erase(stream_id);
         return;
@@ -810,10 +802,8 @@ void MuxSession::handle_forward_remove(std::uint32_t stream_id, const OwnedBytes
         || !forward_) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            "invalid forward removal",
-            false
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            "invalid forward removal"
         );
         streams_.erase(stream_id);
         return;
@@ -883,10 +873,8 @@ void MuxSession::process_request_stream(std::uint32_t stream_id) {
         input->clear();
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            "invalid mux request envelope",
-            false
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            "invalid mux request envelope"
         );
         streams_.erase(stream_id);
         return;
@@ -989,10 +977,8 @@ void MuxSession::dispatch_request(
         streams_.erase(stream_id);
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unsupported,
-            "transcript_sink_disabled",
-            "transcript sink was not compiled into this daemon",
-            false
+            remote_exec::contract::RpcErrorCode::TranscriptSinkDisabled,
+            "transcript sink was not compiled into this daemon"
         );
 #endif
         return;
@@ -1013,10 +999,8 @@ void MuxSession::dispatch_request(
         if (options_.mux_rpc == nullptr) {
             send_error(
                 stream_id,
-                remote_exec::contract::ErrorKind::Unavailable,
-                "unavailable",
-                "mux RPC dispatcher unavailable",
-                true
+                remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+                "mux RPC dispatcher unavailable"
             );
             streams_.erase(stream_id);
             return;
@@ -1033,10 +1017,8 @@ void MuxSession::dispatch_request(
 
     send_error(
         stream_id,
-        remote_exec::contract::ErrorKind::InvalidInput,
-        "bad_request",
-        "unexpected mux request kind",
-        false
+        remote_exec::contract::RpcErrorCode::BadRequest,
+        "unexpected mux request kind"
     );
     streams_.erase(stream_id);
 }
@@ -1049,10 +1031,8 @@ void MuxSession::dispatch_typed_rpc(
     if (options_.pool == nullptr || options_.loop == nullptr || options_.config == nullptr) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unavailable,
-            "unavailable",
-            "mux RPC dispatch is unavailable",
-            true
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "mux RPC dispatch is unavailable"
         );
         streams_.erase(stream_id);
         return;
@@ -1138,10 +1118,8 @@ void MuxSession::dispatch_typed_rpc(
         cancel_rpc_timer(stream_id);
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unavailable,
-            "unavailable",
-            "mux RPC worker queue is full",
-            true
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "mux RPC worker queue is full"
         );
         streams_.erase(stream_id);
     }
@@ -1275,10 +1253,8 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
         cancel_replies(stream_id);
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Timeout,
-            "request_timeout",
-            "response source exceeded the daemon timeout",
-            true
+            remote_exec::contract::RpcErrorCode::RequestTimeout,
+            "response source exceeded the daemon timeout"
         );
         return;
     }
@@ -1286,10 +1262,8 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
     if (starting != exec_attaches_.end() && starting->second->startup) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Timeout,
-            "request_timeout",
-            "exec creation exceeded the daemon timeout",
-            true
+            remote_exec::contract::RpcErrorCode::RequestTimeout,
+            "exec creation exceeded the daemon timeout"
         );
         drop_exec_attach(stream_id);
         return;
@@ -1298,21 +1272,15 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
         return;
     }
     if (streams_[stream_id].exec_input) {
-        remote_exec::wire::ErrorReply error;
-        error.kind = "timeout";
-        error.code = "request_timeout";
+        RpcFailure error(remote_exec::contract::RpcErrorCode::RequestTimeout);
         error.message = "exec input exceeded the daemon timeout";
-        error.retryable = true;
         fail_exec_input(stream_id, error);
         return;
     }
     if (streams_[stream_id].file_write) {
-        remote_exec::wire::ErrorReply error;
-        error.kind = "timeout";
-        error.code = "request_timeout";
+        RpcFailure error(remote_exec::contract::RpcErrorCode::RequestTimeout);
         error.message = idle_write ? "file write stream made no progress"
                                    : "file write preparation exceeded the daemon timeout";
-        error.retryable = true;
         fail_file_write(stream_id, error);
         return;
     }
@@ -1323,10 +1291,8 @@ void MuxSession::on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fir
         streams_[stream_id].interest->cancel();
     send_error(
         stream_id,
-        remote_exec::contract::ErrorKind::Timeout,
-        "request_timeout",
-        "RPC request exceeded the daemon timeout",
-        true
+        remote_exec::contract::RpcErrorCode::RequestTimeout,
+        "RPC request exceeded the daemon timeout"
     );
     streams_.erase(stream_id);
 }
@@ -1358,16 +1324,14 @@ void MuxSession::dispatch_exec_attach(
     if (options_.exec == nullptr || options_.loop == nullptr) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unavailable,
-            "unavailable",
-            "exec service unavailable",
-            true
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "exec service unavailable"
         );
         streams_.erase(stream_id);
         return;
     }
 
-    remote_exec::wire::ErrorReply auth_error;
+    RpcFailure auth_error;
     const auto output = options_.exec->authorized_output(
         attach.daemon_session_id,
         options_.broker_owner,
@@ -1712,9 +1676,7 @@ void MuxSession::dispatch_exec_input(std::uint32_t id, const OwnedBytes& body) {
             &error
         )
         || !options_.exec || !options_.loop) {
-        remote_exec::wire::ErrorReply failure;
-        failure.kind = "invalid_input";
-        failure.code = "bad_request";
+        RpcFailure failure(remote_exec::contract::RpcErrorCode::BadRequest);
         failure.message = error.empty() ? "exec service unavailable" : error;
         fail_exec_input(id, failure);
         return;
@@ -1781,9 +1743,7 @@ void MuxSession::dispatch_exec_input(std::uint32_t id, const OwnedBytes& body) {
 void MuxSession::append_exec_input(std::uint32_t id, OwnedBytes bytes) {
     const auto state = streams_.find(id)->second.exec_input;
     if (!state->input.owner()->append(std::move(bytes))) {
-        remote_exec::wire::ErrorReply error;
-        error.kind = "invalid_input";
-        error.code = "bad_request";
+        RpcFailure error(remote_exec::contract::RpcErrorCode::BadRequest);
         error.message = "exec input buffer exceeds its stream budget";
         fail_exec_input(id, error);
         return;
@@ -1803,9 +1763,7 @@ void MuxSession::process_exec_input(std::uint32_t id) {
     if (step == Step::Waiting)
         return;
     if (step != Step::Data && step != Step::End) {
-        remote_exec::wire::ErrorReply error;
-        error.kind = "invalid_input";
-        error.code = "bad_request";
+        RpcFailure error(remote_exec::contract::RpcErrorCode::BadRequest);
         error.message = step == Step::LengthMismatch
                             ? "exec input is truncated or has the wrong length"
                         : step == Step::UnexpectedFrame ? "unexpected stdin data frame"
@@ -1878,7 +1836,7 @@ void MuxSession::cancel_exec_input(std::uint32_t id) {
     if (found != streams_.end() && found->second.exec_input && found->second.interest)
         found->second.interest->cancel();
 }
-void MuxSession::fail_exec_input(std::uint32_t id, const remote_exec::wire::ErrorReply& error) {
+void MuxSession::fail_exec_input(std::uint32_t id, const RpcFailure& error) {
     const auto found = streams_.find(id);
     if (found == streams_.end())
         return;
@@ -1894,10 +1852,8 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
     if (options_.exec == nullptr || options_.loop == nullptr) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unavailable,
-            "unavailable",
-            "exec service unavailable",
-            true
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "exec service unavailable"
         );
         streams_.erase(stream_id);
         return;
@@ -1948,10 +1904,8 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
                 self->streams_.erase(stream_id);
                 self->send_error(
                     stream_id,
-                    remote_exec::contract::ErrorKind::Internal,
-                    "internal_error",
-                    "started exec output is unavailable",
-                    false
+                    remote_exec::contract::RpcErrorCode::Internal,
+                    "started exec output is unavailable"
                 );
                 return;
             }
@@ -1994,10 +1948,8 @@ void MuxSession::dispatch_exec_open(std::uint32_t stream_id, const OwnedBytes& b
         )) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            "invalid ExecOpen body",
-            false
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            "invalid ExecOpen body"
         );
         streams_.erase(stream_id);
     } else if (open.as_start())
@@ -2013,10 +1965,8 @@ void MuxSession::dispatch_exec_control(
     if (!options_.exec || !options_.loop) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unavailable,
-            "unavailable",
-            "exec service unavailable",
-            true
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "exec service unavailable"
         );
         streams_.erase(stream_id);
         return;
@@ -2041,10 +1991,8 @@ void MuxSession::dispatch_exec_control(
     if (!valid) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            error.empty() ? "invalid exec control body" : error,
-            false
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            error.empty() ? "invalid exec control body" : error
         );
         streams_.erase(stream_id);
         return;
@@ -2111,17 +2059,14 @@ void MuxSession::dispatch_exec_control(
 
 void MuxSession::send_error(
     std::uint32_t stream_id,
-    remote_exec::contract::ErrorKind kind,
-    const std::string& code,
-    const std::string& message,
-    bool retryable
+    remote_exec::contract::RpcErrorCode code,
+    const std::string& message
 ) {
-    remote_exec::wire::ErrorReply error;
-    error.kind = remote_exec::contract::error_kind_name(kind);
-    error.code = code;
-    error.message = message;
-    error.retryable = retryable;
-    send_wire_error(stream_id, error);
+    send_wire_error(stream_id, rpc_failure(code, message));
+}
+
+void MuxSession::send_wire_error(std::uint32_t stream_id, const RpcFailure& error) {
+    send_wire_error(stream_id, to_wire_error(error));
 }
 
 void MuxSession::send_wire_error(
@@ -2146,10 +2091,8 @@ void MuxSession::send_stream(std::uint32_t stream_id, EncodedMessage message, bo
     if (!message_allowed(kind, protocol_minor_)) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Internal,
-            "internal_error",
-            "response message requires a newer protocol minor",
-            false
+            remote_exec::contract::RpcErrorCode::Internal,
+            "response message requires a newer protocol minor"
         );
         return;
     }
@@ -2158,10 +2101,8 @@ void MuxSession::send_stream(std::uint32_t stream_id, EncodedMessage message, bo
         if (kind != remote_exec::contract::MessageKind::Error) {
             send_error(
                 stream_id,
-                remote_exec::contract::ErrorKind::ResourceExhausted,
-                "response_too_large",
-                "mux response exceeds the envelope limit",
-                false
+                remote_exec::contract::RpcErrorCode::ResponseTooLarge,
+                "mux response exceeds the envelope limit"
             );
         }
         return;
@@ -2266,9 +2207,7 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
             if (work->chunk.bytes.empty() && !work->chunk.finish && !work->chunk.error)
                 throw std::runtime_error("streamed response source made no progress");
         } catch (...) {
-            work->chunk.error.reset(
-                new remote_exec::wire::ErrorReply(rpc_failure(std::current_exception()))
-            );
+            work->chunk.error.reset(new RpcFailure(rpc_failure(std::current_exception())));
             work->chunk.finish = true;
         }
         if (work->chunk.error) {
@@ -2287,8 +2226,9 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
             if (work->chunk.error) {
                 report_rpc_failure("mux_rpc", stream_id, *work->chunk.error);
                 work->had_error = true;
+                const auto error = to_wire_error(*work->chunk.error);
                 work->chunk.bytes = encode_message<remote_exec::contract::MessageKind::Error>(
-                                        *work->chunk.error,
+                                        error,
                                         self->protocol_minor_
                 )
                                         .take_envelope(self->protocol_minor_);
@@ -2332,7 +2272,10 @@ void MuxSession::read_reply(std::uint32_t stream_id) {
         if (!options_.pool->accepting()) {
             cancel_replies(stream_id);
             cancel_rpc_timer(stream_id);
-            auto error = rpc_failure("unavailable", "response worker is shutting down");
+            auto error = rpc_failure(
+                remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+                "response worker is shutting down"
+            );
             error.operation.has = true;
             error.operation.value = source->operation();
             send_wire_error(stream_id, error);

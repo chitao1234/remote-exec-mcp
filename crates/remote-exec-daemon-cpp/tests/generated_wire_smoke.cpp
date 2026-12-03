@@ -815,6 +815,11 @@ bool check_errors(const std::string& path) {
             ok = false;
             continue;
         }
+        if (remote_exec::contract::error_spec(spec->code) != spec
+            || std::string(remote_exec::contract::error_code_name(spec->code)) != wire) {
+            std::fprintf(stderr, "error code enum mapping is incorrect for %s\n", wire.c_str());
+            ok = false;
+        }
         if (it->at("variant").get<std::string>() != spec->variant
             || std::string(remote_exec::contract::error_kind_name(spec->kind))
                    != it->at("kind").get<std::string>()

@@ -24,55 +24,30 @@ FileFailure FileFailure::with_fact(const std::string& key, std::uint64_t value) 
     return result;
 }
 
-namespace {
-
-const remote_exec::contract::ErrorSpec* file_spec(FileRpcCode code) {
-    const char* variant = "Internal";
+remote_exec::contract::RpcErrorCode file_error_code(FileRpcCode code) {
     switch (code) {
     case FileRpcCode::InvalidRequest:
-        variant = "BadRequest";
-        break;
+        return remote_exec::contract::RpcErrorCode::BadRequest;
     case FileRpcCode::SandboxDenied:
-        variant = "SandboxDenied";
-        break;
+        return remote_exec::contract::RpcErrorCode::SandboxDenied;
     case FileRpcCode::Missing:
-        variant = "FileMissing";
-        break;
+        return remote_exec::contract::RpcErrorCode::FileMissing;
     case FileRpcCode::NotFile:
-        variant = "FileNotFile";
-        break;
+        return remote_exec::contract::RpcErrorCode::FileNotFile;
     case FileRpcCode::DecodeFailed:
-        variant = "FileDecodeFailed";
-        break;
+        return remote_exec::contract::RpcErrorCode::FileDecodeFailed;
     case FileRpcCode::TooLarge:
-        variant = "FileTooLarge";
-        break;
+        return remote_exec::contract::RpcErrorCode::FileTooLarge;
     case FileRpcCode::OldStringNotFound:
-        variant = "FileOldStringNotFound";
-        break;
+        return remote_exec::contract::RpcErrorCode::FileOldStringNotFound;
     case FileRpcCode::OldStringAmbiguous:
-        variant = "FileOldStringAmbiguous";
-        break;
+        return remote_exec::contract::RpcErrorCode::FileOldStringAmbiguous;
     case FileRpcCode::ReadFailed:
-        variant = "FileReadFailed";
-        break;
+        return remote_exec::contract::RpcErrorCode::FileReadFailed;
     case FileRpcCode::WriteFailed:
-        variant = "FileWriteFailed";
-        break;
+        return remote_exec::contract::RpcErrorCode::FileWriteFailed;
     case FileRpcCode::Internal:
-        variant = "Internal";
-        break;
+        return remote_exec::contract::RpcErrorCode::Internal;
     }
-    const remote_exec::contract::ErrorSpec* spec =
-        remote_exec::contract::error_spec_by_variant(variant);
-    if (spec == nullptr) {
-        spec = remote_exec::contract::error_spec_by_variant("Internal");
-    }
-    return spec;
-}
-
-} // namespace
-
-const char* file_error_code_name(FileRpcCode code) {
-    return file_spec(code)->wire;
+    return remote_exec::contract::RpcErrorCode::Internal;
 }

@@ -12,16 +12,14 @@ struct ExecRequestContext;
 class ExecRequestFailure : public std::runtime_error {
 public:
     ExecRequestFailure(
-        remote_exec::contract::ErrorKind kind,
-        const std::string& code,
+        remote_exec::contract::RpcErrorCode code,
         const std::string& message,
         const char* reason = nullptr,
         const std::string& workdir = std::string(),
         int native_code = 0
     );
 
-    remote_exec::contract::ErrorKind kind;
-    std::string code;
+    remote_exec::contract::RpcErrorCode code;
     std::string message;
     std::string reason;
     std::string workdir;

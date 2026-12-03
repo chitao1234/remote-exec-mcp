@@ -16,6 +16,7 @@
 #include "exec/exec_types.h"
 #include "generated/contract.h"
 #include "generated/wire_types.h"
+#include "rpc/rpc_failure.h"
 #include "runtime/route_context.h"
 
 class BlockingPool;
@@ -46,7 +47,7 @@ struct ExecRpcOutcome {
 
     bool has_error;
     remote_exec::wire::ExecControlResponse response;
-    remote_exec::wire::ErrorReply error;
+    RpcFailure error;
 };
 
 using ExecCallback = std::function<void(const ExecRpcOutcome&)>;
@@ -127,7 +128,7 @@ public:
     std::shared_ptr<ExecReplayLog> authorized_output(
         const std::string& id,
         const ExecOwner& owner,
-        remote_exec::wire::ErrorReply* error
+        RpcFailure* error
     ) const;
     // Internal creation/test access; ordinary Resume uses authorized_output.
     std::shared_ptr<ExecReplayLog> find_output(const std::string& id) const;
@@ -175,7 +176,7 @@ private:
     std::shared_ptr<ExecSession> authorized_session(
         const std::string& id,
         const ExecOwner& owner,
-        remote_exec::wire::ErrorReply* error,
+        RpcFailure* error,
         const std::shared_ptr<MuxConnectionLease>& lease = {}
     ) const;
     std::shared_ptr<ExecLaunch> spawn_session(ExecStartRequestSpec spec);

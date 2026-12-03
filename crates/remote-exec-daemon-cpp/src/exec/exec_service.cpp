@@ -44,18 +44,11 @@ std::uint64_t make_touch_order() {
     return g_next_touch_order.fetch_add(1ULL);
 }
 
-ExecRpcOutcome error_outcome(
-    remote_exec::contract::ErrorKind kind,
-    const std::string& code,
-    const std::string& message,
-    bool retryable = false
-) {
+ExecRpcOutcome error_outcome(remote_exec::contract::RpcErrorCode code, const std::string& message) {
     ExecRpcOutcome outcome;
     outcome.has_error = true;
-    outcome.error.kind = remote_exec::contract::error_kind_name(kind);
     outcome.error.code = code;
     outcome.error.message = message;
-    outcome.error.retryable = retryable;
     return outcome;
 }
 
@@ -63,9 +56,8 @@ ExecRpcOutcome error_outcome(
 
 namespace exec_service_detail {
 
-ExecRpcOutcome catalog_error(const char* wire, const std::string& message) {
-    const remote_exec::contract::ErrorSpec* spec = rpc_error_spec(wire);
-    return error_outcome(spec->kind, spec->wire, message, spec->retryable);
+ExecRpcOutcome catalog_error(remote_exec::contract::RpcErrorCode code, const std::string& message) {
+    return error_outcome(code, message);
 }
 
 ExecRpcOutcome request_availability(
@@ -73,9 +65,15 @@ ExecRpcOutcome request_availability(
     const std::shared_ptr<MuxConnectionLease>& lease
 ) {
     if (!owner || owner->expired.load())
-        return catalog_error("unavailable", "broker resource owner has expired");
+        return catalog_error(
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "broker resource owner has expired"
+        );
     if (lease && (!lease->valid.load() || lease->owner != owner))
-        return catalog_error("unavailable", "broker connection was replaced or disconnected");
+        return catalog_error(
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "broker connection was replaced or disconnected"
+        );
     return ExecRpcOutcome();
 }
 
@@ -91,7 +89,7 @@ ExecRpcOutcome outcome_from_exception(const char* route, const std::exception_pt
             std::string(route) + " rejected: " + exception_message(std::current_exception())
         );
         ExecRpcOutcome outcome = catalog_error(
-            "exec_session_limit_exceeded",
+            remote_exec::contract::RpcErrorCode::ExecSessionLimitExceeded,
             exception_message(std::current_exception())
         );
         outcome.error.quota.has = true;
@@ -99,7 +97,7 @@ ExecRpcOutcome outcome_from_exception(const char* route, const std::exception_pt
         outcome.error.quota.value.resource = "sessions";
         return outcome;
     } catch (const path_encoding::Error& ex) {
-        auto outcome = catalog_error("bad_request", ex.what());
+        auto outcome = catalog_error(remote_exec::contract::RpcErrorCode::BadRequest, ex.what());
         outcome.error.details.set(
             "reason",
             remote_exec::id_tlv::ExtensionValue::string("filename_encoding")
@@ -111,18 +109,33 @@ ExecRpcOutcome outcome_from_exception(const char* route, const std::exception_pt
             "exec_service",
             std::string(route) + " denied: " + exception_message(std::current_exception())
         );
-        return catalog_error("sandbox_denied", exception_message(std::current_exception()));
+        return catalog_error(
+            remote_exec::contract::RpcErrorCode::SandboxDenied,
+            exception_message(std::current_exception())
+        );
     } catch (const UnknownSessionError& ex) {
-        return catalog_error("unknown_session", exception_message(std::current_exception()));
+        return catalog_error(
+            remote_exec::contract::RpcErrorCode::UnknownSession,
+            exception_message(std::current_exception())
+        );
     } catch (const StdinClosedError& ex) {
-        return catalog_error("stdin_closed", exception_message(std::current_exception()));
+        return catalog_error(
+            remote_exec::contract::RpcErrorCode::StdinClosed,
+            exception_message(std::current_exception())
+        );
     } catch (const StdinWriteTimeoutError& ex) {
-        return catalog_error("stdin_write_timeout", exception_message(std::current_exception()));
+        return catalog_error(
+            remote_exec::contract::RpcErrorCode::StdinWriteTimeout,
+            exception_message(std::current_exception())
+        );
     } catch (const ProcessPtyResizeUnsupportedError& ex) {
-        return catalog_error("tty_unsupported", exception_message(std::current_exception()));
+        return catalog_error(
+            remote_exec::contract::RpcErrorCode::TtyUnsupported,
+            exception_message(std::current_exception())
+        );
     } catch (const ExecRequestFailure& ex) {
         ExecRpcOutcome outcome =
-            error_outcome(ex.kind, ex.code, exception_message(std::current_exception()));
+            error_outcome(ex.code, exception_message(std::current_exception()));
         if (!ex.reason.empty())
             outcome.error.details.set(
                 "reason",
@@ -138,9 +151,9 @@ ExecRpcOutcome outcome_from_exception(const char* route, const std::exception_pt
     } catch (...) {
         const auto message = exception_message(std::current_exception());
         REMOTE_EXEC_CPP_LOG(LOG_ERROR, "exec_service", std::string(route) + " failed: " + message);
-        return catalog_error("internal_error", message);
+        return catalog_error(remote_exec::contract::RpcErrorCode::Internal, message);
     }
-    return catalog_error("internal_error", "exec request failed");
+    return catalog_error(remote_exec::contract::RpcErrorCode::Internal, "exec request failed");
 }
 
 } // namespace exec_service_detail
@@ -196,7 +209,8 @@ void ExecService::record_capture_failure(
         );
         return;
     }
-    auto error = catalog_error("internal_error", message).error;
+    auto error =
+        to_wire_error(catalog_error(remote_exec::contract::RpcErrorCode::Internal, message).error);
     error.operation.has = true;
     error.operation.value = operation;
     error.details.set("phase", remote_exec::id_tlv::ExtensionValue::string(phase));
@@ -273,7 +287,7 @@ std::shared_ptr<ExecReplayLog> ExecService::find_output(const std::string& id) c
 std::shared_ptr<ExecSession> ExecService::authorized_session(
     const std::string& id,
     const ExecOwner& owner,
-    remote_exec::wire::ErrorReply* error,
+    RpcFailure* error,
     const std::shared_ptr<MuxConnectionLease>& lease
 ) const {
     const auto available = request_availability(owner, lease);
@@ -283,11 +297,19 @@ std::shared_ptr<ExecSession> ExecService::authorized_session(
     }
     auto session = find_session(id);
     if (!session) {
-        *error = catalog_error("unknown_session", "Unknown daemon session").error;
+        *error = catalog_error(
+                     remote_exec::contract::RpcErrorCode::UnknownSession,
+                     "Unknown daemon session"
+        )
+                     .error;
         return {};
     }
     if (session->owner != owner) {
-        *error = catalog_error("unauthorized", "session belongs to another broker").error;
+        *error = catalog_error(
+                     remote_exec::contract::RpcErrorCode::Unauthorized,
+                     "session belongs to another broker"
+        )
+                     .error;
         return {};
     }
     return session;
@@ -295,13 +317,17 @@ std::shared_ptr<ExecSession> ExecService::authorized_session(
 std::shared_ptr<ExecReplayLog> ExecService::authorized_output(
     const std::string& id,
     const ExecOwner& owner,
-    remote_exec::wire::ErrorReply* error
+    RpcFailure* error
 ) const {
     const auto session = authorized_session(id, owner, error);
     if (!session)
         return {};
     if (session->output->discarded()) {
-        *error = catalog_error("unknown_session", "Unknown daemon session").error;
+        *error = catalog_error(
+                     remote_exec::contract::RpcErrorCode::UnknownSession,
+                     "Unknown daemon session"
+        )
+                     .error;
         return {};
     }
     return session->output;
@@ -385,9 +411,11 @@ void ExecService::admit_starts() {
         if (cancelled_.load() || work->interest->cancelled.load() || available.has_error) {
             starts_.erase(starts_.begin() + index);
             work->done(
-                available.has_error
-                    ? available
-                    : catalog_error("request_timeout", "exec creation was cancelled")
+                available.has_error ? available
+                                    : catalog_error(
+                                          remote_exec::contract::RpcErrorCode::RequestTimeout,
+                                          "exec creation was cancelled"
+                                      )
             );
             continue;
         }
@@ -488,8 +516,10 @@ void ExecService::admit_starts() {
                 continue;
             }
             starts_.erase(starts_.begin() + index);
-            auto error =
-                catalog_error("exec_session_limit_exceeded", "too many open exec sessions");
+            auto error = catalog_error(
+                remote_exec::contract::RpcErrorCode::ExecSessionLimitExceeded,
+                "too many open exec sessions"
+            );
             error.error.quota.has = true;
             error.error.quota.value.scope = owner_full ? "broker" : "daemon";
             error.error.quota.value.resource = "sessions";
@@ -523,7 +553,10 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
 #endif
             error = request_availability(work->owner, work->lease);
             if (!error.has_error && (cancelled_.load() || work->interest->cancelled.load()))
-                error = catalog_error("request_timeout", "exec creation was cancelled");
+                error = catalog_error(
+                    remote_exec::contract::RpcErrorCode::RequestTimeout,
+                    "exec creation was cancelled"
+                );
             // A queued pool job may outlive the connection which admitted it.
             if (!error.has_error) {
                 const auto prepare_request = [this, &work]() {
@@ -532,8 +565,7 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
                     const auto start = request.as_start();
                     if (!start)
                         throw ExecRequestFailure(
-                            remote_exec::contract::ErrorKind::InvalidInput,
-                            "bad_request",
+                            remote_exec::contract::RpcErrorCode::BadRequest,
                             "exec start requires a Start payload"
                         );
                     return prepare_exec_start_request(request_, *start);
@@ -546,7 +578,10 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
                     auto spec = prepare_request();
                     error = request_availability(work->owner, work->lease);
                     if (!error.has_error && (cancelled_.load() || work->interest->cancelled.load()))
-                        error = catalog_error("request_timeout", "exec creation was cancelled");
+                        error = catalog_error(
+                            remote_exec::contract::RpcErrorCode::RequestTimeout,
+                            "exec creation was cancelled"
+                        );
                     if (!error.has_error) {
                         launch = spawn_session(std::move(spec));
 #ifdef REMOTE_EXEC_CPP_TESTING
@@ -606,7 +641,10 @@ void ExecService::launch_start(const std::shared_ptr<ExecStartWork>& work) {
                     work->done(
                         available.has_error
                             ? available
-                            : catalog_error("request_timeout", "exec creation was cancelled")
+                            : catalog_error(
+                                  remote_exec::contract::RpcErrorCode::RequestTimeout,
+                                  "exec creation was cancelled"
+                              )
                     );
                 } else
                     work->done(acknowledgement(session));
@@ -684,11 +722,17 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
             return;
         }
         if (interest->cancelled.load()) {
-            done(catalog_error("request_timeout", "exec control was cancelled"));
+            done(catalog_error(
+                remote_exec::contract::RpcErrorCode::RequestTimeout,
+                "exec control was cancelled"
+            ));
             return;
         }
         if (session->retirement) {
-            done(catalog_error("unknown_session", "Unknown daemon session"));
+            done(catalog_error(
+                remote_exec::contract::RpcErrorCode::UnknownSession,
+                "Unknown daemon session"
+            ));
             return;
         }
         work->done = done;
@@ -700,7 +744,8 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
         if ((request.content_bytes || request.pty_size.has)
             && (session->close || session->process_exit)) {
             done(catalog_error(
-                session->process_exit ? "exec_session_exited" : "exec_session_closing",
+                session->process_exit ? remote_exec::contract::RpcErrorCode::ExecSessionExited
+                                      : remote_exec::contract::RpcErrorCode::ExecSessionClosing,
                 ""
             ));
             return;
@@ -728,7 +773,7 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
             return;
         }
         if (request.content_bytes && !session->accepts_stdin) {
-            done(catalog_error("invalid_non_pty_input", ""));
+            done(catalog_error(remote_exec::contract::RpcErrorCode::InvalidNonPtyInput, ""));
             return;
         }
         if (session->controls.size() >= CONTROL_QUEUE_LIMIT) {
@@ -765,8 +810,10 @@ void ExecService::write_input_async(
             if (work->phase == ExecControlWork::Phase::Finished || work->interest->cancelled.load())
                 return;
             if (bytes.size() > work->expected - work->received) {
-                ExecRpcOutcome failure =
-                    catalog_error("bad_request", "exec input exceeds its declared length");
+                ExecRpcOutcome failure = catalog_error(
+                    remote_exec::contract::RpcErrorCode::BadRequest,
+                    "exec input exceeds its declared length"
+                );
                 failure.error.details.set(
                     "reason",
                     remote_exec::id_tlv::ExtensionValue::string("stdin_length")
@@ -784,9 +831,10 @@ void ExecService::write_input_async(
             return;
         if (work->phase != ExecControlWork::Phase::Active || work->consumed
             || work->input_finished) {
-            work->failure = std::make_shared<ExecRpcOutcome>(
-                catalog_error("bad_request", "exec input is not ready")
-            );
+            work->failure = std::make_shared<ExecRpcOutcome>(catalog_error(
+                remote_exec::contract::RpcErrorCode::BadRequest,
+                "exec input is not ready"
+            ));
             work->interest->cancelled.store(true);
             pump_controls(session);
             return;
@@ -795,8 +843,7 @@ void ExecService::write_input_async(
         try {
             if (bytes.size() > work->expected - work->received)
                 throw ExecRequestFailure(
-                    remote_exec::contract::ErrorKind::InvalidInput,
-                    "bad_request",
+                    remote_exec::contract::RpcErrorCode::BadRequest,
                     "exec input exceeds its declared length",
                     "stdin_length"
                 );
@@ -813,8 +860,7 @@ void ExecService::write_input_async(
                 const auto width = utf8_text::sequence_length(lead);
                 if (!width)
                     throw ExecRequestFailure(
-                        remote_exec::contract::ErrorKind::InvalidInput,
-                        "bad_request",
+                        remote_exec::contract::RpcErrorCode::BadRequest,
                         "exec input is not valid UTF-8",
                         "stdin_utf8"
                     );
@@ -825,8 +871,7 @@ void ExecService::write_input_async(
                             static_cast<unsigned char>(bytes[valid + i])
                         ))
                         throw ExecRequestFailure(
-                            remote_exec::contract::ErrorKind::InvalidInput,
-                            "bad_request",
+                            remote_exec::contract::RpcErrorCode::BadRequest,
                             "exec input is not valid UTF-8",
                             "stdin_utf8"
                         );
@@ -869,7 +914,10 @@ void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& wor
             auto done = std::move(work->done);
             work->ready = {};
             work->consumed = {};
-            done(catalog_error("unknown_session", "Unknown daemon session"));
+            done(catalog_error(
+                remote_exec::contract::RpcErrorCode::UnknownSession,
+                "Unknown daemon session"
+            ));
             return;
         }
         if (work->kind != ExecControlWork::Kind::Write) {
@@ -879,19 +927,27 @@ void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& wor
             auto result = request_availability(session->owner, work->lease);
             if (!result.has_error
                 && (work->interest->cancelled.load() || platform::monotonic_ms() >= work->deadline))
-                result = catalog_error("request_timeout", "exec input was cancelled or timed out");
+                result = catalog_error(
+                    remote_exec::contract::RpcErrorCode::RequestTimeout,
+                    "exec input was cancelled or timed out"
+                );
             if (!result.has_error && work->kind == ExecControlWork::Kind::InterruptCandidate) {
                 if (work->failure)
                     result = *work->failure;
                 else if (work->received != work->expected) {
-                    result = catalog_error("bad_request", "exec input is truncated");
+                    result = catalog_error(
+                        remote_exec::contract::RpcErrorCode::BadRequest,
+                        "exec input is truncated"
+                    );
                     result.error.details.set(
                         "reason",
                         remote_exec::id_tlv::ExtensionValue::string("stdin_length")
                     );
                 } else if (session->close || session->process_exit)
                     result = catalog_error(
-                        session->process_exit ? "exec_session_exited" : "exec_session_closing",
+                        session->process_exit
+                            ? remote_exec::contract::RpcErrorCode::ExecSessionExited
+                            : remote_exec::contract::RpcErrorCode::ExecSessionClosing,
                         ""
                     );
                 else {
@@ -899,7 +955,10 @@ void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& wor
                     if (input == "\x03" || input == "^c" || input == "ctrl+c" || input == "ctrl-c")
                         interrupt_session(session);
                     else
-                        result = catalog_error("invalid_non_pty_input", "");
+                        result = catalog_error(
+                            remote_exec::contract::RpcErrorCode::InvalidNonPtyInput,
+                            ""
+                        );
                 }
             }
             auto done = std::move(work->done);
@@ -911,8 +970,10 @@ void ExecService::finish_input_async(const std::shared_ptr<ExecControlWork>& wor
             return;
         work->input_finished = true;
         if (work->received != work->expected || !work->carry.empty()) {
-            ExecRpcOutcome failure =
-                catalog_error("bad_request", "exec input is truncated or ends in incomplete UTF-8");
+            ExecRpcOutcome failure = catalog_error(
+                remote_exec::contract::RpcErrorCode::BadRequest,
+                "exec input is truncated or ends in incomplete UTF-8"
+            );
             failure.error.details.set(
                 "reason",
                 remote_exec::id_tlv::ExtensionValue::string(
@@ -990,10 +1051,12 @@ void ExecService::pump_controls(const std::shared_ptr<ExecSession>& session) {
             return;
         finish_control(
             session,
-            work->failure ? *work->failure
-            : available.has_error
-                ? available
-                : catalog_error("stdin_write_timeout", "stdin control was cancelled or timed out")
+            work->failure         ? *work->failure
+            : available.has_error ? available
+                                  : catalog_error(
+                                        remote_exec::contract::RpcErrorCode::StdinWriteTimeout,
+                                        "stdin control was cancelled or timed out"
+                                    )
         );
         return;
     }
@@ -1389,7 +1452,7 @@ void ExecService::release_async(
         };
         const auto session = authorized_session(id, owner, &result.error, lease);
         if (!session) {
-            if (result.error.code == "unknown_session")
+            if (result.error.code == remote_exec::contract::RpcErrorCode::UnknownSession)
                 reply(ExecRpcOutcome());
             else {
                 result.has_error = true;
@@ -1401,9 +1464,10 @@ void ExecService::release_async(
             const auto terminal = session->output->terminal();
             if (!terminal || terminal->final_offset != *final_offset
                 || !terminal->outcome.as_exited()) {
-                reply(
-                    catalog_error("bad_request", "release does not match committed source terminal")
-                );
+                reply(catalog_error(
+                    remote_exec::contract::RpcErrorCode::BadRequest,
+                    "release does not match committed source terminal"
+                ));
                 return;
             }
         }
@@ -1465,10 +1529,10 @@ void ExecService::finish_retirement(const std::shared_ptr<ExecSession>& session)
                     "exec_cleanup",
                     "session=" + session->id + ": " + reason
                 );
-                result = catalog_error("internal_error", reason);
+                result = catalog_error(remote_exec::contract::RpcErrorCode::Internal, reason);
             } else if (session->cleanup && session->cleanup->failure) {
                 result = catalog_error(
-                    "internal_error",
+                    remote_exec::contract::RpcErrorCode::Internal,
                     "exec process may still be running: "
                         + exception_message(session->cleanup->failure)
                 );
@@ -1595,9 +1659,12 @@ ExecRpcOutcome ExecService::acknowledgement(
 }
 
 ExecRpcOutcome ExecService::disabled_response() const {
-    return catalog_error("exec_disabled", "command execution is disabled by daemon config");
+    return catalog_error(
+        remote_exec::contract::RpcErrorCode::ExecDisabled,
+        "command execution is disabled by daemon config"
+    );
 }
 
 ExecRpcOutcome ExecService::busy_response() const {
-    return catalog_error("busy", "exec service is busy");
+    return catalog_error(remote_exec::contract::RpcErrorCode::DaemonBusy, "exec service is busy");
 }

@@ -66,7 +66,7 @@ inline void endpoint_boundaries() {
         try {
             (void)normalize_port_forward_endpoint(input);
         } catch (const PortForwardError& error) {
-            TEST_ASSERT_EQ((error.code()), ("invalid_endpoint"));
+            TEST_ASSERT_EQ((error.code()), (remote_exec::contract::RpcErrorCode::InvalidEndpoint));
             rejected = true;
         }
         if (!rejected)
@@ -78,9 +78,9 @@ inline void endpoint_boundaries() {
         (void)parse_port_forward_peer("[::1::]:80");
     } catch (const PortForwardError& error) {
 #if !REMOTE_EXEC_CPP_HAVE_IPV6
-        TEST_ASSERT_EQ((error.code()), ("invalid_endpoint"));
+        TEST_ASSERT_EQ((error.code()), (remote_exec::contract::RpcErrorCode::InvalidEndpoint));
 #else
-        TEST_ASSERT_EQ((error.code()), ("unknown_endpoint"));
+        TEST_ASSERT_EQ((error.code()), (remote_exec::contract::RpcErrorCode::UnknownEndpoint));
         TEST_ASSERT(error.system().has && error.system().value.kind == "name_resolution");
 #endif
         rejected = true;
@@ -199,7 +199,7 @@ inline void refused_connect_preserves_the_native_result() {
         );
     } catch (const PortForwardError& error) {
         failed = true;
-        TEST_ASSERT_EQ((error.code()), ("port_connect_failed"));
+        TEST_ASSERT_EQ((error.code()), (remote_exec::contract::RpcErrorCode::PortConnectFailed));
         TEST_ASSERT(error.system().has);
         TEST_ASSERT(error.system().value.os_code.has);
         const int native_error = error.system().value.os_code.value;

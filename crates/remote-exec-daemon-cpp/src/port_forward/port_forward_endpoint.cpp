@@ -28,13 +28,13 @@ ParsedPortForwardEndpoint parse_port_forward_endpoint(const std::string& endpoin
         const std::size_t close = endpoint.find(']');
         if (close == std::string::npos) {
             throw PortForwardError(
-                "invalid_endpoint",
+                remote_exec::contract::RpcErrorCode::InvalidEndpoint,
                 "invalid endpoint `" + endpoint + "`; missing `]`"
             );
         }
         if (close + 1U >= endpoint.size() || endpoint[close + 1U] != ':') {
             throw PortForwardError(
-                "invalid_endpoint",
+                remote_exec::contract::RpcErrorCode::InvalidEndpoint,
                 "invalid endpoint `" + endpoint + "`; expected [host]:port"
             );
         }
@@ -46,7 +46,7 @@ ParsedPortForwardEndpoint parse_port_forward_endpoint(const std::string& endpoin
     const std::size_t colon = endpoint.rfind(':');
     if (colon == std::string::npos) {
         throw PortForwardError(
-            "invalid_endpoint",
+            remote_exec::contract::RpcErrorCode::InvalidEndpoint,
             "invalid endpoint `" + endpoint + "`; expected <port> or <host>:<port>"
         );
     }
@@ -57,17 +57,26 @@ ParsedPortForwardEndpoint parse_port_forward_endpoint(const std::string& endpoin
 
 unsigned long parse_port_number(const std::string& value) {
     if (value.empty()) {
-        throw PortForwardError("invalid_endpoint", "invalid port `" + value + "`");
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::InvalidEndpoint,
+            "invalid port `" + value + "`"
+        );
     }
     unsigned long port = 0;
     for (std::size_t i = 0; i < value.size(); ++i) {
         const char ch = value[i];
         if (ch < '0' || ch > '9') {
-            throw PortForwardError("invalid_endpoint", "invalid port `" + value + "`");
+            throw PortForwardError(
+                remote_exec::contract::RpcErrorCode::InvalidEndpoint,
+                "invalid port `" + value + "`"
+            );
         }
         const unsigned long digit = static_cast<unsigned long>(ch - '0');
         if (port > (65535UL - digit) / 10UL) {
-            throw PortForwardError("invalid_endpoint", "invalid port `" + value + "`");
+            throw PortForwardError(
+                remote_exec::contract::RpcErrorCode::InvalidEndpoint,
+                "invalid port `" + value + "`"
+            );
         }
         port = port * 10UL + digit;
     }
@@ -77,7 +86,10 @@ unsigned long parse_port_number(const std::string& value) {
 std::string normalize_port_forward_endpoint(const std::string& endpoint) {
     std::string trimmed = trim_ascii(endpoint);
     if (trimmed.empty()) {
-        throw PortForwardError("invalid_endpoint", "endpoint must not be empty");
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::InvalidEndpoint,
+            "endpoint must not be empty"
+        );
     }
     if (all_ascii_digits(trimmed)) {
         const unsigned long port = parse_port_number(trimmed);
@@ -88,7 +100,10 @@ std::string normalize_port_forward_endpoint(const std::string& endpoint) {
 
     const ParsedPortForwardEndpoint parsed = parse_port_forward_endpoint(trimmed);
     if (parsed.host.empty()) {
-        throw PortForwardError("invalid_endpoint", "endpoint host must not be empty");
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::InvalidEndpoint,
+            "endpoint host must not be empty"
+        );
     }
     parse_port_number(parsed.port);
     return trimmed;

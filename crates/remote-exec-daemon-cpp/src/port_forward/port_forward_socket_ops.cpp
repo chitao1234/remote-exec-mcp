@@ -31,7 +31,9 @@ PortForwardError bind_error(const std::string& endpoint, const std::string& oper
     const int error_code = last_socket_error();
     const std::string name = socket_error_kind(error_code);
     const auto system = system_error_context(endpoint, name, error_code);
-    const std::string code = name == "address_in_use" ? "port_in_use" : "port_bind_failed";
+    const auto code = socket_error_is_address_in_use(error_code)
+                          ? remote_exec::contract::RpcErrorCode::PortInUse
+                          : remote_exec::contract::RpcErrorCode::PortBindFailed;
     return PortForwardError(code, socket_error_message(operation, error_code), system);
 }
 
@@ -41,7 +43,7 @@ PortForwardError connect_error(
     int error_code
 ) {
     return PortForwardError(
-        "port_connect_failed",
+        remote_exec::contract::RpcErrorCode::PortConnectFailed,
         socket_error_message(operation, error_code),
         system_error_context(endpoint, socket_error_kind(error_code), error_code)
     );
@@ -50,7 +52,7 @@ PortForwardError connect_error(
 PortForwardError local_socket_error(const std::string& operation) {
     const int error_code = last_socket_error();
     return PortForwardError(
-        "port_bind_failed",
+        remote_exec::contract::RpcErrorCode::PortBindFailed,
         socket_error_message(operation, error_code),
         system_error_context("", socket_error_kind(error_code), error_code)
     );
@@ -63,7 +65,10 @@ int protocol_to_socktype(const std::string& protocol) {
     if (protocol == "udp") {
         return SOCK_DGRAM;
     }
-    throw PortForwardError("bad_request", "unsupported port forward protocol `" + protocol + "`");
+    throw PortForwardError(
+        remote_exec::contract::RpcErrorCode::BadRequest,
+        "unsupported port forward protocol `" + protocol + "`"
+    );
 }
 
 int protocol_to_ipproto(const std::string& protocol) {
@@ -73,13 +78,19 @@ int protocol_to_ipproto(const std::string& protocol) {
     if (protocol == "udp") {
         return IPPROTO_UDP;
     }
-    throw PortForwardError("bad_request", "unsupported port forward protocol `" + protocol + "`");
+    throw PortForwardError(
+        remote_exec::contract::RpcErrorCode::BadRequest,
+        "unsupported port forward protocol `" + protocol + "`"
+    );
 }
 
 ParsedPortForwardEndpoint endpoint_to_host_port(const std::string& endpoint) {
     const ParsedPortForwardEndpoint parsed = parse_port_forward_endpoint(endpoint);
     if (parsed.host.empty()) {
-        throw PortForwardError("invalid_endpoint", "endpoint host must not be empty");
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::InvalidEndpoint,
+            "endpoint host must not be empty"
+        );
     }
     parse_port_number(parsed.port);
     return parsed;
@@ -89,7 +100,7 @@ std::vector<SocketAddress> resolve_endpoint(
     const std::string& endpoint,
     const std::string& protocol,
     bool passive,
-    const char* error_code
+    remote_exec::contract::RpcErrorCode error_code
 ) {
     const ParsedPortForwardEndpoint parsed = endpoint_to_host_port(endpoint);
     (void)error_code;
@@ -124,7 +135,7 @@ std::vector<SocketAddress> resolve_endpoint(
             message << ": " << resolve_error;
         }
         throw PortForwardError(
-            "unknown_endpoint",
+            remote_exec::contract::RpcErrorCode::UnknownEndpoint,
             message.str(),
             system_error_context(endpoint, "name_resolution", 0, false)
         );
@@ -213,8 +224,12 @@ std::string socket_local_endpoint(SOCKET socket) {
 }
 
 SOCKET bind_port_forward_socket(const std::string& endpoint, const std::string& protocol) {
-    const std::vector<SocketAddress> addresses =
-        resolve_endpoint(endpoint, protocol, true, "invalid_endpoint");
+    const std::vector<SocketAddress> addresses = resolve_endpoint(
+        endpoint,
+        protocol,
+        true,
+        remote_exec::contract::RpcErrorCode::InvalidEndpoint
+    );
     SOCKET bound_socket = try_create_socket_for_addresses(
         addresses,
         [](SOCKET created, const SocketAddress& current) {
@@ -237,7 +252,7 @@ SOCKET bind_port_forward_socket(const std::string& endpoint, const std::string& 
         const std::string message = socket_error_message("listen", error_code);
         close_socket(bound_socket);
         throw PortForwardError(
-            "port_bind_failed",
+            remote_exec::contract::RpcErrorCode::PortBindFailed,
             message,
             system_error_context(endpoint, socket_error_kind(error_code), error_code)
         );
@@ -251,8 +266,12 @@ SOCKET connect_port_forward_socket(
     const std::string& protocol,
     unsigned long timeout_ms
 ) {
-    const std::vector<SocketAddress> addresses =
-        resolve_endpoint(endpoint, protocol, false, "invalid_endpoint");
+    const std::vector<SocketAddress> addresses = resolve_endpoint(
+        endpoint,
+        protocol,
+        false,
+        remote_exec::contract::RpcErrorCode::InvalidEndpoint
+    );
     SOCKET connected_socket = try_create_socket_for_addresses(
         addresses,
         [&](SOCKET created, const SocketAddress& current) {
@@ -278,9 +297,12 @@ SOCKET connect_port_forward_socket(
 
 SocketAddress parse_port_forward_peer(const std::string& peer) {
     const std::vector<SocketAddress> addresses =
-        resolve_endpoint(peer, "udp", false, "invalid_endpoint");
+        resolve_endpoint(peer, "udp", false, remote_exec::contract::RpcErrorCode::InvalidEndpoint);
     if (addresses.empty()) {
-        throw PortForwardError("invalid_endpoint", "unable to resolve UDP peer `" + peer + "`");
+        throw PortForwardError(
+            remote_exec::contract::RpcErrorCode::InvalidEndpoint,
+            "unable to resolve UDP peer `" + peer + "`"
+        );
     }
     return addresses.front();
 }

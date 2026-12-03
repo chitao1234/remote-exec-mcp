@@ -1,14 +1,14 @@
 #include "port_forward/port_forward_error.h"
 
 PortForwardError::PortForwardError(
-    const std::string& code,
+    remote_exec::contract::RpcErrorCode code,
     const std::string& message,
     const remote_exec::wire::Optional<remote_exec::wire::SystemContext>& system
 )
     : std::runtime_error(message), code_(code), system_(system) {
 }
 
-const std::string& PortForwardError::code() const {
+remote_exec::contract::RpcErrorCode PortForwardError::code() const {
     return code_;
 }
 

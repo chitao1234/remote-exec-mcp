@@ -5,24 +5,20 @@
 #include "core/exception_message.h"
 #include "core/logging.h"
 #include "core/utf8_text.h"
-#include "generated/wire_types.h"
 #include "platform/path_encoding.h"
 #include "policy/filesystem_sandbox.h"
 #include "port_forward/port_forward_error.h"
 #include "rpc/file_request_utils.h"
+#include "rpc/rpc_failure.h"
 #include "rpc/rpc_failures.h"
 
-inline remote_exec::wire::ErrorReply rpc_failure(const char* code, const std::string& cause) {
-    const auto spec = rpc_error_spec(code);
-    remote_exec::wire::ErrorReply error;
-    error.kind = remote_exec::contract::error_kind_name(spec->kind);
-    error.code = spec->wire;
-    error.retryable = spec->retryable;
+inline RpcFailure rpc_failure(remote_exec::contract::RpcErrorCode code, const std::string& cause) {
+    RpcFailure error(code);
     error.message = utf8_text::diagnostic(cause);
     return error;
 }
 
-inline void attach_error_path(remote_exec::wire::ErrorReply& error, const std::string& path) {
+template <typename Error> inline void attach_error_path(Error& error, const std::string& path) {
     if (!path.empty() && !error.details.get("path"))
         error.details.set(
             "path",
@@ -30,7 +26,7 @@ inline void attach_error_path(remote_exec::wire::ErrorReply& error, const std::s
         );
 }
 
-inline void attach_errno(remote_exec::wire::ErrorReply& error, int code) {
+template <typename Error> inline void attach_errno(Error& error, int code) {
     if (!code)
         return;
     error.system.has = true;
@@ -47,19 +43,19 @@ inline void attach_errno(remote_exec::wire::ErrorReply& error, int code) {
 
 // Only the boundary which owns the result maps exceptions. Preserve domain
 // codes here; formatting an exception must not change its classification.
-inline remote_exec::wire::ErrorReply rpc_failure(const std::exception_ptr& failure) {
+inline RpcFailure rpc_failure(const std::exception_ptr& failure) {
     try {
         if (failure)
             std::rethrow_exception(failure);
     } catch (const path_encoding::Error& error) {
-        auto result = rpc_failure("bad_request", error.what());
+        auto result = rpc_failure(remote_exec::contract::RpcErrorCode::BadRequest, error.what());
         result.details.set(
             "reason",
             remote_exec::id_tlv::ExtensionValue::string("filename_encoding")
         );
         return result;
     } catch (const FileFailure& error) {
-        auto result = rpc_failure(file_error_code_name(error.code), error.what());
+        auto result = rpc_failure(file_error_code(error.code), error.what());
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
@@ -73,7 +69,7 @@ inline remote_exec::wire::ErrorReply rpc_failure(const std::exception_ptr& failu
         }
         return result;
     } catch (const ImageFailure& error) {
-        auto result = rpc_failure(image_error_code_name(error.code), error.what());
+        auto result = rpc_failure(image_error_code(error.code), error.what());
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
@@ -93,13 +89,13 @@ inline remote_exec::wire::ErrorReply rpc_failure(const std::exception_ptr& failu
         }
         return result;
     } catch (const TransferFailure& error) {
-        auto result = rpc_failure(transfer_error_code_name(error.code), error.what());
+        auto result = rpc_failure(transfer_error_code(error.code), error.what());
         result.details = error.details;
         attach_error_path(result, error.path);
         attach_errno(result, error.native_code);
         return result;
     } catch (const SandboxError& error) {
-        auto result = rpc_failure("sandbox_denied", error.what());
+        auto result = rpc_failure(remote_exec::contract::RpcErrorCode::SandboxDenied, error.what());
         attach_error_path(result, error.path);
         if (!error.access.empty())
             result.details.set(
@@ -118,12 +114,32 @@ inline remote_exec::wire::ErrorReply rpc_failure(const std::exception_ptr& failu
             );
         return result;
     } catch (const PortForwardError& error) {
-        auto result = rpc_failure(error.code().c_str(), error.what());
+        auto result = rpc_failure(error.code(), error.what());
         result.system = error.system();
         return result;
     } catch (...) {
     }
-    return rpc_failure("internal_error", exception_message(failure));
+    return rpc_failure(remote_exec::contract::RpcErrorCode::Internal, exception_message(failure));
+}
+
+inline void report_rpc_failure(
+    const char* component,
+    std::uint32_t stream_id,
+    const RpcFailure& error,
+    const std::string& resource = {}
+) {
+    if (remote_exec::contract::error_spec(error.code)->kind
+            != remote_exec::contract::ErrorKind::Internal
+        || !log_enabled(LOG_ERROR))
+        return;
+    auto message = LogMessageBuilder("operation failed");
+    message.field("stream", stream_id)
+        .quoted_field("operation", error.operation.has ? error.operation.value : "request")
+        .quoted_field("code", remote_exec::contract::error_code_name(error.code))
+        .quoted_field("cause", error.message);
+    if (!resource.empty())
+        message.quoted_field("resource", resource);
+    log_message(LOG_ERROR, component, message.str());
 }
 
 inline void report_rpc_failure(
@@ -132,7 +148,9 @@ inline void report_rpc_failure(
     const remote_exec::wire::ErrorReply& error,
     const std::string& resource = {}
 ) {
-    if (error.kind != "internal" || !log_enabled(LOG_ERROR))
+    remote_exec::contract::ErrorKind kind;
+    if (!remote_exec::contract::error_kind_from_name(error.kind.c_str(), &kind)
+        || kind != remote_exec::contract::ErrorKind::Internal || !log_enabled(LOG_ERROR))
         return;
     auto message = LogMessageBuilder("operation failed");
     message.field("stream", stream_id)

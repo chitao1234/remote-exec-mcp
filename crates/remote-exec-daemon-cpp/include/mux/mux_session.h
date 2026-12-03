@@ -153,7 +153,7 @@ private:
     void run_file_write(std::uint32_t stream_id);
     void close_file_write(std::uint32_t stream_id);
     void cancel_file_write(std::uint32_t stream_id);
-    void fail_file_write(std::uint32_t stream_id, const remote_exec::wire::ErrorReply& error);
+    void fail_file_write(std::uint32_t stream_id, const RpcFailure& error);
     void dispatch_typed_rpc(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
@@ -184,10 +184,8 @@ private:
     );
     void fail_transcript(
         std::uint32_t stream_id,
-        const std::string& code,
-        const std::string& message,
-        remote_exec::contract::ErrorKind kind,
-        bool retryable
+        remote_exec::contract::RpcErrorCode code,
+        const std::string& message
     );
     void close_transcript_input(std::uint32_t stream_id);
     void writable_transcript(std::uint32_t stream_id);
@@ -213,7 +211,7 @@ private:
     void process_exec_input(std::uint32_t stream_id);
     void close_exec_input(std::uint32_t stream_id);
     void cancel_exec_input(std::uint32_t stream_id);
-    void fail_exec_input(std::uint32_t stream_id, const remote_exec::wire::ErrorReply& error);
+    void fail_exec_input(std::uint32_t stream_id, const RpcFailure& error);
     void dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecOpen start);
     void dispatch_exec_control(
         std::uint32_t stream_id,
@@ -228,12 +226,11 @@ private:
     void drop_transfer(std::uint32_t stream_id);
     void send_error(
         std::uint32_t stream_id,
-        remote_exec::contract::ErrorKind kind,
-        const std::string& code,
-        const std::string& message,
-        bool retryable
+        remote_exec::contract::RpcErrorCode code,
+        const std::string& message
     );
     void send_wire_error(std::uint32_t stream_id, const remote_exec::wire::ErrorReply& error);
+    void send_wire_error(std::uint32_t stream_id, const RpcFailure& error);
     void send_stream(
         std::uint32_t stream_id,
         mux_session_detail::EncodedMessage message,

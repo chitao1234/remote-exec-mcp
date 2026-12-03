@@ -143,7 +143,10 @@ void ExecService::write_native_input(
         ExecRpcOutcome result = request_availability(session->owner, work->lease);
         try {
             if (!result.has_error && work->interest->cancelled.load())
-                result = catalog_error("stdin_write_timeout", "stdin control was cancelled");
+                result = catalog_error(
+                    remote_exec::contract::RpcErrorCode::StdinWriteTimeout,
+                    "stdin control was cancelled"
+                );
             if (!result.has_error) {
                 work->input_started.store(true);
                 session->process->write_stdin(work->prepared->chars);

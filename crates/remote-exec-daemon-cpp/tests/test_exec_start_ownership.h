@@ -119,7 +119,7 @@ inline void test_invalid_exec_workdir_is_classified_before_spawn() {
             validate_exec_workdir(path);
         } catch (const ExecRequestFailure& error) {
             rejected = true;
-            TEST_ASSERT_EQ((error.code), ("invalid_workdir"));
+            TEST_ASSERT_EQ((error.code), (remote_exec::contract::RpcErrorCode::InvalidWorkdir));
             TEST_ASSERT_EQ((error.reason), (reason));
             TEST_ASSERT_EQ((error.workdir), (path));
         }
@@ -193,7 +193,10 @@ inline void test_exec_start_payload_ownership() {
             on_loop(loop, [&]() { interest->cancel(); });
             blocked.release();
             const auto result = outcome(ready);
-            TEST_ASSERT(result.has_error && result.error.code == "request_timeout");
+            TEST_ASSERT(
+                result.has_error
+                && result.error.code == remote_exec::contract::RpcErrorCode::RequestTimeout
+            );
             drain_pool_work(pool, loop);
             TEST_ASSERT(!test_fs::exists(root / "queued-started.txt"));
         }
@@ -242,7 +245,10 @@ inline void test_exec_start_payload_ownership() {
             );
             release.set_value();
             const auto cancelled = outcome(ready);
-            TEST_ASSERT(cancelled.has_error && cancelled.error.code == "request_timeout");
+            TEST_ASSERT(
+                cancelled.has_error
+                && cancelled.error.code == remote_exec::contract::RpcErrorCode::RequestTimeout
+            );
             TEST_ASSERT(cancelled.response.daemon_session_id.empty());
             on_loop(loop, [&]() { exec.spawned_for_testing = {}; });
             const auto deadline = platform::monotonic_ms() + 5000U;
@@ -262,7 +268,10 @@ inline void test_exec_start_payload_ownership() {
         request.login.has = true;
         request.login.value = true;
         const auto invalid_fast = start(std::move(request));
-        TEST_ASSERT(invalid_fast.has_error && invalid_fast.error.code == "login_shell_disabled");
+        TEST_ASSERT(
+            invalid_fast.has_error
+            && invalid_fast.error.code == remote_exec::contract::RpcErrorCode::LoginShellDisabled
+        );
         TEST_ASSERT_EQ((start_workers.load()), (1U));
         start_workers.store(0U);
 
@@ -282,7 +291,10 @@ inline void test_exec_start_payload_ownership() {
         request.login.has = true;
         request.login.value = true;
         const auto invalid = start(std::move(request));
-        TEST_ASSERT(invalid.has_error && invalid.error.code == "login_shell_disabled");
+        TEST_ASSERT(
+            invalid.has_error
+            && invalid.error.code == remote_exec::contract::RpcErrorCode::LoginShellDisabled
+        );
         TEST_ASSERT(exec.find_output(id) == source && !source->terminal());
 
         // A real subscriber keeps the victim in its source registry until an
@@ -322,7 +334,10 @@ inline void test_exec_start_payload_ownership() {
             );
             interest->cancel();
             const auto result = outcome(ready);
-            TEST_ASSERT(result.has_error && result.error.code == "request_timeout");
+            TEST_ASSERT(
+                result.has_error
+                && result.error.code == remote_exec::contract::RpcErrorCode::RequestTimeout
+            );
             // The preparation worker may still be returning after its handoff
             // ran on the loop. Fence both owners before checking reclamation.
             drain_pool_work(pool, loop);

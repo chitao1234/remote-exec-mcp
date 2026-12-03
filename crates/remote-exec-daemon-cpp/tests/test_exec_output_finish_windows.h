@@ -195,11 +195,20 @@ inline void run() {
             TEST_ASSERT(client.open_stream(&stream));
             remote_exec::wire::ExecRelease release;
             release.daemon_session_id = opened.daemon_session_id;
-            release.mode = remote_exec::wire::ExecReleaseMode::committed(terminal->final_offset);
+            release.mode =
+                scenario == Scenario::FlushFailure
+                    ? remote_exec::wire::ExecReleaseMode::abandon(
+                          remote_exec::wire::ExecCloseCause::Abandoned
+                      )
+                    : remote_exec::wire::ExecReleaseMode::committed(terminal->final_offset);
             send_tlv(client, peer.get(), stream, MessageKind::ExecRelease, release);
             MessageKind kind;
             std::vector<std::uint8_t> body;
             TEST_ASSERT(read_one(client, peer.get(), stream, &kind, &body));
+            if (kind == MessageKind::Error) {
+                const auto error = decode_tlv<remote_exec::wire::ErrorReply>(body);
+                TEST_FAIL_MESSAGE("ExecRelease returned " + error.code + ": " + error.message);
+            }
             TEST_ASSERT_EQ((kind), (MessageKind::ExecReleased));
             TEST_ASSERT(client.finish_stream(stream));
             pump(client, peer.get());

@@ -96,14 +96,12 @@ void test_typed_message_binding() {
     );
     TEST_ASSERT_EQ((decoded.daemon_session_id), (response.daemon_session_id));
 
-    remote_exec::wire::ErrorReply failure;
-    failure.kind = "invalid_input";
-    failure.code = "bad_request";
+    RpcFailure failure(remote_exec::contract::RpcErrorCode::BadRequest);
     failure.message = "invalid request";
     const auto failed = MuxRpc::Result::failure(failure, 0U);
     TEST_ASSERT(failed.error() && failed.error()->code == failure.code);
     TEST_ASSERT_EQ((failed.error()->message), (failure.message));
-    const auto error_message = encode_message<MessageKind::Error>(failure, 0U);
+    const auto error_message = encode_message<MessageKind::Error>(to_wire_error(failure), 0U);
     const auto decoded_error =
         test_mux_peer::decode_tlv<remote_exec::wire::ErrorReply>(error_message.body());
     TEST_ASSERT_EQ((decoded_error.message), (failure.message));
@@ -122,7 +120,7 @@ void test_typed_message_binding() {
         }
     } catch (...) {
         const auto nested = rpc_failure(std::current_exception());
-        TEST_ASSERT_EQ((nested.code), ("file_read_failed"));
+        TEST_ASSERT_EQ((nested.code), (remote_exec::contract::RpcErrorCode::FileReadFailed));
         TEST_ASSERT_NE((nested.message.find("selected range")), (std::string::npos));
         TEST_ASSERT(nested.details.get("path") && nested.details.get("native_error_domain"));
         TEST_ASSERT(nested.system.has && nested.system.value.os_code.has);
@@ -141,7 +139,10 @@ void test_typed_message_binding() {
             .with_fact("width", std::uint64_t(8001U));
     } catch (...) {
         const auto structured = rpc_failure(std::current_exception());
-        TEST_ASSERT_EQ((structured.code), ("image_limit_exceeded"));
+        TEST_ASSERT_EQ(
+            (structured.code),
+            (remote_exec::contract::RpcErrorCode::ImageLimitExceeded)
+        );
         TEST_ASSERT(structured.details.get("path"));
         TEST_ASSERT(structured.details.get("phase"));
         TEST_ASSERT(structured.details.get("limit_resource"));
@@ -160,7 +161,7 @@ void test_typed_message_binding() {
         throw 17;
     } catch (...) {
         const auto unknown = rpc_failure(std::current_exception());
-        TEST_ASSERT_EQ((unknown.code), ("internal_error"));
+        TEST_ASSERT_EQ((unknown.code), (remote_exec::contract::RpcErrorCode::Internal));
         TEST_ASSERT_NE((unknown.message.find("non-standard")), (std::string::npos));
     }
     try {
@@ -170,7 +171,7 @@ void test_typed_message_binding() {
             .with_errno(EIO);
     } catch (...) {
         const auto structured = rpc_failure(std::current_exception());
-        TEST_ASSERT_EQ((structured.code), ("internal_error"));
+        TEST_ASSERT_EQ((structured.code), (remote_exec::contract::RpcErrorCode::Internal));
         TEST_ASSERT_EQ((structured.message), ("destination write failed"));
         TEST_ASSERT(structured.details.get("path") && structured.details.get("phase"));
         TEST_ASSERT(structured.system.has && structured.system.value.os_code.has);
@@ -186,7 +187,7 @@ void test_typed_message_binding() {
         );
     } catch (...) {
         const auto structured = rpc_failure(std::current_exception());
-        TEST_ASSERT_EQ((structured.code), ("sandbox_denied"));
+        TEST_ASSERT_EQ((structured.code), (remote_exec::contract::RpcErrorCode::SandboxDenied));
         TEST_ASSERT(structured.details.get("path"));
         TEST_ASSERT(structured.details.get("access"));
         TEST_ASSERT(structured.details.get("sandbox_rule"));
@@ -201,7 +202,10 @@ void test_typed_message_binding() {
             .with_errno(ENOENT);
     } catch (...) {
         const auto structured = rpc_failure(std::current_exception());
-        TEST_ASSERT_EQ((structured.code), ("transfer_source_missing"));
+        TEST_ASSERT_EQ(
+            (structured.code),
+            (remote_exec::contract::RpcErrorCode::TransferSourceMissing)
+        );
         TEST_ASSERT_EQ((structured.message), ("missing `/tmp/raw-\\xFF`"));
         TEST_ASSERT_EQ((structured.system.value.os_code.value), (ENOENT));
         std::string path;
@@ -209,7 +213,7 @@ void test_typed_message_binding() {
             structured.details.get("path")->get(remote_exec::id_tlv::ExtensionKind::String, &path)
         );
         TEST_ASSERT_EQ((path), ("/tmp/raw-\\xFF"));
-        const auto encoded = remote_exec::id_tlv::encode(structured, 0U);
+        const auto encoded = remote_exec::id_tlv::encode(to_wire_error(structured), 0U);
         TEST_ASSERT(!encoded.empty());
     }
     try {
@@ -222,8 +226,8 @@ void test_typed_message_binding() {
         );
     } catch (...) {
         const auto structured = rpc_failure(std::current_exception());
-        TEST_ASSERT_EQ((structured.code), ("sandbox_denied"));
-        TEST_ASSERT(!remote_exec::id_tlv::encode(structured, 0U).empty());
+        TEST_ASSERT_EQ((structured.code), (remote_exec::contract::RpcErrorCode::SandboxDenied));
+        TEST_ASSERT(!remote_exec::id_tlv::encode(to_wire_error(structured), 0U).empty());
     }
 }
 
@@ -4678,7 +4682,7 @@ void test_forward_listeners_follow_configured_retention() {
             try {
                 UniqueSocket unexpected(bind_port_forward_socket(endpoint, "tcp"));
             } catch (const PortForwardError& error) {
-                TEST_ASSERT_EQ((error.code()), ("port_in_use"));
+                TEST_ASSERT_EQ((error.code()), (remote_exec::contract::RpcErrorCode::PortInUse));
                 TEST_ASSERT(error.system().has);
                 TEST_ASSERT_EQ((error.system().value.kind), ("address_in_use"));
                 TEST_ASSERT(error.system().value.os_code.has);
@@ -4961,7 +4965,7 @@ void test_exec_global_cap_reports_daemon_details() {
             );
         });
         TEST_ASSERT(!provisional.has_error);
-        remote_exec::wire::ErrorReply error;
+        RpcFailure error;
         const auto output =
             exec.authorized_output(provisional.response.daemon_session_id, owner_a, &error);
         TEST_ASSERT(output);
@@ -5001,28 +5005,46 @@ void test_exec_global_cap_reports_daemon_details() {
             (std::future_status::ready)
         );
         const auto result = outcome.get();
-        TEST_ASSERT(result.has_error && result.error.code == "unavailable");
+        TEST_ASSERT(
+            result.has_error
+            && result.error.code == remote_exec::contract::RpcErrorCode::DaemonUnavailable
+        );
         TEST_ASSERT(!test_fs::exists(root / "replaced-pool-job-started"));
     }
     const auto first = start("sleep 30", owner_a);
     TEST_ASSERT(!first.has_error);
-    remote_exec::wire::ErrorReply auth_error;
+    RpcFailure auth_error;
     TEST_ASSERT(exec.authorized_output(first.response.daemon_session_id, owner_a, &auth_error));
     TEST_ASSERT(!exec.authorized_output(first.response.daemon_session_id, owner_b, &auth_error));
-    TEST_ASSERT_EQ((auth_error.code), ("unauthorized"));
+    TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::Unauthorized));
     const auto other_generation = std::make_shared<MuxBrokerOwner>(owner_a->principal);
     TEST_ASSERT(
         !exec.authorized_output(first.response.daemon_session_id, other_generation, &auth_error)
     );
-    TEST_ASSERT_EQ((auth_error.code), ("unauthorized"));
+    TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::Unauthorized));
     const auto wrong_generation_touch = touch(first.response.daemon_session_id, other_generation);
     TEST_ASSERT(
-        wrong_generation_touch.has_error && wrong_generation_touch.error.code == "unauthorized"
+        wrong_generation_touch.has_error
+        && wrong_generation_touch.error.code == remote_exec::contract::RpcErrorCode::Unauthorized
     );
     TEST_ASSERT(!exec.authorized_output("missing", owner_a, &auth_error));
-    TEST_ASSERT_EQ((auth_error.code), ("unknown_session"));
+    TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::UnknownSession));
+    const auto missing_session_release = control_result([&](const ExecCallback& done) {
+        exec.release_async(
+            "missing",
+            owner_a,
+            remote_exec::wire::ExecReleaseMode::abandon(
+                remote_exec::wire::ExecCloseCause::Abandoned
+            ),
+            done
+        );
+    });
+    TEST_ASSERT(!missing_session_release.has_error);
     const auto unauthorized_touch = touch(first.response.daemon_session_id, owner_b);
-    TEST_ASSERT(unauthorized_touch.has_error && unauthorized_touch.error.code == "unauthorized");
+    TEST_ASSERT(
+        unauthorized_touch.has_error
+        && unauthorized_touch.error.code == remote_exec::contract::RpcErrorCode::Unauthorized
+    );
     const auto unauthorized_stop = control_result([&](const ExecCallback& done) {
         exec.stop_async(
             first.response.daemon_session_id,
@@ -5031,7 +5053,10 @@ void test_exec_global_cap_reports_daemon_details() {
             done
         );
     });
-    TEST_ASSERT(unauthorized_stop.has_error && unauthorized_stop.error.code == "unauthorized");
+    TEST_ASSERT(
+        unauthorized_stop.has_error
+        && unauthorized_stop.error.code == remote_exec::contract::RpcErrorCode::Unauthorized
+    );
     const auto unauthorized_release = control_result([&](const ExecCallback& done) {
         exec.release_async(
             first.response.daemon_session_id,
@@ -5043,7 +5068,8 @@ void test_exec_global_cap_reports_daemon_details() {
         );
     });
     TEST_ASSERT(
-        unauthorized_release.has_error && unauthorized_release.error.code == "unauthorized"
+        unauthorized_release.has_error
+        && unauthorized_release.error.code == remote_exec::contract::RpcErrorCode::Unauthorized
     );
     {
         // Each operation is admitted on the connection loop but has not run on
@@ -5098,14 +5124,20 @@ void test_exec_global_cap_reports_daemon_details() {
                 (std::future_status::ready)
             );
             const auto result = outcome.get();
-            TEST_ASSERT(result.has_error && result.error.code == "unavailable");
+            TEST_ASSERT(
+                result.has_error
+                && result.error.code == remote_exec::contract::RpcErrorCode::DaemonUnavailable
+            );
         }
         TEST_ASSERT(!test_fs::exists(root / "replaced-lease-started"));
         TEST_ASSERT(!exec.find_output(first.response.daemon_session_id)->terminal());
         TEST_ASSERT(!touch(first.response.daemon_session_id, owner_a).has_error);
     }
     const auto other = start("sleep 30", owner_b);
-    TEST_ASSERT(other.has_error && other.error.code == "exec_session_limit_exceeded");
+    TEST_ASSERT(
+        other.has_error
+        && other.error.code == remote_exec::contract::RpcErrorCode::ExecSessionLimitExceeded
+    );
     TEST_ASSERT(other.error.quota.has);
     TEST_ASSERT_EQ((other.error.quota.value.scope), ("daemon"));
     TEST_ASSERT_EQ((other.error.quota.value.resource), ("sessions"));
@@ -5174,9 +5206,12 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto old_owner = owner_b;
     old_owner->expired.store(true);
     const auto expired_touch = touch(tty.response.daemon_session_id, old_owner);
-    TEST_ASSERT(expired_touch.has_error && expired_touch.error.code == "unavailable");
+    TEST_ASSERT(
+        expired_touch.has_error
+        && expired_touch.error.code == remote_exec::contract::RpcErrorCode::DaemonUnavailable
+    );
     TEST_ASSERT(!exec.authorized_output(tty.response.daemon_session_id, old_owner, &auth_error));
-    TEST_ASSERT_EQ((auth_error.code), ("unavailable"));
+    TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::DaemonUnavailable));
     const auto expired_stop = control_result([&](const ExecCallback& done) {
         exec.stop_async(
             tty.response.daemon_session_id,
@@ -5185,7 +5220,10 @@ void test_exec_global_cap_reports_daemon_details() {
             done
         );
     });
-    TEST_ASSERT(expired_stop.has_error && expired_stop.error.code == "unavailable");
+    TEST_ASSERT(
+        expired_stop.has_error
+        && expired_stop.error.code == remote_exec::contract::RpcErrorCode::DaemonUnavailable
+    );
     const auto expired_release = control_result([&](const ExecCallback& done) {
         exec.release_async(
             tty.response.daemon_session_id,
@@ -5196,10 +5234,16 @@ void test_exec_global_cap_reports_daemon_details() {
             done
         );
     });
-    TEST_ASSERT(expired_release.has_error && expired_release.error.code == "unavailable");
+    TEST_ASSERT(
+        expired_release.has_error
+        && expired_release.error.code == remote_exec::contract::RpcErrorCode::DaemonUnavailable
+    );
     const auto fresh_epoch = std::make_shared<MuxBrokerOwner>(old_owner->principal);
     const auto old_source_touch = touch(tty.response.daemon_session_id, fresh_epoch);
-    TEST_ASSERT(old_source_touch.has_error && old_source_touch.error.code == "unauthorized");
+    TEST_ASSERT(
+        old_source_touch.has_error
+        && old_source_touch.error.code == remote_exec::contract::RpcErrorCode::Unauthorized
+    );
     const auto ttl_done = std::make_shared<std::promise<void>>();
     auto ttl_ready = ttl_done->get_future();
     exec.evict_owner_async(old_owner, [ttl_done]() { ttl_done->set_value(); });
@@ -5212,7 +5256,10 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto cleanup_source = start("true", new_owner);
     TEST_ASSERT(!cleanup_source.has_error);
     const auto replaced_touch = touch(cleanup_source.response.daemon_session_id, old_owner);
-    TEST_ASSERT(replaced_touch.has_error && replaced_touch.error.code == "unavailable");
+    TEST_ASSERT(
+        replaced_touch.has_error
+        && replaced_touch.error.code == remote_exec::contract::RpcErrorCode::DaemonUnavailable
+    );
     const auto cleanup_replay = exec.find_output(cleanup_source.response.daemon_session_id);
     const auto cleanup_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
     while (!cleanup_replay->terminal() && platform::monotonic_ms() < cleanup_deadline)
@@ -5229,10 +5276,10 @@ void test_exec_global_cap_reports_daemon_details() {
         );
     });
     TEST_ASSERT(retirement.has_error);
-    TEST_ASSERT_EQ(retirement.error.code, "internal_error");
+    TEST_ASSERT_EQ(retirement.error.code, remote_exec::contract::RpcErrorCode::Internal);
     TEST_ASSERT(retirement.error.operation.has);
     TEST_ASSERT_EQ(retirement.error.operation.value, "exec_cleanup");
-    TEST_ASSERT(!retirement.error.retryable);
+    TEST_ASSERT(!remote_exec::contract::error_spec(retirement.error.code)->retryable);
     TEST_ASSERT(test_fs::is_directory(replay_path));
     TEST_ASSERT(!exec.find_output(cleanup_source.response.daemon_session_id));
     const auto unrelated_owner = std::make_shared<MuxBrokerOwner>("owner-c");

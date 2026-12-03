@@ -9,6 +9,7 @@
 
 #include "exec/exec_service.h"
 #include "exec/process_session.h"
+#include "rpc/rpc_failure.h"
 
 struct ExecCloseRequest;
 struct ExecFinalizeWork;
@@ -89,7 +90,7 @@ struct ExecSession {
 
 namespace exec_service_detail {
 
-ExecRpcOutcome catalog_error(const char* wire, const std::string& message);
+ExecRpcOutcome catalog_error(remote_exec::contract::RpcErrorCode code, const std::string& message);
 ExecRpcOutcome request_availability(
     const ExecOwner& owner,
     const std::shared_ptr<MuxConnectionLease>& lease

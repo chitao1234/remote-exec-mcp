@@ -40,12 +40,15 @@ typename remote_exec::contract::MessageTraits<Kind>::Payload decode_body(
     return value;
 }
 
-remote_exec::wire::ErrorReply error_value(TransferRpcCode code, const std::string& message) {
-    remote_exec::wire::ErrorReply error;
-    error.kind = remote_exec::contract::error_kind_name(transfer_error_kind(code));
-    error.code = transfer_error_code_name(code);
+RpcFailure error_value(TransferRpcCode code, const std::string& message) {
+    RpcFailure error(transfer_error_code(code));
     error.message = utf8_text::diagnostic(message);
     return error;
+}
+
+void set_destination_result(RpcFailure& error, const remote_exec::wire::TransferComplete& partial) {
+    error.transfer_result.has = true;
+    error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::snapshot(partial);
 }
 
 void set_destination_result(
@@ -267,7 +270,7 @@ private:
         const auto done = work->done;
         loop->post([work, result, done]() { done(work, result); });
     }
-    void failed(TransferResult& result, remote_exec::wire::ErrorReply error) {
+    void failed(TransferResult& result, RpcFailure error) {
         if (importing) {
             if (writer) {
                 try {
@@ -326,10 +329,8 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
         || !options_.metadata) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unavailable,
-            "unavailable",
-            "mux transfer runtime is unavailable",
-            true
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "mux transfer runtime is unavailable"
         );
         streams_.erase(stream_id);
         return;
@@ -340,10 +341,8 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
     } catch (const std::exception& error) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            exception_message(std::current_exception()),
-            false
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            exception_message(std::current_exception())
         );
         streams_.erase(stream_id);
         return;
@@ -409,10 +408,10 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
 
 void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBytes& body) {
     if (!options_.pool || !options_.loop || !options_.mux_rpc || !options_.config) {
-        auto error = error_value(TransferRpcCode::Internal, "mux transfer runtime is unavailable");
-        error.kind = "unavailable";
-        error.code = "unavailable";
-        error.retryable = true;
+        auto error = rpc_failure(
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "mux transfer runtime is unavailable"
+        );
         remote_exec::wire::TransferComplete partial;
         partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
         set_destination_result(error, partial);
@@ -550,10 +549,8 @@ void MuxSession::pump_export(std::uint32_t id) {
         if (state->input->peer_fin()) {
             send_error(
                 id,
-                remote_exec::contract::ErrorKind::InvalidInput,
-                "bad_request",
-                "transfer export stream closed during acceptance",
-                false
+                remote_exec::contract::RpcErrorCode::BadRequest,
+                "transfer export stream closed during acceptance"
             );
             drop_transfer(id);
         }

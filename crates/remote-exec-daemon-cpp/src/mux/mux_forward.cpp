@@ -167,7 +167,8 @@ struct ForwardPreparation {
     explicit ForwardPreparation(const ForwardRegister& value) : registration(value) {}
     ForwardRegister registration;
     std::string error;
-    std::string error_code;
+    remote_exec::contract::RpcErrorCode error_code =
+        remote_exec::contract::RpcErrorCode::PortBindFailed;
     remote_exec::wire::Optional<remote_exec::wire::SystemContext> error_system;
     std::vector<MuxForwardManager::RegisterDone> callbacks;
     UniqueSocket listener;
@@ -473,7 +474,7 @@ remote_exec::wire::ForwardRegisterAck registration_ack(
     bool ok,
     const std::string& bound,
     const std::string& error,
-    const std::string& code,
+    remote_exec::contract::RpcErrorCode code,
     bool quota,
     const remote_exec::wire::Optional<remote_exec::wire::SystemContext>& system
 ) {
@@ -486,18 +487,15 @@ remote_exec::wire::ForwardRegisterAck registration_ack(
         }
         return ack;
     }
-    const auto spec = rpc_error_spec(
-        quota          ? "forward_limit_exceeded"
-        : code.empty() ? "port_bind_failed"
-                       : code.c_str()
-    );
-    const auto fallback = spec ? spec : rpc_error_spec("internal_error");
+    const auto code_to_send =
+        quota ? remote_exec::contract::RpcErrorCode::ForwardLimitExceeded : code;
+    const auto spec = remote_exec::contract::error_spec(code_to_send);
     ack.error.has = true;
-    ack.error.value.kind = remote_exec::contract::error_kind_name(fallback->kind);
-    ack.error.value.code = fallback->wire;
+    ack.error.value.kind = remote_exec::contract::error_kind_name(spec->kind);
+    ack.error.value.code = spec->wire;
     if (!error.empty())
         REMOTE_EXEC_CPP_LOG(LOG_DEBUG, "forward", error);
-    ack.error.value.retryable = fallback->retryable;
+    ack.error.value.retryable = spec->retryable;
     ack.error.value.system = system;
     if (system.has && system.value.os_code.has) {
 #ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
@@ -534,7 +532,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         std::string* error,
         std::string* endpoint,
         bool* quota_exhausted,
-        std::string* error_code,
+        remote_exec::contract::RpcErrorCode* error_code,
         remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system,
         const std::shared_ptr<ForwardEntry>& prepared
     );
@@ -609,7 +607,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         const std::string& reused_endpoint,
         std::string* error,
         std::string* bound_endpoint,
-        std::string* error_code,
+        remote_exec::contract::RpcErrorCode* error_code,
         remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
     );
     bool register_udp_listener(
@@ -619,7 +617,7 @@ struct MuxForwardManager::Impl : public std::enable_shared_from_this<MuxForwardM
         const std::string& reused_endpoint,
         std::string* error,
         std::string* bound_endpoint,
-        std::string* error_code,
+        remote_exec::contract::RpcErrorCode* error_code,
         remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
     );
     void udp_listen_ready(std::uint32_t stream_id);
@@ -818,7 +816,7 @@ bool MuxForwardManager::Impl::register_forward(
     std::string* error,
     std::string* endpoint,
     bool*,
-    std::string* code,
+    remote_exec::contract::RpcErrorCode* code,
     remote_exec::wire::Optional<remote_exec::wire::SystemContext>* system,
     const std::shared_ptr<ForwardEntry>& role
 ) {
@@ -852,7 +850,7 @@ bool MuxForwardManager::Impl::register_forward(
             );
     } else if (registration.connect_endpoint.empty()) {
         *error = "connect endpoint must not be empty";
-        *code = "bad_request";
+        *code = remote_exec::contract::RpcErrorCode::BadRequest;
         ok = false;
     }
     if (ok) {
@@ -882,7 +880,7 @@ void MuxForwardManager::Impl::register_forward_async(
                     true,
                     role->bound_endpoint,
                     "",
-                    "",
+                    remote_exec::contract::RpcErrorCode::PortBindFailed,
                     false,
                     remote_exec::wire::Optional<remote_exec::wire::SystemContext>()
                 ));
@@ -894,7 +892,7 @@ void MuxForwardManager::Impl::register_forward_async(
             false,
             "",
             "forward role is attached or retiring",
-            "forward_already_attached",
+            remote_exec::contract::RpcErrorCode::ForwardAlreadyAttached,
             false,
             remote_exec::wire::Optional<remote_exec::wire::SystemContext>()
         ));
@@ -906,7 +904,7 @@ void MuxForwardManager::Impl::register_forward_async(
             false,
             "",
             "invalid forward registration",
-            "unavailable",
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
             false,
             remote_exec::wire::Optional<remote_exec::wire::SystemContext>()
         ));
@@ -951,7 +949,7 @@ void MuxForwardManager::Impl::register_forward_async(
             false,
             "",
             error,
-            "forward_already_attached",
+            remote_exec::contract::RpcErrorCode::ForwardAlreadyAttached,
             quota,
             remote_exec::wire::Optional<remote_exec::wire::SystemContext>()
         ));
@@ -988,7 +986,7 @@ void MuxForwardManager::Impl::register_forward_async(
             work->error_system = error.system();
         } catch (...) {
             work->error = exception_message(std::current_exception());
-            work->error_code = "internal_error";
+            work->error_code = remote_exec::contract::RpcErrorCode::Internal;
         }
         loop->post([self, role]() {
             --role->workers;
@@ -998,7 +996,7 @@ void MuxForwardManager::Impl::register_forward_async(
     if (!posted) {
         --role->workers;
         role->preparation->error = "forward preparation worker queue is full";
-        role->preparation->error_code = "busy";
+        role->preparation->error_code = remote_exec::contract::RpcErrorCode::DaemonBusy;
         finish_registration(role);
     }
 }
@@ -1018,7 +1016,8 @@ void MuxForwardManager::Impl::finish_registration(const std::shared_ptr<ForwardE
     work->listener.reset();
     work->udp_socket.reset();
     bool ok = false, quota = false;
-    std::string error = work->error, code = work->error_code, endpoint;
+    std::string error = work->error, endpoint;
+    auto code = work->error_code;
     auto system = work->error_system;
     if (!closed_ && role->phase == ForwardEntry::Phase::Preparing && error.empty()) {
         try {
@@ -1037,14 +1036,14 @@ void MuxForwardManager::Impl::finish_registration(const std::shared_ptr<ForwardE
             system = failure.system();
         } catch (...) {
             error = exception_message(std::current_exception());
-            code = "internal_error";
+            code = remote_exec::contract::RpcErrorCode::Internal;
         }
     }
     if (!ok && error.empty()) {
         error = "forward registration was cancelled";
-        code = "unavailable";
+        code = remote_exec::contract::RpcErrorCode::DaemonUnavailable;
     }
-    if (!ok && code == "internal_error")
+    if (!ok && code == remote_exec::contract::RpcErrorCode::Internal)
         REMOTE_EXEC_CPP_LOG(
             LOG_ERROR,
             "forward",
@@ -1174,7 +1173,7 @@ bool MuxForwardManager::Impl::register_tcp_listener(
     const std::string& reused_endpoint,
     std::string* error,
     std::string* bound_endpoint,
-    std::string* error_code,
+    remote_exec::contract::RpcErrorCode* error_code,
     remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
 ) {
     const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
@@ -1214,7 +1213,7 @@ bool MuxForwardManager::Impl::register_tcp_listener(
             );
         }
         if (error_code != nullptr) {
-            *error_code = "internal_error";
+            *error_code = remote_exec::contract::RpcErrorCode::Internal;
         }
         return false;
     }
@@ -1237,7 +1236,7 @@ bool MuxForwardManager::Impl::register_tcp_listener(
             );
         }
         if (error_code != nullptr) {
-            *error_code = "port_bind_failed";
+            *error_code = remote_exec::contract::RpcErrorCode::PortBindFailed;
         }
         return false;
     }
@@ -1275,7 +1274,7 @@ bool MuxForwardManager::Impl::register_tcp_listener(
                 );
             }
             if (error_code != nullptr) {
-                *error_code = "internal_error";
+                *error_code = remote_exec::contract::RpcErrorCode::Internal;
             }
             return false;
         }
@@ -1290,7 +1289,7 @@ bool MuxForwardManager::Impl::register_udp_listener(
     const std::string& reused_endpoint,
     std::string* error,
     std::string* bound_endpoint,
-    std::string* error_code,
+    remote_exec::contract::RpcErrorCode* error_code,
     remote_exec::wire::Optional<remote_exec::wire::SystemContext>* error_system
 ) {
     const std::string endpoint = normalize_port_forward_endpoint(endpoint_value);
@@ -1330,7 +1329,7 @@ bool MuxForwardManager::Impl::register_udp_listener(
             );
         }
         if (error_code != nullptr) {
-            *error_code = "internal_error";
+            *error_code = remote_exec::contract::RpcErrorCode::Internal;
         }
         return false;
     }
@@ -1364,7 +1363,7 @@ bool MuxForwardManager::Impl::register_udp_listener(
             );
         }
         if (error_code != nullptr) {
-            *error_code = "internal_error";
+            *error_code = remote_exec::contract::RpcErrorCode::Internal;
         }
         return false;
     }

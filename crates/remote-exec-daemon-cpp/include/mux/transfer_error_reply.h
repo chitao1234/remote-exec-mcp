@@ -3,6 +3,7 @@
 #include "core/exception_message.h"
 #include "core/logging.h"
 #include "mux/mux_session_io.h"
+#include "rpc/rpc_failure.h"
 
 namespace mux_session_detail {
 
@@ -56,6 +57,14 @@ inline EncodedMessage encode_transfer_error(
         remote_exec::id_tlv::ExtensionValue::string("transfer_result_encode_failed")
     );
     return encode_message<MessageKind::Error>(error, minor);
+}
+
+inline EncodedMessage encode_transfer_error(
+    const RpcFailure& failure,
+    std::uint16_t minor,
+    std::uint32_t stream_id
+) {
+    return encode_transfer_error(to_wire_error(failure), minor, stream_id);
 }
 
 } // namespace mux_session_detail

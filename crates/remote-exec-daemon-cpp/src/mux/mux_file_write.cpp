@@ -40,12 +40,8 @@ std::shared_ptr<FileWriteBackend> make_backend(BlockingPool* pool) {
     );
 }
 
-remote_exec::wire::ErrorReply write_error(const char* code, const std::string& message) {
-    const auto spec = rpc_error_spec(code);
-    remote_exec::wire::ErrorReply error;
-    error.kind = remote_exec::contract::error_kind_name(spec->kind);
-    error.code = spec->wire;
-    error.retryable = spec->retryable;
+RpcFailure write_error(remote_exec::contract::RpcErrorCode code, const std::string& message) {
+    RpcFailure error(code);
     error.message = message;
     return error;
 }
@@ -57,7 +53,7 @@ struct FileWriteWork {
     OwnedBytes bytes;
     std::size_t credit = 0U;
     std::unique_ptr<EncodedMessage> response;
-    std::unique_ptr<remote_exec::wire::ErrorReply> error;
+    std::unique_ptr<RpcFailure> error;
 };
 
 } // namespace
@@ -81,12 +77,21 @@ void MuxSession::dispatch_file_write(std::uint32_t stream_id, const OwnedBytes& 
             protocol_minor_,
             &error
         )) {
-        fail_file_write(stream_id, write_error("bad_request", error));
+        fail_file_write(
+            stream_id,
+            write_error(remote_exec::contract::RpcErrorCode::BadRequest, error)
+        );
         return;
     }
     if (!options_.pool || !options_.loop || !options_.mux_rpc || !options_.connection_lease
         || !options_.connection_lease->valid.load()) {
-        fail_file_write(stream_id, write_error("unavailable", "file write worker is unavailable"));
+        fail_file_write(
+            stream_id,
+            write_error(
+                remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+                "file write worker is unavailable"
+            )
+        );
         return;
     }
     state->backend = make_backend(options_.pool);
@@ -108,7 +113,13 @@ void MuxSession::append_file_write(std::uint32_t stream_id, OwnedBytes bytes) {
     const auto state = found->second.file_write;
     const bool progressed = !bytes.empty();
     if (!state->input.owner()->append(std::move(bytes))) {
-        fail_file_write(stream_id, write_error("bad_request", "file write input is too large"));
+        fail_file_write(
+            stream_id,
+            write_error(
+                remote_exec::contract::RpcErrorCode::BadRequest,
+                "file write input is too large"
+            )
+        );
         return;
     }
     if (progressed)
@@ -130,7 +141,7 @@ void MuxSession::process_incremental_file_write(std::uint32_t stream_id) {
         return;
     if (step != Step::Data && step != Step::End) {
         auto error = write_error(
-            "bad_request",
+            remote_exec::contract::RpcErrorCode::BadRequest,
             step == Step::LengthMismatch ? "file write input is truncated or has the wrong length"
             : step == Step::UnexpectedFrame ? "unexpected file write frame"
             : step == Step::LimitExceeded   ? "file write frame exceeds its input limit"
@@ -178,9 +189,10 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
             if (backend->cancelled.load())
                 return;
             if (!lease->valid.load() || lease->owner->expired.load())
-                work->error.reset(new remote_exec::wire::ErrorReply(
-                    write_error("unavailable", "file write connection owner is no longer active")
-                ));
+                work->error.reset(new RpcFailure(write_error(
+                    remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+                    "file write connection owner is no longer active"
+                )));
             else
                 try {
                     switch (work->operation) {
@@ -211,9 +223,7 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
                     }
                     }
                 } catch (...) {
-                    work->error.reset(
-                        new remote_exec::wire::ErrorReply(rpc_failure(std::current_exception()))
-                    );
+                    work->error.reset(new RpcFailure(rpc_failure(std::current_exception())));
                     work->error->operation.has = true;
                     work->error->operation.value =
                         work->operation == FileWriteWork::Operation::Open     ? "file_write_open"
@@ -249,7 +259,13 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
         });
     if (!posted) {
         if (!options_.pool->accepting()) {
-            fail_file_write(stream_id, write_error("unavailable", "file write worker is stopping"));
+            fail_file_write(
+                stream_id,
+                write_error(
+                    remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+                    "file write worker is stopping"
+                )
+            );
             return;
         }
         const std::weak_ptr<FileWriteWork> pending = work;
@@ -287,10 +303,7 @@ void MuxSession::cancel_file_write(std::uint32_t stream_id) {
     }
 }
 
-void MuxSession::fail_file_write(
-    std::uint32_t stream_id,
-    const remote_exec::wire::ErrorReply& error
-) {
+void MuxSession::fail_file_write(std::uint32_t stream_id, const RpcFailure& error) {
     const auto found = streams_.find(stream_id);
     if (found == streams_.end())
         return;

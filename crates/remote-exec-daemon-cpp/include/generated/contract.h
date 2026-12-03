@@ -647,7 +647,121 @@ inline const char* error_kind_name(ErrorKind kind) {
     return "internal";
 }
 
+inline bool error_kind_from_name(const char* name, ErrorKind* out) {
+    if (name == nullptr || out == nullptr)
+        return false;
+    if (std::strcmp(name, "invalid_input") == 0) {
+        *out = ErrorKind::InvalidInput;
+        return true;
+    }
+    if (std::strcmp(name, "not_found") == 0) {
+        *out = ErrorKind::NotFound;
+        return true;
+    }
+    if (std::strcmp(name, "permission_denied") == 0) {
+        *out = ErrorKind::PermissionDenied;
+        return true;
+    }
+    if (std::strcmp(name, "conflict") == 0) {
+        *out = ErrorKind::Conflict;
+        return true;
+    }
+    if (std::strcmp(name, "unavailable") == 0) {
+        *out = ErrorKind::Unavailable;
+        return true;
+    }
+    if (std::strcmp(name, "timeout") == 0) {
+        *out = ErrorKind::Timeout;
+        return true;
+    }
+    if (std::strcmp(name, "resource_exhausted") == 0) {
+        *out = ErrorKind::ResourceExhausted;
+        return true;
+    }
+    if (std::strcmp(name, "unsupported") == 0) {
+        *out = ErrorKind::Unsupported;
+        return true;
+    }
+    if (std::strcmp(name, "internal") == 0) {
+        *out = ErrorKind::Internal;
+        return true;
+    }
+    return false;
+}
+
+enum class RpcErrorCode : std::uint8_t {
+    BadRequest,
+    InvalidWorkdir,
+    Unauthorized,
+    UnknownSession,
+    ExecSessionLockTimeout,
+    ExecSessionLimitExceeded,
+    RequestTimeout,
+    DaemonBusy,
+    DaemonUnavailable,
+    ResponseTooLarge,
+    NotFound,
+    UnknownEndpoint,
+    ForwardUnavailable,
+    ForwardUnsupported,
+    ForwardLimitExceeded,
+    ForwardCleanupUnconfirmed,
+    ForwardAlreadyAttached,
+    InvalidEndpoint,
+    PortBindFailed,
+    PortInUse,
+    PortAcceptFailed,
+    PortConnectFailed,
+    PortReadFailed,
+    PortWriteFailed,
+    SandboxDenied,
+    StdinClosed,
+    InvalidNonPtyInput,
+    ExecSessionExited,
+    ExecSessionClosing,
+    ExecSessionLost,
+    StdinWriteTimeout,
+    TtyDisabled,
+    TtyUnsupported,
+    InvalidPtySize,
+    LoginShellUnsupported,
+    LoginShellDisabled,
+    ExecDisabled,
+    PatchDisabled,
+    FileToolsDisabled,
+    TranscriptSinkDisabled,
+    InvalidDetail,
+    ImageMissing,
+    ImageNotFile,
+    ImageDecodeFailed,
+    ImageLimitExceeded,
+    ImageDisabled,
+    TransferPathNotAbsolute,
+    TransferDestinationExists,
+    TransferParentMissing,
+    TransferDestinationUnsupported,
+    TransferCompressionUnsupported,
+    TransferSourceUnsupported,
+    TransferSourceMissing,
+    TransferLimitExceeded,
+    TransferFailed,
+    PatchFailed,
+    PatchLimitExceeded,
+    FileMissing,
+    FileNotFile,
+    FileDecodeFailed,
+    FileTooLarge,
+    FileOldStringNotFound,
+    FileOldStringAmbiguous,
+    FileReadFailed,
+    FileWriteFailed,
+    TranscriptNotFound,
+    TranscriptExists,
+    Internal,
+};
+
 struct ErrorSpec {
+    RpcErrorCode code;
     const char* variant;
     const char* wire;
     ErrorKind kind;
@@ -655,83 +769,278 @@ struct ErrorSpec {
 };
 
 constexpr ErrorSpec kErrorSpecs[] = {
-    {"BadRequest", "bad_request", ErrorKind::InvalidInput, false},
-    {"InvalidWorkdir", "invalid_workdir", ErrorKind::InvalidInput, false},
-    {"Unauthorized", "unauthorized", ErrorKind::PermissionDenied, false},
-    {"UnknownSession", "unknown_session", ErrorKind::NotFound, false},
-    {"ExecSessionLockTimeout", "exec_session_lock_timeout", ErrorKind::Timeout, true},
-    {"ExecSessionLimitExceeded",
+    {RpcErrorCode::BadRequest, "BadRequest", "bad_request", ErrorKind::InvalidInput, false},
+    {RpcErrorCode::InvalidWorkdir,
+     "InvalidWorkdir",
+     "invalid_workdir",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::Unauthorized,
+     "Unauthorized",
+     "unauthorized",
+     ErrorKind::PermissionDenied,
+     false},
+    {RpcErrorCode::UnknownSession, "UnknownSession", "unknown_session", ErrorKind::NotFound, false},
+    {RpcErrorCode::ExecSessionLockTimeout,
+     "ExecSessionLockTimeout",
+     "exec_session_lock_timeout",
+     ErrorKind::Timeout,
+     true},
+    {RpcErrorCode::ExecSessionLimitExceeded,
+     "ExecSessionLimitExceeded",
      "exec_session_limit_exceeded",
      ErrorKind::ResourceExhausted,
      false},
-    {"RequestTimeout", "request_timeout", ErrorKind::Timeout, true},
-    {"DaemonBusy", "busy", ErrorKind::Unavailable, true},
-    {"DaemonUnavailable", "unavailable", ErrorKind::Unavailable, true},
-    {"ResponseTooLarge", "response_too_large", ErrorKind::ResourceExhausted, false},
-    {"NotFound", "not_found", ErrorKind::NotFound, false},
-    {"UnknownEndpoint", "unknown_endpoint", ErrorKind::NotFound, false},
-    {"ForwardUnavailable", "forward_unavailable", ErrorKind::Unavailable, true},
-    {"ForwardUnsupported", "forward_unsupported", ErrorKind::Unsupported, false},
-    {"ForwardLimitExceeded", "forward_limit_exceeded", ErrorKind::ResourceExhausted, true},
-    {"ForwardCleanupUnconfirmed", "forward_cleanup_unconfirmed", ErrorKind::Unavailable, false},
-    {"ForwardAlreadyAttached", "forward_already_attached", ErrorKind::Conflict, false},
-    {"InvalidEndpoint", "invalid_endpoint", ErrorKind::InvalidInput, false},
-    {"PortBindFailed", "port_bind_failed", ErrorKind::Unavailable, false},
-    {"PortInUse", "port_in_use", ErrorKind::Conflict, false},
-    {"PortAcceptFailed", "port_accept_failed", ErrorKind::Unavailable, true},
-    {"PortConnectFailed", "port_connect_failed", ErrorKind::Unavailable, true},
-    {"PortReadFailed", "port_read_failed", ErrorKind::Unavailable, true},
-    {"PortWriteFailed", "port_write_failed", ErrorKind::Unavailable, true},
-    {"SandboxDenied", "sandbox_denied", ErrorKind::PermissionDenied, false},
-    {"StdinClosed", "stdin_closed", ErrorKind::Conflict, false},
-    {"InvalidNonPtyInput", "invalid_non_pty_input", ErrorKind::InvalidInput, false},
-    {"ExecSessionExited", "exec_session_exited", ErrorKind::Conflict, false},
-    {"ExecSessionClosing", "exec_session_closing", ErrorKind::Conflict, false},
-    {"ExecSessionLost", "exec_session_lost", ErrorKind::Conflict, false},
-    {"StdinWriteTimeout", "stdin_write_timeout", ErrorKind::Timeout, true},
-    {"TtyDisabled", "tty_disabled", ErrorKind::Unsupported, false},
-    {"TtyUnsupported", "tty_unsupported", ErrorKind::Unsupported, false},
-    {"InvalidPtySize", "invalid_pty_size", ErrorKind::InvalidInput, false},
-    {"LoginShellUnsupported", "login_shell_unsupported", ErrorKind::Unsupported, false},
-    {"LoginShellDisabled", "login_shell_disabled", ErrorKind::Unsupported, false},
-    {"ExecDisabled", "exec_disabled", ErrorKind::Unsupported, false},
-    {"PatchDisabled", "patch_disabled", ErrorKind::Unsupported, false},
-    {"FileToolsDisabled", "file_tools_disabled", ErrorKind::Unsupported, false},
-    {"TranscriptSinkDisabled", "transcript_sink_disabled", ErrorKind::Unsupported, false},
-    {"InvalidDetail", "invalid_detail", ErrorKind::InvalidInput, false},
-    {"ImageMissing", "image_missing", ErrorKind::NotFound, false},
-    {"ImageNotFile", "image_not_file", ErrorKind::InvalidInput, false},
-    {"ImageDecodeFailed", "image_decode_failed", ErrorKind::InvalidInput, false},
-    {"ImageLimitExceeded", "image_limit_exceeded", ErrorKind::ResourceExhausted, false},
-    {"ImageDisabled", "image_disabled", ErrorKind::Unsupported, false},
-    {"TransferPathNotAbsolute", "transfer_path_not_absolute", ErrorKind::InvalidInput, false},
-    {"TransferDestinationExists", "transfer_destination_exists", ErrorKind::Conflict, false},
-    {"TransferParentMissing", "transfer_parent_missing", ErrorKind::NotFound, false},
-    {"TransferDestinationUnsupported",
+    {RpcErrorCode::RequestTimeout, "RequestTimeout", "request_timeout", ErrorKind::Timeout, true},
+    {RpcErrorCode::DaemonBusy, "DaemonBusy", "busy", ErrorKind::Unavailable, true},
+    {RpcErrorCode::DaemonUnavailable,
+     "DaemonUnavailable",
+     "unavailable",
+     ErrorKind::Unavailable,
+     true},
+    {RpcErrorCode::ResponseTooLarge,
+     "ResponseTooLarge",
+     "response_too_large",
+     ErrorKind::ResourceExhausted,
+     false},
+    {RpcErrorCode::NotFound, "NotFound", "not_found", ErrorKind::NotFound, false},
+    {RpcErrorCode::UnknownEndpoint,
+     "UnknownEndpoint",
+     "unknown_endpoint",
+     ErrorKind::NotFound,
+     false},
+    {RpcErrorCode::ForwardUnavailable,
+     "ForwardUnavailable",
+     "forward_unavailable",
+     ErrorKind::Unavailable,
+     true},
+    {RpcErrorCode::ForwardUnsupported,
+     "ForwardUnsupported",
+     "forward_unsupported",
+     ErrorKind::Unsupported,
+     false},
+    {RpcErrorCode::ForwardLimitExceeded,
+     "ForwardLimitExceeded",
+     "forward_limit_exceeded",
+     ErrorKind::ResourceExhausted,
+     true},
+    {RpcErrorCode::ForwardCleanupUnconfirmed,
+     "ForwardCleanupUnconfirmed",
+     "forward_cleanup_unconfirmed",
+     ErrorKind::Unavailable,
+     false},
+    {RpcErrorCode::ForwardAlreadyAttached,
+     "ForwardAlreadyAttached",
+     "forward_already_attached",
+     ErrorKind::Conflict,
+     false},
+    {RpcErrorCode::InvalidEndpoint,
+     "InvalidEndpoint",
+     "invalid_endpoint",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::PortBindFailed,
+     "PortBindFailed",
+     "port_bind_failed",
+     ErrorKind::Unavailable,
+     false},
+    {RpcErrorCode::PortInUse, "PortInUse", "port_in_use", ErrorKind::Conflict, false},
+    {RpcErrorCode::PortAcceptFailed,
+     "PortAcceptFailed",
+     "port_accept_failed",
+     ErrorKind::Unavailable,
+     true},
+    {RpcErrorCode::PortConnectFailed,
+     "PortConnectFailed",
+     "port_connect_failed",
+     ErrorKind::Unavailable,
+     true},
+    {RpcErrorCode::PortReadFailed,
+     "PortReadFailed",
+     "port_read_failed",
+     ErrorKind::Unavailable,
+     true},
+    {RpcErrorCode::PortWriteFailed,
+     "PortWriteFailed",
+     "port_write_failed",
+     ErrorKind::Unavailable,
+     true},
+    {RpcErrorCode::SandboxDenied,
+     "SandboxDenied",
+     "sandbox_denied",
+     ErrorKind::PermissionDenied,
+     false},
+    {RpcErrorCode::StdinClosed, "StdinClosed", "stdin_closed", ErrorKind::Conflict, false},
+    {RpcErrorCode::InvalidNonPtyInput,
+     "InvalidNonPtyInput",
+     "invalid_non_pty_input",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::ExecSessionExited,
+     "ExecSessionExited",
+     "exec_session_exited",
+     ErrorKind::Conflict,
+     false},
+    {RpcErrorCode::ExecSessionClosing,
+     "ExecSessionClosing",
+     "exec_session_closing",
+     ErrorKind::Conflict,
+     false},
+    {RpcErrorCode::ExecSessionLost,
+     "ExecSessionLost",
+     "exec_session_lost",
+     ErrorKind::Conflict,
+     false},
+    {RpcErrorCode::StdinWriteTimeout,
+     "StdinWriteTimeout",
+     "stdin_write_timeout",
+     ErrorKind::Timeout,
+     true},
+    {RpcErrorCode::TtyDisabled, "TtyDisabled", "tty_disabled", ErrorKind::Unsupported, false},
+    {RpcErrorCode::TtyUnsupported,
+     "TtyUnsupported",
+     "tty_unsupported",
+     ErrorKind::Unsupported,
+     false},
+    {RpcErrorCode::InvalidPtySize,
+     "InvalidPtySize",
+     "invalid_pty_size",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::LoginShellUnsupported,
+     "LoginShellUnsupported",
+     "login_shell_unsupported",
+     ErrorKind::Unsupported,
+     false},
+    {RpcErrorCode::LoginShellDisabled,
+     "LoginShellDisabled",
+     "login_shell_disabled",
+     ErrorKind::Unsupported,
+     false},
+    {RpcErrorCode::ExecDisabled, "ExecDisabled", "exec_disabled", ErrorKind::Unsupported, false},
+    {RpcErrorCode::PatchDisabled, "PatchDisabled", "patch_disabled", ErrorKind::Unsupported, false},
+    {RpcErrorCode::FileToolsDisabled,
+     "FileToolsDisabled",
+     "file_tools_disabled",
+     ErrorKind::Unsupported,
+     false},
+    {RpcErrorCode::TranscriptSinkDisabled,
+     "TranscriptSinkDisabled",
+     "transcript_sink_disabled",
+     ErrorKind::Unsupported,
+     false},
+    {RpcErrorCode::InvalidDetail,
+     "InvalidDetail",
+     "invalid_detail",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::ImageMissing, "ImageMissing", "image_missing", ErrorKind::NotFound, false},
+    {RpcErrorCode::ImageNotFile, "ImageNotFile", "image_not_file", ErrorKind::InvalidInput, false},
+    {RpcErrorCode::ImageDecodeFailed,
+     "ImageDecodeFailed",
+     "image_decode_failed",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::ImageLimitExceeded,
+     "ImageLimitExceeded",
+     "image_limit_exceeded",
+     ErrorKind::ResourceExhausted,
+     false},
+    {RpcErrorCode::ImageDisabled, "ImageDisabled", "image_disabled", ErrorKind::Unsupported, false},
+    {RpcErrorCode::TransferPathNotAbsolute,
+     "TransferPathNotAbsolute",
+     "transfer_path_not_absolute",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::TransferDestinationExists,
+     "TransferDestinationExists",
+     "transfer_destination_exists",
+     ErrorKind::Conflict,
+     false},
+    {RpcErrorCode::TransferParentMissing,
+     "TransferParentMissing",
+     "transfer_parent_missing",
+     ErrorKind::NotFound,
+     false},
+    {RpcErrorCode::TransferDestinationUnsupported,
+     "TransferDestinationUnsupported",
      "transfer_destination_unsupported",
      ErrorKind::InvalidInput,
      false},
-    {"TransferCompressionUnsupported",
+    {RpcErrorCode::TransferCompressionUnsupported,
+     "TransferCompressionUnsupported",
      "transfer_compression_unsupported",
      ErrorKind::Unsupported,
      false},
-    {"TransferSourceUnsupported", "transfer_source_unsupported", ErrorKind::InvalidInput, false},
-    {"TransferSourceMissing", "transfer_source_missing", ErrorKind::NotFound, false},
-    {"TransferLimitExceeded", "transfer_limit_exceeded", ErrorKind::ResourceExhausted, false},
-    {"TransferFailed", "transfer_failed", ErrorKind::InvalidInput, false},
-    {"PatchFailed", "patch_failed", ErrorKind::InvalidInput, false},
-    {"PatchLimitExceeded", "patch_limit_exceeded", ErrorKind::ResourceExhausted, false},
-    {"FileMissing", "file_missing", ErrorKind::NotFound, false},
-    {"FileNotFile", "file_not_file", ErrorKind::InvalidInput, false},
-    {"FileDecodeFailed", "file_decode_failed", ErrorKind::InvalidInput, false},
-    {"FileTooLarge", "file_too_large", ErrorKind::ResourceExhausted, false},
-    {"FileOldStringNotFound", "file_old_string_not_found", ErrorKind::NotFound, false},
-    {"FileOldStringAmbiguous", "file_old_string_ambiguous", ErrorKind::Conflict, false},
-    {"FileReadFailed", "file_read_failed", ErrorKind::Internal, false},
-    {"FileWriteFailed", "file_write_failed", ErrorKind::Internal, false},
-    {"TranscriptNotFound", "transcript_not_found", ErrorKind::NotFound, false},
-    {"TranscriptExists", "transcript_exists", ErrorKind::Conflict, false},
-    {"Internal", "internal_error", ErrorKind::Internal, false},
+    {RpcErrorCode::TransferSourceUnsupported,
+     "TransferSourceUnsupported",
+     "transfer_source_unsupported",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::TransferSourceMissing,
+     "TransferSourceMissing",
+     "transfer_source_missing",
+     ErrorKind::NotFound,
+     false},
+    {RpcErrorCode::TransferLimitExceeded,
+     "TransferLimitExceeded",
+     "transfer_limit_exceeded",
+     ErrorKind::ResourceExhausted,
+     false},
+    {RpcErrorCode::TransferFailed,
+     "TransferFailed",
+     "transfer_failed",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::PatchFailed, "PatchFailed", "patch_failed", ErrorKind::InvalidInput, false},
+    {RpcErrorCode::PatchLimitExceeded,
+     "PatchLimitExceeded",
+     "patch_limit_exceeded",
+     ErrorKind::ResourceExhausted,
+     false},
+    {RpcErrorCode::FileMissing, "FileMissing", "file_missing", ErrorKind::NotFound, false},
+    {RpcErrorCode::FileNotFile, "FileNotFile", "file_not_file", ErrorKind::InvalidInput, false},
+    {RpcErrorCode::FileDecodeFailed,
+     "FileDecodeFailed",
+     "file_decode_failed",
+     ErrorKind::InvalidInput,
+     false},
+    {RpcErrorCode::FileTooLarge,
+     "FileTooLarge",
+     "file_too_large",
+     ErrorKind::ResourceExhausted,
+     false},
+    {RpcErrorCode::FileOldStringNotFound,
+     "FileOldStringNotFound",
+     "file_old_string_not_found",
+     ErrorKind::NotFound,
+     false},
+    {RpcErrorCode::FileOldStringAmbiguous,
+     "FileOldStringAmbiguous",
+     "file_old_string_ambiguous",
+     ErrorKind::Conflict,
+     false},
+    {RpcErrorCode::FileReadFailed,
+     "FileReadFailed",
+     "file_read_failed",
+     ErrorKind::Internal,
+     false},
+    {RpcErrorCode::FileWriteFailed,
+     "FileWriteFailed",
+     "file_write_failed",
+     ErrorKind::Internal,
+     false},
+    {RpcErrorCode::TranscriptNotFound,
+     "TranscriptNotFound",
+     "transcript_not_found",
+     ErrorKind::NotFound,
+     false},
+    {RpcErrorCode::TranscriptExists,
+     "TranscriptExists",
+     "transcript_exists",
+     ErrorKind::Conflict,
+     false},
+    {RpcErrorCode::Internal, "Internal", "internal_error", ErrorKind::Internal, false},
 };
 constexpr std::size_t kErrorSpecCount = sizeof(kErrorSpecs) / sizeof(kErrorSpecs[0]);
 
@@ -742,6 +1051,153 @@ inline const ErrorSpec* error_spec_by_variant(const char* variant) {
         }
     }
     return nullptr;
+}
+
+inline const ErrorSpec* error_spec(RpcErrorCode code) {
+    switch (code) {
+    case RpcErrorCode::BadRequest:
+        return &kErrorSpecs[0];
+    case RpcErrorCode::InvalidWorkdir:
+        return &kErrorSpecs[1];
+    case RpcErrorCode::Unauthorized:
+        return &kErrorSpecs[2];
+    case RpcErrorCode::UnknownSession:
+        return &kErrorSpecs[3];
+    case RpcErrorCode::ExecSessionLockTimeout:
+        return &kErrorSpecs[4];
+    case RpcErrorCode::ExecSessionLimitExceeded:
+        return &kErrorSpecs[5];
+    case RpcErrorCode::RequestTimeout:
+        return &kErrorSpecs[6];
+    case RpcErrorCode::DaemonBusy:
+        return &kErrorSpecs[7];
+    case RpcErrorCode::DaemonUnavailable:
+        return &kErrorSpecs[8];
+    case RpcErrorCode::ResponseTooLarge:
+        return &kErrorSpecs[9];
+    case RpcErrorCode::NotFound:
+        return &kErrorSpecs[10];
+    case RpcErrorCode::UnknownEndpoint:
+        return &kErrorSpecs[11];
+    case RpcErrorCode::ForwardUnavailable:
+        return &kErrorSpecs[12];
+    case RpcErrorCode::ForwardUnsupported:
+        return &kErrorSpecs[13];
+    case RpcErrorCode::ForwardLimitExceeded:
+        return &kErrorSpecs[14];
+    case RpcErrorCode::ForwardCleanupUnconfirmed:
+        return &kErrorSpecs[15];
+    case RpcErrorCode::ForwardAlreadyAttached:
+        return &kErrorSpecs[16];
+    case RpcErrorCode::InvalidEndpoint:
+        return &kErrorSpecs[17];
+    case RpcErrorCode::PortBindFailed:
+        return &kErrorSpecs[18];
+    case RpcErrorCode::PortInUse:
+        return &kErrorSpecs[19];
+    case RpcErrorCode::PortAcceptFailed:
+        return &kErrorSpecs[20];
+    case RpcErrorCode::PortConnectFailed:
+        return &kErrorSpecs[21];
+    case RpcErrorCode::PortReadFailed:
+        return &kErrorSpecs[22];
+    case RpcErrorCode::PortWriteFailed:
+        return &kErrorSpecs[23];
+    case RpcErrorCode::SandboxDenied:
+        return &kErrorSpecs[24];
+    case RpcErrorCode::StdinClosed:
+        return &kErrorSpecs[25];
+    case RpcErrorCode::InvalidNonPtyInput:
+        return &kErrorSpecs[26];
+    case RpcErrorCode::ExecSessionExited:
+        return &kErrorSpecs[27];
+    case RpcErrorCode::ExecSessionClosing:
+        return &kErrorSpecs[28];
+    case RpcErrorCode::ExecSessionLost:
+        return &kErrorSpecs[29];
+    case RpcErrorCode::StdinWriteTimeout:
+        return &kErrorSpecs[30];
+    case RpcErrorCode::TtyDisabled:
+        return &kErrorSpecs[31];
+    case RpcErrorCode::TtyUnsupported:
+        return &kErrorSpecs[32];
+    case RpcErrorCode::InvalidPtySize:
+        return &kErrorSpecs[33];
+    case RpcErrorCode::LoginShellUnsupported:
+        return &kErrorSpecs[34];
+    case RpcErrorCode::LoginShellDisabled:
+        return &kErrorSpecs[35];
+    case RpcErrorCode::ExecDisabled:
+        return &kErrorSpecs[36];
+    case RpcErrorCode::PatchDisabled:
+        return &kErrorSpecs[37];
+    case RpcErrorCode::FileToolsDisabled:
+        return &kErrorSpecs[38];
+    case RpcErrorCode::TranscriptSinkDisabled:
+        return &kErrorSpecs[39];
+    case RpcErrorCode::InvalidDetail:
+        return &kErrorSpecs[40];
+    case RpcErrorCode::ImageMissing:
+        return &kErrorSpecs[41];
+    case RpcErrorCode::ImageNotFile:
+        return &kErrorSpecs[42];
+    case RpcErrorCode::ImageDecodeFailed:
+        return &kErrorSpecs[43];
+    case RpcErrorCode::ImageLimitExceeded:
+        return &kErrorSpecs[44];
+    case RpcErrorCode::ImageDisabled:
+        return &kErrorSpecs[45];
+    case RpcErrorCode::TransferPathNotAbsolute:
+        return &kErrorSpecs[46];
+    case RpcErrorCode::TransferDestinationExists:
+        return &kErrorSpecs[47];
+    case RpcErrorCode::TransferParentMissing:
+        return &kErrorSpecs[48];
+    case RpcErrorCode::TransferDestinationUnsupported:
+        return &kErrorSpecs[49];
+    case RpcErrorCode::TransferCompressionUnsupported:
+        return &kErrorSpecs[50];
+    case RpcErrorCode::TransferSourceUnsupported:
+        return &kErrorSpecs[51];
+    case RpcErrorCode::TransferSourceMissing:
+        return &kErrorSpecs[52];
+    case RpcErrorCode::TransferLimitExceeded:
+        return &kErrorSpecs[53];
+    case RpcErrorCode::TransferFailed:
+        return &kErrorSpecs[54];
+    case RpcErrorCode::PatchFailed:
+        return &kErrorSpecs[55];
+    case RpcErrorCode::PatchLimitExceeded:
+        return &kErrorSpecs[56];
+    case RpcErrorCode::FileMissing:
+        return &kErrorSpecs[57];
+    case RpcErrorCode::FileNotFile:
+        return &kErrorSpecs[58];
+    case RpcErrorCode::FileDecodeFailed:
+        return &kErrorSpecs[59];
+    case RpcErrorCode::FileTooLarge:
+        return &kErrorSpecs[60];
+    case RpcErrorCode::FileOldStringNotFound:
+        return &kErrorSpecs[61];
+    case RpcErrorCode::FileOldStringAmbiguous:
+        return &kErrorSpecs[62];
+    case RpcErrorCode::FileReadFailed:
+        return &kErrorSpecs[63];
+    case RpcErrorCode::FileWriteFailed:
+        return &kErrorSpecs[64];
+    case RpcErrorCode::TranscriptNotFound:
+        return &kErrorSpecs[65];
+    case RpcErrorCode::TranscriptExists:
+        return &kErrorSpecs[66];
+    case RpcErrorCode::Internal:
+        return &kErrorSpecs[67];
+    }
+    return nullptr;
+}
+
+inline const char* error_code_name(RpcErrorCode code) {
+    const auto spec = error_spec(code);
+    return spec ? spec->wire : "internal_error";
 }
 
 inline const ErrorSpec* error_spec_by_wire(const char* wire) {

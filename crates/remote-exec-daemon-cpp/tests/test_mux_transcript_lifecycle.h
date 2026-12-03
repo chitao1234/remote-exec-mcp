@@ -256,6 +256,12 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (5U));
     test_fs::remove_all(blocker);
     fixture.open(5U, "persist", true, remote_exec::wire::TranscriptOpenMode::Resume);
+    TEST_ASSERT_EQ(
+        (TranscriptGapReason("sink_outage").kind),
+        (TranscriptGapReason::Kind::SinkOutage)
+    );
+    const TranscriptGapReason unknown_reason("future_gap_reason");
+    TEST_ASSERT_EQ((unknown_reason.stored_value()), ("future_gap_reason"));
     fixture.append(5U, 0U, "saved");
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
     TEST_ASSERT_EQ(
