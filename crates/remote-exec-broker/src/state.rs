@@ -1153,14 +1153,7 @@ impl BrokerState {
         let response = match response {
             Ok(response) => response,
             Err(err) if err.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
-                return Err(Error::new(
-                    RpcErrorCode::UnknownSession,
-                    format!(
-                        "write_stdin failed: {}",
-                        unknown_process_id_message(&record.session_id)
-                    ),
-                )
-                .into());
+                return Err(unknown_process_error(&record.session_id).into());
             }
             Err(err) => return Err(err.into_anyhow()),
         };
@@ -1311,6 +1304,13 @@ fn admin_session(record: &crate::session_store::SessionRecord) -> crate::admin::
 
 pub(crate) fn unknown_process_id_message(session_id: &str) -> String {
     format!("Unknown process id {session_id}")
+}
+
+pub(crate) fn unknown_process_error(session_id: &str) -> Error {
+    Error::new(
+        RpcErrorCode::UnknownSession,
+        unknown_process_id_message(session_id),
+    )
 }
 
 #[cfg(test)]

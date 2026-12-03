@@ -723,14 +723,36 @@ mod tests {
             super::extract_error(&anyhow::Error::new(original.clone())),
             original
         );
-        let already_contextual =
-            Error::unknown("backend_paused", "write_stdin failed: native leaf");
-        assert_eq!(
-            super::extract_error(
-                &anyhow::Error::new(already_contextual.clone()).context("write_stdin failed")
-            ),
-            already_contextual
+        let unknown_session = crate::state::unknown_process_error("sess_test");
+        let projected = super::extract_error(
+            &anyhow::Error::new(unknown_session.clone()).context("write_stdin failed"),
         );
+        assert_eq!(projected, unknown_session);
+        assert!(!projected.message.contains("write_stdin failed"));
+    }
+
+    #[tokio::test]
+    async fn write_stdin_operation_is_rendered_once_at_the_tool_boundary() {
+        let context = RequestContext::new("write_stdin");
+        let error = crate::state::unknown_process_error("sess_test");
+        let result = crate::request_context::scope(context, async {
+            format_tool_error_without_logging(
+                anyhow::Error::new(error).context("write_stdin failed"),
+                true,
+            )
+        })
+        .await;
+
+        let text = result.content[0]
+            .as_text()
+            .expect("text content")
+            .text
+            .to_string();
+        assert!(text.contains("tool=write_stdin"), "{text}");
+        assert!(text.contains("Unknown process id sess_test"), "{text}");
+        assert!(!text.contains("write_stdin failed"), "{text}");
+        let structured = result.structured_content.expect("structured error");
+        assert_eq!(structured["error"]["operation"], "write_stdin");
     }
 
     #[tokio::test]

@@ -274,15 +274,10 @@ impl SessionStore {
         wants_control: bool,
     ) -> Result<&'a SessionRecord, remote_exec_proto::error::Error> {
         use remote_exec_proto::{error::Error, rpc::RpcErrorCode};
-        let record = file.sessions.get(id).ok_or_else(|| {
-            Error::new(
-                RpcErrorCode::UnknownSession,
-                format!(
-                    "write_stdin failed: {}",
-                    crate::state::unknown_process_id_message(id)
-                ),
-            )
-        })?;
+        let record = file
+            .sessions
+            .get(id)
+            .ok_or_else(|| crate::state::unknown_process_error(id))?;
         if record.intent.is_some() {
             return Err(if wants_control {
                 Error::new(RpcErrorCode::ExecSessionClosing, "")
