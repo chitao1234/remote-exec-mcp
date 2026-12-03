@@ -206,6 +206,8 @@ void compute_exec_pump(
 
 namespace {
 
+constexpr unsigned long REQUEST_PREFACE_TIMEOUT_MS = 10000UL;
+
 remote_exec::wire::InstanceId instance_id_from_string(const std::string& value) {
     remote_exec::wire::InstanceId id;
     if (value.compare(0U, 5U, "inst_") == 0 && value.size() == 37U) {
@@ -302,7 +304,7 @@ void MuxSession::on_stream_opened(std::uint32_t stream_id) {
     if (options_.loop != nullptr) {
         const std::weak_ptr<MuxSession> weak = shared_from_this();
         rpc_timers_[stream_id] = options_.loop->add_timer(
-            platform::monotonic_ms() + 10000U,
+            platform::monotonic_deadline_after_ms(REQUEST_PREFACE_TIMEOUT_MS),
             [weak, stream_id](EventLoop::TimerKey fired) {
                 const std::shared_ptr<MuxSession> self = weak.lock();
                 if (self) {

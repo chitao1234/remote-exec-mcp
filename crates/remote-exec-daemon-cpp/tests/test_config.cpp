@@ -721,8 +721,7 @@ int main() {
     TEST_ASSERT_EQ((config.listen_port), (8181));
 
     const fs::path reverse_config_path = root / "daemon-cpp-reverse.ini";
-    write_text(
-        reverse_config_path,
+    const std::string reverse_config_text =
         "target = builder-cpp\n"
         "connection_mode = reverse\n"
         "reverse_broker_host = broker.example.com\n"
@@ -730,12 +729,14 @@ int main() {
         "reverse_broker_alternative_addresses = broker-vpn.example.com:9555;[2001:db8::20]:9555\n"
         "reverse_allow_insecure_http = true\n"
         "default_workdir = "
-            + quote_config_value(default_workdir.string()) + "\n"
-    );
+        + quote_config_value(default_workdir.string()) + "\n";
+    write_text(reverse_config_path, reverse_config_text);
     const DaemonConfig reverse_config = load_config(reverse_config_path.string());
     TEST_ASSERT_EQ((reverse_config.connection_mode), (ConnectionMode::Reverse));
     TEST_ASSERT_EQ((reverse_config.reverse_broker_host), ("broker.example.com"));
     TEST_ASSERT_EQ((reverse_config.reverse_broker_port), (9555));
+    TEST_ASSERT_EQ((reverse_config.reverse_connect_timeout_ms), (15000UL));
+    TEST_ASSERT_EQ((reverse_config.reverse_registration_timeout_ms), (15000UL));
     TEST_ASSERT_EQ((reverse_config.reverse_broker_alternative_addresses.size()), (2U));
     TEST_ASSERT_EQ(
         (reverse_config.reverse_broker_alternative_addresses[0]),
@@ -745,6 +746,22 @@ int main() {
         (reverse_config.reverse_broker_alternative_addresses[1]),
         ("[2001:db8::20]:9555")
     );
+
+    const fs::path reverse_timeouts_path = root / "reverse-timeouts.ini";
+    write_text(
+        reverse_timeouts_path,
+        reverse_config_text
+            + "reverse_connect_timeout_ms = 2345\n"
+              "reverse_registration_timeout_ms = 6789\n"
+    );
+    const DaemonConfig reverse_timeouts = load_config(reverse_timeouts_path.string());
+    TEST_ASSERT_EQ((reverse_timeouts.reverse_connect_timeout_ms), (2345UL));
+    TEST_ASSERT_EQ((reverse_timeouts.reverse_registration_timeout_ms), (6789UL));
+    for (const std::string key :
+         {"reverse_connect_timeout_ms", "reverse_registration_timeout_ms"}) {
+        write_text(reverse_timeouts_path, reverse_config_text + key + " = 0\n");
+        assert_config_rejected_with(reverse_timeouts_path, key + " must be greater than zero");
+    }
 
     const fs::path tls_config_path = root / "daemon-cpp-tls.ini";
     write_text(

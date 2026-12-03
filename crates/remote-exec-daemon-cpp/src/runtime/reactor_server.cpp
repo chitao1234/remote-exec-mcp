@@ -34,7 +34,6 @@
 namespace {
 
 const int MAX_ACCEPTS_PER_EVENT = 64;
-const unsigned long REVERSE_REGISTRATION_TIMEOUT_MS = 15000UL;
 const std::size_t REVERSE_PREFACE_BYTES = remote_exec::contract::kProtocolPrefaceBytes;
 const std::size_t REVERSE_HEADER_BYTES = REVERSE_PREFACE_BYTES + 4U;
 const std::size_t MAX_REVERSE_REGISTRATION_BYTES =
@@ -251,7 +250,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         next_address = 0U;
         state = Connecting;
         std::shared_ptr<ReverseConn> self = shared_from_this();
-        arm_timer();
+        arm_timer(server->config_.reverse_connect_timeout_ms, "reverse broker DNS timed out");
         if (!server->pool_->post([self, endpoint, attempt]() {
                 SocketAddressQuery query;
                 query.family = AF_UNSPEC;
@@ -320,7 +319,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 socket.reset();
                 continue;
             }
-            arm_timer();
+            arm_timer(
+                server->config_.reverse_connect_timeout_ms,
+                "reverse broker TCP connect timed out"
+            );
             return;
         }
         fail(
@@ -396,7 +398,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             fail("failed to register reverse stream with event loop", false);
             return;
         }
-        arm_timer();
+        arm_timer(server->config_.tls_handshake_timeout_ms, "reverse TLS handshake timed out");
         on_handshake();
     }
 
@@ -411,7 +413,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             return;
         }
         state = WritingRegistration;
-        arm_timer();
+        arm_timer(
+            server->config_.reverse_registration_timeout_ms,
+            "reverse broker registration timed out"
+        );
         on_write();
     }
 
@@ -605,22 +610,15 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         server->reverse_attempt_finished(false);
     }
 
-    void arm_timer() {
+    void arm_timer(unsigned long timeout_ms, const char* failure) {
         cancel_timer();
         std::weak_ptr<ReverseConn> weak = shared_from_this();
-        const auto timeout = state == Handshaking ? server->config_.tls_handshake_timeout_ms
-                                                  : REVERSE_REGISTRATION_TIMEOUT_MS;
         timer = server->loops_[0]->add_timer(
-            platform::monotonic_deadline_after_ms(timeout),
-            [weak](EventLoop::TimerKey fired) {
+            platform::monotonic_deadline_after_ms(timeout_ms),
+            [weak, failure](EventLoop::TimerKey fired) {
                 std::shared_ptr<ReverseConn> conn = weak.lock();
                 if (conn && conn->timer.consume(fired)) {
-                    conn->fail(
-                        conn->state == Handshaking
-                            ? "reverse TLS handshake timed out"
-                            : "reverse broker connect or registration timed out",
-                        false
-                    );
+                    conn->fail(failure, false);
                 }
             }
         );

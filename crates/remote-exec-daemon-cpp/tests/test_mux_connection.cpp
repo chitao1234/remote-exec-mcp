@@ -1051,7 +1051,7 @@ void test_unique_test_roots_do_not_reuse_existing_files() {
     test_fs::remove_all(second);
 }
 
-void test_reverse_activation_uses_alternative_after_registration_rejection() {
+void test_reverse_activation_uses_alternative_after_registration_failure(bool reject_registration) {
     UniqueSocket primary(bind_port_forward_socket("127.0.0.1:0", "tcp"));
     UniqueSocket alternative(bind_port_forward_socket("127.0.0.1:0", "tcp"));
     DaemonConfig config;
@@ -1068,6 +1068,9 @@ void test_reverse_activation_uses_alternative_after_registration_rejection() {
         "missing-port",
         "127.0.0.1:" + std::to_string(socket_bound_port_or_zero(alternative.get())),
     };
+    if (!reject_registration) {
+        config.reverse_registration_timeout_ms = 750UL;
+    }
     config.reverse_reconnect_ms = 5U;
     config.blocking_workers = 1U;
     ReactorServer server(config);
@@ -1117,8 +1120,15 @@ void test_reverse_activation_uses_alternative_after_registration_rejection() {
         bytes.insert(bytes.end(), body.begin(), body.end());
         write_all(fd, bytes);
     };
-    const auto refused = registration_peer(primary.get());
-    acknowledge(refused.get(), false);
+    const auto primary_peer = registration_peer(primary.get());
+    if (reject_registration) {
+        acknowledge(primary_peer.get(), false);
+    } else {
+        // Withhold the ACK and require closure well before the default deadline.
+        TEST_ASSERT(wait_socket_readable(primary_peer.get(), 5000UL) > 0);
+        char byte;
+        TEST_ASSERT_EQ((recv_bounded(primary_peer.get(), &byte, 1U, 0)), (0));
+    }
     {
         const auto peer = registration_peer(alternative.get());
         acknowledge(peer.get(), true);
@@ -5700,7 +5710,8 @@ int main(int argc, char** argv) {
     TEST_RUN(test_driver_retry_budget_and_fair_pump());
     TEST_RUN(test_candidate_commit_fences_queued_rpc_without_renewing_owner());
     TEST_RUN(test_handshake_control_and_metadata());
-    TEST_RUN(test_reverse_activation_uses_alternative_after_registration_rejection());
+    TEST_RUN(test_reverse_activation_uses_alternative_after_registration_failure(true));
+    TEST_RUN(test_reverse_activation_uses_alternative_after_registration_failure(false));
 #if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
     && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)
     if (test_fs::transcript_store_supported()) {

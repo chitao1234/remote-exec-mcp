@@ -15,6 +15,7 @@
 
 namespace {
 
+constexpr unsigned long MUX_HANDSHAKE_TIMEOUT_MS = 10000UL;
 const std::size_t READ_CHUNK_SIZE = 16U * 1024U;
 const std::size_t DATA_CHUNK = 16U * 1024U;
 const std::size_t PUMP_TURNS = 16U;
@@ -187,14 +188,16 @@ void MuxConnection::start_session() {
 
     session_ = std::make_shared<MuxSession>(options);
 
-    setup_timer_ =
-        loop_->add_timer(platform::monotonic_ms() + 10000U, [weak](EventLoop::TimerKey fired) {
+    setup_timer_ = loop_->add_timer(
+        platform::monotonic_deadline_after_ms(MUX_HANDSHAKE_TIMEOUT_MS),
+        [weak](EventLoop::TimerKey fired) {
             std::shared_ptr<MuxConnection> connection = weak.lock();
             if (connection && connection->setup_timer_.consume(fired)
                 && !connection->hello_complete()) {
-                connection->fail("Hello", "timed out");
+                connection->fail("mux handshake", "timed out");
             }
-        });
+        }
+    );
 
     dispatch_events();
 }

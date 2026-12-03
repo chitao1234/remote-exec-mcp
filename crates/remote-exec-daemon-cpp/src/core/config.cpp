@@ -676,6 +676,22 @@ DaemonConfig load_config(const std::string& path) {
                 "reverse plain transport requires reverse_allow_insecure_http = true"
             );
         }
+        config.reverse_connect_timeout_ms = read_optional_unsigned_long(
+            values,
+            "reverse_connect_timeout_ms",
+            DEFAULT_REVERSE_CONNECT_TIMEOUT_MS
+        );
+        config.reverse_registration_timeout_ms = read_optional_unsigned_long(
+            values,
+            "reverse_registration_timeout_ms",
+            DEFAULT_REVERSE_REGISTRATION_TIMEOUT_MS
+        );
+        if (config.reverse_connect_timeout_ms == 0UL) {
+            throw std::runtime_error("reverse_connect_timeout_ms must be greater than zero");
+        }
+        if (config.reverse_registration_timeout_ms == 0UL) {
+            throw std::runtime_error("reverse_registration_timeout_ms must be greater than zero");
+        }
         config.reverse_reconnect_ms = read_optional_unsigned_long(
             values,
             "reverse_reconnect_ms",
