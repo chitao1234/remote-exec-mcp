@@ -72,10 +72,8 @@ void MuxSession::dispatch_transcript_open(std::uint32_t stream_id, OwnedBytes bo
     if (!options_.transcript_store || !options_.pool || !options_.loop) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unavailable,
-            "unavailable",
-            "transcript worker is unavailable",
-            true
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "transcript worker is unavailable"
         );
         return;
     }

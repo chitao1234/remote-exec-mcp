@@ -845,9 +845,21 @@ bool TranscriptStore::ensure_gap_markers(Entry& entry, std::string* error) {
                     file_failure("open transcript marker migration", temporary, errno)
                 );
             cleanup.owned = true;
+            const auto old_physical_offset = [&entry](std::uint64_t logical) {
+                const auto end =
+                    std::min(std::max(logical, entry.earliest_offset), entry.total_bytes);
+                auto physical = end - entry.earliest_offset;
+                for (const auto& gap : entry.gaps) {
+                    const auto start = std::max(gap.from_offset, entry.earliest_offset);
+                    const auto stop = std::min(gap.to_offset, end);
+                    if (stop > start)
+                        physical -= stop - start;
+                }
+                return physical;
+            };
             auto copy_range = [&](std::uint64_t logical, std::uint64_t length) {
                 source.clear();
-                source.seekg(static_cast<std::streamoff>(old_physical_offset(entry, logical)));
+                source.seekg(static_cast<std::streamoff>(old_physical_offset(logical)));
                 if (!source)
                     return false;
                 char buffer[64U * 1024U];
@@ -883,7 +895,7 @@ bool TranscriptStore::ensure_gap_markers(Entry& entry, std::string* error) {
             if (logical < entry.total_bytes
                 && !copy_range(
                     logical,
-                    retained_bytes(entry) - old_physical_offset(entry, logical)
+                    old_physical_offset(entry.total_bytes) - old_physical_offset(logical)
                 ))
                 return failed(error, "failed copying transcript tail during gap marker migration");
             output.flush();
@@ -1288,7 +1300,7 @@ void TranscriptStore::load_existing() {
                 TranscriptGap gap;
                 gap.from_offset = saved_gap.from_offset;
                 gap.to_offset = saved_gap.to_offset;
-                gap.reason = TranscriptGapReason(saved_gap.reason);
+                gap.reason = TranscriptGapReason::from_storage(saved_gap.reason);
                 gap.marker_bytes = saved_gap.marker_bytes;
                 if (gap.marker_bytes == 0U && entry.gap_markers)
                     gap.marker_bytes = gap_marker(gap).size();
@@ -1513,18 +1525,25 @@ bool TranscriptStore::persist(Entry& entry, std::string* error) const {
     try {
         // Borrow known values from the operation owner. Generated code owns
         // the disk layout and keeps only unknown fields plus immutable raw seal.
+        std::vector<std::string> gap_reasons;
+        gap_reasons.reserve(entry.gaps.size());
+        for (const auto& gap : entry.gaps)
+            gap_reasons.push_back(gap.reason.stored_value());
+
         std::vector<layout::GapRef> gaps;
         gaps.reserve(entry.gaps.size());
-        for (const auto& gap : entry.gaps)
+        for (std::size_t index = 0U; index < entry.gaps.size(); ++index) {
+            const auto& gap = entry.gaps[index];
             gaps.push_back(
                 layout::GapRef{
                     gap.from_offset,
                     gap.to_offset,
-                    gap.reason.stored_value(),
+                    gap_reasons[index],
                     gap.marker_bytes,
                     gap.persistent_fields
                 }
             );
+        }
         bytes =
             layout::RootRef{
                 entry.id,
@@ -1813,15 +1832,6 @@ bool TranscriptStore::Locked::record_gap(
     const std::string& id,
     std::uint64_t from,
     std::uint64_t to,
-    const std::string& reason,
-    std::string* error
-) {
-    return record_gap(id, from, to, TranscriptGapReason(reason), error);
-}
-bool TranscriptStore::Locked::record_gap(
-    const std::string& id,
-    std::uint64_t from,
-    std::uint64_t to,
     TranscriptGapReason reason,
     std::string* error
 ) {
@@ -1944,16 +1954,6 @@ bool TranscriptStore::append(
         error
     );
     return performed && ok;
-}
-bool TranscriptStore::record_gap(
-    const std::string& broker_id,
-    const std::string& id,
-    std::uint64_t from,
-    std::uint64_t to,
-    const std::string& reason,
-    std::string* error
-) {
-    return record_gap(broker_id, id, from, to, TranscriptGapReason(reason), error);
 }
 bool TranscriptStore::record_gap(
     const std::string& broker_id,

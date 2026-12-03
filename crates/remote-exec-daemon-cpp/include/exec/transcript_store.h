@@ -23,15 +23,16 @@ struct TranscriptGapReason {
     enum class Kind : std::uint8_t { ReplayOverflow, TranscriptTrim, SinkOutage, Unknown };
 
     TranscriptGapReason() : kind(Kind::ReplayOverflow), unknown_value() {}
-    explicit TranscriptGapReason(const std::string& stored_value) : kind(Kind::Unknown) {
+    explicit TranscriptGapReason(Kind value) : kind(value), unknown_value() {}
+
+    static TranscriptGapReason from_storage(const std::string& stored_value) {
         if (stored_value == "replay_overflow")
-            kind = Kind::ReplayOverflow;
-        else if (stored_value == "transcript_trim")
-            kind = Kind::TranscriptTrim;
-        else if (stored_value == "sink_outage")
-            kind = Kind::SinkOutage;
-        else
-            unknown_value = stored_value;
+            return TranscriptGapReason(Kind::ReplayOverflow);
+        if (stored_value == "transcript_trim")
+            return TranscriptGapReason(Kind::TranscriptTrim);
+        if (stored_value == "sink_outage")
+            return TranscriptGapReason(Kind::SinkOutage);
+        return TranscriptGapReason(Kind::Unknown, stored_value);
     }
 
     static TranscriptGapReason from_wire(remote_exec::wire::GapReason reason) {
@@ -77,7 +78,8 @@ struct TranscriptGapReason {
     std::string unknown_value;
 
 private:
-    explicit TranscriptGapReason(Kind value) : kind(value), unknown_value() {}
+    TranscriptGapReason(Kind value, std::string unknown)
+        : kind(value), unknown_value(std::move(unknown)) {}
 };
 
 struct TranscriptGap {
@@ -164,14 +166,6 @@ public:
         TranscriptGapReason reason,
         std::string* error
     );
-    bool record_gap(
-        const std::string& broker_id,
-        const std::string& id,
-        std::uint64_t from_offset,
-        std::uint64_t to_offset,
-        TranscriptGapReason reason,
-        std::string* error
-    );
     bool read(
         const std::string& broker_id,
         const std::string& id,
@@ -240,13 +234,6 @@ public:
             const std::string& id,
             std::uint64_t from_offset,
             const OwnedBytes& bytes,
-            std::string* error
-        );
-        bool record_gap(
-            const std::string& id,
-            std::uint64_t from_offset,
-            std::uint64_t to_offset,
-            const std::string& reason,
             std::string* error
         );
         bool record_gap(
@@ -360,7 +347,7 @@ private:
         Entry& entry,
         std::uint64_t from_offset,
         std::uint64_t to_offset,
-        const std::string& reason,
+        TranscriptGapReason reason,
         std::string* error
     );
     bool read_locked(

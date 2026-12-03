@@ -257,10 +257,10 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     test_fs::remove_all(blocker);
     fixture.open(5U, "persist", true, remote_exec::wire::TranscriptOpenMode::Resume);
     TEST_ASSERT_EQ(
-        (TranscriptGapReason("sink_outage").kind),
+        (TranscriptGapReason::from_storage("sink_outage").kind),
         (TranscriptGapReason::Kind::SinkOutage)
     );
-    const TranscriptGapReason unknown_reason("future_gap_reason");
+    const auto unknown_reason = TranscriptGapReason::from_storage("future_gap_reason");
     TEST_ASSERT_EQ((unknown_reason.stored_value()), ("future_gap_reason"));
     fixture.append(5U, 0U, "saved");
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
@@ -475,7 +475,14 @@ void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file(
             (read_text_file(root / "@746573742d62726f6b6572" / "append.log")),
             ("abcdef")
         );
-        TEST_ASSERT(store.record_gap("test-broker", "append", 6U, 10U, "sink_outage", &error));
+        TEST_ASSERT(store.record_gap(
+            "test-broker",
+            "append",
+            6U,
+            10U,
+            TranscriptGapReason(TranscriptGapReason::Kind::SinkOutage),
+            &error
+        ));
         TEST_ASSERT(store.append("test-broker", "append", 10U, "ghij", &error));
         TEST_ASSERT_EQ(
             (read_text_file(root / "@746573742d62726f6b6572" / "append.log")),
@@ -662,7 +669,14 @@ void test_transcript_broker_quota_counts_physical_bytes_and_keeps_global_cap() {
         TranscriptOpenResult opened;
         TEST_ASSERT(store.create_session("gap-owner", "gap", &opened, &error));
         TEST_ASSERT(store.append("gap-owner", "gap", 0U, "abc", &error));
-        TEST_ASSERT(store.record_gap("gap-owner", "gap", 3U, 1000U, "sink_outage", &error));
+        TEST_ASSERT(store.record_gap(
+            "gap-owner",
+            "gap",
+            3U,
+            1000U,
+            TranscriptGapReason(TranscriptGapReason::Kind::SinkOutage),
+            &error
+        ));
         TEST_ASSERT(store.append("gap-owner", "gap", 1000U, "defg", &error));
         TEST_ASSERT_EQ((store.retained_bytes_for_broker("gap-owner")), (7U));
         TEST_ASSERT(store.append("gap-owner", "gap", 1004U, "hijk", &error));
