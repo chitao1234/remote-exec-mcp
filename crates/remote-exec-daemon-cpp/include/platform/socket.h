@@ -56,8 +56,8 @@ public:
     explicit UniqueSocket(SOCKET socket);
     ~UniqueSocket();
 
-    UniqueSocket(UniqueSocket&& other);
-    UniqueSocket& operator=(UniqueSocket&& other);
+    UniqueSocket(UniqueSocket&& other) noexcept;
+    UniqueSocket& operator=(UniqueSocket&& other) noexcept;
 
     UniqueSocket(const UniqueSocket&) = delete;
     UniqueSocket& operator=(const UniqueSocket&) = delete;

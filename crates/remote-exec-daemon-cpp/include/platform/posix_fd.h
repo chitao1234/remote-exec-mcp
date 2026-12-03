@@ -331,8 +331,8 @@ public:
     explicit UniqueFd(int fd) : fd_(fd) {}
     ~UniqueFd() { reset(); }
 
-    UniqueFd(UniqueFd&& other) : fd_(other.release()) {}
-    UniqueFd& operator=(UniqueFd&& other) {
+    UniqueFd(UniqueFd&& other) noexcept : fd_(other.release()) {}
+    UniqueFd& operator=(UniqueFd&& other) noexcept {
         if (this != &other) {
             reset(other.release());
         }
