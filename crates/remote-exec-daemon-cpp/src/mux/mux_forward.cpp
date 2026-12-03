@@ -2026,6 +2026,7 @@ void MuxForwardManager::Impl::close() {
         return;
     closed_ = true;
     std::vector<std::shared_ptr<ForwardEntry>> roles;
+    roles.reserve(forwards_.size());
     for (const auto& item : forwards_)
         roles.push_back(item.second);
     for (const auto& role : roles)

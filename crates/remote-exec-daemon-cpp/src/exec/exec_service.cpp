@@ -79,7 +79,7 @@ ExecRpcOutcome request_availability(
     return ExecRpcOutcome();
 }
 
-ExecRpcOutcome outcome_from_exception(const char* route, std::exception_ptr error) {
+ExecRpcOutcome outcome_from_exception(const char* route, const std::exception_ptr& error) {
     try {
         if (error) {
             std::rethrow_exception(error);

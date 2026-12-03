@@ -1922,25 +1922,25 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
     if (startup)
         streams_[stream_id].startup = startup;
     ExecCallback done = [weak, loop, stream_id, startup](const ExecRpcOutcome& outcome) {
-        ExecRpcOutcome held = outcome;
         if (startup) {
-            if (!held.has_error)
-                startup->created(held.response.daemon_session_id);
+            if (!outcome.has_error)
+                startup->created(outcome.response.daemon_session_id);
         }
-        loop->post([weak, stream_id, startup, held]() {
+        loop->post([weak, stream_id, startup, outcome]() {
             const std::shared_ptr<MuxSession> self = weak.lock();
             if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end()) {
                 if (startup)
                     startup->abandon();
                 return;
             }
-            if (held.has_error) {
+            if (outcome.has_error) {
                 self->cancel_rpc_timer(stream_id);
-                self->send_wire_error(stream_id, held.error);
+                self->send_wire_error(stream_id, outcome.error);
                 self->streams_.erase(stream_id);
                 return;
             }
-            const auto output = self->options_.exec->find_output(held.response.daemon_session_id);
+            const auto output =
+                self->options_.exec->find_output(outcome.response.daemon_session_id);
             if (!output) {
                 self->cancel_rpc_timer(stream_id);
                 self->streams_.erase(stream_id);
@@ -1955,7 +1955,7 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
             }
             std::shared_ptr<ExecAttachState> state = std::make_shared<ExecAttachState>();
             state->stream_id = stream_id;
-            state->daemon_session_id = held.response.daemon_session_id;
+            state->daemon_session_id = outcome.response.daemon_session_id;
             state->output = output;
             state->startup = startup;
             state->input = std::move(self->streams_[stream_id].input);
@@ -1963,7 +1963,7 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
             self->streams_.erase(stream_id);
             state->pending.emplace_back(
                 encode_message<remote_exec::contract::MessageKind::ExecOpened>(
-                    held.response,
+                    outcome.response,
                     self->protocol_minor_
                 )
                     .take_envelope(self->protocol_minor_),

@@ -28,7 +28,7 @@ class ImageResponseProducer : public MuxRpc::Result::Producer {
 public:
     ImageResponseProducer(
         ImageReadResult image,
-        remote_exec::wire::ImageReadComplete metadata,
+        const remote_exec::wire::ImageReadComplete& metadata,
         std::string path,
         std::uint16_t minor
     )
@@ -160,6 +160,7 @@ MuxRpc::Result make_error(
     auto error = rpc_failure(wire, message);
     if (!updated_paths.empty()) {
         std::vector<remote_exec::id_tlv::ExtensionValue> paths;
+        paths.reserve(updated_paths.size());
         for (const auto& path : updated_paths)
             paths.push_back(remote_exec::id_tlv::ExtensionValue::string(path));
         error.details.set("updated_paths", remote_exec::id_tlv::ExtensionValue::array(paths));
@@ -381,12 +382,7 @@ MuxRpc::Result MuxRpc::image_read(
         metadata.mime_type = std::move(image.mime_type);
         metadata.detail = request.detail;
         return Result::produced(
-            std::make_shared<ImageResponseProducer>(
-                std::move(image),
-                std::move(metadata),
-                path,
-                minor
-            )
+            std::make_shared<ImageResponseProducer>(std::move(image), metadata, path, minor)
         );
     } catch (...) {
         auto error = rpc_failure(std::current_exception());

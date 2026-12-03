@@ -134,7 +134,7 @@ struct TextProbe {
 };
 
 template <typename Visitor>
-std::uint64_t scan(FILE* file, std::uint64_t max_bytes, Visitor visitor) {
+std::uint64_t scan(FILE* file, std::uint64_t max_bytes, const Visitor& visitor) {
     std::array<char, BLOCK_BYTES> buffer;
     std::uint64_t read = 0U;
     for (;;) {
@@ -262,7 +262,7 @@ void decode_checked(const DetectedTextEncoding& encoding, Scan scan_source, Sink
 }
 
 template <typename Visitor>
-void visit_text_bytes(const char* bytes, std::size_t size, bool eof, Visitor visitor) {
+void visit_text_bytes(const char* bytes, std::size_t size, bool eof, const Visitor& visitor) {
     for (std::size_t offset = 0U; offset < size;) {
         const auto count = std::min(BLOCK_BYTES, size - offset);
         visitor(bytes + offset, count, false);
