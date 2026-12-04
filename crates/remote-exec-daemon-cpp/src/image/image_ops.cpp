@@ -185,7 +185,7 @@ std::string inspect_image(const std::string& path, ImageHeader& input) {
             "truncated_header"
         );
     if (count >= 8U && std::memcmp(header, "\x89PNG\r\n\x1A\n", 8U) == 0) {
-        if (count < 33U || be32(header + 8U) != 13U || std::memcmp(header + 12U, "IHDR", 4U))
+        if (count < 33U || be32(header + 8U) != 13U || std::memcmp(header + 12U, "IHDR", 4U) != 0)
             throw decode_failed_image(
                 path,
                 "invalid PNG dimensions at `" + path + "`",

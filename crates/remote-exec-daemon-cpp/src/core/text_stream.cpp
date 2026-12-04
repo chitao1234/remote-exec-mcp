@@ -301,7 +301,7 @@ struct TextDecoder::Impl {
         decode_text_block(encoding, bytes, size, &decoded);
         if (verify) {
             encode_text_block(encoding, decoded, &encoded);
-            if (encoded.size() != size || std::memcmp(bytes, encoded.data(), size))
+            if (encoded.size() != size || std::memcmp(bytes, encoded.data(), size) != 0)
                 decode_failed("detected content did not round-trip cleanly");
         }
         sink(decoded.data(), decoded.size());
