@@ -12,12 +12,14 @@ static void count_retired(rex_proc *proc);
 static void count_interrupt(rex_proc *proc);
 static rex_result capture_send(rex_net *, const void *, rex_size, rex_size *, rex_error *);
 static rex_result quiet_recv(rex_net *, void *, rex_size, rex_size *, rex_u32, rex_error *);
+static rex_result test_wait_writable(rex_net *, rex_u32, rex_error *);
 static int observe_wait(rex_port *, rex_event *, rex_u32);
 #define rex_proc_kill count_kill
 #define rex_proc_release_retired count_retired
 #define rex_proc_interrupt count_interrupt
 #define rex_net_send_partial capture_send
 #define rex_net_recv quiet_recv
+#define rex_net_wait_writable test_wait_writable
 #define rex_port_wait_event observe_wait
 #include "../src/runtime/reverse.c"
 #undef rex_proc_kill
@@ -25,6 +27,7 @@ static int observe_wait(rex_port *, rex_event *, rex_u32);
 #undef rex_proc_interrupt
 #undef rex_net_send_partial
 #undef rex_net_recv
+#undef rex_net_wait_writable
 #undef rex_port_wait_event
 
 static void count_kill(rex_proc *proc)
@@ -68,6 +71,7 @@ static rex_bool recv_eof;
 static runtime_fixture *wait_fixture;
 static unsigned wait_calls;
 static unsigned net_wait_calls;
+static unsigned writable_calls;
 
 static rex_result
 capture_send(rex_net *net, const void *data, rex_size len, rex_size *sent, rex_error *err)
@@ -111,6 +115,15 @@ static rex_result quiet_recv(
     return recv_eof ? REX_OK : REX_ERR_TIMEOUT;
 }
 
+static rex_result test_wait_writable(rex_net *net, rex_u32 timeout_ms, rex_error *err)
+{
+    REX_UNUSED(net);
+    REX_UNUSED(timeout_ms);
+    ++writable_calls;
+    rex_error_set(err, REX_ERR_TIMEOUT, "socket send timed out");
+    return REX_ERR_TIMEOUT;
+}
+
 static int observe_wait(rex_port *port, rex_event *event, rex_u32 timeout_ms)
 {
     if (wait_fixture != NULL) {
@@ -130,7 +143,7 @@ static void fixture_open(runtime_fixture *fixture)
     rex_buf_init(&captured);
     send_allowance = REX_SIZE_MAX;
     send_chunk = 16384U;
-    send_calls = recv_calls = wait_calls = net_wait_calls = 0U;
+    send_calls = recv_calls = wait_calls = net_wait_calls = writable_calls = 0U;
     recv_eof = REX_FALSE;
     wait_fixture = NULL;
     rex_config_defaults(&config);
@@ -2599,6 +2612,25 @@ static void test_shutdown_releases_source_ownership(void)
     fixture_close(&fixture);
 }
 
+static void test_registration_send_timeout(void)
+{
+    runtime_fixture fixture;
+    rex_error error;
+    rex_result result;
+    rex_u64 deadline;
+
+    fixture_open(&fixture);
+    send_allowance = 0U;
+    deadline = rex_port_now_ms(fixture.core.port) + 1000U;
+    rex_error_clear(&error);
+    result = send_registration(&fixture.daemon, &fixture.link, deadline, &error);
+    CHECK(result == REX_ERR_TIMEOUT);
+    CHECK(writable_calls == 1U);
+    CHECK(error.code == REX_ERR_TIMEOUT);
+    CHECK(strstr(error.message, "registration") != NULL);
+    fixture_close(&fixture);
+}
+
 int main(void)
 {
     test_capture_event_order();
@@ -2618,6 +2650,7 @@ int main(void)
     test_activate_reply_backpressure();
     test_credit_waits_for_network();
     test_transport_partial_progress();
+    test_registration_send_timeout();
     test_exec_continues_without_input();
     test_window_event_requests_next_turn();
     test_transport_releases_reply_capacity();

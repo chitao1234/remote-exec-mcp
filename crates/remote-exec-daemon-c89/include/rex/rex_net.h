@@ -17,6 +17,8 @@ rex_net_listen(const char *host, rex_u16 port, rex_net **out, rex_u16 *port_out,
 rex_result rex_net_accept(rex_net *listener, rex_u32 timeout_ms, rex_net **out, rex_error *err);
 rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_error *err);
 rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err);
+/* Waits until the non-blocking socket can accept more bytes. */
+rex_result rex_net_wait_writable(rex_net *net, rex_u32 timeout_ms, rex_error *err);
 /* Progress returns REX_OK with *sent > 0, possibly less than len.
    REX_ERR_AGAIN means the socket would block and *sent == 0. */
 rex_result

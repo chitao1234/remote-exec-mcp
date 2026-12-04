@@ -53,7 +53,6 @@ typedef enum {
 #define REVERSE_MIN_REPLAY_BYTES 4U
 #define REVERSE_HANDSHAKE_TIMEOUT_MS 10000U
 #define REVERSE_CONNECT_TIMEOUT_MS 5000U
-#define REVERSE_REGISTRATION_TIMEOUT_MS 5000U
 #define REVERSE_RECONNECT_MIN_MS 250U
 #define REVERSE_RECONNECT_MAX_MS 10000U
 /* Root exit can leave descendants writing to the pipe; drain them for a
@@ -498,6 +497,18 @@ static void abandon_session(daemon_state *daemon, exec_session *session)
     session->retire.phase = EXEC_RETIRE_ABANDONED;
     session->drain_deadline_ms = 0U;
     release_output(session);
+}
+
+/* A lost output stream detaches only its delivery owner. The source and
+   process stay alive so a later Resume can continue the same session. */
+static void detach_session(daemon_state *daemon, exec_session *session)
+{
+    if (session == NULL || session_retiring(session))
+        return;
+    reset_session_attachment(session, 0U);
+    if (session->detached_since_ms == 0U)
+        session->detached_since_ms = rex_port_now_ms(daemon->core->port);
+    log_session_event(daemon, REX_LOG_DEBUG, "session detached", session);
 }
 
 static rex_bool evict_abandoned(daemon_state *daemon)
@@ -1105,21 +1116,37 @@ build_welcome(daemon_state *daemon, link_state *link, rex_buf *body, rex_error *
     return result;
 }
 
-static rex_result recv_exact(rex_net *net, void *data, rex_size len, rex_error *err)
+static rex_u32 remaining_timeout_ms(rex_port *port, rex_u64 deadline_ms)
+{
+    rex_u64 now = rex_port_now_ms(port);
+
+    if (now >= deadline_ms)
+        return 0U;
+    return (rex_u32)(deadline_ms - now);
+}
+
+static rex_result recv_exact(
+    rex_port *port,
+    rex_net *net,
+    void *data,
+    rex_size len,
+    rex_u64 deadline_ms,
+    rex_error *err
+)
 {
     rex_u8 *bytes = (rex_u8 *)data;
     rex_size offset = 0U;
 
     while (offset < len) {
         rex_size got = 0U;
-        rex_result result = rex_net_recv(
-            net,
-            bytes + offset,
-            len - offset,
-            &got,
-            REVERSE_REGISTRATION_TIMEOUT_MS,
-            err
-        );
+        rex_u32 remaining = remaining_timeout_ms(port, deadline_ms);
+        rex_result result;
+
+        if (remaining == 0U) {
+            rex_error_set(err, REX_ERR_TIMEOUT, "reverse registration timed out");
+            return REX_ERR_TIMEOUT;
+        }
+        result = rex_net_recv(net, bytes + offset, len - offset, &got, remaining, err);
         if (result == REX_ERR_TIMEOUT) {
             rex_error_set(err, REX_ERR_TIMEOUT, "reverse registration timed out");
             return REX_ERR_TIMEOUT;
@@ -1135,7 +1162,8 @@ static rex_result recv_exact(rex_net *net, void *data, rex_size len, rex_error *
     return REX_OK;
 }
 
-static rex_result send_registration(daemon_state *daemon, link_state *link, rex_error *err)
+static rex_result
+send_registration(daemon_state *daemon, link_state *link, rex_u64 deadline_ms, rex_error *err)
 {
     rex_core *core = daemon->core;
     rex_wire_ReverseRegistration registration;
@@ -1143,6 +1171,7 @@ static rex_result send_registration(daemon_state *daemon, link_state *link, rex_
     rex_buf out;
     rex_u8 length[4];
     rex_u8 major[2];
+    rex_size offset = 0U;
     rex_result result;
 
     memset(&registration, 0, sizeof(registration));
@@ -1167,13 +1196,39 @@ static rex_result send_registration(daemon_state *daemon, link_state *link, rex_
     if (result == REX_OK)
         result = rex_buf_append(&out, tlv.data, tlv.len, err);
     rex_buf_free(&tlv);
-    if (result == REX_OK)
-        result = rex_net_send_all(link->net, out.data, out.len, err);
+    while (result == REX_OK && offset < out.len) {
+        rex_size sent = 0U;
+        rex_u32 remaining = remaining_timeout_ms(core->port, deadline_ms);
+
+        if (remaining == 0U) {
+            rex_error_set(err, REX_ERR_TIMEOUT, "reverse registration timed out");
+            result = REX_ERR_TIMEOUT;
+            break;
+        }
+        result = rex_net_send_partial(link->net, out.data + offset, out.len - offset, &sent, err);
+        if (result == REX_ERR_AGAIN) {
+            result = rex_net_wait_writable(link->net, remaining, err);
+            if (result == REX_ERR_TIMEOUT) {
+                rex_error_set(err, REX_ERR_TIMEOUT, "reverse registration timed out");
+                break;
+            }
+            continue;
+        }
+        if (result != REX_OK)
+            break;
+        if (sent == 0U) {
+            rex_error_set(err, REX_ERR_CLOSED, "reverse registration send closed");
+            result = REX_ERR_CLOSED;
+            break;
+        }
+        offset += sent;
+    }
     rex_buf_free(&out);
     return result;
 }
 
-static rex_result recv_registration_ack(link_state *link, rex_error *err)
+static rex_result
+recv_registration_ack(daemon_state *daemon, link_state *link, rex_u64 deadline_ms, rex_error *err)
 {
     rex_u8 preface[10] = {0};
     rex_u8 length_bytes[4];
@@ -1183,7 +1238,7 @@ static rex_result recv_registration_ack(link_state *link, rex_error *err)
     rex_wire_ReverseRegistrationAck ack;
     rex_result result;
 
-    result = recv_exact(link->net, preface, sizeof(preface), err);
+    result = recv_exact(daemon->core->port, link->net, preface, sizeof(preface), deadline_ms, err);
     if (result != REX_OK)
         return result;
     if (memcmp(preface, REX_PROTOCOL_MAGIC, 8U) != 0) {
@@ -1195,7 +1250,14 @@ static rex_result recv_registration_ack(link_state *link, rex_error *err)
         rex_error_set(err, REX_ERR_INVALID, "unsupported reverse ack major");
         return REX_ERR_INVALID;
     }
-    result = recv_exact(link->net, length_bytes, sizeof(length_bytes), err);
+    result = recv_exact(
+        daemon->core->port,
+        link->net,
+        length_bytes,
+        sizeof(length_bytes),
+        deadline_ms,
+        err
+    );
     if (result != REX_OK)
         return result;
     length = rex_read_be32(length_bytes);
@@ -1208,7 +1270,7 @@ static rex_result recv_registration_ack(link_state *link, rex_error *err)
         rex_error_set(err, REX_ERR_NOMEM, "reverse ack allocation failed");
         return REX_ERR_NOMEM;
     }
-    result = recv_exact(link->net, payload, (rex_size)length, err);
+    result = recv_exact(daemon->core->port, link->net, payload, (rex_size)length, deadline_ms, err);
     if (result == REX_OK) {
         rex_arena_reset(&link->arena);
         memset(&ack, 0, sizeof(ack));
@@ -2286,6 +2348,9 @@ process_stream_closed(daemon_state *daemon, link_state *link, exec_stream *strea
     if (stream->role == REVERSE_STREAM_TRANSFER) {
         return transfer_abort_stream(link, stream->id, err);
     }
+    if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL
+        && stream->session->attachment.stream_id == stream->id)
+        detach_session(daemon, stream->session);
     clear_stream(stream);
     return REX_OK;
 }
@@ -2445,7 +2510,7 @@ static rex_result send_session_output(
         rex_buf body;
 
         if (!rex_yamux_has_stream(link->mux, session->attachment.stream_id)) {
-            abandon_session(daemon, session);
+            detach_session(daemon, session);
             return REX_OK;
         }
         window = rex_yamux_send_window(link->mux, session->attachment.stream_id);
@@ -2831,8 +2896,13 @@ handle_stream_event(daemon_state *daemon, link_state *link, rex_yamux_event *eve
                 if (stream->role == REVERSE_STREAM_TRANSFER) {
                     return transfer_abort_stream(link, stream->id, err);
                 }
-                if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL)
-                    abandon_session(daemon, stream->session);
+                if (stream->role == REVERSE_STREAM_EXEC && stream->session != NULL
+                    && stream->session->attachment.stream_id == stream->id) {
+                    if (stream->session->attachment.takeover)
+                        detach_session(daemon, stream->session);
+                    else
+                        abandon_session(daemon, stream->session);
+                }
                 clear_stream(stream);
                 return REX_OK;
             }
@@ -3197,6 +3267,7 @@ static rex_result wait_backoff(daemon_state *daemon, rex_u32 delay_ms, rex_error
 static rex_result connect_link(daemon_state *daemon, link_state *link, rex_error *err)
 {
     rex_core *core = daemon->core;
+    rex_u64 handshake_deadline;
     rex_result result;
 
     {
@@ -3221,10 +3292,15 @@ static rex_result connect_link(daemon_state *daemon, link_state *link, rex_error
         rex_log_begin(&line, REX_LOG_INFO, "reverse", "connected");
         rex_log_flush(core->port, &line);
     }
-    result = send_registration(daemon, link, err);
+    handshake_deadline = rex_port_now_ms(core->port) + REVERSE_HANDSHAKE_TIMEOUT_MS;
+    link->handshake_deadline_ms = handshake_deadline;
+    result = rex_net_set_nonblocking(link->net, err);
     if (result != REX_OK)
         return result;
-    result = recv_registration_ack(link, err);
+    result = send_registration(daemon, link, handshake_deadline, err);
+    if (result != REX_OK)
+        return result;
+    result = recv_registration_ack(daemon, link, handshake_deadline, err);
     if (result != REX_OK)
         return result;
     {
@@ -3234,10 +3310,6 @@ static rex_result connect_link(daemon_state *daemon, link_state *link, rex_error
         rex_log_str(&line, "instance", daemon->instance);
         rex_log_flush(core->port, &line);
     }
-    link->handshake_deadline_ms = rex_port_now_ms(core->port) + REVERSE_HANDSHAKE_TIMEOUT_MS;
-    result = rex_net_set_nonblocking(link->net, err);
-    if (result != REX_OK)
-        return result;
     link->mux = rex_yamux_create(REX_YAMUX_MODE_SERVER, NULL, err);
     if (link->mux == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "yamux allocation failed");

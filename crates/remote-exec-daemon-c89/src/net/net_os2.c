@@ -394,6 +394,24 @@ rex_result rex_net_set_nonblocking(rex_net *net, rex_error *err)
     return REX_OK;
 }
 
+rex_result rex_net_wait_writable(rex_net *net, rex_u32 timeout_ms, rex_error *err)
+{
+    int ready;
+
+    if (net == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid net socket");
+        return REX_ERR_INVALID;
+    }
+    ready = wait_fd(net->fd, 1, timeout_ms, err);
+    if (ready == 0) {
+        rex_error_set(err, REX_ERR_TIMEOUT, "socket send timed out");
+        return REX_ERR_TIMEOUT;
+    }
+    if (ready < 0)
+        return REX_ERR_IO;
+    return REX_OK;
+}
+
 rex_result
 rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sent, rex_error *err)
 {

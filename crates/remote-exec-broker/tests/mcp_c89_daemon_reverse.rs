@@ -359,7 +359,12 @@ async fn c89_exec_reports_nonzero_exit_and_large_output() {
         .await;
     assert_eq!(large["status"], "exited", "{large}");
     assert_eq!(large["exit_code"], 0, "{large}");
-    assert!(large["total_bytes"].as_u64().unwrap() >= 300_000, "{large}");
+    assert!(
+        large["original_token_count"]
+            .as_u64()
+            .is_some_and(|tokens| tokens >= 75_000),
+        "{large}"
+    );
 }
 
 #[tokio::test]

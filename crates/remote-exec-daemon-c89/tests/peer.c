@@ -752,6 +752,17 @@ static int peer_finish(peer *self, rex_u32 stream_id)
     return 1;
 }
 
+static int peer_reset(peer *self, rex_u32 stream_id)
+{
+    if (rex_yamux_reset_stream(self->mux, stream_id, NULL) != REX_OK) {
+        FAIL(self, "cannot reset a yamux stream");
+        return 0;
+    }
+    if (!peer_flush(self))
+        return 0;
+    return 1;
+}
+
 /*
  * Reads the next envelope on a stream.  The body is copied into body.
  * Returns 1 on success, 0 on timeout, closed stream, or protocol failure.
@@ -2376,6 +2387,44 @@ check_pattern_range(peer *self, const char *label, const rex_u8 *data, rex_size 
         }
     }
     return 1;
+}
+
+static void test_output_reset_detaches_session(peer *self)
+{
+    rex_u32 first_stream = 0U;
+    rex_u32 stream = 0U;
+    char session_id[PEER_MAX_ID];
+    char opened_id[PEER_MAX_ID];
+    rex_buf output;
+    rex_wire_SourceTerminal terminal;
+    char error_code[PEER_MAX_ID];
+
+    if (self->environment.os2)
+        return;
+    if (!open_exec(
+            self,
+            "printf c89-reset-before; sleep 2; printf c89-reset-after",
+            &first_stream,
+            session_id,
+            sizeof(session_id)
+        ))
+        return;
+    if (!send_takeover(self, first_stream))
+        return;
+    peer_sleep(self, 1000U);
+    if (!peer_reset(self, first_stream))
+        return;
+    peer_pump(self, 100U);
+    if (!resume_exec(self, session_id, 0U, &stream, opened_id, sizeof(opened_id)))
+        return;
+    CHECK_TEXT(self, "reset detach session id", session_id, opened_id);
+    rex_buf_init(&output);
+    if (read_exec_result(self, stream, &output, &terminal, error_code, sizeof(error_code))) {
+        CHECK_CONTAINS(self, "reset detach before", &output, "c89-reset-before");
+        CHECK_CONTAINS(self, "reset detach after", &output, "c89-reset-after");
+        exec_release_committed(self, session_id, terminal.final_offset);
+    }
+    rex_buf_free(&output);
 }
 
 static void test_resume_replay(peer *self)
@@ -6827,6 +6876,7 @@ static const peer_case peer_cases[] = {
     {"stop and release", test_stop_and_release},
     {"release", test_release},
     {"takeover timeout", test_takeover_timeout},
+    {"output reset detaches", test_output_reset_detaches_session},
     {"input timeout", test_input_timeout},
     {"large output", test_large_output},
     {"native capture window", test_native_capture_window},
