@@ -53,12 +53,14 @@ enum WriterOperation {
     EndEntry,
     Finish,
     Stop(DomainError),
-    Wake,
 }
 
-struct WriterCommand {
-    operation: WriterOperation,
-    ack: Option<oneshot::Sender<Result<(), DomainError>>>,
+enum WriterCommand {
+    Operation {
+        operation: WriterOperation,
+        ack: Option<oneshot::Sender<Result<(), DomainError>>>,
+    },
+    Cancel,
 }
 
 type ImportOutcome = Result<TransferComplete, TransferFailure>;
@@ -73,7 +75,11 @@ pub struct ImportWriter {
 
 impl Drop for ImportWriter {
     fn drop(&mut self) {
-        self.cancel();
+        // Setting the token makes the worker stop before consuming any queued
+        // work. Dropping the sole sender below wakes an idle blocking_recv.
+        if self.outcome.borrow().is_none() {
+            self.stop.cancel();
+        }
     }
 }
 
@@ -134,12 +140,12 @@ impl ImportWriter {
         }
     }
     pub fn cancel(&self) {
+        if self.outcome.borrow().is_some() {
+            return;
+        }
         self.stop.cancel();
         // Wake an idle blocking receiver. A full queue is already a wakeup.
-        let _ = self.command_tx.try_send(WriterCommand {
-            operation: WriterOperation::Wake,
-            ack: None,
-        });
+        let _ = self.command_tx.try_send(WriterCommand::Cancel);
     }
     pub async fn completed(&self) -> ImportOutcome {
         let mut outcome = self.outcome.clone();
@@ -178,7 +184,7 @@ impl ImportWriter {
         let (ack, rx) = oneshot::channel();
         if self
             .command_tx
-            .send(WriterCommand {
+            .send(WriterCommand::Operation {
                 operation,
                 ack: Some(ack),
             })
@@ -206,7 +212,7 @@ impl ImportWriter {
         }
         if self
             .command_tx
-            .send(WriterCommand {
+            .send(WriterCommand::Operation {
                 operation,
                 ack: None,
             })
@@ -775,16 +781,18 @@ impl Writer {
 
     fn run(&mut self, mut rx: mpsc::Receiver<WriterCommand>) -> ImportOutcome {
         while let Some(command) = rx.blocking_recv() {
-            if self.stop.is_cancelled()
-                || command.ack.as_ref().is_some_and(oneshot::Sender::is_closed)
-            {
+            let WriterCommand::Operation { operation, ack } = command else {
+                // Cancel is a control-plane wake, not a failed writer operation.
                 let error = self.failure(cancelled_error());
-                if let Some(ack) = command.ack {
+                return Err(error);
+            };
+            if self.stop.is_cancelled() || ack.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                let error = self.failure(cancelled_error());
+                if let Some(ack) = ack {
                     let _ = ack.send(Err(error.cause.clone()));
                 }
                 return Err(error);
             }
-            let WriterCommand { operation, ack } = command;
             let result = match operation {
                 WriterOperation::BeginRoot(index, name) => self.begin_root(index, &name),
                 WriterOperation::BeginEntry(entry) => self.begin_entry(entry),
@@ -814,7 +822,6 @@ impl Writer {
                     }
                     return Err(error);
                 }
-                WriterOperation::Wake => Err(TransferError::failed("transfer cancelled")),
             };
             match result {
                 Ok(()) => {
@@ -1595,5 +1602,75 @@ mod decoder_tests {
                 original
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod writer_drop_tests {
+    use super::*;
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn dropping_an_active_writer_cancels_and_closes_without_a_wake_command() {
+        let (command_tx, mut command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
+        let stop = CancellationToken::new();
+        let (_outcome_tx, outcome) = watch::channel(None);
+        let writer = ImportWriter {
+            command_tx,
+            stop: stop.clone(),
+            outcome,
+        };
+        let (done_tx, done_rx) = std_mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            done_tx.send(command_rx.blocking_recv()).unwrap();
+        });
+
+        drop(writer);
+
+        assert!(stop.is_cancelled());
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_none()
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_a_finished_writer_does_not_cancel_or_queue_a_wake() {
+        let (command_tx, mut command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
+        let stop = CancellationToken::new();
+        let complete = TransferComplete {
+            entries: 0,
+            files: 0,
+            directories: 0,
+            bytes: 0,
+            destination_state: DestinationState::Unchanged,
+            committed_roots: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let (_outcome_tx, outcome) = watch::channel(Some(Ok(complete)));
+        let writer = ImportWriter {
+            command_tx,
+            stop: stop.clone(),
+            outcome,
+        };
+        let (done_tx, done_rx) = std_mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            done_tx.send(command_rx.blocking_recv()).unwrap();
+        });
+
+        drop(writer);
+
+        assert!(!stop.is_cancelled());
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_none()
+        );
+        worker.join().unwrap();
     }
 }
