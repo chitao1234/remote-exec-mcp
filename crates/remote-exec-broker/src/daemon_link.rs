@@ -452,6 +452,7 @@ impl DaemonLink {
         let mut close_on_cancel = CandidateClose(Some(handle.clone()));
         let forward_routes = Arc::new(Mutex::new(HashMap::new()));
 
+        let handshake_started = tokio::time::Instant::now();
         let (control, welcome) = tokio::time::timeout_at(deadline, async {
             let mut control = handle.open_stream().await?;
             write_hello(
@@ -471,7 +472,10 @@ impl DaemonLink {
         .map_err(|_| {
             transport_error(
                 target_name,
-                anyhow::anyhow!("mux handshake timed out after {CONTROL_TIMEOUT:?}"),
+                anyhow::anyhow!(
+                    "mux handshake timed out at its connection admission deadline after {:?}",
+                    handshake_started.elapsed()
+                ),
             )
         })?
         .map_err(|error| match error {
@@ -1859,6 +1863,29 @@ mod tests {
         .expect("timed-out handshake must release its socket")
         .unwrap();
         assert!(!sent.is_empty(), "broker must have attempted Hello");
+    }
+
+    #[tokio::test]
+    async fn mux_handshake_timeout_reports_the_passed_admission_deadline() {
+        let (io, _peer) = tokio::io::duplex(64 * 1024);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+        let result =
+            DaemonLink::connect_io_until("short-deadline-daemon", Box::new(io), "broker", deadline)
+                .await;
+        let error = match result {
+            Ok(_) => panic!("silent peer must reach the supplied deadline"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("connection admission deadline"),
+            "{message}"
+        );
+        assert!(message.contains("mux handshake timed out"), "{message}");
+        assert!(
+            !message.contains(&format!("{CONTROL_TIMEOUT:?}")),
+            "message must not report the unrelated control timeout: {message}"
+        );
     }
 
     #[tokio::test]
