@@ -19,6 +19,12 @@ struct WriteStdinCompletion {
     exit_code: Option<i32>,
 }
 
+#[derive(Clone, Copy)]
+enum ExecOutputEntryPoint {
+    ExecCommand,
+    WriteStdin,
+}
+
 pub async fn exec_command(
     state: &crate::BrokerState,
     input: ExecCommandInput,
@@ -68,7 +74,7 @@ pub async fn exec_command(
         fetch,
         started.warnings,
         !state.disable_structured_content,
-        true,
+        ExecOutputEntryPoint::ExecCommand,
     )?
     .with_exec_handoff(receipt);
     Ok(output)
@@ -142,7 +148,7 @@ async fn write_stdin_inner(
         let written = state
             .write_exec_session(&record, chars, input.pty_size)
             .await?;
-        warnings = written.response.warnings;
+        warnings = written.warnings;
     } else {
         state.notify_exec_poll(&record).await?;
     }
@@ -169,7 +175,7 @@ async fn write_stdin_inner(
         fetch,
         warnings,
         !state.disable_structured_content,
-        false,
+        ExecOutputEntryPoint::WriteStdin,
     )?
     .with_exec_handoff(receipt);
     Ok(WriteStdinCompletion {
@@ -185,7 +191,7 @@ fn push_output(
     fetch: ExecFetch,
     warnings: Vec<ExecWarning>,
     structured: bool,
-    include_running_output_path: bool,
+    entry_point: ExecOutputEntryPoint,
 ) -> anyhow::Result<ToolCallOutput> {
     let result = CommandToolResult {
         target,
@@ -203,7 +209,10 @@ fn push_output(
         warnings,
     };
     let text = prepend_warning_text(
-        format_exec_text(&result, include_running_output_path),
+        format_exec_text(
+            &result,
+            matches!(entry_point, ExecOutputEntryPoint::ExecCommand),
+        ),
         &result.warnings,
     );
     ToolCallOutput::text_result(text, result, structured)

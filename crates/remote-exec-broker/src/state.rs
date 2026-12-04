@@ -98,10 +98,6 @@ pub(crate) struct StartedExecStream {
     pub(crate) yield_policy: remote_exec_proto::wire_contract::ExecYieldPolicy,
 }
 
-pub(crate) struct ExecSessionWrite {
-    pub(crate) response: ExecControlResponse,
-}
-
 enum DaemonEndpoint<'a> {
     Configured {
         name: &'a str,
@@ -443,11 +439,7 @@ impl BrokerState {
         self.configured_target(name)?.resolve_ready().await
     }
 
-    fn normalize_target_result<T>(
-        &self,
-        _name: &str,
-        result: Result<T, DaemonClientError>,
-    ) -> anyhow::Result<T> {
+    fn normalize_target_result<T>(result: Result<T, DaemonClientError>) -> anyhow::Result<T> {
         result.map_err(DaemonClientError::into_anyhow)
     }
 
@@ -532,7 +524,7 @@ impl BrokerState {
             )
             .into());
         }
-        self.normalize_target_result(name, target.patch_apply(req).await)
+        Self::normalize_target_result(target.patch_apply(req).await)
     }
 
     pub(crate) async fn image_read(
@@ -549,7 +541,7 @@ impl BrokerState {
             )
             .into());
         }
-        self.normalize_target_result(name, target.image_read(req).await)
+        Self::normalize_target_result(target.image_read(req).await)
     }
 
     async fn view_transcript_for(
@@ -1124,7 +1116,7 @@ impl BrokerState {
         record: &SessionRecord,
         chars: String,
         pty_size: Option<remote_exec_proto::rpc::ExecPtySize>,
-    ) -> anyhow::Result<ExecSessionWrite> {
+    ) -> anyhow::Result<ExecControlResponse> {
         let Some((target_name, target)) = self.resolve_session_target(record).await? else {
             return Err(Error::new(RpcErrorCode::ExecSessionLost, "").into());
         };
@@ -1158,7 +1150,7 @@ impl BrokerState {
             Err(err) => return Err(err.into_anyhow()),
         };
 
-        Ok(ExecSessionWrite { response })
+        Ok(response)
     }
 
     async fn file_tool_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
@@ -1180,10 +1172,7 @@ impl BrokerState {
         req: &FileReadRequest,
     ) -> anyhow::Result<FileReadResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(
-            name,
-            target.file_read(req, self.tools.file.max_read_bytes).await,
-        )
+        Self::normalize_target_result(target.file_read(req, self.tools.file.max_read_bytes).await)
     }
 
     pub(crate) async fn file_write(
@@ -1192,7 +1181,7 @@ impl BrokerState {
         req: FileWriteRequest,
     ) -> anyhow::Result<FileWriteResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(name, target.file_write(req).await)
+        Self::normalize_target_result(target.file_write(req).await)
     }
 
     pub(crate) async fn file_edit(
@@ -1201,7 +1190,7 @@ impl BrokerState {
         req: FileEditRequest,
     ) -> anyhow::Result<FileEditResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(name, target.file_edit(req).await)
+        Self::normalize_target_result(target.file_edit(req).await)
     }
 
     pub(crate) async fn invalidate_target_exec_sessions(
