@@ -55,11 +55,19 @@ async fn write_stdin_routes_by_public_session_id_without_echoing_the_original_co
         .expect("running session")
         .to_string();
 
+    let polled = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id": &session_id[5..9], "yield_time_ms": 0}),
+        )
+        .await;
+    assert_eq!(polled.structured_content["session_id"], session_id);
+
     let result = fixture
         .call_tool(
             "write_stdin",
             serde_json::json!({
-                "session_id": session_id,
+                "session_id": &session_id[..9],
                 "chars": "next",
                 "yield_time_ms": 5000
             }),

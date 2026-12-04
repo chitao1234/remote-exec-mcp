@@ -363,6 +363,9 @@ fn message(
         Some(Unauthorized) => "The request is unauthorized.",
         Some(ResponseTooLarge) => "The response exceeds the size limit.",
         Some(BadRequest) => match reason {
+            Some("ambiguous_session_id") => {
+                "The exec session ID prefix matches multiple sessions. Use a longer prefix."
+            }
             Some("unexpected_stdin_frame") => "The stdin stream contained an unexpected frame.",
             Some("invalid_stdin_stream") => "The stdin stream was malformed or truncated.",
             Some("stdin_length") => "The stdin payload length did not match the request.",

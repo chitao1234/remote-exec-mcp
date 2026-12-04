@@ -401,10 +401,10 @@ impl ServerHandler for BrokerServer {
             }
             crate::admin::AdminCommand::SessionsShow { session_id } => {
                 crate::admin::AdminResponse::Session(
-                    self.state.admin_session(&session_id).ok_or_else(|| {
+                    self.state.admin_session(&session_id).map_err(|error| {
                         rmcp::model::ErrorData::new(
                             ErrorCode::INVALID_PARAMS,
-                            "unknown exec session",
+                            crate::error_context::render(error).message,
                             None,
                         )
                     })?,
@@ -416,9 +416,12 @@ impl ServerHandler for BrokerServer {
                         .admin_stop_session(&session_id)
                         .await
                         .map_err(|error| {
+                            let message = crate::error_context::domain_error(&error)
+                                .map(crate::error_context::render)
+                                .map_or_else(|| format!("{error:#}"), |error| error.message);
                             rmcp::model::ErrorData::new(
                                 ErrorCode::INVALID_PARAMS,
-                                format!("stopping exec session failed: {error:#}"),
+                                format!("stopping exec session failed: {message}"),
                                 None,
                             )
                         })?,

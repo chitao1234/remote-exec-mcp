@@ -51,8 +51,9 @@ Positional forms:
   write-stdin <SESSION_ID> [CHARS]
   write-stdin <TARGET> <SESSION_ID> [CHARS]
 
-The first argument is treated as a session id when it has the `sess_` form;
-otherwise it is the target and the second argument is the session id.
+Use a full session ID or a unique hexadecimal prefix, with or without `sess_`.
+With a hexadecimal target name and no inline input, use `sess_` on the second argument.
+Use `sess_` on the first argument when inline input itself looks like a `sess_` reference.
 Use --chars-file to read CHARS from a file or `-` instead of passing it inline.
 ";
 
@@ -222,12 +223,12 @@ enum AdminSessionsCommandArgs {
     },
     #[command(about = "Show one exec session record.")]
     Show {
-        #[arg(help = "Broker-visible exec session ID.")]
+        #[arg(help = "Broker session ID or unique prefix, with or without sess_.")]
         session_id: String,
     },
     #[command(about = "Stop a running exec session.")]
     Stop {
-        #[arg(help = "Broker-visible exec session ID.")]
+        #[arg(help = "Broker session ID or unique prefix, with or without sess_.")]
         session_id: String,
     },
 }

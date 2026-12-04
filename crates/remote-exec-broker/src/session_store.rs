@@ -1,16 +1,20 @@
 //! The broker's authority for captured results, caller delivery, and close intent.
 use anyhow::Context;
+use remote_exec_proto::error::Error;
 use remote_exec_proto::generated::store_layouts::broker_sessions::{
     self as layout, DeliveryKind, EndpointKind,
 };
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::id_tlv::store::{self, Record};
 #[cfg(test)]
 use remote_exec_proto::id_tlv::value::{self, Binary};
+use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::wire_contract::{
     BrokerCompletion, ExecCloseCause, ExecReleaseMode, SourceOutcome, SourceTerminal,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ops::Bound::{Included, Unbounded};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -108,6 +112,36 @@ struct StoreFile {
     next_use_order: u64,
     cleanup_deadlines: BTreeMap<String, tokio::time::Instant>,
 }
+
+impl StoreFile {
+    fn resolve_session(&self, reference: &str) -> Result<&SessionRecord, Error> {
+        if let Some(record) = self.sessions.get(reference) {
+            return Ok(record);
+        }
+        let suffix = reference.strip_prefix("sess_").unwrap_or(reference);
+        if suffix.is_empty() {
+            return Err(crate::state::unknown_process_error(reference));
+        }
+        let prefix = format!("sess_{suffix}");
+        let mut matches = self
+            .sessions
+            .range::<str, _>((Included(prefix.as_str()), Unbounded));
+        let Some((id, record)) = matches.next().filter(|(id, _)| id.starts_with(&prefix)) else {
+            return Err(crate::state::unknown_process_error(reference));
+        };
+        if id != &prefix
+            && matches
+                .next()
+                .is_some_and(|(id, _)| id.starts_with(&prefix))
+        {
+            return Err(Error::new(RpcErrorCode::BadRequest, "")
+                .with_extension("reason", ExtensionValue::string("ambiguous_session_id"))
+                .with_extension("session_id", ExtensionValue::string(reference)));
+        }
+        Ok(record)
+    }
+}
+
 #[derive(Clone)]
 pub struct SessionStore {
     inner: Arc<StdMutex<StoreFile>>,
@@ -244,51 +278,51 @@ impl SessionStore {
     pub async fn get(&self, id: &str) -> Option<SessionRecord> {
         self.snapshot(id)
     }
+    pub(crate) fn resolve_session(&self, reference: &str) -> Result<SessionRecord, Error> {
+        let file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        file.resolve_session(reference).cloned()
+    }
     pub(crate) fn record_for_request(
         &self,
-        id: &str,
+        reference: &str,
         wants_control: bool,
-    ) -> Result<SessionRecord, remote_exec_proto::error::Error> {
+    ) -> Result<SessionRecord, Error> {
         let mut file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        Self::record_for_use(&file, id, wants_control)?;
+        let record = file.resolve_session(reference)?;
+        Self::check_record_use(record, wants_control)?;
+        let mut record = record.clone();
         file.next_use_order = file.next_use_order.saturating_add(1);
         let order = file.next_use_order;
-        let record = file.sessions.get_mut(id).expect("checked session");
         record.last_used_order = order;
-        Ok(record.clone())
+        file.sessions
+            .get_mut(&record.session_id)
+            .expect("checked session")
+            .last_used_order = order;
+        Ok(record)
     }
 
     /// Read current membership/close intent without cloning a metadata snapshot.
-    pub(crate) fn check_use(
-        &self,
-        id: &str,
-        wants_control: bool,
-    ) -> Result<(), remote_exec_proto::error::Error> {
+    pub(crate) fn check_use(&self, id: &str, wants_control: bool) -> Result<(), Error> {
         let file = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        Self::record_for_use(&file, id, wants_control).map(|_| ())
-    }
-
-    fn record_for_use<'a>(
-        file: &'a StoreFile,
-        id: &str,
-        wants_control: bool,
-    ) -> Result<&'a SessionRecord, remote_exec_proto::error::Error> {
-        use remote_exec_proto::{error::Error, rpc::RpcErrorCode};
         let record = file
             .sessions
             .get(id)
             .ok_or_else(|| crate::state::unknown_process_error(id))?;
+        Self::check_record_use(record, wants_control)
+    }
+
+    fn check_record_use(record: &SessionRecord, wants_control: bool) -> Result<(), Error> {
         if record.intent.is_some() {
             return Err(if wants_control {
                 Error::new(RpcErrorCode::ExecSessionClosing, "")
             } else {
                 Error::new(
                     RpcErrorCode::UnknownSession,
-                    format!("session `{id}` is being retired"),
+                    format!("session `{}` is being retired", record.session_id),
                 )
             });
         }
-        Ok(record)
+        Ok(())
     }
     pub(crate) fn is_running(&self, id: &str) -> bool {
         self.inner
@@ -595,19 +629,21 @@ impl SessionStore {
         })
         .await
     }
-    pub(crate) async fn request_stop(&self, id: &str) -> anyhow::Result<StopRequestStatus> {
+    pub(crate) async fn request_stop(
+        &self,
+        reference: &str,
+    ) -> anyhow::Result<(String, StopRequestStatus)> {
         self.update_if_changed(|file| {
-            let Some(record) = file.sessions.get_mut(id) else {
-                anyhow::bail!("unknown session {id}");
-            };
+            let id = file.resolve_session(reference)?.session_id.clone();
+            let record = file.sessions.get_mut(&id).expect("checked session");
             if record.completion.is_some() {
-                return Ok((StopRequestStatus::AlreadyFinished, false));
+                return Ok(((id, StopRequestStatus::AlreadyFinished), false));
             }
             if record.intent.is_some() {
-                return Ok((StopRequestStatus::AlreadyStopping, false));
+                return Ok(((id, StopRequestStatus::AlreadyStopping), false));
             }
             record.intent = Some(ExecCloseCause::Stopped);
-            Ok((StopRequestStatus::Accepted, true))
+            Ok(((id, StopRequestStatus::Accepted), true))
         })
         .await
     }
@@ -1013,11 +1049,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_session_references_resolve_before_use_or_stop() {
+        let (_dir, store, template) = store().await;
+        store.remove(&template.session_id).await.unwrap();
+        let first = "sess_aabbccdd";
+        let second = "sess_ddeeff11";
+        let longer = "sess_aabbccdd00000000";
+        for id in [first, second, longer] {
+            store
+                .insert_allocated(SessionRecord {
+                    session_id: id.into(),
+                    ..template.clone()
+                })
+                .await
+                .unwrap();
+        }
+
+        for (reference, id) in [
+            (first, first),
+            ("aabbccdd", first),
+            ("sess_ddee", second),
+            ("d", second),
+        ] {
+            assert_eq!(store.resolve_session(reference).unwrap().session_id, id);
+            assert_eq!(
+                store
+                    .record_for_request(reference, true)
+                    .unwrap()
+                    .session_id,
+                id
+            );
+        }
+        for reference in ["sess_aabb", "aabb", "a"] {
+            let error = store.record_for_request(reference, true).unwrap_err();
+            assert_eq!(error.code.as_str(), RpcErrorCode::BadRequest.wire_value());
+            assert_eq!(
+                error.details.get("reason").and_then(ExtensionValue::as_str),
+                Some("ambiguous_session_id")
+            );
+        }
+        for reference in ["", "sess_", "unknown"] {
+            let error = store.resolve_session(reference).unwrap_err();
+            assert_eq!(
+                error.code.as_str(),
+                RpcErrorCode::UnknownSession.wire_value()
+            );
+        }
+        assert!(store.snapshot("d").is_none());
+        assert!(store.request_stop("a").await.is_err());
+        assert_eq!(store.intent(first), None);
+        assert_eq!(store.intent(longer), None);
+
+        store.remove(longer).await.unwrap();
+        for reference in ["sess_aabb", "aabb", "a"] {
+            assert_eq!(store.resolve_session(reference).unwrap().session_id, first);
+        }
+        assert_eq!(
+            store.request_stop("sess_ddee").await.unwrap(),
+            (second.into(), StopRequestStatus::Accepted)
+        );
+        assert_eq!(store.intent(second), Some(ExecCloseCause::Stopped));
+        assert_eq!(store.intent(first), None);
+    }
+
+    #[tokio::test]
     async fn stop_request_is_authoritative_and_distinguishes_terminal_state() {
         let (_dir, store, record) = store().await;
         assert_eq!(
             store.request_stop(&record.session_id).await.unwrap(),
-            StopRequestStatus::Accepted
+            (record.session_id.clone(), StopRequestStatus::Accepted)
         );
         assert_eq!(
             store.snapshot(&record.session_id).unwrap().intent,
@@ -1025,7 +1125,10 @@ mod tests {
         );
         assert_eq!(
             store.request_stop(&record.session_id).await.unwrap(),
-            StopRequestStatus::AlreadyStopping
+            (
+                record.session_id.clone(),
+                StopRequestStatus::AlreadyStopping
+            )
         );
 
         store
@@ -1034,7 +1137,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store.request_stop(&record.session_id).await.unwrap(),
-            StopRequestStatus::AlreadyFinished
+            (record.session_id, StopRequestStatus::AlreadyFinished)
         );
         assert!(store.request_stop("missing").await.is_err());
     }

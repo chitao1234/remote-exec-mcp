@@ -130,7 +130,7 @@ async fn write_stdin_inner(
                 RpcErrorCode::DaemonUnavailable,
                 format!(
                     "exec output is temporarily unavailable for session `{}`; retry write_stdin",
-                    input.session_id
+                    record.session_id
                 ),
             )
         })?;
@@ -171,7 +171,7 @@ async fn write_stdin_inner(
     let exit_code = fetch.exit_code;
     let output = push_output(
         view.target.clone(),
-        Some(&input.session_id),
+        Some(&record.session_id),
         fetch,
         warnings,
         !state.disable_structured_content,

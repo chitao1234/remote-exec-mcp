@@ -48,6 +48,7 @@
       ]
     },
     "session_id": {
+      "description": "Full broker session ID or a unique ID prefix. The `sess_` prefix is optional.",
       "type": "string"
     },
     "target": {

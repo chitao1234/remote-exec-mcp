@@ -374,9 +374,12 @@ impl BrokerState {
         records.iter().map(admin_session).collect()
     }
 
-    pub(crate) fn admin_session(&self, session_id: &str) -> Option<crate::admin::AdminSession> {
+    pub(crate) fn admin_session(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::admin::AdminSession, Error> {
         self.sessions
-            .snapshot(session_id)
+            .resolve_session(session_id)
             .map(|record| admin_session(&record))
     }
 
@@ -384,7 +387,7 @@ impl BrokerState {
         &self,
         session_id: &str,
     ) -> anyhow::Result<crate::admin::AdminStopResult> {
-        let status = self.sessions.request_stop(session_id).await?;
+        let (session_id, status) = self.sessions.request_stop(session_id).await?;
         let status = match status {
             crate::session_store::StopRequestStatus::Accepted => {
                 crate::admin::AdminStopStatus::Accepted
@@ -396,10 +399,7 @@ impl BrokerState {
                 crate::admin::AdminStopStatus::AlreadyFinished
             }
         };
-        Ok(crate::admin::AdminStopResult {
-            session_id: session_id.to_string(),
-            status,
-        })
+        Ok(crate::admin::AdminStopResult { session_id, status })
     }
 
     pub(crate) fn connection_watchers(
@@ -1380,8 +1380,7 @@ mod recovery_tests {
                 let error = state
                     .write_exec_session(&record, "must not be sent".into(), None)
                     .await
-                    .err()
-                    .expect("stale snapshot ignored close intent");
+                    .expect_err("stale snapshot ignored close intent");
                 assert_eq!(
                     error.downcast_ref::<Error>().unwrap().code.as_str(),
                     RpcErrorCode::ExecSessionClosing.wire_value()
@@ -1390,8 +1389,7 @@ mod recovery_tests {
                 let error = state
                     .write_exec_session(&record, "must not be sent".into(), None)
                     .await
-                    .err()
-                    .expect("stale snapshot ignored removal");
+                    .expect_err("stale snapshot ignored removal");
                 assert_eq!(
                     error.downcast_ref::<Error>().unwrap().code.as_str(),
                     RpcErrorCode::UnknownSession.wire_value()

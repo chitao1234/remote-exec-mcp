@@ -29,6 +29,7 @@ pub struct ListTargetsInput {}
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteStdinInput {
+    /// Full broker session ID or a unique ID prefix. The `sess_` prefix is optional.
     pub session_id: String,
     /// PTY input text. Without a PTY, an exact Ctrl+C, Ctrl-C, ^C, or U+0003
     /// interrupts the command. Text spellings are ASCII case-insensitive.

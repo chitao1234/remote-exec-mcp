@@ -1061,6 +1061,9 @@ async fn remote_exec_cli_write_stdin_accepts_session_first_and_target_first_form
     for session_id in [
         "sess_0000000000000000",
         "sess_00000000000000000000000000000000",
+        "sess_aabb",
+        "aabb",
+        "a",
     ] {
         for args in [
             vec!["write-stdin", session_id],
