@@ -6391,7 +6391,7 @@ static void test_native_capture_encoding_window(peer *self)
 {
 #if defined(REX_PLATFORM_OS2)
     static const char *const candidates[] = {"\xe4\xb8\xad", "\xd0\xaf", "\xce\xa9", "\xc3\xa9"};
-    const rex_u32 window = 17U;
+    rex_u32 window = 17U;
     rex_encoding *encoding = NULL;
     char *converted = NULL;
     const char *probe = NULL;
@@ -6411,7 +6411,7 @@ static void test_native_capture_encoding_window(peer *self)
     rex_error error;
     rex_result result;
     rex_u64 deadline;
-    rex_size ceiling = window;
+    rex_size ceiling;
     rex_size converted_len = 0U;
     unsigned pass;
     unsigned index;
@@ -6447,6 +6447,10 @@ static void test_native_capture_encoding_window(peer *self)
         printf("SKIP native capture encoding window (no expanding codepage probe)\n");
         goto done;
     }
+    /* write_text only commits complete UTF-8 characters, so keep the capture
+       window on a character boundary and let it fill exactly. */
+    window = (rex_u32)strlen(probe) * 6U;
+    ceiling = window;
     for (index = 0U; index < converted_len; ++index)
         snprintf(
             hex + index * 2U,
