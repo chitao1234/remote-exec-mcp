@@ -1661,7 +1661,7 @@ mod recovery_tests {
 
     #[tokio::test]
     async fn unverified_optional_identity_is_pending_and_never_proof_of_endpoint_removal() {
-        for expected in [None, Some("another-daemon")] {
+        for expected in [None, Some("00000000-0000-4000-8000-0000000000a2")] {
             let dir = tempfile::tempdir().unwrap();
             let mut config: serde_json::Value = serde_json::json!({
                 "broker_id":"a30fbd32-9e0a-48ab-a42a-90cdf032596e", "state_dir":dir.path().join("state"),
@@ -1806,7 +1806,7 @@ mod recovery_tests {
                 serde_json::from_value(serde_json::json!({
                     "base_url": format!("http://{}", listener.local_addr().unwrap()),
                     "allow_insecure_http": true,
-                    "expected_daemon_id": "unrelated-new-daemon",
+                    "expected_daemon_id": "00000000-0000-4000-8000-0000000000a3",
                     "timeouts": {"connect_ms": 50, "startup_probe_ms": 50}
                 }))
                 .unwrap(),

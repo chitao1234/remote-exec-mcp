@@ -425,7 +425,7 @@ mod tests {
 
     fn work(id: &str, record: Arc<ForwardRecordPermit>) -> CleanupWork {
         CleanupWork {
-            daemon_id: "test".into(),
+            daemon_id: crate::daemon_link::test_identity_id("test"),
             daemon_instance_id: format!("inst_{}", "01".repeat(16)),
             forward_id: ForwardId::new(id),
             record,
@@ -594,7 +594,7 @@ mod tests {
                 let record = ForwardRecordPermit::test_permit();
                 let retained = Arc::downgrade(&record);
                 let mut foreign = work("foreign", record);
-                foreign.daemon_id = "another-daemon".into();
+                foreign.daemon_id = "00000000-0000-4000-8000-0000000000a2".into();
                 let mut foreign_done = handle.submit(foreign);
                 let mut retired = work("retired", ForwardRecordPermit::test_permit());
                 retired.daemon_instance_id = "old-instance".into();

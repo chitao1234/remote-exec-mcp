@@ -237,7 +237,7 @@ impl DaemonConfig {
             "max_connections must be greater than zero"
         );
         if let Some(daemon_id) = &self.daemon_id {
-            anyhow::ensure!(!daemon_id.is_empty(), "daemon_id must not be empty");
+            remote_exec_proto::identity::validate_canonical_uuid(daemon_id, "daemon_id")?;
         }
         anyhow::ensure!(
             self.max_sessions_per_broker > 0,
@@ -257,15 +257,14 @@ impl DaemonConfig {
                 "allowed_brokers must not be empty; omit it to allow all brokers"
             );
             for broker_id in allowed_brokers {
-                uuid::Uuid::parse_str(broker_id)
-                    .map_err(|_| anyhow::anyhow!("allowed_brokers entries must be UUIDs"))?;
+                remote_exec_proto::identity::validate_canonical_uuid(
+                    broker_id,
+                    "allowed_brokers entries",
+                )?;
             }
         }
         if let Some(broker_id) = &self.expected_broker_id {
-            anyhow::ensure!(
-                !broker_id.is_empty(),
-                "expected_broker_id must not be empty"
-            );
+            remote_exec_proto::identity::validate_canonical_uuid(broker_id, "expected_broker_id")?;
         }
         match self.connection_mode {
             DaemonConnectionMode::Listen => anyhow::ensure!(

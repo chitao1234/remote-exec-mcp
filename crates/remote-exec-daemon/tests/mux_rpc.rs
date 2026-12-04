@@ -12,7 +12,10 @@ use support::test_helpers::DEFAULT_TEST_TARGET;
 async fn mux_welcome_metadata_and_exec_round_trip() {
     let fixture = spawn::spawn_daemon(DEFAULT_TEST_TARGET).await;
     let mux = support::mux_client::connect(fixture.addr, "broker-test").await;
-    assert_eq!(mux.welcome.daemon_id, DEFAULT_TEST_TARGET);
+    assert_eq!(
+        mux.welcome.daemon_id,
+        spawn::test_daemon_id(DEFAULT_TEST_TARGET)
+    );
     assert_eq!(
         mux.welcome.protocol_minor,
         remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR

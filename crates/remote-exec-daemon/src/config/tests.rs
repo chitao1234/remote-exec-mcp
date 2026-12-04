@@ -85,12 +85,22 @@ async fn bundled_daemon_example_loads_with_its_documented_tls_transport() {
 }
 
 #[tokio::test]
-async fn daemon_id_is_optional_and_must_not_be_empty() {
+async fn daemon_id_is_optional_and_must_be_canonical_uuid_when_configured() {
     let dir = tempfile::tempdir().unwrap();
-    let config = load_http_config_with_extra(&dir, "daemon_id = \"daemon-a\"\n")
+    let id = "00000000-0000-4000-8000-0000000000a1";
+    let config = load_http_config_with_extra(&dir, &format!("daemon_id = \"{id}\"\n"))
         .await
         .unwrap();
-    assert_eq!(config.daemon_id.as_deref(), Some("daemon-a"));
+    assert_eq!(config.daemon_id.as_deref(), Some(id));
+
+    let malformed = load_http_config_error(&dir, "daemon_id = \"daemon-a\"\n").await;
+    assert!(malformed.contains("daemon_id must be a lowercase, hyphenated UUID"));
+    let noncanonical = load_http_config_error(
+        &dir,
+        "daemon_id = \"00000000-0000-4000-8000-0000000000A1\"\n",
+    )
+    .await;
+    assert!(noncanonical.contains("daemon_id must be a lowercase, hyphenated UUID"));
 
     let generated = load_http_config_with_extra(&dir, "daemon_id = \"\"\n")
         .await
@@ -852,7 +862,26 @@ async fn empty_allowed_brokers_is_rejected() {
 async fn allowed_brokers_entries_must_be_uuids() {
     let dir = tempfile::tempdir().unwrap();
     let error = load_http_config_error(&dir, "allowed_brokers = [\"not-a-uuid\"]\n").await;
-    assert!(error.contains("must be UUIDs"), "{error}");
+    assert!(
+        error.contains("allowed_brokers entries must be a lowercase, hyphenated UUID"),
+        "{error}"
+    );
+    let error = load_http_config_error(
+        &dir,
+        "allowed_brokers = [\"00000000-0000-4000-8000-0000000000A1\"]\n",
+    )
+    .await;
+    assert!(
+        error.contains("allowed_brokers entries must be a lowercase, hyphenated UUID"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn expected_broker_id_must_be_a_canonical_uuid() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = load_http_config_error(&dir, "expected_broker_id = \"broker-a\"\n").await;
+    assert!(error.contains("expected_broker_id must be a lowercase, hyphenated UUID"));
 }
 
 #[tokio::test]

@@ -21,6 +21,7 @@
 #include "core/logging.h"
 #include "core/stdio_retry.h"
 #include "core/utf8_text.h"
+#include "core/uuid.h"
 #include "generated/store_layouts.h"
 #include "platform/path_utils.h"
 #include "platform/platform.h"
@@ -124,23 +125,10 @@ std::string sanitize_component(const std::string& value) {
     return output;
 }
 
-bool canonical_uuid(const std::string& value) {
-    if (value.size() != 36U)
-        return false;
-    for (std::size_t i = 0U; i < value.size(); ++i) {
-        if (i == 8U || i == 13U || i == 18U || i == 23U) {
-            if (value[i] != '-')
-                return false;
-        } else if (!((value[i] >= '0' && value[i] <= '9') || (value[i] >= 'a' && value[i] <= 'f')))
-            return false;
-    }
-    return true;
-}
-
 std::string owner_component(const std::string& owner) {
     if (owner.empty() || owner.size() > 120U)
         throw std::invalid_argument("transcript broker ID must contain 1 to 120 bytes");
-    if (canonical_uuid(owner))
+    if (is_canonical_uuid(owner))
         return owner;
     const char hex[] = "0123456789abcdef";
     std::string value = "@";
@@ -153,7 +141,7 @@ std::string owner_component(const std::string& owner) {
 }
 
 bool decode_owner_component(const std::string& component, std::string* owner) {
-    if (canonical_uuid(component)) {
+    if (is_canonical_uuid(component)) {
         *owner = component;
         return true;
     }
@@ -1219,7 +1207,7 @@ void TranscriptStore::load_existing() {
             );
         if (!owner.is_directory || owner.is_symlink)
             continue;
-        if (!canonical_uuid(owner.name) && owner.name.compare(0U, 7U, "broker-") != 0U
+        if (!is_canonical_uuid(owner.name) && owner.name.compare(0U, 7U, "broker-") != 0U
             && (owner.name.empty() || owner.name[0] != '@'))
             continue;
         std::string broker_id;

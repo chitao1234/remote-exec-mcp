@@ -192,7 +192,7 @@ pub async fn wait_until_ready_mux(
                         &remote_exec_proto::wire_contract::Hello {
                             min_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
                             max_minor: remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR,
-                            broker_id: "readiness-probe".to_string(),
+                            broker_id: "00000000-0000-4000-8000-0000000000b5".to_string(),
                         },
                     )
                     .await?;

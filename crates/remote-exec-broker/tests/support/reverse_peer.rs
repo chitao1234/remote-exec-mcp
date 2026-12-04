@@ -86,7 +86,7 @@ async fn reject_mux_hello(mut stream: TcpStream) -> anyhow::Result<()> {
         &remote_exec_proto::wire_contract::Hello {
             min_minor: u16::MAX,
             max_minor: u16::MAX,
-            broker_id: "incompatible-broker".to_string(),
+            broker_id: "00000000-0000-4000-8000-0000000000b6".to_string(),
         },
     )
     .await?;

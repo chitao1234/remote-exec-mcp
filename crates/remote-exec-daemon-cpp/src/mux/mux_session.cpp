@@ -17,6 +17,7 @@
 #include "core/exception_message.h"
 #include "core/logging.h"
 #include "core/reconnect_diagnostics.h"
+#include "core/uuid.h"
 #include "core/worker_notify.h"
 #include "exec/exec_service.h"
 #include "mux/envelope.h"
@@ -632,8 +633,8 @@ bool MuxSession::handle_hello(const OwnedBytes& body) {
         return false;
     }
     protocol_minor_ = maximum;
-    if (hello.broker_id.empty()) {
-        REMOTE_EXEC_CPP_LOG(LOG_WARN, "mux", "mux hello used an empty broker id");
+    if (!is_canonical_uuid(hello.broker_id)) {
+        REMOTE_EXEC_CPP_LOG(LOG_WARN, "mux", "mux hello used a noncanonical broker UUID");
         request_close();
         return false;
     }

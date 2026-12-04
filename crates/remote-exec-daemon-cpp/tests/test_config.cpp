@@ -121,9 +121,12 @@ static void assert_identity_writeback_preserves_original_bytes(
     const auto explicit_text = lf
                                + "daemon_id = \"\"\r\n"
                                  "daemon_id_backup = ignored\n"
-                                 "daemon_id = explicit-final";
+                                 "daemon_id = 00000000-0000-4000-8000-0000000000a2";
     write_text(duplicate, explicit_text);
-    TEST_ASSERT_EQ((load_config(duplicate.string()).daemon_id), ("explicit-final"));
+    TEST_ASSERT_EQ(
+        (load_config(duplicate.string()).daemon_id),
+        ("00000000-0000-4000-8000-0000000000a2")
+    );
     TEST_ASSERT_EQ((fs::read_file_bytes(duplicate)), (explicit_text));
 }
 
@@ -683,7 +686,7 @@ int main() {
         config_path,
         "# comment\n"
         "target = builder-cpp\n"
-        "daemon_id = builder-cpp-daemon\n"
+        "daemon_id = 00000000-0000-4000-8000-0000000000a1\n"
         "listen_host = 0.0.0.0\n"
         "listen_port = 8181\n"
         "default_workdir = "
@@ -716,7 +719,7 @@ int main() {
 
     const DaemonConfig config = load_config(config_path.string());
     TEST_ASSERT_EQ((config.target), ("builder-cpp"));
-    TEST_ASSERT_EQ((config.daemon_id), ("builder-cpp-daemon"));
+    TEST_ASSERT_EQ((config.daemon_id), ("00000000-0000-4000-8000-0000000000a1"));
     TEST_ASSERT_EQ((config.listen_host), ("0.0.0.0"));
     TEST_ASSERT_EQ((config.listen_port), (8181));
 
@@ -1065,6 +1068,21 @@ int main() {
         TEST_ASSERT_EQ((explicit_config.daemon_id), ("00000000-0000-4000-8000-000000000001"));
         TEST_ASSERT_EQ((daemon_state_dir(explicit_config)), ((root / "custom-state").string()));
 
+        const fs::path malformed_daemon_id_path = root / "malformed-daemon-id.ini";
+        write_text(
+            malformed_daemon_id_path,
+            minimal_config_text(default_workdir) + "daemon_id = not-a-uuid\n"
+        );
+        TEST_ASSERT(config_rejected(malformed_daemon_id_path));
+
+        const fs::path uppercase_daemon_id_path = root / "uppercase-daemon-id.ini";
+        write_text(
+            uppercase_daemon_id_path,
+            minimal_config_text(default_workdir)
+                + "daemon_id = 00000000-0000-4000-8000-00000000000A\n"
+        );
+        TEST_ASSERT(config_rejected(uppercase_daemon_id_path));
+
         StateLock first_lock(daemon_state_dir(explicit_config));
         bool locked = false;
         try {
@@ -1088,6 +1106,14 @@ int main() {
         );
         TEST_ASSERT(config_rejected(bad_allowlist_path));
 
+        const fs::path uppercase_allowlist_path = root / "uppercase-allowlist.ini";
+        write_text(
+            uppercase_allowlist_path,
+            minimal_config_text(default_workdir)
+                + "allowed_brokers = 00000000-0000-4000-8000-00000000000A\n"
+        );
+        TEST_ASSERT(config_rejected(uppercase_allowlist_path));
+
         const fs::path multiple_allowlist_path = root / "multiple-allowlist.ini";
         write_text(
             multiple_allowlist_path,
@@ -1104,6 +1130,13 @@ int main() {
             minimal_config_text(default_workdir) + "expected_broker_id =\n"
         );
         TEST_ASSERT(config_rejected(empty_expected_broker_path));
+
+        const fs::path bad_expected_broker_path = root / "bad-expected-broker.ini";
+        write_text(
+            bad_expected_broker_path,
+            minimal_config_text(default_workdir) + "expected_broker_id = not-a-uuid\n"
+        );
+        TEST_ASSERT(config_rejected(bad_expected_broker_path));
 
         const fs::path nested_state_dir = root / "nested" / "state" / "dir";
         {

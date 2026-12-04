@@ -468,7 +468,7 @@ impl DaemonFixture {
             &remote_exec_proto::wire_contract::Hello {
                 min_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
                 max_minor: remote_exec_proto::generated::contract::MAX_PROTOCOL_MINOR,
-                broker_id: "daemon-test".to_string(),
+                broker_id: "00000000-0000-4000-8000-0000000000b4".to_string(),
             },
         )
         .await
@@ -527,7 +527,9 @@ impl DaemonFixture {
     fn daemon_config(&self) -> remote_exec_daemon::config::DaemonConfig {
         remote_exec_daemon::config::DaemonConfig {
             target: self.target.clone(),
-            daemon_id: Some(self.target.clone()),
+            daemon_id: Some(
+                uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, self.target.as_bytes()).to_string(),
+            ),
             state_dir: Some(
                 self.workdir
                     .parent()

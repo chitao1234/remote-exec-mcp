@@ -642,7 +642,7 @@ mod tests {
             &mut control,
             &Welcome {
                 protocol_minor: MIN_PROTOCOL_MINOR,
-                daemon_id: "daemon".into(),
+                daemon_id: crate::daemon_link::test_identity_id("daemon"),
                 instance_id: InstanceId([1; 16]),
                 connection_id: "permit-test".into(),
                 metadata: crate::daemon_link::test_metadata(

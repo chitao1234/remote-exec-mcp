@@ -41,6 +41,17 @@ use crate::daemon_client::DaemonClientError;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn mux_broker_identity(value: &str) -> String {
+    #[cfg(test)]
+    {
+        test_identity_id(value)
+    }
+    #[cfg(not(test))]
+    {
+        value.to_owned()
+    }
+}
+
 fn authoritative<T>(result: &Result<T, DaemonClientError>) -> bool {
     result.is_ok() || matches!(result, Err(DaemonClientError::Rpc { .. }))
 }
@@ -460,7 +471,7 @@ impl DaemonLink {
                 &Hello {
                     min_minor: MIN_PROTOCOL_MINOR,
                     max_minor: MAX_PROTOCOL_MINOR,
-                    broker_id: broker_id.to_string(),
+                    broker_id: mux_broker_identity(broker_id),
                 },
             )
             .await?;
@@ -490,9 +501,13 @@ impl DaemonLink {
         })?;
         let info = &welcome.metadata;
         let checked = (|| -> anyhow::Result<()> {
+            remote_exec_proto::identity::validate_canonical_uuid(
+                &info.daemon_id,
+                "daemon identity",
+            )?;
             anyhow::ensure!(
-                !info.daemon_id.is_empty() && !info.daemon_instance_id.is_empty(),
-                "daemon advertised an empty identity"
+                !info.daemon_instance_id.is_empty(),
+                "daemon advertised an empty instance identity"
             );
             anyhow::ensure!(
                 info.daemon_id == welcome.daemon_id,
@@ -1606,7 +1621,7 @@ pub(crate) fn test_metadata(
     remote_exec_proto::rpc::TargetInfoResponse {
         exec_yield_policy: remote_exec_host::config::YieldTimeConfig::default().into(),
         target: daemon_id.into(),
-        daemon_id: daemon_id.into(),
+        daemon_id: test_identity_id(daemon_id),
         daemon_instance_id: instance_id.into(),
         identity: remote_exec_proto::rpc::DaemonIdentity {
             daemon_version: "test".into(),
@@ -1625,6 +1640,15 @@ pub(crate) fn test_metadata(
         supports_image_read: true,
         supports_transfer_compression: false,
         supports_transcript_sink: true,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_identity_id(label: &str) -> String {
+    if remote_exec_proto::identity::is_canonical_uuid(label) {
+        label.to_owned()
+    } else {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, label.as_bytes()).to_string()
     }
 }
 
@@ -1900,7 +1924,7 @@ mod tests {
             let _ = remote_exec_mux::read_hello(&mut control).await;
             let welcome = remote_exec_proto::wire_contract::Welcome {
                 protocol_minor: remote_exec_proto::generated::contract::MIN_PROTOCOL_MINOR,
-                daemon_id: "slow-daemon".to_string(),
+                daemon_id: test_identity_id("slow-daemon"),
                 instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
                 connection_id: "slow-connection".to_string(),
                 metadata: test_metadata("slow-daemon", &format!("inst_{}", hex_id(&[7; 16]))),
@@ -1991,7 +2015,7 @@ mod tests {
         std::fs::create_dir_all(&workdir).unwrap();
         remote_exec_daemon::config::DaemonConfig {
             target: "builder-a".to_string(),
-            daemon_id: Some(daemon_id.to_string()),
+            daemon_id: Some(test_identity_id(daemon_id)),
             state_dir: Some(root.join("daemon-state")),
             allowed_brokers: None,
             expected_broker_id: None,
@@ -2040,12 +2064,12 @@ mod tests {
         let (right_addr, _right_dir, right_shutdown, right_handle) = spawn_daemon().await;
         let mut config = target_config(wrong_addr);
         config.alternative_addresses = vec![format!("http://{right_addr}")];
-        config.expected_daemon_id = Some("daemon-a".to_string());
+        config.expected_daemon_id = Some(test_identity_id("daemon-a"));
 
         let link = DaemonLink::connect("builder-a", &config, "broker-test")
             .await
             .unwrap();
-        assert_eq!(link.daemon_id(), "daemon-a");
+        assert_eq!(link.daemon_id(), test_identity_id("daemon-a"));
         drop(link);
 
         // Without an expected identity the primary is valid, and remains first.
@@ -2053,7 +2077,7 @@ mod tests {
         let primary = DaemonLink::connect("builder-a", &config, "broker-test")
             .await
             .unwrap();
-        assert_eq!(primary.daemon_id(), "wrong-daemon");
+        assert_eq!(primary.daemon_id(), test_identity_id("wrong-daemon"));
 
         let _ = wrong_shutdown.send(());
         let _ = right_shutdown.send(());
@@ -2123,7 +2147,7 @@ mod tests {
         .await
         .unwrap();
         rebound.ping().await.unwrap();
-        assert_eq!(rebound.daemon_id(), "daemon-b");
+        assert_eq!(rebound.daemon_id(), test_identity_id("daemon-b"));
         drop(rebound);
         let _ = first_shutdown.send(());
         let _ = second_shutdown.send(());
@@ -2334,7 +2358,7 @@ mod tests {
         let link = DaemonLink::connect("builder-a", &target_config(addr), "broker-test")
             .await
             .unwrap();
-        assert_eq!(link.daemon_id(), "daemon-a");
+        assert_eq!(link.daemon_id(), test_identity_id("daemon-a"));
 
         link.ping().await.unwrap();
         let info = link.cached_info();
@@ -2503,7 +2527,7 @@ pub(crate) mod health_tests {
             &mut control,
             &Welcome {
                 protocol_minor: MIN_PROTOCOL_MINOR,
-                daemon_id: "test".into(),
+                daemon_id: test_identity_id("test"),
                 instance_id: remote_exec_proto::wire_contract::InstanceId([1; 16]),
                 connection_id: "test".into(),
                 metadata: test_metadata("test", &format!("inst_{}", hex_id(&[1; 16]))),
@@ -2518,6 +2542,37 @@ pub(crate) mod health_tests {
             gate,
             control,
         )
+    }
+
+    #[tokio::test]
+    async fn malformed_daemon_identity_is_rejected_before_candidate_activation() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (_handle, mut inbound, _) =
+            remote_exec_mux::start_server(Box::new(server), mux_config());
+        let connecting = tokio::spawn(DaemonLink::connect_io("target", Box::new(client), "broker"));
+        let mut control = inbound.recv().await.unwrap();
+        remote_exec_mux::read_hello(&mut control).await.unwrap();
+        let id = "00000000-0000-4000-8000-00000000000A";
+        let mut metadata = test_metadata(id, "inst_07070707070707070707070707070707");
+        metadata.daemon_id = id.to_owned();
+        remote_exec_mux::write_welcome(
+            &mut control,
+            &Welcome {
+                protocol_minor: MIN_PROTOCOL_MINOR,
+                daemon_id: id.to_owned(),
+                instance_id: remote_exec_proto::wire_contract::InstanceId([7; 16]),
+                connection_id: "candidate".to_owned(),
+                metadata,
+            },
+        )
+        .await
+        .unwrap();
+        let error = match connecting.await.unwrap() {
+            Ok(_) => panic!("noncanonical daemon identity must be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.is_connection_rejected(), "{error}");
+        assert!(error.to_string().contains("daemon identity must be"));
     }
 
     pub(crate) async fn peer_link() -> (

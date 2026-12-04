@@ -5,19 +5,24 @@ use std::time::Duration;
 #[tokio::test]
 async fn reconnect_rejections_are_logged_once_per_address_and_recovery_is_visible() {
     use support::broker_process::BrokerProcess;
-    use support::stub_daemon::spawn_plain_mux_stub_daemon;
+    use support::stub_daemon::{spawn_plain_mux_stub_daemon, stub_daemon_id};
     use support::test_helpers::{ReadinessWaitOutcome, poll_until_ready, toml_string};
 
     let root = tempfile::tempdir().unwrap();
     let (primary, primary_state) = spawn_plain_mux_stub_daemon().await;
     let (alternative, alternative_state) = spawn_plain_mux_stub_daemon().await;
-    primary_state.set_welcome_identity("wrong-primary").await;
+    let expected_id = stub_daemon_id(DEFAULT_TEST_TARGET);
+    let wrong_primary =
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"wrong-primary").to_string();
+    let wrong_alternative =
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, b"wrong-alternative").to_string();
+    primary_state.set_welcome_identity(&wrong_primary).await;
     alternative_state
-        .set_welcome_identity("wrong-alternative")
+        .set_welcome_identity(&wrong_alternative)
         .await;
     let config = root.path().join("broker.toml");
     std::fs::write(&config, format!(
-        "state_dir = {}\n[exec_output]\ndir = {}\n[targets.{DEFAULT_TEST_TARGET}]\nbase_url = \"http://{primary}\"\nalternative_addresses = [\"http://{alternative}\"]\nallow_insecure_http = true\nexpected_daemon_id = \"stub-daemon\"\n",
+        "state_dir = {}\n[exec_output]\ndir = {}\n[targets.{DEFAULT_TEST_TARGET}]\nbase_url = \"http://{primary}\"\nalternative_addresses = [\"http://{alternative}\"]\nallow_insecure_http = true\nexpected_daemon_id = \"{expected_id}\"\n",
         toml_string(&root.path().join("state").display().to_string()),
         toml_string(&root.path().join("transcripts").display().to_string()),
     )).unwrap();
@@ -52,7 +57,7 @@ async fn reconnect_rejections_are_logged_once_per_address_and_recovery_is_visibl
         "{logs}"
     );
 
-    alternative_state.set_welcome_identity("stub-daemon").await;
+    alternative_state.set_welcome_identity(&expected_id).await;
     assert_eq!(
         poll_until_ready(
             Duration::from_secs(15),
@@ -125,7 +130,9 @@ async fn broker_recovers_from_initial_identity_rejection_without_restart() {
     assert!(rejected.is_error, "wrong daemon must not receive commands");
     assert_eq!(fixture.exec_start_calls().await, 0);
 
-    fixture.set_welcome_daemon_id("stub-daemon").await;
+    fixture
+        .set_welcome_daemon_id(&support::stub_daemon::stub_daemon_id(DEFAULT_TEST_TARGET))
+        .await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let result = fixture

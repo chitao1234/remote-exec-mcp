@@ -362,12 +362,12 @@ async fn target_info(state: StubDaemonState) -> TargetInfoResponse {
     }
 }
 
-fn stub_daemon_id(target: &str) -> String {
-    if target == "builder-a" {
-        "stub-daemon".to_string()
-    } else {
-        format!("stub-daemon-{target}")
-    }
+pub(crate) fn stub_daemon_id(target: &str) -> String {
+    uuid::Uuid::new_v5(
+        &uuid::Uuid::NAMESPACE_OID,
+        format!("remote-exec-test-stub-daemon:{target}").as_bytes(),
+    )
+    .to_string()
 }
 
 async fn patch_apply(

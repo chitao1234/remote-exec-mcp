@@ -1191,7 +1191,7 @@ mod tests {
     async fn daemon_endpoint_semantics_remain_in_the_runtime_adapter() {
         let (_dir, store, mut record) = store().await;
         record.transcript_endpoint = TranscriptEndpoint::Daemon {
-            daemon_id: "transcript-daemon".into(),
+            daemon_id: "00000000-0000-4000-8000-0000000000a1".into(),
         };
         let bytes = session_view(&record).encode().unwrap();
         let restored = decode_session(&bytes).unwrap();

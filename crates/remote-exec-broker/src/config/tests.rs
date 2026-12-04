@@ -962,19 +962,54 @@ async fn duplicate_expected_daemon_ids_are_rejected() {
         r#"[targets.builder-a]
 base_url = "http://127.0.0.1:8181"
 allow_insecure_http = true
-expected_daemon_id = "daemon-a"
+expected_daemon_id = "00000000-0000-4000-8000-0000000000a1"
 
 [targets.builder-b]
 base_url = "http://127.0.0.1:8182"
 allow_insecure_http = true
-expected_daemon_id = "daemon-a"
+expected_daemon_id = "00000000-0000-4000-8000-0000000000a1"
 "#,
     )
     .await
     .unwrap_err();
     assert!(
-        err.to_string().contains("both expect daemon `daemon-a`"),
+        err.to_string()
+            .contains("both expect daemon `00000000-0000-4000-8000-0000000000a1`"),
         "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn broker_and_expected_daemon_ids_must_be_canonical_uuids() {
+    let dir = tempfile::tempdir().unwrap();
+    let error = load_config(
+        &dir,
+        format!(
+            "broker_id = \"00000000-0000-4000-8000-0000000000A1\"\n{}",
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("broker_id must be a lowercase, hyphenated UUID")
+    );
+
+    let error = load_config(
+        &dir,
+        format!(
+            "{}expected_daemon_id = \"daemon-a\"\n",
+            valid_target_config(DEFAULT_TEST_TARGET)
+        ),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("expected_daemon_id must be a lowercase, hyphenated UUID")
     );
 }
 

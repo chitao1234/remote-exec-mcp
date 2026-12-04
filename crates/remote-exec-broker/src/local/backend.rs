@@ -251,9 +251,14 @@ mod tests {
         #[cfg(windows)]
         let (shell, cmd) = ("cmd.exe", "echo ready & ping -n 31 127.0.0.1 >nul");
         config.default_shell = Some(shell.into());
-        let client = super::LocalDaemonClient::new("local-shutdown", &config, None, false)
-            .await
-            .unwrap();
+        let client = super::LocalDaemonClient::new(
+            "00000000-0000-4000-8000-0000000000a1",
+            &config,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
         let retained_client = client.clone();
         let retained_state = client.state.clone();
         let link = client.daemon_link();

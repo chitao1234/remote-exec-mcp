@@ -314,10 +314,14 @@ bool mux_hello_is_accepted(
     MuxSession::Options options;
     options.config = &config;
     options.metadata = &metadata;
-    options.allowed_brokers = allowed_brokers;
+    for (const auto& allowed : allowed_brokers)
+        options.allowed_brokers.push_back(test_mux_peer::test_identity_id(allowed));
+    const std::string authenticated_id =
+        authenticated_broker_id.empty() ? std::string()
+                                        : test_mux_peer::test_identity_id(authenticated_broker_id);
     const auto authenticated_stream = std::make_shared<AuthenticatedPrincipalStream>(
         make_socket_stream(UniqueSocket(sockets[0])),
-        authenticated_broker_id
+        authenticated_id
     );
     const auto connection =
         std::make_shared<MuxConnection>(1U, 0U, authenticated_stream, &loop, nullptr, options);
@@ -350,9 +354,10 @@ void test_mux_hello_enforces_authenticated_broker_policy() {
     TEST_ASSERT(!mux_hello_is_accepted(config, "broker-a", {}, "broker-b"));
     TEST_ASSERT(mux_hello_is_accepted(config, "broker-a", {"broker-a"}, "broker-a"));
     TEST_ASSERT(!mux_hello_is_accepted(config, "", {"broker-a"}, "broker-b"));
+    TEST_ASSERT(!mux_hello_is_accepted(config, "", {}, "00000000-0000-4000-8000-00000000000A"));
 
     config.connection_mode = ConnectionMode::Reverse;
-    config.expected_broker_id = "broker-a";
+    config.expected_broker_id = test_mux_peer::test_identity_id("broker-a");
     TEST_ASSERT(!mux_hello_is_accepted(config, "", {}, "broker-b"));
 }
 
@@ -934,9 +939,10 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     Connection old(Mode::Client);
     std::vector<std::uint8_t> welcome_old;
     const auto old_fd = candidate(1U, old, &welcome_old);
-    TEST_ASSERT(!service.observe("same-owner")); // Hello installed no owner.
+    const auto owner_id = test_mux_peer::test_identity_id("same-owner");
+    TEST_ASSERT(!service.observe(owner_id)); // Hello installed no owner.
     activate_candidate(old, old_fd, 1U, welcome_old);
-    const auto incumbent = service.observe("same-owner");
+    const auto incumbent = service.observe(owner_id);
     TEST_ASSERT(incumbent && incumbent->available());
     auto queue_write = [&](Connection& client, SOCKET fd, const std::string& path) {
         std::uint32_t stream;
@@ -985,14 +991,14 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     std::vector<std::uint8_t> first_welcome, stale_welcome;
     const auto first_fd = candidate(2U, first, &first_welcome);
     const auto stale_fd = candidate(3U, stale, &stale_welcome);
-    TEST_ASSERT(service.observe("same-owner") == incumbent && incumbent->available());
+    TEST_ASSERT(service.observe(owner_id) == incumbent && incumbent->available());
     native_ping(old, old_fd, 883U); // Mere candidates did not fence the valid link.
     {
         PoolGate gate(pool, 1U);
         queue_write(old, old_fd, "fenced.txt");
         reset_pending_events();
         activate_candidate(first, first_fd, 1U, first_welcome);
-        const auto replacement = service.observe("same-owner");
+        const auto replacement = service.observe(owner_id);
         TEST_ASSERT(replacement && replacement != incumbent && !incumbent->available());
         TEST_ASSERT(replacement->owner == incumbent->owner && !incumbent->owner->is_expired());
         gate.release();
@@ -1023,7 +1029,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
             platform::sleep_ms(1U);
     }
     TEST_ASSERT(closed);
-    TEST_ASSERT_EQ((service.observe("same-owner")->id), (2U));
+    TEST_ASSERT_EQ((service.observe(owner_id)->id), (2U));
     reset_pending_events();
     native_ping(first, first_fd, 884U);
     Connection rejected(Mode::Client);
@@ -1033,7 +1039,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     pump(rejected, rejected_fd);
     reset_pending_events();
     native_ping(first, first_fd, 885U);
-    TEST_ASSERT_EQ((service.observe("same-owner")->id), (2U));
+    TEST_ASSERT_EQ((service.observe(owner_id)->id), (2U));
     on_loop(loop, [&]() {
         service.close_all();
         loop.stop();
@@ -4356,7 +4362,7 @@ int run_mux_client(
     remote_exec::wire::Hello hello;
     hello.min_minor = remote_exec::contract::kMinProtocolMinor;
     hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
-    hello.broker_id = "cpp-mux-interop-client";
+    hello.broker_id = test_mux_peer::test_identity_id("cpp-mux-interop-client");
     send_tlv(client, fd, control, MessageKind::Hello, hello);
 
     MessageKind kind = MessageKind::Error;
@@ -4842,7 +4848,7 @@ void test_forward_listeners_follow_configured_retention() {
 
         Connection first(Mode::Client);
         const auto first_fd = connect_mux_service(service, loop, 1U, "same-owner", first);
-        const auto owner = service.observe("same-owner")->owner;
+        const auto owner = service.observe(test_mux_peer::test_identity_id("same-owner"))->owner;
         std::deque<Event> pending;
         std::string endpoint;
         TEST_ASSERT(register_forward(
@@ -4866,7 +4872,10 @@ void test_forward_listeners_follow_configured_retention() {
         expect_bound(endpoint);
         Connection resumed(Mode::Client);
         const auto resumed_fd = connect_mux_service(service, loop, 2U, "same-owner", resumed);
-        TEST_ASSERT_EQ((service.observe("same-owner")->owner), (owner));
+        TEST_ASSERT_EQ(
+            (service.observe(test_mux_peer::test_identity_id("same-owner"))->owner),
+            (owner)
+        );
         pending.clear();
         std::string recovered;
         TEST_ASSERT(register_forward(
@@ -4888,7 +4897,10 @@ void test_forward_listeners_follow_configured_retention() {
         const auto orphaned = platform::monotonic_ms();
         Connection unclaimed(Mode::Client);
         const auto unclaimed_fd = connect_mux_service(service, loop, 3U, "same-owner", unclaimed);
-        TEST_ASSERT_EQ((service.observe("same-owner")->owner), (owner));
+        TEST_ASSERT_EQ(
+            (service.observe(test_mux_peer::test_identity_id("same-owner"))->owner),
+            (owner)
+        );
         const auto ttl_ms = static_cast<std::uint64_t>(ttl_seconds) * 1000U;
         on_loop(loop, [&]() {
             service.expire_detached_forwards_for_testing(orphaned + ttl_ms - 1000U);
@@ -4946,7 +4958,9 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     Connection blackhole(Mode::Client);
     const auto silent_fd = connect_mux_service(service, loop, 1U, "blackhole", blackhole);
     std::shared_ptr<MuxBrokerOwner> silent_owner;
-    on_loop(loop, [&]() { silent_owner = service.observe("blackhole")->owner; });
+    on_loop(loop, [&]() {
+        silent_owner = service.observe(test_mux_peer::test_identity_id("blackhole"))->owner;
+    });
     // Stop servicing the transport while it stays open: daemon probes must
     // produce a real close and only then begin the independent TTL.
     const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(8000UL);
@@ -4957,7 +4971,9 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     Connection responsive(Mode::Client);
     const auto responsive_fd = connect_mux_service(service, loop, 2U, "responsive", responsive);
     std::shared_ptr<MuxBrokerOwner> responsive_owner;
-    on_loop(loop, [&]() { responsive_owner = service.observe("responsive")->owner; });
+    on_loop(loop, [&]() {
+        responsive_owner = service.observe(test_mux_peer::test_identity_id("responsive"))->owner;
+    });
     // Client processing answers native Ping even with no business output.
     const auto pong_until = platform::monotonic_ms() + 1100U;
     while (platform::monotonic_ms() < pong_until) {

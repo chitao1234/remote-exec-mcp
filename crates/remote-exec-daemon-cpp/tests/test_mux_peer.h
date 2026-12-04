@@ -8,12 +8,14 @@
 #include <future>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #include "core/blocking_pool.h"
 #include "core/event_loop.h"
 #include "core/stream.h"
+#include "core/uuid.h"
 #include "exec/exec_service.h"
 #include "generated/wire_tlv.h"
 #include "mux/envelope.h"
@@ -50,6 +52,23 @@ struct MuxSessionTestAccess {
 // Protocol peers and loop/pool rendezvous are shared by native business tests.
 // Production code retains ownership of every real session, worker and socket.
 namespace test_mux_peer {
+
+inline std::string test_identity_id(const std::string& label) {
+    if (is_canonical_uuid(label))
+        return label;
+    if (label.size() == 36U && label[8] == '-' && label[13] == '-' && label[18] == '-'
+        && label[23] == '-')
+        return label;
+    static std::mutex mutex;
+    static std::map<std::string, std::string> identities;
+    std::lock_guard<std::mutex> lock(mutex);
+    const auto found = identities.find(label);
+    if (found != identities.end())
+        return found->second;
+    const auto id = generate_uuid();
+    identities[label] = id;
+    return id;
+}
 
 inline PathResolutionContext path_context(
     const DaemonConfig& config,
@@ -333,7 +352,7 @@ remote_exec::wire::Hello hello_body(const std::string& broker) {
     remote_exec::wire::Hello hello;
     hello.min_minor = remote_exec::contract::kMinProtocolMinor;
     hello.max_minor = remote_exec::contract::kMaxProtocolMinor;
-    hello.broker_id = broker;
+    hello.broker_id = test_identity_id(broker);
     return hello;
 }
 

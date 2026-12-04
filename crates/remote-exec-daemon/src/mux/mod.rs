@@ -129,7 +129,7 @@ pub(crate) async fn serve_stream(
             let hello = read_hello(&mut control).await?;
             let protocol_minor = remote_exec_proto::handshake::negotiate_minor(&hello)
                 .map_err(|error| remote_exec_mux::MuxError::Protocol(error.to_string()))?;
-            if hello.broker_id.is_empty()
+            if !remote_exec_proto::identity::is_canonical_uuid(&hello.broker_id)
                 || !registry.broker_expected(&hello.broker_id)
                 || !registry.broker_allowed(&hello.broker_id)
                 || authenticated_broker_id

@@ -1173,9 +1173,14 @@ pub(crate) mod tests {
             toml::from_str("default_workdir = \".\"").unwrap();
         local.exec_replay.dir = root.path().join("replay");
         let backend = TargetBackend::local(
-            crate::local::backend::LocalDaemonClient::new("pipeline-test", &local, None, false)
-                .await
-                .unwrap(),
+            crate::local::backend::LocalDaemonClient::new(
+                "00000000-0000-4000-8000-0000000000a2",
+                &local,
+                None,
+                false,
+            )
+            .await
+            .unwrap(),
         );
         let (left, right) = tokio::io::duplex(128);
         let (client, _client_inbound, _) =

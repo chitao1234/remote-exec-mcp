@@ -517,25 +517,6 @@ void write_text(const std::string& path, const std::string& text) {
     }
 }
 
-bool looks_like_uuid(const std::string& value) {
-    if (value.size() != 36U) {
-        return false;
-    }
-    for (std::size_t i = 0; i < value.size(); ++i) {
-        const char ch = value[i];
-        if (i == 8U || i == 13U || i == 18U || i == 23U) {
-            if (ch != '-') {
-                return false;
-            }
-            continue;
-        }
-        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F'))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 void ensure_daemon_id(const std::string& path, DaemonConfig* config) {
     if (!config->daemon_id.empty()) {
         return;
@@ -616,6 +597,9 @@ DaemonConfig load_config(const std::string& path) {
     config.target = read_required_string(values, "target");
     config.daemon_id = read_optional_string(values, "daemon_id", "");
     ensure_daemon_id(path, &config);
+    if (!is_canonical_uuid(config.daemon_id)) {
+        throw std::runtime_error("daemon_id must be a lowercase, hyphenated UUID");
+    }
     config.state_dir = read_optional_string(values, "state_dir", "");
     config.allowed_brokers = read_optional_path_list(values, "allowed_brokers");
     const bool allowed_brokers_configured = values.find("allowed_brokers") != values.end();
@@ -623,13 +607,16 @@ DaemonConfig load_config(const std::string& path) {
         throw std::runtime_error("allowed_brokers must not be empty; omit it to allow all brokers");
     }
     for (std::size_t i = 0; i < config.allowed_brokers.size(); ++i) {
-        if (!looks_like_uuid(config.allowed_brokers[i])) {
-            throw std::runtime_error("allowed_brokers entries must be UUIDs");
+        if (!is_canonical_uuid(config.allowed_brokers[i])) {
+            throw std::runtime_error("allowed_brokers entries must be lowercase, hyphenated UUIDs");
         }
     }
     config.expected_broker_id = read_optional_string(values, "expected_broker_id", "");
     if (values.find("expected_broker_id") != values.end() && config.expected_broker_id.empty()) {
         throw std::runtime_error("expected_broker_id must not be empty");
+    }
+    if (!config.expected_broker_id.empty() && !is_canonical_uuid(config.expected_broker_id)) {
+        throw std::runtime_error("expected_broker_id must be a lowercase, hyphenated UUID");
     }
     config.max_sessions_per_broker =
         read_optional_unsigned_long(values, "max_sessions_per_broker", DEFAULT_MAX_OPEN_SESSIONS);

@@ -750,8 +750,7 @@ impl BrokerConfig {
 
     pub(crate) fn validate(&self) -> anyhow::Result<()> {
         if !self.broker_id.is_empty() {
-            uuid::Uuid::parse_str(&self.broker_id)
-                .map_err(|_| anyhow::anyhow!("broker_id must be a UUID"))?;
+            remote_exec_proto::identity::validate_canonical_uuid(&self.broker_id, "broker_id")?;
         }
         self.mcp.validate()?;
         self.exec_output.resolve(&self.state_dir()).validate()?;
@@ -768,6 +767,10 @@ impl BrokerConfig {
         let mut seen_daemon_ids = std::collections::BTreeMap::new();
         for (name, target) in &self.targets {
             if let Some(daemon_id) = &target.expected_daemon_id {
+                remote_exec_proto::identity::validate_canonical_uuid(
+                    daemon_id,
+                    "expected_daemon_id",
+                )?;
                 if let Some(previous) = seen_daemon_ids.insert(daemon_id.clone(), name) {
                     anyhow::bail!(
                         "targets `{previous}` and `{name}` both expect daemon `{daemon_id}`; two targets for the same daemon are not supported"

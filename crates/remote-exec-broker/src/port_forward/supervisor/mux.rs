@@ -891,7 +891,7 @@ mod cleanup_tests {
         }))
         .unwrap();
         let client = crate::local::backend::LocalDaemonClient::new_with_capabilities(
-            "cleanup-test",
+            "00000000-0000-4000-8000-0000000000a3",
             &config,
             None,
             false,

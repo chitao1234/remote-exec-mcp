@@ -50,7 +50,7 @@ pub async fn try_candidate_io(
         &Hello {
             min_minor: MIN_PROTOCOL_MINOR,
             max_minor: MAX_PROTOCOL_MINOR,
-            broker_id: broker_id.to_string(),
+            broker_id: canonical_test_broker_id(broker_id),
         },
     )
     .await?;
@@ -62,6 +62,14 @@ pub async fn try_candidate_io(
         inbound,
         welcome,
     })
+}
+
+pub(crate) fn canonical_test_broker_id(value: &str) -> String {
+    if remote_exec_proto::identity::is_canonical_uuid(value) {
+        value.to_owned()
+    } else {
+        uuid::Uuid::new_v5(&uuid::Uuid::NAMESPACE_OID, value.as_bytes()).to_string()
+    }
 }
 
 impl TestMux {
