@@ -7,6 +7,7 @@
 #include "mux/error_reply.h"
 #include "platform/path_encoding.h"
 #include "platform/scoped_file.h"
+#include "policy/path_compare.h"
 #include "transfer/transfer_warnings.h"
 
 // Uses the mux integration target's existing framing, loop rendezvous and pool
@@ -351,10 +352,10 @@ void test_large_transfer_error_keeps_committed_roots_and_releases_the_writer() {
     TEST_ASSERT_EQ((snapshot->bytes), (4U));
     TEST_ASSERT_EQ((snapshot->destination_state), (remote_exec::wire::DestinationState::Partial));
     TEST_ASSERT_EQ((snapshot->committed_roots.size()), (1U));
-    TEST_ASSERT_EQ(
-        (snapshot->committed_roots[0]),
-        (path_utils::join_path(plan.resolved_destination, "first"))
-    );
+    TEST_ASSERT(host_path_equal(
+        snapshot->committed_roots[0],
+        path_utils::join_path(plan.resolved_destination, "first")
+    ));
     TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "destination" / "first")), ("data"));
     TEST_ASSERT_EQ((released->load()), (1U));
     transfer_stream::set_lifecycle_observer_for_testing({});
