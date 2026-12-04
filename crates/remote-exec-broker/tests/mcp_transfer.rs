@@ -140,6 +140,36 @@ async fn unsupported_transfer_endpoints_are_reported_and_rejected_before_opening
 }
 
 #[tokio::test]
+async fn transfer_to_legacy_daemon_explains_unsupported_destination_symlink_mode() {
+    let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
+    let missing_source = local_dir(&fixture).join("missing-source.txt");
+    let destination = local_dir(&fixture).join("destination.txt");
+    let result = fixture
+        .call_tool_error_result(
+            "transfer_files",
+            serde_json::json!({
+                "source": {"target": "local", "path": authorized_path(&missing_source)},
+                "destination": {"target": DEFAULT_TEST_TARGET, "path": authorized_path(&destination)},
+                "create_parent": false,
+            }),
+        )
+        .await;
+    let error = &result.structured_content["error"];
+    assert_eq!(error["code"], "transfer_destination_unsupported", "{error}");
+    assert_eq!(
+        error["details"]["reason"], "destination_symlink_mode_unsupported",
+        "{error}"
+    );
+    let expected = "`destination_symlink_mode=follow` is not supported on protocol version 7.0.";
+    assert!(
+        error["message"].as_str().unwrap().starts_with(expected),
+        "{error}"
+    );
+    assert!(result.text_output().contains(expected));
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
 async fn transfer_files_copies_local_file_and_reports_summary() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let source = local_dir(&fixture).join("source.txt");

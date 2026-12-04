@@ -417,7 +417,18 @@ fn message(
         Some(PortWriteFailed) => "Could not write to the endpoint.",
         _ => "The operation failed.",
     };
-    let mut message = description.to_owned();
+    let unsupported_feature = details
+        .get("unsupported_feature")
+        .and_then(ExtensionValue::as_str);
+    let protocol_version = details
+        .get("protocol_version")
+        .and_then(ExtensionValue::as_str);
+    let mut message = match (unsupported_feature, protocol_version) {
+        (Some(feature), Some(version)) => {
+            format!("`{feature}` is not supported on protocol version {version}.")
+        }
+        _ => description.to_owned(),
+    };
     if let Some(field) = details.get("field").and_then(ExtensionValue::as_str) {
         message.push_str(&format!(" Field `{field}`."));
     }

@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use remote_exec_mux::{FrameError, FrameRead, FrameWrite};
 use remote_exec_proto::error::Error as DomainError;
-use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_MAJOR};
 use remote_exec_proto::generated::messages::TlvMessage;
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::public::{TransferDestinationMode, TransferEndpoint};
@@ -84,9 +84,9 @@ pub(super) async fn execute_stream_transfer(
             }
         } => endpoints?,
     };
+    let destination_minor = destination_endpoint.link.protocol_minor();
     if request.destination_symlink_mode == TransferDestinationSymlinkMode::Follow
-        && destination_endpoint.link.protocol_minor()
-            < remote_exec_proto::transfer::TRANSFER_DESTINATION_SYMLINK_MODE_MINOR
+        && destination_minor < remote_exec_proto::transfer::TRANSFER_DESTINATION_SYMLINK_MODE_MINOR
     {
         return Err(transfer_failure(
             RpcErrorCode::TransferDestinationUnsupported,
@@ -95,6 +95,14 @@ pub(super) async fn execute_stream_transfer(
             "destination_symlink_mode_unsupported",
         )
         .with_target(destination_target)
+        .with_extension(
+            "unsupported_feature",
+            ExtensionValue::string("destination_symlink_mode=follow"),
+        )
+        .with_extension(
+            "protocol_version",
+            ExtensionValue::string(format!("{PROTOCOL_MAJOR}.{destination_minor}")),
+        )
         .into());
     }
     let compression = if state.enable_transfer_compression

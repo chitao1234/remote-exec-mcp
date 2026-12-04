@@ -112,6 +112,7 @@ struct Cli {
     connection: ConnectionArgs,
 
     #[arg(
+        short = 'j',
         long,
         default_value_t = false,
         help = "Print the response object as JSON."
@@ -129,10 +130,18 @@ struct Cli {
         .args(["broker_config", "broker_url"])
 ))]
 struct ConnectionArgs {
-    #[arg(long, help = "Load this broker config and call tools in-process.")]
+    #[arg(
+        short = 'c',
+        long,
+        help = "Load this broker config and call tools in-process."
+    )]
     broker_config: Option<PathBuf>,
 
-    #[arg(long, help = "Connect to a running broker over streamable HTTP.")]
+    #[arg(
+        short = 'u',
+        long,
+        help = "Connect to a running broker over streamable HTTP."
+    )]
     broker_url: Option<String>,
 }
 
@@ -208,7 +217,7 @@ enum AdminCommandArgs {
 enum AdminSessionsCommandArgs {
     #[command(about = "List retained exec session records.")]
     List {
-        #[arg(long, help = "Filter by logical target name.")]
+        #[arg(short = 't', long, help = "Filter by logical target name.")]
         target: Option<String>,
     },
     #[command(about = "Show one exec session record.")]
@@ -231,25 +240,36 @@ struct ExecCommandArgs {
     #[arg(help = "Shell command text to execute.")]
     cmd: String,
 
-    #[arg(long, help = "Working directory to start the command in.")]
+    #[arg(short = 'w', long, help = "Working directory to start the command in.")]
     workdir: Option<String>,
 
-    #[arg(long, help = "Override the shell used to launch the command.")]
+    #[arg(
+        short = 's',
+        long,
+        help = "Override the shell used to launch the command."
+    )]
     shell: Option<String>,
 
-    #[arg(long, default_value_t = false, help = "Request a PTY session.")]
+    #[arg(
+        short = 't',
+        long,
+        default_value_t = false,
+        help = "Request a PTY session."
+    )]
     tty: bool,
 
     #[arg(
+        short = 'y',
         long,
         help = "Milliseconds to wait for initial output before returning."
     )]
     yield_time_ms: Option<u64>,
 
-    #[arg(long, help = "Maximum number of output tokens to return.")]
+    #[arg(short = 'm', long, help = "Maximum number of output tokens to return.")]
     max_output_tokens: Option<u32>,
 
     #[arg(
+        short = 'l',
         long,
         default_value_t = false,
         overrides_with = "no_login",
@@ -258,6 +278,7 @@ struct ExecCommandArgs {
     login: bool,
 
     #[arg(
+        short = 'L',
         long,
         default_value_t = false,
         overrides_with = "login",
@@ -278,27 +299,31 @@ struct WriteStdinArgs {
     chars: Option<String>,
 
     #[arg(
+        short = 'f',
         long,
         help = "Read stdin payload from a file, or use `-` to read from stdin."
     )]
     chars_file: Option<PathBuf>,
 
     #[arg(
+        short = 'y',
         long,
         help = "Milliseconds to wait before returning output while the session is running, subject to the target's configured bounds."
     )]
     yield_time_ms: Option<u64>,
 
-    #[arg(long, help = "Maximum number of output tokens to return.")]
+    #[arg(short = 'm', long, help = "Maximum number of output tokens to return.")]
     max_output_tokens: Option<u32>,
 
     #[arg(
+        short = 'r',
         long,
         help = "Resize PTY rows for this live session; requires --pty-cols."
     )]
     pty_rows: Option<u16>,
 
     #[arg(
+        short = 'c',
         long,
         help = "Resize PTY columns for this live session; requires --pty-rows."
     )]
@@ -316,10 +341,15 @@ struct ApplyPatchArgs {
     #[arg(help = "Inline patch text to apply. Omit to read from stdin.")]
     input: Option<String>,
 
-    #[arg(long, help = "Working directory used to resolve patch paths.")]
+    #[arg(
+        short = 'w',
+        long,
+        help = "Working directory used to resolve patch paths."
+    )]
     workdir: Option<String>,
 
     #[arg(
+        short = 'f',
         long,
         help = "Read patch text from a file, or use `-` to read from stdin."
     )]
@@ -335,18 +365,21 @@ struct ViewImageArgs {
     path: String,
 
     #[arg(
+        short = 'w',
         long,
         help = "Working directory used to resolve relative paths if supported."
     )]
     workdir: Option<String>,
 
     #[arg(
+        short = 'd',
         long,
         help = "Image detail level. Use `original` for full fidelity when supported."
     )]
     detail: Option<String>,
 
     #[arg(
+        short = 'o',
         long,
         help = "Write the decoded image bytes to this local output path."
     )]
@@ -361,10 +394,14 @@ struct ReadArgs {
     #[arg(help = "File path on the selected target.")]
     path: String,
 
-    #[arg(long, help = "Zero-based line offset to start reading from.")]
+    #[arg(
+        short = 'o',
+        long,
+        help = "Zero-based line offset to start reading from."
+    )]
     offset: Option<u64>,
 
-    #[arg(long, help = "Maximum number of lines to return.")]
+    #[arg(short = 'l', long, help = "Maximum number of lines to return.")]
     limit: Option<u64>,
 }
 
@@ -383,6 +420,7 @@ struct WriteArgs {
     content: Option<String>,
 
     #[arg(
+        short = 'f',
         long,
         help = "Read content from a file, or use `-` to read from stdin."
     )]
@@ -413,18 +451,21 @@ struct EditArgs {
     new_string: Option<String>,
 
     #[arg(
+        short = 'o',
         long,
         help = "Read the text to replace from a file, or use `-` to read from stdin."
     )]
     old_string_file: Option<PathBuf>,
 
     #[arg(
+        short = 'n',
         long,
         help = "Read replacement text from a file, or use `-` to read from stdin."
     )]
     new_string_file: Option<PathBuf>,
 
     #[arg(
+        short = 'a',
         long,
         default_value_t = false,
         help = "Replace every match instead of requiring a unique match."
@@ -478,6 +519,7 @@ struct TransferFilesArgs {
     symlink_mode: CliTransferSymlinkMode,
 
     #[arg(
+        short = 'S',
         long = "destination-symlink-mode",
         value_enum,
         default_value_t = CliTransferDestinationSymlinkMode::Follow,
@@ -514,13 +556,18 @@ enum ForwardPortsActionArgs {
 
 #[derive(Args, Debug)]
 struct ForwardPortsOpenArgs {
-    #[arg(long, help = "Side that binds the listen endpoint.")]
+    #[arg(short = 'l', long, help = "Side that binds the listen endpoint.")]
     listen_side: String,
 
-    #[arg(long, help = "Side that connects to the destination endpoint.")]
+    #[arg(
+        short = 'c',
+        long,
+        help = "Side that connects to the destination endpoint."
+    )]
     connect_side: String,
 
     #[arg(
+        short = 'f',
         long = "forward",
         required = true,
         help = "Forward spec in the form <protocol>:<listen>=<connect>, for example tcp:127.0.0.1:0=127.0.0.1:5432"
@@ -530,19 +577,24 @@ struct ForwardPortsOpenArgs {
 
 #[derive(Args, Debug)]
 struct ForwardPortsListArgs {
-    #[arg(long, help = "Filter by listen side.")]
+    #[arg(short = 'l', long, help = "Filter by listen side.")]
     listen_side: Option<String>,
 
-    #[arg(long, help = "Filter by connect side.")]
+    #[arg(short = 'c', long, help = "Filter by connect side.")]
     connect_side: Option<String>,
 
-    #[arg(long = "forward-id", help = "Filter by forward id. Repeatable.")]
+    #[arg(
+        short = 'i',
+        long = "forward-id",
+        help = "Filter by forward id. Repeatable."
+    )]
     forward_ids: Vec<String>,
 }
 
 #[derive(Args, Debug)]
 struct ForwardPortsCloseArgs {
     #[arg(
+        short = 'i',
         long = "forward-id",
         required = true,
         help = "Forward id to close. Repeatable."

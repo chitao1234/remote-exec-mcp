@@ -500,6 +500,7 @@ async fn remote_exec_cli_transfer_help_documents_endpoint_syntax() {
         "-o, --overwrite",
         "-m, --destination-mode",
         "-s, --symlink-mode",
+        "-S, --destination-symlink-mode",
         "-p, --create-parent",
     ] {
         assert!(stdout.contains(flag), "{flag} missing from {stdout}");
@@ -532,9 +533,10 @@ async fn remote_exec_cli_cp_copies_multiple_relative_local_sources() {
     std::fs::write(workdir.path().join("two.txt"), "second").unwrap();
     let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_remote-exec"))
         .current_dir(workdir.path())
-        .arg("--broker-config")
+        .arg("-c")
         .arg(&fixture.config_path)
         .args([
+            "-j",
             "cp",
             "-p",
             "-o",
@@ -543,6 +545,8 @@ async fn remote_exec_cli_cp_copies_multiple_relative_local_sources() {
             "into-directory",
             "-s",
             "skip",
+            "-S",
+            "replace",
             "-x",
             "*.bak",
             "./one.txt",
@@ -553,6 +557,11 @@ async fn remote_exec_cli_cp_copies_multiple_relative_local_sources() {
         .await
         .unwrap();
     assert_exit_code(&output, 0);
+    let response: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        response["structured_content"]["destination_symlink_mode"],
+        "replace"
+    );
     for (name, expected) in [("one.txt", "first"), ("two.txt", "second")] {
         assert_eq!(
             std::fs::read_to_string(workdir.path().join("out/inbox").join(name)).unwrap(),
