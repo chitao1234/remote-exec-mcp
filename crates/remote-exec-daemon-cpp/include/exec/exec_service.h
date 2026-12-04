@@ -75,9 +75,8 @@ public:
     // Consumes the request. Completion may run on the caller or selected session loop.
     std::shared_ptr<ExecRequestInterest> start_async(
         remote_exec::wire::ExecOpen request,
-        const ExecOwner& owner,
+        const std::shared_ptr<MuxConnectionLease>& lease,
         const ExecCallback& done,
-        const std::shared_ptr<MuxConnectionLease>& lease = {},
         EventLoop* request_loop = nullptr,
         const std::function<void(const std::string&)>& published = {}
     );
@@ -86,11 +85,10 @@ public:
     // this finite request; the mux loop supplies one bounded block at a time.
     std::shared_ptr<ExecRequestInterest> open_input_async(
         const remote_exec::wire::ExecWriteStart& request,
-        const ExecOwner& owner,
+        const std::shared_ptr<MuxConnectionLease>& lease,
         const std::function<void(const std::shared_ptr<ExecControlWork>&)>& ready,
         const ExecCallback& done,
         unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS,
-        const std::shared_ptr<MuxConnectionLease>& lease = {},
         EventLoop* request_loop = nullptr
     );
     void write_input_async(
@@ -104,25 +102,22 @@ public:
     void abandon_async(const std::string& session_id, const std::function<void()>& done);
     void stop_async(
         const std::string& id,
-        const ExecOwner& owner,
+        const std::shared_ptr<MuxConnectionLease>& lease,
         remote_exec::wire::ExecCloseCause cause,
         const ExecCallback& done,
-        const std::shared_ptr<MuxConnectionLease>& lease = {},
         EventLoop* request_loop = nullptr
     );
     void release_async(
         const std::string& id,
-        const ExecOwner& owner,
+        const std::shared_ptr<MuxConnectionLease>& lease,
         const remote_exec::wire::ExecReleaseMode& mode,
         const ExecCallback& done,
-        const std::shared_ptr<MuxConnectionLease>& lease = {},
         const std::weak_ptr<ExecCallback>& waiter = {},
         EventLoop* request_loop = nullptr
     );
     bool adopt_session(
         const std::string& session_id,
-        const ExecOwner& owner,
-        const std::shared_ptr<MuxConnectionLease>& lease = {}
+        const std::shared_ptr<MuxConnectionLease>& lease
     );
 
     void cancel_all();
@@ -132,7 +127,7 @@ public:
     // access by its owner does not implicitly adopt it.
     std::shared_ptr<ExecReplayLog> authorized_output(
         const std::string& id,
-        const ExecOwner& owner,
+        const std::shared_ptr<MuxConnectionLease>& lease,
         RpcFailure* error
     ) const;
     // Internal creation/test access; ordinary Resume uses authorized_output.
@@ -188,9 +183,8 @@ private:
     std::shared_ptr<ExecSession> find_session(const std::string& id) const;
     std::shared_ptr<ExecSession> authorized_session(
         const std::string& id,
-        const ExecOwner& owner,
-        RpcFailure* error,
-        const std::shared_ptr<MuxConnectionLease>& lease = {}
+        const std::shared_ptr<MuxConnectionLease>& lease,
+        RpcFailure* error
     ) const;
     std::shared_ptr<ExecLaunch> spawn_session(ExecStartRequestSpec spec, EventLoop* owner_loop);
     void drain_session(const std::shared_ptr<ExecSession>& session);

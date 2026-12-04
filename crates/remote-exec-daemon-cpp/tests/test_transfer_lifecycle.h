@@ -87,7 +87,7 @@ public:
                 config.daemon_id
             ));
         }
-        rpc.reset(new MuxRpc(config, metadata, sandbox));
+        rpc.reset(new MuxRpc(config, metadata, test_mux_peer::path_context(config, sandbox)));
         owner = std::thread([&]() { loop.run(); });
         on_loop(loop, [&]() {
             MuxSession::Options options;
@@ -446,24 +446,31 @@ void test_transfer_idle_cancel_owns_cleanup_under_full_pool() {
 }
 
 void test_transfer_queued_work_checks_connection_lease() {
-    TransferHarness fixture(1U);
-    const auto accepted = fixture.import(3U);
-    const auto closed = std::make_shared<std::promise<std::thread::id>>();
-    auto released = closed->get_future();
-    transfer_stream::set_lifecycle_observer_for_testing([closed](bool) {
-        closed->set_value(std::this_thread::get_id());
-    });
-    {
-        PoolGate gate(fixture.pool, 1U);
-        fixture.begin_file(3U, accepted.root_plan[0]);
-        on_loop(fixture.loop, [&]() { fixture.lease->valid.store(false); });
-        gate.release();
+    for (const bool expire_owner : {false, true}) {
+        TransferHarness fixture(1U);
+        const auto accepted = fixture.import(3U);
+        const auto closed = std::make_shared<std::promise<std::thread::id>>();
+        auto released = closed->get_future();
+        transfer_stream::set_lifecycle_observer_for_testing([closed](bool) {
+            closed->set_value(std::this_thread::get_id());
+        });
+        {
+            PoolGate gate(fixture.pool, 1U);
+            fixture.begin_file(3U, accepted.root_plan[0]);
+            on_loop(fixture.loop, [&]() {
+                if (expire_owner)
+                    fixture.broker->expire();
+                else
+                    fixture.lease->revoke();
+            });
+            gate.release();
+        }
+        TEST_ASSERT_EQ((released.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+        TEST_ASSERT_NE((released.get()), (fixture.owner.get_id()));
+        TEST_ASSERT(!test_fs::exists(fixture.root / "destination"));
+        fixture.pool.stop();
+        transfer_stream::set_lifecycle_observer_for_testing({});
     }
-    TEST_ASSERT_EQ((released.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
-    TEST_ASSERT_NE((released.get()), (fixture.owner.get_id()));
-    TEST_ASSERT(!test_fs::exists(fixture.root / "destination"));
-    fixture.pool.stop();
-    transfer_stream::set_lifecycle_observer_for_testing({});
 }
 
 void test_transfer_export_backpressure_waits_for_writable_without_timer() {

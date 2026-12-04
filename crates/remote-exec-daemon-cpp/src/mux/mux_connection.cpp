@@ -209,7 +209,7 @@ void MuxConnection::close(const std::string& failure) {
     std::shared_ptr<MuxConnection> keep_alive = shared_from_this();
     closed_ = true;
     if (lease_)
-        lease_->valid.store(false);
+        lease_->revoke();
     if (liveness_timer_ && loop_ != nullptr) {
         loop_->cancel_timer(liveness_timer_);
     }

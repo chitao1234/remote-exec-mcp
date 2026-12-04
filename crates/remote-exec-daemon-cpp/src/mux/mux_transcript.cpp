@@ -124,7 +124,7 @@ void MuxSession::submit_transcript(
     const auto lease = options_.connection_lease;
     const auto cancelled = state->cancelled;
     const auto active = [lease, cancelled]() {
-        return !cancelled->load() && lease && lease->valid.load() && !lease->owner->expired.load();
+        return !cancelled->load() && lease && lease->available();
     };
     if (closed_ || !active()) {
         drop_transcript_sink(stream_id);
@@ -140,7 +140,7 @@ void MuxSession::submit_transcript(
     }
     const auto job = state->job;
     const auto store = options_.transcript_store;
-    const auto broker = options_.broker_owner;
+    const auto broker = lease->owner;
     const auto id = state->session_id;
     EventLoop* const loop = options_.loop;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
@@ -440,7 +440,7 @@ void MuxSession::process_transcript_sink(std::uint32_t stream_id) {
     if (found == transcript_sinks_.end())
         return;
     const auto state = found->second;
-    if (closed_ || !options_.connection_lease || !options_.connection_lease->valid.load()) {
+    if (closed_ || !options_.connection_lease || !options_.connection_lease->available()) {
         drop_transcript_sink(stream_id);
         return;
     }

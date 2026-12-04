@@ -253,7 +253,7 @@ inline void run() {
         request.cmd = "ignored-by-test-backend";
         const auto interest = exec.start_async(
             remote_exec::wire::ExecOpen::start(std::move(request)),
-            broker,
+            test_mux_peer::connection_lease(broker),
             [started](const ExecRpcOutcome& result) { started->set_value(result); }
         );
         TEST_ASSERT_EQ((ready.wait_for(std::chrono::seconds(3))), (std::future_status::ready));

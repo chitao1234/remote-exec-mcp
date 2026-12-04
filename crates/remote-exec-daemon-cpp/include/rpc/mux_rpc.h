@@ -92,7 +92,11 @@ public:
         std::unique_ptr<RpcFailure> error_;
     };
 
-    MuxRpc(const DaemonConfig& config, const AppMetadata& metadata, const AppSandboxState& sandbox);
+    MuxRpc(
+        const DaemonConfig& config,
+        const AppMetadata& metadata,
+        const PathResolutionContext& paths
+    );
 
     Result dispatch(
         remote_exec::contract::MessageKind request_kind,
@@ -140,7 +144,6 @@ private:
     const DaemonCapabilities& capabilities_;
     bool allow_apply_patch_;
     YieldTimeConfig yield_time_;
-    std::string windows_posix_root_;
     PathResolutionContext paths_;
     TextDecodeSettings text_decode_;
     PatchApplyOptions patch_options_;

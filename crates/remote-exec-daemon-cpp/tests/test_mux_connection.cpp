@@ -573,7 +573,7 @@ void test_known_fatal_stops_business_dispatch_in_the_same_batch() {
     metadata.daemon_instance_id = "fatal-instance";
     metadata.capabilities = DaemonCapabilities();
     AppSandboxState sandbox;
-    MuxRpc rpc(config, metadata, sandbox);
+    MuxRpc rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
     MuxSession::Options options;
     options.config = &config;
     options.metadata = &metadata;
@@ -906,7 +906,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     metadata.daemon_instance_id = "candidate-instance";
     metadata.capabilities = DaemonCapabilities();
     AppSandboxState sandbox;
-    MuxRpc rpc(config, metadata, sandbox);
+    MuxRpc rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
     EventLoop loop;
     BlockingPool pool(1U, 32U);
     MuxService service(config, metadata, nullptr, &pool, {&loop}, [](std::size_t) {}, &rpc);
@@ -937,7 +937,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     TEST_ASSERT(!service.observe("same-owner")); // Hello installed no owner.
     activate_candidate(old, old_fd, 1U, welcome_old);
     const auto incumbent = service.observe("same-owner");
-    TEST_ASSERT(incumbent && incumbent->valid.load());
+    TEST_ASSERT(incumbent && incumbent->available());
     auto queue_write = [&](Connection& client, SOCKET fd, const std::string& path) {
         std::uint32_t stream;
         TEST_ASSERT(client.open_stream(&stream));
@@ -985,7 +985,7 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
     std::vector<std::uint8_t> first_welcome, stale_welcome;
     const auto first_fd = candidate(2U, first, &first_welcome);
     const auto stale_fd = candidate(3U, stale, &stale_welcome);
-    TEST_ASSERT(service.observe("same-owner") == incumbent && incumbent->valid.load());
+    TEST_ASSERT(service.observe("same-owner") == incumbent && incumbent->available());
     native_ping(old, old_fd, 883U); // Mere candidates did not fence the valid link.
     {
         PoolGate gate(pool, 1U);
@@ -993,8 +993,8 @@ void test_candidate_commit_fences_queued_rpc_without_renewing_owner() {
         reset_pending_events();
         activate_candidate(first, first_fd, 1U, first_welcome);
         const auto replacement = service.observe("same-owner");
-        TEST_ASSERT(replacement && replacement != incumbent && !incumbent->valid.load());
-        TEST_ASSERT(replacement->owner == incumbent->owner && !incumbent->owner->expired.load());
+        TEST_ASSERT(replacement && replacement != incumbent && !incumbent->available());
+        TEST_ASSERT(replacement->owner == incumbent->owner && !incumbent->owner->is_expired());
         gate.release();
         const auto drained = std::make_shared<std::promise<void>>();
         auto ready = drained->get_future();
@@ -1200,7 +1200,7 @@ void test_handshake_control_and_metadata() {
     metadata.capabilities.supports_pty = false;
 
     AppSandboxState sandbox;
-    MuxRpc mux_rpc(config, metadata, sandbox);
+    MuxRpc mux_rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
 
     EventLoop loop;
     TEST_ASSERT(loop.valid());
@@ -1949,7 +1949,7 @@ void test_transcript_sink_over_mux() {
     metadata.capabilities.supports_pty = false;
 
     AppSandboxState sandbox;
-    MuxRpc mux_rpc(config, metadata, sandbox);
+    MuxRpc mux_rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
 
     EventLoop loop;
     TEST_ASSERT(loop.valid());
@@ -2157,7 +2157,7 @@ void test_transcript_rotation_releases_quota_over_mux() {
         metadata.capabilities = DaemonCapabilities();
 
         AppSandboxState sandbox;
-        MuxRpc mux_rpc(config, metadata, sandbox);
+        MuxRpc mux_rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
         EventLoop loop;
         TEST_ASSERT(loop.valid());
         std::vector<EventLoop*> loops;
@@ -2433,7 +2433,7 @@ void test_transfer_roundtrip_over_mux() {
     metadata.capabilities.supports_pty = false;
 
     AppSandboxState sandbox;
-    MuxRpc mux_rpc(config, metadata, sandbox);
+    MuxRpc mux_rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
 
     EventLoop loop;
     TEST_ASSERT(loop.valid());
@@ -2900,7 +2900,7 @@ void test_exec_rpc_over_mux() {
     metadata.capabilities.supports_pty = true;
 
     AppSandboxState sandbox;
-    MuxRpc mux_rpc(config, metadata, sandbox);
+    MuxRpc mux_rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
 
     EventLoop loop;
     TEST_ASSERT(loop.valid());
@@ -3764,7 +3764,7 @@ void test_exec_session_can_run_on_a_different_loop_than_its_mux_connection() {
     metadata.capabilities.supports_pty = true;
 
     AppSandboxState sandbox;
-    MuxRpc mux_rpc(config, metadata, sandbox);
+    MuxRpc mux_rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
     EventLoop session_loop;
     EventLoop connection_loop;
     TEST_ASSERT(session_loop.valid());
@@ -4609,7 +4609,7 @@ static void test_ownership_quotas() {
 
     const auto transcript_owner = std::make_shared<MuxBrokerOwner>("broker-a");
     ownership.expire_owner(transcript_owner);
-    TEST_ASSERT(transcript_owner->expired.load());
+    TEST_ASSERT(transcript_owner->is_expired());
 
     std::shared_ptr<MuxOwnership> registry_ownership(new MuxOwnership(1UL));
     std::shared_ptr<MuxForwardRegistry> registry(
@@ -4898,7 +4898,7 @@ void test_forward_listeners_follow_configured_retention() {
         // renew a listener whose forward ID was never registered again.
         on_loop(loop, [&]() {
             service.expire_owners_for_testing(orphaned + ttl_ms + 1U);
-            TEST_ASSERT(!owner->expired.load());
+            TEST_ASSERT(!owner->is_expired());
             service.expire_detached_forwards_for_testing(orphaned + ttl_ms + 1U);
         });
         UniqueSocket released(bind_port_forward_socket(endpoint, "tcp"));
@@ -4950,9 +4950,9 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     // Stop servicing the transport while it stays open: daemon probes must
     // produce a real close and only then begin the independent TTL.
     const auto deadline = platform::monotonic_ms() + test_assert::timeout_ms(8000UL);
-    while (!silent_owner->expired.load() && platform::monotonic_ms() < deadline)
+    while (!silent_owner->is_expired() && platform::monotonic_ms() < deadline)
         platform::sleep_ms(2U);
-    TEST_ASSERT(silent_owner->expired.load());
+    TEST_ASSERT(silent_owner->is_expired());
     close_socket(silent_fd);
     Connection responsive(Mode::Client);
     const auto responsive_fd = connect_mux_service(service, loop, 2U, "responsive", responsive);
@@ -4964,7 +4964,7 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
         native_ping(responsive, responsive_fd, 123U);
         platform::sleep_ms(5U);
     }
-    TEST_ASSERT(!responsive_owner->expired.load());
+    TEST_ASSERT(!responsive_owner->is_expired());
     on_loop(loop, [&]() {
         service.close_all();
         loop.stop();
@@ -4992,18 +4992,18 @@ void test_broker_liveness_and_disconnected_owner_deadlines() {
     clock.on_closed(10U);
     const auto after = platform::monotonic_ms();
     clock.expire_owners_for_testing(after + 3599000U);
-    TEST_ASSERT(!old->expired.load());
+    TEST_ASSERT(!old->is_expired());
     TEST_ASSERT_EQ((install(11U)), (old));
     clock.on_closed(10U); // Late closure of replaced connection has no authority.
     clock.expire_owners_for_testing(after + 3600001U);
-    TEST_ASSERT(!old->expired.load());
+    TEST_ASSERT(!old->is_expired());
     clock.on_closed(11U);
     clock.expire_owners_for_testing(platform::monotonic_ms() + 3600001U);
-    TEST_ASSERT(old->expired.load());
+    TEST_ASSERT(old->is_expired());
     const auto replacement = install(12U);
-    TEST_ASSERT(replacement != old && !replacement->expired.load());
+    TEST_ASSERT(replacement != old && !replacement->is_expired());
     clock.on_closed(11U);
-    TEST_ASSERT(!replacement->expired.load());
+    TEST_ASSERT(!replacement->is_expired());
     clock.close_all();
 }
 
@@ -5063,7 +5063,7 @@ void test_exec_global_cap_reports_daemon_details() {
         request.tty = tty;
         exec.start_async(
             remote_exec::wire::ExecOpen::start(std::move(request)),
-            owner,
+            test_mux_peer::connection_lease(owner),
             [promise](const ExecRpcOutcome& outcome) { promise->set_value(outcome); }
         );
         TEST_ASSERT_EQ(
@@ -5072,7 +5072,10 @@ void test_exec_global_cap_reports_daemon_details() {
         );
         const auto result = future.get();
         if (!result.has_error)
-            TEST_ASSERT(exec.adopt_session(result.response.daemon_session_id, owner));
+            TEST_ASSERT(exec.adopt_session(
+                result.response.daemon_session_id,
+                test_mux_peer::connection_lease(owner)
+            ));
         return result;
     };
     auto touch = [&exec](const std::string& id, const ExecOwner& owner) {
@@ -5080,9 +5083,12 @@ void test_exec_global_cap_reports_daemon_details() {
         request.daemon_session_id = id;
         const auto promise = std::make_shared<std::promise<ExecRpcOutcome>>();
         auto future = promise->get_future();
-        write_exec_service(exec, request, owner, [promise](const ExecRpcOutcome& outcome) {
-            promise->set_value(outcome);
-        });
+        write_exec_service(
+            exec,
+            request,
+            test_mux_peer::connection_lease(owner),
+            [promise](const ExecRpcOutcome& outcome) { promise->set_value(outcome); }
+        );
         TEST_ASSERT_EQ(
             (future.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
             (std::future_status::ready)
@@ -5104,21 +5110,19 @@ void test_exec_global_cap_reports_daemon_details() {
         const auto provisional = control_result([&](const ExecCallback& done) {
             remote_exec::wire::ExecStartRequest request;
             request.cmd = "sleep 30";
-            exec.start_async(
-                remote_exec::wire::ExecOpen::start(std::move(request)),
-                owner_a,
-                done,
-                lease
-            );
+            exec.start_async(remote_exec::wire::ExecOpen::start(std::move(request)), lease, done);
         });
         TEST_ASSERT(!provisional.has_error);
         RpcFailure error;
-        const auto output =
-            exec.authorized_output(provisional.response.daemon_session_id, owner_a, &error);
+        const auto output = exec.authorized_output(
+            provisional.response.daemon_session_id,
+            test_mux_peer::connection_lease(owner_a),
+            &error
+        );
         TEST_ASSERT(output);
         TEST_ASSERT(!touch(provisional.response.daemon_session_id, owner_a).has_error);
-        lease->valid.store(false);
-        TEST_ASSERT(!exec.adopt_session(provisional.response.daemon_session_id, owner_a, lease));
+        lease->revoke();
+        TEST_ASSERT(!exec.adopt_session(provisional.response.daemon_session_id, lease));
         const auto abandoned = std::make_shared<std::promise<void>>();
         auto finished = abandoned->get_future();
         exec.abandon_async(provisional.response.daemon_session_id, [abandoned]() {
@@ -5141,11 +5145,10 @@ void test_exec_global_cap_reports_daemon_details() {
         request.cmd = "touch " + test_fs::name_string("replaced-pool-job-started");
         exec.start_async(
             remote_exec::wire::ExecOpen::start(std::move(request)),
-            owner_a,
-            [reply](const ExecRpcOutcome& result) { reply->set_value(result); },
-            lease
+            lease,
+            [reply](const ExecRpcOutcome& result) { reply->set_value(result); }
         );
-        on_loop(loop, [&]() { lease->valid.store(false); });
+        on_loop(loop, [&]() { lease->revoke(); });
         blocked.release();
         TEST_ASSERT_EQ(
             (outcome.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
@@ -5161,25 +5164,46 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto first = start("sleep 30", owner_a);
     TEST_ASSERT(!first.has_error);
     RpcFailure auth_error;
-    TEST_ASSERT(exec.authorized_output(first.response.daemon_session_id, owner_a, &auth_error));
-    TEST_ASSERT(!exec.authorized_output(first.response.daemon_session_id, owner_b, &auth_error));
+    const auto revoked_lease = test_mux_peer::connection_lease(owner_a);
+    revoked_lease->revoke();
+    TEST_ASSERT(
+        !exec.authorized_output(first.response.daemon_session_id, revoked_lease, &auth_error)
+    );
+    TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::DaemonUnavailable));
+    TEST_ASSERT(!exec.authorized_output(first.response.daemon_session_id, {}, &auth_error));
+    TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::DaemonUnavailable));
+    // Losing the old connection does not retire its owner's retained source.
+    TEST_ASSERT(exec.authorized_output(
+        first.response.daemon_session_id,
+        test_mux_peer::connection_lease(owner_a),
+        &auth_error
+    ));
+    TEST_ASSERT(!exec.authorized_output(
+        first.response.daemon_session_id,
+        test_mux_peer::connection_lease(owner_b),
+        &auth_error
+    ));
     TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::Unauthorized));
     const auto other_generation = std::make_shared<MuxBrokerOwner>(owner_a->principal);
-    TEST_ASSERT(
-        !exec.authorized_output(first.response.daemon_session_id, other_generation, &auth_error)
-    );
+    TEST_ASSERT(!exec.authorized_output(
+        first.response.daemon_session_id,
+        test_mux_peer::connection_lease(other_generation),
+        &auth_error
+    ));
     TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::Unauthorized));
     const auto wrong_generation_touch = touch(first.response.daemon_session_id, other_generation);
     TEST_ASSERT(
         wrong_generation_touch.has_error
         && wrong_generation_touch.error.code == remote_exec::contract::RpcErrorCode::Unauthorized
     );
-    TEST_ASSERT(!exec.authorized_output("missing", owner_a, &auth_error));
+    TEST_ASSERT(
+        !exec.authorized_output("missing", test_mux_peer::connection_lease(owner_a), &auth_error)
+    );
     TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::UnknownSession));
     const auto missing_session_release = control_result([&](const ExecCallback& done) {
         exec.release_async(
             "missing",
-            owner_a,
+            test_mux_peer::connection_lease(owner_a),
             remote_exec::wire::ExecReleaseMode::abandon(
                 remote_exec::wire::ExecCloseCause::Abandoned
             ),
@@ -5195,7 +5219,7 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto unauthorized_stop = control_result([&](const ExecCallback& done) {
         exec.stop_async(
             first.response.daemon_session_id,
-            owner_b,
+            test_mux_peer::connection_lease(owner_b),
             remote_exec::wire::ExecCloseCause::Cancelled,
             done
         );
@@ -5207,7 +5231,7 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto unauthorized_release = control_result([&](const ExecCallback& done) {
         exec.release_async(
             first.response.daemon_session_id,
-            owner_b,
+            test_mux_peer::connection_lease(owner_b),
             remote_exec::wire::ExecReleaseMode::abandon(
                 remote_exec::wire::ExecCloseCause::Abandoned
             ),
@@ -5233,37 +5257,33 @@ void test_exec_global_cap_reports_daemon_details() {
             request.cmd = "touch " + test_fs::name_string("replaced-lease-started");
             exec.start_async(
                 remote_exec::wire::ExecOpen::start(std::move(request)),
-                owner_a,
-                [replies](const ExecRpcOutcome& result) { replies[0]->set_value(result); },
-                lease
+                lease,
+                [replies](const ExecRpcOutcome& result) { replies[0]->set_value(result); }
             );
             ExecInputRequest write;
             write.daemon_session_id = first.response.daemon_session_id;
             write_exec_service(
                 exec,
                 write,
-                owner_a,
+                lease,
                 [replies](const ExecRpcOutcome& result) { replies[1]->set_value(result); },
-                DEFAULT_REQUEST_TIMEOUT_MS,
-                lease
+                DEFAULT_REQUEST_TIMEOUT_MS
             );
             exec.stop_async(
                 first.response.daemon_session_id,
-                owner_a,
+                lease,
                 remote_exec::wire::ExecCloseCause::Cancelled,
-                [replies](const ExecRpcOutcome& result) { replies[2]->set_value(result); },
-                lease
+                [replies](const ExecRpcOutcome& result) { replies[2]->set_value(result); }
             );
             exec.release_async(
                 first.response.daemon_session_id,
-                owner_a,
+                lease,
                 remote_exec::wire::ExecReleaseMode::abandon(
                     remote_exec::wire::ExecCloseCause::Abandoned
                 ),
-                [replies](const ExecRpcOutcome& result) { replies[3]->set_value(result); },
-                lease
+                [replies](const ExecRpcOutcome& result) { replies[3]->set_value(result); }
             );
-            lease->valid.store(false);
+            lease->revoke();
         });
         for (auto& outcome : outcomes) {
             TEST_ASSERT_EQ(
@@ -5294,7 +5314,7 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto replacement = start("sleep 30", owner_a);
     TEST_ASSERT(!replacement.has_error);
     TEST_ASSERT(!exec.find_output(first.response.daemon_session_id));
-    owner_a->expired.store(true);
+    owner_a->expire();
     const auto evicted = std::make_shared<std::promise<void>>();
     auto evicted_ready = evicted->get_future();
     exec.evict_owner_async(owner_a, [evicted]() { evicted->set_value(); });
@@ -5329,15 +5349,21 @@ void test_exec_global_cap_reports_daemon_details() {
     write.chars = std::string(1024U * 1024U, 'x');
     const auto written = std::make_shared<std::promise<ExecRpcOutcome>>();
     auto written_ready = written->get_future();
-    write_exec_service(exec, write, owner_b, [written](const ExecRpcOutcome& outcome) {
-        written->set_value(outcome);
-    });
+    write_exec_service(
+        exec,
+        write,
+        test_mux_peer::connection_lease(owner_b),
+        [written](const ExecRpcOutcome& outcome) { written->set_value(outcome); }
+    );
     write.chars.clear();
     const auto queued = std::make_shared<std::promise<ExecRpcOutcome>>();
     auto queued_ready = queued->get_future();
-    write_exec_service(exec, write, owner_b, [queued](const ExecRpcOutcome& outcome) {
-        queued->set_value(outcome);
-    });
+    write_exec_service(
+        exec,
+        write,
+        test_mux_peer::connection_lease(owner_b),
+        [queued](const ExecRpcOutcome& outcome) { queued->set_value(outcome); }
+    );
     const auto unrelated = std::make_shared<std::promise<void>>();
     auto unrelated_ready = unrelated->get_future();
     TEST_ASSERT(pool.post([unrelated]() { unrelated->set_value(); }));
@@ -5351,18 +5377,22 @@ void test_exec_global_cap_reports_daemon_details() {
     TEST_ASSERT(written_ready.get().has_error);
     TEST_ASSERT(!touch(tty.response.daemon_session_id, owner_b).has_error);
     const auto old_owner = owner_b;
-    old_owner->expired.store(true);
+    old_owner->expire();
     const auto expired_touch = touch(tty.response.daemon_session_id, old_owner);
     TEST_ASSERT(
         expired_touch.has_error
         && expired_touch.error.code == remote_exec::contract::RpcErrorCode::DaemonUnavailable
     );
-    TEST_ASSERT(!exec.authorized_output(tty.response.daemon_session_id, old_owner, &auth_error));
+    TEST_ASSERT(!exec.authorized_output(
+        tty.response.daemon_session_id,
+        test_mux_peer::connection_lease(old_owner),
+        &auth_error
+    ));
     TEST_ASSERT_EQ((auth_error.code), (remote_exec::contract::RpcErrorCode::DaemonUnavailable));
     const auto expired_stop = control_result([&](const ExecCallback& done) {
         exec.stop_async(
             tty.response.daemon_session_id,
-            old_owner,
+            test_mux_peer::connection_lease(old_owner),
             remote_exec::wire::ExecCloseCause::Cancelled,
             done
         );
@@ -5374,7 +5404,7 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto expired_release = control_result([&](const ExecCallback& done) {
         exec.release_async(
             tty.response.daemon_session_id,
-            old_owner,
+            test_mux_peer::connection_lease(old_owner),
             remote_exec::wire::ExecReleaseMode::abandon(
                 remote_exec::wire::ExecCloseCause::Abandoned
             ),
@@ -5417,7 +5447,7 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto retirement = control_result([&](const ExecCallback& done) {
         exec.release_async(
             cleanup_source.response.daemon_session_id,
-            new_owner,
+            test_mux_peer::connection_lease(new_owner),
             remote_exec::wire::ExecReleaseMode::committed(cleanup_replay->terminal()->final_offset),
             done
         );
@@ -5433,7 +5463,7 @@ void test_exec_global_cap_reports_daemon_details() {
     const auto missing_release = control_result([&](const ExecCallback& done) {
         exec.release_async(
             cleanup_source.response.daemon_session_id,
-            new_owner,
+            test_mux_peer::connection_lease(new_owner),
             remote_exec::wire::ExecReleaseMode::abandon(
                 remote_exec::wire::ExecCloseCause::Abandoned
             ),
@@ -5469,7 +5499,7 @@ void test_forward_quota_details_over_mux() {
     metadata.capabilities = DaemonCapabilities();
 
     AppSandboxState sandbox;
-    MuxRpc mux_rpc(config, metadata, sandbox);
+    MuxRpc mux_rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
     EventLoop loop;
     TEST_ASSERT(loop.valid());
     std::vector<EventLoop*> loops;
@@ -5605,7 +5635,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
         metadata.capabilities = DaemonCapabilities();
 
         AppSandboxState sandbox;
-        MuxRpc mux_rpc(config, metadata, sandbox);
+        MuxRpc mux_rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
         EventLoop loop;
         TEST_ASSERT(loop.valid());
         std::vector<EventLoop*> loops;

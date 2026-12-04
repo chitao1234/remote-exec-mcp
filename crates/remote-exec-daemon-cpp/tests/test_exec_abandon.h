@@ -111,13 +111,16 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
         request.tty = false;
         exec.start_async(
             remote_exec::wire::ExecOpen::start(std::move(request)),
-            broker,
+            test_mux_peer::connection_lease(broker),
             [done](const ExecRpcOutcome& outcome) { done->set_value(outcome); }
         );
         TEST_ASSERT_EQ((result.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
         const auto outcome = result.get();
         TEST_ASSERT(!outcome.has_error);
-        TEST_ASSERT(exec.adopt_session(outcome.response.daemon_session_id, broker));
+        TEST_ASSERT(exec.adopt_session(
+            outcome.response.daemon_session_id,
+            test_mux_peer::connection_lease(broker)
+        ));
         return outcome.response.daemon_session_id;
     };
     for (unsigned scenario = 0U; scenario < 3U; ++scenario) {
@@ -138,7 +141,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
         auto stop = stopped->get_future();
         exec.stop_async(
             id,
-            broker,
+            test_mux_peer::connection_lease(broker),
             remote_exec::wire::ExecCloseCause::Cancelled,
             [stopped](const ExecRpcOutcome& result) {
                 TEST_ASSERT(!result.has_error);
@@ -163,7 +166,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
         if (scenario == 0U) {
             exec.release_async(
                 id,
-                broker,
+                test_mux_peer::connection_lease(broker),
                 remote_exec::wire::ExecReleaseMode::abandon(
                     remote_exec::wire::ExecCloseCause::Abandoned
                 ),
@@ -173,7 +176,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
                 }
             );
         } else if (scenario == 1U) {
-            broker->expired.store(true);
+            broker->expire();
             exec.evict_owner_async(broker, [released]() { released->set_value(); });
         } else {
             // Production performs final synchronous shutdown after its loop
@@ -209,7 +212,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
             auto cleaned = cleanup->get_future();
             exec.release_async(
                 next,
-                broker,
+                test_mux_peer::connection_lease(broker),
                 remote_exec::wire::ExecReleaseMode::committed(4U),
                 [cleanup](const ExecRpcOutcome& result) {
                     TEST_ASSERT(!result.has_error);

@@ -478,7 +478,7 @@ inline void failed_activation_notification_keeps_the_committed_connection() {
     on_loop(loop, [&]() {
         TEST_ASSERT(activated == 1U && !closed);
         const auto lease = service.observe("result-broker");
-        TEST_ASSERT(lease && lease->valid.load());
+        TEST_ASSERT(lease && lease->available());
         service.close_all();
         loop.stop();
     });

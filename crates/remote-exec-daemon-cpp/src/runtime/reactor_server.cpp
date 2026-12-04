@@ -710,7 +710,7 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         config_.max_sessions_per_broker,
         mux_loops
     ));
-    mux_rpc_.reset(new MuxRpc(config_, metadata_, sandbox_));
+    mux_rpc_.reset(new MuxRpc(config_, metadata_, paths));
 #ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     if (!config_.exec_output_dir.empty()) {
         TranscriptStore::Config transcript_config;

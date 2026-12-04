@@ -101,7 +101,7 @@ public:
         : pool(value), loop(owner), lease(identity), importing(receiving),
           protocol_minor(protocol_minor), stream_id(stream_id),
           stop(new transfer_stream::StopSignal([identity]() {
-              return !identity || !identity->valid.load() || identity->owner->expired.load();
+              return !identity || !identity->available();
           })) {}
 
     void submit(const std::shared_ptr<TransferWork>& work) {

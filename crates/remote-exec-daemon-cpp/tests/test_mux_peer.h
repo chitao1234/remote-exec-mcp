@@ -51,6 +51,22 @@ struct MuxSessionTestAccess {
 // Production code retains ownership of every real session, worker and socket.
 namespace test_mux_peer {
 
+inline PathResolutionContext path_context(
+    const DaemonConfig& config,
+    const AppSandboxState& sandbox
+) {
+    return PathResolutionContext(
+        config.default_workdir,
+        config.windows_posix_root,
+        sandbox.active(),
+        config.posix_filename_encoding
+    );
+}
+
+inline std::shared_ptr<MuxConnectionLease> connection_lease(const ExecOwner& owner) {
+    return std::make_shared<MuxConnectionLease>(1U, owner);
+}
+
 using remote_exec::contract::MessageKind;
 using remote_exec::mux::Connection;
 using remote_exec::mux::Event;
@@ -791,17 +807,16 @@ inline void send_exec_control(
 inline std::shared_ptr<ExecRequestInterest> write_exec_service(
     ExecService& exec,
     const ExecInputRequest& request,
-    const ExecOwner& owner,
+    const std::shared_ptr<MuxConnectionLease>& lease,
     const ExecCallback& done,
-    unsigned long timeout = DEFAULT_REQUEST_TIMEOUT_MS,
-    const std::shared_ptr<MuxConnectionLease>& lease = {}
+    unsigned long timeout = DEFAULT_REQUEST_TIMEOUT_MS
 ) {
     remote_exec::wire::ExecWriteStart start = request;
     start.content_bytes = request.chars.size();
     const auto bytes = std::make_shared<const std::string>(request.chars);
     return exec.open_input_async(
         start,
-        owner,
+        lease,
         [&exec, bytes](const std::shared_ptr<ExecControlWork>& input) {
             if (bytes->empty())
                 exec.finish_input_async(input);
@@ -812,8 +827,7 @@ inline std::shared_ptr<ExecRequestInterest> write_exec_service(
                 });
         },
         done,
-        timeout,
-        lease
+        timeout
     );
 }
 

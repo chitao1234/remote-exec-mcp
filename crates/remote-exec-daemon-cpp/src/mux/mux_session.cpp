@@ -35,12 +35,8 @@ using namespace mux_session_detail;
 // Lives across spawn callbacks and connection teardown. The broker takes over
 // only after its complete ExecTakeover; until then this guard owns retirement.
 struct ExecStartup {
-    ExecStartup(
-        ExecService* value,
-        const ExecOwner& identity,
-        const std::shared_ptr<MuxConnectionLease>& connection
-    )
-        : service(value), owner(identity), lease(connection), phase(Phase::Pending) {}
+    ExecStartup(ExecService* value, const std::shared_ptr<MuxConnectionLease>& connection)
+        : service(value), lease(connection), phase(Phase::Pending) {}
     ~ExecStartup() { abandon(); }
     void created(const std::string& id) {
         {
@@ -51,9 +47,9 @@ struct ExecStartup {
     }
     bool adopt() {
         std::lock_guard<std::mutex> lock(mutex);
-        if (phase != Phase::Pending || session_id.empty() || (owner && owner->expired.load()))
+        if (phase != Phase::Pending || session_id.empty())
             return false;
-        if (!service->adopt_session(session_id, owner, lease))
+        if (!service->adopt_session(session_id, lease))
             return false;
         phase = Phase::Adopted;
         return true;
@@ -79,7 +75,6 @@ struct ExecStartup {
     }
     std::mutex mutex;
     ExecService* service;
-    ExecOwner owner;
     std::shared_ptr<MuxConnectionLease> lease;
     std::string session_id;
     enum class Phase : std::uint8_t { Pending, Abandoned, Adopted };
@@ -519,6 +514,8 @@ void MuxSession::on_connection_closed() {
     if (closed_)
         return;
     closed_ = true;
+    if (options_.connection_lease)
+        options_.connection_lease->revoke();
     if (options_.loop != nullptr) {
         for (std::map<std::uint32_t, EventLoop::Timer>::iterator it = rpc_timers_.begin();
              it != rpc_timers_.end();
@@ -703,9 +700,12 @@ bool MuxSession::handle_activate(const OwnedBytes& body) {
                                                     );
     if (!options_.connection_lease)
         return false;
-    options_.broker_owner = options_.connection_lease->owner;
     if (forward_)
-        forward_->set_owner(options_.broker_owner->token, options_.ownership, protocol_minor_);
+        forward_->set_owner(
+            options_.connection_lease->owner->token,
+            options_.ownership,
+            protocol_minor_
+        );
     handshake_ = Handshake::Active;
     remote_exec::wire::Activated activated;
     activated.connection_id = candidate_id_;
@@ -959,7 +959,7 @@ void MuxSession::dispatch_request(
     if (options_.dispatched_for_testing)
         options_.dispatched_for_testing();
 #endif
-    if (!options_.connection_lease || !options_.connection_lease->valid.load()) {
+    if (!options_.connection_lease || !options_.connection_lease->available()) {
         request_close();
         return;
     }
@@ -1063,8 +1063,7 @@ void MuxSession::dispatch_typed_rpc(
         [rpc, pool, loop, weak, stream_id, kind, request_body, minor, interest, lease]() {
             // Worker jobs own values and cancellation interest, never the loop's
             // session. Only the completion posted to that loop may lock it.
-            if (interest->cancelled.load() || !lease || !lease->valid.load()
-                || lease->owner->expired.load())
+            if (interest->cancelled.load() || !lease || !lease->available())
                 return;
             auto body = request_body->take();
             if (interest->cancelled.load())
@@ -1080,7 +1079,7 @@ void MuxSession::dispatch_typed_rpc(
             }
             loop->post([weak, stream_id, kind, result, interest, lease]() {
                 const auto self = weak.lock();
-                if (!self || self->closed_ || interest->cancelled.load() || !lease->valid.load())
+                if (!self || self->closed_ || interest->cancelled.load() || !lease->available())
                     return;
                 const auto request = self->streams_.find(stream_id);
                 if (request == self->streams_.end() || request->second.interest != interest)
@@ -1335,7 +1334,7 @@ void MuxSession::dispatch_exec_attach(
     RpcFailure auth_error;
     const auto output = options_.exec->authorized_output(
         attach.daemon_session_id,
-        options_.broker_owner,
+        options_.connection_lease,
         &auth_error
     );
     if (!output) {
@@ -1542,7 +1541,7 @@ void MuxSession::process_exec_attach_input(std::uint32_t stream_id) {
     const auto found = exec_attaches_.find(stream_id);
     if (found == exec_attaches_.end())
         return;
-    if (!options_.connection_lease || !options_.connection_lease->valid.load()) {
+    if (!options_.connection_lease || !options_.connection_lease->available()) {
         request_close();
         return;
     }
@@ -1708,7 +1707,7 @@ void MuxSession::dispatch_exec_input(std::uint32_t id, const OwnedBytes& body) {
     const std::weak_ptr<ExecInputState> input = state;
     streams_[id].interest = options_.exec->open_input_async(
         state->request,
-        options_.broker_owner,
+        options_.connection_lease,
         [weak, id, input](const std::shared_ptr<ExecControlWork>& lease) {
             const auto self = weak.lock();
             const auto state = input.lock();
@@ -1744,7 +1743,6 @@ void MuxSession::dispatch_exec_input(std::uint32_t id, const OwnedBytes& body) {
             self->streams_.erase(id);
         },
         timeout,
-        options_.connection_lease,
         loop
     );
 }
@@ -1879,9 +1877,7 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
             }
         );
     }
-    const auto owning_broker = options_.broker_owner;
-    const auto startup =
-        std::make_shared<ExecStartup>(options_.exec, owning_broker, options_.connection_lease);
+    const auto startup = std::make_shared<ExecStartup>(options_.exec, options_.connection_lease);
     if (startup)
         streams_[stream_id].startup = startup;
     ExecCallback done = [weak, stream_id, startup](const ExecRpcOutcome& outcome) {
@@ -1936,9 +1932,8 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
 
     streams_[stream_id].interest = options_.exec->start_async(
         std::move(start),
-        options_.broker_owner,
-        done,
         options_.connection_lease,
+        done,
         options_.loop,
         [startup](const std::string& id) {
             if (startup)
@@ -2052,22 +2047,15 @@ void MuxSession::dispatch_exec_control(
         waiter = std::make_shared<ExecCallback>(waiting_done);
         options_.exec->release_async(
             release.daemon_session_id,
-            options_.broker_owner,
+            options_.connection_lease,
             release.mode,
             {},
-            options_.connection_lease,
             waiter,
             loop
         );
     } else
-        options_.exec->stop_async(
-            stop.daemon_session_id,
-            options_.broker_owner,
-            stop.cause,
-            done,
-            options_.connection_lease,
-            loop
-        );
+        options_.exec
+            ->stop_async(stop.daemon_session_id, options_.connection_lease, stop.cause, done, loop);
 }
 
 void MuxSession::send_error(

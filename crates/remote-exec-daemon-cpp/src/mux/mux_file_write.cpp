@@ -84,7 +84,7 @@ void MuxSession::dispatch_file_write(std::uint32_t stream_id, const OwnedBytes& 
         return;
     }
     if (!options_.pool || !options_.loop || !options_.mux_rpc || !options_.connection_lease
-        || !options_.connection_lease->valid.load()) {
+        || !options_.connection_lease->available()) {
         fail_file_write(
             stream_id,
             write_error(
@@ -188,7 +188,7 @@ void MuxSession::run_file_write(std::uint32_t stream_id) {
         options_.pool->post([weak, backend, work, request, lease, rpc, loop, minor, stream_id]() {
             if (backend->cancelled.load())
                 return;
-            if (!lease->valid.load() || lease->owner->expired.load())
+            if (!lease->available())
                 work->error.reset(new RpcFailure(write_error(
                     remote_exec::contract::RpcErrorCode::DaemonUnavailable,
                     "file write connection owner is no longer active"

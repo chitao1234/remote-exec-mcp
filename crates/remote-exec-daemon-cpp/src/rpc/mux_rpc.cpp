@@ -188,20 +188,13 @@ void MuxRpc::Result::defer_cleanup(BlockingPool* pool) {
 MuxRpc::MuxRpc(
     const DaemonConfig& config,
     const AppMetadata& metadata,
-    const AppSandboxState& sandbox
+    const PathResolutionContext& paths
 )
     : target_(config.target),
       daemon_id_(config.daemon_id.empty() ? config.target : config.daemon_id),
       daemon_instance_id_(metadata.daemon_instance_id), hostname_(metadata.hostname),
       capabilities_(metadata.capabilities), allow_apply_patch_(config.allow_apply_patch),
-      yield_time_(config.yield_time), windows_posix_root_(config.windows_posix_root),
-      paths_(
-          config.default_workdir,
-          config.windows_posix_root,
-          sandbox.active(),
-          config.posix_filename_encoding
-      ),
-      text_decode_(), patch_options_() {
+      yield_time_(config.yield_time), paths_(paths), text_decode_(), patch_options_() {
     text_decode_.allow_encoding_autodetect =
         config.experimental_apply_patch_target_encoding_autodetect;
     patch_options_.allow_encoding_autodetect =
@@ -413,7 +406,7 @@ MuxRpc::Result MuxRpc::patch_apply(
             resolved_workdir,
             TextView(reinterpret_cast<const char*>(request.patch.data), request.patch.size),
             &authority,
-            windows_posix_root_,
+            paths_.windows_posix_root,
             patch_options_
         );
         remote_exec::wire::PatchApplyResponse response;

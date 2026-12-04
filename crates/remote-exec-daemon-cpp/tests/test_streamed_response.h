@@ -27,7 +27,7 @@ struct ConnectionHarness {
         config.target = "streamed-response";
         config.daemon_id = config.target;
         metadata.daemon_instance_id = "streamed-instance";
-        rpc.reset(new MuxRpc(config, metadata, sandbox));
+        rpc.reset(new MuxRpc(config, metadata, test_mux_peer::path_context(config, sandbox)));
         SOCKET sockets[2];
         test_net::connected_pair(sockets);
         peer.reset(sockets[1]);

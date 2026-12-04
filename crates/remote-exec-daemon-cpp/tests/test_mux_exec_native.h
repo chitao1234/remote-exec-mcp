@@ -60,7 +60,7 @@ inline void test_exec_native_lifecycle_over_mux() {
         metadata.default_shell = platform::resolve_default_shell("");
         metadata.capabilities = detect_daemon_capabilities(config);
         AppSandboxState sandbox;
-        MuxRpc rpc(config, metadata, sandbox);
+        MuxRpc rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
         EventLoop loop;
         BlockingPool pool(1U, 32U);
         PathResolutionContext paths(config.default_workdir, config.windows_posix_root, nullptr);

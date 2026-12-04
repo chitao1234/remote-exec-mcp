@@ -80,7 +80,7 @@ inline void test_exec_shutdown_discards_unadopted_start() {
         bool delivered = false;
         exec.start_async(
             remote_exec::wire::ExecOpen::start(std::move(request)),
-            broker,
+            test_mux_peer::connection_lease(broker),
             [&](const ExecRpcOutcome&) { delivered = true; }
         );
         TEST_ASSERT_EQ(
@@ -173,7 +173,7 @@ inline void test_exec_start_payload_ownership() {
             auto ready = done->get_future();
             exec.start_async(
                 remote_exec::wire::ExecOpen::start(std::move(request)),
-                broker,
+                test_mux_peer::connection_lease(broker),
                 [done](const ExecRpcOutcome& value) { done->set_value(value); }
             );
             return outcome(ready);
@@ -185,10 +185,11 @@ inline void test_exec_start_payload_ownership() {
             auto open = remote_exec::wire::ExecOpen::start(std::move(request));
             const auto done = std::make_shared<std::promise<ExecRpcOutcome>>();
             auto ready = done->get_future();
-            const auto interest =
-                exec.start_async(std::move(open), broker, [done](const ExecRpcOutcome& value) {
-                    done->set_value(value);
-                });
+            const auto interest = exec.start_async(
+                std::move(open),
+                test_mux_peer::connection_lease(broker),
+                [done](const ExecRpcOutcome& value) { done->set_value(value); }
+            );
             TEST_ASSERT(!open.as_start()); // Queue owns the sole wire payload.
             on_loop(loop, [&]() { interest->cancel(); });
             blocked.release();
@@ -223,7 +224,7 @@ inline void test_exec_start_payload_ownership() {
             auto ready = done->get_future();
             const auto interest = exec.start_async(
                 remote_exec::wire::ExecOpen::start(std::move(request)),
-                broker,
+                test_mux_peer::connection_lease(broker),
                 [done](const ExecRpcOutcome& value) { done->set_value(value); }
             );
             TEST_ASSERT_EQ(
@@ -280,7 +281,7 @@ inline void test_exec_start_payload_ownership() {
         TEST_ASSERT_EQ((start_workers.load()), (1U));
         TEST_ASSERT(!first.has_error);
         const auto id = first.response.daemon_session_id;
-        TEST_ASSERT(exec.adopt_session(id, broker));
+        TEST_ASSERT(exec.adopt_session(id, test_mux_peer::connection_lease(broker)));
         const auto source = exec.find_output(id);
         TEST_ASSERT(source && !source->terminal());
 
@@ -323,7 +324,7 @@ inline void test_exec_start_payload_ownership() {
             auto ready = done->get_future();
             const auto interest = exec.start_async(
                 remote_exec::wire::ExecOpen::start(std::move(request)),
-                broker,
+                test_mux_peer::connection_lease(broker),
                 [done](const ExecRpcOutcome& value) { done->set_value(value); }
             );
             const auto prepared = wait_prepared(interest);
@@ -351,7 +352,7 @@ inline void test_exec_start_payload_ownership() {
         auto ready = done->get_future();
         const auto interest = exec.start_async(
             remote_exec::wire::ExecOpen::start(std::move(request)),
-            broker,
+            test_mux_peer::connection_lease(broker),
             [done](const ExecRpcOutcome& value) { done->set_value(value); }
         );
         const auto prepared = wait_prepared(interest);
@@ -369,7 +370,7 @@ inline void test_exec_start_payload_ownership() {
         TEST_ASSERT(!spawned.has_error);
         TEST_ASSERT(prepared.expired());
         const auto spawned_id = spawned.response.daemon_session_id;
-        TEST_ASSERT(exec.adopt_session(spawned_id, broker));
+        TEST_ASSERT(exec.adopt_session(spawned_id, test_mux_peer::connection_lease(broker)));
         const auto output = exec.find_output(spawned_id);
         const auto deadline = platform::monotonic_ms() + 3000U;
         while (!output->terminal() && platform::monotonic_ms() < deadline)
@@ -383,7 +384,7 @@ inline void test_exec_start_payload_ownership() {
         auto finished_ready = finished->get_future();
         exec.release_async(
             spawned_id,
-            broker,
+            test_mux_peer::connection_lease(broker),
             remote_exec::wire::ExecReleaseMode::committed(output->terminal()->final_offset),
             [finished](const ExecRpcOutcome& value) { finished->set_value(value); }
         );

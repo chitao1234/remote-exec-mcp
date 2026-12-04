@@ -160,7 +160,7 @@ void MuxService::close_all() {
         for (auto& entry : current_) {
             ownership_->expire_owner(entry.second.owner);
             if (entry.second.lease)
-                entry.second.lease->valid.store(false);
+                entry.second.lease->revoke();
             if (entry.second.timer && !loops_.empty()) {
                 loops_[0]->cancel_timer(entry.second.timer);
             }
@@ -218,7 +218,7 @@ std::shared_ptr<MuxConnectionLease> MuxService::activate(
         if (current.timer && !loops_.empty())
             loops_[0]->cancel_timer(current.timer);
         if (current.lease)
-            current.lease->valid.store(false);
+            current.lease->revoke();
         if (current.connection_id && current.connection_id != id) {
             const auto old = active_.find(current.connection_id);
             if (old != active_.end())
@@ -326,7 +326,7 @@ void MuxService::on_closed(std::uint64_t id, const std::string& failure) {
                 continue;
             }
             if (current.lease)
-                current.lease->valid.store(false);
+                current.lease->revoke();
             current.connection_id = 0U;
             current.deadline_ms = platform::monotonic_ms() + broker_disconnect_ttl_ms_;
             if (!loops_.empty()) {

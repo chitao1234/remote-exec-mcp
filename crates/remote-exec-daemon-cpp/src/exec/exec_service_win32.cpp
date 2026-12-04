@@ -140,7 +140,7 @@ void ExecService::write_native_input(
 ) {
     work->phase = ExecControlWork::Phase::Running;
     const bool posted = pool_->post([this, session, work]() {
-        ExecRpcOutcome result = request_availability(session->owner, work->lease);
+        ExecRpcOutcome result = request_availability(work->lease);
         try {
             if (!result.has_error && work->interest->cancelled.load())
                 result = catalog_error(

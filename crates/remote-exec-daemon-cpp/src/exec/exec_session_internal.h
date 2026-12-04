@@ -96,10 +96,7 @@ struct ExecSession {
 namespace exec_service_detail {
 
 ExecRpcOutcome catalog_error(remote_exec::contract::RpcErrorCode code, const std::string& message);
-ExecRpcOutcome request_availability(
-    const ExecOwner& owner,
-    const std::shared_ptr<MuxConnectionLease>& lease
-);
+ExecRpcOutcome request_availability(const std::shared_ptr<MuxConnectionLease>& lease);
 ExecRpcOutcome outcome_from_exception(const char* route, const std::exception_ptr& error);
 
 } // namespace exec_service_detail

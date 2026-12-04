@@ -141,7 +141,7 @@ inline void run() {
             config.daemon_id
         );
         AppSandboxState sandbox;
-        MuxRpc rpc(config, metadata, sandbox);
+        MuxRpc rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
         MuxService service(config, metadata, &exec, &pool, {&loop}, [](std::size_t) {}, &rpc);
         std::thread owner([&]() { loop.run(); });
         Connection client(Mode::Client);

@@ -78,7 +78,6 @@ public:
         std::function<bool(std::uint32_t*)> open_stream;
         std::function<std::size_t(std::uint32_t)> queued_bytes;
         std::function<void(std::uint32_t, std::size_t)> consume;
-        std::shared_ptr<MuxBrokerOwner> broker_owner;
         std::function<void(const std::string&)> hello;
         std::function<std::shared_ptr<MuxConnectionLease>(const std::string&)> activate;
         // Once valid Activate has committed and its reply is transport-owned.

@@ -283,7 +283,7 @@ inline void run() {
 #endif
         metadata.capabilities = detect_daemon_capabilities(config);
         metadata.capabilities.supports_pty = false;
-        MuxRpc rpc(config, metadata, sandbox);
+        MuxRpc rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
         EventLoop loop;
         BlockingPool pool(1U, 8U);
         const PathResolutionContext paths(

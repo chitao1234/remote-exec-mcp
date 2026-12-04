@@ -55,7 +55,7 @@ void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
     AppMetadata metadata;
     metadata.daemon_instance_id = "session-instance";
     AppSandboxState sandbox;
-    MuxRpc rpc(config, metadata, sandbox);
+    MuxRpc rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
     EventLoop loop;
     BlockingPool pool(1U, 8U);
     const auto destroyed = std::make_shared<std::promise<std::thread::id>>();
@@ -65,12 +65,15 @@ void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
     {
         PoolGate gate(pool, 1U);
         on_loop(loop, [&]() {
+            const auto lease =
+                test_mux_peer::connection_lease(std::make_shared<MuxBrokerOwner>("owner"));
             MuxSession::Options options;
             options.config = &config;
             options.metadata = &metadata;
             options.mux_rpc = &rpc;
             options.pool = &pool;
             options.loop = &loop;
+            options.activate = [lease](const std::string&) { return lease; };
             options.destroyed_for_testing = [destroyed]() {
                 destroyed->set_value(std::this_thread::get_id());
             };
@@ -106,6 +109,7 @@ void test_session_dies_on_its_loop_while_a_cancelled_rpc_remains_queued() {
                 )
             );
             session->on_connection_closed();
+            TEST_ASSERT(!lease->available());
             session.reset();
         });
         TEST_ASSERT_EQ(

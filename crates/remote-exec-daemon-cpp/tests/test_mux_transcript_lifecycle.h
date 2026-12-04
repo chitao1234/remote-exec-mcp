@@ -162,7 +162,7 @@ void test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect() 
         fixture.open(5U, "replaced-open", false);
         on_loop(fixture.loop, [&]() {
             fixture.session->on_stream_reset(3U);
-            fixture.lease->valid.store(false);
+            fixture.lease->revoke();
         });
         const std::weak_ptr<MuxSession> weak = fixture.session;
         on_loop(fixture.loop, [&]() {
@@ -379,7 +379,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
             TEST_ASSERT(store.perform(
                 "owner",
                 "shared",
-                [old_owner]() { return !old_owner->expired.load(); },
+                [old_owner]() { return !old_owner->is_expired(); },
                 [&](TranscriptStore::Locked& locked) {
                     old_entered.set_value();
                     release.wait();
@@ -390,7 +390,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
             ));
         });
         TEST_ASSERT_EQ((entered.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
-        old_owner->expired.store(true);
+        old_owner->expire();
         std::atomic<bool> replacement_ran(false);
         std::thread replacement([&]() {
             TEST_ASSERT(store.perform("owner", "shared", {}, [&](TranscriptStore::Locked& locked) {
@@ -408,7 +408,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
         TEST_ASSERT(!store.perform(
             "owner",
             "shared",
-            [old_owner]() { return !old_owner->expired.load(); },
+            [old_owner]() { return !old_owner->is_expired(); },
             [&](TranscriptStore::Locked&) { TEST_ASSERT(false); }
         ));
     }
