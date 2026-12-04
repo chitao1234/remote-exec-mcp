@@ -520,22 +520,6 @@ impl SessionStore {
         )))
     }
 
-    #[cfg(test)]
-    pub async fn reserve_control(
-        &self,
-        session_id: &str,
-    ) -> Result<tokio::sync::OwnedSemaphorePermit, SessionLockError> {
-        let controls = self
-            .table()
-            .sessions
-            .get(session_id)
-            .map(|entry| entry.controls.clone())
-            .ok_or(SessionLockError::UnknownSession)?;
-        controls
-            .try_acquire_owned()
-            .map_err(|_| SessionLockError::TimedOut)
-    }
-
     pub async fn len(&self) -> usize {
         self.table().sessions.len()
     }

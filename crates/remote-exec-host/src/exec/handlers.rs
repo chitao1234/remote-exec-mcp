@@ -772,16 +772,19 @@ mod tests {
                 tokio::time::Instant::now() + budget,
             )
         };
-        let mut permits = Vec::new();
-        while let Ok(permit) = state.sessions.reserve_control("queued").await {
-            permits.push(permit);
-        }
-        assert!(!permits.is_empty());
+        let mut admissions = Vec::new();
+        let full = loop {
+            match state.sessions.admit_input("queued", &owner, true) {
+                Ok(admission) => admissions.push(admission),
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(full.code.as_str(), RpcErrorCode::DaemonBusy.wire_value());
         let Err(error) = prepare(Duration::from_secs(2)).await else {
             panic!("control was accepted with every queue slot held");
         };
         assert_eq!(error.code.as_str(), RpcErrorCode::DaemonBusy.wire_value());
-        drop(permits);
+        drop(admissions);
 
         let held = prepare(Duration::from_secs(2)).await.unwrap();
         let Err(error) = prepare(Duration::from_millis(100)).await else {

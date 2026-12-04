@@ -1,7 +1,5 @@
-use std::future::{Future, poll_fn};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::task::Poll;
 use std::time::Duration;
 
 use super::{ExecOwner, SessionAdmission, SessionStore};
@@ -594,36 +592,6 @@ async fn resolved_input_is_revoked_by_removal_without_retaining_source_capacity(
     replacement.check_present().unwrap();
     assert!(source.check_present().is_err());
     store.evict("source").await.unwrap();
-}
-
-#[tokio::test]
-async fn control_queue_admission_is_bounded_and_reusable() {
-    let store = SessionStore::new(1);
-    store
-        .insert("bounded".into(), spawn_pipe_session(&sleep_script(30)))
-        .await
-        .unwrap();
-    let mut permits = Vec::new();
-    for _ in 0..64 {
-        permits.push(store.reserve_control("bounded").await.unwrap());
-    }
-    assert!(matches!(
-        store.reserve_control("bounded").await,
-        Err(super::SessionLockError::TimedOut)
-    ));
-    permits.pop();
-    assert!(store.reserve_control("bounded").await.is_ok());
-    let retirement = store.evict("bounded");
-    tokio::pin!(retirement);
-    let progress = poll_fn(|cx| Poll::Ready(retirement.as_mut().poll(cx))).await;
-    assert!(progress.is_pending());
-    assert!(
-        !store.is_empty().await,
-        "physical input owners still hold source capacity"
-    );
-    drop(permits);
-    assert!(retirement.await.unwrap());
-    assert!(store.is_empty().await);
 }
 
 #[tokio::test]
