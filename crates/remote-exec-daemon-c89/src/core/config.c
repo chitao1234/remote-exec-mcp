@@ -155,6 +155,84 @@ static rex_bool rex_copy_string(char *dst, rex_size cap, const char *value)
     return REX_TRUE;
 }
 
+static int uuid_hex_value(char ch)
+{
+    if (ch >= '0' && ch <= '9')
+        return ch - '0';
+    if (ch >= 'a' && ch <= 'f')
+        return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F')
+        return ch - 'A' + 10;
+    return -1;
+}
+
+/* Accept the canonical 8-4-4-4-12 form and normalize it to lowercase. */
+static rex_bool uuid_normalize(const char *text, rex_size length, char out[37])
+{
+    static const char digits[] = "0123456789abcdef";
+    rex_size index;
+    rex_size target = 0U;
+
+    if (text == NULL || out == NULL || length != 36U)
+        return REX_FALSE;
+    for (index = 0U; index < length; ++index) {
+        if (index == 8U || index == 13U || index == 18U || index == 23U) {
+            if (text[index] != '-')
+                return REX_FALSE;
+            out[target++] = '-';
+        } else {
+            int value = uuid_hex_value(text[index]);
+
+            if (value < 0)
+                return REX_FALSE;
+            out[target++] = digits[value];
+        }
+    }
+    out[target] = '\0';
+    return REX_TRUE;
+}
+
+static rex_bool broker_list_normalize(const char *value, char *out, rex_size capacity)
+{
+    const char *cursor = value;
+    rex_size used = 0U;
+    char normalized[37];
+
+    if (value == NULL || out == NULL || capacity == 0U)
+        return REX_FALSE;
+    out[0] = '\0';
+    while (*cursor != '\0') {
+        const char *start;
+        const char *end;
+
+        while (*cursor == ' ' || *cursor == '\t' || *cursor == ',')
+            ++cursor;
+        if (*cursor == '\0')
+            break;
+        start = cursor;
+        while (*cursor != '\0' && *cursor != ',')
+            ++cursor;
+        end = cursor;
+        while (end > start && (end[-1] == ' ' || end[-1] == '\t'))
+            --end;
+        if (end == start)
+            continue;
+        if (!uuid_normalize(start, (rex_size)(end - start), normalized))
+            return REX_FALSE;
+        if (used != 0U) {
+            if (used + 1U >= capacity)
+                return REX_FALSE;
+            out[used++] = ',';
+        }
+        if (used + 36U >= capacity)
+            return REX_FALSE;
+        memcpy(out + used, normalized, 36U);
+        used += 36U;
+        out[used] = '\0';
+    }
+    return REX_TRUE;
+}
+
 void rex_config_defaults(rex_config *config)
 {
     if (config == NULL)
@@ -163,6 +241,9 @@ void rex_config_defaults(rex_config *config)
     rex_strlcpy(config->target, "c89-daemon", sizeof(config->target));
     config->default_shell[0] = '\0';
     config->workdir[0] = '\0';
+    config->expected_broker_id[0] = '\0';
+    config->allowed_brokers[0] = '\0';
+    config->allowed_brokers_set = REX_FALSE;
     rex_strlcpy(config->reverse_broker_host, "127.0.0.1", sizeof(config->reverse_broker_host));
     config->reverse_broker_port = 0U;
     config->listen_host[0] = '\0';
@@ -209,6 +290,15 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
     }
     result = REX_OK;
     while (fgets(line, (int)sizeof(line), file) != NULL) {
+        if (strchr(line, '\n') == NULL && !feof(file)) {
+            int next = fgetc(file);
+
+            if (next != '\n' && next != EOF) {
+                rex_error_set(err, REX_ERR_INVALID, "config line is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+        }
         eq = strchr(line, '=');
         if (eq == NULL)
             continue;
@@ -364,9 +454,34 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
             }
             config->liveness_missed_pongs = number;
         } else if (strcmp(key, "expected_broker_id") == 0) {
-            rex_strlcpy(config->expected_broker_id, value, sizeof(config->expected_broker_id));
+            char normalized[37];
+
+            if (strlen(value) >= sizeof(config->expected_broker_id)) {
+                rex_error_set(err, REX_ERR_INVALID, "expected_broker_id is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            if (!uuid_normalize(value, strlen(value), normalized)) {
+                rex_error_set(err, REX_ERR_INVALID, "expected_broker_id must be a UUID");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            rex_strlcpy(config->expected_broker_id, normalized, sizeof(config->expected_broker_id));
         } else if (strcmp(key, "allowed_brokers") == 0) {
-            rex_strlcpy(config->allowed_brokers, value, sizeof(config->allowed_brokers));
+            char normalized[sizeof(config->allowed_brokers)];
+
+            config->allowed_brokers_set = REX_TRUE;
+            if (strlen(value) >= sizeof(config->allowed_brokers)) {
+                rex_error_set(err, REX_ERR_INVALID, "allowed_brokers is too long");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            if (!broker_list_normalize(value, normalized, sizeof(normalized))) {
+                rex_error_set(err, REX_ERR_INVALID, "allowed_brokers entries must be UUIDs");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            rex_strlcpy(config->allowed_brokers, normalized, sizeof(config->allowed_brokers));
         } else if (strcmp(key, "transfer_max_archive_bytes") == 0) {
             rex_u64 number64;
 

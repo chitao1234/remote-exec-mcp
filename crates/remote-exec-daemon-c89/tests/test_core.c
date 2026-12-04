@@ -11,6 +11,11 @@
 
 static int failures;
 
+#define TEST_UUID_A "00000000-0000-4000-8000-0000000000a1"
+#define TEST_UUID_B "00000000-0000-4000-8000-0000000000a2"
+#define TEST_UUID_UPPER "00000000-0000-4000-8000-0000000000AA"
+#define TEST_UUID_UPPER_LOWER "00000000-0000-4000-8000-0000000000aa"
+
 #define CHECK(cond) \
     do { \
         if (!(cond)) { \
@@ -242,6 +247,8 @@ static void test_config(void)
     CHECK(strcmp(config.target, "c89-daemon") == 0);
     CHECK(strcmp(config.default_shell, "") == 0);
     CHECK(strcmp(config.workdir, "") == 0);
+    CHECK(strcmp(config.allowed_brokers, "") == 0);
+    CHECK(!config.allowed_brokers_set);
     CHECK(config.log_level == REX_LOG_INFO);
 
     file = fopen(path, "w");
@@ -255,8 +262,8 @@ static void test_config(void)
     fprintf(file, "liveness_interval_ms = 2500\n");
     fprintf(file, "liveness_timeout_ms = 3000\n");
     fprintf(file, "liveness_missed_pongs = 4\n");
-    fprintf(file, "expected_broker_id = broker-a\n");
-    fprintf(file, "allowed_brokers = broker-a, broker-b\n");
+    fprintf(file, "expected_broker_id = " TEST_UUID_A "\n");
+    fprintf(file, "allowed_brokers = " TEST_UUID_A ", " TEST_UUID_B "\n");
     fprintf(file, "transfer_max_archive_bytes = 1048576\n");
     fprintf(file, "transfer_max_entry_bytes = 524288\n");
     fprintf(file, "transfer_max_entries = 12345\n");
@@ -273,8 +280,9 @@ static void test_config(void)
     CHECK(config.liveness_interval_ms == 2500U);
     CHECK(config.liveness_timeout_ms == 3000U);
     CHECK(config.liveness_missed_pongs == 4U);
-    CHECK(strcmp(config.expected_broker_id, "broker-a") == 0);
-    CHECK(strcmp(config.allowed_brokers, "broker-a, broker-b") == 0);
+    CHECK(strcmp(config.expected_broker_id, TEST_UUID_A) == 0);
+    CHECK(strcmp(config.allowed_brokers, TEST_UUID_A "," TEST_UUID_B) == 0);
+    CHECK(config.allowed_brokers_set);
     CHECK(config.transfer_max_archive_bytes == 1048576U);
     CHECK(config.transfer_max_entry_bytes == 524288U);
     CHECK(config.transfer_max_entries == 12345U);
@@ -305,6 +313,40 @@ static void test_config(void)
         CHECK(strcmp(config.workdir, "") == 0);
         CHECK(strcmp(config.default_shell, "") == 0);
     }
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        fprintf(file, "allowed_brokers =\n");
+        CHECK(fclose(file) == 0);
+        rex_config_defaults(&config);
+        CHECK(rex_config_load(&config, path, &err) == REX_OK);
+        CHECK(config.allowed_brokers_set);
+        CHECK(config.allowed_brokers[0] == '\0');
+    }
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        fprintf(file, "allowed_brokers = , \n");
+        CHECK(fclose(file) == 0);
+        rex_config_defaults(&config);
+        CHECK(rex_config_load(&config, path, &err) == REX_OK);
+        CHECK(config.allowed_brokers_set);
+        CHECK(config.allowed_brokers[0] == '\0');
+    }
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        fprintf(file, "expected_broker_id = " TEST_UUID_UPPER "\n");
+        fprintf(file, "allowed_brokers = " TEST_UUID_UPPER "\n");
+        CHECK(fclose(file) == 0);
+        rex_config_defaults(&config);
+        CHECK(rex_config_load(&config, path, &err) == REX_OK);
+        CHECK(strcmp(config.expected_broker_id, TEST_UUID_UPPER_LOWER) == 0);
+        CHECK(strcmp(config.allowed_brokers, TEST_UUID_UPPER_LOWER) == 0);
+    }
     remove(path);
 
     CHECK(config_load_fails("connection_mode = forward\n"));
@@ -324,6 +366,30 @@ static void test_config(void)
     CHECK(config_load_fails("max_envelope_bytes = 4095\n"));
     CHECK(config_load_fails("log_level = loud\n"));
     CHECK(config_load_fails("reverse_allow_insecure_http = maybe\n"));
+    CHECK(config_load_fails("expected_broker_id = broker-a\n"));
+    CHECK(config_load_fails("expected_broker_id =\n"));
+    CHECK(config_load_fails("allowed_brokers = broker-a\n"));
+    CHECK(config_load_fails("allowed_brokers = " TEST_UUID_A ", broker-b\n"));
+    CHECK(config_load_fails(
+        "expected_broker_id = 0000000000000000000000000000000000000000000000000000000000000000\n"
+    ));
+    {
+        char long_value[320];
+        rex_size offset = (rex_size)snprintf(long_value, sizeof(long_value), "allowed_brokers = ");
+
+        memset(long_value + offset, 'a', 260U);
+        long_value[offset + 260U] = '\n';
+        long_value[offset + 261U] = '\0';
+        CHECK(config_load_fails(long_value));
+    }
+    {
+        char long_line[600];
+
+        memset(long_line, 'x', sizeof(long_line) - 2U);
+        long_line[sizeof(long_line) - 2U] = '\n';
+        long_line[sizeof(long_line) - 1U] = '\0';
+        CHECK(config_load_fails(long_line));
+    }
     CHECK(!config_load_fails("unknown_key = value\n"));
 }
 

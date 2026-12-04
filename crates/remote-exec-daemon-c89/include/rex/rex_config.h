@@ -41,6 +41,7 @@ typedef struct {
     rex_u64 transfer_max_path_bytes;
     char expected_broker_id[64];
     char allowed_brokers[256];
+    rex_bool allowed_brokers_set;
     rex_u32 max_envelope_bytes;
     rex_log_level log_level;
 } rex_config;

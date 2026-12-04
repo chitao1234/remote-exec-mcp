@@ -388,8 +388,10 @@ static int broker_allowed(const rex_config *config, rex_str broker_id)
 
     if (config->expected_broker_id[0] != '\0' && !str_equal(broker_id, config->expected_broker_id))
         return 0;
-    if (list[0] == '\0')
+    if (!config->allowed_brokers_set)
         return 1;
+    if (list[0] == '\0')
+        return 0;
     while (*list != '\0') {
         const char *end;
         rex_size length;

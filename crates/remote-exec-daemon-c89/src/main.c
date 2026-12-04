@@ -112,6 +112,12 @@ static int program_main(int argc, char **argv)
         rex_log_str(&line, "target", config.target);
         rex_log_flush(port, &line);
     }
+    if (config.allowed_brokers_set && config.allowed_brokers[0] == '\0') {
+        rex_log_line line;
+        rex_log_begin(&line, REX_LOG_WARN, "config", "allowed_brokers is empty");
+        rex_log_str(&line, "effect", "no broker can connect");
+        rex_log_flush(port, &line);
+    }
 
     if (run) {
         result = rex_reverse_run(&core, &err);

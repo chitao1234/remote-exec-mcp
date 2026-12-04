@@ -51,6 +51,8 @@
 
 #define PEER_TARGET "c89-peer"
 #define PEER_DAEMON_ID "00000000-0000-4000-8000-0000000000c3"
+#define PEER_BROKER_PRIMARY "00000000-0000-4000-8000-0000000000b1"
+#define PEER_BROKER_FOREIGN "00000000-0000-4000-8000-0000000000b2"
 #define PEER_DAEMON_NAME "remote-exec-daemon-c89"
 #define PEER_CONFIG_NAME "c89-peer.ini"
 #define CONFIG_WORKDIR_NAME "8901"
@@ -2953,8 +2955,8 @@ static int write_config(peer *self, const char *path, rex_u16 port)
     fprintf(file, "reverse_transport = http\n");
     fprintf(file, "reverse_allow_insecure_http = true\n");
     if (!self->direct)
-        fprintf(file, "expected_broker_id = c89-peer\n");
-    fprintf(file, "allowed_brokers = c89-other, c89-peer\n");
+        fprintf(file, "expected_broker_id = %s\n", PEER_BROKER_PRIMARY);
+    fprintf(file, "allowed_brokers = %s, %s\n", PEER_BROKER_FOREIGN, PEER_BROKER_PRIMARY);
     fprintf(file, "default_shell = %s\n", self->config_shell);
     fprintf(file, "workdir = %s\n", self->config_workdir);
     fprintf(file, "max_open_sessions = 8\n");
@@ -3491,7 +3493,13 @@ static int handshake_control(
     rex_size connection_capacity
 )
 {
-    return handshake_control_as(self, control_id, "c89-peer", connection_id, connection_capacity);
+    return handshake_control_as(
+        self,
+        control_id,
+        PEER_BROKER_PRIMARY,
+        connection_id,
+        connection_capacity
+    );
 }
 
 static void reset_peer_streams(peer *self)
@@ -3790,7 +3798,7 @@ done_empty_identity:
     if (!handshake_control_as(
             &foreign_owner,
             &control_id,
-            "c89-other",
+            PEER_BROKER_FOREIGN,
             foreign_connection_id,
             sizeof(foreign_connection_id)
         ))

@@ -2668,6 +2668,46 @@ static void test_liveness_probe_timeout(void)
     fixture_close(&fixture);
 }
 
+static void test_broker_allowed(void)
+{
+    static const char *primary = "00000000-0000-4000-8000-0000000000a1";
+    static const char *secondary = "00000000-0000-4000-8000-0000000000a2";
+    static const char *other = "00000000-0000-4000-8000-0000000000a3";
+    rex_config config;
+    char list[80];
+
+    rex_config_defaults(&config);
+    CHECK(broker_allowed(&config, str_of(primary)) == 1);
+    CHECK(broker_allowed(&config, str_of(other)) == 1);
+
+    config.allowed_brokers_set = REX_TRUE;
+    CHECK(broker_allowed(&config, str_of(primary)) == 0);
+
+    rex_strlcpy(config.allowed_brokers, ", ,", sizeof(config.allowed_brokers));
+    CHECK(broker_allowed(&config, str_of(primary)) == 0);
+
+    rex_strlcpy(config.allowed_brokers, primary, sizeof(config.allowed_brokers));
+    CHECK(broker_allowed(&config, str_of(primary)) == 1);
+    CHECK(broker_allowed(&config, str_of(secondary)) == 0);
+    snprintf(list, sizeof(list), "%s,%s", primary, secondary);
+    rex_strlcpy(config.allowed_brokers, list, sizeof(config.allowed_brokers));
+    CHECK(broker_allowed(&config, str_of(primary)) == 1);
+    CHECK(broker_allowed(&config, str_of(secondary)) == 1);
+    CHECK(broker_allowed(&config, str_of(other)) == 0);
+
+    rex_strlcpy(config.expected_broker_id, primary, sizeof(config.expected_broker_id));
+    CHECK(broker_allowed(&config, str_of(primary)) == 1);
+    CHECK(broker_allowed(&config, str_of(secondary)) == 0);
+
+    config.allowed_brokers_set = REX_FALSE;
+    config.allowed_brokers[0] = '\0';
+    CHECK(broker_allowed(&config, str_of(primary)) == 1);
+    CHECK(broker_allowed(&config, str_of(other)) == 0);
+
+    config.expected_broker_id[0] = '\0';
+    CHECK(broker_allowed(&config, str_of(other)) == 1);
+}
+
 int main(void)
 {
     test_capture_event_order();
@@ -2689,6 +2729,7 @@ int main(void)
     test_transport_partial_progress();
     test_registration_send_timeout();
     test_liveness_probe_timeout();
+    test_broker_allowed();
     test_exec_continues_without_input();
     test_window_event_requests_next_turn();
     test_transport_releases_reply_capacity();
