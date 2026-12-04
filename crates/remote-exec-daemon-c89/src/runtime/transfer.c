@@ -115,7 +115,6 @@ typedef struct {
     unsigned current_root;
     int current_root_set;
     rex_fs_file *file;
-    rex_u64 current_size;
     rex_u64 current_written;
     rex_wire_EntryKind current_kind;
     int current_has_mode;
@@ -580,7 +579,7 @@ static void rt_detail_string(rex_buf *details, const char *key, const char *valu
 
 static void rt_error_details(
     rex_transfer *transfer,
-    rex_wire_Error *error,
+    rex_wire_ErrorReply *error,
     const char *phase,
     const char *reason,
     const char *path,
@@ -621,27 +620,30 @@ rt_set_system(rex_wire_SystemContext *system, const rex_fs_error *cause, const c
         system->os_code = cause->native;
 }
 
-static rex_result rt_encode_error(rex_transfer *transfer, const rex_wire_Error *error)
+static rex_result rt_encode_error(rex_transfer *transfer, const rex_wire_ErrorReply *error)
 {
-    rex_size size = rex_wire_Error_size(error, transfer->protocol_minor);
+    rex_size size = rex_wire_ErrorReply_size(error, transfer->protocol_minor);
     rex_u64 limit = transfer->limits.max_envelope_bytes != 0U ? transfer->limits.max_envelope_bytes
                                                               : REX_MAX_MESSAGE_BYTES;
     if ((rex_u64)size + 10U > limit)
         return REX_ERR_INVALID;
-    return rex_wire_Error_write(&transfer->pending_body, error, transfer->protocol_minor, NULL);
+    return rex_wire_ErrorReply_write(
+        &transfer->pending_body,
+        error,
+        transfer->protocol_minor,
+        NULL
+    );
 }
 
-static void rt_finish_error(rex_transfer *transfer, rex_wire_Error *error, int with_partial)
+static void rt_finish_error(rex_transfer *transfer, rex_wire_ErrorReply *error, int with_partial)
 {
     rt_snapshot view;
-    rex_fs_error close_error;
-    rex_u8 cleanup_storage[64];
     rex_result result;
     if (transfer->outcome == RT_OUTCOME_FAILED || transfer->phase == RT_PHASE_DONE
         || transfer->phase == RT_PHASE_UNSENDABLE)
         return;
-    /* Preserve the main error before cleanup; capture cleanup separately. */
-    result = rt_close_file(transfer, &close_error);
+    /* Preserve the main error before cleanup; cleanup diagnostics stay local. */
+    result = rt_close_file(transfer, NULL);
     if (transfer->side == RT_SIDE_IMPORT)
         rt_import_apply_modes(transfer);
     else
@@ -654,43 +656,33 @@ static void rt_finish_error(rex_transfer *transfer, rex_wire_Error *error, int w
     transfer->phase = RT_PHASE_FINISHING;
     if (with_partial && transfer->side == RT_SIDE_IMPORT) {
         rex_wire_TransferComplete partial;
+        if (result != REX_OK)
+            rt_warn(
+                transfer,
+                "transfer_cleanup_failed",
+                "Failed to close a transfer destination file during cleanup."
+            );
         rt_import_partial(transfer, &partial, &view);
-        error->has_transfer = REX_TRUE;
-        error->transfer.outcome.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT;
-        error->transfer.outcome.value.as_snapshot = partial;
-        if (result != REX_OK && !error->transfer.has_cleanup_error) {
-            rex_wire_ErrorSummary *cleanup = &error->transfer.cleanup_error;
-            memset(cleanup, 0, sizeof(*cleanup));
-            cleanup->kind = rt_str("internal");
-            cleanup->code = rt_str("internal_error");
-            cleanup->message = rt_str("cannot close transfer destination file during cleanup");
-            cleanup->has_operation = REX_TRUE;
-            cleanup->operation = rt_str("close");
-            cleanup->has_system = REX_TRUE;
-            rt_set_system(&cleanup->system, &close_error, "other");
-            if (rt_native_domain(&close_error) != NULL) {
-                rex_buf details;
-                details.base = details.data = cleanup_storage;
-                details.cap = sizeof(cleanup_storage);
-                details.len = 1U;
-                cleanup_storage[0] = 0U;
-                rt_detail_string(&details, "native_error_domain", rt_native_domain(&close_error));
-                cleanup->details.data = details.data;
-                cleanup->details.len = details.len;
-            }
-            error->transfer.has_cleanup_error = REX_TRUE;
-        }
+        error->has_transfer_result = REX_TRUE;
+        error->transfer_result.outcome.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT;
+        error->transfer_result.outcome.value.as_snapshot = partial;
     }
     rex_buf_clear(&transfer->pending_body);
     result = rt_encode_error(transfer, error);
     if (result != REX_OK) {
         /* Do not erase committed facts to make a false Snapshot encodable.
            One smaller terminal may state explicitly that the outcome is unknown. */
-        error->has_transfer = transfer->side == RT_SIDE_IMPORT;
-        error->transfer.outcome.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_UNCONFIRMED;
-        error->transfer.has_cleanup_error = REX_FALSE;
-        error->details.data = NULL;
-        error->details.len = 0U;
+        rex_u8 fallback_storage[64];
+        rex_buf details;
+        details.base = details.data = fallback_storage;
+        details.cap = sizeof(fallback_storage);
+        details.len = 1U;
+        fallback_storage[0] = 0U;
+        rt_detail_string(&details, "reason", "transfer_result_encode_failed");
+        error->has_transfer_result = transfer->side == RT_SIDE_IMPORT;
+        error->transfer_result.outcome.kind = REX_WIRE_TRANSFER_OUTCOME_KIND_UNCONFIRMED;
+        error->details.data = details.data;
+        error->details.len = details.len;
         rex_buf_clear(&transfer->pending_body);
         result = rt_encode_error(transfer, error);
     }
@@ -712,7 +704,7 @@ static void rt_fail(
     int with_partial
 )
 {
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     const rex_error_spec *spec = rex_error_spec_by_wire(code);
     memset(&error, 0, sizeof(error));
     error.kind = rt_str(spec != NULL ? rex_error_kind_name(spec->kind) : kind);
@@ -731,7 +723,7 @@ static rex_result rt_operation_failure(
     const rex_fs_error *cause
 )
 {
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     rex_u8 storage[1024];
     const rex_error_spec *spec;
     if (transfer->outcome == RT_OUTCOME_FAILED)
@@ -1466,8 +1458,7 @@ static rex_result rt_export_after_send(rex_transfer *transfer)
 
 static rex_result rt_export_read_chunk(rex_transfer *transfer, rex_error *err)
 {
-    rex_size remaining =
-        (rex_size)(transfer->work.export.file_size - transfer->work.export.file_sent);
+    rex_u64 entry_remaining = transfer->limits.max_entry_bytes;
     rex_size wanted;
     rex_size got = 0U;
     rex_fs_error fs_error;
@@ -1475,51 +1466,32 @@ static rex_result rt_export_read_chunk(rex_transfer *transfer, rex_error *err)
     rex_u32 available;
     unsigned char *buffer;
 
+    if (entry_remaining > transfer->work.export.file_sent)
+        entry_remaining -= transfer->work.export.file_sent;
+    else
+        entry_remaining = 0U;
     if (transfer->bytes > transfer->limits.max_archive_bytes)
         return rt_source_failure(
             transfer,
             "transfer_limit_exceeded",
             "transfer exceeds max_archive_bytes"
         );
-    if (remaining == 0U) {
-        unsigned char extra;
-        rex_size extra_got = 0U;
-
-        rex_fs_error_clear(&fs_error);
-        if (rex_fs_read(transfer->work.export.file, &extra, 1U, &extra_got, &fs_error) != REX_OK)
-            return rt_operation_failure(
-                transfer,
-                REX_ERR_IO,
-                "internal_error",
-                "source_read",
-                transfer->path_buf,
-                &fs_error
-            );
-        if (extra_got != 0U) {
-            return rt_source_failure(
-                transfer,
-                "transfer_failed",
-                "transfer source file changed while reading"
-            );
-        }
-        transfer->after_send = RT_AFTER_FILE_END;
-        return rt_export_after_send(transfer);
-    }
     window = transfer->io.window(transfer->io.ctx, transfer->stream_id);
     if (window <= RT_WINDOW_MARGIN)
         return REX_OK;
     available = window - RT_WINDOW_MARGIN;
     wanted = RT_CHUNK_BYTES;
-    if (wanted > remaining)
-        wanted = remaining;
+    if (entry_remaining == 0U)
+        wanted = 1U;
+    else if ((rex_u64)wanted > entry_remaining)
+        wanted = (rex_size)entry_remaining;
     if (wanted > available)
         wanted = available;
     if (wanted == 0U)
         return REX_OK;
     buffer = (unsigned char *)transfer->work.export.chunk;
     rex_fs_error_clear(&fs_error);
-    if (rex_fs_read(transfer->work.export.file, buffer, wanted, &got, &fs_error) != REX_OK
-        || got == 0U) {
+    if (rex_fs_read(transfer->work.export.file, buffer, wanted, &got, &fs_error) != REX_OK)
         return rt_operation_failure(
             transfer,
             REX_ERR_IO,
@@ -1528,12 +1500,29 @@ static rex_result rt_export_read_chunk(rex_transfer *transfer, rex_error *err)
             transfer->path_buf,
             &fs_error
         );
+    if (got == 0U) {
+        if (transfer->work.export.file_sent != transfer->work.export.file_size)
+            rt_warn(
+                transfer,
+                "transfer_source_size_changed",
+                "Transfer source entry size changed while reading."
+            );
+        transfer->after_send = RT_AFTER_FILE_END;
+        return rt_export_after_send(transfer);
     }
     if (got > transfer->limits.max_archive_bytes - transfer->bytes) {
         return rt_source_failure(
             transfer,
             "transfer_limit_exceeded",
             "transfer exceeds max_archive_bytes"
+        );
+    }
+    if (transfer->work.export.file_sent > transfer->limits.max_entry_bytes
+        || (rex_u64)got > transfer->limits.max_entry_bytes - transfer->work.export.file_sent) {
+        return rt_source_failure(
+            transfer,
+            "transfer_limit_exceeded",
+            "transfer entry exceeds max_entry_bytes"
         );
     }
     transfer->bytes += got;
@@ -2214,13 +2203,6 @@ static rex_result rt_import_begin_entry(rex_transfer *transfer, const rex_wire_E
             "bad_request",
             "transfer entry already open"
         );
-    if (entry->size > transfer->limits.max_entry_bytes)
-        return rt_destination_failure(
-            transfer,
-            "resource_exhausted",
-            "transfer_limit_exceeded",
-            "transfer entry exceeds max_entry_bytes"
-        );
     if (entry->rel_path.len > transfer->limits.max_path_bytes)
         return rt_destination_failure(
             transfer,
@@ -2288,7 +2270,6 @@ static rex_result rt_import_begin_entry(rex_transfer *transfer, const rex_wire_E
         );
     }
     transfer->work.import.current_kind = entry->kind;
-    transfer->work.import.current_size = entry->size;
     transfer->work.import.current_written = 0U;
     transfer->work.import.current_has_mode = entry->has_mode ? 1 : 0;
     transfer->work.import.current_mode = entry->mode;
@@ -2370,13 +2351,14 @@ static rex_result rt_import_write_data(rex_transfer *transfer, rex_view body)
             "bad_request",
             "transfer data arrived without a file entry"
         );
-    if (transfer->work.import.current_written > transfer->work.import.current_size
-        || body.len > transfer->work.import.current_size - transfer->work.import.current_written)
+    if (transfer->work.import.current_written > transfer->limits.max_entry_bytes
+        || (rex_u64)body.len
+               > transfer->limits.max_entry_bytes - transfer->work.import.current_written)
         return rt_destination_failure(
             transfer,
-            "invalid_input",
-            "bad_request",
-            "transfer entry received more bytes than declared"
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer entry exceeds max_entry_bytes"
         );
     if (transfer->bytes > transfer->limits.max_archive_bytes
         || body.len > transfer->limits.max_archive_bytes - transfer->bytes)
@@ -2424,14 +2406,6 @@ static rex_result rt_import_end_entry(rex_transfer *transfer)
             "transfer entry ended without starting"
         );
     if (transfer->work.import.current_kind == REX_WIRE_ENTRY_KIND_FILE) {
-        if (transfer->work.import.current_written != transfer->work.import.current_size) {
-            return rt_destination_failure(
-                transfer,
-                "invalid_input",
-                "bad_request",
-                "transfer file ended at the wrong size"
-            );
-        }
         {
             rex_fs_error fs_error;
             rex_result result = rt_close_file(transfer, &fs_error);
@@ -2475,7 +2449,6 @@ static rex_result rt_import_end_entry(rex_transfer *transfer)
         ++transfer->entries;
     }
     transfer->work.import.current_kind = 0;
-    transfer->work.import.current_size = 0U;
     transfer->work.import.current_written = 0U;
     return REX_OK;
 }
@@ -2539,14 +2512,14 @@ static rex_result rt_import_finish(rex_transfer *transfer)
 static rex_result rt_import_peer_error(rex_transfer *transfer, rex_view body, rex_error *err)
 {
     rex_arena arena;
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     rex_result result;
 
     if (transfer->phase == RT_PHASE_DONE || transfer->outcome == RT_OUTCOME_FAILED)
         return REX_OK;
     rex_arena_init(&arena);
     memset(&error, 0, sizeof(error));
-    result = rex_wire_Error_decode(body, &error, &arena, transfer->protocol_minor, err);
+    result = rex_wire_ErrorReply_decode(body, &error, &arena, transfer->protocol_minor, err);
     if (result == REX_ERR_NOMEM)
         rt_operation_failure(transfer, result, "internal_error", "decode", NULL, NULL);
     if (result != REX_OK) {

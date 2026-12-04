@@ -887,12 +887,12 @@ static int copy_text(char *out, rex_size capacity, rex_str value)
 
 static void dump_wire_error(peer *self, const char *file, int line, const char *what, rex_view body)
 {
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     rex_arena arena;
 
     rex_arena_init(&arena);
     memset(&error, 0, sizeof(error));
-    if (rex_wire_Error_decode(body, &error, &arena, self->protocol_minor, NULL) == REX_OK) {
+    if (rex_wire_ErrorReply_decode(body, &error, &arena, self->protocol_minor, NULL) == REX_OK) {
         failf_at(
             self,
             file,
@@ -1288,9 +1288,9 @@ static int read_exec_result_from(
             rex_buf_free(&body);
             return 1;
         } else if (kind == REX_MSG_ERROR) {
-            rex_wire_Error error;
+            rex_wire_ErrorReply error;
             memset(&error, 0, sizeof(error));
-            if (rex_wire_Error_decode(
+            if (rex_wire_ErrorReply_decode(
                     view_of(body.data, body.len),
                     &error,
                     &arena,
@@ -1574,7 +1574,7 @@ static int read_error_code(peer *self, rex_u32 stream_id, char *code, rex_size c
 {
     rex_message_kind kind = REX_MSG_ERROR;
     rex_buf body;
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     rex_arena arena;
     int ok = 0;
 
@@ -1592,7 +1592,7 @@ static int read_error_code(peer *self, rex_u32 stream_id, char *code, rex_size c
     }
     rex_arena_init(&arena);
     memset(&error, 0, sizeof(error));
-    if (rex_wire_Error_decode(
+    if (rex_wire_ErrorReply_decode(
             view_of(body.data, body.len),
             &error,
             &arena,
@@ -3858,7 +3858,7 @@ static void test_direct_output_disconnect(peer *self)
 static void transfer_capture_error(peer *self, rex_buf *body, char *code, rex_size capacity)
 {
     rex_arena arena;
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     int decoded;
 
     if (code == NULL || capacity == 0U) {
@@ -3867,7 +3867,7 @@ static void transfer_capture_error(peer *self, rex_buf *body, char *code, rex_si
     }
     rex_arena_init(&arena);
     memset(&error, 0, sizeof(error));
-    decoded = rex_wire_Error_decode(
+    decoded = rex_wire_ErrorReply_decode(
                   view_of(body->data, body->len),
                   &error,
                   &arena,
@@ -4271,8 +4271,8 @@ static void test_transfer_destination_error_partial(peer *self)
     rex_wire_TransferAccept accept;
     rex_wire_RootStart root_start;
     rex_wire_EntryStart entry;
-    rex_wire_Error peer_error;
-    rex_wire_Error reply;
+    rex_wire_ErrorReply peer_error;
+    rex_wire_ErrorReply reply;
     rex_str source_items[1];
     rex_arena roots_arena;
     rex_arena accept_arena;
@@ -4452,7 +4452,7 @@ static void test_transfer_destination_error_partial(peer *self)
     peer_error.code = str_of("transfer_source_unsupported");
     peer_error.message = str_of("peer source failed");
     rex_buf_init(&body);
-    if (rex_wire_Error_write(&body, &peer_error, self->protocol_minor, NULL) != REX_OK
+    if (rex_wire_ErrorReply_write(&body, &peer_error, self->protocol_minor, NULL) != REX_OK
         || !peer_send(self, destination_stream, REX_MSG_ERROR, &body)) {
         FAIL(self, "cannot send partial source error");
         rex_buf_free(&body);
@@ -4470,7 +4470,7 @@ static void test_transfer_destination_error_partial(peer *self)
         rex_buf_free(&body);
         goto done;
     }
-    if (rex_wire_Error_decode(
+    if (rex_wire_ErrorReply_decode(
             view_of(body.data, body.len),
             &reply,
             &reply_arena,
@@ -4484,21 +4484,31 @@ static void test_transfer_destination_error_partial(peer *self)
     }
     rex_buf_free(&body);
 
-    CHECK_INT(self, "partial error has transfer", 1, reply.has_transfer);
+    CHECK_INT(self, "partial error has transfer", 1, reply.has_transfer_result);
     CHECK_INT(
         self,
         "partial outcome",
         REX_WIRE_TRANSFER_OUTCOME_KIND_SNAPSHOT,
-        reply.transfer.outcome.kind
+        reply.transfer_result.outcome.kind
     );
     CHECK_INT(
         self,
         "partial destination state",
         REX_WIRE_DESTINATION_STATE_PARTIAL,
-        reply.transfer.outcome.value.as_snapshot.destination_state
+        reply.transfer_result.outcome.value.as_snapshot.destination_state
     );
-    CHECK_INT(self, "partial bytes", 4, (long)reply.transfer.outcome.value.as_snapshot.bytes);
-    CHECK_INT(self, "partial files", 0, (long)reply.transfer.outcome.value.as_snapshot.files);
+    CHECK_INT(
+        self,
+        "partial bytes",
+        4,
+        (long)reply.transfer_result.outcome.value.as_snapshot.bytes
+    );
+    CHECK_INT(
+        self,
+        "partial files",
+        0,
+        (long)reply.transfer_result.outcome.value.as_snapshot.files
+    );
     if (reply.code.len < sizeof(code)) {
         memcpy(code, reply.code.data, reply.code.len);
         code[reply.code.len] = '\0';

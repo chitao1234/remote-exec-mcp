@@ -661,6 +661,38 @@ static void test_transcript_gaps_minor_two(void)
     rex_buf_free(&encoded);
 }
 
+static void test_file_request_legacy_limits(void)
+{
+    rex_wire_FileReadRequest request;
+    rex_buf body;
+    rex_tlv_reader reader;
+    rex_tlv_field field;
+    rex_tlv_result next;
+    rex_u64 value = 0U;
+    int found = 0;
+
+    memset(&request, 0, sizeof(request));
+    request.path.data = (char *)"file";
+    request.path.len = 4U;
+    request.limit = 8U;
+    rex_buf_init(&body);
+    CHECK(rex_wire_FileReadRequest_write(&body, &request, 0U, NULL) == REX_OK);
+    rex_tlv_reader_init(&reader, view_of(body.data, body.len));
+    for (;;) {
+        next = rex_tlv_next(&reader, &field, NULL);
+        if (next == REX_TLV_END)
+            break;
+        CHECK(next == REX_TLV_FIELD);
+        if (field.id == 4U) {
+            CHECK(rex_uvarint_decode(view_of(field.payload, field.len), &value, NULL) == REX_OK);
+            CHECK(value == 4194304U);
+            found = 1;
+        }
+    }
+    CHECK(found);
+    rex_buf_free(&body);
+}
+
 int main(void)
 {
     test_varint();
@@ -674,6 +706,7 @@ int main(void)
     test_vector_trailing_bytes();
     test_import_minor_one();
     test_transcript_gaps_minor_two();
+    test_file_request_legacy_limits();
     if (failures != 0) {
         fprintf(stderr, "%d wire test failure(s)\n", failures);
         return 1;

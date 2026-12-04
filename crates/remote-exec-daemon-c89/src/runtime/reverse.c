@@ -697,7 +697,7 @@ static rex_result finish_stream_error(
     rex_error *err
 )
 {
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     rex_buf body;
     rex_result result;
 
@@ -707,7 +707,7 @@ static rex_result finish_stream_error(
     error.message = str_of(message);
     error.retryable = REX_FALSE;
     rex_buf_init(&body);
-    result = rex_wire_Error_write(&body, &error, link->protocol_minor, err);
+    result = rex_wire_ErrorReply_write(&body, &error, link->protocol_minor, err);
     if (result == REX_OK)
         result = finish_reply_body(daemon, link, stream, REX_MSG_ERROR, &body, err);
     rex_buf_free(&body);

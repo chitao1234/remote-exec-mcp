@@ -275,230 +275,69 @@ rex_result rex_wire_TransferOutcome_write(
     rex_error *err
 );
 
-/* ErrorSummary */
-#define REX_ID_ERROR_SUMMARY_KIND 1U
-#define REX_PRESENCE_ERROR_SUMMARY_KIND 0U
-#define REX_SINCE_ERROR_SUMMARY_KIND 0U
-#define REX_ID_ERROR_SUMMARY_CODE 2U
-#define REX_PRESENCE_ERROR_SUMMARY_CODE 0U
-#define REX_SINCE_ERROR_SUMMARY_CODE 0U
-#define REX_ID_ERROR_SUMMARY_MESSAGE 3U
-#define REX_PRESENCE_ERROR_SUMMARY_MESSAGE 0U
-#define REX_SINCE_ERROR_SUMMARY_MESSAGE 0U
-#define REX_ID_ERROR_SUMMARY_RETRYABLE 4U
-#define REX_PRESENCE_ERROR_SUMMARY_RETRYABLE 0U
-#define REX_SINCE_ERROR_SUMMARY_RETRYABLE 0U
-#define REX_ID_ERROR_SUMMARY_RETRY_AFTER_MS 5U
-#define REX_PRESENCE_ERROR_SUMMARY_RETRY_AFTER_MS 1U
-#define REX_SINCE_ERROR_SUMMARY_RETRY_AFTER_MS 0U
-#define REX_ID_ERROR_SUMMARY_TARGET 6U
-#define REX_PRESENCE_ERROR_SUMMARY_TARGET 1U
-#define REX_SINCE_ERROR_SUMMARY_TARGET 0U
-#define REX_ID_ERROR_SUMMARY_INSTANCE_ID 7U
-#define REX_PRESENCE_ERROR_SUMMARY_INSTANCE_ID 1U
-#define REX_SINCE_ERROR_SUMMARY_INSTANCE_ID 0U
-#define REX_ID_ERROR_SUMMARY_OPERATION 8U
-#define REX_PRESENCE_ERROR_SUMMARY_OPERATION 1U
-#define REX_SINCE_ERROR_SUMMARY_OPERATION 0U
-#define REX_ID_ERROR_SUMMARY_REQUEST_ID 9U
-#define REX_PRESENCE_ERROR_SUMMARY_REQUEST_ID 1U
-#define REX_SINCE_ERROR_SUMMARY_REQUEST_ID 0U
-#define REX_ID_ERROR_SUMMARY_SYSTEM 10U
-#define REX_PRESENCE_ERROR_SUMMARY_SYSTEM 1U
-#define REX_SINCE_ERROR_SUMMARY_SYSTEM 0U
-#define REX_ID_ERROR_SUMMARY_QUOTA 11U
-#define REX_PRESENCE_ERROR_SUMMARY_QUOTA 1U
-#define REX_SINCE_ERROR_SUMMARY_QUOTA 0U
-#define REX_ID_ERROR_SUMMARY_DETAILS 12U
-#define REX_PRESENCE_ERROR_SUMMARY_DETAILS 2U
-#define REX_SINCE_ERROR_SUMMARY_DETAILS 0U
-typedef struct rex_wire_ErrorSummary {
-    rex_str kind;
-    rex_str code;
-    rex_str message;
-    rex_bool retryable;
-    rex_bool has_retry_after_ms;
-    rex_u32 retry_after_ms;
-    rex_bool has_target;
-    rex_str target;
-    rex_bool has_instance_id;
-    rex_str instance_id;
-    rex_bool has_operation;
-    rex_str operation;
-    rex_bool has_request_id;
-    rex_str request_id;
-    rex_bool has_system;
-    rex_wire_SystemContext system;
-    rex_bool has_quota;
-    rex_wire_QuotaContext quota;
-    rex_extensions details;
-} rex_wire_ErrorSummary;
-rex_result rex_wire_ErrorSummary_decode(
-    rex_view bytes,
-    rex_wire_ErrorSummary *out,
-    rex_arena *arena,
-    rex_u16 minor,
-    rex_error *err
-);
-rex_size rex_wire_ErrorSummary_size(const rex_wire_ErrorSummary *value, rex_u16 minor);
-rex_result rex_wire_ErrorSummary_write(
-    rex_buf *out,
-    const rex_wire_ErrorSummary *value,
-    rex_u16 minor,
-    rex_error *err
-);
-
-/* TransferContext */
-#define REX_ID_TRANSFER_CONTEXT_OUTCOME 1U
-#define REX_PRESENCE_TRANSFER_CONTEXT_OUTCOME 0U
-#define REX_SINCE_TRANSFER_CONTEXT_OUTCOME 0U
-#define REX_ID_TRANSFER_CONTEXT_CLEANUP_ERROR 2U
-#define REX_PRESENCE_TRANSFER_CONTEXT_CLEANUP_ERROR 1U
-#define REX_SINCE_TRANSFER_CONTEXT_CLEANUP_ERROR 0U
-typedef struct rex_wire_TransferContext {
+/* TransferResult */
+#define REX_ID_TRANSFER_RESULT_OUTCOME 1U
+#define REX_PRESENCE_TRANSFER_RESULT_OUTCOME 0U
+#define REX_SINCE_TRANSFER_RESULT_OUTCOME 0U
+typedef struct rex_wire_TransferResult {
     rex_wire_TransferOutcome outcome;
-    rex_bool has_cleanup_error;
-    rex_wire_ErrorSummary cleanup_error;
-} rex_wire_TransferContext;
-rex_result rex_wire_TransferContext_decode(
+} rex_wire_TransferResult;
+rex_result rex_wire_TransferResult_decode(
     rex_view bytes,
-    rex_wire_TransferContext *out,
+    rex_wire_TransferResult *out,
     rex_arena *arena,
     rex_u16 minor,
     rex_error *err
 );
-rex_size rex_wire_TransferContext_size(const rex_wire_TransferContext *value, rex_u16 minor);
-rex_result rex_wire_TransferContext_write(
+rex_size rex_wire_TransferResult_size(const rex_wire_TransferResult *value, rex_u16 minor);
+rex_result rex_wire_TransferResult_write(
     rex_buf *out,
-    const rex_wire_TransferContext *value,
+    const rex_wire_TransferResult *value,
     rex_u16 minor,
     rex_error *err
 );
 
-/* ForwardRole */
-typedef rex_u32 rex_wire_ForwardRole;
-#define REX_WIRE_FORWARD_ROLE_LISTEN 1U
-#define REX_WIRE_FORWARD_ROLE_CONNECT 2U
-rex_result rex_wire_ForwardRole_decode(
-    rex_view bytes,
-    rex_wire_ForwardRole *out,
-    rex_arena *arena,
-    rex_u16 minor,
-    rex_error *err
-);
-rex_size rex_wire_ForwardRole_size(const rex_wire_ForwardRole *value, rex_u16 minor);
-rex_result rex_wire_ForwardRole_write(
-    rex_buf *out,
-    const rex_wire_ForwardRole *value,
-    rex_u16 minor,
-    rex_error *err
-);
-
-/* ForwardUnconfirmed */
-#define REX_ID_FORWARD_UNCONFIRMED_SIDE 1U
-#define REX_PRESENCE_FORWARD_UNCONFIRMED_SIDE 0U
-#define REX_SINCE_FORWARD_UNCONFIRMED_SIDE 0U
-#define REX_ID_FORWARD_UNCONFIRMED_ROLES 2U
-#define REX_PRESENCE_FORWARD_UNCONFIRMED_ROLES 0U
-#define REX_SINCE_FORWARD_UNCONFIRMED_ROLES 0U
-#define REX_ID_FORWARD_UNCONFIRMED_ERROR 3U
-#define REX_PRESENCE_FORWARD_UNCONFIRMED_ERROR 0U
-#define REX_SINCE_FORWARD_UNCONFIRMED_ERROR 0U
-typedef struct rex_wire_ForwardUnconfirmed {
-    rex_str side;
-    rex_vec roles;
-    rex_wire_ErrorSummary error;
-} rex_wire_ForwardUnconfirmed;
-rex_result rex_wire_ForwardUnconfirmed_decode(
-    rex_view bytes,
-    rex_wire_ForwardUnconfirmed *out,
-    rex_arena *arena,
-    rex_u16 minor,
-    rex_error *err
-);
-rex_size rex_wire_ForwardUnconfirmed_size(const rex_wire_ForwardUnconfirmed *value, rex_u16 minor);
-rex_result rex_wire_ForwardUnconfirmed_write(
-    rex_buf *out,
-    const rex_wire_ForwardUnconfirmed *value,
-    rex_u16 minor,
-    rex_error *err
-);
-
-/* ForwardCleanupContext */
-#define REX_ID_FORWARD_CLEANUP_CONTEXT_LISTEN_ENDPOINT 1U
-#define REX_PRESENCE_FORWARD_CLEANUP_CONTEXT_LISTEN_ENDPOINT 0U
-#define REX_SINCE_FORWARD_CLEANUP_CONTEXT_LISTEN_ENDPOINT 0U
-#define REX_ID_FORWARD_CLEANUP_CONTEXT_CONNECT_ENDPOINT 2U
-#define REX_PRESENCE_FORWARD_CLEANUP_CONTEXT_CONNECT_ENDPOINT 0U
-#define REX_SINCE_FORWARD_CLEANUP_CONTEXT_CONNECT_ENDPOINT 0U
-#define REX_ID_FORWARD_CLEANUP_CONTEXT_UNCONFIRMED 3U
-#define REX_PRESENCE_FORWARD_CLEANUP_CONTEXT_UNCONFIRMED 0U
-#define REX_SINCE_FORWARD_CLEANUP_CONTEXT_UNCONFIRMED 0U
-typedef struct rex_wire_ForwardCleanupContext {
-    rex_str listen_endpoint;
-    rex_str connect_endpoint;
-    rex_vec unconfirmed;
-} rex_wire_ForwardCleanupContext;
-rex_result rex_wire_ForwardCleanupContext_decode(
-    rex_view bytes,
-    rex_wire_ForwardCleanupContext *out,
-    rex_arena *arena,
-    rex_u16 minor,
-    rex_error *err
-);
-rex_size
-rex_wire_ForwardCleanupContext_size(const rex_wire_ForwardCleanupContext *value, rex_u16 minor);
-rex_result rex_wire_ForwardCleanupContext_write(
-    rex_buf *out,
-    const rex_wire_ForwardCleanupContext *value,
-    rex_u16 minor,
-    rex_error *err
-);
-
-/* Error */
-#define REX_ID_ERROR_KIND 1U
-#define REX_PRESENCE_ERROR_KIND 0U
-#define REX_SINCE_ERROR_KIND 0U
-#define REX_ID_ERROR_CODE 2U
-#define REX_PRESENCE_ERROR_CODE 0U
-#define REX_SINCE_ERROR_CODE 0U
-#define REX_ID_ERROR_MESSAGE 3U
-#define REX_PRESENCE_ERROR_MESSAGE 0U
-#define REX_SINCE_ERROR_MESSAGE 0U
-#define REX_ID_ERROR_DETAILS 4U
-#define REX_PRESENCE_ERROR_DETAILS 2U
-#define REX_SINCE_ERROR_DETAILS 0U
-#define REX_ID_ERROR_RETRYABLE 5U
-#define REX_PRESENCE_ERROR_RETRYABLE 0U
-#define REX_SINCE_ERROR_RETRYABLE 0U
-#define REX_ID_ERROR_RETRY_AFTER_MS 6U
-#define REX_PRESENCE_ERROR_RETRY_AFTER_MS 1U
-#define REX_SINCE_ERROR_RETRY_AFTER_MS 0U
-#define REX_ID_ERROR_TARGET 7U
-#define REX_PRESENCE_ERROR_TARGET 1U
-#define REX_SINCE_ERROR_TARGET 0U
-#define REX_ID_ERROR_INSTANCE_ID 8U
-#define REX_PRESENCE_ERROR_INSTANCE_ID 1U
-#define REX_SINCE_ERROR_INSTANCE_ID 0U
-#define REX_ID_ERROR_OPERATION 9U
-#define REX_PRESENCE_ERROR_OPERATION 1U
-#define REX_SINCE_ERROR_OPERATION 0U
-#define REX_ID_ERROR_REQUEST_ID 10U
-#define REX_PRESENCE_ERROR_REQUEST_ID 1U
-#define REX_SINCE_ERROR_REQUEST_ID 0U
-#define REX_ID_ERROR_SYSTEM 11U
-#define REX_PRESENCE_ERROR_SYSTEM 1U
-#define REX_SINCE_ERROR_SYSTEM 0U
-#define REX_ID_ERROR_QUOTA 12U
-#define REX_PRESENCE_ERROR_QUOTA 1U
-#define REX_SINCE_ERROR_QUOTA 0U
-#define REX_ID_ERROR_TRANSFER 13U
-#define REX_PRESENCE_ERROR_TRANSFER 1U
-#define REX_SINCE_ERROR_TRANSFER 0U
-#define REX_ID_ERROR_FORWARD_CLEANUP 14U
-#define REX_PRESENCE_ERROR_FORWARD_CLEANUP 1U
-#define REX_SINCE_ERROR_FORWARD_CLEANUP 0U
-typedef struct rex_wire_Error {
+/* ErrorReply */
+#define REX_ID_ERROR_REPLY_KIND 1U
+#define REX_PRESENCE_ERROR_REPLY_KIND 0U
+#define REX_SINCE_ERROR_REPLY_KIND 0U
+#define REX_ID_ERROR_REPLY_CODE 2U
+#define REX_PRESENCE_ERROR_REPLY_CODE 0U
+#define REX_SINCE_ERROR_REPLY_CODE 0U
+#define REX_ID_ERROR_REPLY_MESSAGE 3U
+#define REX_PRESENCE_ERROR_REPLY_MESSAGE 0U
+#define REX_SINCE_ERROR_REPLY_MESSAGE 0U
+#define REX_ID_ERROR_REPLY_DETAILS 4U
+#define REX_PRESENCE_ERROR_REPLY_DETAILS 2U
+#define REX_SINCE_ERROR_REPLY_DETAILS 0U
+#define REX_ID_ERROR_REPLY_RETRYABLE 5U
+#define REX_PRESENCE_ERROR_REPLY_RETRYABLE 0U
+#define REX_SINCE_ERROR_REPLY_RETRYABLE 0U
+#define REX_ID_ERROR_REPLY_RETRY_AFTER_MS 6U
+#define REX_PRESENCE_ERROR_REPLY_RETRY_AFTER_MS 1U
+#define REX_SINCE_ERROR_REPLY_RETRY_AFTER_MS 0U
+#define REX_ID_ERROR_REPLY_TARGET 7U
+#define REX_PRESENCE_ERROR_REPLY_TARGET 1U
+#define REX_SINCE_ERROR_REPLY_TARGET 0U
+#define REX_ID_ERROR_REPLY_INSTANCE_ID 8U
+#define REX_PRESENCE_ERROR_REPLY_INSTANCE_ID 1U
+#define REX_SINCE_ERROR_REPLY_INSTANCE_ID 0U
+#define REX_ID_ERROR_REPLY_OPERATION 9U
+#define REX_PRESENCE_ERROR_REPLY_OPERATION 1U
+#define REX_SINCE_ERROR_REPLY_OPERATION 0U
+#define REX_ID_ERROR_REPLY_REQUEST_ID 10U
+#define REX_PRESENCE_ERROR_REPLY_REQUEST_ID 1U
+#define REX_SINCE_ERROR_REPLY_REQUEST_ID 0U
+#define REX_ID_ERROR_REPLY_SYSTEM 11U
+#define REX_PRESENCE_ERROR_REPLY_SYSTEM 1U
+#define REX_SINCE_ERROR_REPLY_SYSTEM 0U
+#define REX_ID_ERROR_REPLY_QUOTA 12U
+#define REX_PRESENCE_ERROR_REPLY_QUOTA 1U
+#define REX_SINCE_ERROR_REPLY_QUOTA 0U
+#define REX_ID_ERROR_REPLY_TRANSFER_RESULT 13U
+#define REX_PRESENCE_ERROR_REPLY_TRANSFER_RESULT 1U
+#define REX_SINCE_ERROR_REPLY_TRANSFER_RESULT 0U
+typedef struct rex_wire_ErrorReply {
     rex_str kind;
     rex_str code;
     rex_str message;
@@ -518,21 +357,23 @@ typedef struct rex_wire_Error {
     rex_wire_SystemContext system;
     rex_bool has_quota;
     rex_wire_QuotaContext quota;
-    rex_bool has_transfer;
-    rex_wire_TransferContext transfer;
-    rex_bool has_forward_cleanup;
-    rex_wire_ForwardCleanupContext forward_cleanup;
-} rex_wire_Error;
-rex_result rex_wire_Error_decode(
+    rex_bool has_transfer_result;
+    rex_wire_TransferResult transfer_result;
+} rex_wire_ErrorReply;
+rex_result rex_wire_ErrorReply_decode(
     rex_view bytes,
-    rex_wire_Error *out,
+    rex_wire_ErrorReply *out,
     rex_arena *arena,
     rex_u16 minor,
     rex_error *err
 );
-rex_size rex_wire_Error_size(const rex_wire_Error *value, rex_u16 minor);
-rex_result
-rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u16 minor, rex_error *err);
+rex_size rex_wire_ErrorReply_size(const rex_wire_ErrorReply *value, rex_u16 minor);
+rex_result rex_wire_ErrorReply_write(
+    rex_buf *out,
+    const rex_wire_ErrorReply *value,
+    rex_u16 minor,
+    rex_error *err
+);
 
 /* CaptureFailure */
 #define REX_ID_CAPTURE_FAILURE_ERROR 1U
@@ -542,7 +383,7 @@ rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u16 minor, r
 #define REX_PRESENCE_CAPTURE_FAILURE_PROCESS_EXIT 1U
 #define REX_SINCE_CAPTURE_FAILURE_PROCESS_EXIT 0U
 typedef struct rex_wire_CaptureFailure {
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     rex_bool has_process_exit;
     rex_wire_ProcessExit process_exit;
 } rex_wire_CaptureFailure;
@@ -651,7 +492,7 @@ rex_result rex_wire_ExecLossReason_write(
 typedef struct rex_wire_ExecSourceLost {
     rex_wire_ExecLossReason reason;
     rex_bool has_error;
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     rex_bool has_known_terminal;
     rex_wire_SourceTerminal known_terminal;
 } rex_wire_ExecSourceLost;
@@ -1091,7 +932,7 @@ rex_result rex_wire_ExecPtySize_write(
 #define REX_PRESENCE_EXEC_READ_FAILURE_KNOWN_TERMINAL 1U
 #define REX_SINCE_EXEC_READ_FAILURE_KNOWN_TERMINAL 0U
 typedef struct rex_wire_ExecReadFailure {
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
     rex_bool has_known_terminal;
     rex_wire_SourceTerminal known_terminal;
 } rex_wire_ExecReadFailure;
@@ -1427,15 +1268,11 @@ rex_result rex_wire_ExportOpen_write(
 #define REX_ID_FILE_EDIT_REQUEST_REPLACE_ALL 4U
 #define REX_PRESENCE_FILE_EDIT_REQUEST_REPLACE_ALL 0U
 #define REX_SINCE_FILE_EDIT_REQUEST_REPLACE_ALL 0U
-#define REX_ID_FILE_EDIT_REQUEST_MAX_BYTES 5U
-#define REX_PRESENCE_FILE_EDIT_REQUEST_MAX_BYTES 0U
-#define REX_SINCE_FILE_EDIT_REQUEST_MAX_BYTES 0U
 typedef struct rex_wire_FileEditRequest {
     rex_str path;
     rex_str old_string;
     rex_str new_string;
     rex_bool replace_all;
-    rex_u64 max_bytes;
 } rex_wire_FileEditRequest;
 rex_result rex_wire_FileEditRequest_decode(
     rex_view bytes,
@@ -1519,15 +1356,11 @@ rex_result rex_wire_FileReadComplete_write(
 #define REX_ID_FILE_READ_REQUEST_LIMIT 3U
 #define REX_PRESENCE_FILE_READ_REQUEST_LIMIT 0U
 #define REX_SINCE_FILE_READ_REQUEST_LIMIT 0U
-#define REX_ID_FILE_READ_REQUEST_MAX_BYTES 4U
-#define REX_PRESENCE_FILE_READ_REQUEST_MAX_BYTES 0U
-#define REX_SINCE_FILE_READ_REQUEST_MAX_BYTES 0U
 typedef struct rex_wire_FileReadRequest {
     rex_str path;
     rex_bool has_offset;
     rex_u64 offset;
     rex_u64 limit;
-    rex_u64 max_bytes;
 } rex_wire_FileReadRequest;
 rex_result rex_wire_FileReadRequest_decode(
     rex_view bytes,
@@ -1577,13 +1410,9 @@ rex_result rex_wire_FileWriteResponse_write(
 #define REX_ID_FILE_WRITE_START_CONTENT_BYTES 2U
 #define REX_PRESENCE_FILE_WRITE_START_CONTENT_BYTES 0U
 #define REX_SINCE_FILE_WRITE_START_CONTENT_BYTES 0U
-#define REX_ID_FILE_WRITE_START_MAX_BYTES 3U
-#define REX_PRESENCE_FILE_WRITE_START_MAX_BYTES 0U
-#define REX_SINCE_FILE_WRITE_START_MAX_BYTES 0U
 typedef struct rex_wire_FileWriteStart {
     rex_str path;
     rex_u64 content_bytes;
-    rex_u64 max_bytes;
 } rex_wire_FileWriteStart;
 rex_result rex_wire_FileWriteStart_decode(
     rex_view bytes,
@@ -1679,6 +1508,25 @@ rex_result rex_wire_ForwardProtocol_write(
     rex_error *err
 );
 
+/* ForwardRole */
+typedef rex_u32 rex_wire_ForwardRole;
+#define REX_WIRE_FORWARD_ROLE_LISTEN 1U
+#define REX_WIRE_FORWARD_ROLE_CONNECT 2U
+rex_result rex_wire_ForwardRole_decode(
+    rex_view bytes,
+    rex_wire_ForwardRole *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+);
+rex_size rex_wire_ForwardRole_size(const rex_wire_ForwardRole *value, rex_u16 minor);
+rex_result rex_wire_ForwardRole_write(
+    rex_buf *out,
+    const rex_wire_ForwardRole *value,
+    rex_u16 minor,
+    rex_error *err
+);
+
 /* ForwardRegister */
 #define REX_ID_FORWARD_REGISTER_FORWARD_ID 1U
 #define REX_PRESENCE_FORWARD_REGISTER_FORWARD_ID 0U
@@ -1732,7 +1580,7 @@ typedef struct rex_wire_ForwardRegisterAck {
     rex_bool has_listen_endpoint;
     rex_str listen_endpoint;
     rex_bool has_error;
-    rex_wire_Error error;
+    rex_wire_ErrorReply error;
 } rex_wire_ForwardRegisterAck;
 rex_result rex_wire_ForwardRegisterAck_decode(
     rex_view bytes,

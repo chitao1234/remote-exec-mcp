@@ -1397,9 +1397,9 @@ rex_result rex_wire_TransferOutcome_write(
     }
 }
 
-rex_result rex_wire_ErrorSummary_decode(
+rex_result rex_wire_TransferResult_decode(
     rex_view bytes,
-    rex_wire_ErrorSummary *out,
+    rex_wire_TransferResult *out,
     rex_arena *arena,
     rex_u16 minor,
     rex_error *err
@@ -1409,485 +1409,7 @@ rex_result rex_wire_ErrorSummary_decode(
     rex_tlv_reader reader;
     rex_tlv_field field;
     rex_tlv_result next;
-    rex_u8 seen[12];
-    (void)arena;
-    (void)minor;
-    memset(out, 0, sizeof(*out));
-    memset(seen, 0, sizeof(seen));
-    rex_tlv_reader_init(&reader, bytes);
-    for (;;) {
-        next = rex_tlv_next(&reader, &field, err);
-        if (next == REX_TLV_END)
-            break;
-        if (next != REX_TLV_FIELD)
-            return REX_ERR_INVALID;
-        switch (field.id) {
-        case 1U: {
-            if (seen[0]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[0] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_string_decode(view, &(out->kind), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 2U: {
-            if (seen[1]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[1] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_string_decode(view, &(out->code), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 3U: {
-            if (seen[2]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[2] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_string_decode(view, &(out->message), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 4U: {
-            if (seen[3]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[3] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_bool_decode(view, &(out->retryable), err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 5U: {
-            if (seen[4]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[4] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                out->has_retry_after_ms = REX_TRUE;
-                result = rex_wire_u32_decode(view, &(out->retry_after_ms), err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 6U: {
-            if (seen[5]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[5] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                out->has_target = REX_TRUE;
-                result = rex_wire_string_decode(view, &(out->target), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 7U: {
-            if (seen[6]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[6] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                out->has_instance_id = REX_TRUE;
-                result = rex_wire_string_decode(view, &(out->instance_id), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 8U: {
-            if (seen[7]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[7] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                out->has_operation = REX_TRUE;
-                result = rex_wire_string_decode(view, &(out->operation), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 9U: {
-            if (seen[8]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[8] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                out->has_request_id = REX_TRUE;
-                result = rex_wire_string_decode(view, &(out->request_id), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 10U: {
-            if (seen[9]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[9] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                out->has_system = REX_TRUE;
-                result = rex_wire_SystemContext_decode(view, &(out->system), arena, minor, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 11U: {
-            if (seen[10]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[10] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                out->has_quota = REX_TRUE;
-                result = rex_wire_QuotaContext_decode(view, &(out->quota), arena, minor, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 12U: {
-            if (seen[11]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[11] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_extensions_decode(view, &(out->details), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    }
-    if (!seen[0]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[1]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[2]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[3]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    return REX_OK;
-}
-
-rex_size rex_wire_ErrorSummary_size(const rex_wire_ErrorSummary *value, rex_u16 minor)
-{
-    rex_size total = 0U;
-    (void)value;
-    (void)minor;
-    {
-        rex_size payload = 0U;
-        payload += (value->kind).len;
-        total += rex_wire_field_size(1U, payload);
-    }
-    {
-        rex_size payload = 0U;
-        payload += (value->code).len;
-        total += rex_wire_field_size(2U, payload);
-    }
-    {
-        rex_size payload = 0U;
-        payload += (value->message).len;
-        total += rex_wire_field_size(3U, payload);
-    }
-    {
-        rex_size payload = 0U;
-        payload += 1U;
-        total += rex_wire_field_size(4U, payload);
-    }
-    if (value->has_retry_after_ms) {
-        {
-            rex_size payload = 0U;
-            payload += rex_uvarint_size((rex_u64)(value->retry_after_ms));
-            total += rex_wire_field_size(5U, payload);
-        }
-    }
-    if (value->has_target) {
-        {
-            rex_size payload = 0U;
-            payload += (value->target).len;
-            total += rex_wire_field_size(6U, payload);
-        }
-    }
-    if (value->has_instance_id) {
-        {
-            rex_size payload = 0U;
-            payload += (value->instance_id).len;
-            total += rex_wire_field_size(7U, payload);
-        }
-    }
-    if (value->has_operation) {
-        {
-            rex_size payload = 0U;
-            payload += (value->operation).len;
-            total += rex_wire_field_size(8U, payload);
-        }
-    }
-    if (value->has_request_id) {
-        {
-            rex_size payload = 0U;
-            payload += (value->request_id).len;
-            total += rex_wire_field_size(9U, payload);
-        }
-    }
-    if (value->has_system) {
-        {
-            rex_size payload = 0U;
-            payload += rex_wire_SystemContext_size(&(value->system), minor);
-            total += rex_wire_field_size(10U, payload);
-        }
-    }
-    if (value->has_quota) {
-        {
-            rex_size payload = 0U;
-            payload += rex_wire_QuotaContext_size(&(value->quota), minor);
-            total += rex_wire_field_size(11U, payload);
-        }
-    }
-    {
-        rex_size payload = 0U;
-        payload += rex_wire_extensions_size(&(value->details));
-        total += rex_wire_field_size(12U, payload);
-    }
-    return total;
-}
-
-rex_result rex_wire_ErrorSummary_write(
-    rex_buf *out,
-    const rex_wire_ErrorSummary *value,
-    rex_u16 minor,
-    rex_error *err
-)
-{
-    rex_result result;
-    (void)value;
-    (void)minor;
-    (void)out;
-    (void)err;
-    {
-        rex_size payload = 0U;
-        payload += (value->kind).len;
-        result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result = rex_buf_append(out, (value->kind).data, (value->kind).len, err);
-        if (result != REX_OK)
-            return result;
-    }
-    {
-        rex_size payload = 0U;
-        payload += (value->code).len;
-        result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result = rex_buf_append(out, (value->code).data, (value->code).len, err);
-        if (result != REX_OK)
-            return result;
-    }
-    {
-        rex_size payload = 0U;
-        payload += (value->message).len;
-        result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result = rex_buf_append(out, (value->message).data, (value->message).len, err);
-        if (result != REX_OK)
-            return result;
-    }
-    {
-        rex_size payload = 0U;
-        payload += 1U;
-        result = rex_wire_field_header(out, 4U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result = rex_buf_append_u8(out, (value->retryable) ? 1U : 0U, err);
-        if (result != REX_OK)
-            return result;
-    }
-    if (value->has_retry_after_ms) {
-        {
-            rex_size payload = 0U;
-            payload += rex_uvarint_size((rex_u64)(value->retry_after_ms));
-            result = rex_wire_field_header(out, 5U, payload, err);
-            if (result != REX_OK)
-                return result;
-            result = rex_uvarint_write(out, (rex_u64)(value->retry_after_ms), err);
-            if (result != REX_OK)
-                return result;
-        }
-    }
-    if (value->has_target) {
-        {
-            rex_size payload = 0U;
-            payload += (value->target).len;
-            result = rex_wire_field_header(out, 6U, payload, err);
-            if (result != REX_OK)
-                return result;
-            result = rex_buf_append(out, (value->target).data, (value->target).len, err);
-            if (result != REX_OK)
-                return result;
-        }
-    }
-    if (value->has_instance_id) {
-        {
-            rex_size payload = 0U;
-            payload += (value->instance_id).len;
-            result = rex_wire_field_header(out, 7U, payload, err);
-            if (result != REX_OK)
-                return result;
-            result = rex_buf_append(out, (value->instance_id).data, (value->instance_id).len, err);
-            if (result != REX_OK)
-                return result;
-        }
-    }
-    if (value->has_operation) {
-        {
-            rex_size payload = 0U;
-            payload += (value->operation).len;
-            result = rex_wire_field_header(out, 8U, payload, err);
-            if (result != REX_OK)
-                return result;
-            result = rex_buf_append(out, (value->operation).data, (value->operation).len, err);
-            if (result != REX_OK)
-                return result;
-        }
-    }
-    if (value->has_request_id) {
-        {
-            rex_size payload = 0U;
-            payload += (value->request_id).len;
-            result = rex_wire_field_header(out, 9U, payload, err);
-            if (result != REX_OK)
-                return result;
-            result = rex_buf_append(out, (value->request_id).data, (value->request_id).len, err);
-            if (result != REX_OK)
-                return result;
-        }
-    }
-    if (value->has_system) {
-        {
-            rex_size payload = 0U;
-            payload += rex_wire_SystemContext_size(&(value->system), minor);
-            result = rex_wire_field_header(out, 10U, payload, err);
-            if (result != REX_OK)
-                return result;
-            result = rex_wire_SystemContext_write(out, &(value->system), minor, err);
-            if (result != REX_OK)
-                return result;
-        }
-    }
-    if (value->has_quota) {
-        {
-            rex_size payload = 0U;
-            payload += rex_wire_QuotaContext_size(&(value->quota), minor);
-            result = rex_wire_field_header(out, 11U, payload, err);
-            if (result != REX_OK)
-                return result;
-            result = rex_wire_QuotaContext_write(out, &(value->quota), minor, err);
-            if (result != REX_OK)
-                return result;
-        }
-    }
-    {
-        rex_size payload = 0U;
-        payload += rex_wire_extensions_size(&(value->details));
-        result = rex_wire_field_header(out, 12U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result = rex_wire_extensions_write(out, &(value->details), err);
-        if (result != REX_OK)
-            return result;
-    }
-    return REX_OK;
-}
-
-rex_result rex_wire_TransferContext_decode(
-    rex_view bytes,
-    rex_wire_TransferContext *out,
-    rex_arena *arena,
-    rex_u16 minor,
-    rex_error *err
-)
-{
-    rex_result result;
-    rex_tlv_reader reader;
-    rex_tlv_field field;
-    rex_tlv_result next;
-    rex_u8 seen[2];
+    rex_u8 seen[1];
     (void)arena;
     (void)minor;
     memset(out, 0, sizeof(*out));
@@ -1916,24 +1438,6 @@ rex_result rex_wire_TransferContext_decode(
             }
             break;
         }
-        case 2U: {
-            if (seen[1]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[1] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                out->has_cleanup_error = REX_TRUE;
-                result =
-                    rex_wire_ErrorSummary_decode(view, &(out->cleanup_error), arena, minor, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
         default:
             break;
         }
@@ -1945,7 +1449,7 @@ rex_result rex_wire_TransferContext_decode(
     return REX_OK;
 }
 
-rex_size rex_wire_TransferContext_size(const rex_wire_TransferContext *value, rex_u16 minor)
+rex_size rex_wire_TransferResult_size(const rex_wire_TransferResult *value, rex_u16 minor)
 {
     rex_size total = 0U;
     (void)value;
@@ -1955,19 +1459,12 @@ rex_size rex_wire_TransferContext_size(const rex_wire_TransferContext *value, re
         payload += rex_wire_TransferOutcome_size(&(value->outcome), minor);
         total += rex_wire_field_size(1U, payload);
     }
-    if (value->has_cleanup_error) {
-        {
-            rex_size payload = 0U;
-            payload += rex_wire_ErrorSummary_size(&(value->cleanup_error), minor);
-            total += rex_wire_field_size(2U, payload);
-        }
-    }
     return total;
 }
 
-rex_result rex_wire_TransferContext_write(
+rex_result rex_wire_TransferResult_write(
     rex_buf *out,
-    const rex_wire_TransferContext *value,
+    const rex_wire_TransferResult *value,
     rex_u16 minor,
     rex_error *err
 )
@@ -1987,70 +1484,12 @@ rex_result rex_wire_TransferContext_write(
         if (result != REX_OK)
             return result;
     }
-    if (value->has_cleanup_error) {
-        {
-            rex_size payload = 0U;
-            payload += rex_wire_ErrorSummary_size(&(value->cleanup_error), minor);
-            result = rex_wire_field_header(out, 2U, payload, err);
-            if (result != REX_OK)
-                return result;
-            result = rex_wire_ErrorSummary_write(out, &(value->cleanup_error), minor, err);
-            if (result != REX_OK)
-                return result;
-        }
-    }
     return REX_OK;
 }
 
-rex_result rex_wire_ForwardRole_decode(
+rex_result rex_wire_ErrorReply_decode(
     rex_view bytes,
-    rex_wire_ForwardRole *out,
-    rex_arena *arena,
-    rex_u16 minor,
-    rex_error *err
-)
-{
-    rex_result result;
-    rex_u64 raw;
-    (void)arena;
-    (void)minor;
-    result = rex_uvarint_decode(bytes, &raw, err);
-    if (result != REX_OK)
-        return result;
-    switch (raw) {
-    case 1U:
-        *out = 1U;
-        return REX_OK;
-    case 2U:
-        *out = 2U;
-        return REX_OK;
-    default:
-        rex_error_set(err, REX_ERR_INVALID, "unknown enum value");
-        return REX_ERR_INVALID;
-    }
-}
-
-rex_size rex_wire_ForwardRole_size(const rex_wire_ForwardRole *value, rex_u16 minor)
-{
-    (void)minor;
-    (void)minor;
-    return rex_uvarint_size((rex_u64)(*value));
-}
-
-rex_result rex_wire_ForwardRole_write(
-    rex_buf *out,
-    const rex_wire_ForwardRole *value,
-    rex_u16 minor,
-    rex_error *err
-)
-{
-    (void)minor;
-    return rex_uvarint_write(out, (rex_u64)(*value), err);
-}
-
-rex_result rex_wire_ForwardUnconfirmed_decode(
-    rex_view bytes,
-    rex_wire_ForwardUnconfirmed *out,
+    rex_wire_ErrorReply *out,
     rex_arena *arena,
     rex_u16 minor,
     rex_error *err
@@ -2060,479 +1499,7 @@ rex_result rex_wire_ForwardUnconfirmed_decode(
     rex_tlv_reader reader;
     rex_tlv_field field;
     rex_tlv_result next;
-    rex_u8 seen[3];
-    (void)arena;
-    (void)minor;
-    memset(out, 0, sizeof(*out));
-    memset(seen, 0, sizeof(seen));
-    rex_tlv_reader_init(&reader, bytes);
-    for (;;) {
-        next = rex_tlv_next(&reader, &field, err);
-        if (next == REX_TLV_END)
-            break;
-        if (next != REX_TLV_FIELD)
-            return REX_ERR_INVALID;
-        switch (field.id) {
-        case 1U: {
-            if (seen[0]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[0] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_string_decode(view, &(out->side), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 2U: {
-            if (seen[1]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[1] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                {
-                    rex_size count = 0U;
-                    rex_size offset = 0U;
-                    rex_size elem_len = 0U;
-                    rex_view elem;
-                    rex_size i;
-                    result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK)
-                        return result;
-                    if (count != 0U) {
-                        if (count > REX_SIZE_MAX / sizeof(rex_wire_ForwardRole)) {
-                            rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
-                            return REX_ERR_NOMEM;
-                        }
-                        (out->roles).items =
-                            rex_arena_alloc(arena, count * sizeof(rex_wire_ForwardRole), 8U, err);
-                        if ((out->roles).items == NULL)
-                            return REX_ERR_NOMEM;
-                    }
-                    (out->roles).count = count;
-                    for (i = 0U; i < count; ++i) {
-                        result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK)
-                            return result;
-                        result = rex_wire_ForwardRole_decode(
-                            elem,
-                            &(((rex_wire_ForwardRole *)(out->roles).items)[i]),
-                            arena,
-                            minor,
-                            err
-                        );
-                        if (result != REX_OK)
-                            return result;
-                    }
-                    if (offset != view.len) {
-                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
-                        return REX_ERR_INVALID;
-                    }
-                }
-            }
-            break;
-        }
-        case 3U: {
-            if (seen[2]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[2] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_ErrorSummary_decode(view, &(out->error), arena, minor, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    }
-    if (!seen[0]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[1]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[2]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    return REX_OK;
-}
-
-rex_size rex_wire_ForwardUnconfirmed_size(const rex_wire_ForwardUnconfirmed *value, rex_u16 minor)
-{
-    rex_size total = 0U;
-    (void)value;
-    (void)minor;
-    {
-        rex_size payload = 0U;
-        payload += (value->side).len;
-        total += rex_wire_field_size(1U, payload);
-    }
-    {
-        rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->roles).count);
-        {
-            rex_size i;
-            rex_size n;
-            for (i = 0U; i < (value->roles).count; ++i) {
-                rex_wire_ForwardRole *e = &((rex_wire_ForwardRole *)(value->roles).items)[i];
-                n = 0U;
-                n += rex_wire_ForwardRole_size(&((*e)), minor);
-                payload += rex_uvarint_size(n) + n;
-            }
-        }
-        total += rex_wire_field_size(2U, payload);
-    }
-    {
-        rex_size payload = 0U;
-        payload += rex_wire_ErrorSummary_size(&(value->error), minor);
-        total += rex_wire_field_size(3U, payload);
-    }
-    return total;
-}
-
-rex_result rex_wire_ForwardUnconfirmed_write(
-    rex_buf *out,
-    const rex_wire_ForwardUnconfirmed *value,
-    rex_u16 minor,
-    rex_error *err
-)
-{
-    rex_result result;
-    (void)value;
-    (void)minor;
-    (void)out;
-    (void)err;
-    {
-        rex_size payload = 0U;
-        payload += (value->side).len;
-        result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result = rex_buf_append(out, (value->side).data, (value->side).len, err);
-        if (result != REX_OK)
-            return result;
-    }
-    {
-        rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->roles).count);
-        {
-            rex_size i;
-            rex_size n;
-            for (i = 0U; i < (value->roles).count; ++i) {
-                rex_wire_ForwardRole *e = &((rex_wire_ForwardRole *)(value->roles).items)[i];
-                n = 0U;
-                n += rex_wire_ForwardRole_size(&((*e)), minor);
-                payload += rex_uvarint_size(n) + n;
-            }
-        }
-        result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result = rex_uvarint_write(out, (rex_u64)(value->roles).count, err);
-        if (result != REX_OK)
-            return result;
-        {
-            rex_size i;
-            rex_size n;
-            for (i = 0U; i < (value->roles).count; ++i) {
-                rex_wire_ForwardRole *e = &((rex_wire_ForwardRole *)(value->roles).items)[i];
-                n = 0U;
-                n += rex_wire_ForwardRole_size(&((*e)), minor);
-                result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK)
-                    return result;
-                result = rex_wire_ForwardRole_write(out, &((*e)), minor, err);
-                if (result != REX_OK)
-                    return result;
-            }
-        }
-    }
-    {
-        rex_size payload = 0U;
-        payload += rex_wire_ErrorSummary_size(&(value->error), minor);
-        result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result = rex_wire_ErrorSummary_write(out, &(value->error), minor, err);
-        if (result != REX_OK)
-            return result;
-    }
-    return REX_OK;
-}
-
-rex_result rex_wire_ForwardCleanupContext_decode(
-    rex_view bytes,
-    rex_wire_ForwardCleanupContext *out,
-    rex_arena *arena,
-    rex_u16 minor,
-    rex_error *err
-)
-{
-    rex_result result;
-    rex_tlv_reader reader;
-    rex_tlv_field field;
-    rex_tlv_result next;
-    rex_u8 seen[3];
-    (void)arena;
-    (void)minor;
-    memset(out, 0, sizeof(*out));
-    memset(seen, 0, sizeof(seen));
-    rex_tlv_reader_init(&reader, bytes);
-    for (;;) {
-        next = rex_tlv_next(&reader, &field, err);
-        if (next == REX_TLV_END)
-            break;
-        if (next != REX_TLV_FIELD)
-            return REX_ERR_INVALID;
-        switch (field.id) {
-        case 1U: {
-            if (seen[0]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[0] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_string_decode(view, &(out->listen_endpoint), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 2U: {
-            if (seen[1]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[1] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_string_decode(view, &(out->connect_endpoint), arena, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 3U: {
-            if (seen[2]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[2] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                {
-                    rex_size count = 0U;
-                    rex_size offset = 0U;
-                    rex_size elem_len = 0U;
-                    rex_view elem;
-                    rex_size i;
-                    result = rex_wire_vec_begin(view, &count, &offset, err);
-                    if (result != REX_OK)
-                        return result;
-                    if (count != 0U) {
-                        if (count > REX_SIZE_MAX / sizeof(rex_wire_ForwardUnconfirmed)) {
-                            rex_error_set(err, REX_ERR_NOMEM, "array allocation is too large");
-                            return REX_ERR_NOMEM;
-                        }
-                        (out->unconfirmed).items = rex_arena_alloc(
-                            arena,
-                            count * sizeof(rex_wire_ForwardUnconfirmed),
-                            8U,
-                            err
-                        );
-                        if ((out->unconfirmed).items == NULL)
-                            return REX_ERR_NOMEM;
-                    }
-                    (out->unconfirmed).count = count;
-                    for (i = 0U; i < count; ++i) {
-                        result = rex_wire_vec_next(view, &offset, &elem_len, &elem, err);
-                        if (result != REX_OK)
-                            return result;
-                        result = rex_wire_ForwardUnconfirmed_decode(
-                            elem,
-                            &(((rex_wire_ForwardUnconfirmed *)(out->unconfirmed).items)[i]),
-                            arena,
-                            minor,
-                            err
-                        );
-                        if (result != REX_OK)
-                            return result;
-                    }
-                    if (offset != view.len) {
-                        rex_error_set(err, REX_ERR_INVALID, "trailing array bytes");
-                        return REX_ERR_INVALID;
-                    }
-                }
-            }
-            break;
-        }
-        default:
-            break;
-        }
-    }
-    if (!seen[0]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[1]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[2]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    return REX_OK;
-}
-
-rex_size
-rex_wire_ForwardCleanupContext_size(const rex_wire_ForwardCleanupContext *value, rex_u16 minor)
-{
-    rex_size total = 0U;
-    (void)value;
-    (void)minor;
-    {
-        rex_size payload = 0U;
-        payload += (value->listen_endpoint).len;
-        total += rex_wire_field_size(1U, payload);
-    }
-    {
-        rex_size payload = 0U;
-        payload += (value->connect_endpoint).len;
-        total += rex_wire_field_size(2U, payload);
-    }
-    {
-        rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->unconfirmed).count);
-        {
-            rex_size i;
-            rex_size n;
-            for (i = 0U; i < (value->unconfirmed).count; ++i) {
-                rex_wire_ForwardUnconfirmed *e =
-                    &((rex_wire_ForwardUnconfirmed *)(value->unconfirmed).items)[i];
-                n = 0U;
-                n += rex_wire_ForwardUnconfirmed_size(&((*e)), minor);
-                payload += rex_uvarint_size(n) + n;
-            }
-        }
-        total += rex_wire_field_size(3U, payload);
-    }
-    return total;
-}
-
-rex_result rex_wire_ForwardCleanupContext_write(
-    rex_buf *out,
-    const rex_wire_ForwardCleanupContext *value,
-    rex_u16 minor,
-    rex_error *err
-)
-{
-    rex_result result;
-    (void)value;
-    (void)minor;
-    (void)out;
-    (void)err;
-    {
-        rex_size payload = 0U;
-        payload += (value->listen_endpoint).len;
-        result = rex_wire_field_header(out, 1U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result =
-            rex_buf_append(out, (value->listen_endpoint).data, (value->listen_endpoint).len, err);
-        if (result != REX_OK)
-            return result;
-    }
-    {
-        rex_size payload = 0U;
-        payload += (value->connect_endpoint).len;
-        result = rex_wire_field_header(out, 2U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result =
-            rex_buf_append(out, (value->connect_endpoint).data, (value->connect_endpoint).len, err);
-        if (result != REX_OK)
-            return result;
-    }
-    {
-        rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->unconfirmed).count);
-        {
-            rex_size i;
-            rex_size n;
-            for (i = 0U; i < (value->unconfirmed).count; ++i) {
-                rex_wire_ForwardUnconfirmed *e =
-                    &((rex_wire_ForwardUnconfirmed *)(value->unconfirmed).items)[i];
-                n = 0U;
-                n += rex_wire_ForwardUnconfirmed_size(&((*e)), minor);
-                payload += rex_uvarint_size(n) + n;
-            }
-        }
-        result = rex_wire_field_header(out, 3U, payload, err);
-        if (result != REX_OK)
-            return result;
-        result = rex_uvarint_write(out, (rex_u64)(value->unconfirmed).count, err);
-        if (result != REX_OK)
-            return result;
-        {
-            rex_size i;
-            rex_size n;
-            for (i = 0U; i < (value->unconfirmed).count; ++i) {
-                rex_wire_ForwardUnconfirmed *e =
-                    &((rex_wire_ForwardUnconfirmed *)(value->unconfirmed).items)[i];
-                n = 0U;
-                n += rex_wire_ForwardUnconfirmed_size(&((*e)), minor);
-                result = rex_uvarint_write(out, (rex_u64)n, err);
-                if (result != REX_OK)
-                    return result;
-                result = rex_wire_ForwardUnconfirmed_write(out, &((*e)), minor, err);
-                if (result != REX_OK)
-                    return result;
-            }
-        }
-    }
-    return REX_OK;
-}
-
-rex_result rex_wire_Error_decode(
-    rex_view bytes,
-    rex_wire_Error *out,
-    rex_arena *arena,
-    rex_u16 minor,
-    rex_error *err
-)
-{
-    rex_result result;
-    rex_tlv_reader reader;
-    rex_tlv_field field;
-    rex_tlv_result next;
-    rex_u8 seen[14];
+    rex_u8 seen[13];
     (void)arena;
     (void)minor;
     memset(out, 0, sizeof(*out));
@@ -2754,27 +1721,10 @@ rex_result rex_wire_Error_decode(
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                out->has_transfer = REX_TRUE;
-                result = rex_wire_TransferContext_decode(view, &(out->transfer), arena, minor, err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
-        case 14U: {
-            if (seen[13]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[13] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                out->has_forward_cleanup = REX_TRUE;
-                result = rex_wire_ForwardCleanupContext_decode(
+                out->has_transfer_result = REX_TRUE;
+                result = rex_wire_TransferResult_decode(
                     view,
-                    &(out->forward_cleanup),
+                    &(out->transfer_result),
                     arena,
                     minor,
                     err
@@ -2807,7 +1757,7 @@ rex_result rex_wire_Error_decode(
     return REX_OK;
 }
 
-rex_size rex_wire_Error_size(const rex_wire_Error *value, rex_u16 minor)
+rex_size rex_wire_ErrorReply_size(const rex_wire_ErrorReply *value, rex_u16 minor)
 {
     rex_size total = 0U;
     (void)value;
@@ -2886,25 +1836,22 @@ rex_size rex_wire_Error_size(const rex_wire_Error *value, rex_u16 minor)
             total += rex_wire_field_size(12U, payload);
         }
     }
-    if (value->has_transfer) {
+    if (value->has_transfer_result) {
         {
             rex_size payload = 0U;
-            payload += rex_wire_TransferContext_size(&(value->transfer), minor);
+            payload += rex_wire_TransferResult_size(&(value->transfer_result), minor);
             total += rex_wire_field_size(13U, payload);
-        }
-    }
-    if (value->has_forward_cleanup) {
-        {
-            rex_size payload = 0U;
-            payload += rex_wire_ForwardCleanupContext_size(&(value->forward_cleanup), minor);
-            total += rex_wire_field_size(14U, payload);
         }
     }
     return total;
 }
 
-rex_result
-rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u16 minor, rex_error *err)
+rex_result rex_wire_ErrorReply_write(
+    rex_buf *out,
+    const rex_wire_ErrorReply *value,
+    rex_u16 minor,
+    rex_error *err
+)
 {
     rex_result result;
     (void)value;
@@ -3045,27 +1992,14 @@ rex_wire_Error_write(rex_buf *out, const rex_wire_Error *value, rex_u16 minor, r
                 return result;
         }
     }
-    if (value->has_transfer) {
+    if (value->has_transfer_result) {
         {
             rex_size payload = 0U;
-            payload += rex_wire_TransferContext_size(&(value->transfer), minor);
+            payload += rex_wire_TransferResult_size(&(value->transfer_result), minor);
             result = rex_wire_field_header(out, 13U, payload, err);
             if (result != REX_OK)
                 return result;
-            result = rex_wire_TransferContext_write(out, &(value->transfer), minor, err);
-            if (result != REX_OK)
-                return result;
-        }
-    }
-    if (value->has_forward_cleanup) {
-        {
-            rex_size payload = 0U;
-            payload += rex_wire_ForwardCleanupContext_size(&(value->forward_cleanup), minor);
-            result = rex_wire_field_header(out, 14U, payload, err);
-            if (result != REX_OK)
-                return result;
-            result =
-                rex_wire_ForwardCleanupContext_write(out, &(value->forward_cleanup), minor, err);
+            result = rex_wire_TransferResult_write(out, &(value->transfer_result), minor, err);
             if (result != REX_OK)
                 return result;
         }
@@ -3108,7 +2042,7 @@ rex_result rex_wire_CaptureFailure_decode(
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_Error_decode(view, &(out->error), arena, minor, err);
+                result = rex_wire_ErrorReply_decode(view, &(out->error), arena, minor, err);
                 if (result != REX_OK)
                     return result;
             }
@@ -3149,7 +2083,7 @@ rex_size rex_wire_CaptureFailure_size(const rex_wire_CaptureFailure *value, rex_
     (void)minor;
     {
         rex_size payload = 0U;
-        payload += rex_wire_Error_size(&(value->error), minor);
+        payload += rex_wire_ErrorReply_size(&(value->error), minor);
         total += rex_wire_field_size(1U, payload);
     }
     if (value->has_process_exit) {
@@ -3176,11 +2110,11 @@ rex_result rex_wire_CaptureFailure_write(
     (void)err;
     {
         rex_size payload = 0U;
-        payload += rex_wire_Error_size(&(value->error), minor);
+        payload += rex_wire_ErrorReply_size(&(value->error), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
         if (result != REX_OK)
             return result;
-        result = rex_wire_Error_write(out, &(value->error), minor, err);
+        result = rex_wire_ErrorReply_write(out, &(value->error), minor, err);
         if (result != REX_OK)
             return result;
     }
@@ -3577,7 +2511,7 @@ rex_result rex_wire_ExecSourceLost_decode(
                 view.data = field.payload;
                 view.len = field.len;
                 out->has_error = REX_TRUE;
-                result = rex_wire_Error_decode(view, &(out->error), arena, minor, err);
+                result = rex_wire_ErrorReply_decode(view, &(out->error), arena, minor, err);
                 if (result != REX_OK)
                     return result;
             }
@@ -3625,7 +2559,7 @@ rex_size rex_wire_ExecSourceLost_size(const rex_wire_ExecSourceLost *value, rex_
     if (value->has_error) {
         {
             rex_size payload = 0U;
-            payload += rex_wire_Error_size(&(value->error), minor);
+            payload += rex_wire_ErrorReply_size(&(value->error), minor);
             total += rex_wire_field_size(2U, payload);
         }
     }
@@ -3664,11 +2598,11 @@ rex_result rex_wire_ExecSourceLost_write(
     if (value->has_error) {
         {
             rex_size payload = 0U;
-            payload += rex_wire_Error_size(&(value->error), minor);
+            payload += rex_wire_ErrorReply_size(&(value->error), minor);
             result = rex_wire_field_header(out, 2U, payload, err);
             if (result != REX_OK)
                 return result;
-            result = rex_wire_Error_write(out, &(value->error), minor, err);
+            result = rex_wire_ErrorReply_write(out, &(value->error), minor, err);
             if (result != REX_OK)
                 return result;
         }
@@ -5728,7 +4662,7 @@ rex_result rex_wire_ExecReadFailure_decode(
                 rex_view view;
                 view.data = field.payload;
                 view.len = field.len;
-                result = rex_wire_Error_decode(view, &(out->error), arena, minor, err);
+                result = rex_wire_ErrorReply_decode(view, &(out->error), arena, minor, err);
                 if (result != REX_OK)
                     return result;
             }
@@ -5770,7 +4704,7 @@ rex_size rex_wire_ExecReadFailure_size(const rex_wire_ExecReadFailure *value, re
     (void)minor;
     {
         rex_size payload = 0U;
-        payload += rex_wire_Error_size(&(value->error), minor);
+        payload += rex_wire_ErrorReply_size(&(value->error), minor);
         total += rex_wire_field_size(1U, payload);
     }
     if (value->has_known_terminal) {
@@ -5797,11 +4731,11 @@ rex_result rex_wire_ExecReadFailure_write(
     (void)err;
     {
         rex_size payload = 0U;
-        payload += rex_wire_Error_size(&(value->error), minor);
+        payload += rex_wire_ErrorReply_size(&(value->error), minor);
         result = rex_wire_field_header(out, 1U, payload, err);
         if (result != REX_OK)
             return result;
-        result = rex_wire_Error_write(out, &(value->error), minor, err);
+        result = rex_wire_ErrorReply_write(out, &(value->error), minor, err);
         if (result != REX_OK)
             return result;
     }
@@ -7280,7 +6214,7 @@ rex_result rex_wire_FileEditRequest_decode(
     rex_tlv_reader reader;
     rex_tlv_field field;
     rex_tlv_result next;
-    rex_u8 seen[5];
+    rex_u8 seen[4];
     (void)arena;
     (void)minor;
     memset(out, 0, sizeof(*out));
@@ -7357,22 +6291,6 @@ rex_result rex_wire_FileEditRequest_decode(
             }
             break;
         }
-        case 5U: {
-            if (seen[4]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[4] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_u64_decode(view, &(out->max_bytes), err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
         default:
             break;
         }
@@ -7390,10 +6308,6 @@ rex_result rex_wire_FileEditRequest_decode(
         return REX_ERR_INVALID;
     }
     if (!seen[3]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[4]) {
         rex_error_set(err, REX_ERR_INVALID, "missing required field");
         return REX_ERR_INVALID;
     }
@@ -7425,11 +6339,7 @@ rex_size rex_wire_FileEditRequest_size(const rex_wire_FileEditRequest *value, re
         payload += 1U;
         total += rex_wire_field_size(4U, payload);
     }
-    {
-        rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->max_bytes));
-        total += rex_wire_field_size(5U, payload);
-    }
+    total += rex_wire_field_size(5U, rex_uvarint_size((rex_u64)4194304ULL));
     return total;
 }
 
@@ -7487,11 +6397,11 @@ rex_result rex_wire_FileEditRequest_write(
     }
     {
         rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->max_bytes));
+        payload += rex_uvarint_size((rex_u64)4194304ULL);
         result = rex_wire_field_header(out, 5U, payload, err);
         if (result != REX_OK)
             return result;
-        result = rex_uvarint_write(out, (rex_u64)(value->max_bytes), err);
+        result = rex_uvarint_write(out, (rex_u64)4194304ULL, err);
         if (result != REX_OK)
             return result;
     }
@@ -7796,7 +6706,7 @@ rex_result rex_wire_FileReadRequest_decode(
     rex_tlv_reader reader;
     rex_tlv_field field;
     rex_tlv_result next;
-    rex_u8 seen[4];
+    rex_u8 seen[3];
     (void)arena;
     (void)minor;
     memset(out, 0, sizeof(*out));
@@ -7858,22 +6768,6 @@ rex_result rex_wire_FileReadRequest_decode(
             }
             break;
         }
-        case 4U: {
-            if (seen[3]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[3] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_u64_decode(view, &(out->max_bytes), err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
         default:
             break;
         }
@@ -7883,10 +6777,6 @@ rex_result rex_wire_FileReadRequest_decode(
         return REX_ERR_INVALID;
     }
     if (!seen[2]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[3]) {
         rex_error_set(err, REX_ERR_INVALID, "missing required field");
         return REX_ERR_INVALID;
     }
@@ -7915,11 +6805,7 @@ rex_size rex_wire_FileReadRequest_size(const rex_wire_FileReadRequest *value, re
         payload += rex_uvarint_size((rex_u64)(value->limit));
         total += rex_wire_field_size(3U, payload);
     }
-    {
-        rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->max_bytes));
-        total += rex_wire_field_size(4U, payload);
-    }
+    total += rex_wire_field_size(4U, rex_uvarint_size((rex_u64)4194304ULL));
     return total;
 }
 
@@ -7969,11 +6855,11 @@ rex_result rex_wire_FileReadRequest_write(
     }
     {
         rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->max_bytes));
+        payload += rex_uvarint_size((rex_u64)4194304ULL);
         result = rex_wire_field_header(out, 4U, payload, err);
         if (result != REX_OK)
             return result;
-        result = rex_uvarint_write(out, (rex_u64)(value->max_bytes), err);
+        result = rex_uvarint_write(out, (rex_u64)4194304ULL, err);
         if (result != REX_OK)
             return result;
     }
@@ -8117,7 +7003,7 @@ rex_result rex_wire_FileWriteStart_decode(
     rex_tlv_reader reader;
     rex_tlv_field field;
     rex_tlv_result next;
-    rex_u8 seen[3];
+    rex_u8 seen[2];
     (void)arena;
     (void)minor;
     memset(out, 0, sizeof(*out));
@@ -8162,22 +7048,6 @@ rex_result rex_wire_FileWriteStart_decode(
             }
             break;
         }
-        case 3U: {
-            if (seen[2]) {
-                rex_error_set(err, REX_ERR_INVALID, "duplicate field");
-                return REX_ERR_INVALID;
-            }
-            seen[2] = 1U;
-            {
-                rex_view view;
-                view.data = field.payload;
-                view.len = field.len;
-                result = rex_wire_u64_decode(view, &(out->max_bytes), err);
-                if (result != REX_OK)
-                    return result;
-            }
-            break;
-        }
         default:
             break;
         }
@@ -8187,10 +7057,6 @@ rex_result rex_wire_FileWriteStart_decode(
         return REX_ERR_INVALID;
     }
     if (!seen[1]) {
-        rex_error_set(err, REX_ERR_INVALID, "missing required field");
-        return REX_ERR_INVALID;
-    }
-    if (!seen[2]) {
         rex_error_set(err, REX_ERR_INVALID, "missing required field");
         return REX_ERR_INVALID;
     }
@@ -8212,11 +7078,7 @@ rex_size rex_wire_FileWriteStart_size(const rex_wire_FileWriteStart *value, rex_
         payload += rex_uvarint_size((rex_u64)(value->content_bytes));
         total += rex_wire_field_size(2U, payload);
     }
-    {
-        rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->max_bytes));
-        total += rex_wire_field_size(3U, payload);
-    }
+    total += rex_wire_field_size(3U, rex_uvarint_size((rex_u64)4194304ULL));
     return total;
 }
 
@@ -8254,11 +7116,11 @@ rex_result rex_wire_FileWriteStart_write(
     }
     {
         rex_size payload = 0U;
-        payload += rex_uvarint_size((rex_u64)(value->max_bytes));
+        payload += rex_uvarint_size((rex_u64)4194304ULL);
         result = rex_wire_field_header(out, 3U, payload, err);
         if (result != REX_OK)
             return result;
-        result = rex_uvarint_write(out, (rex_u64)(value->max_bytes), err);
+        result = rex_uvarint_write(out, (rex_u64)4194304ULL, err);
         if (result != REX_OK)
             return result;
     }
@@ -8631,6 +7493,52 @@ rex_result rex_wire_ForwardProtocol_write(
     return rex_uvarint_write(out, (rex_u64)(*value), err);
 }
 
+rex_result rex_wire_ForwardRole_decode(
+    rex_view bytes,
+    rex_wire_ForwardRole *out,
+    rex_arena *arena,
+    rex_u16 minor,
+    rex_error *err
+)
+{
+    rex_result result;
+    rex_u64 raw;
+    (void)arena;
+    (void)minor;
+    result = rex_uvarint_decode(bytes, &raw, err);
+    if (result != REX_OK)
+        return result;
+    switch (raw) {
+    case 1U:
+        *out = 1U;
+        return REX_OK;
+    case 2U:
+        *out = 2U;
+        return REX_OK;
+    default:
+        rex_error_set(err, REX_ERR_INVALID, "unknown enum value");
+        return REX_ERR_INVALID;
+    }
+}
+
+rex_size rex_wire_ForwardRole_size(const rex_wire_ForwardRole *value, rex_u16 minor)
+{
+    (void)minor;
+    (void)minor;
+    return rex_uvarint_size((rex_u64)(*value));
+}
+
+rex_result rex_wire_ForwardRole_write(
+    rex_buf *out,
+    const rex_wire_ForwardRole *value,
+    rex_u16 minor,
+    rex_error *err
+)
+{
+    (void)minor;
+    return rex_uvarint_write(out, (rex_u64)(*value), err);
+}
+
 rex_result rex_wire_ForwardRegister_decode(
     rex_view bytes,
     rex_wire_ForwardRegister *out,
@@ -8932,7 +7840,7 @@ rex_result rex_wire_ForwardRegisterAck_decode(
                 view.data = field.payload;
                 view.len = field.len;
                 out->has_error = REX_TRUE;
-                result = rex_wire_Error_decode(view, &(out->error), arena, minor, err);
+                result = rex_wire_ErrorReply_decode(view, &(out->error), arena, minor, err);
                 if (result != REX_OK)
                     return result;
             }
@@ -8969,7 +7877,7 @@ rex_size rex_wire_ForwardRegisterAck_size(const rex_wire_ForwardRegisterAck *val
     if (value->has_error) {
         {
             rex_size payload = 0U;
-            payload += rex_wire_Error_size(&(value->error), minor);
+            payload += rex_wire_ErrorReply_size(&(value->error), minor);
             total += rex_wire_field_size(3U, payload);
         }
     }
@@ -9018,11 +7926,11 @@ rex_result rex_wire_ForwardRegisterAck_write(
     if (value->has_error) {
         {
             rex_size payload = 0U;
-            payload += rex_wire_Error_size(&(value->error), minor);
+            payload += rex_wire_ErrorReply_size(&(value->error), minor);
             result = rex_wire_field_header(out, 3U, payload, err);
             if (result != REX_OK)
                 return result;
-            result = rex_wire_Error_write(out, &(value->error), minor, err);
+            result = rex_wire_ErrorReply_write(out, &(value->error), minor, err);
             if (result != REX_OK)
                 return result;
         }

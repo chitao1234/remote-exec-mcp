@@ -435,7 +435,7 @@ async fn c89_destination_symlink_policies() {
             );
         }
         assert_eq!(
-            error["details"]["partial"]["destination_state"],
+            result.structured_content["transfer"]["destination"]["value"]["destination_state"],
             "unchanged"
         );
         assert!(!missing_target.exists());

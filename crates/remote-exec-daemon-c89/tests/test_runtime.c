@@ -418,11 +418,11 @@ static void check_response(runtime_fixture *fixture, rex_u32 id, rex_message_kin
             CHECK(kind == expected);
             CHECK(consumed == frame.body_len);
             if (kind == REX_MSG_ERROR) {
-                rex_wire_Error error;
+                rex_wire_ErrorReply error;
                 rex_arena arena;
 
                 rex_arena_init(&arena);
-                CHECK(rex_wire_Error_decode(body, &error, &arena, 0U, NULL) == REX_OK);
+                CHECK(rex_wire_ErrorReply_decode(body, &error, &arena, 0U, NULL) == REX_OK);
                 CHECK(str_equal(error.code, "bad_request"));
                 rex_arena_reset(&arena);
             }

@@ -861,7 +861,7 @@ fn render_struct_size(out: &mut String, item: &StructDef, spec: &StructSchema) -
         ));
         return Ok(());
     }
-    if item.fields.is_empty() {
+    if item.fields.is_empty() && spec.legacy_u64.is_empty() {
         out.push_str("    (void)value;\n    (void)minor;\n    return 0U;\n}\n\n");
         return Ok(());
     }
@@ -912,6 +912,12 @@ fn render_struct_size(out: &mut String, item: &StructDef, spec: &StructSchema) -
             out.push_str("    }\n");
         }
     }
+    for field in &spec.legacy_u64 {
+        out.push_str(&format!(
+            "    total += rex_wire_field_size({}U, rex_uvarint_size((rex_u64){}ULL));\n",
+            field.id, field.value
+        ));
+    }
     out.push_str("    return total;\n}\n\n");
     Ok(())
 }
@@ -921,7 +927,7 @@ fn render_struct_write(out: &mut String, item: &StructDef, spec: &StructSchema) 
     out.push_str(&format!(
         "rex_result rex_wire_{name}_write(rex_buf *out, const rex_wire_{name} *value, rex_u16 minor, rex_error *err)\n{{\n"
     ));
-    if item.newtype || !item.fields.is_empty() {
+    if item.newtype || !item.fields.is_empty() || !spec.legacy_u64.is_empty() {
         out.push_str("    rex_result result;\n");
     }
     out.push_str("    (void)value;\n    (void)minor;\n    (void)out;\n    (void)err;\n");
@@ -931,7 +937,7 @@ fn render_struct_write(out: &mut String, item: &StructDef, spec: &StructSchema) 
         out.push_str("    return REX_OK;\n}\n\n");
         return Ok(());
     }
-    if item.fields.is_empty() {
+    if item.fields.is_empty() && spec.legacy_u64.is_empty() {
         out.push_str("    return REX_OK;\n}\n\n");
         return Ok(());
     }
@@ -991,6 +997,23 @@ fn render_struct_write(out: &mut String, item: &StructDef, spec: &StructSchema) 
             out.push_str("    }\n");
         }
     }
+    for field in &spec.legacy_u64 {
+        out.push_str("    {\n        rex_size payload = 0U;\n");
+        out.push_str(&format!(
+            "        payload += rex_uvarint_size((rex_u64){}ULL);\n",
+            field.value
+        ));
+        out.push_str(&format!(
+            "        result = rex_wire_field_header(out, {}U, payload, err);\n",
+            field.id
+        ));
+        out.push_str("        if (result != REX_OK) return result;\n");
+        out.push_str(&format!(
+            "        result = rex_uvarint_write(out, (rex_u64){}ULL, err);\n",
+            field.value
+        ));
+        out.push_str("        if (result != REX_OK) return result;\n    }\n");
+    }
     out.push_str("    return REX_OK;\n}\n\n");
     Ok(())
 }
@@ -1029,9 +1052,9 @@ fn render_enum_decode(out: &mut String, item: &EnumDef, spec: &EnumSchema) -> Re
         for variant in &item.variants {
             let slot = &spec.variants[&variant.rust];
             out.push_str(&format!("    case {}U: {{\n", slot.id));
-            if slot.since_minor != 0 {
+            if slot.since_minor > spec.since_minor {
                 out.push_str(&format!(
-                    "        if (minor < {}U) break;\n",
+                    "        if (minor < {}U) {{\n            rex_error_set(err, REX_ERR_INVALID, \"enum variant is not available at this minor\");\n            return REX_ERR_INVALID;\n        }}\n",
                     slot.since_minor
                 ));
             }
@@ -1064,10 +1087,17 @@ fn render_enum_decode(out: &mut String, item: &EnumDef, spec: &EnumSchema) -> Re
     out.push_str("    switch (raw) {\n");
     for variant in &item.variants {
         let slot = &spec.variants[&variant.rust];
-        out.push_str(&format!(
-            "    case {}U:\n        *out = {}U;\n        return REX_OK;\n",
-            slot.id, slot.id
-        ));
+        if slot.since_minor > spec.since_minor {
+            out.push_str(&format!(
+                "    case {}U:\n        if (minor < {}U) {{\n            rex_error_set(err, REX_ERR_INVALID, \"enum variant is not available at this minor\");\n            return REX_ERR_INVALID;\n        }}\n        *out = {}U;\n        return REX_OK;\n",
+                slot.id, slot.since_minor, slot.id
+            ));
+        } else {
+            out.push_str(&format!(
+                "    case {}U:\n        *out = {}U;\n        return REX_OK;\n",
+                slot.id, slot.id
+            ));
+        }
     }
     if open_condition(spec.openness) {
         out.push_str("    default:\n        *out = (rex_u32)raw;\n        return REX_OK;\n");
