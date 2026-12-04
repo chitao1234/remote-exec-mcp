@@ -454,11 +454,9 @@ impl FileWriteStream {
             );
         }
         self.received += bytes.len() as u64;
-        for &byte in bytes {
-            if byte == b'\n' {
-                self.lines += 1;
-            }
-            self.last_newline = byte == b'\n';
+        self.lines += bytes.iter().filter(|byte| **byte == b'\n').count() as u64;
+        if let Some(&last_byte) = bytes.last() {
+            self.last_newline = last_byte == b'\n';
         }
         // Keep only a split UTF-8 code point across input blocks. A block does
         // not require a whole incoming document or an encoded-document copy.
