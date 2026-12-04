@@ -1463,54 +1463,58 @@ void MuxSession::pump_exec_attach(std::uint32_t stream_id) {
     const auto cursor = state->next_offset;
     const bool include_replay = !state->replay_prepared;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
+    EventLoop* const completion_loop = options_.loop;
     const std::uint16_t minor = protocol_minor_;
     state->output->enqueue_io(
         [state, result, cursor, include_replay, minor]() {
             compute_exec_pump(*result, state->output, cursor, include_replay, minor);
         },
-        [weak, state, result, stream_id](std::exception_ptr read_failure) {
-            if (read_failure) {
-                result->snapshot = state->output->snapshot();
-                result->read_failure = exception_message(read_failure);
-            }
-            const auto self = weak.lock();
-            if (!self)
-                return;
-            const auto found = self->exec_attaches_.find(stream_id);
-            if (found == self->exec_attaches_.end() || found->second != state)
-                return;
-            state->pump.reset();
-            state->replay_prepared = true;
-            if (!result->read_failure.empty()) {
-                REMOTE_EXEC_CPP_LOG(
-                    LOG_ERROR,
-                    "exec_replay",
-                    "session=" + state->daemon_session_id + " stream=" + std::to_string(stream_id)
-                        + ": " + result->read_failure
-                );
-                remote_exec::wire::ExecReadFailure failure;
-                failure.error.kind = "internal";
-                failure.error.code = "internal_error";
-                failure.error.operation.has = true;
-                failure.error.operation.value = "exec_replay";
-                failure.error.details.set(
-                    "phase",
-                    remote_exec::id_tlv::ExtensionValue::string("replay_read")
-                );
-                if (result->snapshot.terminal) {
-                    failure.known_terminal.has = true;
-                    failure.known_terminal.value = *result->snapshot.terminal;
+        [weak, state, result, stream_id, completion_loop](std::exception_ptr read_failure) {
+            completion_loop->post([weak, state, result, stream_id, read_failure]() {
+                if (read_failure) {
+                    result->snapshot = state->output->snapshot();
+                    result->read_failure = exception_message(read_failure);
                 }
-                auto message = encode_message<remote_exec::contract::MessageKind::ExecReadFailure>(
-                    failure,
-                    self->protocol_minor_
-                );
-                state->pending.push_back(
-                    {message.take_envelope(self->protocol_minor_), state->next_offset, true}
-                );
-            } else
-                state->pending.swap(result->frames);
-            self->flush_exec_output(state);
+                const auto self = weak.lock();
+                if (!self)
+                    return;
+                const auto found = self->exec_attaches_.find(stream_id);
+                if (found == self->exec_attaches_.end() || found->second != state)
+                    return;
+                state->pump.reset();
+                state->replay_prepared = true;
+                if (!result->read_failure.empty()) {
+                    REMOTE_EXEC_CPP_LOG(
+                        LOG_ERROR,
+                        "exec_replay",
+                        "session=" + state->daemon_session_id
+                            + " stream=" + std::to_string(stream_id) + ": " + result->read_failure
+                    );
+                    remote_exec::wire::ExecReadFailure failure;
+                    failure.error.kind = "internal";
+                    failure.error.code = "internal_error";
+                    failure.error.operation.has = true;
+                    failure.error.operation.value = "exec_replay";
+                    failure.error.details.set(
+                        "phase",
+                        remote_exec::id_tlv::ExtensionValue::string("replay_read")
+                    );
+                    if (result->snapshot.terminal) {
+                        failure.known_terminal.has = true;
+                        failure.known_terminal.value = *result->snapshot.terminal;
+                    }
+                    auto message =
+                        encode_message<remote_exec::contract::MessageKind::ExecReadFailure>(
+                            failure,
+                            self->protocol_minor_
+                        );
+                    state->pending.push_back(
+                        {message.take_envelope(self->protocol_minor_), state->next_offset, true}
+                    );
+                } else
+                    state->pending.swap(result->frames);
+                self->flush_exec_output(state);
+            });
         }
     );
 }
@@ -1602,6 +1606,7 @@ void MuxSession::pump_exec_progress(const std::shared_ptr<ExecAttachState>& stat
     const auto work = state->progress;
     const auto through = work->requested.load();
     const std::weak_ptr<MuxSession> weak = shared_from_this();
+    EventLoop* const completion_loop = options_.loop;
     // One coalesced trim per attachment bounds source I/O work even when many
     // progress frames arrive while the disk worker is waiting for capacity.
     state->output->enqueue_io(
@@ -1609,35 +1614,38 @@ void MuxSession::pump_exec_progress(const std::shared_ptr<ExecAttachState>& stat
             if (!state->output->discarded() && !state->output->trim_to(through))
                 throw std::runtime_error("failed to trim acknowledged exec output");
         },
-        [weak, state, work, through](std::exception_ptr failure) {
-            const auto self = weak.lock();
-            if (!self)
-                return;
-            const auto found = self->exec_attaches_.find(state->stream_id);
-            if (found == self->exec_attaches_.end() || found->second != state)
-                return;
-            if (failure) {
-                const auto message = exception_message(failure);
-                const auto level =
-                    state->trim_diagnostics.failed(platform::monotonic_ms(), message, false);
-                REMOTE_EXEC_CPP_LOG(
-                    level,
-                    "exec_replay",
-                    "session=" + state->daemon_session_id + " trim: " + message
-                );
-            } else {
-                const auto recovery = state->trim_diagnostics.activated(platform::monotonic_ms());
-                if (recovery.recovered)
+        [weak, state, work, through, completion_loop](std::exception_ptr failure) {
+            completion_loop->post([weak, state, work, through, failure]() {
+                const auto self = weak.lock();
+                if (!self)
+                    return;
+                const auto found = self->exec_attaches_.find(state->stream_id);
+                if (found == self->exec_attaches_.end() || found->second != state)
+                    return;
+                if (failure) {
+                    const auto message = exception_message(failure);
+                    const auto level =
+                        state->trim_diagnostics.failed(platform::monotonic_ms(), message, false);
                     REMOTE_EXEC_CPP_LOG(
-                        LOG_INFO,
+                        level,
                         "exec_replay",
-                        "session=" + state->daemon_session_id + " trim recovered"
+                        "session=" + state->daemon_session_id + " trim: " + message
                     );
-            }
-            if (work->requested.load() > through)
-                self->pump_exec_progress(state);
-            else
-                state->progress.reset();
+                } else {
+                    const auto recovery =
+                        state->trim_diagnostics.activated(platform::monotonic_ms());
+                    if (recovery.recovered)
+                        REMOTE_EXEC_CPP_LOG(
+                            LOG_INFO,
+                            "exec_replay",
+                            "session=" + state->daemon_session_id + " trim recovered"
+                        );
+                }
+                if (work->requested.load() > through)
+                    self->pump_exec_progress(state);
+                else
+                    state->progress.reset();
+            });
         }
     );
 }
@@ -1701,46 +1709,43 @@ void MuxSession::dispatch_exec_input(std::uint32_t id, const OwnedBytes& body) {
     streams_[id].interest = options_.exec->open_input_async(
         state->request,
         options_.broker_owner,
-        [weak, loop, id, input](const std::shared_ptr<ExecControlWork>& lease) {
-            loop->post([weak, id, input, lease]() {
-                const auto self = weak.lock();
-                const auto state = input.lock();
-                if (!self || self->closed_ || !state)
-                    return;
-                const auto found = self->streams_.find(id);
-                if (found == self->streams_.end() || found->second.exec_input != state)
-                    return;
-                state->lease = lease;
-                self->process_exec_input(id);
-            });
+        [weak, id, input](const std::shared_ptr<ExecControlWork>& lease) {
+            const auto self = weak.lock();
+            const auto state = input.lock();
+            if (!self || self->closed_ || !state)
+                return;
+            const auto found = self->streams_.find(id);
+            if (found == self->streams_.end() || found->second.exec_input != state)
+                return;
+            state->lease = lease;
+            self->process_exec_input(id);
         },
-        [weak, loop, id, input](const ExecRpcOutcome& result) {
-            loop->post([weak, id, input, result]() {
-                const auto self = weak.lock();
-                const auto state = input.lock();
-                if (!self || self->closed_ || !state)
-                    return;
-                const auto found = self->streams_.find(id);
-                if (found == self->streams_.end() || found->second.exec_input != state)
-                    return;
-                self->cancel_rpc_timer(id);
-                if (result.has_error) {
-                    self->fail_exec_input(id, result.error);
-                    return;
-                }
-                self->send_stream(
-                    id,
-                    encode_message<remote_exec::contract::MessageKind::ExecWriteResponse>(
-                        result.response,
-                        self->protocol_minor_
-                    ),
-                    true
-                );
-                self->streams_.erase(id);
-            });
+        [weak, id, input](const ExecRpcOutcome& result) {
+            const auto self = weak.lock();
+            const auto state = input.lock();
+            if (!self || self->closed_ || !state)
+                return;
+            const auto found = self->streams_.find(id);
+            if (found == self->streams_.end() || found->second.exec_input != state)
+                return;
+            self->cancel_rpc_timer(id);
+            if (result.has_error) {
+                self->fail_exec_input(id, result.error);
+                return;
+            }
+            self->send_stream(
+                id,
+                encode_message<remote_exec::contract::MessageKind::ExecWriteResponse>(
+                    result.response,
+                    self->protocol_minor_
+                ),
+                true
+            );
+            self->streams_.erase(id);
         },
         timeout,
-        options_.connection_lease
+        options_.connection_lease,
+        loop
     );
 }
 void MuxSession::append_exec_input(std::uint32_t id, OwnedBytes bytes) {
@@ -1806,24 +1811,21 @@ void MuxSession::process_exec_input(std::uint32_t id) {
     const auto credit = piece.wire_bytes;
     state->phase = ExecInputState::Phase::Writing;
     const std::weak_ptr<MuxSession> weak = shared_from_this();
-    EventLoop* loop = options_.loop;
     const std::weak_ptr<ExecInputState> input = state;
     options_.exec->write_input_async(
         state->lease,
         std::move(bytes),
-        [weak, loop, id, input, credit](const ExecRpcOutcome&) {
-            loop->post([weak, id, input, credit]() {
-                const auto self = weak.lock();
-                const auto state = input.lock();
-                if (!self || self->closed_ || !state)
-                    return;
-                const auto found = self->streams_.find(id);
-                if (found == self->streams_.end() || found->second.exec_input != state)
-                    return;
-                state->phase = ExecInputState::Phase::Receiving;
-                state->input.owner()->complete(credit);
-                self->process_exec_input(id);
-            });
+        [weak, id, input, credit](const ExecRpcOutcome&) {
+            const auto self = weak.lock();
+            const auto state = input.lock();
+            if (!self || self->closed_ || !state)
+                return;
+            const auto found = self->streams_.find(id);
+            if (found == self->streams_.end() || found->second.exec_input != state)
+                return;
+            state->phase = ExecInputState::Phase::Receiving;
+            state->input.owner()->complete(credit);
+            self->process_exec_input(id);
         }
     );
 }
@@ -1882,62 +1884,67 @@ void MuxSession::dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecO
         std::make_shared<ExecStartup>(options_.exec, owning_broker, options_.connection_lease);
     if (startup)
         streams_[stream_id].startup = startup;
-    ExecCallback done = [weak, loop, stream_id, startup](const ExecRpcOutcome& outcome) {
-        if (startup) {
-            if (!outcome.has_error)
-                startup->created(outcome.response.daemon_session_id);
+    ExecCallback done = [weak, stream_id, startup](const ExecRpcOutcome& outcome) {
+        const std::shared_ptr<MuxSession> self = weak.lock();
+        if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end()) {
+            if (startup)
+                startup->abandon();
+            return;
         }
-        loop->post([weak, stream_id, startup, outcome]() {
-            const std::shared_ptr<MuxSession> self = weak.lock();
-            if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end()) {
-                if (startup)
-                    startup->abandon();
-                return;
-            }
-            if (outcome.has_error) {
-                self->cancel_rpc_timer(stream_id);
-                self->send_wire_error(stream_id, outcome.error);
-                self->streams_.erase(stream_id);
-                return;
-            }
-            const auto output =
-                self->options_.exec->find_output(outcome.response.daemon_session_id);
-            if (!output) {
-                self->cancel_rpc_timer(stream_id);
-                self->streams_.erase(stream_id);
-                self->send_error(
-                    stream_id,
-                    remote_exec::contract::RpcErrorCode::Internal,
-                    "started exec output is unavailable"
-                );
-                return;
-            }
-            std::shared_ptr<ExecAttachState> state = std::make_shared<ExecAttachState>();
-            state->stream_id = stream_id;
-            state->daemon_session_id = outcome.response.daemon_session_id;
-            state->output = output;
-            state->startup = startup;
-            state->input = std::move(self->streams_[stream_id].input);
-            self->exec_attaches_[stream_id] = state;
+        if (outcome.has_error) {
+            if (startup)
+                startup->abandon();
+            self->cancel_rpc_timer(stream_id);
+            self->send_wire_error(stream_id, outcome.error);
             self->streams_.erase(stream_id);
-            state->pending.emplace_back(
-                encode_message<remote_exec::contract::MessageKind::ExecOpened>(
-                    outcome.response,
-                    self->protocol_minor_
-                )
-                    .take_envelope(self->protocol_minor_),
-                state->next_offset,
-                false
+            return;
+        }
+        const auto output = self->options_.exec->find_output(outcome.response.daemon_session_id);
+        if (!output) {
+            if (startup)
+                startup->abandon();
+            self->cancel_rpc_timer(stream_id);
+            self->streams_.erase(stream_id);
+            self->send_error(
+                stream_id,
+                remote_exec::contract::RpcErrorCode::Internal,
+                "started exec output is unavailable"
             );
-            self->flush_exec_output(state);
-            if (!state->input->empty())
-                self->process_exec_attach_input(stream_id);
-        });
+            return;
+        }
+        std::shared_ptr<ExecAttachState> state = std::make_shared<ExecAttachState>();
+        state->stream_id = stream_id;
+        state->daemon_session_id = outcome.response.daemon_session_id;
+        state->output = output;
+        state->startup = startup;
+        state->input = std::move(self->streams_[stream_id].input);
+        self->exec_attaches_[stream_id] = state;
+        self->streams_.erase(stream_id);
+        state->pending.emplace_back(
+            encode_message<remote_exec::contract::MessageKind::ExecOpened>(
+                outcome.response,
+                self->protocol_minor_
+            )
+                .take_envelope(self->protocol_minor_),
+            state->next_offset,
+            false
+        );
+        self->flush_exec_output(state);
+        if (!state->input->empty())
+            self->process_exec_attach_input(stream_id);
     };
 
-    streams_[stream_id].interest =
-        options_.exec
-            ->start_async(std::move(start), options_.broker_owner, done, options_.connection_lease);
+    streams_[stream_id].interest = options_.exec->start_async(
+        std::move(start),
+        options_.broker_owner,
+        done,
+        options_.connection_lease,
+        options_.loop,
+        [startup](const std::string& id) {
+            if (startup)
+                startup->created(id);
+        }
+    );
 }
 
 void MuxSession::dispatch_exec_open(std::uint32_t stream_id, const OwnedBytes& body) {
@@ -2010,45 +2017,47 @@ void MuxSession::dispatch_exec_control(
                 self->on_rpc_timeout(stream_id, fired);
         }
     );
-    const auto done = [weak, loop, stream_id, releasing](const ExecRpcOutcome& outcome) {
-        loop->post([weak, stream_id, releasing, outcome]() {
-            const auto self = weak.lock();
-            if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end())
-                return;
-            self->cancel_rpc_timer(stream_id);
-            if (outcome.has_error)
-                self->send_wire_error(stream_id, outcome.error);
-            else if (releasing)
-                self->send_stream(
-                    stream_id,
-                    encode_message<remote_exec::contract::MessageKind::ExecReleased>(
-                        remote_exec::wire::ExecReleased(),
-                        self->protocol_minor_
-                    ),
-                    true
-                );
-            else
-                self->send_stream(
-                    stream_id,
-                    encode_message<remote_exec::contract::MessageKind::ExecStopped>(
-                        remote_exec::wire::ExecStopped(),
-                        self->protocol_minor_
-                    ),
-                    true
-                );
-            self->streams_.erase(stream_id);
-        });
+    const auto done = [weak, stream_id, releasing](const ExecRpcOutcome& outcome) {
+        const auto self = weak.lock();
+        if (!self || self->closed_ || self->streams_.find(stream_id) == self->streams_.end())
+            return;
+        self->cancel_rpc_timer(stream_id);
+        if (outcome.has_error)
+            self->send_wire_error(stream_id, outcome.error);
+        else if (releasing)
+            self->send_stream(
+                stream_id,
+                encode_message<remote_exec::contract::MessageKind::ExecReleased>(
+                    remote_exec::wire::ExecReleased(),
+                    self->protocol_minor_
+                ),
+                true
+            );
+        else
+            self->send_stream(
+                stream_id,
+                encode_message<remote_exec::contract::MessageKind::ExecStopped>(
+                    remote_exec::wire::ExecStopped(),
+                    self->protocol_minor_
+                ),
+                true
+            );
+        self->streams_.erase(stream_id);
     };
     if (releasing) {
         auto& waiter = streams_.at(stream_id).exec_release;
-        waiter = std::make_shared<ExecCallback>(done);
+        const ExecCallback waiting_done = [loop, done](const ExecRpcOutcome& outcome) {
+            loop->post([done, outcome]() { done(outcome); });
+        };
+        waiter = std::make_shared<ExecCallback>(waiting_done);
         options_.exec->release_async(
             release.daemon_session_id,
             options_.broker_owner,
             release.mode,
             {},
             options_.connection_lease,
-            waiter
+            waiter,
+            loop
         );
     } else
         options_.exec->stop_async(
@@ -2056,7 +2065,8 @@ void MuxSession::dispatch_exec_control(
             options_.broker_owner,
             stop.cause,
             done,
-            options_.connection_lease
+            options_.connection_lease,
+            loop
         );
 }
 

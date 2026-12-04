@@ -3743,6 +3743,146 @@ void test_exec_rpc_over_mux() {
     close_socket(client_fd);
 }
 
+void test_exec_session_can_run_on_a_different_loop_than_its_mux_connection() {
+    const test_fs::path root = test_fs::unique_test_root("cpp-exec-session-shard");
+    test_fs::create_directory_if_missing(root.string());
+
+    DaemonConfig config;
+    config.target = "cpp-exec-session-shard";
+    config.daemon_id = "cpp-exec-session-shard-daemon";
+    config.default_workdir = root.string();
+    config.max_open_sessions = 2UL;
+    config.max_sessions_per_broker = 2UL;
+    config.allow_exec = true;
+    config.exec_replay.dir = (root / "exec-replay").string();
+
+    AppMetadata metadata;
+    metadata.daemon_instance_id = "cpp-exec-session-shard-instance";
+    metadata.hostname = "cpp-exec-session-shard-host";
+    metadata.default_shell = "/bin/sh";
+    metadata.capabilities = DaemonCapabilities();
+    metadata.capabilities.supports_pty = true;
+
+    AppSandboxState sandbox;
+    MuxRpc mux_rpc(config, metadata, sandbox);
+    EventLoop session_loop;
+    EventLoop connection_loop;
+    TEST_ASSERT(session_loop.valid());
+    TEST_ASSERT(connection_loop.valid());
+    BlockingPool pool(2U, 16U);
+    PathResolutionContext paths(
+        config.default_workdir,
+        config.windows_posix_root,
+        sandbox.active()
+    );
+    ExecRequestContext exec_context(paths, metadata.capabilities, metadata.default_shell, true);
+    ExecService exec(
+        exec_context,
+        config.target,
+        metadata.daemon_instance_id,
+        config.stdin_write_timeout_ms,
+        config.max_open_sessions,
+        config.allow_exec,
+        &session_loop,
+        &pool,
+        config.exec_replay,
+        config.daemon_id,
+        config.max_sessions_per_broker,
+        {&session_loop, &connection_loop}
+    );
+    MuxService service(
+        config,
+        metadata,
+        &exec,
+        &pool,
+        {&session_loop, &connection_loop},
+        std::function<void(std::size_t)>(),
+        &mux_rpc
+    );
+
+    std::thread session_thread([&session_loop]() { session_loop.run(); });
+    std::thread connection_thread([&connection_loop]() { connection_loop.run(); });
+    Connection client(Mode::Client);
+    reset_pending_events();
+    const SOCKET client_fd =
+        connect_mux_service(service, connection_loop, 1U, "cross-loop-broker", client, 1U);
+
+    remote_exec::wire::ExecStartRequest start;
+    start.cmd = "printf cross-loop-output; sleep 30";
+    start.tty = false;
+    const auto response = exec_control(client, client_fd, MessageKind::ExecOpen, start);
+    TEST_ASSERT_EQ((exec.session_loop_for_testing(response.daemon_session_id)), (&session_loop));
+    const auto output = exec.find_output(response.daemon_session_id);
+    TEST_ASSERT(output);
+
+    const auto stream_entry = started_exec_streams.find(response.daemon_session_id);
+    TEST_ASSERT(stream_entry != started_exec_streams.end());
+    const std::uint32_t output_stream = stream_entry->second;
+    started_exec_streams.erase(stream_entry);
+
+    MessageKind kind = MessageKind::Error;
+    std::vector<std::uint8_t> body;
+    TEST_ASSERT(read_one(client, client_fd, output_stream, &kind, &body));
+    TEST_ASSERT_EQ((kind), (MessageKind::ReplayInfo));
+    std::string attached_output;
+    std::uint64_t through_offset = 0U;
+    const std::uint64_t output_deadline =
+        platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
+    while (attached_output.size() < std::string("cross-loop-output").size()
+           && platform::monotonic_ms() < output_deadline) {
+        TEST_ASSERT(read_one(client, client_fd, output_stream, &kind, &body));
+        TEST_ASSERT_EQ((kind), (MessageKind::ExecOutputChunk));
+        const auto chunk = decode_tlv<remote_exec::wire::ExecOutputChunk>(body);
+        TEST_ASSERT_EQ((chunk.from_offset), (through_offset));
+        attached_output += chunk.text;
+        through_offset += chunk.text.size();
+    }
+    TEST_ASSERT_EQ((attached_output), ("cross-loop-output"));
+
+    remote_exec::wire::ExecProgress progress;
+    progress.through_offset = through_offset;
+    send_tlv(client, client_fd, output_stream, MessageKind::ExecProgress, progress);
+    native_ping(client, client_fd, 506U);
+    const std::uint64_t trim_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
+    while (output->earliest_offset() < through_offset && platform::monotonic_ms() < trim_deadline)
+        platform::sleep_ms(1UL);
+    TEST_ASSERT_EQ((output->earliest_offset()), (through_offset));
+
+    ExecInputRequest interrupt;
+    interrupt.daemon_session_id = response.daemon_session_id;
+    interrupt.chars = "Ctrl+C";
+    const auto input_response =
+        exec_control(client, client_fd, MessageKind::ExecWriteStart, interrupt);
+    TEST_ASSERT_EQ((input_response.daemon_session_id), (response.daemon_session_id));
+    const std::uint64_t exit_deadline = platform::monotonic_ms() + test_assert::timeout_ms(3000UL);
+    while (!output->terminal() && platform::monotonic_ms() < exit_deadline)
+        platform::sleep_ms(1UL);
+    TEST_ASSERT(output->terminal());
+
+    TEST_ASSERT(client.reset_stream(output_stream));
+    pump(client, client_fd);
+    remote_exec::wire::ExecRelease release;
+    release.daemon_session_id = response.daemon_session_id;
+    release.mode =
+        remote_exec::wire::ExecReleaseMode::abandon(remote_exec::wire::ExecCloseCause::Abandoned);
+    std::uint32_t release_stream = 0U;
+    TEST_ASSERT(client.open_stream(&release_stream));
+    send_tlv(client, client_fd, release_stream, MessageKind::ExecRelease, release);
+    TEST_ASSERT(read_one(client, client_fd, release_stream, &kind, &body));
+    TEST_ASSERT_EQ((kind), (MessageKind::ExecReleased));
+
+    close_socket(client_fd);
+    on_loop(connection_loop, [&]() {
+        service.close_all();
+        connection_loop.stop();
+    });
+    on_loop(session_loop, [&]() { session_loop.stop(); });
+    connection_thread.join();
+    session_thread.join();
+    exec.cancel_all();
+    test_fs::remove_all(root);
+}
+
 #endif
 
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
@@ -5786,6 +5926,7 @@ int main(int argc, char** argv) {
     TEST_RUN(request_workdir_tests::run());
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
     TEST_RUN(test_exec_rpc_over_mux());
+    TEST_RUN(test_exec_session_can_run_on_a_different_loop_than_its_mux_connection());
     TEST_RUN(test_exec_abandon_lifecycle(argv[0]));
 #endif
     TEST_RUN(test_forward_listeners_follow_configured_retention());

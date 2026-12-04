@@ -52,9 +52,8 @@ struct ExecRpcOutcome {
 
 using ExecCallback = std::function<void(const ExecRpcOutcome&)>;
 
-// Owns command sessions and advances them from one loop. Process spawn and
-// stdin writes run on the blocking pool; output, exit detection, and termination
-// completion run on the session loop.
+// Coordinates global admission under its registry mutex. Each exec session
+// advances on its selected loop. Process spawn and blocking writes use the pool.
 class ExecService {
 public:
     ExecService(
@@ -64,20 +63,23 @@ public:
         unsigned long stdin_write_timeout_ms,
         unsigned long max_open_sessions,
         bool allow_exec,
-        EventLoop* session_loop,
+        EventLoop* default_session_loop,
         BlockingPool* pool,
         const ExecReplayConfig& exec_replay,
         const std::string& replay_daemon_id,
-        unsigned long max_sessions_per_owner = 0UL
+        unsigned long max_sessions_per_owner = 0UL,
+        std::vector<EventLoop*> session_loops = {}
     );
     ~ExecService();
 
-    // Consumes the request; completion runs on the session loop.
+    // Consumes the request. Completion may run on the caller or selected session loop.
     std::shared_ptr<ExecRequestInterest> start_async(
         remote_exec::wire::ExecOpen request,
         const ExecOwner& owner,
         const ExecCallback& done,
-        const std::shared_ptr<MuxConnectionLease>& lease = {}
+        const std::shared_ptr<MuxConnectionLease>& lease = {},
+        EventLoop* request_loop = nullptr,
+        const std::function<void(const std::string&)>& published = {}
     );
     void evict_owner_async(const ExecOwner& owner, const std::function<void()>& done);
     // Queues only metadata. ready grants the single physical input owner for
@@ -88,7 +90,8 @@ public:
         const std::function<void(const std::shared_ptr<ExecControlWork>&)>& ready,
         const ExecCallback& done,
         unsigned long timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS,
-        const std::shared_ptr<MuxConnectionLease>& lease = {}
+        const std::shared_ptr<MuxConnectionLease>& lease = {},
+        EventLoop* request_loop = nullptr
     );
     void write_input_async(
         const std::shared_ptr<ExecControlWork>& input,
@@ -104,7 +107,8 @@ public:
         const ExecOwner& owner,
         remote_exec::wire::ExecCloseCause cause,
         const ExecCallback& done,
-        const std::shared_ptr<MuxConnectionLease>& lease = {}
+        const std::shared_ptr<MuxConnectionLease>& lease = {},
+        EventLoop* request_loop = nullptr
     );
     void release_async(
         const std::string& id,
@@ -112,7 +116,8 @@ public:
         const remote_exec::wire::ExecReleaseMode& mode,
         const ExecCallback& done,
         const std::shared_ptr<MuxConnectionLease>& lease = {},
-        const std::weak_ptr<ExecCallback>& waiter = {}
+        const std::weak_ptr<ExecCallback>& waiter = {},
+        EventLoop* request_loop = nullptr
     );
     bool adopt_session(
         const std::string& session_id,
@@ -138,6 +143,7 @@ public:
     std::function<void()> start_worker_for_testing;
     // Call on the session loop, after the real exit waiter publishes its result.
     bool process_exited_for_testing(const std::string& id) const;
+    EventLoop* session_loop_for_testing(const std::string& id) const;
     // Call on the session loop. Only waiting preparations are observable;
     // workers own and may mutate a running start's payload.
     std::weak_ptr<const ExecStartRequestSpec> waiting_start_for_testing(
@@ -150,6 +156,8 @@ public:
     ExecService& operator=(const ExecService&) = delete;
 
 private:
+    // Called with mutex_ held.
+    EventLoop* select_session_loop();
     void admit_starts();
     void launch_start(const std::shared_ptr<ExecStartWork>& work);
     void pump_controls(const std::shared_ptr<ExecSession>& session);
@@ -167,6 +175,11 @@ private:
         bool discard,
         remote_exec::wire::ExecCloseCause cause = remote_exec::wire::ExecCloseCause::Abandoned
     );
+    void request_stop_session(
+        const std::shared_ptr<ExecSession>& session,
+        bool discard,
+        remote_exec::wire::ExecCloseCause cause
+    );
     void cleanup_process(const std::shared_ptr<ExecSession>& session);
     void abandon_output(const std::shared_ptr<ExecSession>& session);
     void maybe_complete(const std::shared_ptr<ExecSession>& session);
@@ -179,7 +192,7 @@ private:
         RpcFailure* error,
         const std::shared_ptr<MuxConnectionLease>& lease = {}
     ) const;
-    std::shared_ptr<ExecLaunch> spawn_session(ExecStartRequestSpec spec);
+    std::shared_ptr<ExecLaunch> spawn_session(ExecStartRequestSpec spec, EventLoop* owner_loop);
     void drain_session(const std::shared_ptr<ExecSession>& session);
     void drain_native_output(const std::shared_ptr<ExecSession>& session);
     void capture_output(const std::shared_ptr<ExecSession>& session);
@@ -219,7 +232,10 @@ private:
     unsigned long stdin_write_timeout_ms_;
     unsigned long max_open_sessions_;
     bool allow_exec_;
-    EventLoop* session_loop_;
+    std::vector<EventLoop*> session_loops_;
+    std::size_t next_session_loop_;
+    bool admission_pumping_ = false;
+    bool admission_requested_ = false;
     BlockingPool* pool_;
     ExecReplayRoot replay_root_;
 

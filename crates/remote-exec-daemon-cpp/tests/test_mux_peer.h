@@ -548,13 +548,14 @@ SOCKET connect_mux_service(
     EventLoop& loop,
     std::uint64_t id,
     const std::string& principal,
-    Connection& client
+    Connection& client,
+    std::size_t shard = 0U
 ) {
     SOCKET sockets[2];
     test_net::connected_pair(sockets);
     TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
     on_loop(loop, [&]() {
-        TEST_ASSERT(service.adopt(id, 0U, make_socket_stream(UniqueSocket(sockets[0])), ""));
+        TEST_ASSERT(service.adopt(id, shard, make_socket_stream(UniqueSocket(sockets[0])), ""));
     });
     reset_pending_events();
     std::uint32_t control;

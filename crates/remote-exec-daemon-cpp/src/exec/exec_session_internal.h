@@ -23,8 +23,10 @@ struct ExecControlWork {
     ExecCallback done;
     std::function<void(const std::shared_ptr<ExecControlWork>&)> ready;
     ExecCallback consumed;
+    EventLoop* request_loop = nullptr;
     std::shared_ptr<ExecRpcOutcome> failure;
     std::weak_ptr<ExecSession> session;
+    std::atomic<EventLoop*> owner_loop{nullptr};
     std::uint64_t expected = 0U;
     std::uint64_t received = 0U;
     std::string carry;
@@ -57,19 +59,22 @@ struct ExecExitNotification;
 
 struct ExecSession {
     std::string id;
+    EventLoop* loop = nullptr;
     ExecOwner owner;
     std::mutex handoff_mutex;
     std::shared_ptr<ExecRequestInterest> creation;
-    bool provisional() {
-        std::lock_guard<std::mutex> lock(handoff_mutex);
-        return creation != nullptr;
-    }
+    std::atomic<bool> provisional_state{false};
+    bool provisional() const { return provisional_state.load(); }
     std::unique_ptr<ProcessSession> process;
     std::shared_ptr<ExecReplayLog> output;
     std::atomic<std::uint64_t> last_touched{0U};
     std::uint64_t started_at_ms = 0U;
     bool accepts_stdin = false; // Immutable launch capability, not a lifecycle mirror.
     bool output_finished = false;
+    std::atomic<bool> process_exited{false};
+    std::atomic<bool> closing{false};
+    std::atomic<bool> retiring{false};
+    std::atomic<bool> eviction_claimed{false};
     std::shared_ptr<const ProcessExitResult> process_exit;
     std::shared_ptr<ExecCloseRequest> close;
     std::shared_ptr<ExecCaptureBatch> capture;

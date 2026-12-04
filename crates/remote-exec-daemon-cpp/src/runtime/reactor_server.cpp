@@ -692,6 +692,10 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         metadata_.default_shell,
         config_.allow_login_shell
     );
+    std::vector<EventLoop*> mux_loops;
+    mux_loops.reserve(loops_.size());
+    for (const auto& loop : loops_)
+        mux_loops.push_back(loop.get());
     exec_.reset(new ExecService(
         exec_request,
         config_.target,
@@ -703,14 +707,10 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         pool_.get(),
         config_.exec_replay,
         config_.daemon_id.empty() ? config_.target : config_.daemon_id,
-        config_.max_sessions_per_broker
+        config_.max_sessions_per_broker,
+        mux_loops
     ));
     mux_rpc_.reset(new MuxRpc(config_, metadata_, sandbox_));
-    std::vector<EventLoop*> mux_loops;
-    mux_loops.reserve(loops_.size());
-    for (std::size_t i = 0; i < loops_.size(); ++i) {
-        mux_loops.push_back(loops_[i].get());
-    }
 #ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     if (!config_.exec_output_dir.empty()) {
         TranscriptStore::Config transcript_config;

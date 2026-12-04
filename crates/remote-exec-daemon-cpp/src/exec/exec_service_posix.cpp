@@ -18,10 +18,10 @@ void ExecService::update_output_interest(const std::shared_ptr<ExecSession>& ses
         && !session->controls.front()->prepared->chars.empty())
         events |= IO_WRITE;
     if (session->output_registered)
-        session_loop_->set_interest(session->output_fd, events);
+        session->loop->set_interest(session->output_fd, events);
     else {
         const std::weak_ptr<ExecSession> weak = session;
-        session->output_registered = session_loop_->add(
+        session->output_registered = session->loop->add(
             session->output_fd,
             events,
             [this, weak](const SocketReadyEvents& ready) {
@@ -59,7 +59,7 @@ void ExecService::drain_native_output(const std::shared_ptr<ExecSession>& sessio
         } else if (session->output_finish) {
             // A consumed raw batch can filter to no text. Continue the finite
             // tail on the owner loop without depending on a new fd event.
-            session_loop_->post([this, session]() { drain_session(session); });
+            session->loop->post([this, session]() { drain_session(session); });
         }
     }
     update_output_interest(session);
@@ -89,7 +89,7 @@ void ExecService::finish_native_output(
 
 void ExecService::detach_output(const std::shared_ptr<ExecSession>& session) {
     if (session->output_registered) {
-        session_loop_->remove(session->output_fd);
+        session->loop->remove(session->output_fd);
         session->output_registered = false;
     }
 }
