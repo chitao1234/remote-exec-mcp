@@ -433,12 +433,12 @@ void MuxForwardRegistry::schedule_sweep() {
     if (!found)
         return;
     const auto weak = self_;
-    sweep_timer_ = loop_->add_timer(deadline, [weak](EventLoop::TimerKey fired) {
+    sweep_timer_ = loop_->add_timer(deadline, [weak](const EventLoop::TimerKey& fired) {
         if (const auto self = weak.lock())
             self->sweep_expired(fired);
     });
 }
-void MuxForwardRegistry::sweep_expired(EventLoop::TimerKey fired) {
+void MuxForwardRegistry::sweep_expired(const EventLoop::TimerKey& fired) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (!sweep_timer_.consume(fired))

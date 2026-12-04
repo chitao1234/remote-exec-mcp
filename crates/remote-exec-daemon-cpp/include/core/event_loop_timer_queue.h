@@ -13,13 +13,13 @@
 // Shared only with outstanding handles. Queue membership is the sole pending
 // state; the loop's due list contains keys, never another copy of a callback.
 struct EventLoopTimerQueue : std::enable_shared_from_this<EventLoopTimerQueue> {
-    using Callback = std::function<void(EventLoop::TimerKey)>;
+    using Callback = std::function<void(const EventLoop::TimerKey&)>;
     using Key = std::pair<std::uint64_t, std::uint64_t>;
 
     EventLoop::Timer add(std::uint64_t deadline, Callback callback);
-    bool cancel(EventLoop::TimerKey key);
+    bool cancel(const EventLoop::TimerKey& key);
     void collect_due(std::uint64_t now, std::vector<EventLoop::TimerKey>* due);
-    Callback claim(EventLoop::TimerKey key);
+    Callback claim(const EventLoop::TimerKey& key);
     bool next_deadline(std::uint64_t* deadline);
     void set_wake(std::function<void()> wake);
     void close();

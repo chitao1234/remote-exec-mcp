@@ -616,7 +616,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         std::weak_ptr<ReverseConn> weak = shared_from_this();
         timer = server->loops_[0]->add_timer(
             platform::monotonic_deadline_after_ms(timeout_ms),
-            [weak, failure](EventLoop::TimerKey fired) {
+            [weak, failure](const EventLoop::TimerKey& fired) {
                 std::shared_ptr<ReverseConn> conn = weak.lock();
                 if (conn && conn->timer.consume(fired)) {
                     conn->fail(failure, false);
@@ -930,7 +930,7 @@ void ReactorServer::schedule_transcript_maintenance() {
             : std::min<std::uint64_t>(60U, config_.exec_output_ttl_seconds) * 1000U;
     transcript_maintenance_timer_ = loops_[0]->add_timer(
         platform::monotonic_ms() + interval,
-        [this](EventLoop::TimerKey fired) {
+        [this](const EventLoop::TimerKey& fired) {
             if (!transcript_maintenance_timer_.consume(fired))
                 return;
             if (shutting_down_.load())
@@ -954,7 +954,7 @@ void ReactorServer::schedule_reverse_connect() {
     }
     reverse_retry_timer_ = loops_[0]->add_timer(
         platform::monotonic_ms() + config_.reverse_reconnect_ms,
-        [this](EventLoop::TimerKey fired) {
+        [this](const EventLoop::TimerKey& fired) {
             if (!reverse_retry_timer_.consume(fired))
                 return;
             if (!shutting_down_.load() && !reverse_mux_active_

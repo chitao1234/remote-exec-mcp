@@ -196,7 +196,7 @@ inline bool stream_operation(
     TEST_ASSERT(loop.add(stream->native_fd(), IO_READ | IO_WRITE, step));
     const unsigned long timeout_ms = test_assert::timeout_ms(3000UL);
     const auto started = platform::monotonic_ms();
-    auto timer = loop.add_timer(started + timeout_ms, [&](EventLoop::TimerKey) {
+    auto timer = loop.add_timer(started + timeout_ms, [&](const EventLoop::TimerKey&) {
         timed_out = true;
         loop.stop();
     });
@@ -264,7 +264,7 @@ inline void wait_past_handshake_deadline(RunningServer& running) {
     auto delayed = elapsed->get_future();
     auto timer = running.server.loop_for_testing(0U)->add_timer(
         platform::monotonic_ms() + running.server.config().tls_handshake_timeout_ms * 2U,
-        [elapsed](EventLoop::TimerKey) { elapsed->set_value(); }
+        [elapsed](const EventLoop::TimerKey&) { elapsed->set_value(); }
     );
     TEST_ASSERT_EQ((delayed.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
 }

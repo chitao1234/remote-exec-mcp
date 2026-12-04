@@ -240,7 +240,7 @@ void MuxService::expire_owner(
     const std::string& principal,
     const std::shared_ptr<MuxBrokerOwner>& owner,
     std::uint64_t now_ms,
-    EventLoop::TimerKey fired
+    const EventLoop::TimerKey& fired
 ) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -334,7 +334,7 @@ void MuxService::on_closed(std::uint64_t id, const std::string& failure) {
                 const auto owner = current.owner;
                 current.timer = loops_[0]->add_timer(
                     current.deadline_ms,
-                    [this, principal, owner](EventLoop::TimerKey fired) {
+                    [this, principal, owner](const EventLoop::TimerKey& fired) {
                         expire_owner(principal, owner, platform::monotonic_ms(), fired);
                     }
                 );

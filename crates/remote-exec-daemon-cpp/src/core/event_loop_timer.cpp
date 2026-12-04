@@ -28,7 +28,7 @@ bool EventLoop::Timer::cancel() {
     return key.id != 0U && queue && queue->cancel(key);
 }
 
-bool EventLoop::Timer::consume(TimerKey fired) {
+bool EventLoop::Timer::consume(const TimerKey& fired) {
     if (key_.id == 0U || !(key_ == fired))
         return false;
     key_ = TimerKey();
@@ -48,7 +48,7 @@ EventLoop::Timer EventLoopTimerQueue::add(std::uint64_t deadline, Callback callb
     return EventLoop::Timer(shared_from_this(), EventLoop::TimerKey(key.first, key.second));
 }
 
-bool EventLoopTimerQueue::cancel(EventLoop::TimerKey key) {
+bool EventLoopTimerQueue::cancel(const EventLoop::TimerKey& key) {
     Callback detached;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -74,7 +74,7 @@ void EventLoopTimerQueue::collect_due(std::uint64_t now, std::vector<EventLoop::
         due->emplace_back(it->first.first, it->first.second);
 }
 
-EventLoopTimerQueue::Callback EventLoopTimerQueue::claim(EventLoop::TimerKey key) {
+EventLoopTimerQueue::Callback EventLoopTimerQueue::claim(const EventLoop::TimerKey& key) {
     Callback callback;
     {
         std::lock_guard<std::mutex> lock(mutex_);

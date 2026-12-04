@@ -288,7 +288,10 @@ void EventLoop::post(std::function<void()> fn) {
     impl_->notify_locked();
 }
 
-EventLoop::Timer EventLoop::add_timer(std::uint64_t deadline_ms, std::function<void(TimerKey)> fn) {
+EventLoop::Timer EventLoop::add_timer(
+    std::uint64_t deadline_ms,
+    std::function<void(const TimerKey&)> fn
+) {
     return impl_->timers->add(deadline_ms, std::move(fn));
 }
 
@@ -315,7 +318,7 @@ void EventLoop::run() {
             return;
 
         impl_->timers->collect_due(platform::monotonic_ms(), &due_timers);
-        for (const auto key : due_timers) {
+        for (const auto& key : due_timers) {
             auto callback = impl_->timers->claim(key);
             if (callback)
                 callback(key);

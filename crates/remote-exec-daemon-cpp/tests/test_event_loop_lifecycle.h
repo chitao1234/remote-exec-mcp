@@ -33,7 +33,7 @@ inline void teardown_closes_admission_before_releasing_captures() {
         EventLoop loop;
         auto capture = std::make_shared<PostOnDrop>(&loop, 8U, &drops, &calls);
         capture->timer =
-            loop.add_timer(platform::monotonic_ms() + 60000U, [](EventLoop::TimerKey) {});
+            loop.add_timer(platform::monotonic_ms() + 60000U, [](const EventLoop::TimerKey&) {});
         loop.post([capture]() {});
         capture.reset();
     }
@@ -51,7 +51,7 @@ inline void stop_preserves_late_handoffs_for_final_teardown() {
         auto resource = std::make_shared<unsigned>(7U);
         retained = resource;
         loop.post([resource, &calls]() { ++calls; });
-        timer = loop.add_timer(0U, [resource, &calls](EventLoop::TimerKey) { ++calls; });
+        timer = loop.add_timer(0U, [resource, &calls](const EventLoop::TimerKey&) { ++calls; });
         resource.reset();
         TEST_ASSERT(!retained.expired());
         loop.run(); // A stopped one-shot loop never resumes late business work.

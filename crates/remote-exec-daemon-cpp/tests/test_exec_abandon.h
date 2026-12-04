@@ -151,7 +151,7 @@ void test_exec_abandon_lifecycle(const char* test_binary) {
         std::promise<void> drained;
         auto drain = drained.get_future();
         auto drain_timer =
-            loop.add_timer(platform::monotonic_ms() + 350U, [&](EventLoop::TimerKey) {
+            loop.add_timer(platform::monotonic_ms() + 350U, [&](const EventLoop::TimerKey&) {
                 drained.set_value();
             });
         TEST_ASSERT_EQ((drain.wait_for(std::chrono::seconds(3))), (std::future_status::ready));

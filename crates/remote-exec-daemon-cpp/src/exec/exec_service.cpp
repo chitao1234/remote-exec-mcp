@@ -783,7 +783,7 @@ std::shared_ptr<ExecRequestInterest> ExecService::open_input_async(
         const std::weak_ptr<ExecSession> weak = session;
         work->timer = session_loop_->add_timer(
             platform::monotonic_ms() + std::min(timeout_ms, stdin_write_timeout_ms_),
-            [this, weak, work](EventLoop::TimerKey fired) {
+            [this, weak, work](const EventLoop::TimerKey& fired) {
                 if (!work->timer.consume(fired))
                     return;
                 work->interest->cancelled.store(true);
@@ -1112,7 +1112,7 @@ void ExecService::interrupt_session(const std::shared_ptr<ExecSession>& session)
     const std::weak_ptr<ExecSession> weak = session;
     session->close->interrupt_grace = session_loop_->add_timer(
         platform::monotonic_ms() + INTERRUPT_GRACE_MS,
-        [this, weak](EventLoop::TimerKey fired) {
+        [this, weak](const EventLoop::TimerKey& fired) {
             const auto held = weak.lock();
             if (held && held->close->interrupt_grace.consume(fired))
                 stop_session(held, false, cause);
@@ -1316,7 +1316,7 @@ void ExecService::process_exited(
     if (!session->output_finished && !session->output->discarded()) {
         session->drain_timer = session_loop_->add_timer(
             platform::monotonic_ms() + session->process->post_exit_drain_ms(),
-            [this, session](EventLoop::TimerKey fired) {
+            [this, session](const EventLoop::TimerKey& fired) {
                 if (session->drain_timer.consume(fired))
                     finish_output(session);
             }

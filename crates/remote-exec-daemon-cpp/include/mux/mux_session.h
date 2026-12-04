@@ -165,9 +165,9 @@ private:
     void arm_rpc_timer(std::uint32_t stream_id, std::uint64_t deadline);
     void begin_stream_idle(std::uint32_t stream_id, bool response);
     void refresh_stream_idle(std::uint32_t stream_id, bool response);
-    void on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
-    void on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
-    bool consume_rpc_timer(std::uint32_t stream_id, EventLoop::TimerKey fired);
+    void on_rpc_timeout(std::uint32_t stream_id, const EventLoop::TimerKey& fired);
+    void on_preface_timeout(std::uint32_t stream_id, const EventLoop::TimerKey& fired);
+    bool consume_rpc_timer(std::uint32_t stream_id, const EventLoop::TimerKey& fired);
     void cancel_rpc_timer(std::uint32_t stream_id);
     void cancel_forward_request(std::uint32_t stream_id);
     void dispatch_request(

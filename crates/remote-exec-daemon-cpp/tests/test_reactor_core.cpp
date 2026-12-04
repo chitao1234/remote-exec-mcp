@@ -204,7 +204,7 @@ int test_event_loop_observes_failed_nonblocking_connect() {
     }));
     auto timer = loop.add_timer(
         platform::monotonic_ms() + test_net::refused_connect_timeout_ms(),
-        [&](EventLoop::TimerKey) { loop.stop(); }
+        [&](const EventLoop::TimerKey&) { loop.stop(); }
     );
     loop.run();
     loop.remove(socket.get());
@@ -561,12 +561,12 @@ void test_timer_cancellation_and_arm_identity() {
     const auto queue = std::make_shared<EventLoopTimerQueue>();
     bool cancelled_fired = false;
     EventLoop::Timer second;
-    auto first = queue->add(0U, [&](EventLoop::TimerKey) { TEST_ASSERT(second.cancel()); });
-    second = queue->add(0U, [&](EventLoop::TimerKey) { cancelled_fired = true; });
+    auto first = queue->add(0U, [&](const EventLoop::TimerKey&) { TEST_ASSERT(second.cancel()); });
+    second = queue->add(0U, [&](const EventLoop::TimerKey&) { cancelled_fired = true; });
     std::vector<EventLoop::TimerKey> due;
     queue->collect_due(0U, &due);
     TEST_ASSERT_EQ((due.size()), (2U));
-    for (const auto key : due) {
+    for (const auto& key : due) {
         auto callback = queue->claim(key);
         if (callback)
             callback(key);
@@ -577,7 +577,7 @@ void test_timer_cancellation_and_arm_identity() {
     // An arm which has already been claimed must not consume its replacement.
     EventLoop::Timer slot;
     unsigned consumed = 0U;
-    auto action = [&](EventLoop::TimerKey key) {
+    auto action = [&](const EventLoop::TimerKey& key) {
         if (slot.consume(key))
             ++consumed;
     };
@@ -600,11 +600,11 @@ void test_timer_cancellation_and_arm_identity() {
         EventLoop::Timer* other;
         ~CancelOnDrop() { other->cancel(); }
     };
-    auto other = queue->add(100U, [](EventLoop::TimerKey) {});
+    auto other = queue->add(100U, [](const EventLoop::TimerKey&) {});
     auto probe = std::make_shared<CancelOnDrop>();
     probe->other = &other;
     std::weak_ptr<CancelOnDrop> released = probe;
-    auto timer = queue->add(100U, [probe](EventLoop::TimerKey) {});
+    auto timer = queue->add(100U, [probe](const EventLoop::TimerKey&) {});
     probe.reset();
     TEST_ASSERT(timer.cancel());
     TEST_ASSERT(released.expired() && !other);
@@ -618,7 +618,7 @@ void test_timer_added_to_an_idle_loop_wakes_it() {
     std::thread runner([&]() { loop.run(); });
     // No periodic timer or posted work can rescue a missing deadline wake.
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    auto timer = loop.add_timer(platform::monotonic_ms() + 10U, [&](EventLoop::TimerKey) {
+    auto timer = loop.add_timer(platform::monotonic_ms() + 10U, [&](const EventLoop::TimerKey&) {
         fired.store(true);
         loop.stop();
     });
@@ -694,7 +694,7 @@ void test_event_loop() {
 
     std::thread loop_thread([&]() { loop.run(); });
 
-    auto timer = loop.add_timer(platform::monotonic_ms() + 20U, [&](EventLoop::TimerKey) {
+    auto timer = loop.add_timer(platform::monotonic_ms() + 20U, [&](const EventLoop::TimerKey&) {
         timer_fired.store(true);
     });
     loop.post([&]() { post_fired.store(true); });
@@ -735,7 +735,8 @@ void test_event_loop() {
         std::shared_ptr<LoopCallbackProbe> probe(new LoopCallbackProbe(&doomed, probe_fds[0]));
         TEST_ASSERT(doomed.add(probe_fds[0], IO_READ, [probe](const SocketReadyEvents&) {}));
         doomed_timer =
-            doomed.add_timer(platform::monotonic_ms() + 1000U, [probe](EventLoop::TimerKey) {});
+            doomed.add_timer(platform::monotonic_ms() + 1000U, [probe](const EventLoop::TimerKey&) {
+            });
         doomed.post([probe]() {});
     }
     close_socket(probe_fds[0]);
