@@ -84,13 +84,13 @@ void test_export_reads_one_block_while_an_unrelated_rpc_advances() {
     open.sources.push_back((fixture.root / "source").string());
     open.symlink_mode = remote_exec::wire::TransferSymlinkMode::Preserve;
     fixture.feed(3U, MessageKind::ExportOpen, open);
-    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
+    TEST_ASSERT_EQ((fixture.reply_at(3U, __FILE__, __LINE__).kind), (MessageKind::Roots));
     remote_exec::wire::TransferAccept accept;
     accept.compression = remote_exec::wire::TransferCompression::None;
     accept.root_plan.push_back("source");
     fixture.feed(3U, MessageKind::TransferAccept, accept);
     for (;;) {
-        if (fixture.reply(3U).kind == MessageKind::RawData)
+        if (fixture.reply_at(3U, __FILE__, __LINE__).kind == MessageKind::RawData)
             break;
     }
     fixture.drain_work();
@@ -104,13 +104,13 @@ void test_export_reads_one_block_while_an_unrelated_rpc_advances() {
         request.limit = 1U;
         return request;
     }());
-    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
+    TEST_ASSERT_EQ((fixture.reply_at(5U, __FILE__, __LINE__).kind), (MessageKind::Error));
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT_EQ((blocks), (1U));
         queued = 0U;
         fixture.session->on_stream_writable(3U);
     });
-    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::RawData));
+    TEST_ASSERT_EQ((fixture.reply_at(3U, __FILE__, __LINE__).kind), (MessageKind::RawData));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT_EQ((blocks), (2U));
@@ -161,7 +161,7 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
         allow_opened = true;
         fixture.session->on_stream_writable(3U);
     });
-    const auto opened = fixture.reply(3U);
+    const auto opened = fixture.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT_EQ((opened.kind), (MessageKind::ExecOpened));
     remote_exec::wire::ExecControlResponse control;
     std::string error;
@@ -169,8 +169,8 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
     const auto output = fixture.exec->find_output(control.daemon_session_id);
     TEST_ASSERT(output && output->append(std::string(2U * 1024U * 1024U, 'e')));
     fixture.feed(3U, MessageKind::ExecTakeover, remote_exec::wire::ExecTakeover{});
-    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::ReplayInfo));
-    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::ExecOutputChunk));
+    TEST_ASSERT_EQ((fixture.reply_at(3U, __FILE__, __LINE__).kind), (MessageKind::ReplayInfo));
+    TEST_ASSERT_EQ((fixture.reply_at(3U, __FILE__, __LINE__).kind), (MessageKind::ExecOutputChunk));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT(blocks == 1U && queued <= 256U * 1024U + 128U);
@@ -182,13 +182,13 @@ void test_exec_reads_one_block_and_keeps_opened_in_its_fifo() {
         request.limit = 1U;
         return request;
     }());
-    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
+    TEST_ASSERT_EQ((fixture.reply_at(5U, __FILE__, __LINE__).kind), (MessageKind::Error));
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT_EQ((blocks), (1U));
         queued = 0U;
         fixture.session->on_stream_writable(3U);
     });
-    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::ExecOutputChunk));
+    TEST_ASSERT_EQ((fixture.reply_at(3U, __FILE__, __LINE__).kind), (MessageKind::ExecOutputChunk));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         TEST_ASSERT_EQ((blocks), (2U));
@@ -298,7 +298,7 @@ void test_rpc_reply_waits_for_writable_and_survives_request_fin() {
         allow = true;
         fixture.session->on_stream_writable(3U);
     });
-    const auto reply = fixture.reply(3U);
+    const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT(reply.kind == MessageKind::PatchApplyResponse && reply.finish);
     TEST_ASSERT_NE(
         (decode_tlv<remote_exec::wire::PatchApplyResponse>(reply.body).output.find("A source")),
@@ -474,7 +474,7 @@ void test_error_reply_encoding_failure_stays_on_its_stream() {
     on_loop(fixture.loop, [&]() {
         MuxSessionTestAccess::send_error(*fixture.session, 3U, failure);
     });
-    const auto reply = fixture.reply(3U);
+    const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
     const auto decoded = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
     TEST_ASSERT_EQ((decoded.kind), (failure.kind));
@@ -491,7 +491,10 @@ void test_error_reply_encoding_failure_stays_on_its_stream() {
     on_loop(fixture.loop, [&]() {
         MuxSessionTestAccess::send_error(*fixture.session, 7U, failure);
     });
-    TEST_ASSERT_EQ((fixture.reply(7U).body), (remote_exec::id_tlv::encode(failure, 0U)));
+    TEST_ASSERT_EQ(
+        (fixture.reply_at(7U, __FILE__, __LINE__).body),
+        (remote_exec::id_tlv::encode(failure, 0U))
+    );
     // A later real RPC still completes on this same loop/session.
     on_loop(fixture.loop, [&]() { fixture.session->on_stream_opened(5U); });
     fixture.feed(5U, MessageKind::FileReadRequest, [&]() {
@@ -500,7 +503,7 @@ void test_error_reply_encoding_failure_stays_on_its_stream() {
         request.limit = 1U;
         return request;
     }());
-    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::Error));
+    TEST_ASSERT_EQ((fixture.reply_at(5U, __FILE__, __LINE__).kind), (MessageKind::Error));
     TEST_ASSERT_EQ((fixture.resets.load()), (0U));
 }
 
@@ -523,7 +526,7 @@ void test_oversized_error_reply_preserves_classification_and_native_context() {
     on_loop(fixture.loop, [&]() {
         MuxSessionTestAccess::send_error(*fixture.session, 3U, failure);
     });
-    const auto reply = fixture.reply(3U);
+    const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
     const auto decoded = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
     TEST_ASSERT_EQ((decoded.kind), (failure.kind));
@@ -544,7 +547,8 @@ void test_oversized_error_reply_preserves_classification_and_native_context() {
     on_loop(fixture.loop, [&]() {
         MuxSessionTestAccess::send_error(*fixture.session, 5U, failure);
     });
-    const auto compact = decode_tlv<remote_exec::wire::ErrorReply>(fixture.reply(5U).body);
+    const auto compact =
+        decode_tlv<remote_exec::wire::ErrorReply>(fixture.reply_at(5U, __FILE__, __LINE__).body);
     TEST_ASSERT_EQ((compact.message), (failure.message));
     TEST_ASSERT_EQ((compact.code), (failure.code));
     TEST_ASSERT_EQ((compact.system.value.os_code.value), (EIO));
@@ -576,7 +580,7 @@ void test_duplicate_terminal_keeps_the_first_backpressured_reply() {
         allow = true;
         fixture.session->on_stream_writable(3U);
     });
-    const auto reply = fixture.reply(3U);
+    const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
     TEST_ASSERT_EQ(
         (decode_tlv<remote_exec::wire::ErrorReply>(reply.body).message),
@@ -615,7 +619,7 @@ void test_streamed_error_encoding_failure_finishes_and_releases_the_source() {
     on_loop(fixture.loop, [&]() {
         MuxSessionTestAccess::produce(*fixture.session, 3U, std::move(source));
     });
-    const auto reply = fixture.reply(3U);
+    const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
     const auto error = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
     TEST_ASSERT_EQ((error.code), ("file_read_failed"));

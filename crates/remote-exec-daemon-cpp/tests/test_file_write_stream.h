@@ -61,7 +61,7 @@ inline void test_every_header_cut_keeps_credits_exact_and_fin_waits_for_writes()
             TEST_ASSERT(consumed.load() < wire.size());
             TEST_ASSERT(!test_fs::exists(fixture.root / "written"));
         }
-        const auto reply = fixture.reply(3U);
+        const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
         TEST_ASSERT(reply.kind == MessageKind::FileWriteResponse && reply.finish);
         fixture.drain_work();
         TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "written")), (content));
@@ -89,7 +89,10 @@ inline void test_large_raw_frame_is_consumed_before_its_final_piece() {
             TEST_ASSERT(consumed.load() > metadata.size());
     }
     on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
-    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::FileWriteResponse));
+    TEST_ASSERT_EQ(
+        (fixture.reply_at(3U, __FILE__, __LINE__).kind),
+        (MessageKind::FileWriteResponse)
+    );
     fixture.drain_work();
     TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "large")), (content));
     TEST_ASSERT_EQ((consumed.load()), (metadata.size() + wire.size()));
@@ -107,7 +110,7 @@ inline void test_fin_must_match_declared_content_and_complete_frame() {
         feed(fixture, metadata, 0U, metadata.size(), consumed);
         feed(fixture, data, 0U, data.size(), consumed);
         on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
-        const auto reply = fixture.reply(3U);
+        const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
         TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
         const auto error = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
         TEST_ASSERT_EQ((error.code), ("bad_request"));

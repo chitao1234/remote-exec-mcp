@@ -5812,6 +5812,10 @@ int main(int argc, char** argv) {
         TEST_RUN(test_transfer_writer_terminal_ownership());
         return 0;
     }
+    if (argc == 2 && std::string(argv[1]) == "--transfer-lifecycle") {
+        TEST_RUN(run_transfer_lifecycle_tests());
+        return 0;
+    }
     if (argc == 2 && std::string(argv[1]) == "--receive-input") {
 #if defined(REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK)                                                   \
     && !defined(REMOTE_EXEC_CPP_TEST_EXCLUDE_TRANSCRIPT_STORE)

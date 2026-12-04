@@ -502,7 +502,18 @@ void MuxSession::handle_transfer_data(std::uint32_t id, OwnedBytes data, bool ex
     }
     if (!input)
         return;
+    const auto queued_bytes = input->size();
+    const auto received_bytes = data.size();
     if (!input->append(std::move(data))) {
+        REMOTE_EXEC_CPP_LOG(
+            LOG_WARN,
+            "transfer",
+            LogMessageBuilder("transfer input exceeds receive buffer limit")
+                .field("stream_id", id)
+                .field("queued_bytes", queued_bytes)
+                .field("received_bytes", received_bytes)
+                .str()
+        );
         drop_transfer(id);
         if (options_.reset)
             options_.reset(id);
