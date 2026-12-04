@@ -75,6 +75,8 @@ fields = [
   { name = "from_offset", id = 1, type = "u64", presence = "required" },
   { name = "to_offset", id = 2, type = "u64", presence = "required" },
   { name = "reason", id = 3, type = "GapReason", presence = "required" },
+  # Persisted starting in minor 2. Zero means no saved length. If the root
+  # selects the marker-aware payload format, readers derive it from this gap.
   { name = "marker_bytes", id = 4, type = "u64", presence = "defaulted" },
 ]
 
@@ -88,6 +90,7 @@ fields = [
   # Fields 5/6 were created_at_ms and last_touched_ms in minor 0.
   # Both IDs are retired and must not be reused. Retention age comes from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
+  # Selects the marker-aware payload mapping.
   { name = "gap_markers", id = 8, type = "u8", presence = "defaulted", since_minor = 1 },
 ]
 
@@ -107,6 +110,8 @@ fields = [
   { name = "from_offset", id = 1, type = "u64", presence = "required" },
   { name = "to_offset", id = 2, type = "u64", presence = "required" },
   { name = "reason", id = 3, type = "string", presence = "required" },
+  # Persisted starting in minor 2. Zero means no saved length. If the root
+  # selects the marker-aware payload format, readers derive it from this gap.
   { name = "marker_bytes", id = 4, type = "u64", presence = "defaulted" },
 ]
 
@@ -120,5 +125,6 @@ fields = [
   # Fields 5/6 were created_at_ms and last_touched_ms in minor 0.
   # Both IDs are retired and must not be reused. Retention age comes from file mtime.
   { name = "gaps", id = 7, type = "Gap[]", presence = "required" },
+  # Selects the marker-aware payload mapping.
   { name = "gap_markers", id = 8, type = "u8", presence = "defaulted", since_minor = 1 },
 ]

@@ -1304,6 +1304,8 @@ void TranscriptStore::load_existing() {
                 gap.to_offset = saved_gap.to_offset;
                 gap.reason = TranscriptGapReason::from_storage(saved_gap.reason);
                 gap.marker_bytes = saved_gap.marker_bytes;
+                // Minor 1 can contain rendered markers without persisted
+                // lengths. The root flag selects that payload mapping.
                 if (gap.marker_bytes == 0U && entry.gap_markers)
                     gap.marker_bytes = gap_marker(gap).size();
                 gap.persistent_fields = std::move(saved_gap.persistent_fields);

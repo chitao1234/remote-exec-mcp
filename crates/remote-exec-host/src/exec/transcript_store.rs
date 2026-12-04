@@ -1698,6 +1698,9 @@ fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
             "invalid transcript retained base",
         ));
     }
+    // Minor 1 can contain rendered markers without persisted marker lengths.
+    // A zero length is reconstructed only when the root selects the
+    // marker-aware payload mapping.
     let has_gap_markers = record.gap_markers != 0;
     let gaps = record
         .gaps
