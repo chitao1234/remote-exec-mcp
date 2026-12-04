@@ -1330,6 +1330,7 @@ impl ExecTranscripts {
         let delivered = record.delivery.through_offset();
         let read_earliest = std::sync::atomic::AtomicU64::new(opened.earliest);
         let read_earliest = &read_earliest;
+        let mut reopened_after_missing = false;
         let (start, head, tail_start, tail) = if matches!(&transcript, ViewTranscript::Memory) {
             let start = opened.received;
             (start, Vec::new(), start, Vec::new())
@@ -1376,7 +1377,15 @@ impl ExecTranscripts {
                         // remains authoritative even before its broker commit.
                         if record.completion.is_some() || opened.seal.is_some() {
                             opened = ArchiveOpen::expired(opened.seal, opened.received);
+                        } else if reopened_after_missing {
+                            return Err(archive_operation_error(
+                                &transcript,
+                                error,
+                                None,
+                                RpcErrorCode::FileReadFailed,
+                            ));
                         } else {
+                            reopened_after_missing = true;
                             opened = open_archive(record, &transcript, false, opened.received)
                                 .await
                                 .map_err(|error| {
@@ -2651,7 +2660,18 @@ mod tests {
         use remote_exec_proto::generated::messages::message as msg;
         use remote_exec_proto::message_codec;
 
-        for reopen_succeeds in [false, true] {
+        #[derive(Clone, Copy)]
+        enum Recovery {
+            ReopenFails,
+            ReadMissingAgain,
+            ReadSucceeds,
+        }
+
+        for recovery in [
+            Recovery::ReopenFails,
+            Recovery::ReadMissingAgain,
+            Recovery::ReadSucceeds,
+        ] {
             let (_root, transcripts, initial, sessions) = context().await;
             let id = &initial.public_session_id;
             sessions.capture(id, 3);
@@ -2662,11 +2682,14 @@ mod tests {
                 RpcErrorCode::FileReadFailed,
                 "replacement archive cannot be opened",
             );
+            let missing_error = DomainError::new(
+                RpcErrorCode::TranscriptNotFound,
+                "retention removed the archive",
+            );
             let responder = async {
                 for (mode, from_offset) in [
                     (TranscriptOpenMode::Continue, 3),
                     (TranscriptOpenMode::Resume, 0),
-                    (TranscriptOpenMode::Continue, 8),
                 ] {
                     let mut peer = inbound.recv().await.unwrap();
                     let (kind, body) = remote_exec_mux::read_frame(&mut peer).await.unwrap();
@@ -2676,12 +2699,11 @@ mod tests {
                             .unwrap();
                     assert_eq!(open.public_session_id, *id);
                     assert_eq!((open.mode, open.from_offset), (mode, from_offset));
-                    let recovery = from_offset == 8;
-                    if mode == TranscriptOpenMode::Continue && (!recovery || reopen_succeeds) {
+                    if mode == TranscriptOpenMode::Continue {
                         remote_exec_mux::write_message::<msg::TranscriptOpenResult>(
                             &mut peer,
                             &TranscriptOpenResult {
-                                path: if recovery { "restored.log" } else { "gone.log" }.into(),
+                                path: "gone.log".into(),
                                 received_offset: 8,
                                 total_bytes: 8,
                                 earliest_offset: 0,
@@ -2700,42 +2722,96 @@ mod tests {
                         .unwrap();
                         assert_eq!(read.from_offset, 0);
                         assert!(read.max_bytes >= 8);
-                        if recovery {
-                            remote_exec_mux::write_message::<msg::TranscriptReadResult>(
-                                &mut peer,
-                                &TranscriptReadResult {
-                                    earliest_offset: 0,
-                                    from_offset: 0,
-                                    file_offset: 0,
-                                    length: 8,
-                                    total_bytes: 8,
-                                },
-                            )
-                            .await
-                            .unwrap();
-                            remote_exec_mux::write_frame(
-                                &mut peer,
-                                MessageKind::RawData,
-                                b"restored",
-                            )
-                            .await
-                            .unwrap();
-                            break;
-                        }
                     }
-                    let error = if recovery {
-                        reopen_error.clone()
-                    } else {
-                        DomainError::new(
-                            RpcErrorCode::TranscriptNotFound,
-                            "retention removed the archive",
-                        )
-                    };
-                    remote_exec_mux::write_error(&mut peer, &error)
+                    remote_exec_mux::write_error(&mut peer, &missing_error)
                         .await
                         .unwrap();
                     tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
                 }
+
+                // A single recovery reopen is allowed at the durable cursor.
+                // The missing-again case must terminate instead of opening a
+                // third archive indefinitely.
+                let mut peer = inbound.recv().await.unwrap();
+                let (kind, body) = remote_exec_mux::read_frame(&mut peer).await.unwrap();
+                assert_eq!(kind, MessageKind::TranscriptOpen);
+                let open =
+                    message_codec::decode::<msg::TranscriptOpen>(&body, peer.protocol_minor())
+                        .unwrap();
+                assert_eq!(open.public_session_id, *id);
+                assert_eq!(
+                    (open.mode, open.from_offset),
+                    (TranscriptOpenMode::Continue, 8)
+                );
+                if matches!(recovery, Recovery::ReopenFails) {
+                    remote_exec_mux::write_error(&mut peer, &reopen_error)
+                        .await
+                        .unwrap();
+                    tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
+                    return;
+                }
+                remote_exec_mux::write_message::<msg::TranscriptOpenResult>(
+                    &mut peer,
+                    &TranscriptOpenResult {
+                        path: "restored.log".into(),
+                        received_offset: 8,
+                        total_bytes: 8,
+                        earliest_offset: 0,
+                        seal: None,
+                        gaps: None,
+                    },
+                )
+                .await
+                .unwrap();
+                let (kind, body) = remote_exec_mux::read_frame(&mut peer).await.unwrap();
+                assert_eq!(kind, MessageKind::TranscriptRead);
+                let read =
+                    message_codec::decode::<msg::TranscriptRead>(&body, peer.protocol_minor())
+                        .unwrap();
+                assert_eq!(read.from_offset, 0);
+                assert!(read.max_bytes >= 8);
+                if matches!(recovery, Recovery::ReadMissingAgain) {
+                    remote_exec_mux::write_error(&mut peer, &missing_error)
+                        .await
+                        .unwrap();
+                    tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
+
+                    // RemoteTranscriptSink retries one failed read on a fresh
+                    // Resume stream. Fail that read too; open_view must then
+                    // return without asking the broker to reopen again.
+                    let mut peer = inbound.recv().await.unwrap();
+                    let (kind, body) = remote_exec_mux::read_frame(&mut peer).await.unwrap();
+                    assert_eq!(kind, MessageKind::TranscriptOpen);
+                    let open =
+                        message_codec::decode::<msg::TranscriptOpen>(&body, peer.protocol_minor())
+                            .unwrap();
+                    assert_eq!(open.public_session_id, *id);
+                    assert_eq!(
+                        (open.mode, open.from_offset),
+                        (TranscriptOpenMode::Resume, 0)
+                    );
+                    remote_exec_mux::write_error(&mut peer, &missing_error)
+                        .await
+                        .unwrap();
+                    tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
+                    return;
+                }
+                remote_exec_mux::write_message::<msg::TranscriptReadResult>(
+                    &mut peer,
+                    &TranscriptReadResult {
+                        earliest_offset: 0,
+                        from_offset: 0,
+                        file_offset: 0,
+                        length: 8,
+                        total_bytes: 8,
+                    },
+                )
+                .await
+                .unwrap();
+                remote_exec_mux::write_frame(&mut peer, MessageKind::RawData, b"restored")
+                    .await
+                    .unwrap();
+                tokio::io::AsyncWriteExt::shutdown(&mut peer).await.unwrap();
             };
             let (restored, ()) = tokio::time::timeout(Duration::from_secs(5), async {
                 tokio::join!(
@@ -2745,26 +2821,40 @@ mod tests {
             })
             .await
             .unwrap();
-            if reopen_succeeds {
-                let restored = restored.unwrap();
-                let fetched = offer(&restored).await;
-                assert_eq!(fetched.fetch().text, "restored");
-                assert_eq!(fetched.fetch().to_offset, 8);
-                assert_eq!(fetched.fetch().output_path.as_deref(), Some("restored.log"));
-                assert!(!fetched.fetch().text.contains("output gap"));
-            } else {
-                let Err(error) = restored else {
-                    panic!("an unavailable archive must not publish a view");
-                };
-                let archive_error = error.downcast::<ArchiveFailure>().unwrap();
-                assert_eq!(archive_error.error, reopen_error);
-                assert!(archive_error.known_terminal.is_none());
+            match recovery {
+                Recovery::ReadSucceeds => {
+                    let restored = restored.unwrap();
+                    let fetched = offer(&restored).await;
+                    assert_eq!(fetched.fetch().text, "restored");
+                    assert_eq!(fetched.fetch().to_offset, 8);
+                    assert_eq!(fetched.fetch().output_path.as_deref(), Some("restored.log"));
+                    assert!(!fetched.fetch().text.contains("output gap"));
+                }
+                Recovery::ReopenFails | Recovery::ReadMissingAgain => {
+                    let Err(error) = restored else {
+                        panic!("an unavailable archive must not publish a view");
+                    };
+                    let archive_error = error.downcast::<ArchiveFailure>().unwrap();
+                    assert_eq!(
+                        archive_error.error,
+                        if matches!(recovery, Recovery::ReopenFails) {
+                            reopen_error
+                        } else {
+                            missing_error
+                        }
+                    );
+                    assert!(archive_error.known_terminal.is_none());
+                }
             }
             let current = sessions.snapshot(id).unwrap();
             assert!(current.completion.is_none());
             assert_eq!(
                 current.captured_through,
-                if reopen_succeeds { 8 } else { 3 }
+                if matches!(recovery, Recovery::ReadSucceeds) {
+                    8
+                } else {
+                    3
+                }
             );
             manager.await.unwrap();
             backend.shutdown().await;
