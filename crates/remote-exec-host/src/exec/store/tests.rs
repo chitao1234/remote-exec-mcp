@@ -400,6 +400,84 @@ async fn admission_counts_pending_and_physical_sources_under_both_limits() {
     ));
 }
 
+async fn assert_admission_victim(finished: [bool; 2], touch_first: bool, expected: &str) {
+    let store = SessionStore::new(2);
+    let owner = ExecOwner::new("owner".into(), Default::default(), 2);
+    for (id, finished) in ["first", "second"].into_iter().zip(finished) {
+        let SessionAdmission::Reserved(reservation) = store.admit(&owner).unwrap() else {
+            panic!("initial sessions must reserve without eviction");
+        };
+        let session = spawn_pipe_session(&if finished {
+            "echo done".into()
+        } else {
+            sleep_script(120)
+        });
+        let output = session.output_handle();
+        store.insert_reserved(id.into(), session, reservation);
+        if finished {
+            assert!(output.wait_finished(Duration::from_secs(10)).await);
+        }
+        assert_eq!(output.state().finished(), finished);
+    }
+    // Use distinct, explicit ages rather than depending on clock resolution or
+    // subprocess scheduling. A real input poll below must update the first age.
+    {
+        let mut table = store.table();
+        let now = std::time::Instant::now();
+        table.sessions.get_mut("first").unwrap().last_touched_at = now - Duration::from_secs(2);
+        table.sessions.get_mut("second").unwrap().last_touched_at = now - Duration::from_secs(1);
+    }
+    if touch_first {
+        store.admit_input("first", &owner, false).unwrap();
+    }
+
+    let SessionAdmission::Retiring(receipt, Some(work)) = store.admit(&owner).unwrap() else {
+        panic!("full capacity must claim a victim through production admission");
+    };
+    assert_eq!(receipt.session_id(), expected);
+    tokio::time::timeout(Duration::from_secs(10), store.complete_retirement(work))
+        .await
+        .expect("capacity retirement must complete");
+    receipt.wait().await.unwrap();
+    assert!(store.output(expected).await.is_none());
+    assert!(matches!(
+        store.admit(&owner).unwrap(),
+        SessionAdmission::Reserved(_)
+    ));
+
+    let survivor = if expected == "first" {
+        "second"
+    } else {
+        "first"
+    };
+    let output = store.output(survivor).await.unwrap();
+    assert_eq!(
+        output.state().finished(),
+        finished[usize::from(survivor == "second")]
+    );
+    tokio::time::timeout(Duration::from_secs(10), store.evict(survivor))
+        .await
+        .expect("survivor cleanup must complete")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn capacity_admission_prefers_terminal_over_an_older_running_session() {
+    assert_admission_victim([false, true], false, "second").await;
+}
+
+#[tokio::test]
+async fn capacity_admission_uses_last_touch_among_running_sessions() {
+    assert_admission_victim([false, false], false, "first").await;
+    assert_admission_victim([false, false], true, "second").await;
+}
+
+#[tokio::test]
+async fn capacity_admission_uses_last_touch_among_terminal_sessions() {
+    assert_admission_victim([true, true], false, "first").await;
+    assert_admission_victim([true, true], true, "second").await;
+}
+
 #[test]
 fn expired_generation_reservations_cannot_free_a_later_owners_pending_slot() {
     let store = SessionStore::new(2);

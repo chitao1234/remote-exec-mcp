@@ -5716,6 +5716,7 @@ void test_transcript_soft_broker_quota_rotates_and_acknowledges_over_mux() {
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 #include "test_exec_abandon.h"
 #endif
+#include "test_exec_capacity.h"
 #include "test_exec_finite_tail.h"
 #include "test_exec_input_stream.h"
 #include "test_exec_start_ownership.h"
@@ -5835,8 +5836,13 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--exec-native") {
+        TEST_RUN(test_exec_capacity::run());
         TEST_RUN(test_exec_start_payload_ownership());
         TEST_RUN(test_exec_native_lifecycle_over_mux());
+        return 0;
+    }
+    if (argc == 2 && std::string(argv[1]) == "--exec-capacity") {
+        TEST_RUN(test_exec_capacity::run());
         return 0;
     }
     if (argc == 2 && std::string(argv[1]) == "--exec-native-lifecycle") {
@@ -5950,6 +5956,7 @@ int main(int argc, char** argv) {
 #endif
     TEST_RUN(test_transfer_writer_terminal_ownership());
     TEST_RUN(test_transfer_roundtrip_over_mux());
+    TEST_RUN(test_exec_capacity::run());
     TEST_RUN(test_exec_start_payload_ownership());
 #ifdef REMOTE_EXEC_CPP_PLATFORM_WIN32
     TEST_RUN(test_exec_output_finish_windows::run());
