@@ -2631,6 +2631,43 @@ static void test_registration_send_timeout(void)
     fixture_close(&fixture);
 }
 
+static void test_liveness_probe_timeout(void)
+{
+    runtime_fixture fixture;
+    rex_error error;
+    rex_yamux_event event;
+
+    fixture_open(&fixture);
+    fixture.link.state = REVERSE_DONE;
+    fixture.core.config.liveness_interval_ms = 1000U;
+    fixture.core.config.liveness_timeout_ms = 100U;
+    fixture.core.config.liveness_missed_pongs = 2U;
+    fixture.link.next_ping_ms = 1000U;
+    rex_error_clear(&error);
+    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 1000U, &error) == REX_OK);
+    CHECK(fixture.link.ping_pending && fixture.link.ping_queued);
+    CHECK(fixture.link.ping_value == 1U);
+
+    memset(&event, 0, sizeof(event));
+    event.type = REX_YAMUX_EV_PING_ACK;
+    event.ping_value = fixture.link.ping_value;
+    CHECK(handle_stream_event(&fixture.daemon, &fixture.link, &event, &error) == REX_OK);
+    CHECK(!fixture.link.ping_pending && fixture.link.missed_pongs == 0U);
+
+    fixture.link.next_ping_ms = 2000U;
+    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 2000U, &error) == REX_OK);
+    CHECK(fixture.link.ping_pending);
+    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 2100U, &error) == REX_OK);
+    CHECK(!fixture.link.ping_pending && fixture.link.missed_pongs == 1U);
+
+    fixture.link.next_ping_ms = 2100U;
+    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 2100U, &error) == REX_OK);
+    CHECK(fixture.link.ping_pending);
+    CHECK(expire_link_timers(&fixture.daemon, &fixture.link, 2200U, &error) == REX_ERR_TIMEOUT);
+    CHECK(error.code == REX_ERR_TIMEOUT);
+    fixture_close(&fixture);
+}
+
 int main(void)
 {
     test_capture_event_order();
@@ -2651,6 +2688,7 @@ int main(void)
     test_credit_waits_for_network();
     test_transport_partial_progress();
     test_registration_send_timeout();
+    test_liveness_probe_timeout();
     test_exec_continues_without_input();
     test_window_event_requests_next_turn();
     test_transport_releases_reply_capacity();

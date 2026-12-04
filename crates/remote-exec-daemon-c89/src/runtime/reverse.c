@@ -177,6 +177,12 @@ struct link_state {
     rex_buf tx;
     rex_size tx_offset;
     rex_u64 handshake_deadline_ms;
+    rex_u64 next_ping_ms;
+    rex_u64 ping_deadline_ms;
+    rex_u32 ping_value;
+    rex_u32 missed_pongs;
+    rex_bool ping_pending;
+    rex_bool ping_queued;
     exec_stream streams[REVERSE_MAX_STREAMS];
     struct {
         rex_transfer *transfer;
@@ -1362,6 +1368,13 @@ static rex_result flush_control_reply(daemon_state *daemon, link_state *link, re
             daemon->broker.candidate_link = NULL;
         }
         link->state = REVERSE_DONE;
+        link->next_ping_ms = rex_port_now_ms(daemon->core->port)
+                             + (rex_u64)daemon->core->config.liveness_interval_ms;
+        link->ping_deadline_ms = 0U;
+        link->ping_value = 0U;
+        link->missed_pongs = 0U;
+        link->ping_pending = REX_FALSE;
+        link->ping_queued = REX_FALSE;
         {
             rex_log_line line;
             rex_log_begin(&line, REX_LOG_INFO, "reverse", "ready");
@@ -2744,6 +2757,63 @@ static rex_result expire_output_drains(daemon_state *daemon, rex_u64 now)
 }
 
 static rex_result
+service_link_liveness(daemon_state *daemon, link_state *link, rex_u64 now, rex_error *err)
+{
+    rex_core *core = daemon->core;
+
+    if (link->state != REVERSE_DONE || link->mux == NULL)
+        return REX_OK;
+    if (link->ping_pending) {
+        if (now >= link->ping_deadline_ms) {
+            link->ping_pending = REX_FALSE;
+            link->ping_queued = REX_FALSE;
+            ++link->missed_pongs;
+            {
+                rex_log_line line;
+                rex_log_begin(&line, REX_LOG_DEBUG, "reverse", "liveness probe missed");
+                rex_log_uint(&line, "missed", link->missed_pongs);
+                rex_log_flush(core->port, &line);
+            }
+            if (link->missed_pongs >= core->config.liveness_missed_pongs) {
+                rex_error_set(err, REX_ERR_TIMEOUT, "reverse liveness probe failed");
+                return REX_ERR_TIMEOUT;
+            }
+        } else if (!link->ping_queued) {
+            rex_result result = rex_yamux_ping(link->mux, link->ping_value, err);
+
+            if (result == REX_ERR_AGAIN)
+                return REX_OK;
+            if (result != REX_OK)
+                return result;
+            link->ping_queued = REX_TRUE;
+            return REX_OK;
+        } else {
+            return REX_OK;
+        }
+    }
+    if (link->next_ping_ms != 0U && now >= link->next_ping_ms) {
+        rex_result result;
+
+        ++link->ping_value;
+        if (link->ping_value == 0U)
+            ++link->ping_value;
+        link->ping_pending = REX_TRUE;
+        link->ping_queued = REX_FALSE;
+        link->ping_deadline_ms = now + (rex_u64)core->config.liveness_timeout_ms;
+        link->next_ping_ms += (rex_u64)core->config.liveness_interval_ms;
+        if (link->next_ping_ms <= now)
+            link->next_ping_ms = now + (rex_u64)core->config.liveness_interval_ms;
+        result = rex_yamux_ping(link->mux, link->ping_value, err);
+        if (result == REX_ERR_AGAIN)
+            return REX_OK;
+        if (result != REX_OK)
+            return result;
+        link->ping_queued = REX_TRUE;
+    }
+    return REX_OK;
+}
+
+static rex_result
 expire_link_timers(daemon_state *daemon, link_state *link, rex_u64 now, rex_error *err)
 {
     unsigned index;
@@ -2754,6 +2824,11 @@ expire_link_timers(daemon_state *daemon, link_state *link, rex_u64 now, rex_erro
         && now >= link->handshake_deadline_ms) {
         rex_error_set(err, REX_ERR_TIMEOUT, "reverse handshake timed out");
         return REX_ERR_TIMEOUT;
+    }
+    {
+        rex_result result = service_link_liveness(daemon, link, now, err);
+        if (result != REX_OK)
+            return result;
     }
     for (index = 0U; index < REVERSE_MAX_STREAMS; ++index) {
         exec_stream *stream = &link->streams[index];
@@ -2838,6 +2913,18 @@ handle_stream_event(daemon_state *daemon, link_state *link, rex_yamux_event *eve
     exec_stream *stream;
     rex_result result = REX_OK;
 
+    if (event->type == REX_YAMUX_EV_PING) {
+        /* yamux has already queued the matching ACK. */
+        return REX_OK;
+    }
+    if (event->type == REX_YAMUX_EV_PING_ACK) {
+        if (link->ping_pending && event->ping_value == link->ping_value) {
+            link->ping_pending = REX_FALSE;
+            link->ping_queued = REX_FALSE;
+            link->missed_pongs = 0U;
+        }
+        return REX_OK;
+    }
     if (event->type == REX_YAMUX_EV_STREAM_OPENED) {
         if (link->control_id == 0U && link->state == REVERSE_WAIT_HELLO) {
             link->control_id = event->stream_id;
@@ -3211,6 +3298,12 @@ static void link_invalidate(link_state *link)
     link->protocol_minor = 0U;
     link->tx_offset = 0U;
     link->handshake_deadline_ms = 0U;
+    link->next_ping_ms = 0U;
+    link->ping_deadline_ms = 0U;
+    link->ping_value = 0U;
+    link->missed_pongs = 0U;
+    link->ping_pending = REX_FALSE;
+    link->ping_queued = REX_FALSE;
     link->connection[0] = '\0';
     link->broker_id[0] = '\0';
 }

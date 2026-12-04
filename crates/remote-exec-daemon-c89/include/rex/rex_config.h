@@ -32,6 +32,9 @@ typedef struct {
     rex_u32 abandon_timeout_ms;
     rex_u32 replay_window_bytes;
     rex_u32 broker_disconnect_ttl_seconds;
+    rex_u32 liveness_interval_ms;
+    rex_u32 liveness_timeout_ms;
+    rex_u32 liveness_missed_pongs;
     rex_u64 transfer_max_archive_bytes;
     rex_u64 transfer_max_entry_bytes;
     rex_u64 transfer_max_entries;

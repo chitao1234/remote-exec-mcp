@@ -176,6 +176,9 @@ void rex_config_defaults(rex_config *config)
     config->abandon_timeout_ms = 5000U;
     config->replay_window_bytes = 262144U;
     config->broker_disconnect_ttl_seconds = 3600U;
+    config->liveness_interval_ms = 10000U;
+    config->liveness_timeout_ms = 10000U;
+    config->liveness_missed_pongs = 3U;
     config->transfer_max_archive_bytes = REX_U64_C(536870912);
     config->transfer_max_entry_bytes = REX_U64_C(536870912);
     config->transfer_max_entries = REX_U64_C(1000000);
@@ -339,6 +342,27 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
                 break;
             }
             config->broker_disconnect_ttl_seconds = number;
+        } else if (strcmp(key, "liveness_interval_ms") == 0) {
+            if (!rex_parse_u32(value, &number) || number == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid liveness_interval_ms");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->liveness_interval_ms = number;
+        } else if (strcmp(key, "liveness_timeout_ms") == 0) {
+            if (!rex_parse_u32(value, &number) || number == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid liveness_timeout_ms");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->liveness_timeout_ms = number;
+        } else if (strcmp(key, "liveness_missed_pongs") == 0) {
+            if (!rex_parse_u32(value, &number) || number == 0U) {
+                rex_error_set(err, REX_ERR_INVALID, "invalid liveness_missed_pongs");
+                result = REX_ERR_INVALID;
+                break;
+            }
+            config->liveness_missed_pongs = number;
         } else if (strcmp(key, "expected_broker_id") == 0) {
             rex_strlcpy(config->expected_broker_id, value, sizeof(config->expected_broker_id));
         } else if (strcmp(key, "allowed_brokers") == 0) {
@@ -400,8 +424,10 @@ rex_result rex_config_load(rex_config *config, const char *path, rex_error *err)
     if (config->max_open_sessions == 0U || config->request_timeout_ms == 0U
         || config->spawn_timeout_ms == 0U || config->abandon_timeout_ms == 0U
         || config->replay_window_bytes == 0U || config->broker_disconnect_ttl_seconds == 0U
-        || config->transfer_max_archive_bytes == 0U || config->transfer_max_entry_bytes == 0U
-        || config->transfer_max_entries == 0U || config->transfer_max_path_bytes == 0U
+        || config->liveness_interval_ms == 0U || config->liveness_timeout_ms == 0U
+        || config->liveness_missed_pongs == 0U || config->transfer_max_archive_bytes == 0U
+        || config->transfer_max_entry_bytes == 0U || config->transfer_max_entries == 0U
+        || config->transfer_max_path_bytes == 0U
         || config->transfer_max_entry_bytes > config->transfer_max_archive_bytes
         || config->max_envelope_bytes < 4096U) {
         rex_error_set(err, REX_ERR_INVALID, "invalid config limits");

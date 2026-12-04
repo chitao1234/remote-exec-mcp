@@ -252,6 +252,9 @@ static void test_config(void)
     fprintf(file, "default_shell = /bin/sh\n");
     fprintf(file, "log_level = trace\n");
     fprintf(file, "broker_disconnect_ttl_seconds = 120\n");
+    fprintf(file, "liveness_interval_ms = 2500\n");
+    fprintf(file, "liveness_timeout_ms = 3000\n");
+    fprintf(file, "liveness_missed_pongs = 4\n");
     fprintf(file, "expected_broker_id = broker-a\n");
     fprintf(file, "allowed_brokers = broker-a, broker-b\n");
     fprintf(file, "transfer_max_archive_bytes = 1048576\n");
@@ -267,6 +270,9 @@ static void test_config(void)
     CHECK(strcmp(config.default_shell, "/bin/sh") == 0);
     CHECK(config.log_level == REX_LOG_TRACE);
     CHECK(config.broker_disconnect_ttl_seconds == 120U);
+    CHECK(config.liveness_interval_ms == 2500U);
+    CHECK(config.liveness_timeout_ms == 3000U);
+    CHECK(config.liveness_missed_pongs == 4U);
     CHECK(strcmp(config.expected_broker_id, "broker-a") == 0);
     CHECK(strcmp(config.allowed_brokers, "broker-a, broker-b") == 0);
     CHECK(config.transfer_max_archive_bytes == 1048576U);
@@ -308,6 +314,9 @@ static void test_config(void)
     CHECK(config_load_fails("request_timeout_ms = 0\n"));
     CHECK(config_load_fails("max_open_sessions = 0\n"));
     CHECK(config_load_fails("broker_disconnect_ttl_seconds = 0\n"));
+    CHECK(config_load_fails("liveness_interval_ms = 0\n"));
+    CHECK(config_load_fails("liveness_timeout_ms = 0\n"));
+    CHECK(config_load_fails("liveness_missed_pongs = 0\n"));
     CHECK(config_load_fails("transfer_max_entries = 0\n"));
     CHECK(
         config_load_fails("transfer_max_archive_bytes = 1024\ntransfer_max_entry_bytes = 2048\n")
