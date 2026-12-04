@@ -22,7 +22,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{error::TransferError, sandbox::SandboxAccess};
 
 use super::TransferContext;
-use super::destination_path::{DestinationPaths, overlap, root_location};
+use super::destination_path::{
+    DestinationPaths, destination_path_error_at, overlap, root_location,
+};
 
 use crate::path_authority::{PathAuthority, PathAuthorizationCache};
 use crate::transfer::path::{destination_path_text, host_path};
@@ -932,8 +934,7 @@ impl Writer {
         let root = self.plan.root_paths[index].clone();
         let path = self
             .destination_paths
-            .entry(&root, &rel, self.plan.limits.max_entries)
-            .map_err(|error| destination_path_error_at(&root.join(&rel), error))?;
+            .entry(&root, &rel, self.plan.limits.max_entries)?;
         let actual_rel = path
             .strip_prefix(&root)
             .map_err(|_| TransferError::internal("destination escaped its root"))?;
@@ -1250,10 +1251,12 @@ impl Writer {
     }
 
     fn collision(&self, path: &Path) -> Result<(), TransferError> {
-        Err(TransferError::destination_exists(format!(
-            "destination entry `{}` conflicts with an existing entry",
-            path.display()
-        )))
+        Err(TransferError::destination_exists("").with_fact(
+            "path",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                crate::host_path::display_path(path),
+            ),
+        ))
     }
 }
 
@@ -1320,28 +1323,6 @@ fn validate_wire_component(value: &str) -> Result<(), TransferError> {
         }
     }
     Ok(())
-}
-
-fn destination_path_error(error: std::io::Error) -> TransferError {
-    let failure = match error.kind() {
-        std::io::ErrorKind::OutOfMemory => TransferError::limit("max_entries"),
-        std::io::ErrorKind::AlreadyExists => TransferError::destination_exists(""),
-        std::io::ErrorKind::InvalidInput => TransferError::invalid_sequence(""),
-        _ => TransferError::internal(""),
-    };
-    failure.with_io(error).with_fact(
-        "phase",
-        remote_exec_proto::id_tlv::extensions::ExtensionValue::string("destination_io"),
-    )
-}
-
-fn destination_path_error_at(path: &Path, error: std::io::Error) -> TransferError {
-    destination_path_error(error).with_fact(
-        "path",
-        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
-            crate::host_path::display_path(path),
-        ),
-    )
 }
 
 fn remove_existing(
@@ -1503,6 +1484,21 @@ mod decoder_tests {
             error.system.as_ref().map(|system| system.kind.as_str()),
             Some("permission_denied")
         );
+    }
+
+    #[test]
+    fn native_out_of_memory_is_not_misreported_as_a_transfer_limit() {
+        let error = destination_path_error_at(
+            Path::new("destination/file"),
+            std::io::Error::from(std::io::ErrorKind::OutOfMemory),
+        );
+        let error: remote_exec_proto::error::Error = error.into();
+        assert_eq!(error.code.as_str(), "internal_error");
+        assert_eq!(
+            error.system.as_ref().map(|system| system.kind.as_str()),
+            Some("out_of_memory")
+        );
+        assert!(error.details.get("limit_resource").is_none());
     }
 
     fn compressed(bytes: &[u8]) -> Vec<u8> {

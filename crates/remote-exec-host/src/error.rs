@@ -96,17 +96,32 @@ macro_rules! define_domain_error {
             }
 
             fn into_host_rpc_error(self) -> HostRpcError {
+                let kind = self.kind;
                 let code = self.code();
                 let message = self.message;
-                let mut error = if self.kind == $kind::Internal {
-                    tracing::error!(code = code.wire_value(), %message, $internal_log);
+                let details = self.details;
+                let io = self.io;
+                let mut error = if kind == $kind::Internal {
+                    tracing::error!(
+                        code = code.wire_value(),
+                        %message,
+                        details = ?details,
+                        native_io = ?io,
+                        $internal_log
+                    );
                     internal(code, message)
                 } else {
-                    tracing::warn!(code = code.wire_value(), %message, "daemon request rejected");
+                    tracing::warn!(
+                        code = code.wire_value(),
+                        %message,
+                        details = ?details,
+                        native_io = ?io,
+                        "daemon request rejected"
+                    );
                     HostRpcError::new(code, message)
                 };
-                error.details = self.details;
-                if let Some(cause) = self.io {
+                error.details = details;
+                if let Some(cause) = io {
                     error = remote_exec_proto::system_error::with_io(error, None, &cause);
                 }
                 error
@@ -225,8 +240,7 @@ impl PatchError {
 
 impl TransferError {
     pub(crate) fn limit(resource: &'static str) -> Self {
-        Self::limit_exceeded(format!("transfer exceeds transfer_limits.{resource}"))
-            .with_fact("limit_resource", ExtensionValue::string(resource))
+        Self::limit_exceeded("").with_fact("limit_resource", ExtensionValue::string(resource))
     }
 }
 

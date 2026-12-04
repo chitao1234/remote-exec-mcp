@@ -549,6 +549,23 @@ mod tests {
     }
 
     #[test]
+    fn renders_transfer_collision_and_limit_from_structured_facts() {
+        let collision = Error::new(RpcErrorCode::TransferDestinationExists, "")
+            .with_extension("path", ExtensionValue::string("/destination/item"));
+        assert_eq!(
+            render(collision).message,
+            "The transfer destination already exists. File `/destination/item`."
+        );
+
+        let limit = Error::new(RpcErrorCode::TransferLimitExceeded, "")
+            .with_extension("limit_resource", ExtensionValue::string("max_entries"));
+        assert_eq!(
+            render(limit).message,
+            "The transfer exceeds an endpoint's resource limit. Limit resource `max_entries`."
+        );
+    }
+
+    #[test]
     fn renders_invalid_workdir_with_the_path_and_reason() {
         let missing = Error::new(RpcErrorCode::InvalidWorkdir, "")
             .with_extension("workdir", ExtensionValue::string("/work/missing"))

@@ -147,7 +147,20 @@ async fn invalid_import_plans_leave_the_destination_untouched() {
             panic!("accepted invalid import plan: {case}");
         };
         assert_eq!(error.cause.code.as_str(), code, "{case}");
-        assert!(error.cause.message.contains(message), "{case}: {error}");
+        if code == "transfer_limit_exceeded" {
+            assert_eq!(
+                error
+                    .cause
+                    .details
+                    .get("limit_resource")
+                    .and_then(|value| value.as_str()),
+                Some(message),
+                "{case}: {error}"
+            );
+            assert!(error.cause.message.is_empty(), "{case}: {error}");
+        } else {
+            assert!(error.cause.message.contains(message), "{case}: {error}");
+        }
         let snapshot = partial(&error);
         assert_eq!(
             snapshot.destination_state,
@@ -548,6 +561,15 @@ async fn first_collision_keeps_typed_cause_without_counting_an_unwritten_file() 
     let error = completed_failure(&writer, cause).await;
     assert_eq!(error.cause.kind, ErrorKind::Conflict);
     assert_eq!(error.cause.code.as_str(), "transfer_destination_exists");
+    assert!(error.cause.message.is_empty());
+    assert_eq!(
+        error
+            .cause
+            .details
+            .get("path")
+            .and_then(|value| value.as_str()),
+        Some(destination.to_string_lossy().as_ref())
+    );
     for alias in [
         "partial",
         "bytes_copied",
@@ -801,7 +823,15 @@ async fn plain_archive_budget_counts_across_roots_and_preserves_earlier_commits(
         } else {
             let error = completed_failure(&writer, result.unwrap_err()).await;
             assert_eq!(error.cause.code.as_str(), "transfer_limit_exceeded");
-            assert!(error.cause.message.contains("max_archive_bytes"));
+            assert!(error.cause.message.is_empty());
+            assert_eq!(
+                error
+                    .cause
+                    .details
+                    .get("limit_resource")
+                    .and_then(|value| value.as_str()),
+                Some("max_archive_bytes")
+            );
             assert_eq!(partial(&error).bytes, 2);
             assert_eq!(partial(&error).files, 1);
             assert_eq!(partial(&error).destination_state, DestinationState::Partial);
@@ -851,6 +881,7 @@ async fn destination_name_scan_obeys_the_metadata_budget_before_overwriting() {
         } else {
             let error = completed_failure(&writer, result.unwrap_err()).await;
             assert_eq!(error.cause.code.as_str(), "transfer_limit_exceeded");
+            assert!(error.cause.message.is_empty());
             assert_eq!(
                 error
                     .cause
@@ -859,6 +890,15 @@ async fn destination_name_scan_obeys_the_metadata_budget_before_overwriting() {
                     .and_then(|value| value.as_str()),
                 Some("max_entries")
             );
+            assert_eq!(
+                error
+                    .cause
+                    .details
+                    .get("path")
+                    .and_then(|value| value.as_str()),
+                Some(destination.to_string_lossy().as_ref())
+            );
+            assert!(error.cause.system.is_none());
             assert_eq!(
                 partial(&error).destination_state,
                 DestinationState::Unchanged

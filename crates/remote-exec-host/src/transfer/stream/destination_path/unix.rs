@@ -5,6 +5,10 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
+
+use crate::error::TransferError;
+
 #[derive(Default)]
 pub(super) struct EntryNames {
     // Enumerate a POSIX parent at most once, including on case-folding mounts.
@@ -20,34 +24,47 @@ impl EntryNames {
         path: &Path,
         metadata: &fs::Metadata,
         metadata_limit: u64,
-    ) -> io::Result<OsString> {
-        let parent = path
-            .parent()
-            .ok_or_else(|| io::Error::other("entry has no parent"))?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| io::Error::other("entry has no name"))?;
+    ) -> Result<OsString, TransferError> {
+        let parent = path.parent().ok_or_else(|| {
+            TransferError::internal("").with_fact(
+                "path",
+                ExtensionValue::string(crate::host_path::display_path(path)),
+            )
+        })?;
+        let name = path.file_name().ok_or_else(|| {
+            TransferError::internal("").with_fact(
+                "path",
+                ExtensionValue::string(crate::host_path::display_path(path)),
+            )
+        })?;
         if !self.directories.contains_key(parent) {
             let mut names: HashMap<_, Vec<_>> = HashMap::new();
-            for entry in fs::read_dir(parent)? {
-                let entry = entry?;
+            for entry in fs::read_dir(parent)
+                .map_err(|error| super::destination_path_error_at(parent, error))?
+            {
+                let entry =
+                    entry.map_err(|error| super::destination_path_error_at(parent, error))?;
                 self.cached_entries = self.cached_entries.checked_add(1).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        "transfer metadata count overflow",
-                    )
+                    TransferError::internal("")
+                        .with_context("transfer metadata count overflow")
+                        .with_fact(
+                            "path",
+                            ExtensionValue::string(crate::host_path::display_path(parent)),
+                        )
                 })?;
                 if self.cached_entries > metadata_limit {
-                    return Err(io::Error::new(
-                        io::ErrorKind::OutOfMemory,
-                        "destination name metadata exceeds transfer_limits.max_entries",
+                    return Err(TransferError::limit("max_entries").with_fact(
+                        "path",
+                        ExtensionValue::string(crate::host_path::display_path(parent)),
                     ));
                 }
                 let info = match fs::symlink_metadata(entry.path()) {
                     Ok(info) => info,
                     // Siblings can disappear during a normal parallel copy.
                     Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                    Err(error) => return Err(error),
+                    Err(error) => {
+                        return Err(super::destination_path_error_at(&entry.path(), error));
+                    }
                 };
                 names
                     .entry((info.dev(), info.ino()))
@@ -71,13 +88,21 @@ impl EntryNames {
             let info = match fs::symlink_metadata(parent.join(candidate)) {
                 Ok(info) => info,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(super::destination_path_error_at(
+                        &parent.join(candidate),
+                        error,
+                    ));
+                }
             };
             if info.dev() == metadata.dev() && info.ino() == metadata.ino() {
                 if actual.is_some() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::AlreadyExists,
+                    return Err(TransferError::destination_exists(
                         "ambiguous destination entry aliases",
+                    )
+                    .with_fact(
+                        "path",
+                        ExtensionValue::string(crate::host_path::display_path(path)),
                     ));
                 }
                 actual = Some(candidate.clone());
@@ -128,11 +153,16 @@ mod tests {
         // On a case-folding mount the lookup of "ORIGINAL" can yield this
         // metadata while the directory listing contains two names for the inode.
         let error = names.existing_name(&alias, &metadata, 2).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        let error: crate::error::HostRpcError = error.into();
+        assert_eq!(error.code.as_str(), "transfer_destination_exists");
         assert!(
             error
-                .to_string()
+                .message
                 .contains("ambiguous destination entry aliases")
+        );
+        assert_eq!(
+            error.details.get("path").and_then(|value| value.as_str()),
+            Some(alias.to_string_lossy().as_ref())
         );
 
         fs::remove_file(hardlink).unwrap();
