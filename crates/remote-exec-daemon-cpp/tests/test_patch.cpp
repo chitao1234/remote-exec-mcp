@@ -262,14 +262,15 @@ static void assert_streaming_encoding_detection(const fs::path& root) {
     TEST_ASSERT(rejected);
     file.close();
 
-    const auto replacement_path = root / "replace-encoded.txt";
+    const auto replacement_name = fs::name_string("replace-encoded.txt");
+    const auto replacement_path = root / replacement_name;
     const auto sample = encode_text(utf16le, std::string(512U * 1024U - 2U, 'x') + "🙂");
     write_repeated_text(replacement_path, sample, '\0', 16U * 1024U * 1024U, "x");
     PatchApplyOptions options;
     options.allow_encoding_autodetect = true;
     apply_patch_with_options(
         root.string(),
-        "*** Begin Patch\n*** Add File: replace-encoded.txt\n+replacement\n*** End Patch\n",
+        "*** Begin Patch\n*** Add File: " + replacement_name + "\n+replacement\n*** End Patch\n",
         nullptr,
         std::string(),
         options
