@@ -55,8 +55,10 @@ std::string canonicalize_posix_with_parent_components(const std::string& path) {
             const std::size_t slash = current.find_last_of('/');
             current = slash == std::string::npos || slash == 0U ? "/" : current.substr(0, slash);
         } else if (!component.empty() && component != ".") {
-            const std::string candidate =
-                current == "/" ? current + component : current + "/" + component;
+            std::string candidate = current;
+            if (candidate != "/")
+                candidate += '/';
+            candidate += component;
             struct stat info;
             if (::lstat(candidate.c_str(), &info) == 0) {
                 if (!resolve_existing_path(candidate, &current)) {

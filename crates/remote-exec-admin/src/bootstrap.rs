@@ -216,11 +216,6 @@ mod tests {
             },
         );
 
-        let reverse_daemons = daemons
-            .iter()
-            .map(|(target, daemon)| (target.clone(), daemon.paths.clone()))
-            .collect();
-
         DevInitManifest {
             created_unix_seconds: 0,
             out_dir: PathBuf::from(r"C:\remote-exec\fixtures"),
@@ -236,11 +231,6 @@ mod tests {
             broker_sans: vec![SubjectAltName::Dns("remote-exec-broker".to_string())],
             broker_id: "broker-a".to_string(),
             daemons,
-            reverse_broker: KeyPairPaths {
-                cert_pem: PathBuf::from(r"C:\remote-exec\fixtures\broker.pem"),
-                key_pem: PathBuf::from(r"C:\remote-exec\fixtures\broker-key.pem"),
-            },
-            reverse_daemons,
         }
     }
 

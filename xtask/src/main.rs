@@ -358,6 +358,17 @@ fn render_rust(contract: &Contract) -> String {
         ));
     }
     out.push_str("        }\n    }\n\n");
+    out.push_str(
+        "    pub fn from_wire_value(value: &str) -> Option<Self> {\n        match value {\n",
+    );
+    for kind in &contract.error_kind {
+        out.push_str(&format!(
+            "            \"{}\" => Some(Self::{}),\n",
+            kind.name,
+            pascal(&kind.name)
+        ));
+    }
+    out.push_str("            _ => None,\n        }\n    }\n\n");
     out.push_str("}\n\n");
 
     out.push_str("#[derive(Debug, Clone, Copy, PartialEq, Eq)]\n");
@@ -457,7 +468,10 @@ fn render_cpp(contract: &Contract) -> String {
         max_message_bytes(contract)
     ));
 
-    out.push_str("enum class MessageKind {\n");
+    out.push_str(&format!(
+        "enum class MessageKind : {} {{\n",
+        wire::cpp_enum_underlying_type(contract.message.len())
+    ));
     for message in &contract.message {
         out.push_str(&format!("    {},\n", message.name));
     }
@@ -511,7 +525,10 @@ fn render_cpp(contract: &Contract) -> String {
     }
     out.push_str("    }\n    return false;\n}\n\n");
 
-    out.push_str("enum class ErrorKind {\n");
+    out.push_str(&format!(
+        "enum class ErrorKind : {} {{\n",
+        wire::cpp_enum_underlying_type(contract.error_kind.len())
+    ));
     for kind in &contract.error_kind {
         out.push_str(&format!("    {},\n", pascal(&kind.name)));
     }
@@ -527,8 +544,27 @@ fn render_cpp(contract: &Contract) -> String {
         ));
     }
     out.push_str("    }\n    return \"internal\";\n}\n\n");
+    out.push_str("inline bool error_kind_from_name(const char* name, ErrorKind* out) {\n    if (name == nullptr || out == nullptr)\n        return false;\n");
+    for kind in &contract.error_kind {
+        out.push_str(&format!(
+            "    if (std::strcmp(name, \"{}\") == 0) {{\n        *out = ErrorKind::{};\n        return true;\n    }}\n",
+            kind.name,
+            pascal(&kind.name)
+        ));
+    }
+    out.push_str("    return false;\n}\n\n");
+
+    out.push_str(&format!(
+        "enum class RpcErrorCode : {} {{\n",
+        wire::cpp_enum_underlying_type(contract.error.len())
+    ));
+    for error in &contract.error {
+        out.push_str(&format!("    {},\n", error.variant));
+    }
+    out.push_str("};\n\n");
 
     out.push_str("struct ErrorSpec {\n");
+    out.push_str("    RpcErrorCode code;\n");
     out.push_str("    const char* variant;\n");
     out.push_str("    const char* wire;\n");
     out.push_str("    ErrorKind kind;\n");
@@ -537,7 +573,8 @@ fn render_cpp(contract: &Contract) -> String {
     out.push_str("constexpr ErrorSpec kErrorSpecs[] = {\n");
     for error in &contract.error {
         out.push_str(&format!(
-            "    {{\"{}\", \"{}\", ErrorKind::{}, {}}},\n",
+            "    {{RpcErrorCode::{}, \"{}\", \"{}\", ErrorKind::{}, {}}},\n",
+            error.variant,
             error.variant,
             error.wire,
             pascal(&error.kind),
@@ -551,6 +588,15 @@ fn render_cpp(contract: &Contract) -> String {
     out.push_str(
         "inline const ErrorSpec* error_spec_by_variant(const char* variant) {\n    for (std::size_t i = 0; i < kErrorSpecCount; ++i) {\n        if (std::strcmp(kErrorSpecs[i].variant, variant) == 0) {\n            return &kErrorSpecs[i];\n        }\n    }\n    return nullptr;\n}\n\n",
     );
+    out.push_str("inline const ErrorSpec* error_spec(RpcErrorCode code) {\n    switch (code) {\n");
+    for (index, error) in contract.error.iter().enumerate() {
+        out.push_str(&format!(
+            "        case RpcErrorCode::{}:\n            return &kErrorSpecs[{}];\n",
+            error.variant, index
+        ));
+    }
+    out.push_str("    }\n    return nullptr;\n}\n\n");
+    out.push_str("inline const char* error_code_name(RpcErrorCode code) {\n    const auto spec = error_spec(code);\n    return spec ? spec->wire : \"internal_error\";\n}\n\n");
     out.push_str(
         "inline const ErrorSpec* error_spec_by_wire(const char* wire) {\n    for (std::size_t i = 0; i < kErrorSpecCount; ++i) {\n        if (std::strcmp(kErrorSpecs[i].wire, wire) == 0) {\n            return &kErrorSpecs[i];\n        }\n    }\n    return nullptr;\n}\n\n",
     );
@@ -700,6 +746,10 @@ mod tests {
             toml::from_str(include_str!("../../contract/contract.toml")).unwrap();
         assert!(render_rust(&contract).contains("pub const UINT: u8 = 2"));
         assert!(render_cpp(&contract).contains("UInt = 2"));
+        assert!(render_cpp(&contract).contains("enum class MessageKind : std::uint8_t"));
+        assert!(render_cpp(&contract).contains("enum class ErrorKind : std::uint8_t"));
+        assert!(render_cpp(&contract).contains("enum class RpcErrorCode : std::uint8_t"));
+        assert!(render_cpp(&contract).contains("error_code_name(RpcErrorCode code)"));
         contract.extension_kind.insert("Other".into(), 2);
         assert!(validate(&contract).is_err());
     }

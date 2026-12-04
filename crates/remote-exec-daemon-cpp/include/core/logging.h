@@ -1,10 +1,11 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <sstream>
 #include <string>
 
-enum LogLevel {
+enum LogLevel : std::uint8_t {
     LOG_TRACE = 0,
     LOG_DEBUG = 1,
     LOG_INFO = 2,

@@ -4,8 +4,10 @@
 #include <condition_variable>
 #include <mutex>
 
+#include "mux/error_reply.h"
 #include "platform/path_encoding.h"
 #include "platform/scoped_file.h"
+#include "policy/path_compare.h"
 #include "transfer/transfer_warnings.h"
 
 // Uses the mux integration target's existing framing, loop rendezvous and pool
@@ -86,7 +88,7 @@ public:
                 config.daemon_id
             ));
         }
-        rpc.reset(new MuxRpc(config, metadata, sandbox));
+        rpc.reset(new MuxRpc(config, metadata, test_mux_peer::path_context(config, sandbox)));
         owner = std::thread([&]() { loop.run(); });
         on_loop(loop, [&]() {
             MuxSession::Options options;
@@ -159,7 +161,7 @@ public:
             auto retired = done->get_future();
             exec->evict_owner_async(broker, [done]() { done->set_value(); });
             TEST_ASSERT_EQ(
-                (retired.wait_for(std::chrono::seconds(10))),
+                (retired.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(10000UL)))),
                 (std::future_status::ready)
             );
             // Retirement and its posted handoffs must run before stopping the
@@ -175,13 +177,41 @@ public:
     template <typename T> void feed(std::uint32_t id, MessageKind kind, const T& body) {
         on_loop(loop, [&]() { session->on_stream_data(id, request_frame(kind, body)); });
     }
-    Reply reply(std::uint32_t id) {
+    Reply reply_at(std::uint32_t id, const char* caller_file, int caller_line) {
         std::unique_lock<std::mutex> lock(mutex);
-        const auto deadline = platform::monotonic_ms() + 3000U;
+        const auto started = platform::monotonic_ms();
+        const auto timeout = test_assert::timeout_ms(3000UL);
+        const auto deadline = started + timeout;
         while (replies[id].empty() && platform::monotonic_ms() < deadline)
             changed.wait_for(lock, std::chrono::milliseconds(100U));
-        TEST_ASSERT(!replies[id].empty());
-        const auto result = replies[id].front();
+        if (replies[id].empty()) {
+            test_assert::DiagnosticContext context;
+            context.field("operation", "waiting for transfer fixture reply")
+                .field("caller_file", caller_file)
+                .field("caller_line", caller_line)
+                .field("stream_id", id)
+                .field("timeout_ms", timeout)
+                .field("wait_elapsed_ms", platform::monotonic_ms() - started)
+                .field("resets", resets.load())
+                .field("lease_availability", static_cast<int>(lease->availability()));
+            lock.unlock();
+            // Session state belongs to the loop. A bounded diagnostic handoff
+            // distinguishes a stalled loop from a missing business response.
+            const auto status = std::make_shared<std::promise<bool>>();
+            auto ready = status->get_future();
+            const std::weak_ptr<MuxSession> weak = session;
+            loop.post([weak, status]() {
+                const auto current = weak.lock();
+                status->set_value(!current || current->closed());
+            });
+            const bool responded =
+                ready.wait_for(std::chrono::milliseconds(250U)) == std::future_status::ready;
+            context.field("loop_responded", responded);
+            if (responded)
+                context.field("session_closed", ready.get());
+            TEST_ASSERT_WITH(context, false);
+        }
+        auto result = std::move(replies[id].front());
         replies[id].pop_front();
         return result;
     }
@@ -202,7 +232,7 @@ public:
             session->on_stream_opened(id);
             session->on_stream_data(id, request_frame(MessageKind::ImportOpen, open));
         });
-        const auto accepted = reply(id);
+        const auto accepted = reply_at(id, __FILE__, __LINE__);
         TEST_ASSERT_EQ((accepted.kind), (MessageKind::TransferAccept));
         remote_exec::wire::TransferAccept value;
         std::string error;
@@ -234,6 +264,163 @@ public:
     }
 };
 
+void test_transfer_reply_encoding_never_truncates_a_destination_snapshot() {
+    remote_exec::wire::TransferComplete snapshot;
+    snapshot.files = 1U;
+    snapshot.entries = 1U;
+    snapshot.bytes = 4U;
+    snapshot.destination_state = remote_exec::wire::DestinationState::Partial;
+    snapshot.committed_roots.push_back("/destination/first");
+    remote_exec::wire::TransferWarning warning;
+    warning.code = "kept_warning";
+    warning.message = "keep the destination warning";
+    snapshot.warnings.push_back(warning);
+    remote_exec::wire::ErrorReply error;
+    error.kind = "unavailable";
+    error.code = "source_test_failure";
+    error.retryable = true;
+    error.system.has = true;
+    error.system.value.kind = "other";
+    error.system.value.os_code.has = true;
+    error.system.value.os_code.value = EIO;
+    error.transfer_result.has = true;
+    error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::snapshot(snapshot);
+    // Model a native diagnostic which cannot be serialized, independently of
+    // path conversion. The filesystem result itself is fully representable.
+    error.message.assign(1U, char(0xff));
+    const auto message = mux_session_detail::encode_error_response(error, 0U, 3U);
+    const auto decoded = decode_tlv<remote_exec::wire::ErrorReply>(message.body());
+    TEST_ASSERT_EQ((decoded.kind), (error.kind));
+    TEST_ASSERT_EQ((decoded.code), (error.code));
+    TEST_ASSERT_EQ((decoded.retryable), (error.retryable));
+    TEST_ASSERT_EQ((decoded.message), ("\\xFF"));
+    TEST_ASSERT(decoded.system.has && decoded.system.value.os_code.has);
+    TEST_ASSERT_EQ((decoded.system.value.os_code.value), (EIO));
+    TEST_ASSERT(decoded.transfer_result.has && decoded.transfer_result.value.outcome.as_snapshot());
+    TEST_ASSERT_EQ(
+        (remote_exec::id_tlv::encode(*decoded.transfer_result.value.outcome.as_snapshot(), 0U)),
+        (remote_exec::id_tlv::encode(snapshot, 0U))
+    );
+
+    // An unrepresentable result is reported as unconfirmed, never as a
+    // truncated authoritative snapshot. No protocol or codec fault hook is used.
+    snapshot.committed_roots[0].assign(1U, char(0xff));
+    error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::snapshot(snapshot);
+    const auto unencodable = mux_session_detail::encode_error_response(error, 0U, 3U);
+    const auto unconfirmed = decode_tlv<remote_exec::wire::ErrorReply>(unencodable.body());
+    TEST_ASSERT_EQ((unconfirmed.code), (error.code));
+    TEST_ASSERT(unconfirmed.transfer_result.value.outcome.as_unconfirmed());
+    TEST_ASSERT_EQ(
+        (extension_string(unconfirmed.details, "reason")),
+        ("transfer_result_encode_failed")
+    );
+    TEST_ASSERT_EQ(
+        (error.transfer_result.value.outcome.as_snapshot()->committed_roots.size()),
+        (1U)
+    );
+}
+
+void test_large_transfer_error_keeps_committed_roots_and_releases_the_writer() {
+    if (test_assert::reduced_mux_profile_enabled()) {
+        std::fprintf(stderr, "[ SKIPPED ] full-envelope transfer error in REDUCED profile\n");
+        return;
+    }
+    TransferHarness fixture;
+    remote_exec::wire::ImportOpen open;
+    open.transfer_id = "large-error";
+    open.destination = (fixture.root / "destination").string();
+    open.mode = remote_exec::wire::TransferMode::IntoDirectory;
+    open.overwrite = remote_exec::wire::TransferOverwrite::Merge;
+    open.create_parent = true;
+    for (const char* name : {"first", "second"}) {
+        remote_exec::wire::Root root;
+        root.name = name;
+        root.kind = remote_exec::wire::RootKind::File;
+        open.roots.push_back(root);
+    }
+    on_loop(fixture.loop, [&]() {
+        fixture.session->on_stream_opened(3U);
+        fixture.session->on_stream_data(3U, request_frame(MessageKind::ImportOpen, open));
+    });
+    const auto accepted = fixture.reply_at(3U, __FILE__, __LINE__);
+    TEST_ASSERT_EQ((accepted.kind), (MessageKind::TransferAccept));
+    const auto plan = decode_tlv<remote_exec::wire::TransferAccept>(accepted.body);
+    remote_exec::wire::RootStart first;
+    first.root_index = 0U;
+    first.name = plan.root_plan[0];
+    remote_exec::wire::EntryStart entry;
+    entry.root_index = 0U;
+    entry.kind = remote_exec::wire::EntryKind::File;
+    entry.size = 4U;
+    remote_exec::wire::RootStart second;
+    second.root_index = 1U;
+    second.name = plan.root_plan[1];
+    std::vector<std::uint8_t> prefix;
+    for (const auto& frame : {
+             request_frame(MessageKind::RootStart, first),
+             request_frame(MessageKind::EntryStart, entry),
+             request_frame(MessageKind::RawData, "data"),
+             request_frame(MessageKind::EntryEnd, remote_exec::wire::EntryEnd{}),
+             request_frame(MessageKind::RootStart, second),
+         })
+        prefix.insert(prefix.end(), frame.begin(), frame.end());
+    const auto remaining = std::make_shared<std::size_t>(prefix.size());
+    const auto consumed = std::make_shared<std::promise<void>>();
+    auto credited = consumed->get_future();
+    on_loop(fixture.loop, [&]() {
+        fixture.consumed = [remaining, consumed](std::uint32_t id, std::size_t count) {
+            TEST_ASSERT_EQ((id), (3U));
+            TEST_ASSERT(count <= *remaining);
+            *remaining -= count;
+            if (!*remaining)
+                consumed->set_value();
+        };
+        fixture.session->on_stream_data(3U, std::move(prefix));
+    });
+    // The following Error occupies almost the whole receive buffer. Respect
+    // receive credit instead of assuming earlier frames have already left it.
+    TEST_ASSERT_FUTURE_READY(credited, std::chrono::seconds(3));
+    on_loop(fixture.loop, [&]() { fixture.consumed = {}; });
+
+    const auto released = std::make_shared<std::atomic<unsigned>>(0U);
+    transfer_stream::set_lifecycle_observer_for_testing([released](bool importing) {
+        if (importing)
+            released->fetch_add(1U);
+    });
+    remote_exec::wire::ErrorReply error;
+    error.kind = "unavailable";
+    error.code = "source_test_failure";
+    error.retryable = true;
+    const auto limit = static_cast<std::size_t>(remote_exec::contract::limits::kMaxEnvelopeBytes);
+    const auto overhead =
+        remote_exec::id_tlv::Codec<remote_exec::wire::ErrorReply>::size(error, 0U);
+    // Leave room for the message field's larger length varint. The endpoint's
+    // destination snapshot takes the valid incoming Error past the frame limit.
+    error.message.assign(limit - overhead - 8U, 'x');
+    fixture.feed(3U, MessageKind::Error, error);
+    const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
+    TEST_ASSERT_EQ((reply.kind), (MessageKind::Error));
+    TEST_ASSERT(reply.finish);
+    const auto failure = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
+    TEST_ASSERT_EQ((failure.code), (error.code));
+    TEST_ASSERT_EQ((failure.kind), (error.kind));
+    const auto snapshot = failure.transfer_result.value.outcome.as_snapshot();
+    TEST_ASSERT(snapshot);
+    TEST_ASSERT_EQ((snapshot->files), (1U));
+    TEST_ASSERT_EQ((snapshot->bytes), (4U));
+    TEST_ASSERT_EQ((snapshot->destination_state), (remote_exec::wire::DestinationState::Partial));
+    TEST_ASSERT_EQ((snapshot->committed_roots.size()), (1U));
+    TEST_ASSERT(host_path_equal(
+        snapshot->committed_roots[0],
+        path_utils::join_path(plan.resolved_destination, "first")
+    ));
+    TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "destination" / "first")), ("data"));
+    TEST_ASSERT_EQ((released->load()), (1U));
+    transfer_stream::set_lifecycle_observer_for_testing({});
+    TEST_ASSERT_EQ((fixture.resets.load()), (0U));
+    fixture.import(5U);
+}
+
 void test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases() {
     {
         TransferHarness fixture(1U);
@@ -250,7 +437,7 @@ void test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases() {
             fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
         });
         gate.release();
-        TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
+        TEST_ASSERT_EQ((fixture.reply_at(3U, __FILE__, __LINE__).kind), (MessageKind::Roots));
         TEST_ASSERT_EQ((fixture.resets.load()), (0U));
         on_loop(fixture.loop, [&]() { fixture.session->on_stream_reset(3U); });
     }
@@ -279,7 +466,10 @@ void test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases() {
             stopped->set_value();
         });
         gate.release();
-        TEST_ASSERT_EQ((done.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+        TEST_ASSERT_EQ(
+            (done.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
+            (std::future_status::ready)
+        );
         shutdown.join();
     }
 }
@@ -311,31 +501,44 @@ void test_transfer_idle_cancel_owns_cleanup_under_full_pool() {
         );
         gate.release();
     }
-    TEST_ASSERT_EQ((released.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
+    TEST_ASSERT_EQ(
+        (released.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
+        (std::future_status::ready)
+    );
     TEST_ASSERT_NE((released.get()), (fixture.owner.get_id()));
     fixture.pool.stop();
     transfer_stream::set_lifecycle_observer_for_testing({});
 }
 
 void test_transfer_queued_work_checks_connection_lease() {
-    TransferHarness fixture(1U);
-    const auto accepted = fixture.import(3U);
-    const auto closed = std::make_shared<std::promise<std::thread::id>>();
-    auto released = closed->get_future();
-    transfer_stream::set_lifecycle_observer_for_testing([closed](bool) {
-        closed->set_value(std::this_thread::get_id());
-    });
-    {
-        PoolGate gate(fixture.pool, 1U);
-        fixture.begin_file(3U, accepted.root_plan[0]);
-        on_loop(fixture.loop, [&]() { fixture.lease->valid.store(false); });
-        gate.release();
+    for (const bool expire_owner : {false, true}) {
+        TransferHarness fixture(1U);
+        const auto accepted = fixture.import(3U);
+        const auto closed = std::make_shared<std::promise<std::thread::id>>();
+        auto released = closed->get_future();
+        transfer_stream::set_lifecycle_observer_for_testing([closed](bool) {
+            closed->set_value(std::this_thread::get_id());
+        });
+        {
+            PoolGate gate(fixture.pool, 1U);
+            fixture.begin_file(3U, accepted.root_plan[0]);
+            on_loop(fixture.loop, [&]() {
+                if (expire_owner)
+                    fixture.broker->expire();
+                else
+                    fixture.lease->revoke();
+            });
+            gate.release();
+        }
+        TEST_ASSERT_EQ(
+            (released.wait_for(std::chrono::milliseconds(test_assert::timeout_ms(3000UL)))),
+            (std::future_status::ready)
+        );
+        TEST_ASSERT_NE((released.get()), (fixture.owner.get_id()));
+        TEST_ASSERT(!test_fs::exists(fixture.root / "destination"));
+        fixture.pool.stop();
+        transfer_stream::set_lifecycle_observer_for_testing({});
     }
-    TEST_ASSERT_EQ((released.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
-    TEST_ASSERT_NE((released.get()), (fixture.owner.get_id()));
-    TEST_ASSERT(!test_fs::exists(fixture.root / "destination"));
-    fixture.pool.stop();
-    transfer_stream::set_lifecycle_observer_for_testing({});
 }
 
 void test_transfer_export_backpressure_waits_for_writable_without_timer() {
@@ -353,7 +556,7 @@ void test_transfer_export_backpressure_waits_for_writable_without_timer() {
         fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
         fixture.block_data = true;
     });
-    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
+    TEST_ASSERT_EQ((fixture.reply_at(3U, __FILE__, __LINE__).kind), (MessageKind::Roots));
     remote_exec::wire::TransferAccept accept;
     accept.compression = remote_exec::wire::TransferCompression::None;
     accept.root_plan.push_back("source");
@@ -371,7 +574,7 @@ void test_transfer_export_backpressure_waits_for_writable_without_timer() {
     });
     std::string captured;
     for (;;) {
-        const auto value = fixture.reply(3U);
+        const auto value = fixture.reply_at(3U, __FILE__, __LINE__);
         if (value.kind == MessageKind::RawData)
             captured += bytes_string(value.body);
         if (value.kind == MessageKind::TransferComplete) {
@@ -389,9 +592,9 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
     const auto accepted = fixture.import(3U);
     fixture.begin_file(3U, accepted.root_plan[0]);
     on_loop(fixture.loop, [&]() { fixture.session->on_stream_closed(3U); });
-    const auto failed = fixture.reply(3U);
+    const auto failed = fixture.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT(failed.kind == MessageKind::Error && failed.finish);
-    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::Error>(failed.body).code), ("bad_request"));
+    TEST_ASSERT_EQ((decode_tlv<remote_exec::wire::ErrorReply>(failed.body).code), ("bad_request"));
     fixture.drain_work();
     on_loop(fixture.loop, [&]() {
         // The transfer handler has retired. A decoded suffix or queued wake
@@ -405,7 +608,10 @@ void test_transfer_fin_and_late_events_follow_the_installed_handler() {
     fixture.begin_file(5U, next.root_plan[0]);
     fixture.feed(5U, MessageKind::EntryEnd, remote_exec::wire::EntryEnd());
     fixture.feed(5U, MessageKind::TransferComplete, remote_exec::wire::TransferComplete());
-    TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TransferComplete));
+    TEST_ASSERT_EQ(
+        (fixture.reply_at(5U, __FILE__, __LINE__).kind),
+        (MessageKind::TransferComplete)
+    );
     TEST_ASSERT_EQ((test_fs::read_file_bytes(fixture.root / "destination")), ("data"));
     TEST_ASSERT_EQ((fixture.resets.load()), (0U));
 }
@@ -475,7 +681,10 @@ void test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap() {
     fixture.drain_work();
     fixture.feed(3U, MessageKind::EntryEnd, remote_exec::wire::EntryEnd());
     fixture.feed(3U, MessageKind::TransferComplete, remote_exec::wire::TransferComplete());
-    TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TransferComplete));
+    TEST_ASSERT_EQ(
+        (fixture.reply_at(3U, __FILE__, __LINE__).kind),
+        (MessageKind::TransferComplete)
+    );
     fixture.drain_work();
     {
         ScopedFile output(test_fs::open_file(fixture.root / "destination", "rb"));
@@ -522,19 +731,19 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
             fixture.session->on_stream_opened(3U);
             fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
         });
-        TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::Roots));
+        TEST_ASSERT_EQ((fixture.reply_at(3U, __FILE__, __LINE__).kind), (MessageKind::Roots));
         remote_exec::wire::TransferAccept accept;
         accept.compression = remote_exec::wire::TransferCompression::None;
         accept.root_plan.push_back("source");
         fixture.feed(3U, MessageKind::TransferAccept, accept);
         for (;;) {
-            const auto reply = fixture.reply(3U);
+            const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
             TEST_ASSERT(
                 reply.kind != MessageKind::RawData && reply.kind != MessageKind::TransferComplete
             );
             if (reply.kind != MessageKind::Error)
                 continue;
-            const auto failure = decode_tlv<remote_exec::wire::Error>(reply.body);
+            const auto failure = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
             TEST_ASSERT(reply.finish);
             TEST_ASSERT_EQ((failure.code), ("transfer_source_unsupported"));
             std::string path;
@@ -568,9 +777,9 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
         fixture.session->on_stream_opened(3U);
         fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
     });
-    const auto reply = fixture.reply(3U);
+    const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT(reply.kind == MessageKind::Error && reply.finish);
-    const auto failure = decode_tlv<remote_exec::wire::Error>(reply.body);
+    const auto failure = decode_tlv<remote_exec::wire::ErrorReply>(reply.body);
     TEST_ASSERT_EQ((failure.code), ("sandbox_denied"));
     TEST_ASSERT_NE((extension_string(failure.details, "path").find("\\xFF")), (std::string::npos));
     fixture.import(5U);
@@ -587,10 +796,10 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
         canonical.session->on_stream_opened(3U);
         canonical.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, open));
     });
-    const auto source_error = canonical.reply(3U);
+    const auto source_error = canonical.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT_EQ((source_error.kind), (MessageKind::Error));
     TEST_ASSERT_EQ(
-        (decode_tlv<remote_exec::wire::Error>(source_error.body).code),
+        (decode_tlv<remote_exec::wire::ErrorReply>(source_error.body).code),
         ("transfer_source_unsupported")
     );
     remote_exec::wire::ImportOpen destination;
@@ -607,13 +816,13 @@ void test_transfer_non_utf8_paths_return_errors_and_release_the_backend() {
         canonical.session->on_stream_opened(5U);
         canonical.session->on_stream_data(5U, request_frame(MessageKind::ImportOpen, destination));
     });
-    const auto destination_error = canonical.reply(5U);
+    const auto destination_error = canonical.reply_at(5U, __FILE__, __LINE__);
     TEST_ASSERT_EQ((destination_error.kind), (MessageKind::Error));
-    const auto rejected = decode_tlv<remote_exec::wire::Error>(destination_error.body);
+    const auto rejected = decode_tlv<remote_exec::wire::ErrorReply>(destination_error.body);
     TEST_ASSERT_EQ((rejected.code), ("transfer_destination_unsupported"));
-    TEST_ASSERT(rejected.transfer.has);
+    TEST_ASSERT(rejected.transfer_result.has);
     TEST_ASSERT_EQ(
-        (rejected.transfer.value.outcome.as_snapshot()->destination_state),
+        (rejected.transfer_result.value.outcome.as_snapshot()->destination_state),
         (remote_exec::wire::DestinationState::Unchanged)
     );
     TEST_ASSERT(!test_fs::exists(test_fs::path::physical(native_root.string() + "/new")));
@@ -649,7 +858,7 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
         fixture.session->on_stream_opened(3U);
         fixture.session->on_stream_data(3U, request_frame(MessageKind::ExportOpen, exporting));
     });
-    const auto roots_reply = fixture.reply(3U);
+    const auto roots_reply = fixture.reply_at(3U, __FILE__, __LINE__);
     TEST_ASSERT_EQ((roots_reply.kind), (MessageKind::Roots));
     const auto roots = decode_tlv<remote_exec::wire::Roots>(roots_reply.body);
     remote_exec::wire::ImportOpen importing;
@@ -665,14 +874,14 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
         fixture.session->on_stream_opened(5U);
         fixture.session->on_stream_data(5U, request_frame(MessageKind::ImportOpen, importing));
     });
-    const auto accept_reply = fixture.reply(5U);
+    const auto accept_reply = fixture.reply_at(5U, __FILE__, __LINE__);
     TEST_ASSERT_EQ((accept_reply.kind), (MessageKind::TransferAccept));
     const auto accept = decode_tlv<remote_exec::wire::TransferAccept>(accept_reply.body);
     TEST_ASSERT_EQ((accept.resolved_destination), (importing.destination));
     fixture.feed(3U, MessageKind::TransferAccept, accept);
     bool found_file = false, found_link = false;
     for (;;) {
-        const auto reply = fixture.reply(3U);
+        const auto reply = fixture.reply_at(3U, __FILE__, __LINE__);
         TEST_ASSERT(reply.kind != MessageKind::Error);
         if (reply.kind == MessageKind::TransferComplete) {
             fixture.feed(5U, MessageKind::TransferComplete, remote_exec::wire::TransferComplete());
@@ -693,7 +902,7 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
         on_loop(fixture.loop, [&]() { fixture.session->on_stream_data(5U, frame); });
     }
     TEST_ASSERT(found_file && found_link);
-    const auto complete_reply = fixture.reply(5U);
+    const auto complete_reply = fixture.reply_at(5U, __FILE__, __LINE__);
     TEST_ASSERT_EQ((complete_reply.kind), (MessageKind::TransferComplete));
     const auto complete = decode_tlv<remote_exec::wire::TransferComplete>(complete_reply.body);
     TEST_ASSERT_EQ((complete.committed_roots.size()), (1U));
@@ -717,7 +926,7 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
         fixture.session->on_stream_opened(7U);
         fixture.session->on_stream_data(7U, request_frame(MessageKind::ImportOpen, importing));
     });
-    const auto kept_accept_reply = fixture.reply(7U);
+    const auto kept_accept_reply = fixture.reply_at(7U, __FILE__, __LINE__);
     TEST_ASSERT_EQ((kept_accept_reply.kind), (MessageKind::TransferAccept));
     const auto kept_accept = decode_tlv<remote_exec::wire::TransferAccept>(kept_accept_reply.body);
     remote_exec::wire::RootStart start;
@@ -730,13 +939,13 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
     entry.symlink_target.has = true;
     entry.symlink_target.value = "\xF0\x9F\x98\x80";
     fixture.feed(7U, MessageKind::EntryStart, entry);
-    const auto rejected_reply = fixture.reply(7U);
+    const auto rejected_reply = fixture.reply_at(7U, __FILE__, __LINE__);
     TEST_ASSERT_EQ((rejected_reply.kind), (MessageKind::Error));
-    const auto rejected = decode_tlv<remote_exec::wire::Error>(rejected_reply.body);
+    const auto rejected = decode_tlv<remote_exec::wire::ErrorReply>(rejected_reply.body);
     TEST_ASSERT_EQ((rejected.code), ("transfer_destination_unsupported"));
-    TEST_ASSERT(rejected.transfer.has);
+    TEST_ASSERT(rejected.transfer_result.has);
     TEST_ASSERT_EQ(
-        (rejected.transfer.value.outcome.as_snapshot()->destination_state),
+        (rejected.transfer_result.value.outcome.as_snapshot()->destination_state),
         (remote_exec::wire::DestinationState::Unchanged)
     );
     TEST_ASSERT_EQ((test_fs::read_file_bytes(kept)), ("keep"));
@@ -745,7 +954,10 @@ void test_transfer_converts_native_names_and_targets_at_wire_boundaries() {
 #endif
 
 void run_transfer_lifecycle_tests() {
+    TEST_RUN(test_transfer_reply_encoding_never_truncates_a_destination_snapshot());
+    TEST_RUN(test_large_transfer_error_keeps_committed_roots_and_releases_the_writer());
     {
+        TEST_PHASE("transfer warning omission");
         std::vector<remote_exec::wire::TransferWarning> warnings;
         remote_exec::wire::TransferWarning warning;
         warning.code = "skipped";
@@ -756,16 +968,16 @@ void run_transfer_lifecycle_tests() {
         TEST_ASSERT_EQ((warnings.back().code), ("transfer_warnings_omitted"));
         TEST_ASSERT_EQ((warnings.back().message), ("Omitted 9993 additional transfer warnings."));
     }
-    test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases();
-    test_transfer_idle_cancel_owns_cleanup_under_full_pool();
-    test_transfer_queued_work_checks_connection_lease();
-    test_transfer_export_backpressure_waits_for_writable_without_timer();
-    test_transfer_fin_and_late_events_follow_the_installed_handler();
-    test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap();
+    TEST_RUN(test_transfer_saturated_prepare_retries_and_cancelled_waiter_releases());
+    TEST_RUN(test_transfer_idle_cancel_owns_cleanup_under_full_pool());
+    TEST_RUN(test_transfer_queued_work_checks_connection_lease());
+    TEST_RUN(test_transfer_export_backpressure_waits_for_writable_without_timer());
+    TEST_RUN(test_transfer_fin_and_late_events_follow_the_installed_handler());
+    TEST_RUN(test_plain_import_slow_writer_propagates_credit_beyond_old_queue_cap());
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
-    test_transfer_non_utf8_paths_return_errors_and_release_the_backend();
+    TEST_RUN(test_transfer_non_utf8_paths_return_errors_and_release_the_backend());
 #ifdef REMOTE_EXEC_CPP_HAS_POSIX_ICONV
-    test_transfer_converts_native_names_and_targets_at_wire_boundaries();
+    TEST_RUN(test_transfer_converts_native_names_and_targets_at_wire_boundaries());
 #endif
 #endif
 }

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use remote_exec_mux::{read_frame, write_frame};
 use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::wire_contract::ErrorReply as Error;
 use remote_exec_proto::wire_contract::*;
 
 mod support;

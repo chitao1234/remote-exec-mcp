@@ -19,7 +19,7 @@ template <> struct MessageTraits<MessageKind::Welcome> {
     static constexpr bool kTlv = false;
 };
 template <> struct MessageTraits<MessageKind::Error> {
-    using Payload = wire::Error;
+    using Payload = wire::ErrorReply;
     static constexpr MessageKind kKind = MessageKind::Error;
     static constexpr bool kTlv = true;
 };
@@ -279,7 +279,7 @@ template <> struct MessageTraits<MessageKind::ImageReadComplete> {
     static constexpr bool kTlv = true;
 };
 
-enum class RpcOperation {
+enum class RpcOperation : std::uint8_t {
     ExecStop,
     PatchApply,
     FileEdit,

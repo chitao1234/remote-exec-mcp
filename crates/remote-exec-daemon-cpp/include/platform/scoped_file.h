@@ -27,9 +27,9 @@ public:
 
     ~ScopedFile() { reset(); }
 
-    ScopedFile(ScopedFile&& other) : file_(other.release()) {}
+    ScopedFile(ScopedFile&& other) noexcept : file_(other.release()) {}
 
-    ScopedFile& operator=(ScopedFile&& other) {
+    ScopedFile& operator=(ScopedFile&& other) noexcept {
         if (this != &other) {
             reset(other.release());
         }

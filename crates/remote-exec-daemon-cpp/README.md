@@ -264,16 +264,6 @@ TLS 1.2 signature-algorithm handling is incomplete, so modern peers such as
 rustls can reject an ECDSA identity during the handshake. Use an RSA
 certificate bundle, or Mbed TLS 2.6 or newer, for ECDSA peers.
 
-Generate certificates with `remote-exec-admin certs` to include the required
-owner identities. Externally issued identity certificates use URI SANs
-`remote-exec://remote-exec.invalid/broker/<id>` or
-`remote-exec://remote-exec.invalid/daemon/<id>`, in addition to endpoint DNS/IP
-SANs. Certificates with the former `urn:remote-exec:...` identity SANs must be
-reissued before using an ID policy. Keep the same owner IDs and update exact
-certificate pins when replacing certificates. Do not keep the old URN as an
-additional SAN: LibreSSL 3.5.x rejects those authority-less URIs even when a
-valid new principal SAN is also present.
-
 ## Text encoding
 
 Text tools and `apply_patch` require UTF-8 by default. Set

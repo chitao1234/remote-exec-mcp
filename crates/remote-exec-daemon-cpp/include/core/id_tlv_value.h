@@ -99,7 +99,7 @@ template <> struct Codec<bool> {
         out->push_back(value ? 1U : 0U);
     }
     static bool read(View bytes, bool* out, std::uint16_t, std::string* error) {
-        if (bytes.size != 1U || bytes.data[0] > 1U)
+        if (bytes.size != 1U || bytes.data == nullptr || bytes.data[0] > 1U)
             return invalid(error, "invalid bool");
         *out = bytes.data[0] != 0U;
         return true;

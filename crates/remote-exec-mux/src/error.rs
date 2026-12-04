@@ -1,7 +1,7 @@
 //! Mux transport and RPC errors.
 
 use remote_exec_proto::error::Error as DomainError;
-use remote_exec_proto::wire_contract::Error as WireError;
+use remote_exec_proto::wire_contract::ErrorReply as WireError;
 
 use crate::frame::FrameError;
 
@@ -44,6 +44,9 @@ pub enum RpcError {
     /// The peer returned a structured error.
     #[error("rpc remote error: {0}")]
     Remote(DomainError),
+    /// The caller stopped collecting a response at its local resource limit.
+    #[error("rpc local error: {0}")]
+    Local(DomainError),
     /// The response did not match the request.
     #[error("rpc protocol error: {0}")]
     Protocol(String),
@@ -85,5 +88,37 @@ mod tests {
         let decoded: WireError = decode(&body, 0).unwrap();
         let mapped = domain_to_wire(&wire_to_domain(&decoded));
         assert_eq!(encode(&mapped, 0).unwrap(), body);
+    }
+
+    #[test]
+    fn transfer_result_uses_the_existing_error_reply_frame() {
+        use remote_exec_proto::transfer::{TransferFailure, TransferReply};
+        use remote_exec_proto::wire_contract::{
+            DestinationState, TransferComplete, TransferOutcome,
+        };
+
+        let cause = DomainError::new(
+            remote_exec_proto::rpc::RpcErrorCode::TransferFailed,
+            "source read failed at offset 1234",
+        );
+        let failure = TransferFailure::with_snapshot(
+            cause.clone(),
+            TransferComplete {
+                entries: 1,
+                files: 1,
+                directories: 0,
+                bytes: 3,
+                destination_state: DestinationState::Partial,
+                committed_roots: vec!["root".into()],
+                warnings: Vec::new(),
+            },
+        );
+        let body = encode(&failure.into_error_reply(), 0).unwrap();
+        let wire: WireError = decode(&body, 0).unwrap();
+        assert_eq!(wire_to_domain(&wire), cause);
+        let TransferReply::Failure(transfer) = TransferReply::from_error_reply(wire) else {
+            panic!("transfer result should decode as a transfer failure");
+        };
+        assert!(matches!(transfer.destination, TransferOutcome::Snapshot(_)));
     }
 }

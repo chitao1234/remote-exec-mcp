@@ -13,6 +13,7 @@
 #include "core/event_loop.h"
 #include "core/logging.h"
 #include "mux/envelope.h"
+#include "mux/error_reply.h"
 #include "mux/mux_session_io.h"
 #include "rpc/error_context.h"
 #include "rpc/mux_rpc.h"
@@ -39,20 +40,23 @@ typename remote_exec::contract::MessageTraits<Kind>::Payload decode_body(
     return value;
 }
 
-remote_exec::wire::Error error_value(TransferRpcCode code, const std::string& message) {
-    remote_exec::wire::Error error;
-    error.kind = remote_exec::contract::error_kind_name(transfer_error_kind(code));
-    error.code = transfer_error_code_name(code);
+RpcFailure error_value(TransferRpcCode code, const std::string& message) {
+    RpcFailure error(transfer_error_code(code));
     error.message = utf8_text::diagnostic(message);
     return error;
 }
 
-void add_partial(
-    remote_exec::wire::Error& error,
+void set_destination_result(RpcFailure& error, const remote_exec::wire::TransferComplete& partial) {
+    error.transfer_result.has = true;
+    error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::snapshot(partial);
+}
+
+void set_destination_result(
+    remote_exec::wire::ErrorReply& error,
     const remote_exec::wire::TransferComplete& partial
 ) {
-    error.transfer.has = true;
-    error.transfer.value.outcome = remote_exec::wire::TransferOutcome::snapshot(partial);
+    error.transfer_result.has = true;
+    error.transfer_result.value.outcome = remote_exec::wire::TransferOutcome::snapshot(partial);
 }
 
 using TransferFrame = PendingSend;
@@ -60,13 +64,21 @@ TransferFrame frame(EncodedMessage message, std::uint16_t minor, bool terminal) 
     return {message.take_envelope(minor), terminal};
 }
 struct TransferResult {
-    enum class Kind { Progress, Ready, Accepted, Output, Terminal, Failed, PeerError };
+    enum class Kind : std::uint8_t {
+        Progress,
+        Ready,
+        Accepted,
+        Output,
+        Terminal,
+        Failed,
+        PeerError
+    };
     Kind kind = Kind::Progress;
     std::unique_ptr<TransferFrame> output;
 };
 class TransferBackend;
 struct TransferWork {
-    enum class Phase { WaitingPool, Accepted, Complete };
+    enum class Phase : std::uint8_t { WaitingPool, Accepted, Complete };
     Phase phase = Phase::WaitingPool;
     std::function<void(TransferBackend&, TransferResult&)> run;
     std::function<
@@ -89,7 +101,7 @@ public:
         : pool(value), loop(owner), lease(identity), importing(receiving),
           protocol_minor(protocol_minor), stream_id(stream_id),
           stop(new transfer_stream::StopSignal([identity]() {
-              return !identity || !identity->valid.load() || identity->owner->expired.load();
+              return !identity || !identity->available();
           })) {}
 
     void submit(const std::shared_ptr<TransferWork>& work) {
@@ -212,16 +224,26 @@ private:
             work->run(*this, *result);
         } catch (...) {
             const auto failure = std::current_exception();
-            remote_exec::wire::Error error;
+            result->kind = TransferResult::Kind::Failed;
+            result->output.reset();
             try {
-                error = rpc_failure(failure);
+                failed(*result, rpc_failure(failure));
             } catch (...) {
-                // Diagnostic construction cannot strand accepted work before
-                // its cleanup and owner-loop completion handoff.
-                error =
-                    error_value(TransferRpcCode::Internal, "unable to describe transfer failure");
+                // Even the reduced error may be impossible to construct (for
+                // example under allocation failure). Complete physical cleanup
+                // and hand back Failed without output so the loop resets only
+                // this stream instead of leaving an Accepted worker stranded.
+                result->output.reset();
+                REMOTE_EXEC_CPP_LOG(
+                    LOG_ERROR,
+                    "transfer",
+                    LogMessageBuilder("unable to construct transfer failure reply")
+                        .field("stream", stream_id)
+                        .quoted_field("operation_error", exception_message(failure))
+                        .quoted_field("reply_error", exception_message(std::current_exception()))
+                        .str()
+                );
             }
-            failed(*result, std::move(error));
         }
         // Publish completion only after the actual backend is gone on terminal
         // or cancelled work. No owner-loop callback is needed for this cleanup.
@@ -248,13 +270,11 @@ private:
         const auto done = work->done;
         loop->post([work, result, done]() { done(work, result); });
     }
-    void failed(TransferResult& result, remote_exec::wire::Error error) {
+    void failed(TransferResult& result, RpcFailure error) {
         if (importing) {
-            remote_exec::wire::TransferComplete partial;
-            partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
             if (writer) {
                 try {
-                    partial = writer->abort();
+                    set_destination_result(error, writer->abort());
                 } catch (...) {
                     REMOTE_EXEC_CPP_LOG(
                         LOG_WARN,
@@ -262,40 +282,25 @@ private:
                         std::string("partial summary failed: ")
                             + exception_message(std::current_exception())
                     );
-                    partial.destination_state = remote_exec::wire::DestinationState::Partial;
+                    error.transfer_result.has = true;
+                    error.transfer_result.value.outcome =
+                        remote_exec::wire::TransferOutcome::unconfirmed({});
                 }
+            } else {
+                remote_exec::wire::TransferComplete partial;
+                partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
+                set_destination_result(error, partial);
             }
-            add_partial(error, partial);
         }
         error.operation.has = true;
         error.operation.value = importing ? "transfer_import" : "transfer_export";
         report_rpc_failure("transfer", stream_id, error);
         result.kind = TransferResult::Kind::Failed;
-        try {
-            result.output.reset(new TransferFrame(frame(
-                encode_message<remote_exec::contract::MessageKind::Error>(error, protocol_minor),
-                protocol_minor,
-                true
-            )));
-        } catch (...) {
-            // Keep the operation outcome and native failure classification if
-            // its full diagnostic cannot be encoded. Do not retry backend work.
-            error.message = "unable to encode transfer failure diagnostic";
-            error.details = remote_exec::id_tlv::Extensions();
-            if (error.transfer.has
-                && error.transfer.value.outcome.kind()
-                       == remote_exec::wire::TransferOutcome::Kind::Snapshot) {
-                auto partial = *error.transfer.value.outcome.as_snapshot();
-                partial.committed_roots.clear();
-                partial.warnings.clear();
-                add_partial(error, partial);
-            }
-            result.output.reset(new TransferFrame(frame(
-                encode_message<remote_exec::contract::MessageKind::Error>(error, protocol_minor),
-                protocol_minor,
-                true
-            )));
-        }
+        result.output.reset(new TransferFrame(frame(
+            encode_error_response(std::move(error), protocol_minor, stream_id),
+            protocol_minor,
+            true
+        )));
     }
     mutable std::mutex mutex;
     std::shared_ptr<TransferWork> active;
@@ -305,7 +310,7 @@ private:
 } // namespace
 
 struct TransferExportState {
-    enum class Phase { AwaitAccept, Streaming };
+    enum class Phase : std::uint8_t { AwaitAccept, Streaming };
     std::uint32_t stream_id;
     Phase phase = Phase::AwaitAccept;
     std::shared_ptr<TransferBackend> backend;
@@ -324,10 +329,8 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
         || !options_.metadata) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::Unavailable,
-            "unavailable",
-            "mux transfer runtime is unavailable",
-            true
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "mux transfer runtime is unavailable"
         );
         streams_.erase(stream_id);
         return;
@@ -338,10 +341,8 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
     } catch (const std::exception& error) {
         send_error(
             stream_id,
-            remote_exec::contract::ErrorKind::InvalidInput,
-            "bad_request",
-            exception_message(std::current_exception()),
-            false
+            remote_exec::contract::RpcErrorCode::BadRequest,
+            exception_message(std::current_exception())
         );
         streams_.erase(stream_id);
         return;
@@ -392,6 +393,12 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
+        if (result->kind == TransferResult::Kind::Failed && !result->output) {
+            owner->drop_transfer(stream_id);
+            if (owner->options_.reset)
+                owner->options_.reset(stream_id);
+            return;
+        }
         if (result->output)
             state->pending.push_back(std::move(*result->output));
         owner->pump_export(stream_id);
@@ -401,13 +408,13 @@ void MuxSession::dispatch_transfer_export(std::uint32_t stream_id, const OwnedBy
 
 void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBytes& body) {
     if (!options_.pool || !options_.loop || !options_.mux_rpc || !options_.config) {
-        auto error = error_value(TransferRpcCode::Internal, "mux transfer runtime is unavailable");
-        error.kind = "unavailable";
-        error.code = "unavailable";
-        error.retryable = true;
+        auto error = rpc_failure(
+            remote_exec::contract::RpcErrorCode::DaemonUnavailable,
+            "mux transfer runtime is unavailable"
+        );
         remote_exec::wire::TransferComplete partial;
         partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
-        add_partial(error, partial);
+        set_destination_result(error, partial);
         send_wire_error(stream_id, error);
         streams_.erase(stream_id);
         return;
@@ -415,12 +422,12 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
     remote_exec::wire::ImportOpen open;
     try {
         open = decode_body<remote_exec::contract::MessageKind::ImportOpen>(body, protocol_minor_);
-    } catch (const std::exception& failure) {
+    } catch (const std::exception&) {
         auto error =
             error_value(TransferRpcCode::BadRequest, exception_message(std::current_exception()));
         remote_exec::wire::TransferComplete partial;
         partial.destination_state = remote_exec::wire::DestinationState::Unchanged;
-        add_partial(error, partial);
+        set_destination_result(error, partial);
         send_wire_error(stream_id, error);
         streams_.erase(stream_id);
         return;
@@ -469,6 +476,12 @@ void MuxSession::dispatch_transfer_import(std::uint32_t stream_id, const OwnedBy
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
+        if (result->kind == TransferResult::Kind::Failed && !result->output) {
+            owner->drop_transfer(stream_id);
+            if (owner->options_.reset)
+                owner->options_.reset(stream_id);
+            return;
+        }
         if (result->output)
             state->pending.push_back(std::move(*result->output));
         owner->pump_import(stream_id);
@@ -489,7 +502,18 @@ void MuxSession::handle_transfer_data(std::uint32_t id, OwnedBytes data, bool ex
     }
     if (!input)
         return;
+    const auto queued_bytes = input->size();
+    const auto received_bytes = data.size();
     if (!input->append(std::move(data))) {
+        REMOTE_EXEC_CPP_LOG(
+            LOG_WARN,
+            "transfer",
+            LogMessageBuilder("transfer input exceeds receive buffer limit")
+                .field("stream_id", id)
+                .field("queued_bytes", queued_bytes)
+                .field("received_bytes", received_bytes)
+                .str()
+        );
         drop_transfer(id);
         if (options_.reset)
             options_.reset(id);
@@ -536,10 +560,8 @@ void MuxSession::pump_export(std::uint32_t id) {
         if (state->input->peer_fin()) {
             send_error(
                 id,
-                remote_exec::contract::ErrorKind::InvalidInput,
-                "bad_request",
-                "transfer export stream closed during acceptance",
-                false
+                remote_exec::contract::RpcErrorCode::BadRequest,
+                "transfer export stream closed during acceptance"
             );
             drop_transfer(id);
         }
@@ -620,6 +642,12 @@ void MuxSession::pump_export(std::uint32_t id) {
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
+        if (result->kind == TransferResult::Kind::Failed && !result->output) {
+            owner->drop_transfer(id);
+            if (owner->options_.reset)
+                owner->options_.reset(id);
+            return;
+        }
         if (result->output)
             state->pending.push_back(std::move(*result->output));
         owner->pump_export(id);
@@ -702,6 +730,12 @@ void MuxSession::process_transfer_export_input(std::uint32_t id) {
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
+        if (result->kind == TransferResult::Kind::Failed && !result->output) {
+            owner->drop_transfer(id);
+            if (owner->options_.reset)
+                owner->options_.reset(id);
+            return;
+        }
         state->input->complete(input_bytes);
         if (result->kind == TransferResult::Kind::PeerError) {
             owner->drop_transfer(id);
@@ -819,12 +853,14 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
                         body,
                         backend.protocol_minor
                     );
-                    add_partial(error, backend.writer->abort());
+                    error.transfer_result = {};
+                    set_destination_result(error, backend.writer->abort());
                     result.kind = TransferResult::Kind::Failed;
                     result.output.reset(new TransferFrame(frame(
-                        encode_message<remote_exec::contract::MessageKind::Error>(
-                            error,
-                            backend.protocol_minor
+                        encode_error_response(
+                            std::move(error),
+                            backend.protocol_minor,
+                            backend.stream_id
                         ),
                         backend.protocol_minor,
                         true
@@ -852,6 +888,12 @@ void MuxSession::process_transfer_import_input(std::uint32_t id) {
         const auto state = weak_state.lock();
         if (!owner || !state || !state->backend->consume(work))
             return;
+        if (result->kind == TransferResult::Kind::Failed && !result->output) {
+            owner->drop_transfer(id);
+            if (owner->options_.reset)
+                owner->options_.reset(id);
+            return;
+        }
         state->input->complete(input_bytes);
         if (result->output)
             state->pending.push_back(std::move(*result->output));

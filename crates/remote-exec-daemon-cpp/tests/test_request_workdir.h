@@ -34,15 +34,16 @@ inline std::vector<std::uint8_t> read_reply(
     TEST_ASSERT(read_one(client, fd, stream, &kind, &body));
     if (kind != expected) {
         if (kind == MessageKind::Error)
-            TEST_FAIL_MESSAGE(decode_tlv<remote_exec::wire::Error>(body).message);
+            TEST_FAIL_MESSAGE(decode_tlv<remote_exec::wire::ErrorReply>(body).message);
         TEST_FAIL_MESSAGE("unexpected mux reply kind " + std::to_string(static_cast<int>(kind)));
     }
     return body;
 }
 
 inline void expect_error(Connection& client, SOCKET fd, std::uint32_t stream, const char* code) {
-    const auto error =
-        decode_tlv<remote_exec::wire::Error>(read_reply(client, fd, stream, MessageKind::Error));
+    const auto error = decode_tlv<remote_exec::wire::ErrorReply>(
+        read_reply(client, fd, stream, MessageKind::Error)
+    );
     if (error.code != code)
         TEST_FAIL_MESSAGE(
             "expected " + std::string(code) + ", received " + error.code + ": " + error.message
@@ -53,7 +54,6 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     remote_exec::wire::FileReadRequest read;
     read.path = test_fs::name_string("allowed/marker.txt");
     read.limit = 10U;
-    read.max_bytes = 1024U;
     auto stream = send_request(client, fd, MessageKind::FileReadRequest, read);
     const auto text = read_reply(client, fd, stream, MessageKind::RawData);
     TEST_ASSERT_NE(
@@ -70,7 +70,7 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     expect_error(client, fd, stream, "sandbox_denied");
 
     TEST_ASSERT(client.open_stream(&stream));
-    send_file_write(client, fd, stream, test_fs::name_string("allowed/new.txt"), "before\n", 1024U);
+    send_file_write(client, fd, stream, test_fs::name_string("allowed/new.txt"), "before\n");
     const auto write = decode_tlv<remote_exec::wire::FileWriteResponse>(
         read_reply(client, fd, stream, MessageKind::FileWriteResponse)
     );
@@ -78,7 +78,7 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     TEST_ASSERT_EQ((test_fs::read_file_bytes(root / "allowed" / "new.txt")), ("before\n"));
 
     TEST_ASSERT(client.open_stream(&stream));
-    send_file_write(client, fd, stream, test_fs::name_string("blocked/new.txt"), "denied\n", 1024U);
+    send_file_write(client, fd, stream, test_fs::name_string("blocked/new.txt"), "denied\n");
     expect_error(client, fd, stream, "sandbox_denied");
     TEST_ASSERT(!test_fs::exists(root / "blocked" / "new.txt"));
 
@@ -86,7 +86,6 @@ inline void exercise_file_paths(Connection& client, SOCKET fd, const test_fs::pa
     edit.path = test_fs::name_string("allowed/new.txt");
     edit.old_string = "before";
     edit.new_string = "after";
-    edit.max_bytes = 1024U;
     stream = send_request(client, fd, MessageKind::FileEditRequest, edit);
     const auto edited = decode_tlv<remote_exec::wire::FileEditResponse>(
         read_reply(client, fd, stream, MessageKind::FileEditResponse)
@@ -284,7 +283,7 @@ inline void run() {
 #endif
         metadata.capabilities = detect_daemon_capabilities(config);
         metadata.capabilities.supports_pty = false;
-        MuxRpc rpc(config, metadata, sandbox);
+        MuxRpc rpc(config, metadata, test_mux_peer::path_context(config, sandbox));
         EventLoop loop;
         BlockingPool pool(1U, 8U);
         const PathResolutionContext paths(

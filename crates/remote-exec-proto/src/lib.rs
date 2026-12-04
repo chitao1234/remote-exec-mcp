@@ -12,5 +12,6 @@ pub mod rpc;
 pub mod sandbox;
 pub mod system_error;
 pub mod transfer;
+mod varint;
 mod wire;
 pub mod wire_contract;

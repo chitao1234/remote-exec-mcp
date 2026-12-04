@@ -150,6 +150,12 @@ adding helpers:
 Helpers used by multiple files belong in that shared home. `#[allow(dead_code)]`
 is acceptable for shared Rust helpers used by another test target.
 
+C++ tests must support both native and `dos83` filename profiles on every OS.
+Use `test_fs::path` and `test_fs::name_string()` to adapt fixture names dynamically,
+including names embedded in patches, commands, RPC requests, and expected results.
+Keep those names consistent with the physical fixture paths; do not hardcode
+short-name aliases or add OS-specific filename substitutions.
+
 Select Rust suites with `cargo test -p <crate> --test <suite>`. Examples:
 
 ```sh

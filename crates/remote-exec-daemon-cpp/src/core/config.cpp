@@ -459,13 +459,14 @@ static void validate_daemon_config(const DaemonConfig& config) {
     if (!config.exec_output_dir.empty()) {
         throw std::runtime_error("exec_output_dir requires a daemon built with TRANSCRIPT_SINK=on");
     }
-#endif
+#else
     if (!config.exec_output_dir.empty()) {
         if (config.exec_output_per_session_bytes == 0UL || config.exec_output_max_entries == 0UL
             || config.exec_output_total_bytes == 0UL) {
             throw std::runtime_error("exec_output byte and entry limits must be greater than zero");
         }
     }
+#endif
     if (config.max_connections == 0) {
         throw std::runtime_error("max_connections must be greater than zero");
     }
@@ -477,21 +478,6 @@ static void validate_daemon_config(const DaemonConfig& config) {
     }
     validate_port_forward_limits(config.port_forward_limits);
     validate_transfer_limits(config.transfer_limits);
-}
-
-unsigned long resolve_yield_time_ms(
-    const YieldTimeOperationConfig& config,
-    bool has_requested_ms,
-    unsigned long requested_ms
-) {
-    unsigned long value = has_requested_ms ? requested_ms : config.default_ms;
-    if (value < config.min_ms) {
-        value = config.min_ms;
-    }
-    if (value > config.max_ms) {
-        value = config.max_ms;
-    }
-    return value;
 }
 
 namespace {
@@ -690,6 +676,22 @@ DaemonConfig load_config(const std::string& path) {
             throw std::runtime_error(
                 "reverse plain transport requires reverse_allow_insecure_http = true"
             );
+        }
+        config.reverse_connect_timeout_ms = read_optional_unsigned_long(
+            values,
+            "reverse_connect_timeout_ms",
+            DEFAULT_REVERSE_CONNECT_TIMEOUT_MS
+        );
+        config.reverse_registration_timeout_ms = read_optional_unsigned_long(
+            values,
+            "reverse_registration_timeout_ms",
+            DEFAULT_REVERSE_REGISTRATION_TIMEOUT_MS
+        );
+        if (config.reverse_connect_timeout_ms == 0UL) {
+            throw std::runtime_error("reverse_connect_timeout_ms must be greater than zero");
+        }
+        if (config.reverse_registration_timeout_ms == 0UL) {
+            throw std::runtime_error("reverse_registration_timeout_ms must be greater than zero");
         }
         config.reverse_reconnect_ms = read_optional_unsigned_long(
             values,

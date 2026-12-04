@@ -63,110 +63,52 @@ ImageFailure ImageFailure::with_fact(const std::string& key, std::uint64_t value
     return result;
 }
 
-namespace {
-
-const remote_exec::contract::ErrorSpec* spec_for_variant(const char* variant) {
-    const remote_exec::contract::ErrorSpec* spec =
-        remote_exec::contract::error_spec_by_variant(variant);
-    if (spec == nullptr) {
-        spec = remote_exec::contract::error_spec_by_variant("Internal");
-    }
-    return spec;
-}
-
-const remote_exec::contract::ErrorSpec* transfer_spec(TransferRpcCode code) {
-    const char* variant = "Internal";
+remote_exec::contract::RpcErrorCode transfer_error_code(TransferRpcCode code) {
     switch (code) {
     case TransferRpcCode::BadRequest:
-        variant = "BadRequest";
-        break;
+        return remote_exec::contract::RpcErrorCode::BadRequest;
     case TransferRpcCode::SandboxDenied:
-        variant = "SandboxDenied";
-        break;
+        return remote_exec::contract::RpcErrorCode::SandboxDenied;
     case TransferRpcCode::PathNotAbsolute:
-        variant = "TransferPathNotAbsolute";
-        break;
+        return remote_exec::contract::RpcErrorCode::TransferPathNotAbsolute;
     case TransferRpcCode::DestinationExists:
-        variant = "TransferDestinationExists";
-        break;
+        return remote_exec::contract::RpcErrorCode::TransferDestinationExists;
     case TransferRpcCode::ParentMissing:
-        variant = "TransferParentMissing";
-        break;
+        return remote_exec::contract::RpcErrorCode::TransferParentMissing;
     case TransferRpcCode::DestinationUnsupported:
-        variant = "TransferDestinationUnsupported";
-        break;
+        return remote_exec::contract::RpcErrorCode::TransferDestinationUnsupported;
     case TransferRpcCode::CompressionUnsupported:
-        variant = "TransferCompressionUnsupported";
-        break;
+        return remote_exec::contract::RpcErrorCode::TransferCompressionUnsupported;
     case TransferRpcCode::SourceUnsupported:
-        variant = "TransferSourceUnsupported";
-        break;
+        return remote_exec::contract::RpcErrorCode::TransferSourceUnsupported;
     case TransferRpcCode::SourceMissing:
-        variant = "TransferSourceMissing";
-        break;
+        return remote_exec::contract::RpcErrorCode::TransferSourceMissing;
     case TransferRpcCode::Internal:
-        variant = "Internal";
-        break;
+        return remote_exec::contract::RpcErrorCode::Internal;
     case TransferRpcCode::TransferFailed:
-        variant = "TransferFailed";
-        break;
+        return remote_exec::contract::RpcErrorCode::TransferFailed;
     case TransferRpcCode::LimitExceeded:
-        variant = "TransferLimitExceeded";
-        break;
+        return remote_exec::contract::RpcErrorCode::TransferLimitExceeded;
     }
-    return spec_for_variant(variant);
+    return remote_exec::contract::RpcErrorCode::Internal;
 }
 
-const remote_exec::contract::ErrorSpec* image_spec(ImageRpcCode code) {
-    const char* variant = "Internal";
+remote_exec::contract::RpcErrorCode image_error_code(ImageRpcCode code) {
     switch (code) {
     case ImageRpcCode::SandboxDenied:
-        variant = "SandboxDenied";
-        break;
+        return remote_exec::contract::RpcErrorCode::SandboxDenied;
     case ImageRpcCode::InvalidDetail:
-        variant = "InvalidDetail";
-        break;
+        return remote_exec::contract::RpcErrorCode::InvalidDetail;
     case ImageRpcCode::Missing:
-        variant = "ImageMissing";
-        break;
+        return remote_exec::contract::RpcErrorCode::ImageMissing;
     case ImageRpcCode::NotFile:
-        variant = "ImageNotFile";
-        break;
+        return remote_exec::contract::RpcErrorCode::ImageNotFile;
     case ImageRpcCode::DecodeFailed:
-        variant = "ImageDecodeFailed";
-        break;
+        return remote_exec::contract::RpcErrorCode::ImageDecodeFailed;
     case ImageRpcCode::LimitExceeded:
-        variant = "ImageLimitExceeded";
-        break;
+        return remote_exec::contract::RpcErrorCode::ImageLimitExceeded;
     case ImageRpcCode::Internal:
-        variant = "Internal";
-        break;
+        return remote_exec::contract::RpcErrorCode::Internal;
     }
-    return spec_for_variant(variant);
-}
-
-} // namespace
-
-const char* transfer_error_code_name(TransferRpcCode code) {
-    return transfer_spec(code)->wire;
-}
-
-const char* image_error_code_name(ImageRpcCode code) {
-    return image_spec(code)->wire;
-}
-
-remote_exec::contract::ErrorKind transfer_error_kind(TransferRpcCode code) {
-    return transfer_spec(code)->kind;
-}
-
-remote_exec::contract::ErrorKind image_error_kind(ImageRpcCode code) {
-    return image_spec(code)->kind;
-}
-
-const remote_exec::contract::ErrorSpec* rpc_error_spec(const char* wire) {
-    const remote_exec::contract::ErrorSpec* spec = remote_exec::contract::error_spec_by_wire(wire);
-    if (spec == nullptr) {
-        spec = remote_exec::contract::error_spec_by_wire("internal_error");
-    }
-    return spec;
+    return remote_exec::contract::RpcErrorCode::Internal;
 }

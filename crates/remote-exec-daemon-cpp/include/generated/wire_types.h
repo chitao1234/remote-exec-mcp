@@ -30,7 +30,7 @@ struct Activated {
 
 class ProcessExit {
 public:
-    enum class Kind {
+    enum class Kind : std::uint8_t {
         Code,
         Signal,
     };
@@ -50,7 +50,8 @@ public:
     }
 
 private:
-    ProcessExit(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(payload) {}
+    ProcessExit(Kind kind, std::shared_ptr<const void> payload)
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -68,7 +69,7 @@ struct QuotaContext {
 };
 
 // Final destination state.
-enum class DestinationState {
+enum class DestinationState : std::uint8_t {
     // The transfer made no destination changes.
     Unchanged,
     // The destination did not exist.
@@ -111,7 +112,7 @@ struct TransferUnconfirmed {};
 
 class TransferOutcome {
 public:
-    enum class Kind {
+    enum class Kind : std::uint8_t {
         Snapshot,
         Unconfirmed,
     };
@@ -141,55 +142,17 @@ public:
 
 private:
     TransferOutcome(Kind kind, std::shared_ptr<const void> payload)
-        : kind_(kind), payload_(payload) {}
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
 
-// A leaf diagnostic for a secondary cleanup failure. It cannot recursively
-// carry another transfer or forward-cleanup result.
-struct ErrorSummary {
-    std::string kind{};
-    std::string code{};
-    std::string message{};
-    bool retryable{};
-    Optional<std::uint32_t> retry_after_ms{};
-    Optional<std::string> target{};
-    Optional<std::string> instance_id{};
-    Optional<std::string> operation{};
-    Optional<std::string> request_id{};
-    Optional<SystemContext> system{};
-    Optional<QuotaContext> quota{};
-    remote_exec::id_tlv::Extensions details{};
-};
-
-struct TransferContext {
+struct TransferResult {
     TransferOutcome outcome{};
-    Optional<ErrorSummary> cleanup_error{};
-};
-
-// Role of this daemon for a forward.
-enum class ForwardRole {
-    // Bind the listen endpoint and open streams on accept.
-    Listen,
-    // Dial the destination when the broker opens a stream.
-    Connect,
-};
-
-struct ForwardUnconfirmed {
-    std::string side{};
-    std::vector<ForwardRole> roles{};
-    ErrorSummary error{};
-};
-
-struct ForwardCleanupContext {
-    std::string listen_endpoint{};
-    std::string connect_endpoint{};
-    std::vector<ForwardUnconfirmed> unconfirmed{};
 };
 
 // A protocol error.
-struct Error {
+struct ErrorReply {
     // Error kind, for example `invalid_input`.
     std::string kind{};
     // Stable wire code.
@@ -212,18 +175,17 @@ struct Error {
     Optional<std::string> request_id{};
     Optional<SystemContext> system{};
     Optional<QuotaContext> quota{};
-    Optional<TransferContext> transfer{};
-    Optional<ForwardCleanupContext> forward_cleanup{};
+    Optional<TransferResult> transfer_result{};
 };
 
 struct CaptureFailure {
-    Error error{};
+    ErrorReply error{};
     Optional<ProcessExit> process_exit{};
 };
 
 class SourceOutcome {
 public:
-    enum class Kind {
+    enum class Kind : std::uint8_t {
         Exited,
         CaptureFailed,
     };
@@ -248,7 +210,7 @@ public:
 
 private:
     SourceOutcome(Kind kind, std::shared_ptr<const void> payload)
-        : kind_(kind), payload_(payload) {}
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -262,7 +224,7 @@ struct SourceTerminal {
     std::uint64_t wall_time_ms{};
 };
 
-enum class ExecLossReason {
+enum class ExecLossReason : std::uint8_t {
     SourceGone,
     DaemonRestarted,
     ReplayUnavailable,
@@ -272,13 +234,13 @@ enum class ExecLossReason {
 
 struct ExecSourceLost {
     ExecLossReason reason{};
-    Optional<Error> error{};
+    Optional<ErrorReply> error{};
     Optional<SourceTerminal> known_terminal{};
 };
 
 class BrokerCompletion {
 public:
-    enum class Kind {
+    enum class Kind : std::uint8_t {
         Captured,
         SourceLost,
     };
@@ -308,7 +270,7 @@ public:
 
 private:
     BrokerCompletion(Kind kind, std::shared_ptr<const void> payload)
-        : kind_(kind), payload_(payload) {}
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -332,7 +294,7 @@ struct DatagramHeader {
 struct EntryEnd {};
 
 // Kind of a transferred entry.
-enum class EntryKind {
+enum class EntryKind : std::uint8_t {
     // A regular file.
     File,
     // A directory.
@@ -349,7 +311,7 @@ struct EntryStart {
     std::string rel_path{};
     // Entry kind.
     EntryKind kind{};
-    // Size in bytes.
+    // Initial source size in bytes. The actual byte count ends at `EntryEnd`.
     std::uint64_t size{};
     // Unix mode, when known.
     Optional<std::uint32_t> mode{};
@@ -357,7 +319,7 @@ struct EntryStart {
     Optional<std::string> symlink_target{};
 };
 
-enum class ExecCloseCause {
+enum class ExecCloseCause : std::uint8_t {
     Cancelled,
     CapacityEvicted,
     OwnerExpired,
@@ -399,7 +361,7 @@ struct ExecResume {
 
 class ExecOpen {
 public:
-    enum class Kind {
+    enum class Kind : std::uint8_t {
         Start,
         Resume,
     };
@@ -420,7 +382,8 @@ public:
     }
 
 private:
-    ExecOpen(Kind kind, std::shared_ptr<const void> payload) : kind_(kind), payload_(payload) {}
+    ExecOpen(Kind kind, std::shared_ptr<const void> payload)
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -444,13 +407,13 @@ struct ExecPtySize {
 
 // A replay read failure does not rewrite an already committed source result.
 struct ExecReadFailure {
-    Error error{};
+    ErrorReply error{};
     Optional<SourceTerminal> known_terminal{};
 };
 
 class ExecReleaseMode {
 public:
-    enum class Kind {
+    enum class Kind : std::uint8_t {
         Committed,
         Abandon,
     };
@@ -479,7 +442,7 @@ public:
 
 private:
     ExecReleaseMode(Kind kind, std::shared_ptr<const void> payload)
-        : kind_(kind), payload_(payload) {}
+        : kind_(kind), payload_(std::move(payload)) {}
     Kind kind_;
     std::shared_ptr<const void> payload_;
 };
@@ -524,7 +487,7 @@ struct ExecYieldPolicy {
 };
 
 // How source symlinks are handled.
-enum class TransferSymlinkMode {
+enum class TransferSymlinkMode : std::uint8_t {
     // Preserve symlinks as symlinks.
     Preserve,
     // Follow symlinks.
@@ -534,7 +497,7 @@ enum class TransferSymlinkMode {
 };
 
 // Compression chosen for a transfer.
-enum class TransferCompression {
+enum class TransferCompression : std::uint8_t {
     // No compression.
     None,
     // Zstandard.
@@ -560,7 +523,6 @@ struct FileEditRequest {
     std::string old_string{};
     std::string new_string{};
     bool replace_all{};
-    std::uint64_t max_bytes{};
 };
 
 struct FileEditResponse {
@@ -578,7 +540,6 @@ struct FileReadRequest {
     std::string path{};
     Optional<std::uint64_t> offset{};
     std::uint64_t limit{};
-    std::uint64_t max_bytes{};
 };
 
 struct FileWriteResponse {
@@ -589,7 +550,6 @@ struct FileWriteResponse {
 struct FileWriteStart {
     std::string path{};
     std::uint64_t content_bytes{};
-    std::uint64_t max_bytes{};
 };
 
 // Open a forwarded TCP stream on the listen side.
@@ -613,11 +573,19 @@ struct ForwardDial {
 };
 
 // Transport protocol of a forward.
-enum class ForwardProtocol {
+enum class ForwardProtocol : std::uint8_t {
     // Stream-oriented TCP.
     Tcp,
     // Datagram-oriented UDP.
     Udp,
+};
+
+// Role of this daemon for a forward.
+enum class ForwardRole : std::uint8_t {
+    // Bind the listen endpoint and open streams on accept.
+    Listen,
+    // Dial the destination when the broker opens a stream.
+    Connect,
 };
 
 // Register a forward.
@@ -641,7 +609,7 @@ struct ForwardRegisterAck {
     // Bound listen endpoint selected by the daemon, when this was the listen side.
     Optional<std::string> listen_endpoint{};
     // Failure, or `None` when registration succeeded.
-    Optional<Error> error{};
+    Optional<ErrorReply> error{};
 };
 
 // Remove a forward.
@@ -657,7 +625,7 @@ struct ForwardRemoveAck {
 };
 
 // Why a gap exists.
-enum class GapReason {
+enum class GapReason : std::uint8_t {
     // The replay window dropped the oldest bytes.
     ReplayOverflow,
     // The transcript sink was unreachable.
@@ -700,7 +668,7 @@ struct ImageReadRequest {
 };
 
 // How the destination interprets its path.
-enum class TransferMode {
+enum class TransferMode : std::uint8_t {
     // Destination is the target path.
     Exact,
     // Destination is a directory that receives one child per root.
@@ -710,7 +678,7 @@ enum class TransferMode {
 };
 
 // Existing-entry behavior for a transfer.
-enum class TransferOverwrite {
+enum class TransferOverwrite : std::uint8_t {
     // Stop at the first collision.
     Fail,
     // Keep destination-only entries and overwrite matching ones.
@@ -720,7 +688,7 @@ enum class TransferOverwrite {
 };
 
 // Kind of a source or entry root.
-enum class RootKind {
+enum class RootKind : std::uint8_t {
     // A regular file.
     File,
     // A directory.
@@ -742,7 +710,7 @@ struct Root {
 };
 
 // How a destination root symlink is handled during import.
-enum class TransferDestinationSymlinkMode {
+enum class TransferDestinationSymlinkMode : std::uint8_t {
     // Follow the root symlink and operate on its target.
     Follow,
     // Replace the root symlink itself.
@@ -867,7 +835,7 @@ struct TranscriptAppendHeader {
 };
 
 // Archive access is explicit: recovery never invents an offset-zero file.
-enum class TranscriptOpenMode {
+enum class TranscriptOpenMode : std::uint8_t {
     CreateNew,
     Resume,
     Continue,

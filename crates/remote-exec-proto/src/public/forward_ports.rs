@@ -3,6 +3,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::port_forward::ForwardId;
 
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ForwardUnconfirmed {
+    pub side: String,
+    pub roles: Vec<crate::wire_contract::ForwardRole>,
+    pub error: crate::error::Error,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ForwardCleanupResult {
+    pub listen_endpoint: String,
+    pub connect_endpoint: String,
+    pub unconfirmed: Vec<ForwardUnconfirmed>,
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ForwardPortsInput {
@@ -114,6 +128,8 @@ pub struct ForwardPortEntry {
     /// Current recovery diagnostic or the retained terminal failure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<crate::error::Error>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<ForwardCleanupResult>,
     pub active_tcp_streams: u64,
 }
 

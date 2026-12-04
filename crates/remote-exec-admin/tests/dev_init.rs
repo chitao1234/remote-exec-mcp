@@ -28,6 +28,8 @@ fn dev_init_writes_expected_files_and_config_snippets() {
             "builder-a=dns:builder-a.example.com",
             "--san",
             "builder-a=ip:10.0.0.12",
+            "--target",
+            "builder-b",
         ])
         .output()
         .expect("dev-init should run");
@@ -44,11 +46,43 @@ fn dev_init_writes_expected_files_and_config_snippets() {
     assert!(!out_dir.join("reverse").exists());
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let manifest: remote_exec_pki::DevInitManifest =
+        serde_json::from_slice(&std::fs::read(out_dir.join("certs-manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(&manifest.broker_id)
+            .unwrap()
+            .hyphenated()
+            .to_string(),
+        manifest.broker_id,
+    );
+    assert_eq!(
+        certificate(&manifest.broker.cert_pem).principals,
+        [remote_exec_pki::Principal::broker(&manifest.broker_id)],
+    );
+    for target in ["builder-a", "builder-b"] {
+        let daemon = &manifest.daemons[target];
+        assert_eq!(
+            uuid::Uuid::parse_str(&daemon.daemon_id)
+                .unwrap()
+                .hyphenated()
+                .to_string(),
+            daemon.daemon_id,
+        );
+        assert_eq!(
+            certificate(daemon.cert_pem()).principals,
+            [remote_exec_pki::Principal::daemon(&daemon.daemon_id)],
+        );
+        assert!(stdout.contains(&format!("expected_daemon_id = \"{}\"", daemon.daemon_id)));
+        assert!(stdout.contains(&format!("\ndaemon_id = \"{}\"", daemon.daemon_id)));
+    }
+    assert_ne!(
+        manifest.daemons["builder-a"].daemon_id,
+        manifest.daemons["builder-b"].daemon_id
+    );
     assert!(stdout.contains("client_cert_pem"));
-    assert!(stdout.contains("expected_daemon_id = \""));
-    assert!(stdout.contains("\ndaemon_id = \""));
-    assert!(stdout.contains("broker_id = \""));
-    assert!(stdout.contains("allowed_brokers = [\""));
+    assert!(stdout.contains(&format!("broker_id = \"{}\"", manifest.broker_id)));
+    assert!(stdout.contains(&format!("allowed_brokers = [\"{}\"]", manifest.broker_id)));
     assert!(stdout.contains("cert_pem"));
     assert!(stdout.contains("builder-a.example.com"));
     assert!(stdout.contains("# base_url = \"https://builder-a.example.com:9443\""));

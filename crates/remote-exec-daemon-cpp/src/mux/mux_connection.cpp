@@ -15,6 +15,7 @@
 
 namespace {
 
+constexpr unsigned long MUX_HANDSHAKE_TIMEOUT_MS = 10000UL;
 const std::size_t READ_CHUNK_SIZE = 16U * 1024U;
 const std::size_t DATA_CHUNK = 16U * 1024U;
 const std::size_t PUMP_TURNS = 16U;
@@ -93,7 +94,7 @@ void MuxConnection::start(const std::string& initial_input) {
     const std::weak_ptr<MuxConnection> weak = self;
     setup_timer_ = loop_->add_timer(
         platform::monotonic_deadline_after_ms(timeout),
-        [weak](EventLoop::TimerKey fired) {
+        [weak](const EventLoop::TimerKey& fired) {
             if (const auto connection = weak.lock()) {
                 if (!connection->setup_timer_.consume(fired))
                     return;
@@ -187,14 +188,16 @@ void MuxConnection::start_session() {
 
     session_ = std::make_shared<MuxSession>(options);
 
-    setup_timer_ =
-        loop_->add_timer(platform::monotonic_ms() + 10000U, [weak](EventLoop::TimerKey fired) {
+    setup_timer_ = loop_->add_timer(
+        platform::monotonic_deadline_after_ms(MUX_HANDSHAKE_TIMEOUT_MS),
+        [weak](const EventLoop::TimerKey& fired) {
             std::shared_ptr<MuxConnection> connection = weak.lock();
             if (connection && connection->setup_timer_.consume(fired)
                 && !connection->hello_complete()) {
-                connection->fail("Hello", "timed out");
+                connection->fail("mux handshake", "timed out");
             }
-        });
+        }
+    );
 
     dispatch_events();
 }
@@ -206,7 +209,7 @@ void MuxConnection::close(const std::string& failure) {
     std::shared_ptr<MuxConnection> keep_alive = shared_from_this();
     closed_ = true;
     if (lease_)
-        lease_->valid.store(false);
+        lease_->revoke();
     if (liveness_timer_ && loop_ != nullptr) {
         loop_->cancel_timer(liveness_timer_);
     }
@@ -614,8 +617,6 @@ void MuxConnection::dispatch_events() {
         case remote_exec::mux::EventType::StreamWritable:
             notify_writable(event.stream_id);
             break;
-        case remote_exec::mux::EventType::Ping:
-            break;
         case remote_exec::mux::EventType::PingAck:
             if (pending_ping_ != 0U && event.ping_value == pending_ping_) {
                 pending_ping_ = 0U;
@@ -646,13 +647,15 @@ void MuxConnection::schedule_liveness(bool waiting_for_pong) {
     const auto delay = waiting_for_pong ? session_options_.config->liveness_timeout_ms
                                         : session_options_.config->liveness_interval_ms;
     const std::weak_ptr<MuxConnection> weak = shared_from_this();
-    liveness_timer_ =
-        loop_->add_timer(platform::monotonic_ms() + delay, [weak](EventLoop::TimerKey fired) {
+    liveness_timer_ = loop_->add_timer(
+        platform::monotonic_ms() + delay,
+        [weak](const EventLoop::TimerKey& fired) {
             const auto self = weak.lock();
             if (self && self->liveness_timer_.consume(fired)) {
                 self->probe_liveness();
             }
-        });
+        }
+    );
 }
 
 void MuxConnection::probe_liveness() {

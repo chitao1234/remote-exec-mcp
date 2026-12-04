@@ -38,7 +38,10 @@ fn all_key_algorithms_generate_matching_keys_and_sign_leaf_certificates() {
         // Loading verifies the SPKI and preserves this algorithm for signing.
         let ca = load_ca_from_pem(ca.cert_pem(), ca.key_pem().as_str()).unwrap();
         let leaf = ca
-            .issue_daemon_cert(&DaemonCertSpec::localhost("builder-a"))
+            .issue_daemon_cert(&DaemonCertSpec::localhost(
+                "builder-a",
+                "00000000-0000-4000-8000-0000000000b1",
+            ))
             .unwrap();
         let info = inspect_certificate(&leaf.cert_pem, Some(leaf.key_pem.as_str())).unwrap();
         assert!(!info.is_ca && info.currently_valid);
@@ -49,13 +52,14 @@ fn all_key_algorithms_generate_matching_keys_and_sign_leaf_certificates() {
 #[test]
 fn reissuing_with_the_same_key_keeps_identity_and_changes_serial_and_sans() {
     let ca = generate_ca("reissue-ca").unwrap();
+    let id = "00000000-0000-4000-8000-0000000000a1";
     let original = ca
-        .issue_broker_cert_with_principal("broker", Some("Broker-A"))
+        .issue_broker_cert_with_principal("broker", Some(id))
         .unwrap();
     let replacement = ca
         .issue_broker_cert_with_options(
             "broker",
-            Some("Broker-A"),
+            Some(id),
             &[
                 SubjectAltName::Dns("broker.example.com".into()),
                 SubjectAltName::Ip("::1".parse().unwrap()),
@@ -75,7 +79,7 @@ fn reissuing_with_the_same_key_keeps_identity_and_changes_serial_and_sans() {
     assert_eq!(
         new.subject_alt_names,
         vec![
-            "uri:remote-exec://remote-exec.invalid/broker/Broker-A",
+            "uri:remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000a1",
             "dns:broker.example.com",
             "ip:::1",
         ]
@@ -83,7 +87,7 @@ fn reissuing_with_the_same_key_keeps_identity_and_changes_serial_and_sans() {
     assert_eq!(
         required_principal_id(&der(&replacement.cert_pem), Principal::broker(""), "broker")
             .unwrap(),
-        "Broker-A"
+        id
     );
     let other = KeyPair::generate().unwrap();
     assert!(inspect_certificate(&replacement.cert_pem, Some(&other.serialize_pem())).is_err());
@@ -103,7 +107,7 @@ fn leaf_validity_is_backdated_and_bounded_by_both_ends_of_the_ca_window() {
     let (_, cert) = x509_parser::parse_x509_certificate(&ca_der).unwrap();
     let leaf = ca
         .issue_daemon_cert_with_options(
-            &DaemonCertSpec::localhost("builder-a"),
+            &DaemonCertSpec::localhost("builder-a", "00000000-0000-4000-8000-0000000000b1"),
             &CertificateOptions {
                 validity_days: 100,
                 ..Default::default()
@@ -152,8 +156,11 @@ fn invalid_validity_and_invalid_issuers_fail_before_issuing() {
         let ca = params.self_signed(&key).unwrap();
         let ca = load_ca_from_pem(&ca.pem(), &key.serialize_pem()).unwrap();
         assert!(
-            ca.issue_daemon_cert(&DaemonCertSpec::localhost("builder-a"))
-                .is_err()
+            ca.issue_daemon_cert(&DaemonCertSpec::localhost(
+                "builder-a",
+                "00000000-0000-4000-8000-0000000000b1"
+            ))
+            .is_err()
         );
     }
 }

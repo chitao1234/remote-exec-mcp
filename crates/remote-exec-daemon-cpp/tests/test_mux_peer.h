@@ -19,6 +19,7 @@
 #include "mux/envelope.h"
 #include "mux/handshake_codec.h"
 #include "mux/mux_service.h"
+#include "mux/mux_session.h"
 #include "mux/yamux.h"
 #include "platform/platform.h"
 #include "port_forward/port_forward_socket_ops.h"
@@ -26,9 +27,45 @@
 #include "test_filesystem.h"
 #include "test_socket.h"
 
+// Fault injection at the real completion boundary, without replacing the codec,
+// event loop, pending queue or transport ownership rules.
+struct MuxSessionTestAccess {
+    static void send_error(
+        MuxSession& session,
+        std::uint32_t stream_id,
+        const remote_exec::wire::ErrorReply& error
+    ) {
+        session.send_wire_error(stream_id, error);
+    }
+    static void produce(
+        MuxSession& session,
+        std::uint32_t stream_id,
+        std::shared_ptr<MuxRpc::Result::Producer> source
+    ) {
+        session.replies_[stream_id].source = std::move(source);
+        session.flush_replies(stream_id);
+    }
+};
+
 // Protocol peers and loop/pool rendezvous are shared by native business tests.
 // Production code retains ownership of every real session, worker and socket.
 namespace test_mux_peer {
+
+inline PathResolutionContext path_context(
+    const DaemonConfig& config,
+    const AppSandboxState& sandbox
+) {
+    return PathResolutionContext(
+        config.default_workdir,
+        config.windows_posix_root,
+        sandbox.active(),
+        config.posix_filename_encoding
+    );
+}
+
+inline std::shared_ptr<MuxConnectionLease> connection_lease(const ExecOwner& owner) {
+    return std::make_shared<MuxConnectionLease>(1U, owner);
+}
 
 using remote_exec::contract::MessageKind;
 using remote_exec::mux::Connection;
@@ -95,8 +132,6 @@ const char* event_type_name(EventType type) {
         return "StreamReset";
     case EventType::StreamWritable:
         return "StreamWritable";
-    case EventType::Ping:
-        return "Ping";
     case EventType::PingAck:
         return "PingAck";
     case EventType::ConnectionClosed:
@@ -483,13 +518,11 @@ inline void send_file_write(
     SOCKET fd,
     std::uint32_t stream_id,
     const std::string& path,
-    const std::string& content,
-    std::uint64_t max_bytes
+    const std::string& content
 ) {
     remote_exec::wire::FileWriteStart start;
     start.path = path;
     start.content_bytes = content.size();
-    start.max_bytes = max_bytes;
     send_tlv(client, fd, stream_id, MessageKind::FileWriteStart, start);
     for (std::size_t offset = 0U; offset < content.size();) {
         const auto count = std::min<std::size_t>(64U * 1024U, content.size() - offset);
@@ -531,13 +564,14 @@ SOCKET connect_mux_service(
     EventLoop& loop,
     std::uint64_t id,
     const std::string& principal,
-    Connection& client
+    Connection& client,
+    std::size_t shard = 0U
 ) {
     SOCKET sockets[2];
     test_net::connected_pair(sockets);
     TEST_ASSERT(socket_set_nonblocking(sockets[0], true));
     on_loop(loop, [&]() {
-        TEST_ASSERT(service.adopt(id, 0U, make_socket_stream(UniqueSocket(sockets[0])), ""));
+        TEST_ASSERT(service.adopt(id, shard, make_socket_stream(UniqueSocket(sockets[0])), ""));
     });
     reset_pending_events();
     std::uint32_t control;
@@ -773,17 +807,16 @@ inline void send_exec_control(
 inline std::shared_ptr<ExecRequestInterest> write_exec_service(
     ExecService& exec,
     const ExecInputRequest& request,
-    const ExecOwner& owner,
+    const std::shared_ptr<MuxConnectionLease>& lease,
     const ExecCallback& done,
-    unsigned long timeout = DEFAULT_REQUEST_TIMEOUT_MS,
-    const std::shared_ptr<MuxConnectionLease>& lease = {}
+    unsigned long timeout = DEFAULT_REQUEST_TIMEOUT_MS
 ) {
     remote_exec::wire::ExecWriteStart start = request;
     start.content_bytes = request.chars.size();
     const auto bytes = std::make_shared<const std::string>(request.chars);
     return exec.open_input_async(
         start,
-        owner,
+        lease,
         [&exec, bytes](const std::shared_ptr<ExecControlWork>& input) {
             if (bytes->empty())
                 exec.finish_input_async(input);
@@ -794,8 +827,7 @@ inline std::shared_ptr<ExecRequestInterest> write_exec_service(
                 });
         },
         done,
-        timeout,
-        lease
+        timeout
     );
 }
 

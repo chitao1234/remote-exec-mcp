@@ -78,7 +78,6 @@ public:
         std::function<bool(std::uint32_t*)> open_stream;
         std::function<std::size_t(std::uint32_t)> queued_bytes;
         std::function<void(std::uint32_t, std::size_t)> consume;
-        std::shared_ptr<MuxBrokerOwner> broker_owner;
         std::function<void(const std::string&)> hello;
         std::function<std::shared_ptr<MuxConnectionLease>(const std::string&)> activate;
         // Once valid Activate has committed and its reply is transport-owned.
@@ -103,14 +102,16 @@ public:
     void on_stream_writable(std::uint32_t stream_id);
     void on_response_written(std::uint32_t stream_id, bool fin);
     bool closed() const;
-    bool hello_complete() const;
 
     MuxSession(const MuxSession&) = delete;
     MuxSession& operator=(const MuxSession&) = delete;
 
 private:
+#ifdef REMOTE_EXEC_CPP_TESTING
+    friend struct MuxSessionTestAccess;
+#endif
     // Derived from the existing loop-owned handlers, never stored separately.
-    enum class StreamRole {
+    enum class StreamRole : std::uint8_t {
         None,
         Control,
         Request,
@@ -154,7 +155,7 @@ private:
     void run_file_write(std::uint32_t stream_id);
     void close_file_write(std::uint32_t stream_id);
     void cancel_file_write(std::uint32_t stream_id);
-    void fail_file_write(std::uint32_t stream_id, const remote_exec::wire::Error& error);
+    void fail_file_write(std::uint32_t stream_id, const RpcFailure& error);
     void dispatch_typed_rpc(
         std::uint32_t stream_id,
         remote_exec::contract::MessageKind kind,
@@ -163,9 +164,9 @@ private:
     void arm_rpc_timer(std::uint32_t stream_id, std::uint64_t deadline);
     void begin_stream_idle(std::uint32_t stream_id, bool response);
     void refresh_stream_idle(std::uint32_t stream_id, bool response);
-    void on_rpc_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
-    void on_preface_timeout(std::uint32_t stream_id, EventLoop::TimerKey fired);
-    bool consume_rpc_timer(std::uint32_t stream_id, EventLoop::TimerKey fired);
+    void on_rpc_timeout(std::uint32_t stream_id, const EventLoop::TimerKey& fired);
+    void on_preface_timeout(std::uint32_t stream_id, const EventLoop::TimerKey& fired);
+    bool consume_rpc_timer(std::uint32_t stream_id, const EventLoop::TimerKey& fired);
     void cancel_rpc_timer(std::uint32_t stream_id);
     void cancel_forward_request(std::uint32_t stream_id);
     void dispatch_request(
@@ -185,10 +186,8 @@ private:
     );
     void fail_transcript(
         std::uint32_t stream_id,
-        const std::string& code,
-        const std::string& message,
-        remote_exec::contract::ErrorKind kind,
-        bool retryable
+        remote_exec::contract::RpcErrorCode code,
+        const std::string& message
     );
     void close_transcript_input(std::uint32_t stream_id);
     void writable_transcript(std::uint32_t stream_id);
@@ -214,7 +213,7 @@ private:
     void process_exec_input(std::uint32_t stream_id);
     void close_exec_input(std::uint32_t stream_id);
     void cancel_exec_input(std::uint32_t stream_id);
-    void fail_exec_input(std::uint32_t stream_id, const remote_exec::wire::Error& error);
+    void fail_exec_input(std::uint32_t stream_id, const RpcFailure& error);
     void dispatch_exec(std::uint32_t stream_id, remote_exec::wire::ExecOpen start);
     void dispatch_exec_control(
         std::uint32_t stream_id,
@@ -229,12 +228,11 @@ private:
     void drop_transfer(std::uint32_t stream_id);
     void send_error(
         std::uint32_t stream_id,
-        remote_exec::contract::ErrorKind kind,
-        const std::string& code,
-        const std::string& message,
-        bool retryable
+        remote_exec::contract::RpcErrorCode code,
+        const std::string& message
     );
-    void send_wire_error(std::uint32_t stream_id, const remote_exec::wire::Error& error);
+    void send_wire_error(std::uint32_t stream_id, const remote_exec::wire::ErrorReply& error);
+    void send_wire_error(std::uint32_t stream_id, const RpcFailure& error);
     void send_stream(
         std::uint32_t stream_id,
         mux_session_detail::EncodedMessage message,
@@ -249,7 +247,7 @@ private:
     Options options_;
     bool closed_;
     bool handshake_stream_seen_;
-    enum class Handshake { Hello, Activate, Active };
+    enum class Handshake : std::uint8_t { Hello, Activate, Active };
     Handshake handshake_;
     std::uint16_t protocol_minor_;
     std::string candidate_id_;

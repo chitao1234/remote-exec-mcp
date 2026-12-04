@@ -46,11 +46,16 @@ pub fn with_io(error: Error, endpoint: Option<&str>, cause: &IoError) -> Error {
     })
     .filter_map(|error| error.downcast_ref::<IoError>())
     .find_map(IoError::raw_os_error);
-    let error = error.with_system(SystemContext {
+    let mut error = error.with_system(SystemContext {
         kind: kind_name(cause.kind()).into(),
         os_code: native,
         endpoint: endpoint.map(str::to_owned),
     });
+    if error.details.get("native_message").is_none() {
+        error
+            .details
+            .insert("native_message", ExtensionValue::string(cause.to_string()));
+    }
     if cfg!(unix) && native.is_some() {
         error.with_extension("native_error_domain", ExtensionValue::string("errno"))
     } else {
@@ -116,6 +121,25 @@ pub fn write_error(endpoint: &str, error: &IoError) -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn io_context_keeps_the_native_diagnostic_alongside_typed_fields() {
+        let cause = IoError::other("native backend rejected descriptor 17 at offset 4096");
+        let error = with_io(
+            Error::new(RpcErrorCode::FileReadFailed, "reading selected range"),
+            None,
+            &cause,
+        );
+        assert_eq!(error.message, "reading selected range");
+        assert_eq!(error.system.as_ref().unwrap().kind, "other");
+        assert_eq!(
+            error
+                .details
+                .get("native_message")
+                .and_then(ExtensionValue::as_str),
+            Some(cause.to_string().as_str())
+        );
+    }
 
     #[test]
     fn io_error_kind_names_are_stable() {

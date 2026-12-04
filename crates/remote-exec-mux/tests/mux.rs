@@ -111,7 +111,6 @@ async fn handshake_and_rpc_round_trip() {
             old_string: "old".into(),
             new_string: "new".into(),
             replace_all: false,
-            max_bytes: 1,
         },
     )
     .await
@@ -448,7 +447,6 @@ async fn rpc_descriptors_bind_payload_kinds_on_bound_streams() {
             old_string: "old".into(),
             new_string: "new".into(),
             replace_all: false,
-            max_bytes: 100,
         },
     )
     .await

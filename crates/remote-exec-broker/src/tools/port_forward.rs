@@ -227,6 +227,11 @@ fn finish_forward_ports(
         if let Some(error) = entry.error.take() {
             entry.error = Some(crate::error_context::render(error));
         }
+        if let Some(cleanup) = &mut entry.cleanup {
+            for side in &mut cleanup.unconfirmed {
+                side.error = crate::error_context::render(side.error.clone());
+            }
+        }
     }
     let result = ForwardPortsResult { action, forwards };
     ToolCallOutput::text_result(format_forward_ports_text(&result), result, structured)
@@ -289,10 +294,20 @@ fn failed_error_suffix(entry: &ForwardPortEntry) -> String {
         ForwardPortPhase::Closed => "closed",
         ForwardPortPhase::Failed => "failed",
     };
-    match &entry.error {
-        Some(error) => format!(", phase={phase}, error={error}"),
-        None => format!(", phase={phase}"),
+    let mut suffix = format!(", phase={phase}");
+    if let Some(error) = &entry.error {
+        suffix.push_str(&format!(", error={error}"));
     }
+    if let Some(cleanup) = &entry.cleanup {
+        let sides = cleanup
+            .unconfirmed
+            .iter()
+            .map(|side| format!("{}: {}", side.side, side.error))
+            .collect::<Vec<_>>()
+            .join("; ");
+        suffix.push_str(&format!(", remote_cleanup_unconfirmed=[{sides}]"));
+    }
+    suffix
 }
 
 fn format_protocol(protocol: remote_exec_proto::public::ForwardPortProtocol) -> &'static str {

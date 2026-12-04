@@ -283,6 +283,7 @@ private:
             return;
         }
 
+        const std::size_t appended_size = part.size;
         auto& parts = storage_.multiple.parts;
         if (!parts.empty() && parts.back().owner == part.owner
             && parts.back().data + parts.back().size == part.data) {
@@ -290,7 +291,7 @@ private:
         } else {
             parts.push_back(std::move(part));
         }
-        storage_.multiple.total_size += part.size;
+        storage_.multiple.total_size += appended_size;
     }
     void destroy_storage() {
         if (multiple_)

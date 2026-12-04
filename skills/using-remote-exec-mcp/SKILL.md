@@ -256,8 +256,9 @@ on that target, then read the resulting file. `detail` does not bypass limits.
   placement, and `destination_state` for created, merged, or replaced results.
   `committed_paths` lists destination roots that completed successfully.
 - Treat transfer failure as potentially partial and inspect the destination
-  before retrying. Use `error.details.partial` as the confirmed snapshot when
-  present. `destination_outcome: "unconfirmed"` means the final state is unknown.
+  before retrying. When `transfer.destination.kind` is `snapshot`,
+  `transfer.destination.value` reports the destination's confirmed state.
+  A kind of `unconfirmed` means the final state is unknown.
 
 Prefer this tool over shell redirection, `scp`, or temporary archives for
 cross-endpoint copies.
@@ -309,9 +310,8 @@ If a batch open fails or is cancelled, traffic already delivered to a
 destination is not rolled back.
 
 After close, list the forward until its phase is `closed` or `failed`; `closing`
-means cleanup is pending. `forward_cleanup_unconfirmed` means remote release is
-unconfirmed, so inspect the side and endpoint before relying on that port being
-free.
+means cleanup is pending. If the forward reports `cleanup.unconfirmed`, check
+the reported side and endpoint before relying on its port being free.
 
 ## Use the CLI
 

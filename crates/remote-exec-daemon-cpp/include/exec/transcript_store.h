@@ -14,18 +14,83 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "platform/scoped_file.h"
 
+struct TranscriptGapReason {
+    enum class Kind : std::uint8_t { ReplayOverflow, TranscriptTrim, SinkOutage, Unknown };
+
+    TranscriptGapReason() : kind(Kind::ReplayOverflow), unknown_value() {}
+    explicit TranscriptGapReason(Kind value) : kind(value), unknown_value() {}
+
+    static TranscriptGapReason from_storage(const std::string& stored_value) {
+        if (stored_value == "replay_overflow")
+            return TranscriptGapReason(Kind::ReplayOverflow);
+        if (stored_value == "transcript_trim")
+            return TranscriptGapReason(Kind::TranscriptTrim);
+        if (stored_value == "sink_outage")
+            return TranscriptGapReason(Kind::SinkOutage);
+        return TranscriptGapReason(Kind::Unknown, stored_value);
+    }
+
+    static TranscriptGapReason from_wire(remote_exec::wire::GapReason reason) {
+        switch (reason) {
+        case remote_exec::wire::GapReason::ReplayOverflow:
+            return TranscriptGapReason(Kind::ReplayOverflow);
+        case remote_exec::wire::GapReason::TranscriptTrim:
+            return TranscriptGapReason(Kind::TranscriptTrim);
+        case remote_exec::wire::GapReason::SinkOutage:
+            return TranscriptGapReason(Kind::SinkOutage);
+        }
+        return TranscriptGapReason(Kind::ReplayOverflow);
+    }
+
+    std::string stored_value() const {
+        switch (kind) {
+        case Kind::ReplayOverflow:
+            return "replay_overflow";
+        case Kind::TranscriptTrim:
+            return "transcript_trim";
+        case Kind::SinkOutage:
+            return "sink_outage";
+        case Kind::Unknown:
+            return unknown_value;
+        }
+        return unknown_value;
+    }
+
+    remote_exec::wire::GapReason to_wire() const {
+        switch (kind) {
+        case Kind::TranscriptTrim:
+            return remote_exec::wire::GapReason::TranscriptTrim;
+        case Kind::SinkOutage:
+            return remote_exec::wire::GapReason::SinkOutage;
+        case Kind::ReplayOverflow:
+        case Kind::Unknown:
+            return remote_exec::wire::GapReason::ReplayOverflow;
+        }
+        return remote_exec::wire::GapReason::ReplayOverflow;
+    }
+
+    Kind kind;
+    std::string unknown_value;
+
+private:
+    TranscriptGapReason(Kind value, std::string unknown)
+        : kind(value), unknown_value(std::move(unknown)) {}
+};
+
 struct TranscriptGap {
-    TranscriptGap() : from_offset(0U), to_offset(0U), reason() {}
-    TranscriptGap(std::uint64_t from, std::uint64_t to, const std::string& why)
-        : from_offset(from), to_offset(to), reason(why) {}
+    TranscriptGap() : from_offset(0U), to_offset(0U), reason(), marker_bytes(0U) {}
+    TranscriptGap(std::uint64_t from, std::uint64_t to, TranscriptGapReason why)
+        : from_offset(from), to_offset(to), reason(std::move(why)), marker_bytes(0U) {}
 
     std::uint64_t from_offset;
     std::uint64_t to_offset;
-    std::string reason;
+    TranscriptGapReason reason;
+    std::uint64_t marker_bytes;
     remote_exec::id_tlv::store::Record persistent_fields;
 };
 
@@ -98,7 +163,7 @@ public:
         const std::string& id,
         std::uint64_t from_offset,
         std::uint64_t to_offset,
-        const std::string& reason,
+        TranscriptGapReason reason,
         std::string* error
     );
     bool read(
@@ -175,7 +240,7 @@ public:
             const std::string& id,
             std::uint64_t from_offset,
             std::uint64_t to_offset,
-            const std::string& reason,
+            TranscriptGapReason reason,
             std::string* error
         );
         bool read(
@@ -282,7 +347,7 @@ private:
         Entry& entry,
         std::uint64_t from_offset,
         std::uint64_t to_offset,
-        const std::string& reason,
+        TranscriptGapReason reason,
         std::string* error
     );
     bool read_locked(

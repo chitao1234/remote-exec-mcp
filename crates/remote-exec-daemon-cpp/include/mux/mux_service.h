@@ -115,7 +115,7 @@ private:
         const std::string& principal,
         const std::shared_ptr<MuxBrokerOwner>& owner,
         std::uint64_t now_ms,
-        EventLoop::TimerKey fired = EventLoop::TimerKey()
+        const EventLoop::TimerKey& fired = EventLoop::TimerKey()
     );
     void evict_owner(const std::shared_ptr<MuxBrokerOwner>& owner);
     std::map<std::string, OwnerConnection> current_;

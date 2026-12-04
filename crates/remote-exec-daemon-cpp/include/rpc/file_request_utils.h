@@ -10,7 +10,7 @@
 
 // Wire error codes for the file tools. Names match remote-exec-proto's
 // RpcErrorCode wire values.
-enum class FileRpcCode {
+enum class FileRpcCode : std::uint8_t {
     InvalidRequest,
     SandboxDenied,
     Missing,
@@ -41,7 +41,7 @@ public:
     remote_exec::id_tlv::Extensions details;
 };
 
-const char* file_error_code_name(FileRpcCode code);
+remote_exec::contract::RpcErrorCode file_error_code(FileRpcCode code);
 
 // Byte limits and line windows arrive as JSON numbers that are parsed as u64.
 // Parse them without narrowing to the platform long width.

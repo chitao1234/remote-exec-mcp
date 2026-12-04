@@ -67,7 +67,7 @@ private:
     typedef std::tuple<std::string, std::string, bool> Key;
     void request_sweep();
     void schedule_sweep();
-    void sweep_expired(EventLoop::TimerKey fired);
+    void sweep_expired(const EventLoop::TimerKey& fired);
     void expire_detached_locked(std::uint64_t now_ms);
     std::shared_ptr<MuxOwnership> ownership_;
     EventLoop* loop_;

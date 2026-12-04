@@ -1,5 +1,5 @@
 use remote_exec_proto::wire_contract::{
-    EntryEnd, EntryStart, Error, ExecOpen, ExecOutputChunk, ExecReadFailure, ExecRelease,
+    EntryEnd, EntryStart, ErrorReply, ExecOpen, ExecOutputChunk, ExecReadFailure, ExecRelease,
     ForwardRegister, GapInfo, Hello, ImportOpen, InstanceId, ReplayInfo, SourceTerminal,
     TranscriptAck, TranscriptOpenResult, TranscriptReadResult, TranscriptSeal, TransferAccept,
     Welcome,
@@ -16,7 +16,7 @@ fn roundtrip<T: DeserializeOwned + Serialize>(fixture: &str) {
 
 #[test]
 fn pilot_messages_round_trip() {
-    roundtrip::<Error>(include_str!("fixtures/wire/error.json"));
+    roundtrip::<ErrorReply>(include_str!("fixtures/wire/error.json"));
     roundtrip::<Hello>(include_str!("fixtures/wire/hello.json"));
     roundtrip::<Welcome>(include_str!("fixtures/wire/welcome.json"));
     roundtrip::<remote_exec_proto::wire_contract::Activate>(include_str!(

@@ -189,7 +189,7 @@ pub struct EntryStart {
     pub rel_path: String,
     /// Entry kind.
     pub kind: EntryKind,
-    /// Size in bytes.
+    /// Initial source size in bytes. The actual byte count ends at `EntryEnd`.
     pub size: u64,
     /// Unix mode, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -247,6 +247,21 @@ pub struct TransferComplete {
     /// Non-fatal warnings raised while streaming.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<TransferWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TransferOutcome {
+    Snapshot(TransferComplete),
+    Unconfirmed(TransferUnconfirmed),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TransferUnconfirmed {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TransferResult {
+    pub outcome: TransferOutcome,
 }
 
 #[cfg(test)]

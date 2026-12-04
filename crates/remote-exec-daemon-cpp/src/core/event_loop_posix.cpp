@@ -1,4 +1,5 @@
 #include "platform/platform_macro.h"
+#include <cstdint>
 #include <mutex>
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
@@ -63,7 +64,7 @@ struct EventLoop::Impl {
     std::mutex mutex;
     int wake_read;
     int wake_write;
-    enum class State { Open, StopRequested, Closed };
+    enum class State : std::uint8_t { Open, StopRequested, Closed };
     State state = State::Open;
     // Protected with posted/stop by mutex. Only a prepared native wait needs
     // notification; every native wake write runs under that same mutex.
@@ -287,7 +288,10 @@ void EventLoop::post(std::function<void()> fn) {
     impl_->notify_locked();
 }
 
-EventLoop::Timer EventLoop::add_timer(std::uint64_t deadline_ms, std::function<void(TimerKey)> fn) {
+EventLoop::Timer EventLoop::add_timer(
+    std::uint64_t deadline_ms,
+    std::function<void(const TimerKey&)> fn
+) {
     return impl_->timers->add(deadline_ms, std::move(fn));
 }
 
@@ -314,7 +318,7 @@ void EventLoop::run() {
             return;
 
         impl_->timers->collect_due(platform::monotonic_ms(), &due_timers);
-        for (const auto key : due_timers) {
+        for (const auto& key : due_timers) {
             auto callback = impl_->timers->claim(key);
             if (callback)
                 callback(key);

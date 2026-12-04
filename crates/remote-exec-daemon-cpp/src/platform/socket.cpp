@@ -34,10 +34,10 @@ UniqueSocket::~UniqueSocket() {
     reset();
 }
 
-UniqueSocket::UniqueSocket(UniqueSocket&& other) : socket_(other.release()) {
+UniqueSocket::UniqueSocket(UniqueSocket&& other) noexcept : socket_(other.release()) {
 }
 
-UniqueSocket& UniqueSocket::operator=(UniqueSocket&& other) {
+UniqueSocket& UniqueSocket::operator=(UniqueSocket&& other) noexcept {
     if (this != &other) {
         reset(other.release());
     }

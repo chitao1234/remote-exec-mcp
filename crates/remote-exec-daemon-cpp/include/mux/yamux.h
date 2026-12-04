@@ -21,11 +21,11 @@ static constexpr std::uint8_t YAMUX_VERSION = 0U;
 static constexpr std::uint32_t YAMUX_INITIAL_WINDOW = 256U * 1024U;
 static constexpr std::uint32_t YAMUX_MAX_FRAME_DATA = 16U * 1024U;
 
-enum class Mode { Client, Server };
+enum class Mode : std::uint8_t { Client, Server };
 
 enum class FrameType : std::uint8_t { Data = 0, WindowUpdate = 1, Ping = 2, GoAway = 3 };
 
-enum class FrameFlag : std::uint16_t { Syn = 0x1U, Ack = 0x2U, Fin = 0x4U, Rst = 0x8U };
+enum class FrameFlag : std::uint8_t { Syn = 0x1U, Ack = 0x2U, Fin = 0x4U, Rst = 0x8U };
 
 constexpr std::uint16_t operator|(FrameFlag left, FrameFlag right) {
     return static_cast<std::uint16_t>(left) | static_cast<std::uint16_t>(right);
@@ -45,7 +45,7 @@ struct FrameHeader {
     FrameHeader();
 };
 
-enum class HeaderDecodeResult { Ok, Truncated, BadVersion, BadType, DataTooLarge };
+enum class HeaderDecodeResult : std::uint8_t { Ok, Truncated, BadVersion, BadType, DataTooLarge };
 
 std::vector<std::uint8_t> encode_frame_header(const FrameHeader& header);
 
@@ -58,13 +58,12 @@ HeaderDecodeResult decode_frame_header(
     std::uint32_t max_frame_data = YAMUX_MAX_FRAME_DATA
 );
 
-enum class EventType {
+enum class EventType : std::uint8_t {
     StreamOpened,
     StreamData,
     StreamClosed,
     StreamReset,
     StreamWritable,
-    Ping,
     PingAck,
     ConnectionClosed,
     Error
@@ -154,11 +153,13 @@ public:
     bool failed() const;
     std::string last_error() const;
 
-    Mode mode() const;
+#ifdef REMOTE_EXEC_CPP_TESTING
     std::size_t stream_count() const;
-    bool has_stream(std::uint32_t id) const;
+#endif
     std::uint32_t send_window(std::uint32_t stream_id) const;
+#ifdef REMOTE_EXEC_CPP_TESTING
     std::uint32_t recv_window(std::uint32_t stream_id) const;
+#endif
 
 private:
     struct StreamState {

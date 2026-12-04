@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <utility>
 
 #include "core/owned_bytes.h"
@@ -13,7 +14,7 @@ struct PendingSend {
     bool finish;
 };
 
-enum class PendingDrain { Empty, Backpressured, Closed, TerminalAccepted };
+enum class PendingDrain : std::uint8_t { Empty, Backpressured, Closed, TerminalAccepted };
 
 // Frames may extend PendingSend with metadata committed only after admission.
 // Commit may update that metadata's owner, but must not destroy the queue owner.

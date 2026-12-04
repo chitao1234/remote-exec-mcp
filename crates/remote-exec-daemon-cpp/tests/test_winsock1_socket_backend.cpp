@@ -17,7 +17,7 @@ void assert_ipv6_endpoint_rejected() {
         (void)socket;
     } catch (const PortForwardError& ex) {
         rejected = true;
-        TEST_ASSERT_EQ((ex.code()), ("invalid_endpoint"));
+        TEST_ASSERT_EQ((ex.code()), (remote_exec::contract::RpcErrorCode::InvalidEndpoint));
         TEST_ASSERT_NE((std::string(ex.what()).find("IPv6 endpoint")), (std::string::npos));
         TEST_ASSERT_NE(
             (std::string(ex.what()).find("unsupported by this build")),

@@ -342,32 +342,28 @@ std::string Connection::last_error() const {
     return last_error_;
 }
 
-Mode Connection::mode() const {
-    return mode_;
-}
-
 bool Connection::write_open(std::uint32_t id) const {
     const auto stream = find_stream(id);
     return stream && !stream->fin_sent && !closed_ && !failed_;
 }
 
-bool Connection::has_stream(std::uint32_t id) const {
-    return find_stream(id) != nullptr;
-}
-
+#ifdef REMOTE_EXEC_CPP_TESTING
 std::size_t Connection::stream_count() const {
     return streams_.size();
 }
+#endif
 
 std::uint32_t Connection::send_window(std::uint32_t stream_id) const {
     const StreamState* stream = find_stream(stream_id);
     return stream == nullptr ? 0U : stream->send_window;
 }
 
+#ifdef REMOTE_EXEC_CPP_TESTING
 std::uint32_t Connection::recv_window(std::uint32_t stream_id) const {
     const StreamState* stream = find_stream(stream_id);
     return stream == nullptr ? 0U : stream->recv_window;
 }
+#endif
 
 Connection::StreamState* Connection::find_stream(std::uint32_t stream_id) {
     std::map<std::uint32_t, StreamState>::iterator it = streams_.find(stream_id);
@@ -561,7 +557,6 @@ bool Connection::handle_ping(const FrameHeader& header) {
         return true;
     }
     if (has_frame_flag(header.flags, FrameFlag::Syn)) {
-        emit_ping(EventType::Ping, header.length);
         return queue_frame(
             FrameType::Ping,
             static_cast<std::uint16_t>(FrameFlag::Ack),

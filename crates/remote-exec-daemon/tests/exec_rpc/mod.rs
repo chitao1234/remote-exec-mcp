@@ -42,7 +42,10 @@ async fn disabled_exec_rejects_start_and_write_before_request_processing() {
             .await,
     );
     assert_eq!(start_error.wire_code(), "exec_disabled");
-    assert!(start_error.message.is_empty());
+    assert_eq!(
+        start_error.message,
+        "command execution is disabled by daemon config"
+    );
 
     let write_error = crate::support::rpc_codec::remote_error(
         fixture

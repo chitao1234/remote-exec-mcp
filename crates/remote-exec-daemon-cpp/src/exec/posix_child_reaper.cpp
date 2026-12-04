@@ -1,5 +1,6 @@
 #include "platform/platform_macro.h"
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 #ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
 
@@ -39,7 +40,7 @@ void sigchld_handler(int) {
 }
 
 struct StopWork {
-    enum class Phase { Requested, Grace, WaitingExit, Complete, Failed };
+    enum class Phase : std::uint8_t { Requested, Grace, WaitingExit, Complete, Failed };
     Phase phase = Phase::Requested;
     std::uint64_t deadline = 0U;
     std::string failure;

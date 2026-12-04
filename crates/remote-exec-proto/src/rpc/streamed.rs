@@ -15,7 +15,6 @@ pub struct FileReadResponse {
 pub struct FileWriteRequest {
     pub path: String,
     pub content: String,
-    pub max_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

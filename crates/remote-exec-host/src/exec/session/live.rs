@@ -14,7 +14,6 @@ use crate::exec::replay_log::ReplayLog;
 pub struct LiveSession {
     pub tty: bool,
     pub started_at: Instant,
-    process: std::sync::Arc<super::process::SessionProcess>,
     writer: SessionWriter,
     output: SessionOutput,
     read_offset: u64,
@@ -88,13 +87,12 @@ fn new_live_session_with_terminal_output_state(
         terminal_output_state,
         (!tty).then(TextSanitizer::new),
         replay,
-        Some(process.clone()),
+        Some(process),
         source,
     );
     Ok(LiveSession {
         tty,
         started_at: Instant::now(),
-        process,
         writer,
         output,
         read_offset: 0,
@@ -103,9 +101,6 @@ fn new_live_session_with_terminal_output_state(
 }
 
 impl LiveSession {
-    pub(crate) fn input_writer(&self) -> SessionWriter {
-        self.writer.clone()
-    }
     pub async fn read_available(&mut self) -> anyhow::Result<String> {
         let mut output = String::new();
         loop {
@@ -213,14 +208,6 @@ impl LiveSession {
             .write(&normalized, deadline, &self.output)
             .await
             .map_err(Into::into)
-    }
-
-    pub async fn resize_pty(
-        &mut self,
-        size: remote_exec_proto::rpc::ExecPtySize,
-    ) -> anyhow::Result<()> {
-        self.process.resize(size)?;
-        Ok(())
     }
 
     pub fn exit_code(&self) -> Option<i32> {

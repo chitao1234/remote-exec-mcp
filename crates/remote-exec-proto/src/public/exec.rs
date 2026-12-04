@@ -29,6 +29,7 @@ pub struct ListTargetsInput {}
 #[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WriteStdinInput {
+    /// Full broker session ID or a unique ID prefix. The `sess_` prefix is optional.
     pub session_id: String,
     /// PTY input text. Without a PTY, an exact Ctrl+C, Ctrl-C, ^C, or U+0003
     /// interrupts the command. Text spellings are ASCII case-insensitive.
@@ -63,14 +64,6 @@ pub struct CommandToolResult {
     /// Agent-readable transcript path on the local endpoint, when archived.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_path: Option<String>,
-    /// Logical offset the next fetch starts from.
-    pub next_offset: u64,
-    /// Total bytes produced by the session.
-    pub total_bytes: u64,
-    /// Whether the served window intersects a dropped range.
-    pub gap: bool,
-    /// Oldest retained logical offset when `gap` is true.
-    pub earliest_offset: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<ExecWarning>,
 }

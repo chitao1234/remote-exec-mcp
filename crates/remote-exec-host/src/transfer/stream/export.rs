@@ -334,7 +334,6 @@ fn stream_entry(
                     visited.remove(&ancestor);
                 } else if target.is_file() {
                     send_file(
-                        export,
                         current_path,
                         root_index,
                         &rel_text,
@@ -354,7 +353,7 @@ fn stream_entry(
             TransferSymlinkMode::Preserve => {
                 let target = std::fs::read_link(current_path)
                     .map_err(|err| map_source_error(current_path, err))?;
-                let mut entry = EntryStart {
+                let entry = EntryStart {
                     root_index,
                     rel_path: rel_text,
                     kind: EntryKind::Symlink,
@@ -362,7 +361,7 @@ fn stream_entry(
                     mode: mode_bits(&metadata),
                     symlink_target: Some(source_path_text(&target)?.to_owned()),
                 };
-                counters.start_entry(&mut entry)?;
+                counters.start_entry(&entry)?;
                 send(sender, ExportEvent::EntryStart(entry))?;
                 send(sender, ExportEvent::EntryEnd)?;
                 return Ok(());
@@ -390,7 +389,6 @@ fn stream_entry(
     }
     if metadata.is_file() {
         send_file(
-            export,
             current_path,
             root_index,
             &rel_text,
@@ -466,7 +464,6 @@ fn stream_directory(
 
 #[allow(clippy::too_many_arguments)]
 fn send_file(
-    export: &PreparedExport,
     path: &Path,
     root_index: u32,
     rel_text: &str,
@@ -476,10 +473,7 @@ fn send_file(
     counters: &mut Counters,
 ) -> Result<(), TransferError> {
     let size = metadata.len();
-    if size > export.limits.max_entry_bytes {
-        return Err(TransferError::limit("max_entry_bytes"));
-    }
-    let mut entry = EntryStart {
+    let entry = EntryStart {
         root_index,
         rel_path: rel_text.to_string(),
         kind: EntryKind::File,
@@ -487,26 +481,27 @@ fn send_file(
         mode: mode_bits(metadata),
         symlink_target: None,
     };
-    counters.start_entry(&mut entry)?;
+    counters.start_entry(&entry)?;
     send(sender, ExportEvent::EntryStart(entry))?;
 
     let mut file = std::fs::File::open(path).map_err(|err| map_source_error(path, err))?;
     let mut buffer = Vec::new();
-    let mut entry_read = 0u64;
+    let mut entry_bytes = 0u64;
     loop {
         // Reserve the existing queue slot before reading or compressing. A
         // blocked consumer therefore owns the only produced in-flight batch.
         let permit = tokio::runtime::Handle::current()
             .block_on(sender.reserve())
             .map_err(|_| TransferError::failed("transfer export cancelled"))?;
-        // An owned tail or tiny file must not pin a full transfer chunk. Keep
-        // probing EOF after the declared size so concurrent source growth still
-        // reaches the existing import validation instead of being hidden.
-        let remaining = size.saturating_sub(entry_read);
-        let wanted = if remaining == 0 {
+        // Use the initial size as a chunk-sizing hint. After that point, read
+        // one ordinary byte and continue in full chunks if the file grew.
+        let remaining_hint = size.saturating_sub(entry_bytes);
+        let wanted = if remaining_hint > 0 {
+            remaining_hint.min(EXPORT_CHUNK_BYTES as u64) as usize
+        } else if entry_bytes == size {
             1
         } else {
-            remaining.min(EXPORT_CHUNK_BYTES as u64) as usize
+            EXPORT_CHUNK_BYTES
         };
         let read = if compressor.is_some() {
             // Compression retains and reuses this initialized scratch.
@@ -527,14 +522,21 @@ fn send_file(
         if read == 0 {
             break;
         }
-        entry_read += read as u64;
-        counters.bytes = counters
+        let next_entry_bytes = entry_bytes
+            .checked_add(read as u64)
+            .ok_or_else(|| TransferError::limit_exceeded("entry byte count overflow"))?;
+        if next_entry_bytes > counters.limits.max_entry_bytes {
+            return Err(TransferError::limit("max_entry_bytes"));
+        }
+        let next_total_bytes = counters
             .bytes
             .checked_add(read as u64)
             .ok_or_else(|| TransferError::limit_exceeded("transfer byte count overflow"))?;
-        if counters.bytes > counters.limits.max_archive_bytes {
+        if next_total_bytes > counters.limits.max_archive_bytes {
             return Err(TransferError::limit("max_archive_bytes"));
         }
+        entry_bytes = next_entry_bytes;
+        counters.bytes = next_total_bytes;
         let chunk = if let Some(compressor) = compressor {
             compressor.compress(&buffer[..read]).map_err(|error| {
                 TransferError::internal(format!("transfer compression failed: {error}"))
@@ -544,6 +546,14 @@ fn send_file(
             std::mem::take(&mut buffer)
         };
         permit.send(Ok(ExportEvent::Data(chunk)));
+    }
+    if entry_bytes != size {
+        counters.warnings.push(TransferWarning {
+            code: "transfer_source_size_changed".to_string(),
+            message: format!(
+                "Source entry `{rel_text}` reported {size} bytes but transferred {entry_bytes} bytes."
+            ),
+        });
     }
     send(sender, ExportEvent::EntryEnd)?;
     Ok(())
@@ -556,7 +566,7 @@ fn send_entry_dir(
     metadata: &std::fs::Metadata,
     counters: &mut Counters,
 ) -> Result<(), TransferError> {
-    let mut entry = EntryStart {
+    let entry = EntryStart {
         root_index,
         rel_path: rel_text.to_string(),
         kind: EntryKind::Directory,
@@ -564,7 +574,7 @@ fn send_entry_dir(
         mode: mode_bits(metadata),
         symlink_target: None,
     };
-    counters.start_entry(&mut entry)?;
+    counters.start_entry(&entry)?;
     send(sender, ExportEvent::EntryStart(entry))?;
     send(sender, ExportEvent::EntryEnd)?;
     Ok(())
@@ -578,7 +588,7 @@ struct Counters {
 }
 
 impl Counters {
-    fn start_entry(&mut self, entry: &mut EntryStart) -> Result<(), TransferError> {
+    fn start_entry(&mut self, entry: &EntryStart) -> Result<(), TransferError> {
         self.entries = self
             .entries
             .checked_add(1)
@@ -587,9 +597,6 @@ impl Counters {
             return Err(TransferError::limit("max_entries"));
         }
         check_path_budget(&entry.rel_path, self.limits.max_path_bytes)?;
-        if entry.size > self.limits.max_entry_bytes {
-            return Err(TransferError::limit("max_entry_bytes"));
-        }
         Ok(())
     }
 }

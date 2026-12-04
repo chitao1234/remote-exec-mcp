@@ -55,11 +55,19 @@ async fn write_stdin_routes_by_public_session_id_without_echoing_the_original_co
         .expect("running session")
         .to_string();
 
+    let polled = fixture
+        .call_tool(
+            "write_stdin",
+            serde_json::json!({"session_id": &session_id[5..9], "yield_time_ms": 0}),
+        )
+        .await;
+    assert_eq!(polled.structured_content["session_id"], session_id);
+
     let result = fixture
         .call_tool(
             "write_stdin",
             serde_json::json!({
-                "session_id": session_id,
+                "session_id": &session_id[..9],
                 "chars": "next",
                 "yield_time_ms": 5000
             }),
@@ -215,7 +223,7 @@ async fn write_stdin_uses_generated_daemon_session_id_from_stub() {
 }
 
 #[tokio::test]
-async fn write_stdin_wraps_stub_stale_daemon_session_as_unknown_process_id() {
+async fn write_stdin_reports_stub_stale_daemon_session_as_unknown_process_id() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
     let started = fixture
         .call_tool(
@@ -252,13 +260,15 @@ async fn write_stdin_wraps_stub_stale_daemon_session_as_unknown_process_id() {
         &error,
         "write_stdin",
         Some(DEFAULT_TEST_TARGET),
-        &format!("write_stdin failed: Unknown process id {public_session_id}"),
+        &format!(
+            "unknown_session (not_found): The exec session is unknown. Unknown process id {public_session_id}"
+        ),
     );
     fixture.shutdown().await;
 }
 
 #[tokio::test]
-async fn write_stdin_wraps_unknown_public_session_as_unknown_process_id() {
+async fn write_stdin_reports_unknown_public_session_as_unknown_process_id() {
     let fixture = support::spawners::spawn_broker_with_stub_daemon().await;
 
     let error = fixture
@@ -276,13 +286,13 @@ async fn write_stdin_wraps_unknown_public_session_as_unknown_process_id() {
         &error,
         "write_stdin",
         None,
-        "write_stdin failed: Unknown process id sess_missing",
+        "unknown_session (not_found): The exec session is unknown. Unknown process id sess_missing",
     );
     fixture.shutdown().await;
 }
 
 #[tokio::test]
-async fn write_stdin_wraps_daemon_unknown_session_as_unknown_process_id() {
+async fn write_stdin_reports_daemon_unknown_session_as_unknown_process_id() {
     let fixture = support::spawners::spawn_broker_with_unknown_session_exec_write_error().await;
 
     let started = fixture
@@ -317,7 +327,7 @@ async fn write_stdin_wraps_daemon_unknown_session_as_unknown_process_id() {
         "write_stdin",
         Some(DEFAULT_TEST_TARGET),
         &format!(
-            "write_stdin failed: Unknown process id {}",
+            "unknown_session (not_found): The exec session is unknown. Unknown process id {}",
             started.structured_content["session_id"].as_str().unwrap()
         ),
     );
@@ -358,7 +368,7 @@ async fn write_stdin_keeps_session_after_retryable_daemon_error() {
         &first,
         "write_stdin",
         Some(DEFAULT_TEST_TARGET),
-        "request_timeout (timeout): temporary failure",
+        "request_timeout (timeout): The request timed out. temporary failure",
     );
     assert!(first.contains("request_timeout"));
 

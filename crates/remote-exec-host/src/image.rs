@@ -41,11 +41,11 @@ pub async fn read_image_local(
         .resolve_from(cwd.path(), &req.path, SandboxAccess::Read)
         .map_err(ImageError::from)?;
     let path = resolved_path.path();
-    let metadata = authority
+    let path_metadata = authority
         .stat(&resolved_path)
         .await
         .map_err(|err| metadata_error(path, err))?;
-    if !metadata.is_file() {
+    if !path_metadata.is_file() {
         return Err(
             ImageError::not_file(format!("image path `{}` is not a file", path.display()))
                 .with_fact("path", ExtensionValue::string(path.to_string_lossy()))
@@ -53,13 +53,12 @@ pub async fn read_image_local(
         );
     }
 
-    check_bytes(path, metadata.len(), MAX_IMAGE_BYTES)?;
+    check_bytes(path, path_metadata.len(), MAX_IMAGE_BYTES)?;
     let mut file = authority
         .open_read(&resolved_path)
         .await
         .map_err(|err| read_error(path, err))?;
-    let metadata = file.metadata().await.map_err(|err| read_error(path, err))?;
-    check_bytes(path, metadata.len(), MAX_IMAGE_BYTES)?;
+    let source_metadata = file.metadata().await.map_err(|err| read_error(path, err))?;
     let mut bytes = crate::bounded_read::read_up_to(&mut file, 32)
         .await
         .map_err(|err| read_error(path, err))?;
@@ -69,8 +68,8 @@ pub async fn read_image_local(
     } else {
         MAX_SOURCE_BYTES
     };
-    check_bytes(path, metadata.len(), limit)?;
-    bytes.reserve_exact((metadata.len() as usize).saturating_sub(bytes.len()));
+    check_bytes(path, source_metadata.len(), limit)?;
+    bytes.reserve_exact((source_metadata.len() as usize).saturating_sub(bytes.len()));
     // Metadata is only an early rejection. The actual read has its own budget
     // so a growing file cannot turn this into an unbounded allocation.
     let mut remaining = (&mut file).take(limit + 1 - bytes.len() as u64);

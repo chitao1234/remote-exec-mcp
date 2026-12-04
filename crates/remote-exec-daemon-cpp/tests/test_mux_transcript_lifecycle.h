@@ -162,7 +162,7 @@ void test_transcript_cancelled_queued_open_and_store_wait_have_no_side_effect() 
         fixture.open(5U, "replaced-open", false);
         on_loop(fixture.loop, [&]() {
             fixture.session->on_stream_reset(3U);
-            fixture.lease->valid.store(false);
+            fixture.lease->revoke();
         });
         const std::weak_ptr<MuxSession> weak = fixture.session;
         on_loop(fixture.loop, [&]() {
@@ -256,6 +256,12 @@ void test_transcript_persist_failure_does_not_ack_and_reopen_retries_metadata() 
     TEST_ASSERT_EQ((fixture.store->retained_bytes_for_broker(fixture.broker->principal)), (5U));
     test_fs::remove_all(blocker);
     fixture.open(5U, "persist", true, remote_exec::wire::TranscriptOpenMode::Resume);
+    TEST_ASSERT_EQ(
+        (TranscriptGapReason::from_storage("sink_outage").kind),
+        (TranscriptGapReason::Kind::SinkOutage)
+    );
+    const auto unknown_reason = TranscriptGapReason::from_storage("future_gap_reason");
+    TEST_ASSERT_EQ((unknown_reason.stored_value()), ("future_gap_reason"));
     fixture.append(5U, 0U, "saved");
     TEST_ASSERT_EQ((fixture.reply(5U).kind), (MessageKind::TranscriptAck));
     TEST_ASSERT_EQ(
@@ -373,7 +379,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
             TEST_ASSERT(store.perform(
                 "owner",
                 "shared",
-                [old_owner]() { return !old_owner->expired.load(); },
+                [old_owner]() { return !old_owner->is_expired(); },
                 [&](TranscriptStore::Locked& locked) {
                     old_entered.set_value();
                     release.wait();
@@ -384,7 +390,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
             ));
         });
         TEST_ASSERT_EQ((entered.wait_for(std::chrono::seconds(3))), (std::future_status::ready));
-        old_owner->expired.store(true);
+        old_owner->expire();
         std::atomic<bool> replacement_ran(false);
         std::thread replacement([&]() {
             TEST_ASSERT(store.perform("owner", "shared", {}, [&](TranscriptStore::Locked& locked) {
@@ -402,7 +408,7 @@ void test_transcript_expired_owner_does_not_cancel_an_accepted_store_operation()
         TEST_ASSERT(!store.perform(
             "owner",
             "shared",
-            [old_owner]() { return !old_owner->expired.load(); },
+            [old_owner]() { return !old_owner->is_expired(); },
             [&](TranscriptStore::Locked&) { TEST_ASSERT(false); }
         ));
     }
@@ -469,7 +475,14 @@ void test_transcript_append_checkpoint_recovery_and_bulk_trim_keep_a_plain_file(
             (read_text_file(root / "@746573742d62726f6b6572" / "append.log")),
             ("abcdef")
         );
-        TEST_ASSERT(store.record_gap("test-broker", "append", 6U, 10U, "sink_outage", &error));
+        TEST_ASSERT(store.record_gap(
+            "test-broker",
+            "append",
+            6U,
+            10U,
+            TranscriptGapReason(TranscriptGapReason::Kind::SinkOutage),
+            &error
+        ));
         TEST_ASSERT(store.append("test-broker", "append", 10U, "ghij", &error));
         TEST_ASSERT_EQ(
             (read_text_file(root / "@746573742d62726f6b6572" / "append.log")),
@@ -656,7 +669,14 @@ void test_transcript_broker_quota_counts_physical_bytes_and_keeps_global_cap() {
         TranscriptOpenResult opened;
         TEST_ASSERT(store.create_session("gap-owner", "gap", &opened, &error));
         TEST_ASSERT(store.append("gap-owner", "gap", 0U, "abc", &error));
-        TEST_ASSERT(store.record_gap("gap-owner", "gap", 3U, 1000U, "sink_outage", &error));
+        TEST_ASSERT(store.record_gap(
+            "gap-owner",
+            "gap",
+            3U,
+            1000U,
+            TranscriptGapReason(TranscriptGapReason::Kind::SinkOutage),
+            &error
+        ));
         TEST_ASSERT(store.append("gap-owner", "gap", 1000U, "defg", &error));
         TEST_ASSERT_EQ((store.retained_bytes_for_broker("gap-owner")), (7U));
         TEST_ASSERT(store.append("gap-owner", "gap", 1004U, "hijk", &error));
@@ -854,7 +874,7 @@ void test_transcript_create_conflict_is_a_stream_error_and_resume_remains_usable
     fixture.open(5U, "collision", false);
     const auto rejected = fixture.reply(5U);
     TEST_ASSERT_EQ((rejected.kind), (MessageKind::Error));
-    const auto error = decode_tlv<remote_exec::wire::Error>(rejected.body);
+    const auto error = decode_tlv<remote_exec::wire::ErrorReply>(rejected.body);
     TEST_ASSERT(error.code == "transcript_exists" && error.kind == "conflict");
     fixture.append(3U, 0U, "kept");
     TEST_ASSERT_EQ((fixture.reply(3U).kind), (MessageKind::TranscriptAck));
@@ -900,7 +920,7 @@ void test_transcript_open_sink_continues_after_retention_and_reports_retained_ba
     const auto missing = fixture.reply(7U);
     TEST_ASSERT_EQ((missing.kind), (MessageKind::Error));
     TEST_ASSERT_EQ(
-        (decode_tlv<remote_exec::wire::Error>(missing.body).code),
+        (decode_tlv<remote_exec::wire::ErrorReply>(missing.body).code),
         ("transcript_not_found")
     );
     TEST_ASSERT(!test_fs::exists(owner / "unavailable.log"));
@@ -927,7 +947,7 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
                  }()));
     const auto missing = fixture.reply(3U);
     TEST_ASSERT_EQ((missing.kind), (MessageKind::Error));
-    const auto missing_error = decode_tlv<remote_exec::wire::Error>(missing.body);
+    const auto missing_error = decode_tlv<remote_exec::wire::ErrorReply>(missing.body);
     TEST_ASSERT(missing_error.code == "transcript_not_found" && missing_error.kind == "not_found");
     TEST_ASSERT(!test_fs::exists(owner / "expired-read.log"));
 
@@ -959,7 +979,7 @@ void test_transcript_missing_archive_is_distinct_from_a_damaged_pair() {
         const auto damaged = fixture.reply(request.first);
         TEST_ASSERT_EQ((damaged.kind), (MessageKind::Error));
         TEST_ASSERT_EQ(
-            (decode_tlv<remote_exec::wire::Error>(damaged.body).code),
+            (decode_tlv<remote_exec::wire::ErrorReply>(damaged.body).code),
             ("internal_error")
         );
     }

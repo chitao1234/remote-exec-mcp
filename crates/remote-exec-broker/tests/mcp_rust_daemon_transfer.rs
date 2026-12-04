@@ -385,13 +385,10 @@ async fn transfer_files_fail_reports_partial_committed_roots() {
         .await;
 
     assert!(result.is_error, "{}", result.text_output());
-    assert_eq!(
-        result.structured_content["error"]["details"]["destination_state"],
-        "partial"
-    );
-    let committed = result.structured_content["error"]["details"]["committed_paths"]
-        .as_array()
-        .unwrap();
+    let outcome = &result.structured_content["transfer"]["destination"];
+    assert_eq!(outcome["kind"], "snapshot");
+    assert_eq!(outcome["value"]["destination_state"], "partial");
+    let committed = outcome["value"]["committed_roots"].as_array().unwrap();
     assert_eq!(committed.len(), 1);
     assert_eq!(
         committed[0],

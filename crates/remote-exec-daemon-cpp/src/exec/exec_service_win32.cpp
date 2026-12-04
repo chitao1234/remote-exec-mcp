@@ -62,7 +62,7 @@ void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
             batch->acceptance = std::make_shared<ExecCaptureAcceptance>();
             if (!reader->begin(batch->acceptance))
                 break;
-            session_loop_->post([this, session, batch]() {
+            session->loop->post([this, session, batch]() {
                 session->capture = batch;
                 capture_output(session);
             });
@@ -71,7 +71,7 @@ void ExecService::attach_output(const std::shared_ptr<ExecSession>& session) {
             if (batch->eof || reader->abandoned())
                 break;
         }
-        session_loop_->post([this, session, reader]() {
+        session->loop->post([this, session, reader]() {
             if (reader->worker.joinable())
                 reader->worker.join();
             if (session->reader == reader)
@@ -104,7 +104,7 @@ void ExecService::finish_native_output(
             // whose final flush failed. The owner publishes CaptureFailed.
             session->process->cancel_output();
         }
-        session_loop_->post([this, session, work]() {
+        session->loop->post([this, session, work]() {
             if (work->worker.joinable())
                 work->worker.join();
             work->phase = ExecCleanupWork::Phase::Complete;
@@ -140,10 +140,13 @@ void ExecService::write_native_input(
 ) {
     work->phase = ExecControlWork::Phase::Running;
     const bool posted = pool_->post([this, session, work]() {
-        ExecRpcOutcome result = request_availability(session->owner, work->lease);
+        ExecRpcOutcome result = request_availability(work->lease);
         try {
             if (!result.has_error && work->interest->cancelled.load())
-                result = catalog_error("stdin_write_timeout", "stdin control was cancelled");
+                result = catalog_error(
+                    remote_exec::contract::RpcErrorCode::StdinWriteTimeout,
+                    "stdin control was cancelled"
+                );
             if (!result.has_error) {
                 work->input_started.store(true);
                 session->process->write_stdin(work->prepared->chars);
@@ -152,7 +155,7 @@ void ExecService::write_native_input(
         } catch (...) {
             result = outcome_from_exception("exec/write", std::current_exception());
         }
-        session_loop_->post([this, session, work, result]() {
+        session->loop->post([this, session, work, result]() {
             if (session->controls.empty() || session->controls.front() != work)
                 return;
             work->phase = ExecControlWork::Phase::Active;
@@ -169,7 +172,7 @@ void ExecService::write_native_input(
     if (!posted) {
         work->phase = ExecControlWork::Phase::WaitingPool;
         pool_->when_available([this, session, work]() {
-            session_loop_->post([this, session, work]() {
+            session->loop->post([this, session, work]() {
                 if (session->controls.empty() || session->controls.front() != work)
                     return;
                 work->phase = ExecControlWork::Phase::Active;

@@ -164,7 +164,8 @@ std::shared_ptr<TlsContext> make_tls_context(
     policy.allowed_broker_ids = allowed_broker_ids;
     policy.expected_broker_id = expected_broker_id;
     const auto result = std::make_shared<TlsContext>(context.get(), policy);
-    (void)context.release();
+    // TlsContext owns the pointer; release only relinquishes this temporary owner.
+    (void)context.release(); // NOLINT(bugprone-unused-return-value)
     return result;
 }
 
@@ -474,7 +475,7 @@ private:
     bool server_;
     bool handshake_done_;
     bool failed_;
-    enum class Continuation { None, Read, Write };
+    enum class Continuation : std::uint8_t { None, Read, Write };
     int want_; // Compatibility for serial reverse registration, never mux dispatch.
     Continuation continuation_;
     int read_wait_;
@@ -487,9 +488,6 @@ std::shared_ptr<Stream> make_tls_server_stream(
 ) {
     SSL* ssl = SSL_new(context->context());
     if (ssl == nullptr) {
-        if (ssl != nullptr) {
-            SSL_free(ssl);
-        }
         throw std::runtime_error(openssl_compat::error_string("creating TLS server stream"));
     }
     return std::make_shared<OpenSslStream>(std::move(socket), ssl, context, true);

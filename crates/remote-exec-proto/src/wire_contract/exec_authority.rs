@@ -4,7 +4,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{Error, ExecStartRequest};
+use super::{ErrorReply, ExecStartRequest};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -15,7 +15,7 @@ pub enum ProcessExit {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct CaptureFailure {
-    pub error: Error,
+    pub error: ErrorReply,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub process_exit: Option<ProcessExit>,
 }
@@ -51,7 +51,7 @@ pub enum ExecLossReason {
 pub struct ExecSourceLost {
     pub reason: ExecLossReason,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<Error>,
+    pub error: Option<ErrorReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_terminal: Option<SourceTerminal>,
 }
@@ -97,7 +97,7 @@ pub struct ExecProgress {
 /// A replay read failure does not rewrite an already committed source result.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ExecReadFailure {
-    pub error: Error,
+    pub error: ErrorReply,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub known_terminal: Option<SourceTerminal>,
 }

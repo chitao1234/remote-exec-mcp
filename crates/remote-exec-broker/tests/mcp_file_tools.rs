@@ -239,25 +239,32 @@ async fn enabled_file_read_formats_line_numbers_and_reminders() {
 }
 
 #[tokio::test]
-async fn remote_file_tools_forward_configured_byte_limit() {
+async fn remote_file_tools_keep_the_read_response_budget_at_the_broker() {
+    use remote_exec_proto::rpc::FileReadResponse;
+    use support::stub_daemon::StubFileReadResponse;
+
     let fixture = support::spawners::spawn_broker_with_stub_daemon_and_extra_config(
-        hidden_file_tools_config(),
+        &hidden_file_tools_config().replace("max_read_bytes = 1048576", "max_read_bytes = 8"),
     )
     .await;
 
-    fixture
-        .call_tool(
-            "read",
-            serde_json::json!({
-                "target": DEFAULT_TEST_TARGET,
-                "file_path": "sample.txt"
-            }),
-        )
-        .await;
+    let request = serde_json::json!({"target": DEFAULT_TEST_TARGET, "file_path": "sample.txt"});
+    let rejected = fixture.raw_call_tool("read", request.clone()).await;
+    assert!(rejected.is_error);
     assert_eq!(
-        fixture.last_file_read_request().await.unwrap().max_bytes,
-        1048576
+        rejected.structured_content["error"]["code"],
+        "file_too_large"
     );
+    fixture
+        .set_file_read_response(StubFileReadResponse::Success(FileReadResponse {
+            output: "1: short".into(),
+            lines_returned: 1,
+            total_lines: Some(1),
+            eof: true,
+        }))
+        .await;
+    let read = fixture.call_tool("read", request).await;
+    assert_eq!(read.text_output(), "1: short");
 
     fixture
         .call_tool(
@@ -265,13 +272,13 @@ async fn remote_file_tools_forward_configured_byte_limit() {
             serde_json::json!({
                 "target": DEFAULT_TEST_TARGET,
                 "file_path": "sample.txt",
-                "content": "updated\n"
+                "content": "updated content\n"
             }),
         )
         .await;
     assert_eq!(
-        fixture.last_file_write_request().await.unwrap().max_bytes,
-        1048576
+        fixture.last_file_write_request().await.unwrap().content,
+        "updated content\n"
     );
 
     fixture
@@ -286,8 +293,8 @@ async fn remote_file_tools_forward_configured_byte_limit() {
         )
         .await;
     assert_eq!(
-        fixture.last_file_edit_request().await.unwrap().max_bytes,
-        1048576
+        fixture.last_file_edit_request().await.unwrap().new_string,
+        "after"
     );
     fixture.shutdown().await;
 }
@@ -533,6 +540,19 @@ async fn enabled_read_returns_a_small_range_from_a_large_file() {
     let mut source = vec![b'x'; 2 * 1024 * 1024];
     source.extend_from_slice(b"\nselected\nmore\n");
     std::fs::write(path, source).unwrap();
+    let oversized = fixture
+        .raw_call_tool(
+            "read",
+            serde_json::json!({
+                "target":"local", "file_path":"large.txt", "limit":1,
+            }),
+        )
+        .await;
+    assert!(oversized.is_error);
+    assert_eq!(
+        oversized.structured_content["error"]["code"],
+        "file_too_large"
+    );
     let result = fixture
         .call_tool(
             "read",

@@ -1,12 +1,12 @@
 #include "runtime/reactor_server.h"
 #include "platform/platform_macro.h"
+#include <cstdint>
 #include <mutex>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <sstream>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -16,6 +16,7 @@
 #include "core/event_loop.h"
 #include "core/exception_message.h"
 #include "core/logging.h"
+#include "core/uuid.h"
 #include "exec/exec_service.h"
 #include "exec/process_session.h"
 #include "mux/handshake_codec.h"
@@ -34,7 +35,6 @@
 namespace {
 
 const int MAX_ACCEPTS_PER_EVENT = 64;
-const unsigned long REVERSE_REGISTRATION_TIMEOUT_MS = 15000UL;
 const std::size_t REVERSE_PREFACE_BYTES = remote_exec::contract::kProtocolPrefaceBytes;
 const std::size_t REVERSE_HEADER_BYTES = REVERSE_PREFACE_BYTES + 4U;
 const std::size_t MAX_REVERSE_REGISTRATION_BYTES =
@@ -82,18 +82,15 @@ bool split_host_port(const std::string& address, std::string* host, std::string*
 }
 
 std::string make_instance_id() {
-    std::ostringstream out;
-    out << platform::monotonic_ms();
-    return out.str();
-}
-
-DaemonCapabilities reactor_capabilities(const DaemonConfig& config) {
-    DaemonCapabilities capabilities = detect_daemon_capabilities(config);
-    capabilities.supports_exec = config.allow_exec;
-    capabilities.supports_pty = process_session_supports_pty();
-    capabilities.supports_port_forward = true;
-    capabilities.supports_file_tools = true;
-    return capabilities;
+    const std::string uuid = generate_uuid();
+    std::string instance_id = "inst_";
+    instance_id.reserve(instance_id.size() + 32U);
+    for (const char value : uuid) {
+        if (value != '-') {
+            instance_id.push_back(value);
+        }
+    }
+    return instance_id;
 }
 
 SOCKET create_listener_socket(const DaemonConfig& config) {
@@ -149,7 +146,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         std::string service;
         std::size_t diagnostic_index;
     };
-    enum State {
+    enum State : std::uint8_t {
         Connecting,
         Handshaking,
         WritingRegistration,
@@ -254,7 +251,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         next_address = 0U;
         state = Connecting;
         std::shared_ptr<ReverseConn> self = shared_from_this();
-        arm_timer();
+        arm_timer(server->config_.reverse_connect_timeout_ms, "reverse broker DNS timed out");
         if (!server->pool_->post([self, endpoint, attempt]() {
                 SocketAddressQuery query;
                 query.family = AF_UNSPEC;
@@ -323,7 +320,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
                 socket.reset();
                 continue;
             }
-            arm_timer();
+            arm_timer(
+                server->config_.reverse_connect_timeout_ms,
+                "reverse broker TCP connect timed out"
+            );
             return;
         }
         fail(
@@ -399,7 +399,7 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             fail("failed to register reverse stream with event loop", false);
             return;
         }
-        arm_timer();
+        arm_timer(server->config_.tls_handshake_timeout_ms, "reverse TLS handshake timed out");
         on_handshake();
     }
 
@@ -414,7 +414,10 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
             return;
         }
         state = WritingRegistration;
-        arm_timer();
+        arm_timer(
+            server->config_.reverse_registration_timeout_ms,
+            "reverse broker registration timed out"
+        );
         on_write();
     }
 
@@ -608,22 +611,15 @@ struct ReverseConn : public std::enable_shared_from_this<ReverseConn> {
         server->reverse_attempt_finished(false);
     }
 
-    void arm_timer() {
+    void arm_timer(unsigned long timeout_ms, const char* failure) {
         cancel_timer();
         std::weak_ptr<ReverseConn> weak = shared_from_this();
-        const auto timeout = state == Handshaking ? server->config_.tls_handshake_timeout_ms
-                                                  : REVERSE_REGISTRATION_TIMEOUT_MS;
         timer = server->loops_[0]->add_timer(
-            platform::monotonic_deadline_after_ms(timeout),
-            [weak](EventLoop::TimerKey fired) {
+            platform::monotonic_deadline_after_ms(timeout_ms),
+            [weak, failure](const EventLoop::TimerKey& fired) {
                 std::shared_ptr<ReverseConn> conn = weak.lock();
                 if (conn && conn->timer.consume(fired)) {
-                    conn->fail(
-                        conn->state == Handshaking
-                            ? "reverse TLS handshake timed out"
-                            : "reverse broker connect or registration timed out",
-                        false
-                    );
+                    conn->fail(failure, false);
                 }
             }
         );
@@ -677,7 +673,7 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
     metadata_.hostname = platform::hostname();
     metadata_.default_shell =
         platform::resolve_default_shell(config_.default_shell, config_.windows_posix_root);
-    metadata_.capabilities = reactor_capabilities(config_);
+    metadata_.capabilities = detect_daemon_capabilities(config_);
     sandbox_.enabled = config_.sandbox_configured;
     if (sandbox_.enabled) {
         sandbox_.compiled =
@@ -696,6 +692,10 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         metadata_.default_shell,
         config_.allow_login_shell
     );
+    std::vector<EventLoop*> mux_loops;
+    mux_loops.reserve(loops_.size());
+    for (const auto& loop : loops_)
+        mux_loops.push_back(loop.get());
     exec_.reset(new ExecService(
         exec_request,
         config_.target,
@@ -707,14 +707,10 @@ ReactorServer::ReactorServer(const DaemonConfig& config)
         pool_.get(),
         config_.exec_replay,
         config_.daemon_id.empty() ? config_.target : config_.daemon_id,
-        config_.max_sessions_per_broker
+        config_.max_sessions_per_broker,
+        mux_loops
     ));
-    mux_rpc_.reset(new MuxRpc(config_, metadata_, sandbox_));
-    std::vector<EventLoop*> mux_loops;
-    mux_loops.reserve(loops_.size());
-    for (std::size_t i = 0; i < loops_.size(); ++i) {
-        mux_loops.push_back(loops_[i].get());
-    }
+    mux_rpc_.reset(new MuxRpc(config_, metadata_, paths));
 #ifdef REMOTE_EXEC_CPP_HAS_TRANSCRIPT_SINK
     if (!config_.exec_output_dir.empty()) {
         TranscriptStore::Config transcript_config;
@@ -934,7 +930,7 @@ void ReactorServer::schedule_transcript_maintenance() {
             : std::min<std::uint64_t>(60U, config_.exec_output_ttl_seconds) * 1000U;
     transcript_maintenance_timer_ = loops_[0]->add_timer(
         platform::monotonic_ms() + interval,
-        [this](EventLoop::TimerKey fired) {
+        [this](const EventLoop::TimerKey& fired) {
             if (!transcript_maintenance_timer_.consume(fired))
                 return;
             if (shutting_down_.load())
@@ -958,7 +954,7 @@ void ReactorServer::schedule_reverse_connect() {
     }
     reverse_retry_timer_ = loops_[0]->add_timer(
         platform::monotonic_ms() + config_.reverse_reconnect_ms,
-        [this](EventLoop::TimerKey fired) {
+        [this](const EventLoop::TimerKey& fired) {
             if (!reverse_retry_timer_.consume(fired))
                 return;
             if (!shutting_down_.load() && !reverse_mux_active_

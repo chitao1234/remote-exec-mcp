@@ -15,20 +15,37 @@
 // A connection after expiry receives a different owner object.
 struct MuxBrokerOwner {
     explicit MuxBrokerOwner(const std::string& value)
-        : principal(value), token(generate_uuid()), expired(false) {}
+        : principal(value), token(generate_uuid()), expired_(false) {}
+    bool is_expired() const { return expired_.load(); }
+    void expire() { expired_.store(true); }
     const std::string principal;
     const std::string token;
-    std::atomic<bool> expired;
+
+private:
+    std::atomic<bool> expired_;
 };
 
 // The lifetime of one installed transport. Queued work must hold this lease,
 // not merely the principal's longer retained-resource owner.
 struct MuxConnectionLease {
+    // A query result derived from the lease and its retained-resource owner,
+    // never a separately maintained lifecycle.
+    enum class Availability { Available, Disconnected, OwnerExpired };
+
     MuxConnectionLease(std::uint64_t value, const std::shared_ptr<MuxBrokerOwner>& broker)
-        : id(value), owner(broker), valid(true) {}
+        : id(value), owner(broker), valid_(true) {}
+    Availability availability() const {
+        if (!owner || owner->is_expired())
+            return Availability::OwnerExpired;
+        return valid_.load() ? Availability::Available : Availability::Disconnected;
+    }
+    bool available() const { return availability() == Availability::Available; }
+    void revoke() { valid_.store(false); }
     const std::uint64_t id;
     const std::shared_ptr<MuxBrokerOwner> owner;
-    std::atomic<bool> valid;
+
+private:
+    std::atomic<bool> valid_;
 };
 
 // Per-owner forward admission. Transcript storage and retained-byte accounting

@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use remote_exec_mux::{FrameError, FrameRead, FrameWrite};
 use remote_exec_proto::error::Error as DomainError;
-use remote_exec_proto::generated::contract::MessageKind;
+use remote_exec_proto::generated::contract::{MessageKind, PROTOCOL_MAJOR};
 use remote_exec_proto::generated::messages::TlvMessage;
 use remote_exec_proto::id_tlv::extensions::ExtensionValue;
 use remote_exec_proto::public::{TransferDestinationMode, TransferEndpoint};
 use remote_exec_proto::rpc::RpcErrorCode;
 use remote_exec_proto::transfer::{
-    TransferCompression, TransferDestinationSymlinkMode, TransferSourceType,
+    TransferCompression, TransferDestinationSymlinkMode, TransferFailure, TransferReply,
+    TransferSourceType,
 };
 use remote_exec_proto::wire_contract::{
     DestinationState, ExportOpen, ImportOpen, Root, RootKind, TransferAccept, TransferComplete,
@@ -24,7 +25,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::daemon_client::DaemonClientError;
-use crate::daemon_link::DaemonLink;
+use crate::daemon_link::{DaemonLink, TransferImportError};
 
 use super::TransferPlanRequest;
 
@@ -83,9 +84,9 @@ pub(super) async fn execute_stream_transfer(
             }
         } => endpoints?,
     };
+    let destination_minor = destination_endpoint.link.protocol_minor();
     if request.destination_symlink_mode == TransferDestinationSymlinkMode::Follow
-        && destination_endpoint.link.protocol_minor()
-            < remote_exec_proto::transfer::TRANSFER_DESTINATION_SYMLINK_MODE_MINOR
+        && destination_minor < remote_exec_proto::transfer::TRANSFER_DESTINATION_SYMLINK_MODE_MINOR
     {
         return Err(transfer_failure(
             RpcErrorCode::TransferDestinationUnsupported,
@@ -94,6 +95,14 @@ pub(super) async fn execute_stream_transfer(
             "destination_symlink_mode_unsupported",
         )
         .with_target(destination_target)
+        .with_extension(
+            "unsupported_feature",
+            ExtensionValue::string("destination_symlink_mode=follow"),
+        )
+        .with_extension(
+            "protocol_version",
+            ExtensionValue::string(format!("{PROTOCOL_MAJOR}.{destination_minor}")),
+        )
         .into());
     }
     let compression = if state.enable_transfer_compression
@@ -137,10 +146,13 @@ pub(super) async fn execute_stream_transfer(
     let (mut destination, accept) = tokio::select! {
         _ = cancel.cancelled() => return Err(unconfirmed(cancelled(), None).into()),
         result = destination_endpoint.link.open_transfer_import(&import_open, destination_endpoint.deadline) => {
-            result.map_err(|error| {
-                let authoritative = matches!(&error, DaemonClientError::Rpc { .. });
-                let error = client_error(error, "destination", "setup");
-                if authoritative { error } else { unconfirmed(error, None) }
+            result.map_err(|error| match error {
+                TransferImportError::Failure(failure) => anyhow::Error::new(failure),
+                TransferImportError::Client(error) => {
+                    let authoritative = matches!(&error, DaemonClientError::Rpc { .. });
+                    let error = client_error(error, "destination", "setup");
+                    if authoritative { anyhow::Error::new(error) } else { anyhow::Error::new(unconfirmed(error, None)) }
+                }
             })?
         }
     };
@@ -219,7 +231,7 @@ async fn relay<
     accept: &TransferAccept,
     cancel: CancellationToken,
     cleanup_timeout: Duration,
-) -> Result<TransferComplete, DomainError> {
+) -> Result<TransferComplete, TransferFailure> {
     let source_minor = FrameRead::protocol_minor(&source);
     let destination_minor = FrameRead::protocol_minor(&destination);
     let initial = queue_tlv::<msg::TransferAccept, _>(&mut source, accept, source_minor);
@@ -240,7 +252,7 @@ async fn relay<
             // Dropping the source resets it; no producer continues after abort.
             source.take();
             if !abort_queued && !destination.frame_pending() {
-                let wire = error.to_wire_facts();
+                let wire = remote_exec_mux::domain_to_wire(error);
                 if let Err(cleanup_error) =
                     queue_tlv::<msg::Error, _>(&mut destination, &wire, destination_minor)
                 {
@@ -273,16 +285,14 @@ async fn relay<
         };
         match event {
             Event::Destination(Ok((MessageKind::Error, body))) => {
-                let mut result = decode_wire_error(&body, destination_minor)
-                    .unwrap_or_else(|error| unconfirmed(error, None));
-                if abort_queued && result.message.is_empty() {
-                    if let Some(cause) = failure.filter(|cause| {
-                        cause.code == result.code && cause.details == result.details
-                    }) {
-                        result.message = cause.message;
-                    }
-                }
-                return Err(result);
+                return Err(match TransferReply::decode(&body, destination_minor) {
+                    Ok(TransferReply::Failure(failure)) => failure,
+                    Ok(TransferReply::Error(error)) => unconfirmed(error, None),
+                    Err(error) => unconfirmed(
+                        invalid_transfer_frame("invalid_transfer_error", MessageKind::Error, error),
+                        None,
+                    ),
+                });
             }
             Event::Destination(Ok((MessageKind::TransferComplete, body))) => {
                 let mut complete: TransferComplete =
@@ -394,9 +404,10 @@ async fn relay<
                             )),
                         }
                     }
-                    MessageKind::Error => {
-                        Err(decode_wire_error(&body, source_minor).unwrap_or_else(|error| error))
-                    }
+                    MessageKind::Error => Err(match TransferReply::decode(&body, source_minor) {
+                        Ok(reply) => reply.into_cause(),
+                        Err(error) => invalid_transfer_frame("invalid_transfer_error", kind, error),
+                    }),
                     other => Err(invalid_transfer_kind(
                         "unexpected_transfer_source_frame",
                         other,
@@ -449,7 +460,7 @@ fn invalid_transfer_frame(
     kind: MessageKind,
     error: remote_exec_proto::id_tlv::value::CodecError,
 ) -> DomainError {
-    tracing::debug!(frame = kind.name(), %error, "invalid transfer source frame");
+    tracing::debug!(frame = kind.name(), %error, "invalid transfer frame");
     DomainError::new(RpcErrorCode::BadRequest, "")
         .with_operation("transfer")
         .with_extension("reason", ExtensionValue::string(reason))
@@ -475,53 +486,27 @@ fn queue_tlv<M: TlvMessage, W: FrameWrite>(
 }
 
 fn client_error(error: DaemonClientError, side: &str, phase: &str) -> DomainError {
-    match error {
-        DaemonClientError::Rpc { error } => error,
-        DaemonClientError::RequestTimeout(error) => crate::error_context::attach_native_io(
-            transfer_failure(RpcErrorCode::RequestTimeout, side, phase, "timeout"),
-            &error,
-        ),
-        DaemonClientError::Transport(error) => crate::error_context::attach_native_io(
-            transfer_failure(RpcErrorCode::DaemonUnavailable, side, phase, "transport"),
-            &error,
-        ),
-        DaemonClientError::ConnectionRejected(error) => crate::error_context::attach_native_io(
-            transfer_failure(
-                RpcErrorCode::DaemonUnavailable,
-                side,
-                phase,
-                "connection_rejected",
-            ),
-            &error,
-        ),
-        DaemonClientError::Decode(error) => crate::error_context::attach_native_io(
-            transfer_failure(RpcErrorCode::Internal, side, phase, "invalid_response"),
-            &error,
-        ),
-    }
+    crate::error_context::daemon_client_failure(
+        crate::error_context::TransportFailureContext {
+            operation: "transfer",
+            side,
+            phase,
+            frame_io_endpoint: None,
+        },
+        error,
+    )
 }
 
 fn frame_error(side: &str, phase: &str, error: FrameError) -> DomainError {
-    let (code, reason, io_error) = match error {
-        FrameError::Eof => (RpcErrorCode::DaemonUnavailable, "eof", None),
-        FrameError::Truncated => (RpcErrorCode::DaemonUnavailable, "truncated", None),
-        FrameError::Io(error) => (RpcErrorCode::DaemonUnavailable, "io", Some(error)),
-        FrameError::Unusable => (RpcErrorCode::DaemonUnavailable, "unusable", None),
-        FrameError::UnexpectedInput => (RpcErrorCode::BadRequest, "unexpected_input", None),
-        FrameError::TooLarge => (RpcErrorCode::BadRequest, "frame_too_large", None),
-        FrameError::InvalidKind => (RpcErrorCode::BadRequest, "invalid_kind", None),
-        FrameError::InvalidVarint => (RpcErrorCode::BadRequest, "invalid_length", None),
-        FrameError::UnsupportedMinor { .. } => {
-            (RpcErrorCode::BadRequest, "unsupported_message", None)
-        }
-        FrameError::Encode(_) => (RpcErrorCode::Internal, "frame_encode", None),
-        FrameError::WritePending => (RpcErrorCode::Internal, "write_pending", None),
-    };
-    let mut result = transfer_failure(code, side, phase, reason);
-    if let Some(error) = io_error {
-        result = remote_exec_proto::system_error::with_io(result, None, &error);
-    }
-    result
+    crate::error_context::frame_failure(
+        crate::error_context::TransportFailureContext {
+            operation: "transfer",
+            side,
+            phase,
+            frame_io_endpoint: None,
+        },
+        error,
+    )
 }
 
 fn transfer_failure(code: RpcErrorCode, side: &str, phase: &str, reason: &str) -> DomainError {
@@ -543,8 +528,8 @@ fn invalid_transfer_state(reason: &str) -> DomainError {
     transfer_failure(RpcErrorCode::BadRequest, "destination", "validate", reason)
 }
 
-fn unconfirmed(error: DomainError, cleanup_error: Option<DomainError>) -> DomainError {
-    error.with_transfer_unconfirmed(cleanup_error.as_ref())
+fn unconfirmed(error: DomainError, cleanup_error: Option<DomainError>) -> TransferFailure {
+    TransferFailure::unconfirmed(error, cleanup_error)
 }
 
 async fn endpoint(
@@ -630,16 +615,6 @@ fn cancelled() -> DomainError {
         "relay",
         "caller_cancelled",
     )
-}
-
-fn decode_wire_error(body: &[u8], minor: u16) -> Result<DomainError, DomainError> {
-    message_codec::decode::<msg::Error>(body, minor)
-        .map(|error| remote_exec_proto::transfer::error_from_wire(&error))
-        .map_err(|_| {
-            DomainError::new(RpcErrorCode::BadRequest, "")
-                .with_operation("transfer")
-                .with_extension("reason", ExtensionValue::string("invalid_transfer_error"))
-        })
 }
 
 #[cfg(test)]

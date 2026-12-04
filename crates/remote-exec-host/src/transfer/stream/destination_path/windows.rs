@@ -12,8 +12,8 @@ impl EntryNames {
         path: &Path,
         _metadata: &fs::Metadata,
         _metadata_limit: u64,
-    ) -> io::Result<OsString> {
-        windows_entry_name(path)
+    ) -> Result<OsString, crate::error::TransferError> {
+        windows_entry_name(path).map_err(|error| super::destination_path_error_at(path, error))
     }
 
     pub(super) fn remember(&mut self, _path: &Path) -> io::Result<()> {

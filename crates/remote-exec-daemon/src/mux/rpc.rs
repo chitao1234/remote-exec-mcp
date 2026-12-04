@@ -300,7 +300,6 @@ mod tests {
                     &FileWriteStart {
                         path: path.to_string_lossy().into_owned(),
                         content_bytes: 26,
-                        max_bytes: 1024,
                     },
                     request.protocol_minor(),
                 )

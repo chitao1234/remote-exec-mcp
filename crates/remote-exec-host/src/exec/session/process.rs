@@ -220,7 +220,11 @@ mod tests {
         let failure = output.capture_error().unwrap();
         assert_eq!(failure.code.as_str(), "internal_error");
         assert_eq!(failure.operation.as_deref(), Some("exec_wait"));
-        assert!(failure.message.is_empty());
+        assert!(!failure.message.is_empty());
+        assert_eq!(
+            failure.system.as_ref().and_then(|system| system.os_code),
+            Some(nix::libc::ECHILD)
+        );
     }
 
     #[tokio::test]

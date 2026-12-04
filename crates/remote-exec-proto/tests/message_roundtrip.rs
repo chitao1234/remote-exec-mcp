@@ -58,13 +58,32 @@ fn tlv_duplicate_field_rejections<M: TlvMessage>(name: &str)
 where
     M::Payload: Serialize + DeserializeOwned,
 {
+    let legacy_id = match M::KIND {
+        MessageKind::FileReadRequest => Some(4),
+        MessageKind::FileWriteStart => Some(3),
+        MessageKind::FileEditRequest => Some(5),
+        _ => None,
+    };
     for fixture in samples(name) {
         let payload: M::Payload = serde_json::from_value(fixture.clone())
             .unwrap_or_else(|error| panic!("{name} fixture: {error}"));
         let encoded = message_codec::encode::<M>(&payload, MAX_PROTOCOL_MINOR).unwrap();
         let body = encoded.body().to_vec();
+        if let Some(id) = legacy_id {
+            // Old peers require this trailing u64. New peers skip the payload,
+            // even when it cannot be decoded as a u64.
+            let mut field = vec![id as u8, 4];
+            field.extend(uvarint(4 * 1024 * 1024));
+            let mut other = body.strip_suffix(field.as_slice()).unwrap().to_vec();
+            assert!(message_codec::decode::<M>(&other, MAX_PROTOCOL_MINOR).is_ok());
+            other.extend([id as u8, 0]);
+            assert!(message_codec::decode::<M>(&other, MAX_PROTOCOL_MINOR).is_ok());
+        }
         let mut reader = Reader::new(&body);
         while let Some(field) = reader.next_field().unwrap() {
+            if Some(field.id) == legacy_id {
+                continue;
+            }
             let mut malformed = body.clone();
             malformed.extend(uvarint(u64::from(field.id)));
             malformed.extend(uvarint(field.payload.len() as u64));

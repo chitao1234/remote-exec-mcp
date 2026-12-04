@@ -83,8 +83,8 @@ public:
     OwnedBytes take_envelope(std::uint16_t minor) {
         if (!message_allowed(kind_, minor))
             throw std::invalid_argument("message kind requires a newer protocol minor");
-        if (frame_.size() - prefix_ >= remote_exec::contract::message_max_envelope_bytes(kind_))
-            return {};
+        if (frame_.empty())
+            throw std::logic_error("encoded message was already consumed");
         return std::move(frame_);
     }
 #ifdef REMOTE_EXEC_CPP_TESTING
@@ -106,22 +106,6 @@ EncodedMessage encode_message(
     std::uint16_t minor
 ) {
     return EncodedMessage::typed<Kind>(value, minor);
-}
-
-template <>
-inline EncodedMessage encode_message<remote_exec::contract::MessageKind::Error>(
-    const remote_exec::wire::Error& value,
-    std::uint16_t minor
-) {
-    auto facts = value;
-    facts.message.clear();
-    if (facts.transfer.has && facts.transfer.value.cleanup_error.has)
-        facts.transfer.value.cleanup_error.value.message.clear();
-    if (facts.forward_cleanup.has) {
-        for (auto& side : facts.forward_cleanup.value.unconfirmed)
-            side.error.message.clear();
-    }
-    return EncodedMessage::typed<remote_exec::contract::MessageKind::Error>(facts, minor);
 }
 
 template <remote_exec::contract::MessageKind Kind>

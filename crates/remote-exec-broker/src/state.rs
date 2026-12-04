@@ -98,13 +98,16 @@ pub(crate) struct StartedExecStream {
     pub(crate) yield_policy: remote_exec_proto::wire_contract::ExecYieldPolicy,
 }
 
-pub(crate) struct ExecSessionWrite {
-    pub(crate) response: ExecControlResponse,
-}
-
-enum ExecEndpoint {
-    Configured(String),
-    AwaitingIdentity,
+enum DaemonEndpoint<'a> {
+    Configured {
+        name: &'a str,
+        target: &'a TargetHandle,
+    },
+    Verified {
+        name: String,
+        target: VerifiedTarget<'a>,
+    },
+    AwaitingIdentity(Vec<(&'a str, &'a TargetHandle)>),
     Removed,
 }
 
@@ -371,9 +374,12 @@ impl BrokerState {
         records.iter().map(admin_session).collect()
     }
 
-    pub(crate) fn admin_session(&self, session_id: &str) -> Option<crate::admin::AdminSession> {
+    pub(crate) fn admin_session(
+        &self,
+        session_id: &str,
+    ) -> Result<crate::admin::AdminSession, Error> {
         self.sessions
-            .snapshot(session_id)
+            .resolve_session(session_id)
             .map(|record| admin_session(&record))
     }
 
@@ -381,7 +387,7 @@ impl BrokerState {
         &self,
         session_id: &str,
     ) -> anyhow::Result<crate::admin::AdminStopResult> {
-        let status = self.sessions.request_stop(session_id).await?;
+        let (session_id, status) = self.sessions.request_stop(session_id).await?;
         let status = match status {
             crate::session_store::StopRequestStatus::Accepted => {
                 crate::admin::AdminStopStatus::Accepted
@@ -393,10 +399,7 @@ impl BrokerState {
                 crate::admin::AdminStopStatus::AlreadyFinished
             }
         };
-        Ok(crate::admin::AdminStopResult {
-            session_id: session_id.to_string(),
-            status,
-        })
+        Ok(crate::admin::AdminStopResult { session_id, status })
     }
 
     pub(crate) fn connection_watchers(
@@ -436,11 +439,7 @@ impl BrokerState {
         self.configured_target(name)?.resolve_ready().await
     }
 
-    fn normalize_target_result<T>(
-        &self,
-        _name: &str,
-        result: Result<T, DaemonClientError>,
-    ) -> anyhow::Result<T> {
+    fn normalize_target_result<T>(result: Result<T, DaemonClientError>) -> anyhow::Result<T> {
         result.map_err(DaemonClientError::into_anyhow)
     }
 
@@ -461,15 +460,9 @@ impl BrokerState {
         requested_target: Option<&str>,
         wants_control: bool,
     ) -> anyhow::Result<SessionRecord> {
-        let record = self.sessions.get(session_id).await.ok_or_else(|| {
-            Error::new(
-                RpcErrorCode::UnknownSession,
-                format!(
-                    "write_stdin failed: {}",
-                    unknown_process_id_message(session_id)
-                ),
-            )
-        })?;
+        let record = self
+            .sessions
+            .record_for_request(session_id, wants_control)?;
         crate::request_context::set_current_target(&record.target);
         if let Some(target) = requested_target {
             let handle = self.configured_target(target)?;
@@ -483,17 +476,6 @@ impl BrokerState {
                 "session does not belong to target `{target}`"
             );
         }
-        if record.intent.is_some() {
-            if wants_control {
-                return Err(Error::new(RpcErrorCode::ExecSessionClosing, "").into());
-            }
-            return Err(Error::new(
-                RpcErrorCode::UnknownSession,
-                format!("session `{session_id}` is being retired"),
-            )
-            .into());
-        }
-        self.sessions.record_use(session_id);
         Ok(record)
     }
 
@@ -542,7 +524,7 @@ impl BrokerState {
             )
             .into());
         }
-        self.normalize_target_result(name, target.patch_apply(req).await)
+        Self::normalize_target_result(target.patch_apply(req).await)
     }
 
     pub(crate) async fn image_read(
@@ -559,7 +541,7 @@ impl BrokerState {
             )
             .into());
         }
-        self.normalize_target_result(name, target.image_read(req).await)
+        Self::normalize_target_result(target.image_read(req).await)
     }
 
     async fn view_transcript_for(
@@ -601,84 +583,102 @@ impl BrokerState {
 
     /// Resolve the unique configured target for a stable daemon principal.
     pub(crate) async fn target_for_daemon_id(&self, daemon_id: &str) -> Option<String> {
-        for (name, target) in &self.targets {
-            if target
-                .cached_daemon_info()
-                .await
-                .is_some_and(|info| info.daemon_id == daemon_id)
-            {
-                return Some(name.clone());
-            }
+        match self.classify_daemon_endpoint(daemon_id).await {
+            DaemonEndpoint::Configured { name, .. } => Some(name.to_owned()),
+            DaemonEndpoint::AwaitingIdentity(_) | DaemonEndpoint::Removed => None,
+            DaemonEndpoint::Verified { .. } => unreachable!("classification is cache-only"),
         }
-        None
     }
 
-    /// Resolve a saved principal during cold startup. Unknown candidates are
-    /// observed concurrently and the matching identity releases the caller
-    /// immediately; unrelated slow endpoints do not form another startup barrier.
+    /// Classify an identity using only already-cached facts. Configured daemon
+    /// identities win over unverified candidates; an unverified candidate is
+    /// never evidence that a saved endpoint was removed.
+    async fn classify_daemon_endpoint<'a>(&'a self, daemon_id: &str) -> DaemonEndpoint<'a> {
+        let mut candidates = Vec::new();
+        for (name, target) in &self.targets {
+            match target.cached_daemon_info().await {
+                Some(info) if info.daemon_id == daemon_id => {
+                    return DaemonEndpoint::Configured { name, target };
+                }
+                None if target.could_resolve_daemon(daemon_id) => {
+                    candidates.push((name.as_str(), target));
+                }
+                _ => {}
+            }
+        }
+        if candidates.is_empty() {
+            DaemonEndpoint::Removed
+        } else {
+            DaemonEndpoint::AwaitingIdentity(candidates)
+        }
+    }
+
+    /// Resolve a cached classification. Unknown candidates are observed
+    /// concurrently and the matching identity releases the caller immediately;
+    /// unrelated slow endpoints do not form another startup barrier.
+    async fn resolve_daemon_endpoint<'a>(
+        &'a self,
+        daemon_id: &str,
+        endpoint: DaemonEndpoint<'a>,
+    ) -> anyhow::Result<DaemonEndpoint<'a>> {
+        use futures_util::{StreamExt, stream::FuturesUnordered};
+        match endpoint {
+            DaemonEndpoint::Configured { name, .. } => {
+                let target = self.verified_target(name).await?;
+                anyhow::ensure!(
+                    target.info().daemon_id == daemon_id,
+                    "daemon binding changed while connecting"
+                );
+                Ok(DaemonEndpoint::Verified {
+                    name: name.to_owned(),
+                    target,
+                })
+            }
+            DaemonEndpoint::AwaitingIdentity(candidates) => {
+                let pending = FuturesUnordered::new();
+                for (name, target) in candidates {
+                    pending.push(async move { (name, target.resolve_ready().await) });
+                }
+                tokio::pin!(pending);
+                let mut unavailable = None;
+                while let Some((name, resolved)) = pending.next().await {
+                    match resolved {
+                        Ok(target) if target.info().daemon_id == daemon_id => {
+                            return Ok(DaemonEndpoint::Verified {
+                                name: name.to_owned(),
+                                target,
+                            });
+                        }
+                        Ok(_) => {}
+                        Err(error) => unavailable = Some(error),
+                    }
+                }
+                if let Some(error) = unavailable {
+                    return Err(error.context(
+                        "saved daemon identity is not verified yet; recovery remains pending",
+                    ));
+                }
+                Ok(DaemonEndpoint::Removed)
+            }
+            endpoint @ (DaemonEndpoint::Verified { .. } | DaemonEndpoint::Removed) => Ok(endpoint),
+        }
+    }
+
+    /// Resolve a saved principal during cold startup.
     async fn ready_target_for_daemon(
         &self,
         daemon_id: &str,
     ) -> anyhow::Result<Option<(String, VerifiedTarget<'_>)>> {
-        use futures_util::{StreamExt, stream::FuturesUnordered};
-        if let Some(name) = self.target_for_daemon_id(daemon_id).await {
-            let target = self.verified_target(&name).await?;
-            anyhow::ensure!(
-                target.info().daemon_id == daemon_id,
-                "daemon binding changed while connecting"
-            );
-            return Ok(Some((name, target)));
-        }
-        let candidates = FuturesUnordered::new();
-        for (name, target) in &self.targets {
-            if target.cached_daemon_info().await.is_none() && target.could_resolve_daemon(daemon_id)
-            {
-                candidates.push(async move { (name, target.resolve_ready().await) });
+        match self
+            .resolve_daemon_endpoint(daemon_id, self.classify_daemon_endpoint(daemon_id).await)
+            .await?
+        {
+            DaemonEndpoint::Verified { name, target } => Ok(Some((name, target))),
+            DaemonEndpoint::Removed => Ok(None),
+            DaemonEndpoint::Configured { .. } | DaemonEndpoint::AwaitingIdentity(_) => {
+                unreachable!("resolution returns only verified or removed endpoints")
             }
         }
-        tokio::pin!(candidates);
-        let mut unavailable = None;
-        while let Some((name, resolved)) = candidates.next().await {
-            match resolved {
-                Ok(target) if target.info().daemon_id == daemon_id => {
-                    return Ok(Some((name.clone(), target)));
-                }
-                Ok(_) => {}
-                Err(error) => unavailable = Some(error),
-            }
-        }
-        if let Some(error) = unavailable {
-            return Err(error
-                .context("saved daemon identity is not verified yet; recovery remains pending"));
-        }
-        Ok(None)
-    }
-
-    async fn exec_endpoint(&self, daemon_id: &str) -> ExecEndpoint {
-        let mut awaiting_identity = false;
-        for (name, target) in &self.targets {
-            match target.cached_daemon_info().await {
-                Some(info) if info.daemon_id == daemon_id => {
-                    return ExecEndpoint::Configured(name.clone());
-                }
-                None if target.could_resolve_daemon(daemon_id) => awaiting_identity = true,
-                _ => {}
-            }
-        }
-        if awaiting_identity {
-            ExecEndpoint::AwaitingIdentity
-        } else {
-            ExecEndpoint::Removed
-        }
-    }
-
-    pub(crate) async fn target_daemon_identity(
-        &self,
-        name: &str,
-    ) -> anyhow::Result<(String, String)> {
-        let target = self.verified_target(name).await?;
-        let info = target.info();
-        Ok((info.daemon_id.clone(), info.daemon_instance_id.clone()))
     }
 
     /// None means that the verified daemon has a new instance. Unavailable or
@@ -686,7 +686,7 @@ impl BrokerState {
     async fn resolve_session_target(
         &self,
         record: &SessionRecord,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Option<(String, VerifiedTarget<'_>)>> {
         let (name, target) = self
             .ready_target_for_daemon(&record.daemon_id)
             .await?
@@ -708,7 +708,7 @@ impl BrokerState {
         if daemon_instance_id != &record.daemon_instance_id {
             return Ok(None);
         }
-        Ok(Some(name))
+        Ok(Some((name, target)))
     }
 
     async fn transcript_endpoint_for(
@@ -989,30 +989,33 @@ impl BrokerState {
             .await;
     }
 
-    pub(crate) async fn exec_view(
-        &self,
-        public_session_id: &str,
-    ) -> Result<Option<std::sync::Arc<crate::exec_transcripts::ExecView>>, Error> {
-        self.exec_view_inner(public_session_id, false).await
-    }
-
     async fn exec_view_inner(
         &self,
         public_session_id: &str,
         allow_evicting: bool,
     ) -> Result<Option<std::sync::Arc<crate::exec_transcripts::ExecView>>, Error> {
-        let Some(transcripts) = self.exec_transcripts.as_ref() else {
-            return Ok(None);
-        };
         let Some(record) = self.sessions.get(public_session_id).await else {
             return Ok(None);
         };
-        if record.intent.is_some() && !allow_evicting {
+        self.exec_view_for_record(&record, allow_evicting).await
+    }
+
+    pub(crate) async fn exec_view_for_record(
+        &self,
+        record: &SessionRecord,
+        allow_evicting: bool,
+    ) -> Result<Option<std::sync::Arc<crate::exec_transcripts::ExecView>>, Error> {
+        let Some(transcripts) = self.exec_transcripts.as_ref() else {
+            return Ok(None);
+        };
+        if !allow_evicting && self.sessions.check_use(&record.session_id, false).is_err() {
             return Ok(None);
         }
+        let record = record.clone();
+        let public_session_id = record.session_id.clone();
         let state = self.clone();
         transcripts
-            .get_or_start(public_session_id, async move {
+            .get_or_start(&public_session_id, async move {
                 state.prepare_exec_resume(record).await
             })
             .await
@@ -1021,7 +1024,7 @@ impl BrokerState {
 
     async fn prepare_exec_resume(
         &self,
-        mut record: SessionRecord,
+        record: SessionRecord,
     ) -> Result<
         crate::exec_transcripts::ExecRuntimeStart,
         crate::exec_transcripts::ExecInitializationFailure,
@@ -1030,48 +1033,59 @@ impl BrokerState {
         let unavailable = |message: &str| {
             ExecInitializationFailure::retry(Error::new(RpcErrorCode::DaemonUnavailable, message))
         };
+        // This runs only when creating/recovering an observer, not on ordinary
+        // writes. Restore from current committed progress, since the request's
+        // routing snapshot may predate delivery or completion.
+        let mut record = self
+            .sessions
+            .snapshot(&record.session_id)
+            .ok_or_else(|| unavailable("execution session was removed before observer recovery"))?;
         let transcripts = self
             .exec_transcripts
             .as_ref()
             .ok_or_else(|| unavailable("exec transcript recovery is unavailable"))?;
-        if record.completion.is_none()
-            && matches!(
-                self.exec_endpoint(&record.daemon_id).await,
-                ExecEndpoint::AwaitingIdentity
-            )
-        {
-            self.ready_target_for_daemon(&record.daemon_id)
+        let endpoint = self.classify_daemon_endpoint(&record.daemon_id).await;
+        let endpoint = match (record.completion.is_none(), endpoint) {
+            (true, endpoint @ DaemonEndpoint::AwaitingIdentity(_)) => self
+                .resolve_daemon_endpoint(&record.daemon_id, endpoint)
                 .await
                 .map_err(|error| {
                     unavailable(&format!("execution endpoint is unavailable: {error:#}"))
-                })?;
-        }
-        let endpoint = self.exec_endpoint(&record.daemon_id).await;
-        let backend = match endpoint {
-            ExecEndpoint::Configured(name) => {
-                if record.target != name {
-                    self.sessions
-                        .rebind_target(&record.session_id, &name)
-                        .await
-                        .map_err(|error| {
-                            unavailable(&format!("cannot update recovered exec target: {error:#}"))
-                        })?;
-                    record.target = name.clone();
-                }
-                Some(self.targets[&name].backend())
+                })?,
+            (_, endpoint) => endpoint,
+        };
+        let (target_name, backend) = match endpoint {
+            DaemonEndpoint::Configured { name, target } => {
+                (Some(name.to_owned()), Some(target.backend()))
             }
-            ExecEndpoint::AwaitingIdentity if record.completion.is_some() => self
-                .targets
-                .get(&record.target)
-                .filter(|target| target.could_resolve_daemon(&record.daemon_id))
-                .map(|target| target.backend()),
-            ExecEndpoint::AwaitingIdentity => {
+            DaemonEndpoint::Verified { name, target } => (Some(name), Some(target.backend())),
+            DaemonEndpoint::AwaitingIdentity(candidates) if record.completion.is_some() => {
+                match candidates
+                    .into_iter()
+                    .find(|(name, _)| *name == record.target)
+                {
+                    Some((name, target)) => (Some(name.to_owned()), Some(target.backend())),
+                    None => (None, None),
+                }
+            }
+            DaemonEndpoint::AwaitingIdentity(_) => {
                 return Err(unavailable(
                     "execution endpoint identity is not verified yet; recovery remains pending",
                 ));
             }
-            ExecEndpoint::Removed => None,
+            DaemonEndpoint::Removed => (None, None),
         };
+        if let Some(name) = target_name {
+            if record.target != name {
+                self.sessions
+                    .rebind_target(&record.session_id, &name)
+                    .await
+                    .map_err(|error| {
+                        unavailable(&format!("cannot update recovered exec target: {error:#}"))
+                    })?;
+                record.target = name;
+            }
+        }
         let transcript = self.view_transcript_for(&record).await.map_err(|error| {
             unavailable(&format!("exec archive endpoint is unavailable: {error:#}"))
         })?;
@@ -1099,39 +1113,17 @@ impl BrokerState {
 
     pub(crate) async fn write_exec_session(
         &self,
-        public_session_id: &str,
-        requested_target: Option<&str>,
+        record: &SessionRecord,
         chars: String,
         pty_size: Option<remote_exec_proto::rpc::ExecPtySize>,
-    ) -> anyhow::Result<ExecSessionWrite> {
-        let Some(mut record) = self.sessions.get(public_session_id).await else {
-            return Err(Error::new(
-                RpcErrorCode::UnknownSession,
-                format!(
-                    "write_stdin failed: {}",
-                    unknown_process_id_message(public_session_id)
-                ),
-            )
-            .into());
-        };
-        if record.intent.is_some() {
-            return Err(Error::new(RpcErrorCode::ExecSessionClosing, "").into());
-        }
-        let Some(target_name) = self.resolve_session_target(&record).await? else {
+    ) -> anyhow::Result<ExecControlResponse> {
+        let Some((target_name, target)) = self.resolve_session_target(record).await? else {
             return Err(Error::new(RpcErrorCode::ExecSessionLost, "").into());
         };
-        record.target = target_name.clone();
         crate::request_context::set_current_target(target_name.as_str());
-
-        if let Some(requested_target) = requested_target {
-            let (requested_daemon_id, _) = self.target_daemon_identity(requested_target).await?;
-            anyhow::ensure!(
-                requested_daemon_id == record.daemon_id,
-                "session does not belong to target `{requested_target}`"
-            );
-        }
-
-        let target = self.verified_target(&target_name).await?;
+        // The binding was resolved once by the caller. Only mutable authority
+        // needs rechecking after endpoint recovery; the snapshot is not a lease.
+        self.sessions.check_use(&record.session_id, true)?;
         let info = target.info();
         if !info.capabilities.supports_exec {
             return Err(Error::new(
@@ -1148,37 +1140,17 @@ impl BrokerState {
             chars,
             pty_size,
         };
-        let identity = (record.daemon_id.clone(), record.daemon_instance_id.clone());
         let link = target.link();
-        let current = target.info();
-        anyhow::ensure!(
-            current.daemon_id == identity.0,
-            "execution endpoint selects another daemon principal"
-        );
-        if current.daemon_instance_id != identity.1 {
-            return Err(Error::new(
-                RpcErrorCode::UnknownSession,
-                "execution daemon instance changed",
-            )
-            .into());
-        }
         let response = link.exec_write(&request, target.request_timeout()).await;
         let response = match response {
             Ok(response) => response,
             Err(err) if err.is_rpc_error_code(RpcErrorCode::UnknownSession) => {
-                return Err(Error::new(
-                    RpcErrorCode::UnknownSession,
-                    format!(
-                        "write_stdin failed: {}",
-                        unknown_process_id_message(&record.session_id)
-                    ),
-                )
-                .into());
+                return Err(unknown_process_error(&record.session_id).into());
             }
             Err(err) => return Err(err.into_anyhow()),
         };
 
-        Ok(ExecSessionWrite { response })
+        Ok(response)
     }
 
     async fn file_tool_target(&self, name: &str) -> anyhow::Result<VerifiedTarget<'_>> {
@@ -1200,7 +1172,7 @@ impl BrokerState {
         req: &FileReadRequest,
     ) -> anyhow::Result<FileReadResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(name, target.file_read(req).await)
+        Self::normalize_target_result(target.file_read(req, self.tools.file.max_read_bytes).await)
     }
 
     pub(crate) async fn file_write(
@@ -1209,7 +1181,7 @@ impl BrokerState {
         req: FileWriteRequest,
     ) -> anyhow::Result<FileWriteResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(name, target.file_write(req).await)
+        Self::normalize_target_result(target.file_write(req).await)
     }
 
     pub(crate) async fn file_edit(
@@ -1218,7 +1190,7 @@ impl BrokerState {
         req: FileEditRequest,
     ) -> anyhow::Result<FileEditResponse> {
         let target = self.file_tool_target(name).await?;
-        self.normalize_target_result(name, target.file_edit(req).await)
+        Self::normalize_target_result(target.file_edit(req).await)
     }
 
     pub(crate) async fn invalidate_target_exec_sessions(
@@ -1323,6 +1295,13 @@ pub(crate) fn unknown_process_id_message(session_id: &str) -> String {
     format!("Unknown process id {session_id}")
 }
 
+pub(crate) fn unknown_process_error(session_id: &str) -> Error {
+    Error::new(
+        RpcErrorCode::UnknownSession,
+        unknown_process_id_message(session_id),
+    )
+}
+
 #[cfg(test)]
 mod recovery_tests {
     use remote_exec_proto::wire_contract::*;
@@ -1379,7 +1358,7 @@ mod recovery_tests {
                 .await
                 .unwrap();
             let Err(error) = state
-                .write_exec_session(&record.session_id, None, "must not be sent".into(), None)
+                .write_exec_session(&record, "must not be sent".into(), None)
                 .await
             else {
                 panic!("stdin accepted a session with unavailable exec");
@@ -1389,6 +1368,32 @@ mod recovery_tests {
             } else {
                 let error = error.downcast_ref::<Error>().unwrap();
                 assert_eq!(error.code.as_str(), RpcErrorCode::ExecDisabled.wire_value());
+
+                // Resolved metadata remains a snapshot. Reusing it must still
+                // observe a later close/removal in the authority before send.
+                assert!(record.intent.is_none());
+                state
+                    .sessions
+                    .set_intent(&record.session_id, ExecCloseCause::Abandoned)
+                    .await
+                    .unwrap();
+                let error = state
+                    .write_exec_session(&record, "must not be sent".into(), None)
+                    .await
+                    .expect_err("stale snapshot ignored close intent");
+                assert_eq!(
+                    error.downcast_ref::<Error>().unwrap().code.as_str(),
+                    RpcErrorCode::ExecSessionClosing.wire_value()
+                );
+                state.sessions.remove(&record.session_id).await.unwrap();
+                let error = state
+                    .write_exec_session(&record, "must not be sent".into(), None)
+                    .await
+                    .expect_err("stale snapshot ignored removal");
+                assert_eq!(
+                    error.downcast_ref::<Error>().unwrap().code.as_str(),
+                    RpcErrorCode::UnknownSession.wire_value()
+                );
             }
             assert!(matches!(
                 inbound.try_recv(),
@@ -1672,8 +1677,8 @@ mod recovery_tests {
                 .unwrap();
             assert!(
                 matches!(
-                    state.exec_endpoint("missing-daemon").await,
-                    super::ExecEndpoint::AwaitingIdentity
+                    state.classify_daemon_endpoint("missing-daemon").await,
+                    super::DaemonEndpoint::AwaitingIdentity(_)
                 ) == expected.is_none()
             );
             state.shutdown_connections().await;
@@ -1810,7 +1815,7 @@ mod recovery_tests {
                 .await
                 .unwrap();
             let view = restarted
-                .exec_view(&record.session_id)
+                .exec_view_for_record(&record, false)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1819,7 +1824,6 @@ mod recovery_tests {
             offered.accept();
             assert_eq!(fetch.text, "tail");
             assert_eq!(fetch.to_offset, 9);
-            assert_eq!(fetch.total_bytes, 9);
             assert!(!fetch.running);
             if terminal.is_some() {
                 assert_eq!(fetch.status, ExecViewStatus::Exited);

@@ -16,6 +16,8 @@
 // undefined. Builds without it keep the historical UTF-8-only behavior and do
 // not link the detector or the conversion tables at all.
 
+constexpr std::size_t MAX_ENCODING_SAMPLE_BYTES = 1024U * 1024U;
+
 #ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
 
 class LegacyEncodingDetector {

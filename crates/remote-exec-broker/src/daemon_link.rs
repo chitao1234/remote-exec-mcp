@@ -20,6 +20,7 @@ use remote_exec_proto::generated::contract::{MAX_PROTOCOL_MINOR, MIN_PROTOCOL_MI
 use remote_exec_proto::generated::messages::{Rpc, RpcRequest, RpcResponse, TlvMessage};
 use remote_exec_proto::id_tlv::value::{CodecError, Value};
 use remote_exec_proto::message_codec;
+use remote_exec_proto::transfer::{TransferFailure, TransferReply};
 use remote_exec_proto::wire_contract::{
     Activate, Activated, ExecOpen, ExecProgress, ExecRelease, ExecReleased, ExecResume, ExecStop,
     ExecStopped, ExecTakeover, ExportOpen, ForwardAccept, ForwardRegister, ForwardRegisterAck,
@@ -237,6 +238,18 @@ impl ForwardAcknowledgement for ForwardRemoveAck {
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum TransferImportError {
+    Client(DaemonClientError),
+    Failure(TransferFailure),
+}
+
+impl From<DaemonClientError> for TransferImportError {
+    fn from(error: DaemonClientError) -> Self {
+        Self::Client(error)
+    }
+}
+
 pub(crate) struct DaemonLink {
     handle: MuxHandle,
     protocol_minor: u16,
@@ -354,25 +367,23 @@ impl DaemonLink {
             + config.timeouts.connect_timeout()
             + config.timeouts.startup_probe_timeout();
         tokio::time::timeout_at(deadline, async {
-        let io = connect_transport(config, address).await?;
-        let mut link = Self::connect_io_owned(target_name, io, broker_id, deadline, Some(identity)).await?;
-        if let Some(expected_daemon_id) = &config.expected_daemon_id {
-            if &link.info.daemon_id != expected_daemon_id {
-                return Err(DaemonClientError::ConnectionRejected(anyhow::anyhow!(
-                    "daemon `{target_name}` welcomed as `{}` instead of expected `{expected_daemon_id}`",
-                    link.info.daemon_id
-                )));
-            }
-        }
-        link.initialize(target_name, config).await?;
-        let claim = identity.claim(&link.info.daemon_id)?;
-        link.activate().await?;
-        claim.commit();
-        identity.activate_candidate();
-        Ok(link)
-        }).await.map_err(|_| DaemonClientError::RequestTimeout(anyhow::anyhow!(
-            "daemon `{target_name}` connection admission timed out"
-        )))?
+            let io = connect_transport(config, address).await?;
+            let mut link =
+                Self::connect_io_owned(target_name, io, broker_id, deadline, Some(identity))
+                    .await?;
+            link.initialize(target_name, config).await?;
+            let claim = identity.claim(&link.info.daemon_id)?;
+            link.activate().await?;
+            claim.commit();
+            identity.activate_candidate();
+            Ok(link)
+        })
+        .await
+        .map_err(|_| {
+            DaemonClientError::RequestTimeout(anyhow::anyhow!(
+                "daemon `{target_name}` connection admission timed out"
+            ))
+        })?
     }
 
     pub(crate) async fn initialize(
@@ -441,6 +452,7 @@ impl DaemonLink {
         let mut close_on_cancel = CandidateClose(Some(handle.clone()));
         let forward_routes = Arc::new(Mutex::new(HashMap::new()));
 
+        let handshake_started = tokio::time::Instant::now();
         let (control, welcome) = tokio::time::timeout_at(deadline, async {
             let mut control = handle.open_stream().await?;
             write_hello(
@@ -460,7 +472,10 @@ impl DaemonLink {
         .map_err(|_| {
             transport_error(
                 target_name,
-                anyhow::anyhow!("mux handshake timed out after {CONTROL_TIMEOUT:?}"),
+                anyhow::anyhow!(
+                    "mux handshake timed out at its connection admission deadline after {:?}",
+                    handshake_started.elapsed()
+                ),
             )
         })?
         .map_err(|error| match error {
@@ -625,7 +640,12 @@ impl DaemonLink {
                         .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
                     Ok((stream, roots))
                 }
-                MessageKind::Error => Err(transfer_wire_error(&body, minor)),
+                MessageKind::Error => match TransferReply::decode(&body, minor) {
+                    Ok(reply) => Err(DaemonClientError::Rpc {
+                        error: reply.into_cause(),
+                    }),
+                    Err(error) => Err(DaemonClientError::Decode(error.into())),
+                },
                 other => Err(DaemonClientError::Decode(anyhow::anyhow!(
                     "unexpected transfer export response {}",
                     other.name()
@@ -642,7 +662,7 @@ impl DaemonLink {
         &self,
         open: &ImportOpen,
         deadline: tokio::time::Instant,
-    ) -> Result<(TrackedMuxStream, TransferAccept), DaemonClientError> {
+    ) -> Result<(TrackedMuxStream, TransferAccept), TransferImportError> {
         let minor = self.protocol_minor;
         tokio::time::timeout_at(deadline, async {
             let mut stream = self.open_stream().await?;
@@ -655,14 +675,20 @@ impl DaemonLink {
             match kind {
                 MessageKind::TransferAccept => {
                     let accept = message_codec::decode::<msg::TransferAccept>(&body, minor)
-                        .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
+                        .map_err(|error| DaemonClientError::Decode(error.into()))?;
                     Ok((stream, accept))
                 }
-                MessageKind::Error => Err(transfer_wire_error(&body, minor)),
+                MessageKind::Error => match TransferReply::decode(&body, minor)
+                    .map_err(|error| DaemonClientError::Decode(error.into()))?
+                {
+                    TransferReply::Error(error) => Err(DaemonClientError::Rpc { error }.into()),
+                    TransferReply::Failure(failure) => Err(TransferImportError::Failure(failure)),
+                },
                 other => Err(DaemonClientError::Decode(anyhow::anyhow!(
                     "unexpected transfer import response {}",
                     other.name()
-                ))),
+                ))
+                .into()),
             }
         })
         .await
@@ -713,7 +739,7 @@ impl DaemonLink {
                 Ok(Some((stream, result)))
             }
             MessageKind::Error => {
-                let error: remote_exec_proto::wire_contract::Error =
+                let error: remote_exec_proto::wire_contract::ErrorReply =
                     message_codec::decode::<msg::Error>(&body, minor)
                         .map_err(|error| DaemonClientError::Decode(anyhow::Error::from(error)))?;
                 Err(DaemonClientError::Rpc {
@@ -1199,16 +1225,31 @@ impl DaemonLink {
     pub(crate) async fn file_read_with_timeout(
         &self,
         request: &remote_exec_proto::rpc::FileReadRequest,
+        max_response_bytes: u64,
         deadline: tokio::time::Instant,
         idle_timeout: Duration,
     ) -> Result<remote_exec_proto::rpc::FileReadResponse, DaemonClientError> {
         let (mut stream, mut abort) = self
             .open_read_request::<msg::FileReadRequest>(request, deadline, idle_timeout)
             .await?;
-        let result = remote_exec_mux::file::read_file_response(&mut stream, request.max_bytes)
-            .await
-            .map_err(map_streaming_error);
-        finish_terminal_result(&mut abort, &mut stream, result, "file read RPC").await
+        let result =
+            remote_exec_mux::file::read_file_response(&mut stream, max_response_bytes).await;
+        if let Err(RpcError::Local(error)) = result {
+            // The producer may still be sending. The abort guard resets this stream.
+            return Err(DaemonClientError::Rpc {
+                error: error.with_extension(
+                    "path",
+                    remote_exec_proto::id_tlv::extensions::ExtensionValue::string(&request.path),
+                ),
+            });
+        }
+        finish_terminal_result(
+            &mut abort,
+            &mut stream,
+            result.map_err(map_streaming_error),
+            "file read RPC",
+        )
+        .await
     }
 
     pub(crate) async fn file_write_with_timeout(
@@ -1598,15 +1639,6 @@ fn hex_id(bytes: &[u8; 16]) -> String {
     text
 }
 
-fn transfer_wire_error(body: &[u8], minor: u16) -> DaemonClientError {
-    match message_codec::decode::<msg::Error>(body, minor) {
-        Ok(error) => DaemonClientError::Rpc {
-            error: remote_exec_proto::transfer::error_from_wire(&error),
-        },
-        Err(error) => DaemonClientError::Decode(anyhow::Error::from(error)),
-    }
-}
-
 fn remote_wire_error(body: &[u8], minor: u16) -> DaemonClientError {
     match message_codec::decode::<msg::Error>(body, minor) {
         Ok(error) => DaemonClientError::Rpc {
@@ -1834,6 +1866,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mux_handshake_timeout_reports_the_passed_admission_deadline() {
+        let (io, _peer) = tokio::io::duplex(64 * 1024);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(40);
+        let result =
+            DaemonLink::connect_io_until("short-deadline-daemon", Box::new(io), "broker", deadline)
+                .await;
+        let error = match result {
+            Ok(_) => panic!("silent peer must reach the supplied deadline"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("connection admission deadline"),
+            "{message}"
+        );
+        assert!(message.contains("mux handshake timed out"), "{message}");
+        assert!(
+            !message.contains(&format!("{CONTROL_TIMEOUT:?}")),
+            "message must not report the unrelated control timeout: {message}"
+        );
+    }
+
+    #[tokio::test]
     async fn file_read_times_out_before_the_first_response_byte() {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (_handle, mut inbound, _state) =
@@ -1879,8 +1934,8 @@ mod tests {
                     path: "slow.txt".to_string(),
                     offset: None,
                     limit: 1,
-                    max_bytes: 1024,
                 },
+                1024,
                 tokio::time::Instant::now() + Duration::from_millis(50),
                 Duration::from_millis(50),
             )
@@ -2163,14 +2218,15 @@ mod tests {
                 broker_common_name: "remote-exec-broker".to_string(),
                 daemon_specs: vec![DaemonCertSpec {
                     target: "builder-a".to_string(),
-                    daemon_id: Some("daemon-a".to_string()),
+                    daemon_id: "00000000-0000-4000-8000-0000000000b1".to_string(),
                     sans: vec![SubjectAltName::Dns("localhost".to_string())],
                 }],
             },
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let mut daemon = daemon_config(tempdir.path(), addr, "daemon-a");
+        let mut daemon =
+            daemon_config(tempdir.path(), addr, "00000000-0000-4000-8000-0000000000b1");
         daemon.transport = remote_exec_daemon::config::DaemonTransport::Tls;
         daemon.tls = Some(remote_exec_daemon::config::TlsConfig {
             cert_pem: certs.daemon_cert,
@@ -2199,7 +2255,7 @@ mod tests {
             skip_server_name_verification: false,
             pinned_server_cert_pem: None,
             expected_daemon_name: Some("builder-a".to_string()),
-            expected_daemon_id: Some("daemon-a".to_string()),
+            expected_daemon_id: Some("00000000-0000-4000-8000-0000000000b1".to_string()),
         };
         let rejected = DaemonLink::connect_candidate(
             "builder-a",
@@ -2216,7 +2272,7 @@ mod tests {
         let link = DaemonLink::connect("builder-a", &config, "broker-test")
             .await
             .unwrap();
-        assert_eq!(link.daemon_id(), "daemon-a");
+        assert_eq!(link.daemon_id(), "00000000-0000-4000-8000-0000000000b1");
 
         let _ = shutdown_tx.send(());
         let _ = server.await;
@@ -2324,7 +2380,7 @@ mod tests {
 
 #[cfg(test)]
 mod instance_id_tests {
-    use super::hex_id;
+    use super::{hex_id, metadata_instance_id};
 
     #[test]
     fn welcome_instance_id_renders_the_startup_id_shape() {
@@ -2332,10 +2388,9 @@ mod instance_id_tests {
             0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
             0xcd, 0xef,
         ];
-        assert_eq!(
-            format!("inst_{}", hex_id(&bytes)),
-            "inst_0123456789abcdef0123456789abcdef"
-        );
+        let value = format!("inst_{}", hex_id(&bytes));
+        assert_eq!(value, "inst_0123456789abcdef0123456789abcdef");
+        assert_eq!(metadata_instance_id(&value), bytes);
     }
 }
 
@@ -2671,7 +2726,7 @@ fn map_streaming_error(error: RpcError) -> DaemonClientError {
 
 fn map_rpc_error(error: RpcError) -> DaemonClientError {
     match error {
-        RpcError::Remote(error) => DaemonClientError::Rpc { error },
+        RpcError::Remote(error) | RpcError::Local(error) => DaemonClientError::Rpc { error },
         RpcError::Transport(error) => DaemonClientError::Transport(error.into()),
         RpcError::Protocol(message) => DaemonClientError::Decode(anyhow::anyhow!(message)),
     }

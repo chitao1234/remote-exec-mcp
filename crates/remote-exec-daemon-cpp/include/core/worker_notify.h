@@ -11,7 +11,7 @@ template <typename Work, typename Resume>
 void when_available_on(
     BlockingPool& pool,
     EventLoop& loop,
-    std::weak_ptr<Work> work,
+    const std::weak_ptr<Work>& work,
     const Resume& resume
 ) {
     EventLoop* owner = &loop;

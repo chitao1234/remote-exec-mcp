@@ -31,5 +31,5 @@ void MuxOwnership::release_forward(const std::string& broker_id) {
 }
 
 void MuxOwnership::expire_owner(const std::shared_ptr<MuxBrokerOwner>& owner) {
-    owner->expired.store(true);
+    owner->expire();
 }

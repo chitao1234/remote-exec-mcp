@@ -608,7 +608,7 @@ allow = {allow}
     );
 
     assert_eq!(err.wire_code(), "sandbox_denied");
-    assert!(err.message.is_empty());
+    assert!(!err.message.is_empty());
 }
 
 #[cfg(unix)]

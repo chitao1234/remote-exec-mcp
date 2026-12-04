@@ -9,7 +9,9 @@ use std::path::{Component, Path, PathBuf};
 
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::rpc::RpcErrorCode;
-use remote_exec_proto::transfer::{TransferCompression, TransferLimits, TransferOverwrite};
+use remote_exec_proto::transfer::{
+    TransferCompression, TransferFailure, TransferLimits, TransferOverwrite,
+};
 use remote_exec_proto::wire_contract::{
     DestinationState, EntryKind, EntryStart, ImportOpen, Root, RootKind, TransferAccept,
     TransferComplete, TransferDestinationSymlinkMode, TransferMode,
@@ -20,7 +22,9 @@ use tokio_util::sync::CancellationToken;
 use crate::{error::TransferError, sandbox::SandboxAccess};
 
 use super::TransferContext;
-use super::destination_path::{DestinationPaths, overlap, root_location};
+use super::destination_path::{
+    DestinationPaths, destination_path_error_at, overlap, root_location,
+};
 
 use crate::path_authority::{PathAuthority, PathAuthorizationCache};
 use crate::transfer::path::{destination_path_text, host_path};
@@ -51,15 +55,17 @@ enum WriterOperation {
     EndEntry,
     Finish,
     Stop(DomainError),
-    Wake,
 }
 
-struct WriterCommand {
-    operation: WriterOperation,
-    ack: oneshot::Sender<Result<(), DomainError>>,
+enum WriterCommand {
+    Operation {
+        operation: WriterOperation,
+        ack: Option<oneshot::Sender<Result<(), DomainError>>>,
+    },
+    Cancel,
 }
 
-type ImportOutcome = Result<TransferComplete, DomainError>;
+type ImportOutcome = Result<TransferComplete, TransferFailure>;
 
 /// Dropping the caller requests stopping; the supervised blocking worker owns
 /// closing files and publishing its immutable outcome after it actually exits.
@@ -71,7 +77,11 @@ pub struct ImportWriter {
 
 impl Drop for ImportWriter {
     fn drop(&mut self) {
-        self.cancel();
+        // Setting the token makes the worker stop before consuming any queued
+        // work. Dropping the sole sender below wakes an idle blocking_recv.
+        if self.outcome.borrow().is_none() {
+            self.stop.cancel();
+        }
     }
 }
 
@@ -101,21 +111,43 @@ impl ImportWriter {
         })
         .await
     }
+    /// Queue a data piece without waiting for its filesystem write to finish.
+    /// The caller observes write failures through `completed` while the
+    /// bounded command channel preserves ordering and backpressure.
+    pub async fn queue_data_piece(
+        &self,
+        bytes: Vec<u8>,
+        body_bytes: usize,
+        first: bool,
+        end: bool,
+    ) -> Result<(), DomainError> {
+        self.enqueue(WriterOperation::Data {
+            bytes,
+            body_bytes,
+            first,
+            end,
+        })
+        .await
+    }
     pub async fn end_entry(&self) -> Result<(), DomainError> {
         self.command(WriterOperation::EndEntry).await
     }
     pub async fn finish(&self) -> ImportOutcome {
-        self.command(WriterOperation::Finish).await?;
-        self.completed().await
+        match self.command(WriterOperation::Finish).await {
+            Ok(()) => self.completed().await,
+            Err(cause) => match self.completed().await {
+                Err(failure) => Err(failure),
+                Ok(snapshot) => Err(TransferFailure::with_snapshot(cause, snapshot)),
+            },
+        }
     }
     pub fn cancel(&self) {
+        if self.outcome.borrow().is_some() {
+            return;
+        }
         self.stop.cancel();
-        let (ack, _) = oneshot::channel();
         // Wake an idle blocking receiver. A full queue is already a wakeup.
-        let _ = self.command_tx.try_send(WriterCommand {
-            operation: WriterOperation::Wake,
-            ack,
-        });
+        let _ = self.command_tx.try_send(WriterCommand::Cancel);
     }
     pub async fn completed(&self) -> ImportOutcome {
         let mut outcome = self.outcome.clone();
@@ -124,43 +156,78 @@ impl ImportWriter {
                 return result;
             }
             if outcome.changed().await.is_err() {
-                return Err(DomainError::internal(
-                    RpcErrorCode::Internal,
-                    "transfer writer outcome unavailable",
+                return Err(TransferFailure::unconfirmed(
+                    DomainError::internal(
+                        RpcErrorCode::Internal,
+                        "transfer writer outcome unavailable",
+                    ),
+                    None,
                 ));
             }
         }
     }
-    pub async fn fail(&self, error: DomainError) -> DomainError {
+    pub async fn fail(&self, error: DomainError) -> TransferFailure {
         let _ = self.command(WriterOperation::Stop(error)).await;
         match self.completed().await {
             Err(error) => error,
-            Ok(summary) => remote_exec_proto::transfer::with_partial(
+            Ok(summary) => TransferFailure::with_snapshot(
                 DomainError::new(
                     RpcErrorCode::TransferFailed,
                     "transfer ended before failure was received",
                 ),
-                &summary,
+                summary,
             ),
         }
     }
     async fn command(&self, operation: WriterOperation) -> Result<(), DomainError> {
         if let Some(result) = self.outcome.borrow().as_ref() {
-            return result.clone().map(|_| ());
+            return result.clone().map(|_| ()).map_err(|failure| failure.cause);
         }
         let (ack, rx) = oneshot::channel();
         if self
             .command_tx
-            .send(WriterCommand { operation, ack })
+            .send(WriterCommand::Operation {
+                operation,
+                ack: Some(ack),
+            })
             .await
             .is_err()
         {
-            return self.completed().await.map(|_| ());
+            return self
+                .completed()
+                .await
+                .map(|_| ())
+                .map_err(|failure| failure.cause);
         }
         match rx.await {
             Ok(result) => result,
-            Err(_) => self.completed().await.map(|_| ()),
+            Err(_) => self
+                .completed()
+                .await
+                .map(|_| ())
+                .map_err(|failure| failure.cause),
         }
+    }
+    async fn enqueue(&self, operation: WriterOperation) -> Result<(), DomainError> {
+        if let Some(result) = self.outcome.borrow().as_ref() {
+            return result.clone().map(|_| ()).map_err(|failure| failure.cause);
+        }
+        if self
+            .command_tx
+            .send(WriterCommand::Operation {
+                operation,
+                ack: None,
+            })
+            .await
+            .is_err()
+        {
+            return self
+                .completed()
+                .await
+                .map(|_| ())
+                .map_err(|failure| failure.cause);
+        }
+        Ok(())
     }
 }
 
@@ -180,7 +247,7 @@ fn check_cancel(stop: &CancellationToken) -> Result<(), TransferError> {
 pub async fn prepare_import(
     context: &TransferContext,
     request: ImportOpen,
-) -> Result<(TransferAccept, ImportWriter), DomainError> {
+) -> Result<(TransferAccept, ImportWriter), TransferFailure> {
     let context = context.clone();
     let (command_tx, command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -191,8 +258,7 @@ pub async fn prepare_import(
         let plan = match prepare_plan(&context, request, &worker_stop) {
             Ok(plan) => plan,
             Err(error) => {
-                let error =
-                    remote_exec_proto::transfer::with_partial(error.into(), &empty_partial(false));
+                let error = TransferFailure::with_snapshot(error.into(), empty_partial(false));
                 let _ = ready_tx.send(Err(error.clone()));
                 return Err(error);
             }
@@ -208,9 +274,12 @@ pub async fn prepare_import(
     // keeps the blocking task owned until all in-flight filesystem calls return.
     tokio::spawn(async move {
         let result = task.await.unwrap_or_else(|error| {
-            Err(DomainError::internal(
-                RpcErrorCode::Internal,
-                format!("transfer writer task failed: {error}"),
+            Err(TransferFailure::unconfirmed(
+                DomainError::internal(
+                    RpcErrorCode::Internal,
+                    format!("transfer writer task failed: {error}"),
+                ),
+                None,
             ))
         });
         outcome_tx.send_replace(Some(result));
@@ -220,9 +289,12 @@ pub async fn prepare_import(
         stop,
         outcome,
     };
-    let accept = ready_rx
-        .await
-        .map_err(|_| DomainError::internal(RpcErrorCode::Internal, "transfer prepare stopped"))??;
+    let accept = ready_rx.await.map_err(|_| {
+        TransferFailure::unconfirmed(
+            DomainError::internal(RpcErrorCode::Internal, "transfer prepare stopped"),
+            None,
+        )
+    })??;
     Ok((accept, writer))
 }
 
@@ -680,9 +752,7 @@ enum CurrentEntry {
 }
 
 struct FileEntry {
-    rel_path: String,
     path: PathBuf,
-    size: u64,
     written: u64,
     file: fs::File,
     mode: Option<u32>,
@@ -713,12 +783,19 @@ impl Writer {
 
     fn run(&mut self, mut rx: mpsc::Receiver<WriterCommand>) -> ImportOutcome {
         while let Some(command) = rx.blocking_recv() {
-            if self.stop.is_cancelled() || command.ack.is_closed() {
+            let WriterCommand::Operation { operation, ack } = command else {
+                // Cancel is a control-plane wake, not a failed writer operation.
                 let error = self.failure(cancelled_error());
-                let _ = command.ack.send(Err(error.clone()));
+                return Err(error);
+            };
+            if self.stop.is_cancelled() || ack.as_ref().is_some_and(oneshot::Sender::is_closed) {
+                let error = self.failure(cancelled_error());
+                if let Some(ack) = ack {
+                    let _ = ack.send(Err(error.cause.clone()));
+                }
                 return Err(error);
             }
-            let result = match command.operation {
+            let result = match operation {
                 WriterOperation::BeginRoot(index, name) => self.begin_root(index, &name),
                 WriterOperation::BeginEntry(entry) => self.begin_entry(entry),
                 WriterOperation::Data {
@@ -730,25 +807,35 @@ impl Writer {
                 WriterOperation::EndEntry => self.end_entry(),
                 WriterOperation::Finish => {
                     let result = self.finish().map_err(|error| self.failure(error.into()));
-                    let _ = command
-                        .ack
-                        .send(result.as_ref().map(|_| ()).map_err(Clone::clone));
+                    if let Some(ack) = ack {
+                        let _ = ack.send(
+                            result
+                                .as_ref()
+                                .map(|_| ())
+                                .map_err(|failure| failure.cause.clone()),
+                        );
+                    }
                     return result;
                 }
                 WriterOperation::Stop(error) => {
                     let error = self.failure(error);
-                    let _ = command.ack.send(Err(error.clone()));
+                    if let Some(ack) = ack {
+                        let _ = ack.send(Err(error.cause.clone()));
+                    }
                     return Err(error);
                 }
-                WriterOperation::Wake => Err(TransferError::failed("transfer cancelled")),
             };
             match result {
                 Ok(()) => {
-                    let _ = command.ack.send(Ok(()));
+                    if let Some(ack) = ack {
+                        let _ = ack.send(Ok(()));
+                    }
                 }
                 Err(error) => {
                     let error = self.failure(error.into());
-                    let _ = command.ack.send(Err(error.clone()));
+                    if let Some(ack) = ack {
+                        let _ = ack.send(Err(error.cause.clone()));
+                    }
                     return Err(error);
                 }
             }
@@ -756,7 +843,7 @@ impl Writer {
         Err(self.failure(cancelled_error()))
     }
 
-    fn failure(&mut self, error: DomainError) -> DomainError {
+    fn failure(&mut self, error: DomainError) -> TransferFailure {
         self.current.take();
         // Best-effort mode restoration releases what this failed operation
         // still owns. It must not revise the already determined partial result.
@@ -775,7 +862,7 @@ impl Writer {
                 }
             }
         }
-        remote_exec_proto::transfer::with_partial(error, &partial)
+        TransferFailure::with_snapshot(error, partial)
     }
 
     fn begin_root(&mut self, root_index: u32, name: &str) -> Result<(), TransferError> {
@@ -833,9 +920,6 @@ impl Writer {
                 "transfer entry referenced an unknown root",
             ));
         }
-        if entry.size > self.plan.limits.max_entry_bytes {
-            return Err(TransferError::limit("max_entry_bytes"));
-        }
         self.entries_started = self
             .entries_started
             .checked_add(1)
@@ -850,8 +934,7 @@ impl Writer {
         let root = self.plan.root_paths[index].clone();
         let path = self
             .destination_paths
-            .entry(&root, &rel, self.plan.limits.max_entries)
-            .map_err(|error| destination_path_error_at(&root.join(&rel), error))?;
+            .entry(&root, &rel, self.plan.limits.max_entries)?;
         let actual_rel = path
             .strip_prefix(&root)
             .map_err(|_| TransferError::internal("destination escaped its root"))?;
@@ -917,9 +1000,7 @@ impl Writer {
                 let file = fs::File::create(&path)
                     .map_err(|error| destination_path_error_at(&path, error))?;
                 self.current = Some(CurrentEntry::File(FileEntry {
-                    rel_path: entry.rel_path,
                     path: path.clone(),
-                    size: entry.size,
                     written: 0,
                     file,
                     mode: entry.mode,
@@ -967,10 +1048,12 @@ impl Writer {
                 "transfer data arrived without a file entry",
             ));
         };
-        let entry_remaining = current
-            .size
+        let entry_remaining = self
+            .plan
+            .limits
+            .max_entry_bytes
             .checked_sub(current.written)
-            .ok_or_else(|| TransferError::invalid_sequence("entry exceeds declared bytes"))?;
+            .ok_or_else(|| TransferError::limit_exceeded("entry byte limit exhausted"))?;
         let total_remaining = self
             .plan
             .limits
@@ -980,9 +1063,7 @@ impl Writer {
         let data = match self.plan.compression {
             TransferCompression::None => {
                 if first && body_bytes as u64 > entry_remaining {
-                    return Err(TransferError::invalid_sequence(
-                        "transfer entry received more bytes than declared",
-                    ));
+                    return Err(TransferError::limit("max_entry_bytes"));
                 }
                 if first && body_bytes as u64 > total_remaining {
                     return Err(TransferError::limit("max_archive_bytes"));
@@ -1008,9 +1089,7 @@ impl Writer {
             }
         };
         if data.len() as u64 > entry_remaining {
-            return Err(TransferError::invalid_sequence(
-                "transfer entry received more bytes than declared",
-            ));
+            return Err(TransferError::limit("max_entry_bytes"));
         }
         if data.len() as u64 > total_remaining {
             return Err(TransferError::limit("max_archive_bytes"));
@@ -1044,12 +1123,6 @@ impl Writer {
             TransferError::invalid_sequence("transfer entry ended without starting")
         })? {
             CurrentEntry::File(mut current) => {
-                if current.written != current.size {
-                    return Err(TransferError::invalid_sequence(format!(
-                        "transfer entry `{}` ended at {} bytes but declared {}",
-                        current.rel_path, current.written, current.size
-                    )));
-                }
                 current
                     .file
                     .flush()
@@ -1178,10 +1251,12 @@ impl Writer {
     }
 
     fn collision(&self, path: &Path) -> Result<(), TransferError> {
-        Err(TransferError::destination_exists(format!(
-            "destination entry `{}` conflicts with an existing entry",
-            path.display()
-        )))
+        Err(TransferError::destination_exists("").with_fact(
+            "path",
+            remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
+                crate::host_path::display_path(path),
+            ),
+        ))
     }
 }
 
@@ -1248,28 +1323,6 @@ fn validate_wire_component(value: &str) -> Result<(), TransferError> {
         }
     }
     Ok(())
-}
-
-fn destination_path_error(error: std::io::Error) -> TransferError {
-    let failure = match error.kind() {
-        std::io::ErrorKind::OutOfMemory => TransferError::limit("max_entries"),
-        std::io::ErrorKind::AlreadyExists => TransferError::destination_exists(""),
-        std::io::ErrorKind::InvalidInput => TransferError::invalid_sequence(""),
-        _ => TransferError::internal(""),
-    };
-    failure.with_io(error).with_fact(
-        "phase",
-        remote_exec_proto::id_tlv::extensions::ExtensionValue::string("destination_io"),
-    )
-}
-
-fn destination_path_error_at(path: &Path, error: std::io::Error) -> TransferError {
-    destination_path_error(error).with_fact(
-        "path",
-        remote_exec_proto::id_tlv::extensions::ExtensionValue::string(
-            crate::host_path::display_path(path),
-        ),
-    )
 }
 
 fn remove_existing(
@@ -1433,6 +1486,21 @@ mod decoder_tests {
         );
     }
 
+    #[test]
+    fn native_out_of_memory_is_not_misreported_as_a_transfer_limit() {
+        let error = destination_path_error_at(
+            Path::new("destination/file"),
+            std::io::Error::from(std::io::ErrorKind::OutOfMemory),
+        );
+        let error: remote_exec_proto::error::Error = error.into();
+        assert_eq!(error.code.as_str(), "internal_error");
+        assert_eq!(
+            error.system.as_ref().map(|system| system.kind.as_str()),
+            Some("out_of_memory")
+        );
+        assert!(error.details.get("limit_resource").is_none());
+    }
+
     fn compressed(bytes: &[u8]) -> Vec<u8> {
         let mut encoder = zstd::stream::Encoder::new(Vec::new(), 1).unwrap();
         encoder.include_checksum(true).unwrap();
@@ -1530,5 +1598,75 @@ mod decoder_tests {
                 original
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod writer_drop_tests {
+    use super::*;
+    use std::sync::mpsc as std_mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn dropping_an_active_writer_cancels_and_closes_without_a_wake_command() {
+        let (command_tx, mut command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
+        let stop = CancellationToken::new();
+        let (_outcome_tx, outcome) = watch::channel(None);
+        let writer = ImportWriter {
+            command_tx,
+            stop: stop.clone(),
+            outcome,
+        };
+        let (done_tx, done_rx) = std_mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            done_tx.send(command_rx.blocking_recv()).unwrap();
+        });
+
+        drop(writer);
+
+        assert!(stop.is_cancelled());
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_none()
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn dropping_a_finished_writer_does_not_cancel_or_queue_a_wake() {
+        let (command_tx, mut command_rx) = mpsc::channel(WRITER_COMMAND_DEPTH);
+        let stop = CancellationToken::new();
+        let complete = TransferComplete {
+            entries: 0,
+            files: 0,
+            directories: 0,
+            bytes: 0,
+            destination_state: DestinationState::Unchanged,
+            committed_roots: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let (_outcome_tx, outcome) = watch::channel(Some(Ok(complete)));
+        let writer = ImportWriter {
+            command_tx,
+            stop: stop.clone(),
+            outcome,
+        };
+        let (done_tx, done_rx) = std_mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            done_tx.send(command_rx.blocking_recv()).unwrap();
+        });
+
+        drop(writer);
+
+        assert!(!stop.is_cancelled());
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap()
+                .is_none()
+        );
+        worker.join().unwrap();
     }
 }

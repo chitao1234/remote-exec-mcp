@@ -90,6 +90,11 @@ an owner or change its DNS/IP names, supply the **same ID** from the existing
 manifest or configuration. Omitting an ID generates a new owner; a matching CN
 or target name does not preserve that identity.
 
+Principal IDs in certificates must be lowercase, hyphenated UUIDs. The admin
+commands normalize UUID input before issuance and use that same ID in manifests
+and configuration snippets. Externally issued certificates with non-UUID
+principals must be reissued before using an identity policy.
+
 ```sh
 remote-exec-admin certs issue-broker --out-dir ./renewed-broker \
   --ca-cert-pem ./ca/ca.pem --ca-key-pem ./ca/ca.key \

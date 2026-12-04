@@ -89,7 +89,7 @@ PreparedExport prepare_export(
 );
 
 struct ExportStep {
-    enum Kind {
+    enum Kind : std::uint8_t {
         RootStart,
         EntryStart,
         Data,
@@ -122,9 +122,9 @@ public:
     ExportStream& operator=(const ExportStream&) = delete;
 
 private:
-    enum class EntryPhase { None, DirectoryEnd, File, Symlink };
+    enum class EntryPhase : std::uint8_t { None, DirectoryEnd, File, Symlink };
     bool begin_next_root(ExportStep* step);
-    bool next_entry(ExportStep* step, std::string* error);
+    bool next_entry(ExportStep* step);
     void start_entry(const std::string& relative);
 
     std::string error_;
@@ -140,7 +140,8 @@ private:
     EntryPhase entry_phase_;
     std::string entry_path_;
     FILE* file_;
-    std::uint64_t entry_remaining_;
+    std::uint64_t entry_size_hint_;
+    std::uint64_t entry_bytes_;
     std::uint64_t bytes_;
     std::uint64_t entries_;
     std::uint64_t max_bytes_;
@@ -176,7 +177,7 @@ public:
     ImportWriter& operator=(const ImportWriter&) = delete;
 
 private:
-    enum class EntryPhase { None, Directory, File, Symlink };
+    enum class EntryPhase : std::uint8_t { None, Directory, File, Symlink };
     struct PendingDirectory {
         std::string path;
         remote_exec::wire::Optional<std::uint32_t> mode;
@@ -201,7 +202,6 @@ private:
     FILE* current_file_;
     std::string current_path_;
     std::string current_rel_;
-    std::uint64_t current_size_;
     std::uint64_t current_written_;
     bool current_has_mode_;
     std::uint32_t current_mode_;

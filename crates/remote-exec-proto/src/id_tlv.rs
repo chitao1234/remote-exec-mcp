@@ -98,31 +98,16 @@ impl<'a> Reader<'a> {
     }
 }
 
-pub fn write_uvarint(out: &mut Vec<u8>, mut value: u64) {
-    while value >= 0x80 {
-        out.push((value as u8) | 0x80);
-        value >>= 7;
-    }
-    out.push(value as u8);
+pub fn write_uvarint(out: &mut Vec<u8>, value: u64) {
+    crate::varint::write_u64(out, value);
 }
 
 pub fn read_uvarint(bytes: &[u8], offset: &mut usize) -> Result<u64, Error> {
-    let mut value = 0u64;
-    for index in 0..10 {
-        let byte = *bytes.get(*offset).ok_or(Error::Truncated)?;
-        *offset += 1;
-        if index == 9 && byte > 1 {
-            return Err(Error::VarintOverflow);
-        }
-        value |= u64::from(byte & 0x7f) << (index * 7);
-        if byte & 0x80 == 0 {
-            if index > 0 && byte == 0 {
-                return Err(Error::NonCanonicalVarint);
-            }
-            return Ok(value);
-        }
-    }
-    Err(Error::VarintOverflow)
+    crate::varint::read_u64(bytes, offset).map_err(|error| match error {
+        crate::varint::DecodeError::Truncated => Error::Truncated,
+        crate::varint::DecodeError::NonCanonical => Error::NonCanonicalVarint,
+        crate::varint::DecodeError::Overflow => Error::VarintOverflow,
+    })
 }
 
 #[cfg(test)]

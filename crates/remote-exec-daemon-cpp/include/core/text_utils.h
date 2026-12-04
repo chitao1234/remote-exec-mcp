@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <string>
 
 std::string trim_ascii(const std::string& raw);
@@ -15,7 +16,7 @@ public:
     std::string finish();
 
 private:
-    enum class State {
+    enum class State : std::uint8_t {
         Ground,
         Escape,
         Csi,

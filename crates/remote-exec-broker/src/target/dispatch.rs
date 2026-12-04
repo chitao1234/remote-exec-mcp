@@ -52,6 +52,7 @@ trait TargetBackendClient: Send + Sync {
     fn file_read<'a>(
         &'a self,
         req: &'a FileReadRequest,
+        max_response_bytes: u64,
     ) -> BoxFuture<'a, Result<FileReadResponse, DaemonClientError>>;
 
     fn file_write(
@@ -137,8 +138,9 @@ impl TargetBackend {
     pub(crate) async fn file_read(
         &self,
         req: &FileReadRequest,
+        max_response_bytes: u64,
     ) -> Result<FileReadResponse, DaemonClientError> {
-        self.client.file_read(req).await
+        self.client.file_read(req, max_response_bytes).await
     }
 
     pub(crate) async fn file_write(
@@ -215,8 +217,9 @@ impl TargetBackendClient for DaemonClient {
     fn file_read<'a>(
         &'a self,
         req: &'a FileReadRequest,
+        max_response_bytes: u64,
     ) -> BoxFuture<'a, Result<FileReadResponse, DaemonClientError>> {
-        Box::pin(DaemonClient::file_read(self, req))
+        Box::pin(DaemonClient::file_read(self, req, max_response_bytes))
     }
 
     fn file_write(
@@ -268,8 +271,9 @@ impl TargetBackendClient for LocalDaemonClient {
     fn file_read<'a>(
         &'a self,
         req: &'a FileReadRequest,
+        max_response_bytes: u64,
     ) -> BoxFuture<'a, Result<FileReadResponse, DaemonClientError>> {
-        Box::pin(LocalDaemonClient::file_read(self, req))
+        Box::pin(LocalDaemonClient::file_read(self, req, max_response_bytes))
     }
 
     fn file_write(

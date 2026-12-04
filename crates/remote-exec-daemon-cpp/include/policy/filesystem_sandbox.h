@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,7 +17,7 @@ struct FilesystemSandbox {
     SandboxPathList write;
 };
 
-enum SandboxAccess {
+enum SandboxAccess : std::uint8_t {
     SANDBOX_EXEC_CWD,
     SANDBOX_READ,
     SANDBOX_WRITE,

@@ -22,21 +22,25 @@ pub struct WriteStdinCliInput {
 }
 
 pub async fn build_write_stdin_input(args: WriteStdinCliInput) -> anyhow::Result<WriteStdinInput> {
-    let (target, session_id, positional_chars) = if is_public_session_id(&args.first) {
-        anyhow::ensure!(
-            args.chars.is_none(),
-            "too many positional arguments for `write-stdin`"
-        );
-        (None, args.first, args.second)
-    } else {
+    // A hex-only target name can still be followed by an explicit sess_ reference.
+    let target_first = args.chars.is_some()
+        || !is_session_id_reference(&args.first)
+        || (!args.first.starts_with("sess_")
+            && args
+                .second
+                .as_deref()
+                .is_some_and(|value| value.starts_with("sess_") && is_session_id_reference(value)));
+    let (target, session_id, positional_chars) = if target_first {
         let session_id = args
             .second
             .context("write-stdin requires `<SESSION_ID>` or `<TARGET> <SESSION_ID>`")?;
         anyhow::ensure!(
-            is_public_session_id(&session_id),
-            "`{session_id}` is not a public session id (expected a returned `sess_` identifier)"
+            is_session_id_reference(&session_id),
+            "`{session_id}` is not a public session id or hexadecimal prefix"
         );
         (Some(args.first), session_id, args.chars)
+    } else {
+        (None, args.first, args.second)
     };
 
     anyhow::ensure!(
@@ -58,10 +62,9 @@ pub async fn build_write_stdin_input(args: WriteStdinCliInput) -> anyhow::Result
     })
 }
 
-pub fn is_public_session_id(value: &str) -> bool {
-    value.strip_prefix("sess_").is_some_and(|suffix| {
-        matches!(suffix.len(), 16 | 32) && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-    })
+fn is_session_id_reference(value: &str) -> bool {
+    let suffix = value.strip_prefix("sess_").unwrap_or(value);
+    !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub fn write_stdin_pty_size(

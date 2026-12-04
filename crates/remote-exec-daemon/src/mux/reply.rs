@@ -15,7 +15,7 @@ pub(super) async fn send_error(
     report_failure(error.operation.as_deref().unwrap_or("request"), error);
     write_message::<remote_exec_proto::generated::messages::message::Error>(
         stream,
-        &error.to_wire_facts(),
+        &remote_exec_mux::domain_to_wire(error),
     )
     .await?;
     guard.finish_terminal_ref(stream).await?;

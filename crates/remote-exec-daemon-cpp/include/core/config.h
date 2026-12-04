@@ -24,6 +24,8 @@ constexpr unsigned long DEFAULT_PORT_FORWARD_CONNECT_TIMEOUT_MS = 10000UL;
 constexpr unsigned long DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS = 10000UL;
 constexpr unsigned long DEFAULT_STDIN_WRITE_TIMEOUT_MS = 30000UL;
 constexpr unsigned long DEFAULT_REQUEST_TIMEOUT_MS = 300000UL;
+constexpr unsigned long DEFAULT_REVERSE_CONNECT_TIMEOUT_MS = 15000UL;
+constexpr unsigned long DEFAULT_REVERSE_REGISTRATION_TIMEOUT_MS = 15000UL;
 constexpr unsigned long DEFAULT_REVERSE_RECONNECT_MS = 1000UL;
 constexpr unsigned long DEFAULT_MAX_OPEN_SESSIONS = 64UL;
 constexpr unsigned long DEFAULT_EXEC_REPLAY_WINDOW_BYTES = 16UL * 1024UL * 1024UL;
@@ -37,8 +39,8 @@ constexpr std::size_t DEFAULT_MAX_CONNECTIONS = 256UL;
 constexpr unsigned long DEFAULT_IO_THREADS = 1UL;
 constexpr unsigned long DEFAULT_BLOCKING_WORKERS = 16UL;
 
-enum class ConnectionMode { Listen, Reverse };
-enum class Transport { Http, Tls };
+enum class ConnectionMode : std::uint8_t { Listen, Reverse };
+enum class Transport : std::uint8_t { Http, Tls };
 
 struct YieldTimeOperationConfig {
     YieldTimeOperationConfig() : default_ms(0UL), max_ms(0UL), min_ms(0UL) {}
@@ -91,7 +93,7 @@ struct PortForwardLimitConfig {
     unsigned long connect_timeout_ms;
 };
 
-enum class ExecReplayStorage { File, Memory };
+enum class ExecReplayStorage : std::uint8_t { File, Memory };
 
 struct ExecReplayConfig {
     ExecReplayStorage storage = ExecReplayStorage::File;
@@ -103,34 +105,11 @@ struct ExecReplayConfig {
 ExecReplayConfig default_exec_replay_config();
 
 struct DaemonConfig {
-    ConnectionMode connection_mode = ConnectionMode::Listen;
-    Transport transport = Transport::Http;
-    std::string target;
-    std::string daemon_id;
-    std::string state_dir;
-    std::string listen_host;
-    int listen_port;
-    std::string test_bound_addr_file;
-    std::string default_workdir;
-    std::string windows_posix_root;
-    std::string default_shell;
-    bool allow_login_shell = true;
-    bool allow_exec = true;
-    bool allow_apply_patch = true;
-    std::string tls_cert_pem;
-    std::string tls_key_pem;
-    std::string tls_ca_pem;
-    std::string tls_pinned_client_cert_pem;
+    // Keep wider scalar fields before pointer-owning and compact members to
+    // reduce padding on the supported 32-bit and 64-bit ABIs.
     unsigned long tls_handshake_timeout_ms = DEFAULT_TLS_HANDSHAKE_TIMEOUT_MS;
-    std::string reverse_broker_host;
-    int reverse_broker_port = 0;
-    std::vector<std::string> reverse_broker_alternative_addresses;
-    Transport reverse_transport = Transport::Http;
-    bool reverse_allow_insecure_http = false;
-    std::string reverse_tls_cert_pem;
-    std::string reverse_tls_key_pem;
-    std::string reverse_tls_ca_pem;
-    std::string reverse_tls_server_name;
+    unsigned long reverse_connect_timeout_ms = DEFAULT_REVERSE_CONNECT_TIMEOUT_MS;
+    unsigned long reverse_registration_timeout_ms = DEFAULT_REVERSE_REGISTRATION_TIMEOUT_MS;
     unsigned long reverse_reconnect_ms = DEFAULT_REVERSE_RECONNECT_MS;
     unsigned long stdin_write_timeout_ms = DEFAULT_STDIN_WRITE_TIMEOUT_MS;
     unsigned long request_timeout_ms = DEFAULT_REQUEST_TIMEOUT_MS;
@@ -138,16 +117,10 @@ struct DaemonConfig {
     unsigned long liveness_timeout_ms = 10000UL;
     unsigned long liveness_missed_pongs = 3UL;
     unsigned long broker_disconnect_ttl_seconds = 3600UL;
-    TransferLimitConfig transfer_limits = default_transfer_limit_config();
     unsigned long max_open_sessions = DEFAULT_MAX_OPEN_SESSIONS;
-    std::vector<std::string> allowed_brokers;
-    std::string expected_broker_id;
     unsigned long max_sessions_per_broker = DEFAULT_MAX_OPEN_SESSIONS;
     unsigned long max_forward_streams_per_broker = 256UL;
     std::uint64_t max_transcript_bytes_per_broker = 1073741824UL;
-    ExecReplayConfig exec_replay = default_exec_replay_config();
-    // Empty disables the agent-facing transcript sink on this daemon.
-    std::string exec_output_dir;
     std::uint64_t exec_output_per_session_bytes = DEFAULT_EXEC_OUTPUT_PER_SESSION_BYTES;
     unsigned long exec_output_max_entries = DEFAULT_EXEC_OUTPUT_MAX_ENTRIES;
     std::uint64_t exec_output_total_bytes = DEFAULT_EXEC_OUTPUT_TOTAL_BYTES;
@@ -155,21 +128,53 @@ struct DaemonConfig {
     std::size_t max_connections = DEFAULT_MAX_CONNECTIONS;
     unsigned long io_threads = DEFAULT_IO_THREADS;
     unsigned long blocking_workers = DEFAULT_BLOCKING_WORKERS;
+
+    std::vector<std::string> reverse_broker_alternative_addresses;
+    std::vector<std::string> allowed_brokers;
+
+    std::string target;
+    std::string daemon_id;
+    std::string state_dir;
+    std::string listen_host;
+    std::string test_bound_addr_file;
+    std::string default_workdir;
+    std::string windows_posix_root;
+    std::string default_shell;
+    std::string tls_cert_pem;
+    std::string tls_key_pem;
+    std::string tls_ca_pem;
+    std::string tls_pinned_client_cert_pem;
+    std::string reverse_broker_host;
+    std::string reverse_tls_cert_pem;
+    std::string reverse_tls_key_pem;
+    std::string reverse_tls_ca_pem;
+    std::string reverse_tls_server_name;
+    std::string expected_broker_id;
+    // Empty disables the agent-facing transcript sink on this daemon.
+    std::string exec_output_dir;
+    // Resolved once at config load; internal paths use this native codeset.
+    std::string posix_filename_encoding = "UTF-8";
+
+    TransferLimitConfig transfer_limits = default_transfer_limit_config();
     PortForwardLimitConfig port_forward_limits;
     YieldTimeConfig yield_time;
-    bool sandbox_configured = false;
     FilesystemSandbox sandbox;
+    ExecReplayConfig exec_replay = default_exec_replay_config();
+
+    int listen_port = 0;
+    int reverse_broker_port = 0;
+    ConnectionMode connection_mode = ConnectionMode::Listen;
+    Transport transport = Transport::Http;
+    Transport reverse_transport = Transport::Http;
+
+    bool allow_login_shell = true;
+    bool allow_exec = true;
+    bool allow_apply_patch = true;
+    bool reverse_allow_insecure_http = false;
+    bool sandbox_configured = false;
     // Decode and re-encode file tool and patch targets using a detected
     // encoding instead of requiring UTF-8. Off by default.
     bool experimental_apply_patch_target_encoding_autodetect = false;
-    // Resolved once at config load; internal paths use this native codeset.
-    std::string posix_filename_encoding = "UTF-8";
 };
-
-unsigned long resolve_yield_time_ms(
-    const YieldTimeOperationConfig& config,
-    bool has_requested_ms,
-    unsigned long requested_ms
-);
 
 DaemonConfig load_config(const std::string& path);

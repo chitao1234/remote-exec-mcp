@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use remote_exec_proto::error::Error as DomainError;
 use remote_exec_proto::port_forward::ForwardId;
-use remote_exec_proto::public::{ForwardPortEntry, ForwardPortPhase, ForwardPortSpec};
+use remote_exec_proto::public::{
+    ForwardCleanupResult, ForwardPortEntry, ForwardPortPhase, ForwardPortSpec,
+};
 use remote_exec_proto::rpc::RpcErrorCode;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -50,6 +52,7 @@ enum RuntimeState {
     },
     Finished {
         reason: FinishReason,
+        cleanup: Option<ForwardCleanupResult>,
         expires_at: Option<Instant>,
     },
 }
@@ -70,9 +73,9 @@ struct RuntimeData {
 
 impl RuntimeData {
     fn snapshot(&self) -> Option<ForwardPortEntry> {
-        let (phase, error) = match &self.state {
+        let (phase, error, cleanup) = match &self.state {
             RuntimeState::Reserved => return None,
-            RuntimeState::Opening => (ForwardPortPhase::Opening, None),
+            RuntimeState::Opening => (ForwardPortPhase::Opening, None, None),
             RuntimeState::Active { binding, error } => {
                 let ready = binding
                     .as_ref()
@@ -84,18 +87,22 @@ impl RuntimeData {
                         ForwardPortPhase::Reconnecting
                     },
                     error.clone(),
+                    None,
                 )
             }
             RuntimeState::Closing { reason, .. } => {
-                (ForwardPortPhase::Closing, reason.error().cloned())
+                (ForwardPortPhase::Closing, reason.error().cloned(), None)
             }
-            RuntimeState::Finished { reason, .. } => (
-                if reason.error().is_some() {
+            RuntimeState::Finished {
+                reason, cleanup, ..
+            } => (
+                if reason.error().is_some() || cleanup.is_some() {
                     ForwardPortPhase::Failed
                 } else {
                     ForwardPortPhase::Closed
                 },
                 reason.error().cloned(),
+                cleanup.clone(),
             ),
         };
         Some(ForwardPortEntry {
@@ -107,6 +114,7 @@ impl RuntimeData {
             protocol: self.spec.protocol,
             phase,
             error,
+            cleanup,
             active_tcp_streams: self.active_tcp_streams,
         })
     }
@@ -435,7 +443,7 @@ impl PortForwardStore {
             .unwrap_or_else(tokio::time::Instant::now)
     }
 
-    pub(super) fn finished(&self, id: &ForwardId, cleanup_error: Option<DomainError>) {
+    pub(super) fn finished(&self, id: &ForwardId, cleanup: Option<ForwardCleanupResult>) {
         let state = self
             .state
             .read()
@@ -443,27 +451,32 @@ impl PortForwardStore {
         if let Some(runtime) = state.get(id) {
             let mut runtime = runtime_lock(runtime);
             let old = std::mem::replace(&mut runtime.state, RuntimeState::Opening);
-            let reason = match old {
-                RuntimeState::Closing { reason, .. } => match (reason, cleanup_error) {
-                    (FinishReason::Failed(mut original), Some(cleanup)) => {
-                        original.forward_cleanup = cleanup.forward_cleanup;
-                        FinishReason::Failed(original)
-                    }
-                    (reason, None) => reason,
-                    (_, Some(cleanup)) => FinishReason::Failed(cleanup),
-                },
-                RuntimeState::Finished { reason, expires_at } => {
-                    runtime.state = RuntimeState::Finished { reason, expires_at };
+            let (reason, cleanup) = match old {
+                RuntimeState::Closing { reason, .. } => (reason, cleanup),
+                RuntimeState::Finished {
+                    reason,
+                    cleanup,
+                    expires_at,
+                } => {
+                    runtime.state = RuntimeState::Finished {
+                        reason,
+                        cleanup,
+                        expires_at,
+                    };
                     return;
                 }
-                _ => FinishReason::Failed(DomainError::new(
-                    RpcErrorCode::Internal,
-                    "forward owner ended without a close reason",
-                )),
+                _ => (
+                    FinishReason::Failed(DomainError::new(
+                        RpcErrorCode::Internal,
+                        "forward owner ended without a close reason",
+                    )),
+                    cleanup,
+                ),
             };
             runtime.active_tcp_streams = 0;
             runtime.state = RuntimeState::Finished {
                 reason,
+                cleanup,
                 expires_at: None,
             };
             runtime.completion.send_replace(true);

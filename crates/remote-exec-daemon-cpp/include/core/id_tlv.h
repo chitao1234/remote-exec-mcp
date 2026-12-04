@@ -9,7 +9,7 @@
 namespace remote_exec {
 namespace id_tlv {
 
-enum class Error {
+enum class Error : std::uint8_t {
     None,
     FieldIdZero,
     FieldIdOutOfRange,
@@ -18,7 +18,7 @@ enum class Error {
     NonCanonicalVarint,
     VarintOverflow
 };
-enum class Result { Field, End, Invalid };
+enum class Result : std::uint8_t { Field, End, Invalid };
 
 struct Field {
     std::uint32_t id;

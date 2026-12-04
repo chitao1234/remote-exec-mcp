@@ -355,6 +355,21 @@ impl ErrorKind {
             Self::Internal => "internal",
         }
     }
+
+    pub fn from_wire_value(value: &str) -> Option<Self> {
+        match value {
+            "invalid_input" => Some(Self::InvalidInput),
+            "not_found" => Some(Self::NotFound),
+            "permission_denied" => Some(Self::PermissionDenied),
+            "conflict" => Some(Self::Conflict),
+            "unavailable" => Some(Self::Unavailable),
+            "timeout" => Some(Self::Timeout),
+            "resource_exhausted" => Some(Self::ResourceExhausted),
+            "unsupported" => Some(Self::Unsupported),
+            "internal" => Some(Self::Internal),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

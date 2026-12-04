@@ -273,12 +273,13 @@ pub mod cpp_transcript {
     use std::io;
     pub const MAGIC: &[u8; 8] = b"REXTRSC\0";
     pub const MAJOR: u16 = 1;
-    pub const CURRENT_MINOR: u16 = 1;
+    pub const CURRENT_MINOR: u16 = 2;
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Gap {
         pub from_offset: u64,
         pub to_offset: u64,
         pub reason: String,
+        pub marker_bytes: u64,
         /// Unknown fields and immutable raw payloads only; never a copy of the complete known record.
         pub persistent_fields: Record,
     }
@@ -287,20 +288,23 @@ pub mod cpp_transcript {
         pub from_offset: u64,
         pub to_offset: u64,
         pub reason: &'a String,
+        pub marker_bytes: u64,
         pub persistent_fields: &'a Record,
     }
     impl Gap {
-        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3];
+        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4];
         pub const RAW_FIELDS: &'static [u32] = &[];
         pub const FROM_OFFSET: u32 = 1;
         pub const TO_OFFSET: u32 = 2;
         pub const REASON: u32 = 3;
+        pub const MARKER_BYTES: u32 = 4;
         pub fn decode(bytes: &[u8]) -> io::Result<Self> {
             let fields = Record::decode(bytes)?;
             let mut value = Self {
                 from_offset: fields.required(1)?,
                 to_offset: fields.required(2)?,
                 reason: fields.required(3)?,
+                marker_bytes: fields.optional(4)?.unwrap_or_default(),
                 persistent_fields: fields,
             };
             for id in Self::KNOWN_FIELDS {
@@ -315,6 +319,7 @@ pub mod cpp_transcript {
                 from_offset: self.from_offset,
                 to_offset: self.to_offset,
                 reason: &self.reason,
+                marker_bytes: self.marker_bytes,
                 persistent_fields: &self.persistent_fields,
             }
         }
@@ -328,6 +333,7 @@ pub mod cpp_transcript {
             fields.set(1, &self.from_offset)?;
             fields.set(2, &self.to_offset)?;
             fields.set(3, self.reason)?;
+            fields.set(4, &self.marker_bytes)?;
             fields.encode()
         }
     }
@@ -464,7 +470,7 @@ pub mod rust_transcript {
     use std::io;
     pub const MAGIC: &[u8; 8] = b"REXTRSR\0";
     pub const MAJOR: u16 = 1;
-    pub const CURRENT_MINOR: u16 = 1;
+    pub const CURRENT_MINOR: u16 = 2;
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[repr(u8)]
     pub enum GapReason {
@@ -493,6 +499,7 @@ pub mod rust_transcript {
         pub from_offset: u64,
         pub to_offset: u64,
         pub reason: GapReason,
+        pub marker_bytes: u64,
         /// Unknown fields and immutable raw payloads only; never a copy of the complete known record.
         pub persistent_fields: Record,
     }
@@ -501,20 +508,23 @@ pub mod rust_transcript {
         pub from_offset: u64,
         pub to_offset: u64,
         pub reason: GapReason,
+        pub marker_bytes: u64,
         pub persistent_fields: &'a Record,
     }
     impl Gap {
-        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3];
+        pub const KNOWN_FIELDS: &'static [u32] = &[1, 2, 3, 4];
         pub const RAW_FIELDS: &'static [u32] = &[];
         pub const FROM_OFFSET: u32 = 1;
         pub const TO_OFFSET: u32 = 2;
         pub const REASON: u32 = 3;
+        pub const MARKER_BYTES: u32 = 4;
         pub fn decode(bytes: &[u8]) -> io::Result<Self> {
             let fields = Record::decode(bytes)?;
             let mut value = Self {
                 from_offset: fields.required(1)?,
                 to_offset: fields.required(2)?,
                 reason: fields.required(3)?,
+                marker_bytes: fields.optional(4)?.unwrap_or_default(),
                 persistent_fields: fields,
             };
             for id in Self::KNOWN_FIELDS {
@@ -529,6 +539,7 @@ pub mod rust_transcript {
                 from_offset: self.from_offset,
                 to_offset: self.to_offset,
                 reason: self.reason,
+                marker_bytes: self.marker_bytes,
                 persistent_fields: &self.persistent_fields,
             }
         }
@@ -542,6 +553,7 @@ pub mod rust_transcript {
             fields.set(1, &self.from_offset)?;
             fields.set(2, &self.to_offset)?;
             fields.set(3, &self.reason)?;
+            fields.set(4, &self.marker_bytes)?;
             fields.encode()
         }
     }
@@ -799,12 +811,13 @@ mod baseline_tests {
                 from_offset: 3,
                 to_offset: 8,
                 reason: rust_transcript::GapReason::SinkOutage,
+                marker_bytes: 0,
                 persistent_fields: Record::default(),
             }],
             gap_markers: 0,
             persistent_fields: Record::default(),
         };
-        let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0b\x01\x09\x01\x01\x03\x02\x01\x08\x03\x01\x03";
+        let rust_bytes = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0e\x01\x0c\x01\x01\x03\x02\x01\x08\x03\x01\x03\x04\x01\0";
         assert_eq!(rust.encode_file(0).unwrap(), rust_bytes);
         assert_eq!(
             rust_transcript::Root::decode_file(rust_bytes).unwrap().1,
@@ -819,12 +832,13 @@ mod baseline_tests {
                 from_offset: 3,
                 to_offset: 8,
                 reason: "gap".into(),
+                marker_bytes: 0,
                 persistent_fields: Record::default(),
             }],
             gap_markers: 0,
             persistent_fields: Record::default(),
         };
-        let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x0d\x01\x0b\x01\x01\x03\x02\x01\x08\x03\x03gap";
+        let cpp_bytes = b"REXTRSC\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x07\x10\x01\x0e\x01\x01\x03\x02\x01\x08\x03\x03gap\x04\x01\0";
         assert_eq!(cpp.encode_file(0).unwrap(), cpp_bytes);
         assert_eq!(cpp_transcript::Root::decode_file(cpp_bytes).unwrap().1, cpp);
 
@@ -836,7 +850,8 @@ mod baseline_tests {
         preserved.persistent_fields.set(5, &5u64).unwrap();
         preserved.persistent_fields.set(6, &6u64).unwrap();
         assert_eq!(decoded, preserved);
-        assert_eq!(decoded.encode_file(minor).unwrap(), legacy);
+        let rewritten = b"REXTRSR\0\x01\0\0\0\x01\x01s\x02\x01\x09\x03\x01\0\x05\x01\x05\x06\x01\x06\x07\x0e\x01\x0c\x01\x01\x03\x02\x01\x08\x03\x01\x03\x04\x01\0";
+        assert_eq!(decoded.encode_file(minor).unwrap(), rewritten);
     }
 
     #[test]
@@ -866,6 +881,7 @@ mod baseline_tests {
             from_offset: 3,
             to_offset: 8,
             reason: rust_transcript::GapReason::SinkOutage,
+            marker_bytes: 0,
             persistent_fields: gap_preserved,
         };
         let gaps = [gap.as_ref()];

@@ -157,6 +157,58 @@ inline void run_file_limit_tests() {
         TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (binary));
     }
 
+    {
+        auto encoding = TextFile::from_bytes(
+                            std::string(
+                                "\xff\xfe"
+                                "x\0",
+                                4U
+                            ),
+                            true
+        )
+                            .encoding();
+        encoding.bom.clear();
+        encoding.bom_length = 0U;
+        auto source = encode_text(encoding, "first café\n" + std::string(512U * 1024U, 'x') + "\n");
+        source.push_back('x');
+        test_fs::write_file_bytes(file, source);
+        auto page_request = read;
+        page_request.offset = 1U;
+        page_request.limit = 1U;
+        const auto page = read_file_text(paths, autodetect, page_request);
+        TEST_ASSERT(page.output.find("1: first café\n") == 0U);
+        page_request.offset = 3U;
+        bool rejected = false;
+        try {
+            read_file_text(paths, autodetect, page_request);
+        } catch (const FileFailure& error) {
+            rejected = error.code == FileRpcCode::DecodeFailed;
+        }
+        TEST_ASSERT(rejected);
+
+        FileEditRequestSpec mutate;
+        mutate.path = "bounded.txt";
+        mutate.old_string = "first";
+        mutate.new_string = "changed";
+        mutate.max_bytes = 4U * 1024U * 1024U;
+        rejected = false;
+        try {
+            edit_file_text(paths, autodetect, mutate);
+        } catch (const FileFailure& error) {
+            rejected = error.code == FileRpcCode::DecodeFailed;
+        }
+        TEST_ASSERT(rejected);
+        TEST_ASSERT(test_fs::read_file_bytes(file) == source);
+
+        const std::string replacement = "replacement\n";
+        FileWriteRequestSpec overwrite;
+        overwrite.path = "bounded.txt";
+        overwrite.content = replacement;
+        overwrite.max_bytes = 128U;
+        write_file_text(paths, autodetect, overwrite);
+        TEST_ASSERT_EQ((test_fs::read_file_bytes(file)), (encode_text(encoding, replacement)));
+    }
+
 #ifdef REMOTE_EXEC_CPP_HAS_TEXT_ENCODING
     // The source greatly exceeds the requested page. A Shift_JIS character
     // straddles the 32 KiB decoder input boundary (the ASCII prefix shifts the

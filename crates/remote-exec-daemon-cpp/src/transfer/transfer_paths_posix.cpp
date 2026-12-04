@@ -13,7 +13,7 @@ std::string actual_components(const std::string& path) {
 }
 
 std::string native_leaf_location(const std::string& canonical_parent, const std::string& leaf) {
-    const std::string probe = path_utils::join_path(canonical_parent, leaf);
+    std::string probe = path_utils::join_path(canonical_parent, leaf);
     path_utils::PathMetadata metadata;
     if (path_utils::path_metadata_no_follow(probe, &metadata) && !metadata.is_symlink)
         return canonicalize_for_sandbox(probe);

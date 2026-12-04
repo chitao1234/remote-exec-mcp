@@ -9,7 +9,7 @@ struct BorrowRecord {
     bool enabled{};
 };
 
-enum class MinorMode {
+enum class MinorMode : std::uint8_t {
     Existing,
     Added,
 };

@@ -91,9 +91,10 @@ inline void producers_and_timer_changes_share_the_wake() {
     std::vector<std::thread> producers;
     std::thread timer_changes([&]() {
         for (unsigned i = 0U; i < 2048U; ++i) {
-            auto timer =
-                runner.loop.add_timer(platform::monotonic_ms() + 60000U, [](EventLoop::TimerKey) {
-                });
+            auto timer = runner.loop.add_timer(
+                platform::monotonic_ms() + 60000U,
+                [](const EventLoop::TimerKey&) {}
+            );
             timer.cancel();
         }
     });

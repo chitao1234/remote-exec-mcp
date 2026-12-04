@@ -4,6 +4,10 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+use remote_exec_proto::id_tlv::extensions::ExtensionValue;
+
+use crate::error::TransferError;
+
 #[cfg(unix)]
 #[path = "destination_path/unix.rs"]
 mod native;
@@ -22,15 +26,17 @@ impl DestinationPaths {
         root: &Path,
         relative: &Path,
         metadata_limit: u64,
-    ) -> io::Result<PathBuf> {
+    ) -> Result<PathBuf, TransferError> {
         let mut path = root.to_path_buf();
         if !relative.as_os_str().is_empty()
             && fs::symlink_metadata(root).is_ok_and(|m| m.file_type().is_symlink())
         {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "destination root is still a symlink",
-            ));
+            return Err(
+                TransferError::invalid_sequence("destination root is still a symlink").with_fact(
+                    "path",
+                    ExtensionValue::string(crate::host_path::display_path(root)),
+                ),
+            );
         }
         let components: Vec<_> = relative.components().collect();
         for (index, component) in components.iter().enumerate() {
@@ -41,9 +47,12 @@ impl DestinationPaths {
             match fs::symlink_metadata(&candidate) {
                 Ok(metadata) => {
                     if index + 1 < components.len() && metadata.file_type().is_symlink() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
+                        return Err(TransferError::invalid_sequence(
                             "destination parent is a symlink",
+                        )
+                        .with_fact(
+                            "path",
+                            ExtensionValue::string(crate::host_path::display_path(&candidate)),
                         ));
                     }
                     path.push(
@@ -52,7 +61,7 @@ impl DestinationPaths {
                     );
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => path.push(name),
-                Err(error) => return Err(error),
+                Err(error) => return Err(destination_path_error_at(&candidate, error)),
             }
         }
         Ok(path)
@@ -61,6 +70,24 @@ impl DestinationPaths {
     pub(super) fn remember(&mut self, path: &Path) -> io::Result<()> {
         self.names.remember(path)
     }
+}
+
+pub(super) fn destination_path_error(error: io::Error) -> TransferError {
+    let failure = match error.kind() {
+        io::ErrorKind::AlreadyExists => TransferError::destination_exists(""),
+        io::ErrorKind::InvalidInput => TransferError::invalid_sequence(""),
+        _ => TransferError::internal(""),
+    };
+    failure
+        .with_io(error)
+        .with_fact("phase", ExtensionValue::string("destination_io"))
+}
+
+pub(super) fn destination_path_error_at(path: &Path, error: io::Error) -> TransferError {
+    destination_path_error(error).with_fact(
+        "path",
+        ExtensionValue::string(crate::host_path::display_path(path)),
+    )
 }
 
 /// Follow existing parents before processing `..`; a leaf symlink can remain

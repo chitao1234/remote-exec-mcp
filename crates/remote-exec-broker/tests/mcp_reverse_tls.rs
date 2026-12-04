@@ -17,10 +17,10 @@ fn certificates(root: &std::path::Path, broker_id: Option<&str>) -> TestCerts {
             broker_id: broker_id.map(str::to_string),
             ca_common_name: "rust-reverse-ca".into(),
             broker_common_name: "localhost".into(),
-            daemon_specs: vec![remote_exec_pki::DaemonCertSpec {
-                daemon_id: Some(DAEMON_ID.into()),
-                ..remote_exec_pki::DaemonCertSpec::localhost(DEFAULT_TEST_TARGET)
-            }],
+            daemon_specs: vec![remote_exec_pki::DaemonCertSpec::localhost(
+                DEFAULT_TEST_TARGET,
+                DAEMON_ID,
+            )],
         },
     )
 }
@@ -197,10 +197,13 @@ async fn rust_reverse_mtls_tries_the_next_address_after_a_silent_peer_times_out(
 }
 
 #[tokio::test]
-async fn rust_reverse_mtls_rejects_legacy_and_foreign_broker_uris_and_tries_the_next_address() {
+async fn rust_reverse_mtls_rejects_invalid_broker_uris_and_tries_the_next_address() {
     for uri in [
         "urn:remote-exec:broker:00000000-0000-4000-8000-0000000000a1",
         "remote-exec://other.invalid/broker/00000000-0000-4000-8000-0000000000a1",
+        "remote-exec://remote-exec.invalid/broker/broker-a",
+        "remote-exec://remote-exec.invalid/broker/00000000-0000-4000-8000-0000000000A1",
+        "remote-exec://remote-exec.invalid/broker/urn:uuid:00000000-0000-4000-8000-0000000000a1",
     ] {
         assert_rejected_broker_principal_falls_back(BROKER_ID, uri).await;
     }

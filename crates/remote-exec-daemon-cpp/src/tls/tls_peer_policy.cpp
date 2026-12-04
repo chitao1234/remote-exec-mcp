@@ -88,13 +88,17 @@ struct SubjectAlternativeNames {
 };
 
 bool valid_principal_id(const std::string& id) {
-    if (id.empty() || id == "." || id == "..")
+    if (id.size() != 36U)
         return false;
-    for (const unsigned char byte : id)
-        if (!((byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
-              || (byte >= '0' && byte <= '9') || byte == '-' || byte == '_' || byte == '.'
-              || byte == '~'))
+    for (std::size_t i = 0U; i < id.size(); ++i) {
+        const char byte = id[i];
+        if (i == 8U || i == 13U || i == 18U || i == 23U) {
+            if (byte != '-')
+                return false;
+        } else if (!((byte >= '0' && byte <= '9') || (byte >= 'a' && byte <= 'f'))) {
             return false;
+        }
+    }
     return true;
 }
 

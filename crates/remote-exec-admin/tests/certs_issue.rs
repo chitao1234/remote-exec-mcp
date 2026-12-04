@@ -37,7 +37,13 @@ fn issue_broker_uses_existing_ca_and_writes_only_broker_files() {
         .expect("issue-broker runs");
 
     assert_success(&output);
-    assert!(String::from_utf8_lossy(&output.stdout).contains(&format!("Broker id: {broker_id}")));
+    let canonical_id = uuid::Uuid::parse_str(broker_id)
+        .unwrap()
+        .hyphenated()
+        .to_string();
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("Broker id: {canonical_id}"))
+    );
     assert!(broker_dir.join("broker.pem").exists());
     assert!(broker_dir.join("broker.key").exists());
     assert!(!broker_dir.join("certs-manifest.json").exists());
@@ -48,15 +54,20 @@ fn issue_broker_uses_existing_ca_and_writes_only_broker_files() {
 }
 
 #[test]
-fn issue_broker_rejects_uuid_spellings_that_require_uri_escaping() {
+fn issue_broker_normalizes_uuid_spellings_to_bare_principals() {
     let tempdir = tempfile::tempdir().expect("tempdir");
     let ca_dir = tempdir.path().join("ca");
-    let broker_dir = tempdir.path().join("broker");
     init_ca(&ca_dir);
-    for broker_id in [
+    let canonical_id = "00000000-0000-4000-8000-0000000000a1";
+    for (index, broker_id) in [
         "urn:uuid:00000000-0000-4000-8000-0000000000a1",
         "{00000000-0000-4000-8000-0000000000a1}",
-    ] {
+        "000000000000400080000000000000a1",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let broker_dir = tempdir.path().join(format!("broker-{index}"));
         let output = admin()
             .args(["certs", "issue-broker", "--ca-cert-pem"])
             .arg(ca_dir.join("ca.pem"))
@@ -67,13 +78,14 @@ fn issue_broker_rejects_uuid_spellings_that_require_uri_escaping() {
             .args(["--broker-id", broker_id])
             .output()
             .expect("issue-broker runs");
-        assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(stderr.contains("invalid broker_id"), "{stderr}");
-        assert!(stderr.contains("URI path segment"), "{stderr}");
+        assert_success(&output);
         assert!(
-            !broker_dir.exists(),
-            "invalid identity must fail before writing leaf files"
+            String::from_utf8_lossy(&output.stdout).contains(&format!("Broker id: {canonical_id}"))
+        );
+        let cert = certificate(&broker_dir.join("broker.pem"));
+        assert_eq!(
+            cert.principals,
+            [remote_exec_pki::Principal::broker(canonical_id)]
         );
     }
 }
@@ -93,15 +105,30 @@ fn issue_daemon_writes_target_named_leaf_files() {
         .arg(ca_dir.join("ca.key"))
         .args(["--out-dir"])
         .arg(&daemon_dir)
-        .args(["--target", "builder-a", "--key-algorithm", "ecdsa-p384"])
+        .args([
+            "--target",
+            "builder-a",
+            "--daemon-id",
+            "{00000000-0000-4000-8000-0000000000B1}",
+            "--key-algorithm",
+            "ecdsa-p384",
+        ])
         .output()
         .expect("issue-daemon runs");
 
     assert_success(&output);
+    let canonical_id = "00000000-0000-4000-8000-0000000000b1";
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("Daemon id: {canonical_id}"))
+    );
     assert!(daemon_dir.join("builder-a.pem").exists());
     assert!(daemon_dir.join("builder-a.key").exists());
     assert!(!daemon_dir.join("certs-manifest.json").exists());
     let daemon = certificate(&daemon_dir.join("builder-a.pem"));
     assert_eq!(daemon.key_algorithm, "ecdsa-p384");
     assert_validity_days(&daemon, 365);
+    assert_eq!(
+        daemon.principals,
+        [remote_exec_pki::Principal::daemon(canonical_id)]
+    );
 }

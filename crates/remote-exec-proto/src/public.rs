@@ -11,8 +11,8 @@ pub use exec::{
 };
 pub use file::{EditInput, ReadInput, WriteInput};
 pub use forward_ports::{
-    ForwardPortEntry, ForwardPortPhase, ForwardPortProtocol, ForwardPortSpec, ForwardPortsAction,
-    ForwardPortsInput, ForwardPortsResult,
+    ForwardCleanupResult, ForwardPortEntry, ForwardPortPhase, ForwardPortProtocol, ForwardPortSpec,
+    ForwardPortsAction, ForwardPortsInput, ForwardPortsResult, ForwardUnconfirmed,
 };
 pub use transfer::{
     TransferDestinationMode, TransferEndpoint, TransferFilesInput, TransferFilesResult,
@@ -39,6 +39,7 @@ mod tests {
             protocol: ForwardPortProtocol::Tcp,
             phase: ForwardPortPhase::Reconnecting,
             error: Some(error),
+            cleanup: None,
             active_tcp_streams: 1,
         };
         let value = serde_json::to_value(&entry).unwrap();

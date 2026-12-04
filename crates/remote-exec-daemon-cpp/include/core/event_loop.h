@@ -39,13 +39,13 @@ public:
         explicit operator bool() const { return key_.id != 0U; }
         bool cancel();
         // A callback consumes only its own arm, never a replacement timer.
-        bool consume(TimerKey fired);
+        bool consume(const TimerKey& fired);
         Timer(const Timer&) = delete;
         Timer& operator=(const Timer&) = delete;
 
     private:
         friend struct EventLoopTimerQueue;
-        Timer(std::weak_ptr<EventLoopTimerQueue> queue, TimerKey key)
+        Timer(std::weak_ptr<EventLoopTimerQueue> queue, const TimerKey& key)
             : queue_(std::move(queue)), key_(key) {}
         std::weak_ptr<EventLoopTimerQueue> queue_;
         TimerKey key_;
@@ -80,7 +80,8 @@ public:
     // remain owned until teardown. Teardown closes admission before releasing
     // captures. Producers must be joined before destroying the loop itself.
     void post(std::function<void()> fn);
-    Timer add_timer(std::uint64_t deadline_ms, std::function<void(TimerKey)> fn);
+    // The key passed to fn is borrowed and remains valid only for the callback.
+    Timer add_timer(std::uint64_t deadline_ms, std::function<void(const TimerKey&)> fn);
     bool cancel_timer(Timer& timer) { return timer.cancel(); }
     void run(); // One-shot; stop is a request, not a cleanup/join barrier.
     void stop();

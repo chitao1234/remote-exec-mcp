@@ -1621,6 +1621,97 @@ void run_transfer_local_limit_cases() {
     fs::remove_all(root);
 }
 
+void run_transfer_size_hint_cases() {
+    const auto root = fs::unique_test_root("cpp-transfer-size-hint");
+    fs::create_directories(root);
+    DaemonConfig config;
+    config.default_workdir = root.string();
+    config.transfer_limits.max_entry_bytes = 4U;
+    config.transfer_limits.max_archive_bytes = 4U;
+    const PathResolutionContext paths(root.string(), "", nullptr);
+
+    auto importing =
+        transfer_destination(root / "hinted-destination", remote_exec::wire::RootKind::File);
+    auto plan = transfer_stream::prepare_import(config, paths, importing);
+    transfer_stream::ImportWriter writer(plan);
+    writer.begin_root(0U, plan.accept.root_plan[0]);
+    remote_exec::wire::EntryStart entry;
+    entry.root_index = 0U;
+    entry.kind = remote_exec::wire::EntryKind::File;
+    entry.size = 100U;
+    writer.begin_entry(entry);
+    writer.data(std::vector<std::uint8_t>{'f', 'o', 'u', 'r'});
+    writer.end_entry();
+    const auto imported = writer.finish();
+    TEST_ASSERT_EQ((imported.bytes), (4U));
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "hinted-destination")), ("four"));
+
+    auto oversized = transfer_destination(root / "over-limit", remote_exec::wire::RootKind::File);
+    const auto oversized_plan = transfer_stream::prepare_import(config, paths, oversized);
+    transfer_stream::ImportWriter oversized_writer(oversized_plan);
+    oversized_writer.begin_root(0U, oversized_plan.accept.root_plan[0]);
+    entry.size = 0U;
+    oversized_writer.begin_entry(entry);
+    bool actual_bytes_limited = false;
+    try {
+        oversized_writer.data(std::vector<std::uint8_t>{'f', 'i', 'v', 'e', '!'});
+    } catch (const TransferFailure& failure) {
+        actual_bytes_limited = failure.code == TransferRpcCode::LimitExceeded;
+    }
+    TEST_ASSERT(actual_bytes_limited);
+    TEST_ASSERT_EQ((oversized_writer.abort().bytes), (0U));
+
+#ifdef REMOTE_EXEC_CPP_PLATFORM_POSIX
+    const auto source = root / "source";
+    fs::write_file_bytes(source, "abc");
+    remote_exec::wire::ExportOpen opening;
+    opening.sources.push_back(source.string());
+    const auto prepared =
+        transfer_stream::prepare_export(config, paths, "daemon/instance", opening);
+    auto receiving = transfer_destination(root / "grown-copy", remote_exec::wire::RootKind::File);
+    receiving.roots = prepared.roots;
+    const auto receiving_plan = transfer_stream::prepare_import(config, paths, receiving);
+    transfer_stream::ImportWriter receiver(receiving_plan);
+    const std::vector<std::string> root_plan{receiving_plan.accept.root_plan[0]};
+    transfer_stream::ExportStream exporter(prepared, root_plan, std::vector<TransferWarning>());
+    std::vector<remote_exec::wire::TransferWarning> warnings;
+    transfer_stream::ExportStep step;
+    std::string error;
+    while (exporter.next(&step, &error)) {
+        switch (step.kind) {
+        case transfer_stream::ExportStep::RootStart:
+            receiver.begin_root(step.root_start.root_index, step.root_start.name);
+            break;
+        case transfer_stream::ExportStep::EntryStart: {
+            TEST_ASSERT_EQ((step.entry_start.size), (3U));
+            receiver.begin_entry(step.entry_start);
+            ScopedFile append(path_utils::open_file(source.string(), "ab"));
+            TEST_ASSERT(append.valid());
+            TEST_ASSERT_EQ((std::fwrite("d", 1U, 1U, append.get())), (1U));
+            break;
+        }
+        case transfer_stream::ExportStep::Data:
+            receiver.data(step.data);
+            break;
+        case transfer_stream::ExportStep::EntryEnd:
+            receiver.end_entry();
+            break;
+        case transfer_stream::ExportStep::Complete:
+            warnings = step.complete.warnings;
+            break;
+        }
+    }
+    const auto result = receiver.finish();
+    TEST_ASSERT_EQ((result.bytes), (4U));
+    TEST_ASSERT_EQ((fs::read_file_bytes(root / "grown-copy")), ("abcd"));
+    TEST_ASSERT_EQ((warnings.size()), (1U));
+    TEST_ASSERT_EQ((warnings[0].code), ("transfer_source_size_changed"));
+    TEST_ASSERT(warnings[0].message.find("reported 3 bytes") != std::string::npos);
+    TEST_ASSERT(warnings[0].message.find("transferred 4 bytes") != std::string::npos);
+#endif
+    fs::remove_all(root);
+}
+
 } // namespace
 
 int main() {
@@ -1757,6 +1848,7 @@ int main() {
 #endif
     run_transfer_content_and_completion_cases();
     run_transfer_local_limit_cases();
+    run_transfer_size_hint_cases();
     run_shared_path_policy_cases();
     run_shared_path_compare_cases();
     run_shared_sandbox_cases();

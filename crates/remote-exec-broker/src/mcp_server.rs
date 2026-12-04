@@ -13,6 +13,7 @@ use rmcp::{
 };
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -107,8 +108,18 @@ impl ToolCallOutput {
 
 pub fn tool_error(error: Error) -> CallToolResult {
     let context = crate::request_context::current();
+    let error = render_tool_error(error, context.as_ref());
+    let mut result = error_content(error.render_text(), context.as_ref());
+    result.structured_content = Some(serde_json::json!({ "error": error }));
+    result
+}
+
+fn render_tool_error(
+    error: Error,
+    context: Option<&crate::request_context::RequestContextSnapshot>,
+) -> Error {
     let mut error = crate::error_context::render(error);
-    if let Some(context) = &context {
+    if let Some(context) = context {
         error.operation = Some(context.tool().to_string());
         if error.target.is_none() {
             error.target = context.target().map(str::to_string);
@@ -117,24 +128,83 @@ pub fn tool_error(error: Error) -> CallToolResult {
             error.request_id = Some(context.request_id().to_string());
         }
     }
-    let text = match &context {
-        Some(context) => format_correlated_error(&error.render_text(), context),
-        None => error.render_text(),
+    error
+}
+
+fn error_content(
+    text: String,
+    context: Option<&crate::request_context::RequestContextSnapshot>,
+) -> CallToolResult {
+    let text = match context {
+        Some(context) => format_correlated_error(&text, context),
+        None => text,
     };
-    let mut result = CallToolResult::error(vec![ContentBlock::text(text)]);
-    result.structured_content = Some(serde_json::json!({ "error": error }));
-    result
+    CallToolResult::error(vec![ContentBlock::text(text)])
 }
 
 fn format_tool_error_without_logging(
     err: anyhow::Error,
     include_structured_content: bool,
 ) -> CallToolResult {
+    if let Some(failure) = crate::error_context::transfer_failure(&err) {
+        return format_transfer_failure(failure, include_structured_content);
+    }
     let mut result = tool_error(extract_error(&err));
     if !include_structured_content {
         result.structured_content = None;
     }
     result
+}
+
+fn format_transfer_failure(
+    failure: remote_exec_proto::transfer::TransferFailure,
+    include_structured_content: bool,
+) -> CallToolResult {
+    let context = crate::request_context::current();
+    let error = render_tool_error(failure.cause, context.as_ref());
+    let cleanup_error = failure.cleanup_error.map(crate::error_context::render);
+    let mut text = error.render_text();
+    text.push('\n');
+    text.push_str(&transfer_destination_text(&failure.destination));
+    if let Some(cleanup) = &cleanup_error {
+        text.push_str("\nBroker cleanup failed: ");
+        text.push_str(&cleanup.render_text());
+    }
+    let mut result = error_content(text, context.as_ref());
+    if include_structured_content {
+        result.structured_content = Some(serde_json::json!({
+            "error": error,
+            "transfer": {
+                "destination": failure.destination,
+                "cleanup_error": cleanup_error,
+            }
+        }));
+    }
+    result
+}
+
+fn transfer_destination_text(
+    destination: &remote_exec_proto::wire_contract::TransferOutcome,
+) -> String {
+    use remote_exec_proto::wire_contract::{DestinationState, TransferOutcome};
+
+    match destination {
+        TransferOutcome::Snapshot(snapshot) => format!(
+            "Destination result: {} after copying {} files, {} directories, and {} bytes. Committed roots: {}.",
+            match snapshot.destination_state {
+                DestinationState::Unchanged => "unchanged",
+                DestinationState::Created => "created",
+                DestinationState::Merged => "merged",
+                DestinationState::Replaced => "replaced",
+                DestinationState::Partial => "partial",
+            },
+            snapshot.files,
+            snapshot.directories,
+            snapshot.bytes,
+            snapshot.committed_roots.join(", ")
+        ),
+        TransferOutcome::Unconfirmed(_) => "Destination result is unconfirmed.".to_string(),
+    }
 }
 
 fn extract_error(err: &anyhow::Error) -> Error {
@@ -162,27 +232,29 @@ fn format_correlated_error(
 #[derive(Clone)]
 pub struct BrokerServer {
     state: crate::BrokerState,
-    tool_router: ToolRouter<Self>,
+    tool_router: Arc<ToolRouter<Self>>,
 }
 
 impl BrokerServer {
-    pub(crate) fn new(state: crate::BrokerState) -> Self {
-        let mut tool_router = Self::tool_router(state.prepend_tool_names);
-        for tool in BrokerTool::ALL {
-            if !tool.enabled_by_config(&state.tools) {
-                tool_router.remove_route(&tool.mcp_name(state.prepend_tool_names));
-            }
-        }
-
+    pub(crate) fn new(state: crate::BrokerState, tool_router: Arc<ToolRouter<Self>>) -> Self {
         Self { state, tool_router }
     }
 
-    fn tool_router(prepend_tool_names: bool) -> ToolRouter<Self> {
+    fn tool_router(
+        prepend_tool_names: bool,
+        tools: &crate::config::BrokerToolsConfig,
+    ) -> ToolRouter<Self> {
         let mut tool_router = ToolRouter::new();
-        for tool in BrokerTool::ALL.iter().copied() {
-            tool_router.add_route(tool_route(tool, prepend_tool_names));
+        for tool in BrokerTool::ALL {
+            if tool.enabled_by_config(tools) {
+                tool_router.add_route(tool_route(*tool, prepend_tool_names));
+            }
         }
         tool_router
+    }
+
+    fn shared_tool_router(state: &crate::BrokerState) -> Arc<ToolRouter<Self>> {
+        Arc::new(Self::tool_router(state.prepend_tool_names, &state.tools))
     }
 
     fn include_structured_content(&self) -> bool {
@@ -329,10 +401,10 @@ impl ServerHandler for BrokerServer {
             }
             crate::admin::AdminCommand::SessionsShow { session_id } => {
                 crate::admin::AdminResponse::Session(
-                    self.state.admin_session(&session_id).ok_or_else(|| {
+                    self.state.admin_session(&session_id).map_err(|error| {
                         rmcp::model::ErrorData::new(
                             ErrorCode::INVALID_PARAMS,
-                            "unknown exec session",
+                            crate::error_context::render(error).message,
                             None,
                         )
                     })?,
@@ -344,9 +416,12 @@ impl ServerHandler for BrokerServer {
                         .admin_stop_session(&session_id)
                         .await
                         .map_err(|error| {
+                            let message = crate::error_context::domain_error(&error)
+                                .map(crate::error_context::render)
+                                .map_or_else(|| format!("{error:#}"), |error| error.message);
                             rmcp::model::ErrorData::new(
                                 ErrorCode::INVALID_PARAMS,
-                                format!("stopping exec session failed: {error:#}"),
+                                format!("stopping exec session failed: {message}"),
                                 None,
                             )
                         })?,
@@ -367,12 +442,18 @@ impl ServerHandler for BrokerServer {
 
 #[cfg(test)]
 mod tool_router_contract_tests {
+    use std::sync::Arc;
+
     use super::BrokerServer;
     use crate::tools::registry::BrokerTool;
 
     #[test]
     fn tool_router_matches_registry_names() {
-        let router = BrokerServer::tool_router(true);
+        let mut tools = crate::config::BrokerToolsConfig::default();
+        tools.file.read = true;
+        tools.file.write = true;
+        tools.file.edit = true;
+        let router = BrokerServer::tool_router(true, &tools);
         let mut actual: Vec<_> = router
             .list_all()
             .into_iter()
@@ -389,7 +470,11 @@ mod tool_router_contract_tests {
 
     #[test]
     fn tool_router_metadata_matches_registry() {
-        let router = BrokerServer::tool_router(true);
+        let mut tools = crate::config::BrokerToolsConfig::default();
+        tools.file.read = true;
+        tools.file.write = true;
+        tools.file.edit = true;
+        let router = BrokerServer::tool_router(true, &tools);
         for tool in BrokerTool::ALL {
             let name = tool.mcp_name(true);
             let route = router.get(&name).expect("registered tool is routed");
@@ -432,7 +517,7 @@ mod tool_router_contract_tests {
             targets: Default::default(),
             reverse_transport: None,
         });
-        let router = BrokerServer::new(state.clone()).tool_router;
+        let router = BrokerServer::shared_tool_router(&state);
         let names: std::collections::BTreeSet<_> = router
             .list_all()
             .into_iter()
@@ -443,6 +528,43 @@ mod tool_router_contract_tests {
         assert!(!names.contains("remote_write"));
         assert!(!names.contains("remote_edit"));
     }
+
+    #[tokio::test]
+    async fn broker_servers_share_the_prebuilt_tool_router() {
+        let root = tempfile::tempdir().unwrap();
+        let sessions = crate::session_store::SessionStore::load(
+            root.path().join(crate::session_store::STORE_FILE_NAME),
+            "broker-test",
+            64,
+        )
+        .await
+        .unwrap();
+        let state = crate::BrokerState::new(crate::state::BrokerStateInit {
+            broker_id: "test-broker".into(),
+            admin_enabled: false,
+            admin_password: None,
+            enable_transfer_compression: true,
+            exec_transcripts: None,
+            local_endpoint: crate::state::LocalEndpoint::None,
+            connection_rotate_after: None,
+            disable_structured_content: false,
+            prepend_tool_names: true,
+            tools: Default::default(),
+            port_forward_limits: Default::default(),
+            sessions,
+            state_lock: std::sync::Arc::new(
+                remote_exec_host::state_lock::StateLock::acquire(root.path()).unwrap(),
+            ),
+            port_forwards: Default::default(),
+            targets: Default::default(),
+            reverse_transport: None,
+        });
+        let router = BrokerServer::shared_tool_router(&state);
+        let first = BrokerServer::new(state.clone(), router.clone());
+        let second = BrokerServer::new(state, router.clone());
+        assert!(Arc::ptr_eq(&first.tool_router, &second.tool_router));
+        assert!(Arc::ptr_eq(&router, &second.tool_router));
+    }
 }
 
 async fn serve_stdio(
@@ -450,7 +572,8 @@ async fn serve_stdio(
     shutdown: impl std::future::Future<Output = ()> + Send,
 ) -> anyhow::Result<()> {
     tracing::info!("starting broker MCP stdio service");
-    let server = BrokerServer::new(state.clone());
+    let tool_router = BrokerServer::shared_tool_router(&state);
+    let server = BrokerServer::new(state.clone(), tool_router);
     let cancel = CancellationToken::new();
     let service = async {
         use rmcp::service::ServerInitializeError;
@@ -508,11 +631,12 @@ pub async fn serve(
 
             let cancellation_token = CancellationToken::new();
             let server_state = state.clone();
+            let tool_router = BrokerServer::shared_tool_router(&state);
             let service: StreamableHttpService<
                 _,
                 rmcp::transport::streamable_http_server::session::local::LocalSessionManager,
             > = StreamableHttpService::new(
-                move || Ok(BrokerServer::new(server_state.clone())),
+                move || Ok(BrokerServer::new(server_state.clone(), tool_router.clone())),
                 Default::default(),
                 StreamableHttpServerConfig::default()
                     .with_sse_keep_alive(sse_keep_alive)
@@ -671,14 +795,36 @@ mod tests {
             super::extract_error(&anyhow::Error::new(original.clone())),
             original
         );
-        let already_contextual =
-            Error::unknown("backend_paused", "write_stdin failed: native leaf");
-        assert_eq!(
-            super::extract_error(
-                &anyhow::Error::new(already_contextual.clone()).context("write_stdin failed")
-            ),
-            already_contextual
+        let unknown_session = crate::state::unknown_process_error("sess_test");
+        let projected = super::extract_error(
+            &anyhow::Error::new(unknown_session.clone()).context("write_stdin failed"),
         );
+        assert_eq!(projected, unknown_session);
+        assert!(!projected.message.contains("write_stdin failed"));
+    }
+
+    #[tokio::test]
+    async fn write_stdin_operation_is_rendered_once_at_the_tool_boundary() {
+        let context = RequestContext::new("write_stdin");
+        let error = crate::state::unknown_process_error("sess_test");
+        let result = crate::request_context::scope(context, async {
+            format_tool_error_without_logging(
+                anyhow::Error::new(error).context("write_stdin failed"),
+                true,
+            )
+        })
+        .await;
+
+        let text = result.content[0]
+            .as_text()
+            .expect("text content")
+            .text
+            .to_string();
+        assert!(text.contains("tool=write_stdin"), "{text}");
+        assert!(text.contains("Unknown process id sess_test"), "{text}");
+        assert!(!text.contains("write_stdin failed"), "{text}");
+        let structured = result.structured_content.expect("structured error");
+        assert_eq!(structured["error"]["operation"], "write_stdin");
     }
 
     #[tokio::test]

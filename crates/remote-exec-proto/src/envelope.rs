@@ -30,7 +30,7 @@ pub fn encode_header(kind: MessageKind, body_len: usize) -> Result<Vec<u8>, Enve
         return Err(EnvelopeError::TooLarge);
     }
     let mut out = Vec::with_capacity(11);
-    write_varint(&mut out, total as u64);
+    crate::varint::write_u64(&mut out, total as u64);
     out.push(kind.id());
     Ok(out)
 }
@@ -50,40 +50,20 @@ pub fn decode_frame(bytes: &[u8]) -> Result<(MessageKind, &[u8], usize), Envelop
     Ok((kind, &bytes[prefix + 1..end], end))
 }
 
-fn write_varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
-}
-
 /// Decode and bound the canonical envelope length prefix shared by buffered and async readers.
 pub fn decode_length(bytes: &[u8]) -> Result<(usize, usize), EnvelopeError> {
-    let mut value = 0u64;
-    for (index, &byte) in bytes.iter().enumerate() {
-        if index >= 10 || (index == 9 && byte > 1) {
-            return Err(EnvelopeError::InvalidVarint);
+    let mut prefix = 0;
+    let value = crate::varint::read_u64(bytes, &mut prefix).map_err(|error| match error {
+        crate::varint::DecodeError::Truncated => EnvelopeError::Truncated,
+        crate::varint::DecodeError::NonCanonical | crate::varint::DecodeError::Overflow => {
+            EnvelopeError::InvalidVarint
         }
-        value |= u64::from(byte & 0x7f) << (index * 7);
-        if byte & 0x80 == 0 {
-            if index > 0 && byte == 0 {
-                return Err(EnvelopeError::InvalidVarint);
-            }
-            if value == 0 || value > limits::MAX_MESSAGE_BYTES {
-                return Err(EnvelopeError::TooLarge);
-            }
-            let length = usize::try_from(value).map_err(|_| EnvelopeError::TooLarge)?;
-            return Ok((length, index + 1));
-        }
+    })?;
+    if value == 0 || value > limits::MAX_MESSAGE_BYTES {
+        return Err(EnvelopeError::TooLarge);
     }
-    Err(EnvelopeError::Truncated)
+    let length = usize::try_from(value).map_err(|_| EnvelopeError::TooLarge)?;
+    Ok((length, prefix))
 }
 
 #[cfg(test)]
@@ -121,6 +101,23 @@ mod tests {
             Err(EnvelopeError::InvalidKind)
         );
         assert_eq!(decode_frame(&[0x00]), Err(EnvelopeError::TooLarge));
+    }
+
+    #[test]
+    fn length_prefix_maps_shared_varint_errors_to_envelope_errors() {
+        assert_eq!(super::decode_length(&[0x80]), Err(EnvelopeError::Truncated));
+        assert_eq!(
+            super::decode_length(&[0x81, 0]),
+            Err(EnvelopeError::InvalidVarint)
+        );
+        assert_eq!(
+            super::decode_length(&[0x80; 10]),
+            Err(EnvelopeError::InvalidVarint)
+        );
+        assert_eq!(
+            super::decode_length(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2]),
+            Err(EnvelopeError::InvalidVarint)
+        );
     }
 
     #[test]

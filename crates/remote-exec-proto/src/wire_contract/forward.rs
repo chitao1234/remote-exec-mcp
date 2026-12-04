@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::Error;
+use super::ErrorReply;
 
 /// Transport protocol of a forward.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -59,7 +59,7 @@ pub struct ForwardRegisterAck {
     pub listen_endpoint: Option<String>,
     /// Failure, or `None` when registration succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<Error>,
+    pub error: Option<ErrorReply>,
 }
 
 /// Result of removing a forward.

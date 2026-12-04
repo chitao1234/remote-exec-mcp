@@ -150,10 +150,6 @@ mod tests {
             status: "exited".to_string(),
             error: None,
             output_path: None,
-            next_offset: 13,
-            total_bytes: 13,
-            gap: false,
-            earliest_offset: 0,
             warnings: Vec::new(),
         }
     }

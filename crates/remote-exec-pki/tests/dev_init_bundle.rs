@@ -24,8 +24,8 @@ fn rejects_duplicate_targets() {
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
         daemon_specs: vec![
-            DaemonCertSpec::localhost("builder-a"),
-            DaemonCertSpec::localhost("builder-a"),
+            DaemonCertSpec::localhost("builder-a", "00000000-0000-4000-8000-0000000000b1"),
+            DaemonCertSpec::localhost("builder-a", "00000000-0000-4000-8000-0000000000b1"),
         ],
     };
 
@@ -39,7 +39,10 @@ fn rejects_empty_common_names() {
         broker_id: None,
         ca_common_name: " ".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
-        daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
+        daemon_specs: vec![DaemonCertSpec::localhost(
+            "builder-a",
+            "00000000-0000-4000-8000-0000000000b1",
+        )],
     };
     let error = build_dev_init_bundle(&spec).expect_err("empty CA common name must fail");
     assert!(error.to_string().contains("CA common name cannot be empty"));
@@ -48,7 +51,10 @@ fn rejects_empty_common_names() {
         broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "\t".to_string(),
-        daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
+        daemon_specs: vec![DaemonCertSpec::localhost(
+            "builder-a",
+            "00000000-0000-4000-8000-0000000000b1",
+        )],
     };
     let error = build_dev_init_bundle(&spec).expect_err("empty broker common name must fail");
     assert!(
@@ -61,7 +67,7 @@ fn rejects_empty_common_names() {
 #[test]
 fn daemon_cert_spec_validates_without_dev_init_wrapper() {
     let daemon = DaemonCertSpec {
-        daemon_id: None,
+        daemon_id: "00000000-0000-4000-8000-0000000000b1".into(),
         target: "bad target".to_string(),
         sans: vec![SubjectAltName::Dns("builder-a.example.com".to_string())],
     };
@@ -75,12 +81,27 @@ fn daemon_cert_spec_validates_without_dev_init_wrapper() {
     );
 
     let daemon = DaemonCertSpec {
-        daemon_id: None,
+        daemon_id: "00000000-0000-4000-8000-0000000000b1".into(),
         target: "builder-a".to_string(),
         sans: vec![SubjectAltName::Dns(" ".to_string())],
     };
     let error = daemon.validate().expect_err("empty DNS SAN must fail");
     assert!(error.to_string().contains("contains an empty DNS SAN"));
+}
+
+#[test]
+fn daemon_cert_spec_requires_an_explicit_identity() {
+    let spec = serde_json::json!({
+        "target": "builder-a",
+        "sans": [{"Dns": "localhost"}],
+    });
+    assert!(serde_json::from_value::<DaemonCertSpec>(spec.clone()).is_err());
+    let mut null_id = spec;
+    null_id["daemon_id"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<DaemonCertSpec>(null_id).is_err());
+    let empty_id = DaemonCertSpec::localhost("builder-a", "");
+    let ca = remote_exec_pki::generate_ca("test-ca").unwrap();
+    assert!(ca.issue_daemon_cert(&empty_id).is_err());
 }
 
 #[test]
@@ -90,7 +111,7 @@ fn generates_bundle_for_requested_targets() {
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
         daemon_specs: vec![DaemonCertSpec {
-            daemon_id: None,
+            daemon_id: "00000000-0000-4000-8000-0000000000b1".into(),
             target: "builder-a".to_string(),
             sans: vec![
                 SubjectAltName::Dns("builder-a.example.com".to_string()),
@@ -102,23 +123,10 @@ fn generates_bundle_for_requested_targets() {
     let bundle = build_dev_init_bundle(&spec).expect("bundle should generate");
     assert_pem_pair(&bundle.ca.cert_pem, bundle.ca.key_pem.as_str());
     assert_pem_pair(&bundle.broker.cert_pem, bundle.broker.key_pem.as_str());
-    assert_eq!(bundle.reverse_broker.cert_pem, bundle.broker.cert_pem);
-    assert_eq!(
-        bundle.reverse_broker.key_pem.as_str(),
-        bundle.broker.key_pem.as_str()
-    );
     assert!(bundle.daemons.contains_key("builder-a"));
     assert_pem_pair(
         &bundle.daemons["builder-a"].cert_pem,
         bundle.daemons["builder-a"].key_pem.as_str(),
-    );
-    assert_eq!(
-        bundle.reverse_daemons["builder-a"].cert_pem,
-        bundle.daemons["builder-a"].cert_pem
-    );
-    assert_eq!(
-        bundle.reverse_daemons["builder-a"].key_pem.as_str(),
-        bundle.daemons["builder-a"].key_pem.as_str()
     );
 }
 
@@ -128,7 +136,10 @@ fn writes_dev_init_bundle_with_expected_paths() {
         broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
-        daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
+        daemon_specs: vec![DaemonCertSpec::localhost(
+            "builder-a",
+            "00000000-0000-4000-8000-0000000000b1",
+        )],
     };
     let bundle = build_dev_init_bundle(&spec).expect("bundle should generate");
     let tempdir = tempfile::tempdir().expect("tempdir");
@@ -139,10 +150,21 @@ fn writes_dev_init_bundle_with_expected_paths() {
 
     assert_eq!(manifest.ca.cert_pem, out_dir.join(CA_CERT_FILENAME));
     assert_eq!(manifest.ca.key_pem, out_dir.join(CA_KEY_FILENAME));
+    let daemon_id = &spec.daemon_specs[0].daemon_id;
+    assert_eq!(&manifest.daemons["builder-a"].daemon_id, daemon_id);
+    let mut reader = std::io::Cursor::new(bundle.daemons["builder-a"].cert_pem.as_bytes());
+    let der = rustls_pemfile::certs(&mut reader).next().unwrap().unwrap();
+    assert_eq!(
+        remote_exec_pki::required_principal_id(
+            der.as_ref(),
+            remote_exec_pki::Principal::daemon(""),
+            "daemon",
+        )
+        .unwrap(),
+        *daemon_id,
+    );
     assert_eq!(manifest.broker.cert_pem, out_dir.join("broker.pem"));
     assert_eq!(manifest.broker.key_pem, out_dir.join("broker.key"));
-    assert_eq!(manifest.reverse_broker.cert_pem, manifest.broker.cert_pem);
-    assert_eq!(manifest.reverse_broker.key_pem, manifest.broker.key_pem);
     assert_eq!(
         manifest.daemons["builder-a"].cert_pem(),
         out_dir.join("daemons").join("builder-a.pem").as_path()
@@ -151,14 +173,12 @@ fn writes_dev_init_bundle_with_expected_paths() {
         manifest.daemons["builder-a"].key_pem(),
         out_dir.join("daemons").join("builder-a.key").as_path()
     );
-    assert_eq!(
-        manifest.reverse_daemons["builder-a"].cert_pem,
-        manifest.daemons["builder-a"].cert_pem().to_path_buf()
-    );
-    assert_eq!(
-        manifest.reverse_daemons["builder-a"].key_pem,
-        manifest.daemons["builder-a"].key_pem().to_path_buf()
-    );
+    let manifest_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(out_dir.join("certs-manifest.json")).expect("manifest file"),
+    )
+    .expect("manifest JSON");
+    assert!(manifest_json.get("reverse_broker").is_none());
+    assert!(manifest_json.get("reverse_daemons").is_none());
     assert!(!out_dir.join("reverse").exists());
     assert!(out_dir.join("certs-manifest.json").exists());
 }
@@ -169,7 +189,10 @@ fn partial_bundle_rewrite_reports_written_paths_and_preserves_unwritten_material
         broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
-        daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
+        daemon_specs: vec![DaemonCertSpec::localhost(
+            "builder-a",
+            "00000000-0000-4000-8000-0000000000b1",
+        )],
     };
     let initial = build_dev_init_bundle(&spec).expect("initial bundle");
     let replacement = build_dev_init_bundle(&spec).expect("replacement bundle");
@@ -259,7 +282,10 @@ fn force_rewrite_of_ca_pair_does_not_delete_destination_before_replace() {
         broker_id: None,
         ca_common_name: "remote-exec-ca".to_string(),
         broker_common_name: "remote-exec-broker".to_string(),
-        daemon_specs: vec![DaemonCertSpec::localhost("builder-a")],
+        daemon_specs: vec![DaemonCertSpec::localhost(
+            "builder-a",
+            "00000000-0000-4000-8000-0000000000b1",
+        )],
     };
     let initial = build_dev_init_bundle(&spec).expect("initial bundle").ca;
     let replacement = build_dev_init_bundle(&spec).expect("replacement bundle").ca;

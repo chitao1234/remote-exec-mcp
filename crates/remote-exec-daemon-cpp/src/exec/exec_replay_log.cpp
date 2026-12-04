@@ -110,7 +110,7 @@ ExecReplayLog::~ExecReplayLog() {
 }
 
 void ExecReplayLog::close_file() {
-    std::string().swap(file_append_);
+    std::string().swap(latest_append_);
     (void)file_.close();
 }
 
@@ -137,24 +137,16 @@ bool ExecReplayLog::append(std::string&& text) {
         return append_memory_locked(std::move(text));
     const auto offset = total_bytes_.load();
     const bool appended = append_file_locked(text);
-    if (appended && !text.empty() && !subscribers_.empty() && expected_file_append_.load() == offset
-        && earliest_offset_ <= offset) {
-        file_append_offset_ = offset;
-        file_append_.swap(text);
-    }
+    if (appended && !text.empty() && !subscribers_.empty() && earliest_offset_ <= offset)
+        latest_append_.swap(text);
     return appended;
-}
-
-void ExecReplayLog::expect_file_append(std::uint64_t offset) {
-    if (!memory_mode_)
-        expected_file_append_.store(offset);
 }
 
 bool ExecReplayLog::append_file_locked(const std::string& text) {
     if (text.empty()) {
         return true;
     }
-    std::string().swap(file_append_);
+    std::string().swap(latest_append_);
     const auto before = total_bytes_.load();
     if (text.size() > std::numeric_limits<std::uint64_t>::max() - before)
         throw std::overflow_error("exec replay output offset overflow");
@@ -293,8 +285,9 @@ bool ExecReplayLog::trim_to_locked(std::uint64_t through_offset) {
         }
     }
     earliest_offset_ = aligned;
-    if (aligned > file_append_offset_)
-        std::string().swap(file_append_);
+    if (!latest_append_.empty()
+        && aligned > total_bytes_.load() - static_cast<std::uint64_t>(latest_append_.size()))
+        std::string().swap(latest_append_);
     changed_locked();
     return true;
 }
@@ -454,16 +447,16 @@ ExecReplayLog::ReadResult ExecReplayLog::read(
     const auto lookahead =
         max_bytes > std::numeric_limits<std::size_t>::max() - 3U ? max_bytes : max_bytes + 3U;
     const std::uint64_t available = std::min<std::uint64_t>(total_bytes_.load() - from, lookahead);
-    if (!file_append_.empty()) {
+    if (!latest_append_.empty()) {
+        const std::uint64_t latest_append_offset =
+            total_bytes_.load() - static_cast<std::uint64_t>(latest_append_.size());
         // A whole append ends at the current committed offset, so the usual
         // UTF-8 lookahead is only needed on the file-read fallback.
-        if (from == file_append_offset_ && available == file_append_.size()
+        if (from == latest_append_offset && available == latest_append_.size()
             && available <= max_bytes) {
-            result.bytes.swap(file_append_);
+            result.bytes.swap(latest_append_);
             return result;
         }
-        if (from + available > file_append_offset_)
-            std::string().swap(file_append_);
     }
     result.bytes.resize(static_cast<std::size_t>(available));
     read_at(from, &result.bytes[0], result.bytes.size());
@@ -478,6 +471,12 @@ ExecReplayLog::ReadResult ExecReplayLog::read(
             ++end;
     }
     result.bytes.resize(end);
+    if (!latest_append_.empty()) {
+        const std::uint64_t latest_append_offset =
+            total_bytes_.load() - static_cast<std::uint64_t>(latest_append_.size());
+        if (from >= latest_append_offset || from + end > latest_append_offset)
+            std::string().swap(latest_append_);
+    }
     return result;
 }
 
@@ -572,7 +571,7 @@ bool ExecReplayLog::remove_file(std::string* failure) {
     }
     bool removed = true;
     std::string message;
-    std::string().swap(file_append_);
+    std::string().swap(latest_append_);
     if (file_.close() != 0) {
         const int error = errno;
         message = replay_io_failure("fclose", output_path_, error);
@@ -593,7 +592,7 @@ bool ExecReplayLog::remove_file(std::string* failure) {
 void ExecReplayLog::mark_discard() {
     std::lock_guard<std::mutex> lock(mutex_);
     discard_ = true;
-    std::string().swap(file_append_);
+    std::string().swap(latest_append_);
     changed_locked();
 }
 
@@ -617,10 +616,8 @@ std::uint64_t ExecReplayLog::subscribe(const std::function<void()>& changed) {
 void ExecReplayLog::unsubscribe(std::uint64_t id) {
     std::lock_guard<std::mutex> lock(mutex_);
     subscribers_.erase(id);
-    if (subscribers_.empty()) {
-        expected_file_append_.store(std::numeric_limits<std::uint64_t>::max());
-        std::string().swap(file_append_);
-    }
+    if (subscribers_.empty())
+        std::string().swap(latest_append_);
 }
 bool ExecReplayLog::has_subscribers() const {
     std::lock_guard<std::mutex> lock(mutex_);
