@@ -1669,6 +1669,8 @@ fn encode_entry(entry: &Entry) -> std::io::Result<Vec<u8>> {
 }
 fn decode_entry(bytes: &[u8], dir: &Path) -> std::io::Result<Entry> {
     let (schema_minor, mut record) = layout::Root::decode_file(bytes)?;
+    // Fields 5 and 6 stored creation and touch timestamps in minor 0. They are
+    // retired, so discard them instead of preserving them into later checkpoints.
     record.persistent_fields.remove(5);
     record.persistent_fields.remove(6);
     if validate_session_id(&record.id).is_err() {

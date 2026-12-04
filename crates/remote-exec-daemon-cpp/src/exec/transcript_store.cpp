@@ -1271,6 +1271,8 @@ void TranscriptStore::load_existing() {
             entry.earliest_offset = saved.earliest_offset;
             entry.gap_markers = saved.gap_markers;
             entry.persistent_fields = std::move(saved.persistent_fields);
+            // Fields 5 and 6 stored creation and touch timestamps in minor 0.
+            // They are retired, so discard them instead of preserving them into later checkpoints.
             entry.persistent_fields.remove(5U);
             entry.persistent_fields.remove(6U);
             entry.path = session_path(config_, broker_id, entry.id);
