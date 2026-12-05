@@ -21,6 +21,7 @@
 #include "rex/rex_platform.h"
 #include "rex/rex_source.h"
 #include "rex/rex_spawn.h"
+#include "test_port_shared.h"
 
 static int failures;
 
@@ -33,48 +34,10 @@ static int failures;
     } while (0)
 
 typedef struct {
-    rex_loop *loop;
-    rex_loop *spawn_loop;
-    rex_spawner *spawner;
-    rex_block_pool *blocks;
-    rex_source *source;
-    rex_result result;
-} thread_probe;
-
-typedef struct {
     int signal_number;
     rex_result install_result;
     int raise_result;
 } signal_probe;
-
-static void loop_owner_thread(void *argument)
-{
-    thread_probe *probe = (thread_probe *)argument;
-    rex_event event;
-    rex_bool has_event = REX_FALSE;
-
-    memset(&event, 0, sizeof(event));
-    probe->result = rex_loop_poll_event(probe->loop, &event, &has_event);
-    _endthread();
-}
-
-static void spawn_owner_thread(void *argument)
-{
-    thread_probe *probe = (thread_probe *)argument;
-    rex_spawn_req request;
-    rex_proc *proc = NULL;
-    rex_error err;
-
-    memset(&request, 0, sizeof(request));
-    request.command = "exit 0";
-    request.shell = "cmd.exe";
-    request.source = probe->source;
-    rex_error_clear(&err);
-    probe->result = rex_spawn(probe->spawner, probe->blocks, &request, 0U, &proc, &err);
-    if (proc != NULL)
-        rex_proc_release(proc);
-    _endthread();
-}
 
 static void async_stop_thread(void *argument)
 {
@@ -148,57 +111,6 @@ static void test_loop_timeout(void)
     rex_loop_close(loop);
     rex_loop_close(NULL);
     rex_loop_wake(NULL);
-}
-
-static void test_loop_owner_guard(void)
-{
-    rex_loop *loop = NULL;
-    thread_probe probe;
-    rex_error err;
-    TID tid;
-
-    rex_error_clear(&err);
-    CHECK(rex_loop_open(&loop, &err) == REX_OK);
-    memset(&probe, 0, sizeof(probe));
-    probe.loop = loop;
-    probe.result = REX_OK;
-    tid = (TID)_beginthread(loop_owner_thread, NULL, 64U * 1024U, &probe);
-    CHECK(tid != (TID)-1);
-    if (tid != (TID)-1)
-        CHECK(join_thread(tid));
-    CHECK(probe.result == REX_ERR_INVALID);
-    rex_loop_close(loop);
-}
-
-static void test_spawn_owner_guard(void)
-{
-    rex_loop *loop = NULL;
-    rex_spawner *spawner = NULL;
-    rex_block_pool blocks;
-    rex_source *source = NULL;
-    thread_probe probe;
-    rex_error err;
-    TID tid;
-
-    rex_error_clear(&err);
-    CHECK(rex_loop_open(&loop, &err) == REX_OK);
-    CHECK(rex_spawner_open(&spawner, &err) == REX_OK);
-    CHECK(rex_block_pool_init(&blocks, 4096U, 4U, &err) == REX_OK);
-    CHECK(rex_source_open(&source, loop, 0U, 4096U, &err) == REX_OK);
-    memset(&probe, 0, sizeof(probe));
-    probe.spawner = spawner;
-    probe.blocks = &blocks;
-    probe.source = source;
-    probe.result = REX_OK;
-    tid = (TID)_beginthread(spawn_owner_thread, NULL, 64U * 1024U, &probe);
-    CHECK(tid != (TID)-1);
-    if (tid != (TID)-1)
-        CHECK(join_thread(tid));
-    CHECK(probe.result == REX_ERR_INVALID);
-    rex_source_release(source);
-    rex_spawner_close(spawner);
-    rex_block_pool_free(&blocks);
-    rex_loop_close(loop);
 }
 
 static void run_spawn_failure(int api)
@@ -402,12 +314,11 @@ int main(int argc, char **argv)
         return rex_spawn_helper(argc, argv);
     test_stop_api();
     test_loop_timeout();
-    test_loop_owner_guard();
-    test_spawn_owner_guard();
     test_open_failures();
     test_spawn_api_failures();
     test_spawn_watchdog_failure();
     test_self_test_failure();
+    CHECK(rex_test_port_shared_run() == 0);
     test_async_stop();
     test_async_signal_stop(SIGTERM);
     test_async_signal_stop(SIGINT);

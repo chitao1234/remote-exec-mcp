@@ -163,6 +163,7 @@ RUNNER_SRCS = $(RUNNER_COMMON_SRCS) $(PORT_SRCS) $(ENC_SRCS) $(NET_SRCS)
 
 POSIX_PORT_TEST_SRCS = \
 	src/core/source.c \
+	tests/test_port_shared.c \
 	tests/test_posix_port.c \
 	src/core/time.c \
 	src/core/error.c \
@@ -368,6 +369,7 @@ $(OS2_ENCODING_BIN): $(OS2_ENCODING_OBJS) $(SYS_LIBS)
 	$(LINK)
 
 OS2_PORT_TEST_SRCS = tests/test_os2_port.c src/core/source.c src/core/time.c \
+	tests/test_port_shared.c \
 	src/core/error.c src/core/buf.c src/core/block.c src/core/log.c \
 	src/core/crash.c src/core/mutex_os2.c src/core/core.c src/core/config.c \
 	src/port/os2/fs_os2.c src/port/os2/port_os2.c src/port/os2/encoding_os2.c
