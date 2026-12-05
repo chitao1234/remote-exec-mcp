@@ -194,6 +194,9 @@ static const rex_yamux_stream_state *
 find_stream_const(const rex_yamux *connection, rex_u32 stream_id)
 {
     rex_u32 index;
+
+    if (connection == NULL)
+        return NULL;
     for (index = 0U; index < connection->stream_capacity; ++index) {
         const rex_yamux_stream_state *stream = &connection->streams[index];
         if (stream->slot_state == YAMUX_SLOT_OPEN && stream->id == stream_id)

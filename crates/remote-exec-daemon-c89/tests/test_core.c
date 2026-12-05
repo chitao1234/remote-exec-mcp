@@ -42,6 +42,8 @@ static void test_block_pool(void)
     rex_block *blocks[4];
     unsigned index;
 
+    CHECK(rex_block_data(NULL) == NULL);
+    rex_block_pool_free(NULL);
     CHECK(rex_block_pool_init(&pool, 100U, 4U, NULL) == REX_OK);
     for (index = 0U; index < 4U; ++index) {
         blocks[index] = rex_block_acquire(&pool);
@@ -49,6 +51,7 @@ static void test_block_pool(void)
         CHECK(blocks[index] != NULL && ((rex_size)(void *)blocks[index] % 8U) == 0U);
         CHECK(blocks[index] != NULL && blocks[index]->cap == 100U);
         CHECK(blocks[index] != NULL && blocks[index]->len == 0U);
+        CHECK(blocks[index] != NULL && rex_block_data(blocks[index]) == blocks[index]->data);
     }
     CHECK(rex_block_acquire(&pool) == NULL);
     for (index = 0U; index < 4U; ++index)
@@ -179,6 +182,23 @@ static void test_buf_edges(void)
     CHECK(rex_strlcpy(truncated, NULL, sizeof(truncated)) == 0U);
     CHECK(truncated[0] == '\0');
     rex_buf_free(&buf);
+}
+
+static void test_endian_helpers(void)
+{
+    rex_u8 bytes[8];
+
+    memset(bytes, 0, sizeof(bytes));
+    rex_write_be16(bytes, 0x1234U);
+    CHECK(bytes[0] == 0x12U && bytes[1] == 0x34U);
+    CHECK(rex_read_be16(bytes) == 0x1234U);
+    rex_write_be32(bytes, 0x89ABCDEFU);
+    CHECK(bytes[0] == 0x89U && bytes[1] == 0xABU && bytes[2] == 0xCDU && bytes[3] == 0xEFU);
+    CHECK(rex_read_be32(bytes) == 0x89ABCDEFU);
+    rex_write_be64(bytes, REX_U64_C(0x0123456789ABCDEF));
+    CHECK(bytes[0] == 0x01U && bytes[1] == 0x23U && bytes[2] == 0x45U && bytes[3] == 0x67U);
+    CHECK(bytes[4] == 0x89U && bytes[5] == 0xABU && bytes[6] == 0xCDU && bytes[7] == 0xEFU);
+    CHECK(rex_read_be64(bytes) == REX_U64_C(0x0123456789ABCDEF));
 }
 
 static void test_result_names_and_error_edges(void)
@@ -369,6 +389,8 @@ static void test_source_error_paths(void)
     static const rex_u8 euro[] = {0xE2U, 0x82U, 0xACU};
 
     rex_error_clear(&err);
+    rex_source_release(NULL);
+    rex_source_retain(NULL);
     CHECK(rex_loop_open(&loop, &err) == REX_OK);
     CHECK(rex_source_open(NULL, loop, 1U, 4U, &err) == REX_ERR_INVALID);
     CHECK(rex_source_open(&source, NULL, 1U, 4U, &err) == REX_ERR_INVALID);
@@ -605,6 +627,37 @@ static int config_load_fails(const char *contents)
     return result != REX_OK;
 }
 
+static void test_config_string_limits(void)
+{
+    static const struct {
+        const char *key;
+        unsigned capacity;
+    } cases[] = {
+        {"target", 64U},
+        {"daemon_id", 64U},
+        {"default_shell", 256U},
+        {"workdir", 512U},
+        {"reverse_broker_host", 128U},
+        {"listen_host", 128U},
+        {"expected_broker_id", 64U},
+        {"allowed_brokers", 256U}
+    };
+    char line[600];
+    unsigned index;
+
+    for (index = 0U; index < REX_ARRAY_SIZE(cases); ++index) {
+        int prefix = snprintf(line, sizeof(line), "%s = ", cases[index].key);
+
+        CHECK(prefix > 0 && (unsigned)prefix + cases[index].capacity + 2U < sizeof(line));
+        if (prefix <= 0 || (unsigned)prefix + cases[index].capacity + 2U >= sizeof(line))
+            continue;
+        memset(line + prefix, 'x', cases[index].capacity);
+        line[prefix + cases[index].capacity] = '\n';
+        line[prefix + cases[index].capacity + 1U] = '\0';
+        CHECK(config_load_fails(line));
+    }
+}
+
 static void test_config(void)
 {
     static const char *path = "c89-test-config.ini";
@@ -686,12 +739,34 @@ static void test_config(void)
     file = fopen(path, "w");
     CHECK(file != NULL);
     if (file != NULL) {
+        fprintf(file, "reverse_allow_insecure_http = false\n");
+        fprintf(file, "reverse_allow_insecure_http = 0\n");
         fprintf(file, "allowed_brokers =\n");
         CHECK(fclose(file) == 0);
         rex_config_defaults(&config);
         CHECK(rex_config_load(&config, path, &err) == REX_OK);
+        CHECK(!config.reverse_allow_insecure_http);
         CHECK(config.allowed_brokers_set);
         CHECK(config.allowed_brokers[0] == '\0');
+    }
+
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        fprintf(file, "reverse_allow_insecure_http = true\n");
+        CHECK(fclose(file) == 0);
+        rex_config_defaults(&config);
+        CHECK(rex_config_load(&config, path, &err) == REX_OK);
+        CHECK(config.reverse_allow_insecure_http);
+    }
+    file = fopen(path, "w");
+    CHECK(file != NULL);
+    if (file != NULL) {
+        fprintf(file, "reverse_allow_insecure_http = 1\n");
+        CHECK(fclose(file) == 0);
+        rex_config_defaults(&config);
+        CHECK(rex_config_load(&config, path, &err) == REX_OK);
+        CHECK(config.reverse_allow_insecure_http);
     }
 
     file = fopen(path, "w");
@@ -722,6 +797,10 @@ static void test_config(void)
     CHECK(config_load_fails("reverse_transport = tls\n"));
     CHECK(config_load_fails("reverse_broker_port = 0\n"));
     CHECK(config_load_fails("reverse_broker_port = 70000\n"));
+    CHECK(config_load_fails("max_open_sessions = -1\n"));
+    CHECK(config_load_fails("max_open_sessions = +1\n"));
+    CHECK(config_load_fails("max_open_sessions =\n"));
+    CHECK(config_load_fails("max_open_sessions = 4294967296\n"));
     CHECK(config_load_fails("request_timeout_ms = 0\n"));
     CHECK(config_load_fails("max_open_sessions = 0\n"));
     CHECK(config_load_fails("broker_disconnect_ttl_seconds = 0\n"));
@@ -729,6 +808,11 @@ static void test_config(void)
     CHECK(config_load_fails("liveness_timeout_ms = 0\n"));
     CHECK(config_load_fails("liveness_missed_pongs = 0\n"));
     CHECK(config_load_fails("transfer_max_entries = 0\n"));
+    CHECK(config_load_fails("transfer_max_archive_bytes = 0\n"));
+    CHECK(config_load_fails("transfer_max_archive_bytes = -1\n"));
+    CHECK(config_load_fails("transfer_max_archive_bytes = +1\n"));
+    CHECK(config_load_fails("transfer_max_archive_bytes =\n"));
+    CHECK(config_load_fails("transfer_max_archive_bytes = 18446744073709551616\n"));
     CHECK(
         config_load_fails("transfer_max_archive_bytes = 1024\ntransfer_max_entry_bytes = 2048\n")
     );
@@ -737,6 +821,8 @@ static void test_config(void)
     CHECK(config_load_fails("reverse_allow_insecure_http = maybe\n"));
     CHECK(config_load_fails("expected_broker_id = broker-a\n"));
     CHECK(config_load_fails("expected_broker_id =\n"));
+    CHECK(config_load_fails("expected_broker_id = 000000000000400080000000000000a1\n"));
+    CHECK(config_load_fails("expected_broker_id = 00000000-0000-4000-8000-0000000000ag\n"));
     CHECK(config_load_fails("allowed_brokers = broker-a\n"));
     CHECK(config_load_fails("allowed_brokers = " TEST_UUID_A ", broker-b\n"));
     CHECK(config_load_fails(
@@ -759,6 +845,7 @@ static void test_config(void)
         long_line[sizeof(long_line) - 1U] = '\0';
         CHECK(config_load_fails(long_line));
     }
+    test_config_string_limits();
     CHECK(!config_load_fails("unknown_key = value\n"));
 }
 
@@ -987,6 +1074,7 @@ int main(void)
     test_buf_reuse();
     test_buf_consume();
     test_buf_edges();
+    test_endian_helpers();
     test_result_names_and_error_edges();
     test_log_level_and_fields();
     test_build_version();

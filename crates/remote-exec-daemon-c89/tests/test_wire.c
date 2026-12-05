@@ -707,6 +707,37 @@ static void tlv_put_bytes(rex_buf *out, rex_u32 id, const void *data, rex_size l
     CHECK(rex_buf_append(out, data, len, NULL) == REX_OK);
 }
 
+static void make_import_open_with_root(
+    rex_buf *body,
+    const rex_buf *root,
+    rex_wire_ImportOpen *decoded,
+    rex_arena *arena,
+    rex_error *err,
+    rex_result expected
+)
+{
+    rex_buf roots;
+
+    rex_buf_clear(body);
+    rex_buf_init(&roots);
+    tlv_put_bytes(body, 1U, "t", 1U);
+    tlv_put_bytes(body, 2U, "/d", 2U);
+    tlv_put_u64(body, 3U, 1U);
+    tlv_put_u64(body, 4U, 1U);
+    tlv_put_u64(body, 5U, 0U);
+    CHECK(rex_uvarint_write(&roots, 1U, NULL) == REX_OK);
+    CHECK(rex_uvarint_write(&roots, root->len, NULL) == REX_OK);
+    CHECK(rex_buf_append(&roots, root->data, root->len, NULL) == REX_OK);
+    tlv_put_bytes(body, 6U, roots.data, roots.len);
+    tlv_put_bytes(body, 7U, "s", 1U);
+    tlv_put_u64(body, 8U, REX_WIRE_TRANSFER_COMPRESSION_NONE);
+    CHECK(
+        rex_wire_ImportOpen_decode(view_of(body->data, body->len), decoded, arena, 0U, err)
+        == expected
+    );
+    rex_buf_free(&roots);
+}
+
 static void test_tlv_malformed(void)
 {
     rex_tlv_reader reader;
@@ -837,6 +868,7 @@ static void test_generated_nested_missing_duplicate(void)
 {
     rex_wire_Hello decoded_hello;
     rex_wire_ExecOpen decoded_open;
+    rex_wire_ImportOpen decoded_import;
     rex_buf out;
     rex_buf nested;
     rex_arena arena;
@@ -899,6 +931,32 @@ static void test_generated_nested_missing_duplicate(void)
     );
     CHECK(decoded_open.kind == REX_WIRE_EXEC_OPEN_KIND_START);
     CHECK(decoded_open.value.as_start.cmd.len == 4U);
+    rex_buf_free(&out);
+    rex_buf_free(&nested);
+    rex_arena_reset(&arena);
+
+    /* ImportOpen root: missing required kind. */
+    rex_buf_init(&out);
+    rex_buf_init(&nested);
+    tlv_put_bytes(&nested, 1U, "root", 4U);
+    make_import_open_with_root(&out, &nested, &decoded_import, &arena, &err, REX_ERR_INVALID);
+    rex_arena_reset(&arena);
+    rex_buf_clear(&nested);
+
+    /* ImportOpen root: duplicate required name. */
+    tlv_put_bytes(&nested, 1U, "root", 4U);
+    tlv_put_bytes(&nested, 1U, "other", 5U);
+    tlv_put_u64(&nested, 2U, REX_WIRE_ROOT_KIND_FILE);
+    make_import_open_with_root(&out, &nested, &decoded_import, &arena, &err, REX_ERR_INVALID);
+    rex_arena_reset(&arena);
+    rex_buf_clear(&nested);
+
+    /* ImportOpen root: valid nested record. */
+    tlv_put_bytes(&nested, 1U, "root", 4U);
+    tlv_put_u64(&nested, 2U, REX_WIRE_ROOT_KIND_DIRECTORY);
+    make_import_open_with_root(&out, &nested, &decoded_import, &arena, &err, REX_OK);
+    CHECK(decoded_import.roots.count == 1U);
+    CHECK(((rex_wire_Root *)decoded_import.roots.items)[0].kind == REX_WIRE_ROOT_KIND_DIRECTORY);
     rex_buf_free(&out);
     rex_buf_free(&nested);
     rex_arena_reset(&arena);

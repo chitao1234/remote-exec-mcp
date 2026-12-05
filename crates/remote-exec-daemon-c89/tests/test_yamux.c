@@ -1363,8 +1363,20 @@ static void test_output_api_errors(void)
     CHECK(rex_yamux_consume_output(server, 1U, &err) == REX_ERR_INVALID);
     CHECK(rex_yamux_next_frame(NULL, &frame) == 0);
     CHECK(rex_yamux_next_frame(server, NULL) == 0);
+    CHECK(rex_yamux_closed(NULL));
+    CHECK(rex_yamux_failed(NULL));
+    CHECK(strcmp(rex_yamux_last_error(NULL), "") == 0);
+    CHECK(!rex_yamux_input_blocked(NULL));
+    CHECK(!rex_yamux_has_stream(NULL, 1U));
+    CHECK(rex_yamux_stream_count(NULL) == 0U);
+    CHECK(rex_yamux_send_window(NULL, 1U) == 0U);
+    CHECK(rex_yamux_recv_window(NULL, 1U) == 0U);
+    CHECK(rex_yamux_output_bytes(NULL) == 0U);
     rex_yamux_frame_release(NULL);
     rex_yamux_discard_output(NULL);
+#if defined(REX_YAMUX_TEST)
+    CHECK(rex_yamux_test_event_count(NULL) == 0U);
+#endif
     rex_buf_init(&out);
     CHECK(rex_yamux_take_output(NULL, &out, &err) == REX_ERR_INVALID);
     rex_buf_free(&out);

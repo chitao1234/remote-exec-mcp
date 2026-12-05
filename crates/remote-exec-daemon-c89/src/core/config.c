@@ -103,8 +103,9 @@ static rex_bool rex_parse_u32(const char *text, rex_u32 *out)
         return REX_FALSE;
     if (*text == '-' || *text == '+')
         return REX_FALSE;
+    errno = 0;
     value = strtoul(text, &end, 10);
-    if (*end != '\0')
+    if (*end != '\0' || errno == ERANGE)
         return REX_FALSE;
 #if ULONG_MAX > 0xFFFFFFFFUL
     if (value > 0xFFFFFFFFUL)

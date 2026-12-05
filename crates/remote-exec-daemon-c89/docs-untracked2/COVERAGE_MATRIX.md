@@ -41,17 +41,13 @@
 
 ## P1（功能边界 / 故障注入）
 
-- block/buf/log：NULL/0/overflow/NOMEM；`rex_log_level_parse` 全枚举；
-  `rex_log_flush` 字段顺序/截断；`rex_log_get_level`。
-- config：u32/u64 溢出/符号/空串；UUID 分隔符/非法 hex；broker list 容量溢出；
-  各字符串键超长；`rex_parse_bool` false/0。
-- time：`rex_duration_timeout_ms` 0xFFFFFFFF 边界、`rex_time_sub` 下溢。
+- block/buf：NULL/0/overflow/NOMEM；log flush 字段顺序/截断。
 - net：`rex_net_set_nonblocking` 成功/失败；listen bind/listen/getsockname 失败；
   invalid IPv4/空 host；`rex_net_close(NULL)`。
 - port：stdin closed/full、writer 失败、`rex_proc_finish_output`、spawn timeout、
   wait/release/pipe 边界。
 - yamux：config 归一化（initial_window/max_frame_data/max_streams 0 或超限）、
-  stream id 耗尽、accessor NULL。
+  stream id 耗尽。
 - runtime：interrupt 文本大小写/长度 2/6/0、content_bytes mismatch、超 8 字节；
   transfer exclude glob（`?`/`[]`/`[!]`/`**`/转义/非法 bracket）；
   export 深度/symlink cycle/opendir/readdir/realpath 失败；import 状态机违规；
@@ -64,13 +60,9 @@
 
 ## P2（死代码 / 可访问性）
 
-- `rex_block_data`、`rex_log_get_level`、`rex_read_be16/be64`、`rex_write_be16/be64`
-  无调用者/无测试：删除或补边界测试。
-- 生成 codec 的 `kind_name`/`since_minor`/unknown fallback；`rex_error_kind_name` 越界。
 - fake port unsupported 行为：`rex_spawn`/stdin/`rex_time_test_*`/`platform_self_path`/
   `proc_finish_output`。
 - POSIX/fake `rex_spawn_helper` stub、runner `--spawn-helper`。
-- `rex_source_release(NULL)`、`rex_block_pool_free(NULL)`、`rex_yamux_*` accessor NULL。
 
 ## 测不了 / 需确认
 
@@ -137,7 +129,7 @@
 3. `test_wire_scalar_edges`
    - 非法 UTF-8、空 string/blob、固定长度不匹配、i32/i64 最小/最大、f64 字节序。
 4. `test_generated_nested_missing_duplicate`
-   - 带嵌套 required 的类型（Hello、ExecOpen、TransferOpen），删除/重复嵌套字段，
+   - 带嵌套 required 的类型（Hello、ExecOpen、ImportOpen 的 Root），删除/重复嵌套字段，
      断言 `REX_ERR_INVALID`。
 5. `test_generated_unknown_field`
    - 顶层和嵌套各加未知 field id，断言前向兼容行为。
