@@ -102,6 +102,7 @@ struct rex_loop {
     rex_source_queue sources;
     HEV wake;
     rex_bool handles_valid;
+    TID owner_tid;
     rex_loop_reaper_fn reaper;
     void *reaper_ctx;
 };
@@ -109,6 +110,7 @@ struct rex_loop {
 struct rex_spawner {
     HMTX spawn_mutex;
     rex_bool spawn_handle_valid;
+    TID owner_tid;
 };
 
 typedef struct rex_wait rex_wait;
@@ -188,6 +190,16 @@ static void wait_thread(TID *tid)
 
     if (rc != NO_ERROR)
         log_os2_failure(__FILE__, __LINE__, "DosWaitThread", rc, (unsigned long)*tid);
+}
+
+static TID current_tid(void)
+{
+    PTIB tib;
+    PPIB pib;
+
+    if (DosGetInfoBlocks(&tib, &pib) != NO_ERROR)
+        return (TID)0;
+    return (TID)tib->tib_ptib2->tib2_ultid;
 }
 
 static APIRET lock_mutex(HMTX mutex)
@@ -1391,6 +1403,7 @@ rex_result rex_loop_open(rex_loop **out, rex_error *err)
         return REX_ERR_IO;
     }
     loop->handles_valid = REX_TRUE;
+    loop->owner_tid = current_tid();
     rex_stop_flag = 0;
     if (signal(SIGTERM, stop_handler) == SIG_ERR)
         log_os2_failure(__FILE__, __LINE__, "signal(SIGTERM)", (APIRET)errno, 0UL);
@@ -1445,6 +1458,7 @@ rex_result rex_spawner_open(rex_spawner **out, rex_error *err)
         return REX_ERR_IO;
     }
     spawner->spawn_handle_valid = REX_TRUE;
+    spawner->owner_tid = current_tid();
     *out = spawner;
     return REX_OK;
 }
@@ -2128,6 +2142,11 @@ rex_result rex_spawn(
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
         return REX_ERR_INVALID;
     }
+    if (spawner->owner_tid != 0 && current_tid() != spawner->owner_tid) {
+        rex_log_fatal_error("spawn", "spawn from non-owner thread");
+        rex_error_set(err, REX_ERR_INVALID, "spawn must run on the spawner owner thread");
+        return REX_ERR_INVALID;
+    }
     proc = (rex_proc *)calloc(1U, sizeof(*proc));
     if (proc == NULL) {
         rex_error_set(err, REX_ERR_NOMEM, "process allocation failed");
@@ -2418,8 +2437,14 @@ void rex_proc_release_retired(rex_proc *proc)
 
 int rex_loop_poll_event(rex_loop *loop, rex_event *event)
 {
-    if (loop == NULL || event == NULL)
-        return 0;
+    if (loop == NULL || event == NULL) {
+        rex_log_fatal_error("loop", "invalid poll arguments");
+        return -1;
+    }
+    if (loop->owner_tid != 0 && current_tid() != loop->owner_tid) {
+        rex_log_fatal_error("loop", "poll from non-owner thread");
+        return -1;
+    }
     return rex_source_queue_poll(&loop->sources, &event->source, &event->token);
 }
 
@@ -2427,18 +2452,24 @@ int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
 {
     APIRET rc;
     ULONG count;
+    int polled;
 
-    if (loop == NULL || event == NULL)
-        return 0;
-    if (rex_loop_poll_event(loop, event))
-        return 1;
+    if (loop == NULL || event == NULL) {
+        rex_log_fatal_error("loop", "invalid wait arguments");
+        return -1;
+    }
+    polled = rex_loop_poll_event(loop, event);
+    if (polled != 0)
+        return polled;
     if (timeout_ms == 0U)
         return 0;
     rc = DosWaitEventSem(loop->wake, (ULONG)timeout_ms);
     if (rc == ERROR_TIMEOUT)
         return 0;
-    if (rc != NO_ERROR)
-        return 0;
+    if (rc != NO_ERROR) {
+        log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem", rc, 0UL);
+        return -1;
+    }
     DosResetEventSem(loop->wake, &count);
     return rex_loop_poll_event(loop, event);
 }

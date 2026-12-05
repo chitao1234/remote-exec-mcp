@@ -248,3 +248,13 @@ void rex_log_flush(rex_log_line *line)
     fprintf(stderr, "%s\n", output);
     fflush(stderr);
 }
+
+void rex_log_fatal_error(const char *component, const char *message)
+{
+    rex_log_line line;
+
+    /* A contract violation must stay visible regardless of log filtering. */
+    rex_log_set_level(REX_LOG_ERROR);
+    rex_log_begin(&line, REX_LOG_ERROR, component, message);
+    rex_log_flush(&line);
+}

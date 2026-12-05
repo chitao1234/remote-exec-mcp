@@ -29,7 +29,8 @@ void rex_spawner_close(rex_spawner *spawner);
 int rex_spawner_reap(void *ctx);
 
 /* On success, *out owns the process handle used by the stop/stdin APIs.
-   POSIX: spawn and event polling must remain on the loop owner thread. */
+   POSIX and OS/2: spawn must run on the spawner owner thread. A call from
+   another thread is logged and returns REX_ERR_INVALID. */
 rex_result rex_spawn(
     rex_spawner *spawner,
     rex_block_pool *blocks,

@@ -97,8 +97,13 @@ static void test_capture_close_and_exit(void)
             break;
         if (rex_time_reached(rex_time_now(), deadline))
             break;
-        if (rex_loop_wait_event(loop, &event, 100U))
-            CHECK(event.source == source && event.token == 1U);
+        {
+            int got = rex_loop_wait_event(loop, &event, 100U);
+
+            CHECK(got >= 0);
+            if (got > 0)
+                CHECK(event.source == source && event.token == 1U);
+        }
     }
     CHECK(view.capture == REX_CAPTURE_EOF);
     CHECK(view.process == REX_PROCESS_EXITED);
@@ -457,6 +462,123 @@ static void test_detached_stdin_release(void)
     rex_block_pool_free(&pool);
 }
 
+typedef struct {
+    rex_loop *loop;
+    int result;
+} poll_probe;
+
+static void *poll_probe_worker(void *argument)
+{
+    poll_probe *probe = (poll_probe *)argument;
+    rex_event event;
+
+    probe->result = rex_loop_poll_event(probe->loop, &event);
+    return NULL;
+}
+
+typedef struct {
+    rex_spawner *spawner;
+    rex_block_pool *blocks;
+    rex_spawn_req *request;
+    rex_proc *proc;
+    rex_result result;
+    rex_error error;
+} spawn_probe;
+
+static void *spawn_probe_worker(void *argument)
+{
+    spawn_probe *probe = (spawn_probe *)argument;
+
+    rex_error_clear(&probe->error);
+    probe->result =
+        rex_spawn(probe->spawner, probe->blocks, probe->request, 1U, &probe->proc, &probe->error);
+    return NULL;
+}
+
+static void test_loop_owner_guard(void)
+{
+    rex_loop *loop = NULL;
+    rex_source *source = NULL;
+    rex_error error;
+    rex_event event;
+    pthread_t thread;
+    poll_probe probe;
+    rex_size written = 0U;
+
+    rex_error_clear(&error);
+    CHECK(rex_loop_open(&loop, &error) == REX_OK);
+    if (loop == NULL)
+        return;
+    CHECK(rex_source_open(&source, loop, 1U, 8U, &error) == REX_OK);
+    if (source == NULL) {
+        rex_loop_close(loop);
+        return;
+    }
+    CHECK(rex_source_write(source, "x", 1U, &written) == REX_OK && written == 1U);
+    probe.loop = loop;
+    probe.result = 0;
+    CHECK(pthread_create(&thread, NULL, poll_probe_worker, &probe) == 0);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(probe.result == -1);
+    /* The non-owner call must not consume the queued event. */
+    CHECK(rex_loop_poll_event(loop, &event) == 1);
+    rex_source_release(source);
+    rex_loop_close(loop);
+}
+
+static void test_spawn_owner_guard(void)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_block_pool pool;
+    rex_source *source = NULL;
+    rex_spawn_req request;
+    rex_error error;
+    pthread_t thread;
+    spawn_probe probe;
+
+    rex_error_clear(&error);
+    CHECK(rex_loop_open(&loop, &error) == REX_OK);
+    if (loop == NULL)
+        return;
+    CHECK(rex_spawner_open(&spawner, &error) == REX_OK);
+    if (spawner == NULL) {
+        rex_loop_close(loop);
+        return;
+    }
+    CHECK(rex_block_pool_init(&pool, 4096U, 8U, &error) == REX_OK);
+    if (pool.memory == NULL) {
+        rex_spawner_close(spawner);
+        rex_loop_close(loop);
+        return;
+    }
+    CHECK(rex_source_open(&source, loop, 1U, 8U, &error) == REX_OK);
+    if (source == NULL) {
+        rex_block_pool_free(&pool);
+        rex_spawner_close(spawner);
+        rex_loop_close(loop);
+        return;
+    }
+    memset(&request, 0, sizeof(request));
+    request.shell = "/bin/sh";
+    request.command = "true";
+    request.workdir = "/tmp";
+    request.source = source;
+    memset(&probe, 0, sizeof(probe));
+    probe.spawner = spawner;
+    probe.blocks = &pool;
+    probe.request = &request;
+    CHECK(pthread_create(&thread, NULL, spawn_probe_worker, &probe) == 0);
+    CHECK(pthread_join(thread, NULL) == 0);
+    CHECK(probe.result == REX_ERR_INVALID);
+    CHECK(probe.proc == NULL);
+    CHECK(strstr(probe.error.message, "owner") != NULL);
+    rex_source_release(source);
+    rex_block_pool_free(&pool);
+    rex_spawner_close(spawner);
+    rex_loop_close(loop);
+}
+
 int main(void)
 {
     rex_loop *loop = NULL;
@@ -478,6 +600,8 @@ int main(void)
     test_text_write_waits_for_character_space();
     test_capture_space_wakeup();
     test_detached_stdin_release();
+    test_loop_owner_guard();
+    test_spawn_owner_guard();
     if (failures != 0) {
         fprintf(stderr, "%d posix port test failure(s)\n", failures);
         return 1;

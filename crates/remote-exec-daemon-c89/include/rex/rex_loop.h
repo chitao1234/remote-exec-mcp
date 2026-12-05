@@ -17,6 +17,8 @@ typedef struct {
    true while children remain unreaped, so the loop can keep its wait short. */
 typedef int (*rex_loop_reaper_fn)(void *ctx);
 
+/* Poll, wait, and reaper calls must run on the loop owner thread. A call from
+   another thread is a contract violation: it is logged and returns -1. */
 rex_result rex_loop_open(rex_loop **out, rex_error *err);
 void rex_loop_close(rex_loop *loop);
 void rex_loop_set_reaper(rex_loop *loop, rex_loop_reaper_fn reaper, void *ctx);

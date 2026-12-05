@@ -5,6 +5,9 @@
 #include "rex/rex_error.h"
 #include "rex/rex_buf.h"
 
+/* Single-threaded: all yamux state and functions must be used from one owner
+   thread (the daemon event-loop owner). No internal locking is provided. */
+
 #define REX_YAMUX_HEADER_LEN 12U
 #define REX_YAMUX_VERSION 0U
 #define REX_YAMUX_INITIAL_WINDOW (256U * 1024U)

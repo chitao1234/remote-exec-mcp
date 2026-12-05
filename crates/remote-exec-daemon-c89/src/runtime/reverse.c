@@ -2725,8 +2725,15 @@ static rex_result process_port_events(daemon_state *daemon, rex_error *err)
     unsigned count = 0U;
 
     memset(&event, 0, sizeof(event));
-    while (count < REVERSE_PORT_BUDGET && rex_loop_poll_event(core->loop, &event)) {
-        rex_result result = handle_port_event(daemon, &event, err);
+    while (count < REVERSE_PORT_BUDGET) {
+        int polled = rex_loop_poll_event(core->loop, &event);
+        rex_result result;
+
+        if (polled < 0)
+            return REX_ERR_INVALID;
+        if (polled == 0)
+            break;
+        result = handle_port_event(daemon, &event, err);
         memset(&event, 0, sizeof(event));
         ++count;
         if (result != REX_OK)
@@ -3289,9 +3296,14 @@ static void drain_transport(daemon_state *daemon, link_state *link, rex_u32 time
         if (!progress && link->tx.len == link->tx_offset)
             break;
         memset(&event, 0, sizeof(event));
-        if (rex_loop_wait_event(daemon->core->loop, &event, 1U)
-            && handle_port_event(daemon, &event, &drain_error) != REX_OK)
-            break;
+        {
+            int got = rex_loop_wait_event(daemon->core->loop, &event, 1U);
+
+            if (got < 0)
+                break;
+            if (got != 0 && handle_port_event(daemon, &event, &drain_error) != REX_OK)
+                break;
+        }
     }
 }
 
@@ -3435,10 +3447,16 @@ static rex_result wait_backoff(daemon_state *daemon, rex_u32 delay_ms, rex_error
             (rex_u64)REVERSE_WAIT_IDLE
         );
         memset(&event, 0, sizeof(event));
-        if (rex_loop_wait_event(core->loop, &event, wait_ms)) {
-            result = handle_port_event(daemon, &event, err);
-            if (result != REX_OK)
-                return result;
+        {
+            int got = rex_loop_wait_event(core->loop, &event, wait_ms);
+
+            if (got < 0)
+                return REX_ERR_INVALID;
+            if (got != 0) {
+                result = handle_port_event(daemon, &event, err);
+                if (result != REX_OK)
+                    return result;
+            }
         }
     }
     return REX_OK;
@@ -3567,10 +3585,16 @@ static rex_result run_link_loop(daemon_state *daemon, link_state *link, rex_erro
             continue;
         }
         memset(&event, 0, sizeof(event));
-        if (rex_loop_wait_event(core->loop, &event, wait_timeout_ms(daemon, link))) {
-            result = handle_port_event(daemon, &event, err);
-            if (result != REX_OK)
-                return result;
+        {
+            int got = rex_loop_wait_event(core->loop, &event, wait_timeout_ms(daemon, link));
+
+            if (got < 0)
+                return REX_ERR_INVALID;
+            if (got != 0) {
+                result = handle_port_event(daemon, &event, err);
+                if (result != REX_OK)
+                    return result;
+            }
         }
     }
 }
@@ -3941,10 +3965,18 @@ static rex_result run_direct(rex_core *core, rex_error *err)
             rex_event event;
 
             memset(&event, 0, sizeof(event));
-            if (rex_loop_wait_event(core->loop, &event, REVERSE_WAIT_ACTIVE)) {
-                result = handle_port_event(&daemon, &event, err);
-                if (result != REX_OK)
+            {
+                int got = rex_loop_wait_event(core->loop, &event, REVERSE_WAIT_ACTIVE);
+
+                if (got < 0) {
+                    result = REX_ERR_INVALID;
                     break;
+                }
+                if (got != 0) {
+                    result = handle_port_event(&daemon, &event, err);
+                    if (result != REX_OK)
+                        break;
+                }
             }
         }
     }

@@ -71,6 +71,8 @@ void rex_loop_wake(rex_loop *loop)
 
 int rex_loop_poll_event(rex_loop *loop, rex_event *event)
 {
+    if (loop == NULL || event == NULL)
+        return -1;
     return rex_source_queue_poll(&loop->sources, &event->source, &event->token);
 }
 

@@ -8,6 +8,8 @@
 #include "rex/generated/messages.h"
 #include "rex/generated/wire_types.h"
 
+/* Single-threaded: a transfer and its send/window callbacks must be used
+   from the daemon event-loop owner. No internal locking is provided. */
 typedef struct rex_transfer rex_transfer;
 
 typedef rex_result (*rex_transfer_send_fn)(

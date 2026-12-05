@@ -517,8 +517,13 @@ static void drain_port(peer *self)
 
     if (self->loop == NULL)
         return;
-    while (rex_loop_poll_event(self->loop, &event))
+    for (;;) {
+        int polled = rex_loop_poll_event(self->loop, &event);
+
+        if (polled <= 0)
+            break;
         capture_daemon_log(self);
+    }
     capture_daemon_log(self);
 }
 

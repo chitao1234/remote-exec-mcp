@@ -1082,9 +1082,13 @@ rex_result rex_spawn(
     if (out != NULL)
         *out = NULL;
     if (spawner == NULL || blocks == NULL || req == NULL || req->command == NULL
-        || req->source == NULL || out == NULL
-        || !pthread_equal(spawner->owner_thread, pthread_self())) {
+        || req->source == NULL || out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
+        return REX_ERR_INVALID;
+    }
+    if (!pthread_equal(spawner->owner_thread, pthread_self())) {
+        rex_log_fatal_error("spawn", "spawn from non-owner thread");
+        rex_error_set(err, REX_ERR_INVALID, "spawn must run on the spawner owner thread");
         return REX_ERR_INVALID;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -1471,9 +1475,15 @@ void rex_proc_release_retired(rex_proc *proc)
 
 int rex_loop_poll_event(rex_loop *loop, rex_event *event)
 {
-    if (loop == NULL || event == NULL)
-        return 0;
-    if (loop->reaper != NULL && pthread_equal(loop->owner_thread, pthread_self()))
+    if (loop == NULL || event == NULL) {
+        rex_log_fatal_error("loop", "invalid poll arguments");
+        return -1;
+    }
+    if (!pthread_equal(loop->owner_thread, pthread_self())) {
+        rex_log_fatal_error("loop", "poll from non-owner thread");
+        return -1;
+    }
+    if (loop->reaper != NULL)
         loop->pending_children = loop->reaper(loop->reaper_ctx) != 0;
     return rex_source_queue_poll(&loop->sources, &event->source, &event->token);
 }
@@ -1483,11 +1493,15 @@ int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
     struct pollfd pfd;
     char drain[64];
     int result;
+    int polled;
 
-    if (loop == NULL || event == NULL)
-        return 0;
-    if (rex_loop_poll_event(loop, event))
-        return 1;
+    if (loop == NULL || event == NULL) {
+        rex_log_fatal_error("loop", "invalid wait arguments");
+        return -1;
+    }
+    polled = rex_loop_poll_event(loop, event);
+    if (polled != 0)
+        return polled;
     if (timeout_ms == 0U)
         return 0;
     if (timeout_ms > 2147483647U)
@@ -1502,8 +1516,10 @@ int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
     do {
         result = poll(&pfd, 1, (int)timeout_ms);
     } while (result < 0 && errno == EINTR);
-    if (result < 0)
-        return 0;
+    if (result < 0) {
+        log_posix_failure(__FILE__, __LINE__, "poll(loop wake)", errno, 0UL);
+        return -1;
+    }
     if (result == 0)
         return rex_loop_poll_event(loop, event);
     while (read(loop->wake_read, drain, sizeof(drain)) > 0) {

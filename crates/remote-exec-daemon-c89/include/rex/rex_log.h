@@ -41,4 +41,7 @@ void rex_log_errno(rex_log_line *line, int error);
 void rex_log_apiret(rex_log_line *line, unsigned long rc);
 void rex_log_flush(rex_log_line *line);
 
+/* Log a fatal contract violation at ERROR. Production code does not abort. */
+void rex_log_fatal_error(const char *component, const char *message);
+
 #endif
