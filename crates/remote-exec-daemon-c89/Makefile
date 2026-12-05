@@ -354,17 +354,6 @@ $(DOSERROR_PROBE_OBJS): $(OBJ_DIR)/doserror-probe/%.o: %.c $(SYS_STAMP) $(META)
 $(DOSERROR_PROBE_BIN): $(DOSERROR_PROBE_OBJS) $(SYS_LIBS)
 	$(LINK)
 
-OS2_FS_TEST_SRCS = tests/test_os2_fs.c src/core/error.c src/core/buf.c \
-	src/core/log.c src/core/time.c src/port/os2/fs_os2.c
-OS2_FS_OBJS = $(patsubst %.c,$(OBJ_DIR)/os2-fs/%.o,$(OS2_FS_TEST_SRCS))
-OS2_FS_BIN = $(BIN_DIR)/test-os2-fs$(EXE)
-
-$(OS2_FS_OBJS): $(OBJ_DIR)/os2-fs/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) $<
-
-$(OS2_FS_BIN): $(OS2_FS_OBJS) $(SYS_LIBS)
-	$(LINK)
-
 OS2_ENCODING_TEST_SRCS = tests/test_os2_encoding.c src/core/error.c src/core/buf.c \
 	src/core/log.c src/core/time.c src/core/mutex_os2.c \
 	src/port/os2/encoding_os2.c
@@ -391,19 +380,7 @@ $(OS2_PORT_OBJS): $(OBJ_DIR)/os2-port/%.o: %.c $(SYS_STAMP) $(META)
 $(OS2_PORT_BIN): $(OS2_PORT_OBJS) $(SYS_LIBS)
 	$(LINK)
 
-OS2_ERRORS_TEST_SRCS = tests/test_os2_errors.c src/core/error.c src/core/buf.c \
-	src/core/log.c src/core/time.c src/port/os2/fs_os2.c src/net/net_os2.c
-OS2_ERRORS_OBJS = \
-	$(patsubst %.c,$(OBJ_DIR)/os2-errors/%.o,$(OS2_ERRORS_TEST_SRCS))
-OS2_ERRORS_BIN = $(BIN_DIR)/test-os2-errors$(EXE)
-
-$(OS2_ERRORS_OBJS): $(OBJ_DIR)/os2-errors/%.o: %.c $(SYS_STAMP) $(META)
-	$(COMPILE) $<
-
-$(OS2_ERRORS_BIN): $(OS2_ERRORS_OBJS) $(SYS_LIBS)
-	$(LINK)
-
-TEST_BINS += $(OS2_FS_BIN) $(OS2_ENCODING_BIN) $(OS2_PORT_BIN) $(OS2_ERRORS_BIN)
+TEST_BINS += $(OS2_ENCODING_BIN) $(OS2_PORT_BIN)
 
 $(SUPERVISOR_OBJS): $(OBJ_DIR)/supervisor/%.o: %.c $(SYS_STAMP) $(META)
 	$(COMPILE) $<
@@ -470,7 +447,7 @@ test-posix-port:
 	$(MAKE) TARGET=posix run-posix-port
 
 run-posix-port: $(POSIX_PORT_BIN) $(RUNNER_BIN) $(MANIFEST)
-	$(RUNNER_BIN) posix-port
+	$(RUNNER_BIN) port
 
 test-wire:
 	$(MAKE) TARGET=posix run-wire
@@ -524,10 +501,11 @@ build-supervisor-test: $(SUPERVISOR_PROBE_BIN) $(SUPERVISOR_TEST_BIN)
 dist-os2-tests:
 	$(MAKE) TARGET=os2 all build-tests
 	@mkdir -p $(DIST_OS2_DIR)
-	@rm -f $(DIST_OS2_DIR)/*.lnk $(DIST_OS2_DIR)/run-tests.cmd $(DIST_OS2_DIR)/README.txt
-	@cp $(BUILD_DIR)/os2/bin/*.exe $(DIST_OS2_DIR)/
+	@rm -f $(DIST_OS2_DIR)/*.lnk $(DIST_OS2_DIR)/run-tests.cmd $(DIST_OS2_DIR)/README.txt \
+		$(DIST_OS2_DIR)/test-os2-fs.exe $(DIST_OS2_DIR)/test-os2-errors.exe
+	@cp $(DAEMON_BIN) $(TEST_BINS) $(RUNNER_BIN) $(DIST_OS2_DIR)/
 	@cp tests/os2/tests.txt $(DIST_OS2_DIR)/tests.txt
-	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=test-peer.exe\nrunner=run-tests.exe\ndoserror_test=test-doserror.exe\ndoserror_probe=doserror-probe.exe\nnet_test=test-net.exe\nfs_test=test-os2-fs.exe\nencoding_test=test-os2-encoding.exe\nport_test=test-os2-port.exe\nerrors_test=test-os2-errors.exe\ntests=tests.txt\n' > $(DIST_OS2_DIR)/manifest.txt
+	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=test-peer.exe\nrunner=run-tests.exe\ndoserror_test=test-doserror.exe\ndoserror_probe=doserror-probe.exe\nnet_test=test-net.exe\nencoding_test=test-os2-encoding.exe\nport_test=test-os2-port.exe\ntests=tests.txt\n' > $(DIST_OS2_DIR)/manifest.txt
 
 dist-os2-supervisor:
 	$(MAKE) TARGET=os2 build-supervisor build-supervisor-test

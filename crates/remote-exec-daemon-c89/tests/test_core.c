@@ -21,6 +21,11 @@ static int failures;
 #define TEST_UUID_B "00000000-0000-4000-8000-0000000000a2"
 #define TEST_UUID_UPPER "00000000-0000-4000-8000-0000000000AA"
 #define TEST_UUID_UPPER_LOWER "00000000-0000-4000-8000-0000000000aa"
+#if defined(REX_PLATFORM_OS2)
+#define FS_TEST_SEPARATOR "\\"
+#else
+#define FS_TEST_SEPARATOR "/"
+#endif
 
 #define CHECK(cond) \
     do { \
@@ -613,17 +618,27 @@ static void test_workdir_error_bounds(void)
     remove(path);
 }
 
+static void check_fs_native_error(const rex_fs_error *error)
+{
+#if defined(REX_PLATFORM_OS2)
+    CHECK(error->domain == REX_FS_NATIVE_OS2);
+#else
+    CHECK(error->domain == REX_FS_NATIVE_ERRNO);
+#endif
+    CHECK(error->native != 0);
+}
+
 static void test_fs_errors(void)
 {
     rex_fs_error fs_err;
     rex_fs_meta meta;
     rex_fs_file *file = NULL;
     rex_size written = 0U;
-#if defined(REX_PLATFORM_POSIX)
     char buffer[64];
-#endif
 
     rex_fs_error_clear(&fs_err);
+    CHECK(fs_err.reason == REX_FS_REASON_NONE);
+    CHECK(fs_err.domain == REX_FS_NATIVE_NONE && fs_err.native == 0);
     (void)rex_fs_unlink("rex-fs-test-core/file", &fs_err);
     (void)rex_fs_unlink("rex-fs-test-core/link", &fs_err);
     (void)rex_fs_rmdir("rex-fs-test-core", &fs_err);
@@ -631,6 +646,7 @@ static void test_fs_errors(void)
     CHECK(rex_fs_mkdir("rex-fs-test-core", 0755U, &fs_err) == REX_OK);
     CHECK(rex_fs_mkdir("rex-fs-test-core", 0755U, &fs_err) == REX_ERR_IO);
     CHECK(fs_err.reason == REX_FS_REASON_EXISTS);
+    check_fs_native_error(&fs_err);
     CHECK(rex_fs_open_write("rex-fs-test-core/file", &file, &fs_err) == REX_OK);
     CHECK(file != NULL);
     CHECK(rex_fs_write(file, "x", 1U, &written, &fs_err) == REX_OK);
@@ -639,10 +655,13 @@ static void test_fs_errors(void)
 
     CHECK(rex_fs_stat("rex-fs-test-core/missing", &meta, &fs_err) == REX_ERR_IO);
     CHECK(fs_err.reason == REX_FS_REASON_NOT_FOUND);
+    check_fs_native_error(&fs_err);
     CHECK(rex_fs_unlink("rex-fs-test-core/missing", &fs_err) == REX_ERR_IO);
     CHECK(fs_err.reason == REX_FS_REASON_NOT_FOUND);
+    check_fs_native_error(&fs_err);
     CHECK(rex_fs_rmdir("rex-fs-test-core", &fs_err) == REX_ERR_IO);
     CHECK(fs_err.reason == REX_FS_REASON_OTHER);
+    check_fs_native_error(&fs_err);
 
     CHECK(rex_fs_stat("rex-fs-test-core/file", &meta, &fs_err) == REX_OK);
     CHECK(meta.kind == REX_FS_KIND_FILE);
@@ -660,6 +679,24 @@ static void test_fs_errors(void)
     );
     CHECK(fs_err.reason == REX_FS_REASON_INVALID);
     CHECK(rex_fs_unlink("rex-fs-test-core/link", &fs_err) == REX_OK);
+    if (geteuid() != 0) {
+        CHECK(rex_fs_chmod("rex-fs-test-core/file", 0U, &fs_err) == REX_OK);
+        CHECK(rex_fs_open_read("rex-fs-test-core/file", &file, &fs_err) == REX_ERR_IO);
+        CHECK(fs_err.reason == REX_FS_REASON_DENIED);
+        CHECK(rex_fs_chmod("rex-fs-test-core/file", 0644U, &fs_err) == REX_OK);
+    }
+#else
+    CHECK(rex_fs_symlink("file", "rex-fs-test-core/link", &fs_err) == REX_ERR_UNSUPPORTED);
+    CHECK(fs_err.reason == REX_FS_REASON_UNSUPPORTED);
+    CHECK(fs_err.domain == REX_FS_NATIVE_NONE && fs_err.native == 0);
+    CHECK(
+        rex_fs_readlink("rex-fs-test-core/link", buffer, sizeof(buffer), &fs_err)
+        == REX_ERR_UNSUPPORTED
+    );
+    CHECK(fs_err.reason == REX_FS_REASON_UNSUPPORTED);
+    CHECK(rex_fs_chmod("rex-fs-test-core/file", 0600U, &fs_err) == REX_OK);
+#endif
+
     {
         rex_fs_dir *dir = NULL;
 
@@ -668,16 +705,72 @@ static void test_fs_errors(void)
         if (dir != NULL)
             rex_fs_close_dir(dir);
     }
-    if (geteuid() != 0) {
-        CHECK(rex_fs_chmod("rex-fs-test-core/file", 0U, &fs_err) == REX_OK);
-        CHECK(rex_fs_open_read("rex-fs-test-core/file", &file, &fs_err) == REX_ERR_IO);
-        CHECK(fs_err.reason == REX_FS_REASON_DENIED);
-        CHECK(rex_fs_chmod("rex-fs-test-core/file", 0644U, &fs_err) == REX_OK);
-    }
-#endif
+    CHECK(rex_fs_close_file(NULL, &fs_err) == REX_OK);
 
     CHECK(rex_fs_unlink("rex-fs-test-core/file", &fs_err) == REX_OK);
     CHECK(rex_fs_rmdir("rex-fs-test-core", &fs_err) == REX_OK);
+}
+
+static void test_fs_directory_and_path_helpers(void)
+{
+    rex_fs_dir *dir = NULL;
+    rex_fs_file *file = NULL;
+    rex_fs_meta meta;
+    rex_fs_error error;
+    rex_size written = 0U;
+    char base[512];
+    char absolute[512];
+    char entry[512];
+    char resolved[512];
+    char name[128];
+    int has_entry = 0;
+    unsigned count = 0U;
+
+    rex_fs_error_clear(&error);
+    (void)rex_fs_unlink("rex-fs-walk-core/file", &error);
+    (void)rex_fs_rmdir("rex-fs-walk-core", &error);
+    CHECK(rex_fs_mkdir("rex-fs-walk-core", 0755U, &error) == REX_OK);
+    CHECK(rex_fs_open_write("rex-fs-walk-core/file", &file, &error) == REX_OK);
+    CHECK(file != NULL);
+    if (file != NULL) {
+        CHECK(rex_fs_write(file, "x", 1U, &written, &error) == REX_OK);
+        CHECK(written == 1U);
+        CHECK(rex_fs_close_file(file, &error) == REX_OK);
+    }
+
+    CHECK(rex_fs_opendir("rex-fs-walk-core", &dir, &error) == REX_OK);
+    CHECK(dir != NULL);
+    while (dir != NULL
+           && rex_fs_readdir(dir, name, sizeof(name), &meta, &has_entry, &error) == REX_OK
+           && has_entry) {
+        CHECK(name[0] != '\0');
+        CHECK(meta.kind == REX_FS_KIND_FILE || meta.kind == REX_FS_KIND_DIRECTORY);
+        ++count;
+    }
+    CHECK(count == 1U);
+    rex_fs_close_dir(dir);
+
+    CHECK(rex_fs_realpath(".", base, sizeof(base), &error) == REX_OK);
+    CHECK(rex_fs_resolve_absolute(base, absolute, sizeof(absolute), &error) == REX_OK);
+    CHECK(rex_fs_name_equal(base, absolute));
+    CHECK(
+        snprintf(entry, sizeof(entry), "%s%srex-fs-resolve-missing", base, FS_TEST_SEPARATOR) > 0
+    );
+    CHECK(rex_fs_resolve_entry(entry, resolved, sizeof(resolved), &error) == REX_OK);
+    CHECK(strlen(resolved) > strlen(base));
+
+    CHECK(rex_fs_name_equal("MiXeD", "MiXeD"));
+#if defined(REX_PLATFORM_OS2)
+    CHECK(rex_fs_name_equal("MiXeD", "mixed"));
+#else
+    CHECK(!rex_fs_name_equal("MiXeD", "mixed"));
+#endif
+    CHECK(rex_fs_path_overlap("root", "root/child"));
+    CHECK(!rex_fs_path_overlap("root", "other"));
+
+    CHECK(rex_fs_unlink("rex-fs-walk-core/file", &error) == REX_OK);
+    CHECK(rex_fs_rmdir("rex-fs-walk-core", &error) == REX_OK);
+    rex_fs_close_dir(NULL);
 }
 
 int main(void)
@@ -696,6 +789,7 @@ int main(void)
     test_config();
     test_workdir_error_bounds();
     test_fs_errors();
+    test_fs_directory_and_path_helpers();
     if (failures != 0) {
         fprintf(stderr, "%d core test failure(s)\n", failures);
         return 1;

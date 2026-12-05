@@ -4,7 +4,7 @@ self-test  ./remote-exec-daemon-c89 --self-test ./daemon-c89.example.ini
 core       ./test-core
 runtime    ./test-runtime
 transfer   ./test-transfer
-posix-port ./test-posix-port
+port       ./test-posix-port
 wire       ./test-wire
 yamux      ./test-yamux
 peer       ./test-peer

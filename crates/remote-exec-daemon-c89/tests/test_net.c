@@ -283,6 +283,27 @@ static void test_close_null(void)
     rex_net_close(NULL);
 }
 
+static void test_invalid_arguments(void)
+{
+    rex_net *net = (rex_net *)1;
+    rex_error err;
+    rex_u8 byte = 0U;
+    rex_size got = 0U;
+
+    rex_error_clear(&err);
+    check(rex_net_connect(NULL, 1U, 10U, &net, &err) == REX_ERR_INVALID, "null connect host");
+    check(rex_net_accept(NULL, 10U, &net, &err) == REX_ERR_INVALID, "null accept listener");
+    got = 1U;
+    check(
+        rex_net_recv(NULL, &byte, 1U, &got, 10U, &err) == REX_ERR_INVALID,
+        "null recv connection"
+    );
+    check(got == 0U, "null recv output");
+    check(rex_net_send_all(NULL, "x", 1U, &err) == REX_ERR_INVALID, "null send connection");
+    check(rex_net_wait_writable(NULL, 10U, &err) == REX_ERR_INVALID, "null writable connection");
+    check(rex_net_set_nonblocking(NULL, &err) == REX_ERR_INVALID, "null nonblocking connection");
+}
+
 static void test_stop_before_calls(void)
 {
     rex_net *listener = NULL;
@@ -502,6 +523,7 @@ int main(void)
     test_recv_closed();
     test_invalid_host();
     test_close_null();
+    test_invalid_arguments();
     test_stop_before_calls();
 #if defined(REX_PLATFORM_POSIX)
     test_send_eintr_stop();
