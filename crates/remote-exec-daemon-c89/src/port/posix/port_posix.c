@@ -3,6 +3,7 @@
 #include "rex/rex_buf.h"
 #include "rex/rex_log.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_time_raw.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -237,11 +238,6 @@ rex_time rex_time_now(void)
         last_ms = raw;
     pthread_mutex_unlock(&clock_mutex);
     return rex_time_from_ms(raw);
-}
-
-rex_u64 rex_now_ms(void)
-{
-    return rex_time_ms(rex_time_now());
 }
 
 rex_source_queue *rex_loop_sources(rex_loop *loop)

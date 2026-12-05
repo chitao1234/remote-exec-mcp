@@ -2,6 +2,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include "rex/rex_transfer.h"
+#include "rex/rex_time_raw.h"
 #include "rex/rex_wire.h"
 
 #include <errno.h>

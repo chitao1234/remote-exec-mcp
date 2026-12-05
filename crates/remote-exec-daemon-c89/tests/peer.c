@@ -436,10 +436,25 @@ static int check_exit_at(
 #define CHECK_EXIT(self, what, terminal, expected) \
     check_exit_at((self), __FILE__, __LINE__, (what), (terminal), (long)(expected))
 
-static rex_u64 now_ms(peer *self)
+static rex_time now_time(peer *self)
 {
     REX_UNUSED(self);
-    return rex_now_ms();
+    return rex_time_now();
+}
+
+static rex_time after_ms(rex_time base, rex_u32 ms)
+{
+    return rex_time_add(base, rex_duration_ms(ms));
+}
+
+static rex_u32 wait_ms(rex_time now, rex_time deadline)
+{
+    return rex_duration_timeout_ms(rex_time_remaining(now, deadline));
+}
+
+static rex_u64 elapsed_ms(rex_time start, rex_time now)
+{
+    return rex_duration_value(rex_time_since(start, now));
 }
 
 static void append_log(peer *self, const rex_u8 *data, rex_size len)
@@ -511,17 +526,17 @@ static int net_recv_exact(peer *self, void *data, rex_size len, rex_u32 timeout_
 {
     rex_u8 *bytes = (rex_u8 *)data;
     rex_size offset = 0U;
-    rex_u64 deadline = now_ms(self) + timeout_ms;
+    rex_time deadline = after_ms(now_time(self), timeout_ms);
 
     while (offset < len) {
         rex_size got = 0U;
-        rex_u64 now = now_ms(self);
+        rex_time now = now_time(self);
         rex_u32 remaining;
         rex_result result;
 
-        if (now >= deadline)
+        if (rex_time_reached(now, deadline))
             return 0;
-        remaining = (rex_u32)(deadline - now);
+        remaining = wait_ms(now, deadline);
         drain_port(self);
         result = rex_net_recv(self->net, bytes + offset, len - offset, &got, remaining, NULL);
         if (result == REX_ERR_TIMEOUT)
@@ -706,7 +721,7 @@ static int peer_send(peer *self, rex_u32 stream_id, rex_message_kind kind, rex_b
     rex_buf_init(&envelope);
     result = rex_envelope_encode(&envelope, kind, view_of(body->data, body->len), NULL);
     if (result == REX_OK) {
-        rex_u64 deadline = now_ms(self) + PEER_EXEC_TIMEOUT_MS;
+        rex_time deadline = after_ms(now_time(self), PEER_EXEC_TIMEOUT_MS);
 
         for (;;) {
             result = rex_yamux_write_stream(
@@ -721,7 +736,7 @@ static int peer_send(peer *self, rex_u32 stream_id, rex_message_kind kind, rex_b
                 break;
             if (peer_pump(self, 50U) < 0)
                 break;
-            if (now_ms(self) >= deadline) {
+            if (rex_time_reached(now_time(self), deadline)) {
                 result = REX_ERR_TIMEOUT;
                 break;
             }
@@ -776,11 +791,11 @@ static int peer_reset(peer *self, rex_u32 stream_id)
 static int
 peer_read(peer *self, rex_u32 stream_id, rex_message_kind *kind, rex_buf *body, rex_u32 timeout_ms)
 {
-    rex_u64 deadline = now_ms(self) + timeout_ms;
+    rex_time deadline = after_ms(now_time(self), timeout_ms);
 
     for (;;) {
         peer_stream *stream = stream_slot(self, stream_id, 1);
-        rex_u64 now;
+        rex_time now;
         rex_u32 step;
         int result;
 
@@ -837,8 +852,8 @@ peer_read(peer *self, rex_u32 stream_id, rex_message_kind *kind, rex_buf *body, 
                 dump_bytes("partial stream input", stream->input.data, stream->input.len);
             return 0;
         }
-        now = now_ms(self);
-        if (now >= deadline) {
+        now = now_time(self);
+        if (rex_time_reached(now, deadline)) {
             failf_at(
                 self,
                 __FILE__,
@@ -850,7 +865,7 @@ peer_read(peer *self, rex_u32 stream_id, rex_message_kind *kind, rex_buf *body, 
             );
             return 0;
         }
-        step = (rex_u32)(deadline - now);
+        step = wait_ms(now, deadline);
         if (step > 50U)
             step = 50U;
         result = peer_pump(self, step);
@@ -861,17 +876,17 @@ peer_read(peer *self, rex_u32 stream_id, rex_message_kind *kind, rex_buf *body, 
 
 static int read_stream_close(peer *self, rex_u32 stream_id, rex_u32 timeout_ms)
 {
-    rex_u64 deadline = now_ms(self) + timeout_ms;
+    rex_time deadline = after_ms(now_time(self), timeout_ms);
 
     for (;;) {
         peer_stream *stream = stream_slot(self, stream_id, 1);
-        rex_u64 now = now_ms(self);
+        rex_time now = now_time(self);
         rex_u32 step;
         int result;
 
         if (stream != NULL && (stream->closed || stream->reset))
             return 1;
-        if (now >= deadline) {
+        if (rex_time_reached(now, deadline)) {
             failf_at(
                 self,
                 __FILE__,
@@ -883,7 +898,7 @@ static int read_stream_close(peer *self, rex_u32 stream_id, rex_u32 timeout_ms)
             );
             return 0;
         }
-        step = (rex_u32)(deadline - now);
+        step = wait_ms(now, deadline);
         if (step > 50U)
             step = 50U;
         result = peer_pump(self, step);
@@ -1135,12 +1150,14 @@ static int resume_exec_expect_error(peer *self, const char *session_id, const ch
 
 static void peer_sleep(peer *self, rex_u32 ms)
 {
-    rex_u64 deadline = now_ms(self) + ms;
+    rex_time deadline = after_ms(now_time(self), ms);
 
-    while (now_ms(self) < deadline) {
+    while (rex_time_before(now_time(self), deadline)) {
         rex_event event;
-        rex_u64 now = now_ms(self);
-        rex_u32 step = (deadline - now > 50U) ? 50U : (rex_u32)(deadline - now);
+        rex_time now = now_time(self);
+        rex_u32 step = wait_ms(now, deadline);
+        if (step > 50U)
+            step = 50U;
 
         memset(&event, 0, sizeof(event));
         (void)rex_loop_wait_event(self->loop, &event, step);
@@ -1179,17 +1196,17 @@ static int read_exec_result_from(
     rex_size error_capacity
 )
 {
-    rex_u64 deadline = now_ms(self) + PEER_EXEC_TIMEOUT_MS;
+    rex_time deadline = after_ms(now_time(self), PEER_EXEC_TIMEOUT_MS);
 
     error_code[0] = '\0';
     for (;;) {
         rex_message_kind kind = REX_MSG_ERROR;
         rex_buf body;
-        rex_u64 now = now_ms(self);
+        rex_time now = now_time(self);
         rex_u32 remaining;
         rex_arena arena;
 
-        if (now >= deadline) {
+        if (rex_time_reached(now, deadline)) {
             failf_at(
                 self,
                 __FILE__,
@@ -1200,7 +1217,7 @@ static int read_exec_result_from(
             );
             return 0;
         }
-        remaining = (rex_u32)(deadline - now);
+        remaining = wait_ms(now, deadline);
         rex_buf_init(&body);
         if (!peer_read(self, stream_id, &kind, &body, remaining)) {
             rex_buf_free(&body);
@@ -2537,12 +2554,12 @@ static void test_resume_preserves_output_drain(peer *self)
     rex_buf output;
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
-    rex_u64 started;
+    rex_time started;
     rex_u64 elapsed;
 
     if (self->environment.os2)
         return;
-    started = now_ms(self);
+    started = now_time(self);
     if (!open_exec(
             self,
             "(sleep 5; printf c89-resume-too-late) & printf c89-resume-early",
@@ -2559,7 +2576,7 @@ static void test_resume_preserves_output_drain(peer *self)
     CHECK_TEXT(self, "resume drain session id", session_id, opened_id);
     rex_buf_init(&output);
     if (read_exec_result(self, stream, &output, &terminal, error_code, sizeof(error_code))) {
-        elapsed = now_ms(self) - started;
+        elapsed = elapsed_ms(started, now_time(self));
         CHECK_CONTAINS(self, "resume drain early", &output, "c89-resume-early");
         CHECK_EXCLUDES(self, "resume drain late", &output, "c89-resume-too-late");
         CHECK_INT(self, "resume drain waited", 1, elapsed >= 2500U);
@@ -3030,7 +3047,7 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
 
 static int connect_daemon(peer *self)
 {
-    rex_u64 deadline = now_ms(self) + PEER_HANDSHAKE_TIMEOUT_MS;
+    rex_time deadline = after_ms(now_time(self), PEER_HANDSHAKE_TIMEOUT_MS);
 
     for (;;) {
         rex_error error;
@@ -3040,7 +3057,7 @@ static int connect_daemon(peer *self)
         result = rex_net_connect(self->listen_host, self->listen_port, 250U, &self->net, &error);
         if (result == REX_OK)
             return 1;
-        if (now_ms(self) >= deadline) {
+        if (rex_time_reached(now_time(self), deadline)) {
             failf_at(
                 self,
                 __FILE__,
@@ -3064,10 +3081,10 @@ static int connect_daemon(peer *self)
 
 static int accept_daemon(peer *self)
 {
-    rex_u64 deadline = now_ms(self) + PEER_HANDSHAKE_TIMEOUT_MS;
+    rex_time deadline = after_ms(now_time(self), PEER_HANDSHAKE_TIMEOUT_MS);
 
     for (;;) {
-        rex_u64 now;
+        rex_time now;
         rex_result result;
 
         drain_port(self);
@@ -3077,7 +3094,10 @@ static int accept_daemon(peer *self)
                 __FILE__,
                 __LINE__,
                 "daemon exited before connecting (elapsed=%lu ms)",
-                (unsigned long)(now_ms(self) - (deadline - PEER_HANDSHAKE_TIMEOUT_MS))
+                (unsigned long)(elapsed_ms(
+                    rex_time_sub(deadline, rex_duration_ms(PEER_HANDSHAKE_TIMEOUT_MS)),
+                    now_time(self)
+                ))
             );
             return 0;
         }
@@ -3088,8 +3108,8 @@ static int accept_daemon(peer *self)
             failf_at(self, __FILE__, __LINE__, "accept failed: result=%s", rex_result_name(result));
             return 0;
         }
-        now = now_ms(self);
-        if (now >= deadline) {
+        now = now_time(self);
+        if (rex_time_reached(now, deadline)) {
             failf_at(
                 self,
                 __FILE__,
@@ -3284,12 +3304,12 @@ done:
 static int reject_empty_broker_id(peer *self)
 {
     rex_u32 control_id = 0U;
-    rex_u64 deadline;
+    rex_time deadline;
 
     if (!peer_open_stream(self, &control_id) || !send_hello_with_broker_id(self, control_id, ""))
         return 0;
-    deadline = now_ms(self) + PEER_HANDSHAKE_TIMEOUT_MS;
-    while (now_ms(self) < deadline) {
+    deadline = after_ms(now_time(self), PEER_HANDSHAKE_TIMEOUT_MS);
+    while (rex_time_before(now_time(self), deadline)) {
         peer_stream *stream = stream_slot(self, control_id, 1);
         rex_message_kind kind;
         rex_view body;
@@ -6062,7 +6082,7 @@ static void test_release_after_worker_exit(peer *self)
     rex_source *source = NULL;
     rex_source_view view;
     rex_event event;
-    rex_u64 start;
+    rex_time start;
     rex_u64 elapsed;
     int tid;
     int exited = 0;
@@ -6123,9 +6143,9 @@ static void test_release_after_worker_exit(peer *self)
     DosSleep(20U);
     tid = _beginthread(reuse_tid_thread, NULL, 64U * 1024U, NULL);
     (void)CHECK_INT(self, "reuse thread", 1, tid != -1);
-    start = rex_now_ms();
+    start = rex_time_now();
     rex_proc_release(proc);
-    elapsed = rex_now_ms() - start;
+    elapsed = elapsed_ms(start, rex_time_now());
     (void)CHECK_INT(self, "release after worker exit under 700ms", 1, elapsed < 700U);
     rex_source_release(source);
     rex_spawner_close(spawner);
@@ -6146,7 +6166,7 @@ static void test_release_running_child(peer *self)
     rex_spawn_req request;
     rex_proc *proc = NULL;
     rex_source *source = NULL;
-    rex_u64 start;
+    rex_time start;
     rex_u64 elapsed;
     rex_result result;
 
@@ -6188,9 +6208,9 @@ static void test_release_running_child(peer *self)
         return;
     }
     DosSleep(200U);
-    start = rex_now_ms();
+    start = rex_time_now();
     rex_proc_release(proc);
-    elapsed = rex_now_ms() - start;
+    elapsed = elapsed_ms(start, rex_time_now());
     (void)CHECK_INT(self, "release running child under 1000ms", 1, elapsed < 1000U);
     rex_source_release(source);
     rex_spawner_close(spawner);
@@ -6334,7 +6354,7 @@ static void test_abandon_output_holder(peer *self)
 {
     rex_u32 exec_stream = 0U;
     char session_id[PEER_MAX_ID];
-    rex_u64 started;
+    rex_time started;
     rex_u64 elapsed;
 
     if (self->environment.os2)
@@ -6343,10 +6363,10 @@ static void test_abandon_output_holder(peer *self)
         return;
     if (!send_takeover(self, exec_stream))
         return;
-    started = now_ms(self);
+    started = now_time(self);
     if (!exec_release(self, session_id))
         return;
-    elapsed = now_ms(self) - started;
+    elapsed = elapsed_ms(started, now_time(self));
     CHECK_INT(self, "abandon holder elapsed under 1000ms", 1, elapsed < 1000U);
     (void)exec_stop_unknown(self, session_id);
 }
@@ -6389,7 +6409,7 @@ static void test_output_drain_bound(peer *self)
     rex_buf output;
     rex_wire_SourceTerminal terminal;
     char error_code[PEER_MAX_ID];
-    rex_u64 started;
+    rex_time started;
     rex_u64 elapsed;
 
     if (self->environment.os2)
@@ -6404,13 +6424,13 @@ static void test_output_drain_bound(peer *self)
         return;
     if (!send_takeover(self, exec_stream))
         return;
-    started = now_ms(self);
+    started = now_time(self);
     rex_buf_init(&output);
     if (!read_exec_result(self, exec_stream, &output, &terminal, error_code, sizeof(error_code))) {
         rex_buf_free(&output);
         return;
     }
-    elapsed = now_ms(self) - started;
+    elapsed = elapsed_ms(started, now_time(self));
     CHECK_CONTAINS(self, "drain bound early", &output, "c89-early");
     CHECK_EXCLUDES(self, "drain bound late", &output, "c89-too-late");
     CHECK_INT(self, "drain bound waited", 1, elapsed >= 2500U);
@@ -6481,7 +6501,7 @@ static void test_native_capture_window(peer *self)
         rex_event event;
         rex_error error;
         rex_result result;
-        rex_u64 deadline;
+        rex_time deadline;
         rex_u64 received = 0U;
         rex_u32 window = windows[test];
         rex_u32 total = window * 2U + 17U;
@@ -6532,8 +6552,8 @@ static void test_native_capture_window(peer *self)
             rex_block_pool_free(&pool);
             return;
         }
-        deadline = rex_now_ms() + 5000U;
-        while (rex_now_ms() < deadline && valid) {
+        deadline = after_ms(rex_time_now(), 5000U);
+        while (rex_time_before(rex_time_now(), deadline) && valid) {
             rex_size copied = rex_source_read(source, received, scratch, sizeof(scratch), &view);
             rex_size index;
             static const char pattern[] = "0123456789abcdef";
@@ -6547,12 +6567,12 @@ static void test_native_capture_window(peer *self)
             if (first_window) {
                 valid = CHECK_INT(self, "capture stays in window", 1, received <= window) && valid;
                 if (received == window) {
-                    rex_u64 blocked_until = rex_now_ms() + 50U;
+                    rex_time blocked_until = after_ms(rex_time_now(), 50U);
 
                     /* Reading and resubmitting an old cursor cannot return
                        space. Only the later submission of received can. */
                     (void)rex_source_submit(source, 0U);
-                    while (rex_now_ms() < blocked_until && valid) {
+                    while (rex_time_before(rex_time_now(), blocked_until) && valid) {
                         (void)rex_loop_wait_event(loop, &event, 5U);
                         (void)rex_source_read(source, received, NULL, 0U, &view);
                         valid = native_capture_state(self, &view, &eof, &exited);
@@ -6608,7 +6628,7 @@ static void test_native_capture_encoding_window(peer *self)
     rex_event event;
     rex_error error;
     rex_result result;
-    rex_u64 deadline;
+    rex_time deadline;
     rex_size ceiling;
     rex_size converted_len = 0U;
     unsigned pass;
@@ -6725,8 +6745,8 @@ static void test_native_capture_encoding_window(peer *self)
         );
         goto done;
     }
-    deadline = rex_now_ms() + 5000U;
-    while (rex_now_ms() < deadline && valid) {
+    deadline = after_ms(rex_time_now(), 5000U);
+    while (rex_time_before(rex_time_now(), deadline) && valid) {
         rex_size length = rex_source_read(source, output.len, scratch, sizeof(scratch), &view);
 
         valid = native_capture_state(self, &view, &eof, &exited);
@@ -6744,10 +6764,10 @@ static void test_native_capture_encoding_window(peer *self)
             }
             if (valid && output.len == ceiling && output.len < expected.len) {
                 if (blocked_windows < 3U) {
-                    rex_u64 blocked_until = rex_now_ms() + 20U;
+                    rex_time blocked_until = after_ms(rex_time_now(), 20U);
 
                     (void)rex_source_submit(source, output.len - window);
-                    while (rex_now_ms() < blocked_until && valid) {
+                    while (rex_time_before(rex_time_now(), blocked_until) && valid) {
                         (void)rex_loop_wait_event(loop, &event, 5U);
                         (void)rex_source_read(source, output.len, NULL, 0U, &view);
                         valid = native_capture_state(self, &view, &eof, &exited);
@@ -6818,8 +6838,8 @@ static void test_native_capture_release_exhausted(peer *self)
         rex_event event;
         rex_error error;
         rex_result result;
-        rex_u64 deadline;
-        rex_u64 started;
+        rex_time deadline;
+        rex_time started;
         rex_size received = 0U;
         rex_u32 window = test == 0U ? 31U : 17U;
         char scratch[64];
@@ -6873,8 +6893,8 @@ static void test_native_capture_release_exhausted(peer *self)
             rex_block_pool_free(&pool);
             return;
         }
-        deadline = rex_now_ms() + 5000U;
-        while (rex_now_ms() < deadline && received < window && valid) {
+        deadline = after_ms(rex_time_now(), 5000U);
+        while (rex_time_before(rex_time_now(), deadline) && received < window && valid) {
             rex_size copied = rex_source_read(source, received, scratch, sizeof(scratch), &view);
 
             received += copied;
@@ -6886,8 +6906,8 @@ static void test_native_capture_release_exhausted(peer *self)
                 (void)rex_loop_wait_event(loop, &event, 20U);
         }
         (void)CHECK_INT(self, "release capture exhausted exact credit", window, (long)received);
-        deadline = rex_now_ms() + 50U;
-        while (rex_now_ms() < deadline && valid) {
+        deadline = after_ms(rex_time_now(), 50U);
+        while (rex_time_before(rex_time_now(), deadline) && valid) {
             (void)rex_loop_wait_event(loop, &event, 5U);
             (void)rex_source_read(source, received, NULL, 0U, &view);
             if (view.next_offset != received || view.capture != REX_CAPTURE_OPEN) {
@@ -6897,13 +6917,13 @@ static void test_native_capture_release_exhausted(peer *self)
         }
         /* No submit: release must stop a reader waiting for ring space,
            including OS/2's partially accepted conversion buffer. */
-        started = rex_now_ms();
+        started = rex_time_now();
         rex_proc_release(proc);
         (void)CHECK_INT(
             self,
             "release exhausted capture under 1000ms",
             1,
-            rex_now_ms() - started < 1000U
+            elapsed_ms(started, rex_time_now()) < 1000U
         );
         rex_source_release(source);
         rex_spawner_close(spawner);
@@ -6935,7 +6955,7 @@ static void test_native_pipe_identity(peer *self)
         rex_source_view view;
         rex_event event;
         rex_result result;
-        rex_u64 deadline;
+        rex_time deadline;
         rex_size copied = 0U;
         char prefix[31];
 
@@ -6967,13 +6987,13 @@ static void test_native_pipe_identity(peer *self)
             );
             break;
         }
-        deadline = rex_now_ms() + 5000U;
+        deadline = after_ms(rex_time_now(), 5000U);
         do {
             copied = rex_source_read(sources[slot], 0U, prefix, sizeof(prefix), &view);
             if (copied == sizeof(prefix) || view.capture != REX_CAPTURE_OPEN)
                 break;
             (void)rex_loop_wait_event(loops[slot], &event, 20U);
-        } while (rex_now_ms() < deadline);
+        } while (rex_time_before(rex_time_now(), deadline));
         if (!CHECK_INT(self, "pipe identity child holds output client", sizeof(prefix), copied))
             break;
         if (!CHECK_INT(

@@ -7,6 +7,7 @@
 #include "rex/rex_core.h"
 #include "rex/rex_fs.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_time_raw.h"
 #include "rex/rex_wire.h"
 
 static int failures;
@@ -125,6 +126,11 @@ static void test_time(void)
     CHECK(rex_duration_value(rex_time_remaining(now, deadline)) == 500U);
     CHECK(rex_time_is_unset(rex_time_from_ms(0U)));
     CHECK(!rex_time_is_unset(start));
+    CHECK(rex_duration_timeout_ms(rex_duration_ms(1234U)) == 1234U);
+    CHECK(
+        rex_duration_timeout_ms(rex_duration_ms(REX_U64_C(0x100000000)))
+        == (rex_u32)REX_U64_C(0xFFFFFFFF)
+    );
 
     /* 32-bit counter extension: growth, wrap, then a backward glitch. */
     CHECK(rex_time_ms(rex_time_extend_u32(0xFFFFFF00U, &last, &epoch)) == 0xFFFFFF00U);

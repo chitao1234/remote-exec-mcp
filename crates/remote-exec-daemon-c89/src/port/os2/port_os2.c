@@ -17,6 +17,7 @@
 #include "rex/rex_encoding.h"
 #include "rex/rex_log.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_time_raw.h"
 
 /* Stack painting across the peer suite peaked near 4 KiB in the reader
    thread; keep the normal thread stack with room to spare. */
@@ -1498,11 +1499,6 @@ rex_time rex_time_now(void)
     now = rex_time_extend_u32((rex_u32)raw, &last_raw, &epoch_ms);
     DosExitCritSec();
     return now;
-}
-
-rex_u64 rex_now_ms(void)
-{
-    return rex_time_ms(rex_time_now());
 }
 
 rex_source_queue *rex_loop_sources(rex_loop *loop)

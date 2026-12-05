@@ -20,14 +20,12 @@ rex_time rex_time_now(void);
    State must be protected by the caller when shared across threads. */
 rex_time rex_time_extend_u32(rex_u32 raw, rex_u32 *last_raw, rex_u64 *epoch_ms);
 
-/* Boundary and test conversions. Production code keeps rex_time values. */
-rex_time rex_time_from_ms(rex_u64 ms);
-rex_u64 rex_time_ms(rex_time value);
-rex_u64 rex_now_ms(void);
 int rex_time_is_unset(rex_time value);
 
 rex_duration rex_duration_ms(rex_u64 ms);
 rex_u64 rex_duration_value(rex_duration value);
+/* Clamp to the u32 millisecond timeout used by wait APIs. */
+rex_u32 rex_duration_timeout_ms(rex_duration span);
 
 rex_time rex_time_add(rex_time base, rex_duration span);
 rex_time rex_time_sub(rex_time base, rex_duration span);

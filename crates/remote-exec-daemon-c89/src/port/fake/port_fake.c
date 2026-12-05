@@ -1,4 +1,6 @@
 #include "rex/rex_runtime.h"
+#include "rex/rex_time_raw.h"
+#include "rex/rex_time_test.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +19,7 @@ struct rex_proc {
 };
 
 static rex_u64 fake_now_ms;
+static int fake_now_frozen;
 
 rex_result rex_loop_open(rex_loop **out, rex_error *err)
 {
@@ -107,12 +110,21 @@ int rex_spawner_reap(void *ctx)
 
 rex_time rex_time_now(void)
 {
-    return rex_time_from_ms(++fake_now_ms);
+    if (!fake_now_frozen)
+        ++fake_now_ms;
+    return rex_time_from_ms(fake_now_ms);
 }
 
-rex_u64 rex_now_ms(void)
+void rex_time_test_set(rex_time now)
 {
-    return rex_time_ms(rex_time_now());
+    fake_now_ms = rex_time_ms(now);
+    fake_now_frozen = 1;
+}
+
+void rex_time_test_advance(rex_duration span)
+{
+    fake_now_ms += rex_duration_value(span);
+    fake_now_frozen = 1;
 }
 
 const char *rex_platform_name(void)

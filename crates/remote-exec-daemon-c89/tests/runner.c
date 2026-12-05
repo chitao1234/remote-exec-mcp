@@ -397,10 +397,10 @@ static void run_one(
     rex_event event;
     rex_result result;
     FILE *log = NULL;
-    rex_u64 start_ms;
-    rex_u64 end_ms;
-    rex_u64 deadline;
-    rex_u64 exit_ms = 0U;
+    rex_time start;
+    rex_time end;
+    rex_time deadline;
+    rex_time exit_time;
     int finished = 0;
 
     memset(outcome, 0, sizeof(*outcome));
@@ -422,7 +422,7 @@ static void run_one(
     request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = 10000U;
     rex_error_clear(&error);
-    start_ms = rex_now_ms();
+    start = rex_time_now();
     result = rex_source_open(&source, loop, 1U, 256U * 1024U, &error);
     if (result == REX_OK) {
         request.source = source;
@@ -430,8 +430,8 @@ static void run_one(
     }
     if (result != REX_OK) {
         outcome->error = result;
-        end_ms = rex_now_ms();
-        outcome->duration_ms = (unsigned long)(end_ms - start_ms);
+        end = rex_time_now();
+        outcome->duration_ms = (unsigned long)rex_duration_value(rex_time_since(start, end));
         rex_source_release(source);
         if (log != NULL)
             fclose(log);
@@ -439,9 +439,9 @@ static void run_one(
     }
     rex_stdin_close(proc);
 
-    deadline = start_ms + RUNNER_TIMEOUT_MS;
+    deadline = rex_time_add(start, rex_duration_ms(RUNNER_TIMEOUT_MS));
     for (;;) {
-        rex_u64 now = rex_now_ms();
+        rex_time now = rex_time_now();
         int got;
 
         result = capture_log(source, &cursor, &log, &view, 64U * 1024U);
@@ -451,7 +451,7 @@ static void run_one(
         }
         if (view.process == REX_PROCESS_EXITED && !finished) {
             finished = 1;
-            exit_ms = now;
+            exit_time = now;
             outcome->exit_code = view.exit_code;
             outcome->exit_signal = view.exit_signal;
         }
@@ -470,18 +470,21 @@ static void run_one(
                 rex_proc_kill(proc);
                 break;
             }
-            if (now >= deadline) {
+            if (rex_time_reached(now, deadline)) {
                 if (!outcome->timed_out) {
                     outcome->timed_out = 1;
                     rex_proc_kill(proc);
-                    deadline = now + RUNNER_KILL_WAIT_MS;
+                    deadline = rex_time_add(now, rex_duration_ms(RUNNER_KILL_WAIT_MS));
                 } else {
                     outcome->error = REX_ERR_TIMEOUT;
                     break;
                 }
             }
         } else if ((view.capture == REX_CAPTURE_EOF && cursor == view.next_offset)
-                   || now >= exit_ms + RUNNER_OUTPUT_GRACE_MS) {
+                   || rex_time_reached(
+                       now,
+                       rex_time_add(exit_time, rex_duration_ms(RUNNER_OUTPUT_GRACE_MS))
+                   )) {
             break;
         }
 
@@ -506,8 +509,8 @@ static void run_one(
         && (view.capture == REX_CAPTURE_FAILED || view.process == REX_PROCESS_WAIT_FAILED))
         outcome->error = view.result != REX_OK ? view.result : REX_ERR_IO;
     rex_source_release(source);
-    end_ms = rex_now_ms();
-    outcome->duration_ms = (unsigned long)(end_ms - start_ms);
+    end = rex_time_now();
+    outcome->duration_ms = (unsigned long)rex_duration_value(rex_time_since(start, end));
     if (log != NULL && fclose(log) != 0) {
         fprintf(stderr, "run-tests: cannot finish %s\n", log_path);
         *logs_enabled = 0;
@@ -531,7 +534,7 @@ int main(int argc, char **argv)
     int passed = 0;
     int failed = 0;
     int interrupted = 0;
-    rex_u64 started_ms;
+    rex_time started;
     unsigned index;
     int argument;
 
@@ -603,7 +606,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "run-tests: cannot prepare a log directory\n");
     }
 
-    started_ms = rex_now_ms();
+    started = rex_time_now();
     for (index = 0U; index < selected_count; ++index) {
         const runner_test *test = &tests[selected[index]];
         runner_outcome outcome;
@@ -634,7 +637,7 @@ int main(int argc, char **argv)
     }
 
     {
-        rex_u64 total_ms = rex_now_ms() - started_ms;
+        rex_u64 total_ms = rex_duration_value(rex_time_since(started, rex_time_now()));
 
         printf(
             "\n%d passed, %d failed in %lu.%03lu s\n",

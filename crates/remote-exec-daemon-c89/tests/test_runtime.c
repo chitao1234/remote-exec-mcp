@@ -2,6 +2,7 @@
    production-only test entry points or depending on worker scheduling. */
 #define _XOPEN_SOURCE 600
 #include "rex/rex_runtime.h"
+#include "rex/rex_time_raw.h"
 #include "rex/rex_net.h"
 
 static unsigned kill_calls;

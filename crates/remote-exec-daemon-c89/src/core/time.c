@@ -1,4 +1,5 @@
 #include "rex/rex_time.h"
+#include "rex/rex_time_raw.h"
 
 rex_time rex_time_from_ms(rex_u64 ms)
 {
@@ -41,6 +42,13 @@ rex_duration rex_duration_ms(rex_u64 ms)
 rex_u64 rex_duration_value(rex_duration value)
 {
     return value.ms;
+}
+
+rex_u32 rex_duration_timeout_ms(rex_duration span)
+{
+    if (span.ms > REX_U64_C(0xFFFFFFFF))
+        return (rex_u32)REX_U64_C(0xFFFFFFFF);
+    return (rex_u32)span.ms;
 }
 
 rex_time rex_time_add(rex_time base, rex_duration span)

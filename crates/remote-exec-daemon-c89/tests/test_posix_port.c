@@ -67,7 +67,7 @@ static void test_capture_close_and_exit(void)
     rex_source *source = NULL;
     rex_source_view view;
     rex_event event;
-    rex_u64 deadline;
+    rex_time deadline;
     char retained[16];
 
     rex_error_clear(&error);
@@ -93,12 +93,12 @@ static void test_capture_close_and_exit(void)
         CHECK(0);
         goto done;
     }
-    deadline = rex_now_ms() + 5000U;
+    deadline = rex_time_add(rex_time_now(), rex_duration_ms(5000U));
     for (;;) {
         (void)rex_source_read(source, 0U, NULL, 0U, &view);
         if (view.capture != REX_CAPTURE_OPEN && view.process != REX_PROCESS_RUNNING)
             break;
-        if (rex_now_ms() >= deadline)
+        if (rex_time_reached(rex_time_now(), deadline))
             break;
         if (rex_loop_wait_event(loop, &event, 100U))
             CHECK(event.source == source && event.token == 1U);
@@ -152,7 +152,7 @@ static void test_capture_utf8_stream(void)
         rex_event event;
         unsigned char output[sizeof(expected)];
         rex_size captured = 0U;
-        rex_u64 deadline;
+        rex_time deadline;
 
         CHECK(rex_block_pool_init(&pool, block_sizes[index], 2U, &error) == REX_OK);
         CHECK(open_runtime(&loop, &spawner, &error) == 1);
@@ -173,7 +173,7 @@ static void test_capture_utf8_stream(void)
             goto done;
         CHECK(rex_stdin_submit(proc, input, sizeof(input) - 1U, &error) == REX_OK);
         rex_stdin_close(proc);
-        deadline = rex_now_ms() + 5000U;
+        deadline = rex_time_add(rex_time_now(), rex_duration_ms(5000U));
         for (;;) {
             rex_size count = rex_source_read(
                 source,
@@ -188,7 +188,7 @@ static void test_capture_utf8_stream(void)
             if (view.capture != REX_CAPTURE_OPEN && view.process != REX_PROCESS_RUNNING
                 && captured == view.next_offset)
                 break;
-            if (captured == sizeof(output) || rex_now_ms() >= deadline)
+            if (captured == sizeof(output) || rex_time_reached(rex_time_now(), deadline))
                 break;
             (void)rex_loop_wait_event(loop, &event, 10U);
         }
@@ -219,7 +219,7 @@ static void test_source_failure_notice(void)
     char prefix[16];
     int started;
     int got = 0;
-    rex_u64 deadline;
+    rex_time deadline;
 
     if (rex_loop_open(&loop, &error) != REX_OK) {
         CHECK(0);
@@ -240,8 +240,8 @@ static void test_source_failure_notice(void)
         /* An earlier polled notice can leave a wake byte behind. A wake
            without ready work is allowed; the new completion must still
            become observable within the deadline. */
-        deadline = rex_now_ms() + 1000U;
-        while (!got && rex_now_ms() < deadline)
+        deadline = rex_time_add(rex_time_now(), rex_duration_ms(1000U));
+        while (!got && rex_time_before(rex_time_now(), deadline))
             got = rex_loop_wait_event(loop, &event, 20U);
         CHECK(got == 1);
         CHECK(event.source == source && event.token == 42U);
@@ -336,7 +336,7 @@ static void test_capture_space_wakeup(void)
         rex_source *source = NULL;
         rex_error error;
         rex_size written;
-        rex_u64 start;
+        rex_time start;
         space_wait wait;
         pthread_t thread;
         int started;
@@ -354,13 +354,13 @@ static void test_capture_space_wakeup(void)
         CHECK(started);
         if (started) {
             sleep_ms(10);
-            start = rex_now_ms();
+            start = rex_time_now();
             if (cancel)
                 rex_source_cancel(source);
             else
                 CHECK(rex_source_submit(source, 4U) == REX_OK);
             pthread_join(thread, NULL);
-            CHECK(rex_now_ms() - start < 1000U);
+            CHECK(rex_duration_value(rex_time_since(start, rex_time_now())) < 1000U);
             CHECK(wait.result == (cancel ? REX_ERR_CLOSED : REX_OK));
             CHECK(wait.available == (cancel ? 0U : 4U));
         }
@@ -380,7 +380,7 @@ static void test_detached_stdin_release(void)
     rex_source *source = NULL;
     static unsigned char chunk[4096];
     rex_u32 offset;
-    rex_u64 start;
+    rex_time start;
     rex_u64 elapsed;
 
     if (access("/usr/bin/setsid", X_OK) != 0 && access("/bin/setsid", X_OK) != 0)
@@ -419,9 +419,9 @@ static void test_detached_stdin_release(void)
             break;
         offset += part;
     }
-    start = rex_now_ms();
+    start = rex_time_now();
     rex_proc_release(proc);
-    elapsed = rex_now_ms() - start;
+    elapsed = rex_duration_value(rex_time_since(start, rex_time_now()));
     CHECK(elapsed < 1000U);
     rex_source_release(source);
     close_runtime(loop, spawner);

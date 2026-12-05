@@ -13,6 +13,7 @@
 #include "rex/rex_envelope.h"
 #include "rex/rex_net.h"
 #include "rex/rex_runtime.h"
+#include "rex/rex_time_raw.h"
 #include "rex/rex_yamux.h"
 #include "rex/rex_transfer.h"
 #include "rex/generated/contract.h"
