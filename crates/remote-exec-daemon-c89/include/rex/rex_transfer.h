@@ -19,10 +19,13 @@ typedef rex_result (*rex_transfer_send_fn)(
 );
 typedef rex_u32 (*rex_transfer_window_fn)(void *ctx, rex_u32 stream_id);
 
+struct rex_port;
+
 typedef struct {
     void *ctx;
     rex_transfer_send_fn send;
     rex_transfer_window_fn window;
+    struct rex_port *port;
 } rex_transfer_io;
 
 typedef struct {

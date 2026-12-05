@@ -941,9 +941,11 @@ static rex_result handle_transfer_open(
     limits.max_path_bytes = core->config.transfer_max_path_bytes;
     limits.max_envelope_bytes = core->config.max_envelope_bytes;
     limits.request_timeout_ms = core->config.request_timeout_ms;
+    memset(&io, 0, sizeof(io));
     io.ctx = link;
     io.send = transfer_send_link;
     io.window = transfer_window_link;
+    io.port = core->port;
     rex_arena_reset(&link->arena);
     if (importing) {
         rex_wire_ImportOpen open;

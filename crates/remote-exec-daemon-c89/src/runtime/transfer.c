@@ -6,6 +6,8 @@
 
 #include "rex/rex_envelope.h"
 #include "rex/rex_fs.h"
+#include "rex/rex_log.h"
+#include "rex/rex_port.h"
 #include "rex/rex_wire.h"
 
 #if defined(REX_PLATFORM_OS2)
@@ -227,6 +229,67 @@ static int rt_is_separator(char value)
            || value == '\\'
 #endif
         ;
+}
+
+/* Trim trailing separators without turning a root or drive root into an
+   empty path. Transfer paths use the same lexical form as host paths. */
+static void rt_trim_trailing_separators(char *path)
+{
+    rex_size len;
+
+    if (path == NULL)
+        return;
+    len = strlen(path);
+    while (len > 1U && rt_is_separator(path[len - 1U])) {
+#if defined(REX_PLATFORM_OS2)
+        if (len == 3U && path[1] == ':' && rt_is_separator(path[2]))
+            break;
+#endif
+        --len;
+    }
+    path[len] = '\0';
+}
+
+/* Resolve the lexical parent, keeping an OS/2 drive root as `C:\` rather
+   than the invalid `C:`. */
+static rex_bool rt_parent_path(const char *path, char *out, rex_size capacity)
+{
+    rex_size len;
+    rex_size index;
+    char *slash = NULL;
+
+    if (path == NULL || out == NULL)
+        return REX_FALSE;
+    len = strlen(path);
+    if (len + 1U > capacity)
+        return REX_FALSE;
+    memcpy(out, path, len + 1U);
+    rt_trim_trailing_separators(out);
+    len = strlen(out);
+#if defined(REX_PLATFORM_OS2)
+    if (len == 3U && out[1] == ':' && rt_is_separator(out[2]))
+        return REX_TRUE;
+#endif
+    for (index = len; index > 0U; --index) {
+        if (rt_is_separator(out[index - 1U])) {
+            slash = out + index - 1U;
+            break;
+        }
+    }
+    if (slash == NULL)
+        return REX_FALSE;
+    if (slash == out) {
+        out[1] = '\0';
+        return REX_TRUE;
+    }
+    *slash = '\0';
+#if defined(REX_PLATFORM_OS2)
+    if (out[1] == ':' && out[2] == '\0') {
+        out[2] = rt_separator();
+        out[3] = '\0';
+    }
+#endif
+    return REX_TRUE;
 }
 
 static const char *rt_leaf(const char *path, rex_size *length)
@@ -554,6 +617,110 @@ static const char *rt_fs_kind(rex_fs_reason reason)
     }
 }
 
+static const char *rt_fs_reason_text(rex_fs_reason reason)
+{
+    switch (reason) {
+    case REX_FS_REASON_NOT_FOUND:
+        return "path was not found";
+    case REX_FS_REASON_EXISTS:
+        return "path already exists";
+    case REX_FS_REASON_DENIED:
+        return "permission denied";
+    case REX_FS_REASON_NOT_DIRECTORY:
+        return "path is not a directory";
+    case REX_FS_REASON_IS_DIRECTORY:
+        return "path is a directory";
+    case REX_FS_REASON_NAME_TOO_LONG:
+        return "path name is too long";
+    case REX_FS_REASON_NO_SPACE:
+        return "no space left on the destination";
+    case REX_FS_REASON_UNSUPPORTED:
+        return "path is not supported";
+    case REX_FS_REASON_INVALID:
+        return "path is invalid";
+    case REX_FS_REASON_NOMEM:
+        return "out of memory";
+    default:
+        return "filesystem operation failed";
+    }
+}
+
+static const char *rt_failure_phase_text(const char *phase)
+{
+    if (phase == NULL)
+        return "transfer operation";
+    if (strcmp(phase, "destination_resolve") == 0)
+        return "could not resolve the destination path";
+    if (strcmp(phase, "destination_open") == 0)
+        return "could not open the destination";
+    if (strcmp(phase, "destination_mkdir") == 0)
+        return "could not create the destination directory";
+    if (strcmp(phase, "destination_stat") == 0)
+        return "could not inspect the destination";
+    if (strcmp(phase, "source_stat") == 0)
+        return "could not inspect the source";
+    if (strcmp(phase, "source_read") == 0)
+        return "could not read the source";
+    if (strcmp(phase, "filename_encoding") == 0)
+        return "the path cannot be represented in the host encoding";
+    return phase;
+}
+
+/* Keep transfer error classification aligned with the Rust and C++ daemons:
+   source ENOENT is source_missing, destination EEXIST is destination_exists,
+   invalid/unsupported path inputs keep the caller's specific code, and other
+   filesystem failures are internal errors with native context attached. */
+static const char *
+rt_failure_code(const rex_transfer *transfer, const char *code, const rex_fs_error *cause)
+{
+    if (cause == NULL)
+        return code != NULL ? code : "internal_error";
+    switch (cause->reason) {
+    case REX_FS_REASON_NOT_FOUND:
+        return transfer->side == RT_SIDE_EXPORT ? "transfer_source_missing" : "internal_error";
+    case REX_FS_REASON_EXISTS:
+        return "transfer_destination_exists";
+    case REX_FS_REASON_INVALID:
+    case REX_FS_REASON_NAME_TOO_LONG:
+    case REX_FS_REASON_UNSUPPORTED:
+        return code != NULL ? code : "internal_error";
+    default:
+        return "internal_error";
+    }
+}
+
+static void rt_log_failure(
+    rex_transfer *transfer,
+    rex_log_level level,
+    const char *code,
+    const char *message,
+    const char *phase,
+    const char *path,
+    const rex_fs_error *cause
+)
+{
+    rex_log_line line;
+
+    if (transfer == NULL || transfer->io.port == NULL)
+        return;
+    rex_log_begin(&line, level, "transfer", "transfer failed");
+    rex_log_uint(&line, "stream", transfer->stream_id);
+    rex_log_str(&line, "side", transfer->side == RT_SIDE_EXPORT ? "source" : "destination");
+    if (code != NULL)
+        rex_log_str(&line, "code", code);
+    if (message != NULL)
+        rex_log_str(&line, "message", message);
+    if (phase != NULL)
+        rex_log_str(&line, "phase", phase);
+    if (path != NULL)
+        rex_log_str(&line, "path", path);
+    if (cause != NULL) {
+        rex_log_str(&line, "reason", rt_fs_kind(cause->reason));
+        rex_log_uint(&line, "os_code", (unsigned long)cause->native);
+    }
+    rex_log_flush(transfer->io.port, &line);
+}
+
 static const char *rt_native_domain(const rex_fs_error *cause)
 {
     if (cause == NULL || cause->native == 0)
@@ -706,6 +873,8 @@ static void rt_fail(
 {
     rex_wire_ErrorReply error;
     const rex_error_spec *spec = rex_error_spec_by_wire(code);
+    rex_log_level level = strcmp(code, "internal_error") == 0 ? REX_LOG_ERROR : REX_LOG_WARN;
+    rt_log_failure(transfer, level, code, message, NULL, NULL, NULL);
     memset(&error, 0, sizeof(error));
     error.kind = rt_str(spec != NULL ? rex_error_kind_name(spec->kind) : kind);
     error.code = rt_str(code);
@@ -726,26 +895,36 @@ static rex_result rt_operation_failure(
     rex_wire_ErrorReply error;
     rex_u8 storage[1024];
     const rex_error_spec *spec;
+    char message[256];
+    rex_log_level level;
     if (transfer->outcome == RT_OUTCOME_FAILED)
         return result;
-    if (cause != NULL) {
-        if (cause->reason == REX_FS_REASON_NOT_FOUND && transfer->side == RT_SIDE_EXPORT)
-            code = "transfer_source_missing";
-        else if (cause->reason != REX_FS_REASON_INVALID
-                 && cause->reason != REX_FS_REASON_NAME_TOO_LONG
-                 && cause->reason != REX_FS_REASON_UNSUPPORTED)
-            code = "internal_error";
-    } else if (result != REX_ERR_INVALID) {
+    if (cause == NULL && result != REX_ERR_INVALID)
         code = result == REX_ERR_TIMEOUT ? "request_timeout" : "internal_error";
+    code = rt_failure_code(transfer, code, cause);
+    if (cause != NULL) {
+        snprintf(
+            message,
+            sizeof(message),
+            "%s: %s",
+            rt_failure_phase_text(phase),
+            rt_fs_reason_text(cause->reason)
+        );
+    } else if (result == REX_ERR_NOMEM) {
+        snprintf(message, sizeof(message), "transfer allocation failed");
+    } else if (result == REX_ERR_TIMEOUT) {
+        snprintf(message, sizeof(message), "transfer timed out");
+    } else {
+        snprintf(message, sizeof(message), "%s failed", rt_failure_phase_text(phase));
     }
+    level = strcmp(code, "internal_error") == 0 ? REX_LOG_ERROR : REX_LOG_WARN;
+    rt_log_failure(transfer, level, code, message, phase, path, cause);
     spec = rex_error_spec_by_wire(code);
     memset(&error, 0, sizeof(error));
     error.code = rt_str(code);
     error.kind = rt_str(spec != NULL ? rex_error_kind_name(spec->kind) : "internal");
     error.retryable = spec != NULL && spec->retryable;
-    error.message = rt_str(
-        result == REX_ERR_NOMEM ? "transfer allocation failed" : "transfer operation failed"
-    );
+    error.message = rt_str(message);
     error.has_system = cause != NULL || result == REX_ERR_NOMEM;
     if (error.has_system)
         rt_set_system(&error.system, cause, "out_of_memory");
@@ -1713,7 +1892,6 @@ static rex_result rt_ensure_dir(rex_transfer *transfer, const char *path)
     rex_fs_meta meta;
     rex_fs_error fs_error;
     char *parent;
-    char *slash;
     rex_result result;
 
     rex_fs_error_clear(&fs_error);
@@ -1740,16 +1918,7 @@ static rex_result rt_ensure_dir(rex_transfer *transfer, const char *path)
     parent = (char *)malloc(transfer->path_cap);
     if (parent == NULL)
         return REX_ERR_NOMEM;
-    strcpy(parent, path);
-    slash = strrchr(parent, rt_separator());
-#if defined(REX_PLATFORM_OS2)
-    {
-        char *other = strrchr(parent, '/');
-        if (other != NULL && (slash == NULL || other > slash))
-            slash = other;
-    }
-#endif
-    if (slash == NULL || slash == parent) {
+    if (!rt_parent_path(path, parent, transfer->path_cap)) {
         free(parent);
         return rt_destination_failure(
             transfer,
@@ -1758,7 +1927,6 @@ static rex_result rt_ensure_dir(rex_transfer *transfer, const char *path)
             "transfer destination parent is missing"
         );
     }
-    *slash = '\0';
     result = rt_ensure_dir(transfer, parent);
     free(parent);
     if (result != REX_OK)
@@ -1884,10 +2052,10 @@ static rex_result rt_remove_tree(rex_transfer *transfer, const char *path)
     return REX_OK;
 }
 
-static rex_result rt_import_ensure_parent(rex_transfer *transfer, const char *path)
+static rex_result
+rt_import_ensure_parent(rex_transfer *transfer, const char *path, int allow_create)
 {
     char *parent;
-    char *slash;
     rex_fs_meta meta;
     rex_fs_error fs_error;
     rex_result result;
@@ -1895,20 +2063,10 @@ static rex_result rt_import_ensure_parent(rex_transfer *transfer, const char *pa
     parent = (char *)malloc(transfer->path_cap);
     if (parent == NULL)
         return REX_ERR_NOMEM;
-    strcpy(parent, path);
-    slash = strrchr(parent, rt_separator());
-#if defined(REX_PLATFORM_OS2)
-    {
-        char *other = strrchr(parent, '/');
-        if (other != NULL && (slash == NULL || other > slash))
-            slash = other;
-    }
-#endif
-    if (slash == NULL || slash == parent) {
+    if (!rt_parent_path(path, parent, transfer->path_cap)) {
         free(parent);
         return REX_OK;
     }
-    *slash = '\0';
     rex_fs_error_clear(&fs_error);
     result = rex_fs_lstat(parent, &meta, &fs_error);
     if (result == REX_OK) {
@@ -1933,7 +2091,7 @@ static rex_result rt_import_ensure_parent(rex_transfer *transfer, const char *pa
             &fs_error
         );
     }
-    if (!transfer->work.import.create_parent) {
+    if (!allow_create) {
         free(parent);
         return rt_destination_failure(
             transfer,
@@ -2067,7 +2225,7 @@ static rex_result rt_import_root_start(rex_transfer *transfer, const rex_wire_Ro
                 "cannot replace transfer destination root"
             );
     }
-    result = rt_import_ensure_parent(transfer, root->local_path);
+    result = rt_import_ensure_parent(transfer, root->local_path, 1);
     if (result != REX_OK)
         return result;
     if (transfer->outcome == RT_OUTCOME_FAILED)
@@ -2222,7 +2380,7 @@ static rex_result rt_import_begin_entry(rex_transfer *transfer, const rex_wire_E
         return result;
     if (transfer->outcome == RT_OUTCOME_FAILED)
         return REX_OK;
-    result = rt_import_ensure_parent(transfer, path);
+    result = rt_import_ensure_parent(transfer, path, 1);
     if (result != REX_OK)
         return result;
     if (transfer->outcome == RT_OUTCOME_FAILED)
@@ -2531,6 +2689,15 @@ static rex_result rt_import_peer_error(rex_transfer *transfer, rex_view body, re
             "invalid transfer error"
         );
     }
+    rt_log_failure(
+        transfer,
+        REX_LOG_WARN,
+        error.code.data,
+        error.message.data,
+        "peer_error",
+        NULL,
+        NULL
+    );
     rt_finish_error(transfer, &error, 1);
     rex_arena_reset(&arena);
     return REX_OK;
@@ -3103,6 +3270,7 @@ rex_result rex_transfer_export_open(
             );
             break;
         }
+        rt_trim_trailing_separators(source_utf8);
         if (strlen(source_utf8) > limits->max_path_bytes) {
             free(source_utf8);
             rt_fail(
@@ -3126,6 +3294,7 @@ rex_result rex_transfer_export_open(
             );
             break;
         }
+        rt_trim_trailing_separators(source_local);
         {
             char resolved[4096];
             rex_size cap = sizeof(resolved);
@@ -3529,6 +3698,7 @@ rex_result rex_transfer_import_open(
         *out = transfer;
         return REX_OK;
     }
+    rt_trim_trailing_separators(destination_utf8);
     if (strlen(destination_utf8) > limits->max_path_bytes) {
         free(destination_utf8);
         rt_fail(
@@ -3553,6 +3723,7 @@ rex_result rex_transfer_import_open(
         *out = transfer;
         return REX_OK;
     }
+    rt_trim_trailing_separators(destination_local);
     {
         char resolved[4096];
         rex_result result;
@@ -4006,7 +4177,11 @@ rex_result rex_transfer_import_open(
         }
     }
     if (!transfer->work.import.create_parent) {
-        rex_result parent_result = rt_import_ensure_parent(transfer, destination_local);
+        rex_result parent_result = rt_import_ensure_parent(
+            transfer,
+            destination_local,
+            transfer->work.import.create_parent
+        );
 
         if (parent_result != REX_OK) {
             free(destination_utf8);

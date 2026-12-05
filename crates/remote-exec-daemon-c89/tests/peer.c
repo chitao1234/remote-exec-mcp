@@ -64,7 +64,7 @@
 #define PEER_EXEC_TIMEOUT_MS 20000U
 #define PEER_SPAWN_TIMEOUT_MS 15000U
 /* Keep completed stream history across all cases, including Transfer relays. */
-#define PEER_MAX_STREAMS 160U
+#define PEER_MAX_STREAMS 256U
 #define PEER_READ_BYTES 16384U
 #define PEER_TX_BYTES (64U * 1024U)
 #define PEER_MAX_ID 96U
@@ -138,6 +138,8 @@ static rex_str str_of(const char *value)
     text.len = strlen(value);
     return text;
 }
+
+static int peer_read_text(const char *path, char *out, rex_size capacity);
 
 static int utf8_valid(const rex_buf *buffer)
 {
@@ -4269,6 +4271,76 @@ static int peer_transfer(
     );
 }
 
+static int peer_transfer_path(
+    peer *self,
+    const char *source,
+    const char *destination,
+    rex_wire_TransferMode mode,
+    rex_bool create_parent,
+    rex_wire_TransferComplete *complete,
+    char *error_code,
+    rex_size error_capacity
+)
+{
+    const char *sources[1];
+
+    sources[0] = source;
+    return peer_transfer_full(
+        self,
+        sources,
+        1U,
+        destination,
+        mode,
+        REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+        REX_WIRE_TRANSFER_SYMLINK_MODE_PRESERVE,
+        NULL,
+        0U,
+        create_parent,
+        complete,
+        NULL,
+        error_code,
+        error_capacity
+    );
+}
+
+static int peer_transfer_file_into_directory(
+    peer *self,
+    const char *source,
+    const char *basename,
+    const char *destination,
+    const char *expected_text
+)
+{
+    rex_wire_TransferComplete complete;
+    char error_code[PEER_MAX_ID];
+    char expected[PEER_PATH_BYTES];
+    char text[64];
+    char separator = self->environment.os2 ? '\\' : '/';
+
+    if (!peer_transfer_path(
+            self,
+            source,
+            destination,
+            REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY,
+            REX_FALSE,
+            &complete,
+            error_code,
+            sizeof(error_code)
+        ))
+        return 0;
+    if (!CHECK_INT(self, "transfer into directory files", 1, (long)complete.files))
+        return 0;
+    if (!build_path(destination, basename, separator, expected, sizeof(expected))
+        || !peer_read_text(expected, text, sizeof(text))) {
+        FAIL(self, "cannot read the transferred file");
+        return 0;
+    }
+    if (!CHECK_TEXT(self, "transfer path text", expected_text, text))
+        return 0;
+    remove(expected);
+    return 1;
+}
+
 static void peer_write_text(const char *path, const char *text)
 {
     FILE *file = fopen(path, "w");
@@ -5495,6 +5567,62 @@ static void test_transfer_file(peer *self)
     CHECK_TEXT(self, "transfer text", "c89 peer transfer", text);
     remove(source);
     remove(destination);
+}
+
+static void test_transfer_path_normalization(peer *self)
+{
+    char source[PEER_PATH_BYTES];
+    char base[PEER_PATH_BYTES];
+    char trailing[PEER_PATH_BYTES + 2U];
+    char missing[PEER_PATH_BYTES];
+    char error_code[PEER_MAX_ID];
+    rex_wire_TransferComplete complete;
+    char separator = self->environment.os2 ? '\\' : '/';
+    const char *basename = "transfer-path-source.txt";
+
+    if (!build_path(self->request_workdir, basename, separator, source, sizeof(source)))
+        return;
+    if (self->environment.os2) {
+        snprintf(base, sizeof(base), "C:\\c89-peer-path-root");
+    } else if (!build_path(
+                   self->request_workdir,
+                   "c89-peer-path-root",
+                   separator,
+                   base,
+                   sizeof(base)
+               )) {
+        return;
+    }
+    snprintf(trailing, sizeof(trailing), "%s%c", base, separator);
+    peer_write_text(source, "path");
+    peer_rmdir(base);
+
+    if (!peer_transfer_file_into_directory(self, source, basename, base, "path"))
+        goto done;
+    peer_rmdir(base);
+    if (!peer_transfer_file_into_directory(self, source, basename, trailing, "path"))
+        goto done;
+    peer_rmdir(base);
+
+    if (!build_path(base, "missing", separator, missing, sizeof(missing))
+        || !build_path(missing, "destination", separator, missing, sizeof(missing)))
+        goto done;
+    if (peer_transfer_path(
+            self,
+            source,
+            missing,
+            REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY,
+            REX_FALSE,
+            &complete,
+            error_code,
+            sizeof(error_code)
+        ))
+        FAIL(self, "missing transfer parent unexpectedly accepted");
+    else
+        CHECK_TEXT(self, "missing transfer parent code", "transfer_parent_missing", error_code);
+
+done:
+    remove(source);
 }
 
 static void test_transfer_directory_exclude(peer *self)
@@ -6946,6 +7074,7 @@ static const peer_case peer_cases[] = {
     {"transfer malformed open", test_transfer_malformed_open},
     {"transfer destination error partial", test_transfer_destination_error_partial},
     {"transfer file", test_transfer_file},
+    {"transfer path normalization", test_transfer_path_normalization},
     {"transfer directory exclude", test_transfer_directory_exclude},
     {"transfer huge file", test_transfer_large_file},
     {"transfer nested large", test_transfer_nested_large},

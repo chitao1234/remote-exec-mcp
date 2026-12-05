@@ -163,7 +163,26 @@ fn format_transfer_failure(
     let context = crate::request_context::current();
     let error = render_tool_error(failure.cause, context.as_ref());
     let cleanup_error = failure.cleanup_error.map(crate::error_context::render);
+    tracing::warn!(
+        code = error.code.as_str(),
+        kind = error.kind.as_str(),
+        message = %error.message,
+        side = error.details.get("side").and_then(|value| value.as_str()).unwrap_or("-"),
+        phase = error.details.get("phase").and_then(|value| value.as_str()).unwrap_or("-"),
+        path = error.details.get("path").and_then(|value| value.as_str()).unwrap_or("-"),
+        reason = error.details.get("reason").and_then(|value| value.as_str()).unwrap_or("-"),
+        system_error = error.system.as_ref().map(|system| system.kind.as_str()).unwrap_or("-"),
+        os_code = error.system.as_ref().and_then(|system| system.os_code),
+        destination = ?failure.destination,
+        cleanup_error = ?cleanup_error.as_ref().map(|error| error.message.as_str()),
+        "transfer failed"
+    );
     let mut text = error.render_text();
+    let diagnostics = transfer_failure_diagnostics(&error);
+    if !diagnostics.is_empty() {
+        text.push('\n');
+        text.push_str(&diagnostics);
+    }
     text.push('\n');
     text.push_str(&transfer_destination_text(&failure.destination));
     if let Some(cleanup) = &cleanup_error {
@@ -181,6 +200,38 @@ fn format_transfer_failure(
         }));
     }
     result
+}
+
+fn transfer_failure_diagnostics(error: &Error) -> String {
+    let mut lines = Vec::new();
+    for (name, label) in [
+        ("side", "Transfer side"),
+        ("phase", "Transfer phase"),
+        ("path", "Transfer path"),
+        ("reason", "Transfer reason"),
+    ] {
+        if let Some(value) = error.details.get(name).and_then(|value| value.as_str()) {
+            lines.push(format!("{label}: {value}"));
+        }
+    }
+    if let Some(native) = error
+        .details
+        .get("native_message")
+        .and_then(|value| value.as_str())
+    {
+        lines.push(format!("Native error: {native}"));
+    }
+    if let Some(system) = &error.system {
+        match system.os_code {
+            Some(code) => lines.push(format!("System error: {} (os_code {code})", system.kind)),
+            None => lines.push(format!("System error: {}", system.kind)),
+        }
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        lines.join("\n")
+    }
 }
 
 fn transfer_destination_text(
@@ -688,6 +739,10 @@ pub async fn serve(
 mod tests {
     use super::format_tool_error_without_logging;
     use crate::request_context::RequestContext;
+    use remote_exec_proto::error::Error;
+    use remote_exec_proto::id_tlv::extensions::ExtensionValue;
+    use remote_exec_proto::rpc::RpcErrorCode;
+    use remote_exec_proto::transfer::TransferFailure;
     use remote_exec_test_support::test_helpers::DEFAULT_TEST_TARGET;
 
     #[test]
@@ -712,6 +767,34 @@ mod tests {
             .expect("text content")
             .text
             .to_string()
+    }
+
+    #[test]
+    fn transfer_failure_text_includes_structured_diagnostics() {
+        let error = Error::new(
+            RpcErrorCode::Internal,
+            "could not open the destination: permission denied",
+        )
+        .with_operation("transfer")
+        .with_extension("side", ExtensionValue::string("destination"))
+        .with_extension("phase", ExtensionValue::string("destination_open"))
+        .with_extension("path", ExtensionValue::string("C:\\chi\\daemon.exe"))
+        .with_extension("reason", ExtensionValue::string("permission_denied"));
+        let failure = TransferFailure::unconfirmed(error, None);
+        let text = error_text(format_tool_error_without_logging(
+            anyhow::Error::new(failure),
+            true,
+        ));
+
+        assert!(text.contains("Transfer phase: destination_open"), "{text}");
+        assert!(
+            text.contains("Transfer path: C:\\chi\\daemon.exe"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Transfer reason: permission_denied"),
+            "{text}"
+        );
     }
 
     #[tokio::test]

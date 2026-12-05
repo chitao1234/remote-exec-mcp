@@ -64,7 +64,17 @@ pub async fn transfer_files(
             let _transfer = owner_state.begin_non_resumable_operation();
             stream::execute_stream_transfer(&owner_state, &owner_request, cancel).await
         })
-        .await?;
+        .await;
+    if let Err(error) = &outcome {
+        tracing::warn!(
+            sources = ?request.sources,
+            destination = %request.requested_destination.path,
+            destination_target = %request.requested_destination.target,
+            error = %format_args!("{error:#}"),
+            "transfer request failed"
+        );
+    }
+    let outcome = outcome?;
     let result = TransferFilesResult {
         source: (request.sources.len() == 1).then(|| request.sources[0].clone()),
         sources: request.sources.clone(),

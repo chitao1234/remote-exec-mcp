@@ -84,6 +84,13 @@ static rex_result test_chmod(const char *, rex_u32, rex_fs_error *);
 #undef rex_fs_open_write
 #undef rex_fs_chmod
 
+void rex_port_log_line(rex_port *port, rex_log_level level, const char *line)
+{
+    (void)port;
+    (void)level;
+    (void)line;
+}
+
 #define CHECK(condition) \
     do { \
         if (!(condition)) { \
@@ -961,6 +968,102 @@ static rex_transfer *open_import(
     return transfer;
 }
 
+static rex_transfer *open_import_with_parent(
+    test_io *state,
+    const char *destination,
+    rex_wire_TransferMode mode,
+    int create_parent
+)
+{
+    rex_transfer *transfer = NULL;
+    rex_transfer_io io;
+    rex_transfer_limits limits;
+    rex_wire_ImportOpen open;
+    rex_wire_Root root;
+
+    memset(&io, 0, sizeof(io));
+    io.ctx = state;
+    io.send = send_frame;
+    memset(&limits, 0, sizeof(limits));
+    limits.max_path_bytes = 4095U;
+    limits.max_entries = 64U;
+    limits.max_archive_bytes = limits.max_entry_bytes = 1024U * 1024U;
+    limits.max_envelope_bytes = 1024U * 1024U;
+    memset(&open, 0, sizeof(open));
+    memset(&root, 0, sizeof(root));
+    root.name = rt_str("source");
+    root.kind = REX_WIRE_ROOT_KIND_FILE;
+    open.transfer_id = rt_str("path-test");
+    open.destination = rt_str(destination);
+    open.mode = mode;
+    open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_MERGE;
+    open.create_parent = create_parent ? REX_TRUE : REX_FALSE;
+    open.roots.items = &root;
+    open.roots.count = 1U;
+    open.source_endpoint_id = rt_str("other/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+    CHECK(
+        rex_transfer_import_open(&transfer, &io, 1U, 0U, "daemon", "instance", &open, &limits, NULL)
+        == REX_OK
+    );
+    CHECK(transfer != NULL);
+    return transfer;
+}
+
+static void test_destination_path_normalization(void)
+{
+    char directory[] = "/tmp/c89-paths-XXXXXX";
+    char destination[300];
+    char trailing[301];
+    char deep[320];
+    char expected[400];
+    rex_transfer *transfer;
+    rex_wire_RootStart start;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+    test_io io;
+
+    CHECK(mkdtemp(directory) != NULL);
+    memset(&io, 0, sizeof(io));
+    snprintf(destination, sizeof(destination), "%s/into", directory);
+    snprintf(expected, sizeof(expected), "%s/into/source", directory);
+
+    transfer = open_import_with_parent(&io, destination, REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY, 0);
+    CHECK(!rex_transfer_failed(transfer));
+    CHECK(transfer->work.import.dest_mode == REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY);
+    CHECK(strcmp(transfer->root_plan[0], "source") == 0);
+    CHECK(strcmp(transfer->roots[0].local_path, expected) == 0);
+    rex_transfer_free(transfer);
+
+    snprintf(trailing, sizeof(trailing), "%s/into/", directory);
+    transfer = open_import_with_parent(&io, trailing, REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY, 0);
+    CHECK(!rex_transfer_failed(transfer));
+    CHECK(strcmp(transfer->roots[0].local_path, expected) == 0);
+    rex_transfer_free(transfer);
+
+    snprintf(deep, sizeof(deep), "%s/missing/into", directory);
+    transfer = open_import_with_parent(&io, deep, REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY, 0);
+    CHECK(rex_transfer_failed(transfer));
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "transfer_parent_missing");
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+
+    transfer = open_import_with_parent(&io, deep, REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY, 1);
+    CHECK(!rex_transfer_failed(transfer));
+    memset(&start, 0, sizeof(start));
+    start.root_index = 0U;
+    start.name = rt_str(transfer->root_plan[0]);
+    CHECK(rt_import_root_start(transfer, &start) == REX_OK);
+    CHECK(!rex_transfer_failed(transfer));
+    CHECK(access(deep, F_OK) == 0);
+    rex_transfer_free(transfer);
+    CHECK(rmdir(deep) == 0);
+    snprintf(deep, sizeof(deep), "%s/missing", directory);
+    CHECK(rmdir(deep) == 0);
+    CHECK(rmdir(directory) == 0);
+}
+
 static void process_body(rex_transfer *transfer, rex_message_kind kind, const rex_buf *body)
 {
     rex_buf input;
@@ -1775,6 +1878,7 @@ int main(void)
     test_close_failure_backpressure();
     test_short_write_and_cleanup_error();
     test_parent_creation_failure();
+    test_destination_path_normalization();
     test_replace_partial_removal();
     test_entry_size_is_an_initial_hint();
     test_committed_and_warnings_without_allocations();

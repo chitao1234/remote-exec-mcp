@@ -77,7 +77,7 @@ RUNTIME_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(RUNTIME_TEST_SRCS))
 RUNTIME_TEST_BIN = $(BUILD_DIR)/test-runtime
 
 TRANSFER_TEST_SRCS = tests/test_transfer.c src/core/error.c src/core/buf.c \
-	$(WIRE_SRCS) src/port/posix/fs_posix.c
+	src/core/log.c $(WIRE_SRCS) src/port/posix/fs_posix.c
 TRANSFER_TEST_OBJS = $(patsubst %.c,$(BUILD_DIR)/test/%.o,$(TRANSFER_TEST_SRCS))
 TRANSFER_TEST_BIN = $(BUILD_DIR)/test-transfer
 

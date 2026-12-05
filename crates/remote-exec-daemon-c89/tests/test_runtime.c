@@ -515,6 +515,7 @@ static void test_transfer_stream_isolation(void)
         CHECK(rex_yamux_open_stream(fixture.link.mux, &id, NULL) == REX_OK);
         stream = open_stream(&fixture.link, id);
         CHECK(stream != NULL);
+        memset(&io, 0, sizeof(io));
         io.ctx = &fixture.link;
         io.send = reset ? transfer_send_link : fail_transfer_send;
         io.window = transfer_window_link;
