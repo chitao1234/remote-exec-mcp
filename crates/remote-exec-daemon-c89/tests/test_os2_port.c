@@ -11,7 +11,9 @@
 
 #define INCL_DOS
 #define INCL_DOSERRORS
+#define INCL_DOSEXCEPTIONS
 #include <os2.h>
+#include <bsexcpt.h>
 #include <process.h>
 
 #include "rex/rex_block.h"
@@ -76,6 +78,39 @@ static void async_stop_thread(void *argument)
     DosSleep(50U);
     rex_stop_request();
     _endthread();
+}
+
+static void async_signal_thread(void *argument)
+{
+    PTIB tib;
+    PPIB pib;
+    PID pid = 0U;
+
+    REX_UNUSED(argument);
+    if (DosGetInfoBlocks(&tib, &pib) == NO_ERROR)
+        pid = pib->pib_ulpid;
+    DosSleep(50U);
+    (void)DosSendSignalException(pid, XCPT_SIGNAL_BREAK);
+    _endthread();
+}
+
+static ULONG APIENTRY signal_exception_handler(
+    PEXCEPTIONREPORTRECORD report,
+    PEXCEPTIONREGISTRATIONRECORD registration,
+    PCONTEXTRECORD context,
+    PVOID reserved
+)
+{
+    REX_UNUSED(registration);
+    REX_UNUSED(context);
+    REX_UNUSED(reserved);
+    if (report->ExceptionNum == XCPT_SIGNAL
+        && (report->ExceptionInfo[0] == XCPT_SIGNAL_INTR
+            || report->ExceptionInfo[0] == XCPT_SIGNAL_BREAK)) {
+        rex_stop_request();
+        return XCPT_CONTINUE_EXECUTION;
+    }
+    return XCPT_CONTINUE_SEARCH;
 }
 
 static int join_thread(TID tid)
@@ -345,6 +380,60 @@ static void test_self_test_failure(void)
     rex_loop_close(loop);
 }
 
+static void test_async_signal_stop(void)
+{
+    rex_loop *loop = NULL;
+    rex_event event;
+    rex_bool has_event = REX_FALSE;
+    rex_error err;
+    rex_result result;
+    TID tid;
+    ULONG times = 0U;
+    EXCEPTIONREGISTRATIONRECORD registration;
+    PTIB tib;
+    PPIB pib;
+    PID pid = 0U;
+    APIRET rc;
+
+    rex_error_clear(&err);
+    rex_stop_reset();
+    CHECK(rex_stop_install(&err) == REX_OK);
+    memset(&registration, 0, sizeof(registration));
+    registration.ExceptionHandler = (ERR)signal_exception_handler;
+    CHECK(DosSetExceptionHandler(&registration) == NO_ERROR);
+    CHECK(DosSetSignalExceptionFocus(TRUE, &times) == NO_ERROR);
+    if (DosGetInfoBlocks(&tib, &pib) != NO_ERROR) {
+        (void)DosSetSignalExceptionFocus(FALSE, &times);
+        (void)DosUnsetExceptionHandler(&registration);
+        return;
+    }
+    pid = pib->pib_ulpid;
+    rc = DosSendSignalException(pid, XCPT_SIGNAL_BREAK);
+    if (rc != NO_ERROR) {
+        printf("SKIP async signal exception delivery (rc=%lu)\n", (unsigned long)rc);
+        (void)DosSetSignalExceptionFocus(FALSE, &times);
+        (void)DosUnsetExceptionHandler(&registration);
+        rex_stop_reset();
+        return;
+    }
+    CHECK(rex_stop_requested());
+    rex_stop_reset();
+
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    memset(&event, 0, sizeof(event));
+    tid = (TID)_beginthread(async_signal_thread, NULL, 64U * 1024U, NULL);
+    CHECK(tid != (TID)-1);
+    result = rex_loop_wait_event(loop, &event, 5000U, &has_event);
+    CHECK(result == REX_ERR_INTERRUPTED);
+    CHECK(rex_stop_requested());
+    if (tid != (TID)-1)
+        CHECK(join_thread(tid));
+    (void)DosSetSignalExceptionFocus(FALSE, &times);
+    (void)DosUnsetExceptionHandler(&registration);
+    rex_stop_reset();
+    rex_loop_close(loop);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
@@ -358,6 +447,7 @@ int main(int argc, char **argv)
     test_spawn_watchdog_failure();
     test_self_test_failure();
     test_async_stop();
+    test_async_signal_stop();
     if (failures != 0) {
         fprintf(stderr, "%d OS/2 port test failure(s)\n", failures);
         return 1;
