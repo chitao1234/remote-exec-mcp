@@ -16,6 +16,7 @@
 #include <process.h>
 #else
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 static int failures;
@@ -198,6 +199,92 @@ static void test_capture_close_and_exit(void)
     CHECK(rex_source_read(source, 0U, retained, sizeof(retained), &view) >= 8U);
     CHECK(memcmp(retained, "retained", 8U) == 0);
     CHECK(view.capture == REX_CAPTURE_EOF && view.exit_code == 0);
+
+done:
+    if (proc != NULL)
+        rex_proc_release(proc);
+    rex_source_release(source);
+    if (spawner != NULL)
+        rex_spawner_close(spawner);
+    rex_loop_close(loop);
+    rex_block_pool_free(&pool);
+}
+
+static void test_detached_stdin_release(void)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_block_pool pool;
+    rex_spawn_req request;
+    rex_proc *proc = NULL;
+    rex_source *source = NULL;
+    rex_source_view view;
+    rex_event event;
+    rex_error error;
+    rex_bool has_event = REX_FALSE;
+    unsigned char chunk[4096];
+    rex_u32 offset = 0U;
+    rex_time deadline;
+    rex_time start;
+
+#if !defined(REX_PLATFORM_OS2)
+    if (access("/usr/bin/setsid", X_OK) != 0 && access("/bin/setsid", X_OK) != 0) {
+        printf("SKIP detached stdin release (setsid not found)\n");
+        return;
+    }
+#endif
+    rex_error_clear(&error);
+    CHECK(rex_block_pool_init(&pool, 4096U, 8U, &error) == REX_OK);
+    if (pool.memory == NULL)
+        return;
+    CHECK(rex_loop_open(&loop, &error) == REX_OK);
+    CHECK(rex_spawner_open(&spawner, &error) == REX_OK);
+    if (loop == NULL || spawner == NULL)
+        goto done;
+    rex_loop_set_reaper(loop, rex_spawner_reap, spawner);
+    CHECK(rex_source_open(&source, loop, 1U, 4096U, &error) == REX_OK);
+    if (source == NULL)
+        goto done;
+    memset(&request, 0, sizeof(request));
+#if defined(REX_PLATFORM_OS2)
+    request.shell = "cmd.exe";
+    request.command = "ping -n 5 127.0.0.1 >nul";
+    request.workdir = ".";
+#else
+    request.shell = "/bin/sh";
+    request.command = "setsid sh -c 'sleep 2'";
+    request.workdir = "/tmp";
+#endif
+    request.source = source;
+    CHECK(rex_spawn(spawner, &pool, &request, 1U, &proc, &error) == REX_OK);
+    if (proc == NULL)
+        goto done;
+
+    deadline = rex_time_add(rex_time_now(), rex_duration_ms(5000U));
+    do {
+        (void)rex_source_read(source, 0U, NULL, 0U, &view);
+        if (view.process == REX_PROCESS_RUNNING)
+            break;
+        has_event = REX_FALSE;
+        (void)rex_loop_wait_event(loop, &event, 50U, &has_event);
+    } while (rex_time_before(rex_time_now(), deadline));
+    CHECK(view.process == REX_PROCESS_RUNNING);
+
+    memset(chunk, 'x', sizeof(chunk));
+    while (offset < 1048576U) {
+        rex_u32 part = 1048576U - offset;
+
+        if (part > sizeof(chunk))
+            part = (rex_u32)sizeof(chunk);
+        if (rex_stdin_submit(proc, chunk, part, &error) != REX_OK)
+            break;
+        offset += part;
+    }
+    CHECK(offset != 0U);
+    start = rex_time_now();
+    rex_proc_release(proc);
+    proc = NULL;
+    CHECK(rex_duration_value(rex_time_since(start, rex_time_now())) < 1000U);
 
 done:
     if (proc != NULL)
@@ -547,6 +634,7 @@ int rex_test_port_shared_run(void)
 {
     failures = 0;
     test_capture_close_and_exit();
+    test_detached_stdin_release();
     test_loop_owner_guard();
     test_spawn_owner_guard();
     test_source_failure_notice();

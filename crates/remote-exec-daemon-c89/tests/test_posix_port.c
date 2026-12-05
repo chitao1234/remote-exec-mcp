@@ -127,66 +127,6 @@ static void test_capture_utf8_stream(void)
     }
 }
 
-static void test_detached_stdin_release(void)
-{
-    rex_error error;
-    rex_loop *loop = NULL;
-    rex_spawner *spawner = NULL;
-    rex_block_pool pool;
-    rex_spawn_req request;
-    rex_proc *proc = NULL;
-    rex_source *source = NULL;
-    static unsigned char chunk[4096];
-    rex_u32 offset;
-    rex_time start;
-    rex_u64 elapsed;
-
-    if (access("/usr/bin/setsid", X_OK) != 0 && access("/bin/setsid", X_OK) != 0) {
-        printf("SKIP detached stdin release (setsid not found)\n");
-        return;
-    }
-    rex_error_clear(&error);
-    CHECK(rex_block_pool_init(&pool, 4096U, 8U, &error) == REX_OK);
-    if (pool.memory == NULL)
-        return;
-    CHECK(open_runtime(&loop, &spawner, &error) == 1);
-    if (loop == NULL) {
-        rex_block_pool_free(&pool);
-        return;
-    }
-    memset(&request, 0, sizeof(request));
-    request.shell = "/bin/sh";
-    request.command = "setsid sh -c 'sleep 2'";
-    request.workdir = "/tmp";
-    CHECK(rex_source_open(&source, loop, 1U, 4096U, &error) == REX_OK);
-    request.source = source;
-    if (source != NULL)
-        CHECK(rex_spawn(spawner, &pool, &request, 1U, &proc, &error) == REX_OK);
-    if (source == NULL || proc == NULL) {
-        rex_source_release(source);
-        close_runtime(loop, spawner);
-        rex_block_pool_free(&pool);
-        return;
-    }
-    memset(chunk, 'x', sizeof(chunk));
-    offset = 0U;
-    while (offset < 1048576U) {
-        rex_u32 part = 1048576U - offset;
-        if (part > sizeof(chunk))
-            part = (rex_u32)sizeof(chunk);
-        if (rex_stdin_submit(proc, chunk, part, &error) != REX_OK)
-            break;
-        offset += part;
-    }
-    start = rex_time_now();
-    rex_proc_release(proc);
-    elapsed = rex_duration_value(rex_time_since(start, rex_time_now()));
-    CHECK(elapsed < 1000U);
-    rex_source_release(source);
-    close_runtime(loop, spawner);
-    rex_block_pool_free(&pool);
-}
-
 static void test_stop_interrupts_wait(int signal_number)
 {
     int ready[2];
@@ -302,7 +242,6 @@ int main(void)
     test_spawn_timeout();
     test_capture_utf8_stream();
     CHECK(rex_test_port_shared_run() == 0);
-    test_detached_stdin_release();
     if (failures != 0) {
         fprintf(stderr, "%d posix port test failure(s)\n", failures);
         return 1;
