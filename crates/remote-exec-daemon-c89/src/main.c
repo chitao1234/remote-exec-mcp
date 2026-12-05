@@ -14,7 +14,7 @@
 #include "rex/rex_crash.h"
 #include "rex/rex_core.h"
 #include "rex/rex_log.h"
-#include "rex/rex_port.h"
+#include "rex/rex_runtime.h"
 #include "rex/rex_reverse.h"
 
 static void usage(const char *program)
@@ -32,7 +32,8 @@ static int program_main(int argc, char **argv)
 {
     rex_config config;
     rex_error err;
-    rex_port *port;
+    rex_loop *loop;
+    rex_spawner *spawner;
     rex_core core;
     const char *config_path;
     rex_bool run;
@@ -43,7 +44,8 @@ static int program_main(int argc, char **argv)
     config_path = NULL;
     run = REX_FALSE;
     self_test = REX_FALSE;
-    port = NULL;
+    loop = NULL;
+    spawner = NULL;
 
     if (argc > 1 && strcmp(argv[1], "--spawn-helper") == 0)
         return rex_spawn_helper(argc, argv);
@@ -94,24 +96,35 @@ static int program_main(int argc, char **argv)
     }
 
     rex_log_set_level(config.log_level);
-    result = rex_port_open(&port, &err);
+    result = rex_loop_open(&loop, &err);
     if (result != REX_OK) {
         rex_log_line line;
 
-        rex_log_begin(&line, REX_LOG_ERROR, "port", "open failed");
+        rex_log_begin(&line, REX_LOG_ERROR, "loop", "open failed");
         rex_log_str(&line, "message", err.message);
         rex_log_flush(&line);
         return 1;
     }
+    result = rex_spawner_open(&spawner, &err);
+    if (result != REX_OK) {
+        rex_log_line line;
 
-    result = rex_core_init(&core, port, &config, &err);
+        rex_log_begin(&line, REX_LOG_ERROR, "spawner", "open failed");
+        rex_log_str(&line, "message", err.message);
+        rex_log_flush(&line);
+        rex_loop_close(loop);
+        return 1;
+    }
+
+    result = rex_core_init(&core, loop, spawner, &config, &err);
     if (result != REX_OK) {
         rex_log_line line;
         rex_log_begin(&line, REX_LOG_ERROR, "daemon", "core init failed");
         rex_log_result(&line, result);
         rex_log_str(&line, "message", err.message);
         rex_log_flush(&line);
-        rex_port_close(port);
+        rex_spawner_close(spawner);
+        rex_loop_close(loop);
         return 1;
     }
 
@@ -146,11 +159,12 @@ static int program_main(int argc, char **argv)
         rex_log_line line;
         rex_log_begin(&line, REX_LOG_INFO, "daemon", "stopping");
         rex_log_str(&line, "reason", rex_stop_reason_name(core.stop_reason));
-        rex_log_uint(&line, "uptime_ms", (unsigned long)(rex_port_now_ms(port) - core.started_ms));
+        rex_log_uint(&line, "uptime_ms", (unsigned long)(rex_now_ms() - core.started_ms));
         rex_log_flush(&line);
     }
     rex_core_shutdown(&core);
-    rex_port_close(port);
+    rex_spawner_close(spawner);
+    rex_loop_close(loop);
     return (result == REX_OK) ? 0 : 1;
 }
 

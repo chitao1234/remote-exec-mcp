@@ -2,7 +2,7 @@
  * Test runner for the prebuilt C89 test binaries.
  *
  * Reads tests.txt next to the executable (one "name command..." per line),
- * runs the selected tests through the platform port, and reports duration and
+ * runs the selected tests through the platform runtime, and reports duration and
  * exit status.  Combined stdout/stderr goes to run-tests-logs under TMP; the
  * tail is printed when a test fails.
  */
@@ -24,7 +24,7 @@
 #endif
 
 #include "rex/rex_block.h"
-#include "rex/rex_port.h"
+#include "rex/rex_runtime.h"
 
 #define RUNNER_MAX_TESTS 32
 #define RUNNER_LINE_BYTES 1024
@@ -215,7 +215,7 @@ static int enter_module_directory(const char *argv0)
     rex_size index;
 
     rex_error_clear(&error);
-    if (rex_port_self_path(path, sizeof(path), &error) != REX_OK) {
+    if (rex_platform_self_path(path, sizeof(path), &error) != REX_OK) {
         if (argv0 == NULL || argv0[0] == '\0')
             return 1;
         snprintf(path, sizeof(path), "%s", argv0);
@@ -379,7 +379,9 @@ capture_log(rex_source *source, rex_u64 *cursor, FILE **log, rex_source_view *vi
 }
 
 static void run_one(
-    rex_port *port,
+    rex_loop *loop,
+    rex_spawner *spawner,
+    rex_block_pool *blocks,
     const runner_test *test,
     const char *log_path,
     int *logs_enabled,
@@ -420,15 +422,15 @@ static void run_one(
     request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = 10000U;
     rex_error_clear(&error);
-    start_ms = rex_port_now_ms(port);
-    result = rex_source_open(&source, port, 1U, 256U * 1024U, &error);
+    start_ms = rex_now_ms();
+    result = rex_source_open(&source, loop, 1U, 256U * 1024U, &error);
     if (result == REX_OK) {
         request.source = source;
-        result = rex_spawn(port, &request, 1U, &proc, &error);
+        result = rex_spawn(spawner, blocks, &request, 1U, &proc, &error);
     }
     if (result != REX_OK) {
         outcome->error = result;
-        end_ms = rex_port_now_ms(port);
+        end_ms = rex_now_ms();
         outcome->duration_ms = (unsigned long)(end_ms - start_ms);
         rex_source_release(source);
         if (log != NULL)
@@ -439,7 +441,7 @@ static void run_one(
 
     deadline = start_ms + RUNNER_TIMEOUT_MS;
     for (;;) {
-        rex_u64 now = rex_port_now_ms(port);
+        rex_u64 now = rex_now_ms();
         int got;
 
         result = capture_log(source, &cursor, &log, &view, 64U * 1024U);
@@ -463,7 +465,7 @@ static void run_one(
             break;
         }
         if (!finished) {
-            if (rex_port_stop_requested(port)) {
+            if (rex_stop_requested()) {
                 outcome->interrupted = 1;
                 rex_proc_kill(proc);
                 break;
@@ -485,7 +487,7 @@ static void run_one(
 
         if (cursor < view.next_offset)
             continue;
-        got = rex_port_wait_event(port, &event, RUNNER_POLL_MS);
+        got = rex_loop_wait_event(loop, &event, RUNNER_POLL_MS);
         if (got < 0) {
             outcome->error = REX_ERR_IO;
             break;
@@ -504,7 +506,7 @@ static void run_one(
         && (view.capture == REX_CAPTURE_FAILED || view.process == REX_PROCESS_WAIT_FAILED))
         outcome->error = view.result != REX_OK ? view.result : REX_ERR_IO;
     rex_source_release(source);
-    end_ms = rex_port_now_ms(port);
+    end_ms = rex_now_ms();
     outcome->duration_ms = (unsigned long)(end_ms - start_ms);
     if (log != NULL && fclose(log) != 0) {
         fprintf(stderr, "run-tests: cannot finish %s\n", log_path);
@@ -518,7 +520,8 @@ int main(int argc, char **argv)
     unsigned test_count = 0U;
     unsigned selected[RUNNER_MAX_TESTS];
     unsigned selected_count = 0U;
-    rex_port *port = NULL;
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
     rex_block_pool pool;
     rex_error error;
     char log_dir[RUNNER_PATH_BYTES];
@@ -577,24 +580,30 @@ int main(int argc, char **argv)
     }
 
     rex_error_clear(&error);
-    if (rex_port_open(&port, &error) != REX_OK) {
+    if (rex_loop_open(&loop, &error) != REX_OK) {
         fprintf(stderr, "run-tests: %s\n", error.message);
         return 2;
     }
+    if (rex_spawner_open(&spawner, &error) != REX_OK) {
+        fprintf(stderr, "run-tests: %s\n", error.message);
+        rex_loop_close(loop);
+        return 2;
+    }
+    rex_loop_set_reaper(loop, rex_spawner_reap, spawner);
     if (rex_block_pool_init(&pool, RUNNER_BLOCK_BYTES, RUNNER_BLOCK_COUNT, &error) != REX_OK) {
         fprintf(stderr, "run-tests: %s\n", error.message);
-        rex_port_close(port);
+        rex_spawner_close(spawner);
+        rex_loop_close(loop);
         return 2;
     }
-    rex_port_set_block_pool(port, &pool);
-    separator = (strcmp(rex_port_name(port), "os2") == 0) ? '\\' : '/';
+    separator = (strcmp(rex_platform_name(), "os2") == 0) ? '\\' : '/';
     if (!prepare_log_dir(log_dir, sizeof(log_dir), separator)) {
         log_dir[0] = '\0';
         logs_enabled = 0;
         fprintf(stderr, "run-tests: cannot prepare a log directory\n");
     }
 
-    started_ms = rex_port_now_ms(port);
+    started_ms = rex_now_ms();
     for (index = 0U; index < selected_count; ++index) {
         const runner_test *test = &tests[selected[index]];
         runner_outcome outcome;
@@ -609,7 +618,7 @@ int main(int argc, char **argv)
                 logs_enabled = 0;
             }
         }
-        run_one(port, test, log_path, &logs_enabled, &outcome);
+        run_one(loop, spawner, &pool, test, log_path, &logs_enabled, &outcome);
         print_outcome(&outcome);
         if (outcome.interrupted)
             interrupted = 1;
@@ -625,7 +634,7 @@ int main(int argc, char **argv)
     }
 
     {
-        rex_u64 total_ms = rex_port_now_ms(port) - started_ms;
+        rex_u64 total_ms = rex_now_ms() - started_ms;
 
         printf(
             "\n%d passed, %d failed in %lu.%03lu s\n",
@@ -639,7 +648,8 @@ int main(int argc, char **argv)
     }
 
     rex_block_pool_free(&pool);
-    rex_port_close(port);
+    rex_spawner_close(spawner);
+    rex_loop_close(loop);
     if (interrupted)
         return 130;
     return (failed != 0) ? 1 : 0;

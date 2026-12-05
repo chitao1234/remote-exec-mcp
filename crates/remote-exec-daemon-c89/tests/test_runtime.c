@@ -1,7 +1,7 @@
-/* Exercise event-loop transitions with the fake port, without exposing
+/* Exercise event-loop transitions with the fake runtime, without exposing
    production-only test entry points or depending on worker scheduling. */
 #define _XOPEN_SOURCE 600
-#include "rex/rex_port.h"
+#include "rex/rex_runtime.h"
 #include "rex/rex_net.h"
 
 static unsigned kill_calls;
@@ -13,14 +13,14 @@ static void count_interrupt(rex_proc *proc);
 static rex_result capture_send(rex_net *, const void *, rex_size, rex_size *, rex_error *);
 static rex_result quiet_recv(rex_net *, void *, rex_size, rex_size *, rex_u32, rex_error *);
 static rex_result test_wait_writable(rex_net *, rex_u32, rex_error *);
-static int observe_wait(rex_port *, rex_event *, rex_u32);
+static int observe_wait(rex_loop *, rex_event *, rex_u32);
 #define rex_proc_kill count_kill
 #define rex_proc_release_retired count_retired
 #define rex_proc_interrupt count_interrupt
 #define rex_net_send_partial capture_send
 #define rex_net_recv quiet_recv
 #define rex_net_wait_writable test_wait_writable
-#define rex_port_wait_event observe_wait
+#define rex_loop_wait_event observe_wait
 #include "../src/runtime/reverse.c"
 #undef rex_proc_kill
 #undef rex_proc_release_retired
@@ -28,7 +28,7 @@ static int observe_wait(rex_port *, rex_event *, rex_u32);
 #undef rex_net_send_partial
 #undef rex_net_recv
 #undef rex_net_wait_writable
-#undef rex_port_wait_event
+#undef rex_loop_wait_event
 
 static void count_kill(rex_proc *proc)
 {
@@ -124,20 +124,21 @@ static rex_result test_wait_writable(rex_net *net, rex_u32 timeout_ms, rex_error
     return REX_ERR_TIMEOUT;
 }
 
-static int observe_wait(rex_port *port, rex_event *event, rex_u32 timeout_ms)
+static int observe_wait(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
 {
     if (wait_fixture != NULL) {
         ++wait_calls;
         wait_fixture->core.stop_requested = REX_TRUE;
         return 0;
     }
-    return rex_port_wait_event(port, event, timeout_ms);
+    return rex_loop_wait_event(loop, event, timeout_ms);
 }
 
 static void fixture_open(runtime_fixture *fixture)
 {
     rex_config config;
-    rex_port *port = NULL;
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
 
     memset(fixture, 0, sizeof(*fixture));
     rex_buf_init(&captured);
@@ -149,9 +150,10 @@ static void fixture_open(runtime_fixture *fixture)
     rex_config_defaults(&config);
     config.replay_window_bytes = 4096U;
     config.max_open_sessions = 4U;
-    CHECK(rex_port_open(&port, NULL) == REX_OK);
+    CHECK(rex_loop_open(&loop, NULL) == REX_OK);
+    CHECK(rex_spawner_open(&spawner, NULL) == REX_OK);
     rex_log_set_level(REX_LOG_OFF);
-    CHECK(rex_core_init(&fixture->core, port, &config, NULL) == REX_OK);
+    CHECK(rex_core_init(&fixture->core, loop, spawner, &config, NULL) == REX_OK);
     fixture->daemon.core = &fixture->core;
     fixture->daemon.broker.max_open_sessions = config.max_open_sessions;
     fixture->daemon.broker.active_link = &fixture->link;
@@ -162,14 +164,16 @@ static void fixture_open(runtime_fixture *fixture)
 
 static void fixture_close(runtime_fixture *fixture)
 {
-    rex_port *port = fixture->core.port;
+    rex_loop *loop = fixture->core.loop;
+    rex_spawner *spawner = fixture->core.spawner;
 
     while (fixture->daemon.broker.sessions != NULL)
         remove_session(&fixture->daemon, fixture->daemon.broker.sessions, EXEC_DISPOSE_RETIRED);
     link_teardown(&fixture->link);
     free(fixture->daemon.send_buffer);
     rex_core_shutdown(&fixture->core);
-    rex_port_close(port);
+    rex_spawner_close(spawner);
+    rex_loop_close(loop);
     rex_buf_free(&captured);
     wait_fixture = NULL;
 }
@@ -2619,7 +2623,7 @@ static void test_shutdown_releases_source_ownership(void)
     }
     /* Dropping the test's last retained refs must unlink every queued notice.
        A leaked session ref would leave a source discoverable in this queue. */
-    CHECK(rex_port_poll_event(fixture.core.port, &event) == 0);
+    CHECK(rex_loop_poll_event(fixture.core.loop, &event) == 0);
     fixture_close(&fixture);
 }
 
@@ -2632,7 +2636,7 @@ static void test_registration_send_timeout(void)
 
     fixture_open(&fixture);
     send_allowance = 0U;
-    deadline = rex_port_now_ms(fixture.core.port) + 1000U;
+    deadline = rex_now_ms() + 1000U;
     rex_error_clear(&error);
     result = send_registration(&fixture.daemon, &fixture.link, deadline, &error);
     CHECK(result == REX_ERR_TIMEOUT);

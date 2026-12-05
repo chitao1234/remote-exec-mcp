@@ -2,7 +2,7 @@
  * Generic reverse-broker peer for the C89 daemon.
  *
  * The peer listens on loopback, starts the daemon through the same platform
- * port abstraction the daemon uses, accepts the reverse registration, and
+ * runtime the daemon uses, accepts the reverse registration, and
  * then acts as the yamux client.  It exercises the exec flows that a broker
  * normally drives: output/exit, non-PTY stdin rejection and interrupt, stop,
  * release, and request timeouts.
@@ -41,7 +41,7 @@
 #include "rex/rex_envelope.h"
 #include "rex/rex_error.h"
 #include "rex/rex_net.h"
-#include "rex/rex_port.h"
+#include "rex/rex_runtime.h"
 #include "rex/rex_wire.h"
 #include "rex/rex_yamux.h"
 #include "rex/rex_fs.h"
@@ -90,7 +90,8 @@ typedef struct {
 } peer_environment;
 
 typedef struct peer {
-    rex_port *port;
+    rex_loop *loop;
+    rex_spawner *spawner;
     rex_block_pool blocks;
     rex_proc *daemon;
     rex_source *daemon_source;
@@ -437,7 +438,8 @@ static int check_exit_at(
 
 static rex_u64 now_ms(peer *self)
 {
-    return rex_port_now_ms(self->port);
+    REX_UNUSED(self);
+    return rex_now_ms();
 }
 
 static void append_log(peer *self, const rex_u8 *data, rex_size len)
@@ -497,9 +499,9 @@ static void drain_port(peer *self)
 {
     rex_event event;
 
-    if (self->port == NULL)
+    if (self->loop == NULL)
         return;
-    while (rex_port_poll_event(self->port, &event))
+    while (rex_loop_poll_event(self->loop, &event))
         capture_daemon_log(self);
     capture_daemon_log(self);
 }
@@ -1141,7 +1143,7 @@ static void peer_sleep(peer *self, rex_u32 ms)
         rex_u32 step = (deadline - now > 50U) ? 50U : (rex_u32)(deadline - now);
 
         memset(&event, 0, sizeof(event));
-        (void)rex_port_wait_event(self->port, &event, step);
+        (void)rex_loop_wait_event(self->loop, &event, step);
         drain_port(self);
     }
 }
@@ -2997,10 +2999,10 @@ static int start_daemon(peer *self, const char *workdir, const char *config)
 
         rex_error_clear(&error);
         result =
-            rex_source_open(&self->daemon_source, self->port, 1U, PEER_DAEMON_LOG_BYTES, &error);
+            rex_source_open(&self->daemon_source, self->loop, 1U, PEER_DAEMON_LOG_BYTES, &error);
         if (result == REX_OK) {
             request.source = self->daemon_source;
-            result = rex_spawn(self->port, &request, 1U, &self->daemon, &error);
+            result = rex_spawn(self->spawner, &self->blocks, &request, 1U, &self->daemon, &error);
         }
         if (result != REX_OK) {
             rex_source_release(self->daemon_source);
@@ -3567,9 +3569,13 @@ static void close_peer(peer *self, const char *config_path)
     drain_port(self);
     rex_source_release(self->daemon_source);
     self->daemon_source = NULL;
-    if (self->port != NULL) {
-        rex_port_close(self->port);
-        self->port = NULL;
+    if (self->spawner != NULL) {
+        rex_spawner_close(self->spawner);
+        self->spawner = NULL;
+    }
+    if (self->loop != NULL) {
+        rex_loop_close(self->loop);
+        self->loop = NULL;
     }
     rex_block_pool_free(&self->blocks);
     if (config_path != NULL && config_path[0] != '\0')
@@ -3684,7 +3690,8 @@ static void init_connection_peer(peer *target, peer *source)
     unsigned index;
 
     memset(target, 0, sizeof(*target));
-    target->port = source->port;
+    target->loop = source->loop;
+    target->spawner = source->spawner;
     target->daemon_owner = source->daemon_owner != NULL ? source->daemon_owner : source;
     target->blocks = source->blocks;
     target->environment = source->environment;
@@ -6017,13 +6024,13 @@ static void test_spawn_watchdog(peer *self)
     request.workdir = self->config_workdir;
     request.spawn_timeout_ms = 1000U;
     rex_error_clear(&error);
-    result = rex_source_open(&source, self->port, 0U, 4096U, &error);
+    result = rex_source_open(&source, self->loop, 0U, 4096U, &error);
     if (!CHECK_INT(self, "watchdog source", REX_OK, result))
         return;
     request.source = source;
-    rex_port_test_fail_watchdog(1);
-    result = rex_spawn(self->port, &request, 0U, &proc, &error);
-    rex_port_test_fail_watchdog(0);
+    rex_spawn_test_fail_watchdog(1);
+    result = rex_spawn(self->spawner, &self->blocks, &request, 0U, &proc, &error);
+    rex_spawn_test_fail_watchdog(0);
     (void)CHECK_INT(self, "watchdog failure result", REX_ERR_IO, result);
     (void)CHECK_INT(self, "watchdog failure output", 1, proc == NULL);
     if (proc != NULL)
@@ -6047,7 +6054,8 @@ static void test_release_after_worker_exit(peer *self)
 {
 #if defined(REX_PLATFORM_OS2) && defined(REX_OS2_TEST)
     rex_error error;
-    rex_port *port = NULL;
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
     rex_block_pool pool;
     rex_spawn_req request;
     rex_proc *proc = NULL;
@@ -6066,32 +6074,40 @@ static void test_release_after_worker_exit(peer *self)
     (void)CHECK_INT(self, "reuse pool", REX_OK, result);
     if (result != REX_OK)
         return;
-    result = rex_port_open(&port, &error);
+    result = rex_loop_open(&loop, &error);
     (void)CHECK_INT(self, "reuse port", REX_OK, result);
     if (result != REX_OK) {
         rex_block_pool_free(&pool);
         return;
     }
-    rex_port_set_block_pool(port, &pool);
+    result = rex_spawner_open(&spawner, &error);
+    (void)CHECK_INT(self, "reuse spawner", REX_OK, result);
+    if (result != REX_OK) {
+        rex_loop_close(loop);
+        rex_block_pool_free(&pool);
+        return;
+    }
+    rex_loop_set_reaper(loop, rex_spawner_reap, spawner);
     memset(&request, 0, sizeof(request));
     request.shell = self->environment.shell;
     request.command = "exit 0";
     request.workdir = self->config_workdir;
     request.spawn_timeout_ms = 5000U;
-    result = rex_source_open(&source, port, 1U, 4096U, &error);
+    result = rex_source_open(&source, loop, 1U, 4096U, &error);
     if (result == REX_OK) {
         request.source = source;
-        result = rex_spawn(port, &request, 1U, &proc, &error);
+        result = rex_spawn(spawner, &pool, &request, 1U, &proc, &error);
     }
     (void)CHECK_INT(self, "reuse spawn", REX_OK, result);
     if (result != REX_OK) {
         rex_source_release(source);
-        rex_port_close(port);
+        rex_spawner_close(spawner);
+        rex_loop_close(loop);
         rex_block_pool_free(&pool);
         return;
     }
     for (index = 0U; index < 100U && !exited; ++index) {
-        (void)rex_port_wait_event(port, &event, 100U);
+        (void)rex_loop_wait_event(loop, &event, 100U);
         (void)rex_source_read(source, 0U, NULL, 0U, &view);
         exited = view.process == REX_PROCESS_EXITED;
     }
@@ -6099,19 +6115,21 @@ static void test_release_after_worker_exit(peer *self)
     if (!exited) {
         rex_proc_release(proc);
         rex_source_release(source);
-        rex_port_close(port);
+        rex_spawner_close(spawner);
+        rex_loop_close(loop);
         rex_block_pool_free(&pool);
         return;
     }
     DosSleep(20U);
     tid = _beginthread(reuse_tid_thread, NULL, 64U * 1024U, NULL);
     (void)CHECK_INT(self, "reuse thread", 1, tid != -1);
-    start = rex_port_now_ms(port);
+    start = rex_now_ms();
     rex_proc_release(proc);
-    elapsed = rex_port_now_ms(port) - start;
+    elapsed = rex_now_ms() - start;
     (void)CHECK_INT(self, "release after worker exit under 700ms", 1, elapsed < 700U);
     rex_source_release(source);
-    rex_port_close(port);
+    rex_spawner_close(spawner);
+    rex_loop_close(loop);
     rex_block_pool_free(&pool);
 #else
     REX_UNUSED(self);
@@ -6122,7 +6140,8 @@ static void test_release_running_child(peer *self)
 {
 #if defined(REX_PLATFORM_OS2) && defined(REX_OS2_TEST)
     rex_error error;
-    rex_port *port = NULL;
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
     rex_block_pool pool;
     rex_spawn_req request;
     rex_proc *proc = NULL;
@@ -6136,37 +6155,46 @@ static void test_release_running_child(peer *self)
     (void)CHECK_INT(self, "running child pool", REX_OK, result);
     if (result != REX_OK)
         return;
-    result = rex_port_open(&port, &error);
+    result = rex_loop_open(&loop, &error);
     (void)CHECK_INT(self, "running child port", REX_OK, result);
     if (result != REX_OK) {
         rex_block_pool_free(&pool);
         return;
     }
-    rex_port_set_block_pool(port, &pool);
+    result = rex_spawner_open(&spawner, &error);
+    (void)CHECK_INT(self, "running child spawner", REX_OK, result);
+    if (result != REX_OK) {
+        rex_loop_close(loop);
+        rex_block_pool_free(&pool);
+        return;
+    }
+    rex_loop_set_reaper(loop, rex_spawner_reap, spawner);
     memset(&request, 0, sizeof(request));
     request.shell = self->environment.shell;
     request.command = "ping -n 5 127.0.0.1 >nul";
     request.workdir = self->config_workdir;
     request.spawn_timeout_ms = 5000U;
-    result = rex_source_open(&source, port, 1U, 4096U, &error);
+    result = rex_source_open(&source, loop, 1U, 4096U, &error);
     if (result == REX_OK) {
         request.source = source;
-        result = rex_spawn(port, &request, 1U, &proc, &error);
+        result = rex_spawn(spawner, &pool, &request, 1U, &proc, &error);
     }
     (void)CHECK_INT(self, "running child spawn", REX_OK, result);
     if (result != REX_OK) {
         rex_source_release(source);
-        rex_port_close(port);
+        rex_spawner_close(spawner);
+        rex_loop_close(loop);
         rex_block_pool_free(&pool);
         return;
     }
     DosSleep(200U);
-    start = rex_port_now_ms(port);
+    start = rex_now_ms();
     rex_proc_release(proc);
-    elapsed = rex_port_now_ms(port) - start;
+    elapsed = rex_now_ms() - start;
     (void)CHECK_INT(self, "release running child under 1000ms", 1, elapsed < 1000U);
     rex_source_release(source);
-    rex_port_close(port);
+    rex_spawner_close(spawner);
+    rex_loop_close(loop);
     rex_block_pool_free(&pool);
 #else
     REX_UNUSED(self);
@@ -6443,7 +6471,8 @@ static void test_native_capture_window(peer *self)
     unsigned test;
 
     for (test = 0U; test < REX_ARRAY_SIZE(windows); ++test) {
-        rex_port *port = NULL;
+        rex_loop *loop = NULL;
+        rex_spawner *spawner = NULL;
         rex_block_pool pool;
         rex_spawn_req request;
         rex_proc *proc = NULL;
@@ -6463,16 +6492,22 @@ static void test_native_capture_window(peer *self)
         int valid = 1;
         int first_window = 1;
 
-        if (rex_port_open(&port, &error) != REX_OK) {
+        if (rex_loop_open(&loop, &error) != REX_OK) {
             FAIL(self, "capture window port");
             return;
         }
-        if (rex_block_pool_init(&pool, 16384U, 32U, &error) != REX_OK) {
-            FAIL(self, "capture window pool");
-            rex_port_close(port);
+        if (rex_spawner_open(&spawner, &error) != REX_OK) {
+            FAIL(self, "capture window spawner");
+            rex_loop_close(loop);
             return;
         }
-        rex_port_set_block_pool(port, &pool);
+        rex_loop_set_reaper(loop, rex_spawner_reap, spawner);
+        if (rex_block_pool_init(&pool, 16384U, 32U, &error) != REX_OK) {
+            FAIL(self, "capture window pool");
+            rex_spawner_close(spawner);
+            rex_loop_close(loop);
+            return;
+        }
         snprintf(
             command,
             sizeof(command),
@@ -6484,20 +6519,21 @@ static void test_native_capture_window(peer *self)
         request.shell = self->environment.shell;
         request.command = command;
         request.spawn_timeout_ms = 5000U;
-        result = rex_source_open(&source, port, 1U, window, &error);
+        result = rex_source_open(&source, loop, 1U, window, &error);
         if (result == REX_OK) {
             request.source = source;
-            result = rex_spawn(port, &request, 1U, &proc, &error);
+            result = rex_spawn(spawner, &pool, &request, 1U, &proc, &error);
         }
         if (result != REX_OK) {
             FAIL(self, "capture window spawn");
             rex_source_release(source);
-            rex_port_close(port);
+            rex_spawner_close(spawner);
+            rex_loop_close(loop);
             rex_block_pool_free(&pool);
             return;
         }
-        deadline = rex_port_now_ms(port) + 5000U;
-        while (rex_port_now_ms(port) < deadline && valid) {
+        deadline = rex_now_ms() + 5000U;
+        while (rex_now_ms() < deadline && valid) {
             rex_size copied = rex_source_read(source, received, scratch, sizeof(scratch), &view);
             rex_size index;
             static const char pattern[] = "0123456789abcdef";
@@ -6511,13 +6547,13 @@ static void test_native_capture_window(peer *self)
             if (first_window) {
                 valid = CHECK_INT(self, "capture stays in window", 1, received <= window) && valid;
                 if (received == window) {
-                    rex_u64 blocked_until = rex_port_now_ms(port) + 50U;
+                    rex_u64 blocked_until = rex_now_ms() + 50U;
 
                     /* Reading and resubmitting an old cursor cannot return
                        space. Only the later submission of received can. */
                     (void)rex_source_submit(source, 0U);
-                    while (rex_port_now_ms(port) < blocked_until && valid) {
-                        (void)rex_port_wait_event(port, &event, 5U);
+                    while (rex_now_ms() < blocked_until && valid) {
+                        (void)rex_loop_wait_event(loop, &event, 5U);
                         (void)rex_source_read(source, received, NULL, 0U, &view);
                         valid = native_capture_state(self, &view, &eof, &exited);
                         if (view.next_offset != received || eof) {
@@ -6534,7 +6570,7 @@ static void test_native_capture_window(peer *self)
             if (eof && exited && received == view.next_offset)
                 break;
             if (copied == 0U)
-                (void)rex_port_wait_event(port, &event, 20U);
+                (void)rex_loop_wait_event(loop, &event, 20U);
         }
         (void)CHECK_INT(self, "capture window exact bytes", total, (long)received);
         (void)CHECK_INT(self, "capture window output pattern", 1, valid);
@@ -6542,7 +6578,8 @@ static void test_native_capture_window(peer *self)
         (void)CHECK_INT(self, "capture window EXIT", 1, exited);
         rex_proc_release(proc);
         rex_source_release(source);
-        rex_port_close(port);
+        rex_spawner_close(spawner);
+        rex_loop_close(loop);
         rex_block_pool_free(&pool);
     }
 }
@@ -6560,7 +6597,8 @@ static void test_native_capture_encoding_window(peer *self)
     rex_buf carry;
     rex_buf expected;
     rex_buf output;
-    rex_port *port = NULL;
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
     rex_block_pool pool;
     rex_spawn_req request;
     rex_proc *proc = NULL;
@@ -6652,25 +6690,29 @@ static void test_native_capture_encoding_window(peer *self)
     }
     if (!CHECK_INT(self, "capture reference probe bytes", 1, valid))
         goto done;
-    if (rex_port_open(&port, &error) != REX_OK) {
+    if (rex_loop_open(&loop, &error) != REX_OK) {
         FAIL(self, "capture encoding port");
         goto done;
     }
+    if (rex_spawner_open(&spawner, &error) != REX_OK) {
+        FAIL(self, "capture encoding spawner");
+        goto done;
+    }
+    rex_loop_set_reaper(loop, rex_spawner_reap, spawner);
     if (rex_block_pool_init(&pool, 16384U, 8U, &error) != REX_OK) {
         FAIL(self, "capture encoding pool");
         goto done;
     }
     pool_ready = 1;
-    rex_port_set_block_pool(port, &pool);
     snprintf(command, sizeof(command), "%s --raw-bytes %s", self->environment.self_command, hex);
     memset(&request, 0, sizeof(request));
     request.shell = self->environment.shell;
     request.command = command;
     request.spawn_timeout_ms = 5000U;
-    result = rex_source_open(&source, port, 1U, window, &error);
+    result = rex_source_open(&source, loop, 1U, window, &error);
     if (result == REX_OK) {
         request.source = source;
-        result = rex_spawn(port, &request, 1U, &proc, &error);
+        result = rex_spawn(spawner, &pool, &request, 1U, &proc, &error);
     }
     if (result != REX_OK) {
         failf_at(
@@ -6683,8 +6725,8 @@ static void test_native_capture_encoding_window(peer *self)
         );
         goto done;
     }
-    deadline = rex_port_now_ms(port) + 5000U;
-    while (rex_port_now_ms(port) < deadline && valid) {
+    deadline = rex_now_ms() + 5000U;
+    while (rex_now_ms() < deadline && valid) {
         rex_size length = rex_source_read(source, output.len, scratch, sizeof(scratch), &view);
 
         valid = native_capture_state(self, &view, &eof, &exited);
@@ -6702,11 +6744,11 @@ static void test_native_capture_encoding_window(peer *self)
             }
             if (valid && output.len == ceiling && output.len < expected.len) {
                 if (blocked_windows < 3U) {
-                    rex_u64 blocked_until = rex_port_now_ms(port) + 20U;
+                    rex_u64 blocked_until = rex_now_ms() + 20U;
 
                     (void)rex_source_submit(source, output.len - window);
-                    while (rex_port_now_ms(port) < blocked_until && valid) {
-                        (void)rex_port_wait_event(port, &event, 5U);
+                    while (rex_now_ms() < blocked_until && valid) {
+                        (void)rex_loop_wait_event(loop, &event, 5U);
                         (void)rex_source_read(source, output.len, NULL, 0U, &view);
                         valid = native_capture_state(self, &view, &eof, &exited);
                         if (view.next_offset != output.len || eof) {
@@ -6725,7 +6767,7 @@ static void test_native_capture_encoding_window(peer *self)
         if (eof && exited && output.len == view.next_offset)
             break;
         if (length == 0U)
-            (void)rex_port_wait_event(port, &event, 20U);
+            (void)rex_loop_wait_event(loop, &event, 20U);
     }
     (void)CHECK_INT(self, "encoded capture checked exhausted windows", 3, blocked_windows);
     (void)CHECK_INT(self, "encoded capture exact size", (long)expected.len, (long)output.len);
@@ -6742,8 +6784,10 @@ done:
     if (proc != NULL)
         rex_proc_release(proc);
     rex_source_release(source);
-    if (port != NULL)
-        rex_port_close(port);
+    if (spawner != NULL)
+        rex_spawner_close(spawner);
+    if (loop != NULL)
+        rex_loop_close(loop);
     if (pool_ready)
         rex_block_pool_free(&pool);
     rex_encoding_destroy(encoding);
@@ -6764,7 +6808,8 @@ static void test_native_capture_release_exhausted(peer *self)
     unsigned count = self->environment.os2 ? 2U : 1U;
 
     for (test = 0U; test < count; ++test) {
-        rex_port *port = NULL;
+        rex_loop *loop = NULL;
+        rex_spawner *spawner = NULL;
         rex_block_pool pool;
         rex_spawn_req request;
         rex_proc *proc = NULL;
@@ -6781,16 +6826,22 @@ static void test_native_capture_release_exhausted(peer *self)
         int valid = 1;
         char command[PEER_PATH_BYTES * 2U];
 
-        if (rex_port_open(&port, &error) != REX_OK) {
+        if (rex_loop_open(&loop, &error) != REX_OK) {
             FAIL(self, "exhausted capture release port");
             return;
         }
-        if (rex_block_pool_init(&pool, 16384U, 8U, &error) != REX_OK) {
-            FAIL(self, "exhausted capture release pool");
-            rex_port_close(port);
+        if (rex_spawner_open(&spawner, &error) != REX_OK) {
+            FAIL(self, "exhausted capture release spawner");
+            rex_loop_close(loop);
             return;
         }
-        rex_port_set_block_pool(port, &pool);
+        rex_loop_set_reaper(loop, rex_spawner_reap, spawner);
+        if (rex_block_pool_init(&pool, 16384U, 8U, &error) != REX_OK) {
+            FAIL(self, "exhausted capture release pool");
+            rex_spawner_close(spawner);
+            rex_loop_close(loop);
+            return;
+        }
         snprintf(
             command,
             sizeof(command),
@@ -6802,10 +6853,10 @@ static void test_native_capture_release_exhausted(peer *self)
         request.shell = self->environment.shell;
         request.command = command;
         request.spawn_timeout_ms = 5000U;
-        result = rex_source_open(&source, port, 1U, window, &error);
+        result = rex_source_open(&source, loop, 1U, window, &error);
         if (result == REX_OK) {
             request.source = source;
-            result = rex_spawn(port, &request, 1U, &proc, &error);
+            result = rex_spawn(spawner, &pool, &request, 1U, &proc, &error);
         }
         if (result != REX_OK) {
             failf_at(
@@ -6817,12 +6868,13 @@ static void test_native_capture_release_exhausted(peer *self)
                 rex_result_name(error.code)
             );
             rex_source_release(source);
-            rex_port_close(port);
+            rex_spawner_close(spawner);
+            rex_loop_close(loop);
             rex_block_pool_free(&pool);
             return;
         }
-        deadline = rex_port_now_ms(port) + 5000U;
-        while (rex_port_now_ms(port) < deadline && received < window && valid) {
+        deadline = rex_now_ms() + 5000U;
+        while (rex_now_ms() < deadline && received < window && valid) {
             rex_size copied = rex_source_read(source, received, scratch, sizeof(scratch), &view);
 
             received += copied;
@@ -6831,12 +6883,12 @@ static void test_native_capture_release_exhausted(peer *self)
                 valid = 0;
             }
             if (copied == 0U)
-                (void)rex_port_wait_event(port, &event, 20U);
+                (void)rex_loop_wait_event(loop, &event, 20U);
         }
         (void)CHECK_INT(self, "release capture exhausted exact credit", window, (long)received);
-        deadline = rex_port_now_ms(port) + 50U;
-        while (rex_port_now_ms(port) < deadline && valid) {
-            (void)rex_port_wait_event(port, &event, 5U);
+        deadline = rex_now_ms() + 50U;
+        while (rex_now_ms() < deadline && valid) {
+            (void)rex_loop_wait_event(loop, &event, 5U);
             (void)rex_source_read(source, received, NULL, 0U, &view);
             if (view.next_offset != received || view.capture != REX_CAPTURE_OPEN) {
                 FAIL(self, "release capture advanced while credit was exhausted");
@@ -6845,16 +6897,17 @@ static void test_native_capture_release_exhausted(peer *self)
         }
         /* No submit: release must stop a reader waiting for ring space,
            including OS/2's partially accepted conversion buffer. */
-        started = rex_port_now_ms(port);
+        started = rex_now_ms();
         rex_proc_release(proc);
         (void)CHECK_INT(
             self,
             "release exhausted capture under 1000ms",
             1,
-            rex_port_now_ms(port) - started < 1000U
+            rex_now_ms() - started < 1000U
         );
         rex_source_release(source);
-        rex_port_close(port);
+        rex_spawner_close(spawner);
+        rex_loop_close(loop);
         rex_block_pool_free(&pool);
     }
 }
@@ -6862,7 +6915,8 @@ static void test_native_capture_release_exhausted(peer *self)
 static void test_native_pipe_identity(peer *self)
 {
 #if defined(REX_PLATFORM_OS2)
-    rex_port *ports[2] = {NULL, NULL};
+    rex_loop *loops[2] = {NULL, NULL};
+    rex_spawner *spawners[2] = {NULL, NULL};
     rex_proc *procs[2] = {NULL, NULL};
     rex_source *sources[2] = {NULL, NULL};
     rex_block_pool pool;
@@ -6886,18 +6940,20 @@ static void test_native_pipe_identity(peer *self)
         char prefix[31];
 
         slot = iteration % 2U;
-        result = rex_port_open(&ports[slot], &error);
-        if (result == REX_OK) {
-            rex_port_set_block_pool(ports[slot], &pool);
-            result = rex_source_open(&sources[slot], ports[slot], 1U, sizeof(prefix), &error);
-        }
+        result = rex_loop_open(&loops[slot], &error);
+        if (result == REX_OK)
+            result = rex_spawner_open(&spawners[slot], &error);
+        if (result == REX_OK)
+            rex_loop_set_reaper(loops[slot], rex_spawner_reap, spawners[slot]);
+        if (result == REX_OK)
+            result = rex_source_open(&sources[slot], loops[slot], 1U, sizeof(prefix), &error);
         if (result == REX_OK) {
             memset(&request, 0, sizeof(request));
             request.shell = self->environment.shell;
             request.command = command;
             request.source = sources[slot];
             request.spawn_timeout_ms = 5000U;
-            result = rex_spawn(ports[slot], &request, 1U, &procs[slot], &error);
+            result = rex_spawn(spawners[slot], &pool, &request, 1U, &procs[slot], &error);
         }
         if (result != REX_OK) {
             failf_at(
@@ -6911,13 +6967,13 @@ static void test_native_pipe_identity(peer *self)
             );
             break;
         }
-        deadline = rex_port_now_ms(ports[slot]) + 5000U;
+        deadline = rex_now_ms() + 5000U;
         do {
             copied = rex_source_read(sources[slot], 0U, prefix, sizeof(prefix), &view);
             if (copied == sizeof(prefix) || view.capture != REX_CAPTURE_OPEN)
                 break;
-            (void)rex_port_wait_event(ports[slot], &event, 20U);
-        } while (rex_port_now_ms(ports[slot]) < deadline);
+            (void)rex_loop_wait_event(loops[slot], &event, 20U);
+        } while (rex_now_ms() < deadline);
         if (!CHECK_INT(self, "pipe identity child holds output client", sizeof(prefix), copied))
             break;
         if (!CHECK_INT(
@@ -6927,9 +6983,9 @@ static void test_native_pipe_identity(peer *self)
                 view.process
             ))
             break;
-        /* The same token is used by every new port. Start its child while
+        /* The same token is used by every new loop. Start its child while
            the preceding child still owns its pipe clients, then immediately
-           retire that port. No allocator address or reaper timing is assumed. */
+           retire that loop. No allocator address or reaper timing is assumed. */
         if (iteration != 0U) {
             unsigned previous = 1U - slot;
 
@@ -6937,8 +6993,14 @@ static void test_native_pipe_identity(peer *self)
             procs[previous] = NULL;
             rex_source_release(sources[previous]);
             sources[previous] = NULL;
-            rex_port_close(ports[previous]);
-            ports[previous] = NULL;
+            if (spawners[previous] != NULL) {
+                rex_spawner_close(spawners[previous]);
+                spawners[previous] = NULL;
+            }
+            if (loops[previous] != NULL) {
+                rex_loop_close(loops[previous]);
+                loops[previous] = NULL;
+            }
         }
     }
     (void)CHECK_INT(self, "pipe identity repeated port spawns", 8, iteration);
@@ -6946,8 +7008,10 @@ static void test_native_pipe_identity(peer *self)
         if (procs[slot] != NULL)
             rex_proc_release(procs[slot]);
         rex_source_release(sources[slot]);
-        if (ports[slot] != NULL)
-            rex_port_close(ports[slot]);
+        if (spawners[slot] != NULL)
+            rex_spawner_close(spawners[slot]);
+        if (loops[slot] != NULL)
+            rex_loop_close(loops[slot]);
     }
     rex_block_pool_free(&pool);
 #else
@@ -6957,7 +7021,7 @@ static void test_native_pipe_identity(peer *self)
 
 static void test_capture_failure_notice(peer *self)
 {
-    rex_port *port = NULL;
+    rex_loop *loop = NULL;
     rex_source *source = NULL;
     rex_source_view view;
     rex_event event;
@@ -6966,12 +7030,12 @@ static void test_capture_failure_notice(peer *self)
     char prefix[16];
     unsigned with_prefix;
 
-    if (rex_port_open(&port, &error) != REX_OK) {
+    if (rex_loop_open(&loop, &error) != REX_OK) {
         FAIL(self, "capture failure notice port");
         return;
     }
     for (with_prefix = 0U; with_prefix < 2U; ++with_prefix) {
-        if (rex_source_open(&source, port, 11U, sizeof(prefix), &error) != REX_OK) {
+        if (rex_source_open(&source, loop, 11U, sizeof(prefix), &error) != REX_OK) {
             FAIL(self, "capture failure notice source");
             break;
         }
@@ -6986,7 +7050,7 @@ static void test_capture_failure_notice(peer *self)
         }
         rex_source_finish(source, REX_ERR_IO, REX_SOURCE_ERROR_READ, 23UL);
         rex_source_exited(source, 49, 0, REX_OK, 0UL);
-        (void)CHECK_INT(self, "failure ready notice", 1, rex_port_wait_event(port, &event, 100U));
+        (void)CHECK_INT(self, "failure ready notice", 1, rex_loop_wait_event(loop, &event, 100U));
         (void)CHECK_INT(
             self,
             "failure notice identity",
@@ -6995,7 +7059,7 @@ static void test_capture_failure_notice(peer *self)
         );
         (
             void
-        )CHECK_INT(self, "failure and exit notice coalesce", 0, rex_port_poll_event(port, &event));
+        )CHECK_INT(self, "failure and exit notice coalesce", 0, rex_loop_poll_event(loop, &event));
         (void)CHECK_INT(
             self,
             "failure retained prefix",
@@ -7017,7 +7081,7 @@ static void test_capture_failure_notice(peer *self)
         source = NULL;
     }
     rex_source_release(source);
-    rex_port_close(port);
+    rex_loop_close(loop);
 }
 
 static const peer_case peer_cases[] = {
@@ -7124,12 +7188,18 @@ static int program_main(int argc, char **argv)
     for (index = 0U; index < PEER_MAX_STREAMS; ++index)
         rex_buf_init(&self.streams[index].input);
 
-    if (rex_port_open(&self.port, NULL) != REX_OK) {
-        NOTE("cannot open the platform port");
+    if (rex_loop_open(&self.loop, NULL) != REX_OK) {
+        NOTE("cannot open the platform loop");
         close_peer(&self, NULL);
         return 1;
     }
-    self.environment.os2 = strcmp(rex_port_name(self.port), "os2") == 0;
+    if (rex_spawner_open(&self.spawner, NULL) != REX_OK) {
+        NOTE("cannot open the platform spawner");
+        close_peer(&self, NULL);
+        return 1;
+    }
+    rex_loop_set_reaper(self.loop, rex_spawner_reap, self.spawner);
+    self.environment.os2 = strcmp(rex_platform_name(), "os2") == 0;
     self.environment.shell = self.environment.os2 ? "cmd.exe" : "/bin/sh";
     if (!select_utf8_probe(self.utf8_probe, sizeof(self.utf8_probe)))
         self.utf8_probe[0] = '\0';
@@ -7140,13 +7210,12 @@ static int program_main(int argc, char **argv)
         close_peer(&self, NULL);
         return 1;
     }
-    rex_port_set_block_pool(self.port, &self.blocks);
 
     identity_path = argv[0];
     {
         rex_error path_error;
         rex_error_clear(&path_error);
-        if (rex_port_self_path(module_path, sizeof(module_path), &path_error) == REX_OK) {
+        if (rex_platform_self_path(module_path, sizeof(module_path), &path_error) == REX_OK) {
             identity_path = module_path;
         } else {
             fprintf(

@@ -1,5 +1,5 @@
 #include "rex/rex_source.h"
-#include "rex/rex_port.h"
+#include "rex/rex_loop.h"
 
 #include <assert.h>
 #include <stdlib.h>
@@ -8,7 +8,7 @@
 struct rex_source {
     rex_mutex *mutex;
     rex_condition *space_changed;
-    rex_port *port;
+    rex_loop *loop;
     rex_source_queue *queue;
     rex_source *ready_next;
     rex_bool queued;
@@ -76,7 +76,7 @@ static void notify_source(rex_source *source)
     }
     unlock_source(queue->mutex);
     if (wake)
-        rex_port_wake(source->port);
+        rex_loop_wake(source->loop);
 }
 
 int rex_source_queue_poll(rex_source_queue *queue, rex_source **out, rex_u64 *token)
@@ -99,12 +99,12 @@ int rex_source_queue_poll(rex_source_queue *queue, rex_source **out, rex_u64 *to
 }
 
 rex_result
-rex_source_open(rex_source **out, rex_port *port, rex_u64 token, rex_size capacity, rex_error *err)
+rex_source_open(rex_source **out, rex_loop *loop, rex_u64 token, rex_size capacity, rex_error *err)
 {
     rex_source *source;
     rex_result result;
 
-    if (out == NULL || port == NULL || capacity == 0U) {
+    if (out == NULL || loop == NULL || capacity == 0U) {
         rex_error_set(err, REX_ERR_INVALID, "invalid execution source");
         return REX_ERR_INVALID;
     }
@@ -134,8 +134,8 @@ rex_source_open(rex_source **out, rex_port *port, rex_u64 token, rex_size capaci
         return result;
     }
     source->refs = 1U;
-    source->port = port;
-    source->queue = rex_port_sources(port);
+    source->loop = loop;
+    source->queue = rex_loop_sources(loop);
     source->token = token;
     source->capacity = capacity;
     lock_source(source->queue->mutex);

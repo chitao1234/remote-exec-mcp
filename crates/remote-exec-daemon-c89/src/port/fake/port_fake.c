@@ -1,57 +1,121 @@
-#include "rex/rex_port.h"
+#include "rex/rex_runtime.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-struct rex_port {
-    rex_u64 now_ms;
-    rex_block_pool *blocks;
+struct rex_loop {
     rex_source_queue sources;
+};
+
+struct rex_spawner {
+    int unused;
 };
 
 struct rex_proc {
     int unused;
 };
 
-rex_result rex_port_open(rex_port **out, rex_error *err)
+static rex_u64 fake_now_ms;
+
+rex_result rex_loop_open(rex_loop **out, rex_error *err)
 {
-    rex_port *port;
+    rex_loop *loop;
     rex_result result;
 
     if (out == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid port output");
+        rex_error_set(err, REX_ERR_INVALID, "invalid loop output");
         return REX_ERR_INVALID;
     }
-    port = (rex_port *)calloc(1U, sizeof(*port));
-    if (port == NULL) {
-        rex_error_set(err, REX_ERR_NOMEM, "port allocation failed");
+    loop = (rex_loop *)calloc(1U, sizeof(*loop));
+    if (loop == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "loop allocation failed");
         return REX_ERR_NOMEM;
     }
-    result = rex_source_queue_init(&port->sources, err);
+    result = rex_source_queue_init(&loop->sources, err);
     if (result != REX_OK) {
-        free(port);
+        free(loop);
         return result;
     }
-    *out = port;
+    *out = loop;
     return REX_OK;
 }
 
-void rex_port_close(rex_port *port)
+void rex_loop_close(rex_loop *loop)
 {
-    if (port == NULL)
+    if (loop == NULL)
         return;
-    rex_source_queue_free(&port->sources);
-    free(port);
+    rex_source_queue_free(&loop->sources);
+    free(loop);
 }
 
-const char *rex_port_name(const rex_port *port)
+void rex_loop_set_reaper(rex_loop *loop, rex_loop_reaper_fn reaper, void *ctx)
 {
-    REX_UNUSED(port);
+    REX_UNUSED(loop);
+    REX_UNUSED(reaper);
+    REX_UNUSED(ctx);
+}
+
+rex_source_queue *rex_loop_sources(rex_loop *loop)
+{
+    return &loop->sources;
+}
+
+void rex_loop_wake(rex_loop *loop)
+{
+    REX_UNUSED(loop);
+}
+
+int rex_loop_poll_event(rex_loop *loop, rex_event *event)
+{
+    return rex_source_queue_poll(&loop->sources, &event->source, &event->token);
+}
+
+int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
+{
+    REX_UNUSED(timeout_ms);
+    return rex_loop_poll_event(loop, event);
+}
+
+rex_result rex_spawner_open(rex_spawner **out, rex_error *err)
+{
+    rex_spawner *spawner;
+
+    if (out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid spawner output");
+        return REX_ERR_INVALID;
+    }
+    spawner = (rex_spawner *)calloc(1U, sizeof(*spawner));
+    if (spawner == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "spawner allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    *out = spawner;
+    return REX_OK;
+}
+
+void rex_spawner_close(rex_spawner *spawner)
+{
+    free(spawner);
+}
+
+int rex_spawner_reap(void *ctx)
+{
+    REX_UNUSED(ctx);
+    return 0;
+}
+
+rex_u64 rex_now_ms(void)
+{
+    return ++fake_now_ms;
+}
+
+const char *rex_platform_name(void)
+{
     return "fake";
 }
 
-rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
+rex_result rex_platform_self_path(char *path, rex_size capacity, rex_error *err)
 {
     REX_UNUSED(path);
     REX_UNUSED(capacity);
@@ -59,33 +123,8 @@ rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
     return REX_ERR_UNSUPPORTED;
 }
 
-rex_u64 rex_port_now_ms(rex_port *port)
+int rex_stop_requested(void)
 {
-    if (port == NULL)
-        return 0U;
-    port->now_ms += 1U;
-    return port->now_ms;
-}
-
-void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool)
-{
-    if (port != NULL)
-        port->blocks = pool;
-}
-
-rex_source_queue *rex_port_sources(rex_port *port)
-{
-    return &port->sources;
-}
-
-void rex_port_wake(rex_port *port)
-{
-    REX_UNUSED(port);
-}
-
-int rex_port_stop_requested(const rex_port *port)
-{
-    REX_UNUSED(port);
     return 0;
 }
 
@@ -97,15 +136,22 @@ int rex_spawn_helper(int argc, char **argv)
     return 1;
 }
 
-rex_result
-rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **out, rex_error *err)
+rex_result rex_spawn(
+    rex_spawner *spawner,
+    rex_block_pool *blocks,
+    const rex_spawn_req *req,
+    rex_u64 token,
+    rex_proc **out,
+    rex_error *err
+)
 {
-    REX_UNUSED(port);
+    REX_UNUSED(spawner);
+    REX_UNUSED(blocks);
     REX_UNUSED(req);
     REX_UNUSED(token);
     if (out != NULL)
         *out = NULL;
-    rex_error_set(err, REX_ERR_UNSUPPORTED, "fake port cannot spawn");
+    rex_error_set(err, REX_ERR_UNSUPPORTED, "fake runtime cannot spawn");
     return REX_ERR_UNSUPPORTED;
 }
 
@@ -114,7 +160,7 @@ rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_
     REX_UNUSED(proc);
     REX_UNUSED(data);
     REX_UNUSED(len);
-    rex_error_set(err, REX_ERR_UNSUPPORTED, "fake port cannot write stdin");
+    rex_error_set(err, REX_ERR_UNSUPPORTED, "fake runtime cannot write stdin");
     return REX_ERR_UNSUPPORTED;
 }
 
@@ -146,15 +192,4 @@ void rex_proc_release_retired(rex_proc *proc)
 void rex_proc_release(rex_proc *proc)
 {
     REX_UNUSED(proc);
-}
-
-int rex_port_poll_event(rex_port *port, rex_event *event)
-{
-    return rex_source_queue_poll(&port->sources, &event->source, &event->token);
-}
-
-int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
-{
-    REX_UNUSED(timeout_ms);
-    return rex_port_poll_event(port, event);
 }

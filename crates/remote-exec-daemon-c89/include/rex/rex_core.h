@@ -3,7 +3,7 @@
 
 #include "rex/rex_block.h"
 #include "rex/rex_config.h"
-#include "rex/rex_port.h"
+#include "rex/rex_runtime.h"
 
 typedef enum {
     REX_STOP_NONE = 0,
@@ -14,7 +14,8 @@ typedef enum {
 } rex_stop_reason;
 
 typedef struct {
-    rex_port *port;
+    rex_loop *loop;
+    rex_spawner *spawner;
     rex_config config;
     rex_block_pool blocks;
     rex_bool stop_requested;
@@ -24,7 +25,13 @@ typedef struct {
 
 const char *rex_stop_reason_name(rex_stop_reason reason);
 
-rex_result rex_core_init(rex_core *core, rex_port *port, const rex_config *config, rex_error *err);
+rex_result rex_core_init(
+    rex_core *core,
+    rex_loop *loop,
+    rex_spawner *spawner,
+    const rex_config *config,
+    rex_error *err
+);
 void rex_core_shutdown(rex_core *core);
 void rex_core_request_stop(rex_core *core);
 rex_result rex_core_self_test(rex_core *core, rex_error *err);

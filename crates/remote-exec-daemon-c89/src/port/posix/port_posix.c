@@ -1,7 +1,8 @@
 #define _POSIX_C_SOURCE 200112L
 
 #include "rex/rex_buf.h"
-#include "rex/rex_port.h"
+#include "rex/rex_log.h"
+#include "rex/rex_runtime.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -50,14 +51,20 @@ static void posix_fail(rex_error *err, const char *stage)
     rex_error_set(err, REX_ERR_IO, posix_error_text);
 }
 
-struct rex_port {
-    rex_block_pool *blocks;
+struct rex_loop {
     rex_source_queue sources;
     int wake_read;
     int wake_write;
     rex_bool wake_valid;
     pthread_t owner_thread;
+    rex_loop_reaper_fn reaper;
+    void *reaper_ctx;
+    rex_bool pending_children;
+};
+
+struct rex_spawner {
     rex_proc *processes;
+    pthread_t owner_thread;
 };
 
 static void set_nonblocking(int fd)
@@ -82,63 +89,63 @@ static void set_cloexec(int fd)
         log_posix_failure(__FILE__, __LINE__, "fcntl(FD_CLOEXEC)", errno, (unsigned long)fd);
 }
 
-static void wake_byte(rex_port *port)
+static void wake_byte(rex_loop *loop)
 {
     char byte = 1;
     ssize_t result;
 
-    if (port == NULL || !port->wake_valid)
+    if (loop == NULL || !loop->wake_valid)
         return;
     do {
-        result = write(port->wake_write, &byte, 1U);
+        result = write(loop->wake_write, &byte, 1U);
     } while (result < 0 && errno == EINTR);
     if (result < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
         log_posix_failure(
             __FILE__,
             __LINE__,
-            "write(port wake)",
+            "write(loop wake)",
             errno,
-            (unsigned long)port->wake_write
+            (unsigned long)loop->wake_write
         );
 }
 
-rex_result rex_port_open(rex_port **out, rex_error *err)
+rex_result rex_loop_open(rex_loop **out, rex_error *err)
 {
-    rex_port *port;
+    rex_loop *loop;
     int pipe_fds[2];
     rex_result result;
 
     if (out == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid port output");
+        rex_error_set(err, REX_ERR_INVALID, "invalid loop output");
         return REX_ERR_INVALID;
     }
-    port = (rex_port *)calloc(1U, sizeof(*port));
-    if (port == NULL) {
-        rex_error_set(err, REX_ERR_NOMEM, "port allocation failed");
+    loop = (rex_loop *)calloc(1U, sizeof(*loop));
+    if (loop == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "loop allocation failed");
         return REX_ERR_NOMEM;
     }
     if (pipe(pipe_fds) != 0) {
-        posix_fail(err, "port wake pipe failed");
-        free(port);
+        posix_fail(err, "loop wake pipe failed");
+        free(loop);
         return REX_ERR_IO;
     }
-    port->wake_read = pipe_fds[0];
-    port->wake_write = pipe_fds[1];
-    set_nonblocking(port->wake_read);
-    set_nonblocking(port->wake_write);
-    set_cloexec(port->wake_read);
-    set_cloexec(port->wake_write);
-    result = rex_source_queue_init(&port->sources, err);
+    loop->wake_read = pipe_fds[0];
+    loop->wake_write = pipe_fds[1];
+    set_nonblocking(loop->wake_read);
+    set_nonblocking(loop->wake_write);
+    set_cloexec(loop->wake_read);
+    set_cloexec(loop->wake_write);
+    result = rex_source_queue_init(&loop->sources, err);
     if (result != REX_OK) {
-        if (close(port->wake_read) != 0)
+        if (close(loop->wake_read) != 0)
             log_posix_failure(__FILE__, __LINE__, "close(wake_read)", errno, 0UL);
-        if (close(port->wake_write) != 0)
+        if (close(loop->wake_write) != 0)
             log_posix_failure(__FILE__, __LINE__, "close(wake_write)", errno, 0UL);
-        free(port);
+        free(loop);
         return result;
     }
-    port->wake_valid = REX_TRUE;
-    port->owner_thread = pthread_self();
+    loop->wake_valid = REX_TRUE;
+    loop->owner_thread = pthread_self();
     rex_stop_flag = 0;
     if (signal(SIGTERM, stop_handler) == SIG_ERR)
         log_posix_failure(__FILE__, __LINE__, "signal(SIGTERM)", errno, 0UL);
@@ -148,43 +155,50 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         log_posix_failure(__FILE__, __LINE__, "signal(SIGPIPE)", errno, 0UL);
     if (signal(SIGCHLD, SIG_DFL) == SIG_ERR)
         log_posix_failure(__FILE__, __LINE__, "signal(SIGCHLD)", errno, 0UL);
-    *out = port;
+    *out = loop;
     return REX_OK;
 }
 
-void rex_port_close(rex_port *port)
+void rex_loop_close(rex_loop *loop)
 {
-    if (port == NULL)
+    if (loop == NULL)
         return;
-    rex_source_queue_free(&port->sources);
-    if (port->wake_valid) {
-        if (close(port->wake_read) != 0)
+    rex_source_queue_free(&loop->sources);
+    if (loop->wake_valid) {
+        if (close(loop->wake_read) != 0)
             log_posix_failure(
                 __FILE__,
                 __LINE__,
                 "close(wake_read)",
                 errno,
-                (unsigned long)port->wake_read
+                (unsigned long)loop->wake_read
             );
-        if (close(port->wake_write) != 0)
+        if (close(loop->wake_write) != 0)
             log_posix_failure(
                 __FILE__,
                 __LINE__,
                 "close(wake_write)",
                 errno,
-                (unsigned long)port->wake_write
+                (unsigned long)loop->wake_write
             );
     }
-    free(port);
+    free(loop);
 }
 
-const char *rex_port_name(const rex_port *port)
+void rex_loop_set_reaper(rex_loop *loop, rex_loop_reaper_fn reaper, void *ctx)
 {
-    REX_UNUSED(port);
+    if (loop == NULL)
+        return;
+    loop->reaper = reaper;
+    loop->reaper_ctx = ctx;
+}
+
+const char *rex_platform_name(void)
+{
     return "posix";
 }
 
-rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
+rex_result rex_platform_self_path(char *path, rex_size capacity, rex_error *err)
 {
     if (path == NULL || capacity == 0U) {
         rex_error_set(err, REX_ERR_INVALID, "invalid self path buffer");
@@ -203,41 +217,34 @@ rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
     return REX_ERR_UNSUPPORTED;
 }
 
-rex_u64 rex_port_now_ms(rex_port *port)
+rex_u64 rex_now_ms(void)
 {
     struct timeval tv;
 
-    REX_UNUSED(port);
     if (gettimeofday(&tv, NULL) != 0)
         return 0U;
     return (rex_u64)tv.tv_sec * 1000U + (rex_u64)(tv.tv_usec / 1000);
 }
 
-void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool)
+rex_source_queue *rex_loop_sources(rex_loop *loop)
 {
-    if (port != NULL)
-        port->blocks = pool;
+    return loop != NULL ? &loop->sources : NULL;
 }
 
-rex_source_queue *rex_port_sources(rex_port *port)
+void rex_loop_wake(rex_loop *loop)
 {
-    return port != NULL ? &port->sources : NULL;
+    wake_byte(loop);
 }
 
-void rex_port_wake(rex_port *port)
+int rex_stop_requested(void)
 {
-    wake_byte(port);
-}
-
-int rex_port_stop_requested(const rex_port *port)
-{
-    REX_UNUSED(port);
     return rex_stop_flag != 0;
 }
 
 struct rex_proc {
     rex_proc *next;
-    rex_port *port;
+    rex_spawner *spawner;
+    rex_block_pool *blocks;
     rex_source *source;
     pid_t pid;
     int stdin_fd;
@@ -307,13 +314,14 @@ static void proc_mutex_destroy(rex_proc *proc)
 }
 
 /* LinuxThreads associates a child with the thread that forked it. Reap on
-   the port owner thread (the same thread that calls rex_spawn), not in a
-   worker waiter thread. */
-static void reap_children(rex_port *port)
+   the loop owner thread (the same thread that calls rex_spawn), not in a
+   worker waiter thread. Returns true while a live child remains. */
+static int reap_children(rex_spawner *spawner)
 {
     rex_proc *proc;
+    int remaining = 0;
 
-    for (proc = port->processes; proc != NULL; proc = proc->next) {
+    for (proc = spawner->processes; proc != NULL; proc = proc->next) {
         int status = 0;
         pid_t child_pid = proc->pid;
         pid_t waited;
@@ -326,8 +334,10 @@ static void reap_children(rex_port *port)
         do {
             waited = waitpid(child_pid, &status, WNOHANG);
         } while (waited < 0 && errno == EINTR);
-        if (waited == 0)
+        if (waited == 0) {
+            remaining = 1;
             continue;
+        }
         saved = (waited < 0) ? errno : 0;
         if (waited == child_pid) {
             if (WIFEXITED(status))
@@ -343,11 +353,19 @@ static void reap_children(rex_port *port)
             rex_source_exited(proc->source, 0, 0, REX_ERR_IO, (unsigned long)saved);
         }
     }
+    return remaining;
+}
+
+int rex_spawner_reap(void *ctx)
+{
+    if (ctx == NULL)
+        return 0;
+    return reap_children((rex_spawner *)ctx);
 }
 
 static void unlink_proc(rex_proc *proc)
 {
-    rex_proc **entry = &proc->port->processes;
+    rex_proc **entry = &proc->spawner->processes;
 
     while (*entry != NULL && *entry != proc)
         entry = &(*entry)->next;
@@ -355,15 +373,27 @@ static void unlink_proc(rex_proc *proc)
         *entry = proc->next;
 }
 
-static rex_bool port_has_unreaped_child(const rex_port *port)
+rex_result rex_spawner_open(rex_spawner **out, rex_error *err)
 {
-    const rex_proc *proc;
+    rex_spawner *spawner;
 
-    for (proc = port->processes; proc != NULL; proc = proc->next) {
-        if (proc->pid > 0)
-            return REX_TRUE;
+    if (out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid spawner output");
+        return REX_ERR_INVALID;
     }
-    return REX_FALSE;
+    spawner = (rex_spawner *)calloc(1U, sizeof(*spawner));
+    if (spawner == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "spawner allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    spawner->owner_thread = pthread_self();
+    *out = spawner;
+    return REX_OK;
+}
+
+void rex_spawner_close(rex_spawner *spawner)
+{
+    free(spawner);
 }
 
 static rex_bool proc_is_stopping(rex_proc *proc)
@@ -678,14 +708,14 @@ static void *reader_main(void *argument)
         rex_result writable;
 
         while (block == NULL && !proc_is_stopping(proc)) {
-            block = rex_block_acquire(proc->port->blocks);
+            block = rex_block_acquire(proc->blocks);
             if (block == NULL)
                 poll(NULL, 0, 1);
         }
         if (block == NULL)
             break;
         if (proc_is_stopping(proc)) {
-            rex_block_release(proc->port->blocks, block);
+            rex_block_release(proc->blocks, block);
             break;
         }
         if (!finish_selected && proc_output_finish(proc)) {
@@ -694,7 +724,7 @@ static void *reader_main(void *argument)
             if (ioctl(proc->output_fd, FIONREAD, &available) != 0) {
                 int saved = errno;
 
-                rex_block_release(proc->port->blocks, block);
+                rex_block_release(proc->blocks, block);
                 rex_source_finish(
                     proc->source,
                     REX_ERR_IO,
@@ -709,10 +739,10 @@ static void *reader_main(void *argument)
         }
         if (finish_selected && finish_remaining == 0U) {
             if (!write_decoded_output(proc, NULL, 0U, REX_TRUE)) {
-                rex_block_release(proc->port->blocks, block);
+                rex_block_release(proc->blocks, block);
                 break;
             }
-            rex_block_release(proc->port->blocks, block);
+            rex_block_release(proc->blocks, block);
             rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
             break;
         }
@@ -720,7 +750,7 @@ static void *reader_main(void *argument)
            Only this reader consumes capacity; submits can increase it. */
         writable = rex_source_writable(proc->source, block->cap, &limit, 100U);
         if (writable != REX_OK) {
-            rex_block_release(proc->port->blocks, block);
+            rex_block_release(proc->blocks, block);
             if (writable == REX_ERR_AGAIN)
                 continue;
             if (writable != REX_ERR_CLOSED)
@@ -736,7 +766,7 @@ static void *reader_main(void *argument)
             ready = poll(&pfd, 1, 100);
         } while (ready < 0 && errno == EINTR);
         if (ready == 0) {
-            rex_block_release(proc->port->blocks, block);
+            rex_block_release(proc->blocks, block);
             if (finish_selected)
                 finish_remaining = 0U;
             continue;
@@ -744,7 +774,7 @@ static void *reader_main(void *argument)
         if (ready < 0) {
             int saved = errno;
 
-            rex_block_release(proc->port->blocks, block);
+            rex_block_release(proc->blocks, block);
             rex_source_finish(
                 proc->source,
                 REX_ERR_IO,
@@ -761,17 +791,17 @@ static void *reader_main(void *argument)
                 finish_remaining -= (rex_size)count;
             if (proc_is_stopping(proc)
                 || !write_decoded_output(proc, block->data, (rex_size)count, REX_FALSE)) {
-                rex_block_release(proc->port->blocks, block);
+                rex_block_release(proc->blocks, block);
                 break;
             }
             /* The common source owns captured bytes; blocks are scratch. */
-            rex_block_release(proc->port->blocks, block);
+            rex_block_release(proc->blocks, block);
             continue;
         }
         if (count < 0) {
             int saved = errno;
 
-            rex_block_release(proc->port->blocks, block);
+            rex_block_release(proc->blocks, block);
             rex_source_finish(
                 proc->source,
                 REX_ERR_IO,
@@ -780,7 +810,7 @@ static void *reader_main(void *argument)
             );
             break;
         }
-        rex_block_release(proc->port->blocks, block);
+        rex_block_release(proc->blocks, block);
         if (write_decoded_output(proc, NULL, 0U, REX_TRUE))
             rex_source_finish(proc->source, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
         break;
@@ -1014,8 +1044,14 @@ static int read_exec_error(int fd, int *child_error, rex_u32 timeout_ms, rex_boo
     return (offset == sizeof(*child_error)) ? 1 : 0;
 }
 
-rex_result
-rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **out, rex_error *err)
+rex_result rex_spawn(
+    rex_spawner *spawner,
+    rex_block_pool *blocks,
+    const rex_spawn_req *req,
+    rex_u64 token,
+    rex_proc **out,
+    rex_error *err
+)
 {
     int stdin_pipe[2] = {-1, -1};
     int output_pipe[2] = {-1, -1};
@@ -1031,13 +1067,10 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
     REX_UNUSED(token);
     if (out != NULL)
         *out = NULL;
-    if (port == NULL || req == NULL || req->command == NULL || req->source == NULL || out == NULL
-        || !pthread_equal(port->owner_thread, pthread_self())) {
+    if (spawner == NULL || blocks == NULL || req == NULL || req->command == NULL
+        || req->source == NULL || out == NULL
+        || !pthread_equal(spawner->owner_thread, pthread_self())) {
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
-        return REX_ERR_INVALID;
-    }
-    if (port->blocks == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "spawn requires the core block pool");
         return REX_ERR_INVALID;
     }
     signal(SIGPIPE, SIG_IGN);
@@ -1160,7 +1193,8 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
         rex_error_set(err, REX_ERR_NOMEM, "process allocation failed");
         return REX_ERR_NOMEM;
     }
-    proc->port = port;
+    proc->spawner = spawner;
+    proc->blocks = blocks;
     proc->source = req->source;
     proc->pid = pid;
     proc->stdin_fd = stdin_pipe[1];
@@ -1220,8 +1254,8 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
     }
     set_nonblocking(proc->stdin_fd);
     rex_source_retain(proc->source);
-    proc->next = port->processes;
-    port->processes = proc;
+    proc->next = spawner->processes;
+    spawner->processes = proc;
     {
         int rc = pthread_create(&proc->writer, NULL, writer_main, proc);
         if (rc != 0) {
@@ -1421,24 +1455,24 @@ void rex_proc_release_retired(rex_proc *proc)
     proc_release_common(proc, REX_FALSE);
 }
 
-int rex_port_poll_event(rex_port *port, rex_event *event)
+int rex_loop_poll_event(rex_loop *loop, rex_event *event)
 {
-    if (port == NULL || event == NULL)
+    if (loop == NULL || event == NULL)
         return 0;
-    if (pthread_equal(port->owner_thread, pthread_self()))
-        reap_children(port);
-    return rex_source_queue_poll(&port->sources, &event->source, &event->token);
+    if (loop->reaper != NULL && pthread_equal(loop->owner_thread, pthread_self()))
+        loop->pending_children = loop->reaper(loop->reaper_ctx) != 0;
+    return rex_source_queue_poll(&loop->sources, &event->source, &event->token);
 }
 
-int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
+int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
 {
     struct pollfd pfd;
     char drain[64];
     int result;
 
-    if (port == NULL || event == NULL)
+    if (loop == NULL || event == NULL)
         return 0;
-    if (rex_port_poll_event(port, event))
+    if (rex_loop_poll_event(loop, event))
         return 1;
     if (timeout_ms == 0U)
         return 0;
@@ -1446,9 +1480,9 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
         timeout_ms = 2147483647U;
     /* Legacy LinuxThreads cannot wait for a child from a different thread.
        Poll promptly on the fork owner while it owns live children. */
-    if (port_has_unreaped_child(port) && timeout_ms > 10U)
+    if (loop->pending_children && timeout_ms > 10U)
         timeout_ms = 10U;
-    pfd.fd = port->wake_read;
+    pfd.fd = loop->wake_read;
     pfd.events = POLLIN;
     pfd.revents = 0;
     do {
@@ -1457,8 +1491,8 @@ int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
     if (result < 0)
         return 0;
     if (result == 0)
-        return rex_port_poll_event(port, event);
-    while (read(port->wake_read, drain, sizeof(drain)) > 0) {
+        return rex_loop_poll_event(loop, event);
+    while (read(loop->wake_read, drain, sizeof(drain)) > 0) {
     }
-    return rex_port_poll_event(port, event);
+    return rex_loop_poll_event(loop, event);
 }

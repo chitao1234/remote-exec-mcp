@@ -15,7 +15,8 @@
 #include "rex/rex_buf.h"
 #include "rex/rex_crash.h"
 #include "rex/rex_encoding.h"
-#include "rex/rex_port.h"
+#include "rex/rex_log.h"
+#include "rex/rex_runtime.h"
 
 /* Stack painting across the peer suite peaked near 4 KiB in the reader
    thread; keep the normal thread stack with room to spare. */
@@ -53,7 +54,7 @@ typedef struct {
 #if defined(REX_OS2_TEST)
 static int test_fail_watchdog;
 
-void rex_port_test_fail_watchdog(int enabled)
+void rex_spawn_test_fail_watchdog(int enabled)
 {
     test_fail_watchdog = enabled;
 }
@@ -61,9 +62,8 @@ void rex_port_test_fail_watchdog(int enabled)
 
 static void kill_process_tree(PID pid);
 static void wait_thread(TID *tid);
-static void port_log(rex_port *port, rex_log_level level, const char *message);
-static void
-port_log_pid(rex_port *port, rex_log_level level, const char *message, unsigned long pid);
+static void port_log(rex_log_level level, const char *message);
+static void port_log_pid(rex_log_level level, const char *message, unsigned long pid);
 
 static void spawn_watchdog(void *argument)
 {
@@ -97,12 +97,16 @@ static void stop_handler(int signal_number)
     rex_stop_flag = 1;
 }
 
-struct rex_port {
-    rex_block_pool *blocks;
+struct rex_loop {
     rex_source_queue sources;
-    HMTX spawn_mutex;
     HEV wake;
     rex_bool handles_valid;
+    rex_loop_reaper_fn reaper;
+    void *reaper_ctx;
+};
+
+struct rex_spawner {
+    HMTX spawn_mutex;
     rex_bool spawn_handle_valid;
 };
 
@@ -118,7 +122,8 @@ struct rex_wait {
 };
 
 struct rex_proc {
-    rex_port *port;
+    rex_spawner *spawner;
+    rex_block_pool *blocks;
     rex_source *source;
     PID pid;
     HFILE stdin_write;
@@ -891,9 +896,9 @@ make_pipe_names(char *stdin_name, char *output_name, rex_size capacity, rex_erro
         rex_error_set(err, REX_ERR_IO, "cannot reserve named pipe identity");
         return REX_ERR_IO;
     }
-    /* Ports and their heap addresses can be reused while a detached child
+    /* Loops and their heap addresses can be reused while a detached child
        still holds an old pipe client. Allocate names for the whole process,
-       independently of port lifetime and caller tokens. */
+       independently of loop lifetime and caller tokens. */
     if (next_sequence == 0U) {
         rc = DosQuerySysInfo(
             QSV_MS_COUNT,
@@ -1101,7 +1106,7 @@ static rex_result create_named_pipe(
 }
 
 static rex_result spawn_helper(
-    rex_port *port,
+    rex_spawner *spawner,
     const rex_spawn_req *req,
     PID *pid_out,
     HFILE *stdin_write_out,
@@ -1148,7 +1153,7 @@ static rex_result spawn_helper(
     workdir = (req->workdir != NULL) ? req->workdir : "";
     command = (req->command != NULL) ? req->command : "";
 
-    rc = DosRequestMutexSem(port->spawn_mutex, SEM_INDEFINITE_WAIT);
+    rc = DosRequestMutexSem(spawner->spawn_mutex, SEM_INDEFINITE_WAIT);
     if (rc != NO_ERROR) {
         snprintf(
             port_error_text,
@@ -1255,7 +1260,7 @@ static rex_result spawn_helper(
     close_handle(&stdin_client);
     close_handle(&output_client);
     close_handle(&status_write);
-    release_mutex(port->spawn_mutex);
+    release_mutex(spawner->spawn_mutex);
     locked = REX_FALSE;
     memset(&watch, 0, sizeof(watch));
     watch_started =
@@ -1347,34 +1352,88 @@ done:
     close_handle(&status_read);
     close_handle(&status_write);
     if (locked)
-        release_mutex(port->spawn_mutex);
+        release_mutex(spawner->spawn_mutex);
     return result;
 }
 
-rex_result rex_port_open(rex_port **out, rex_error *err)
+rex_result rex_loop_open(rex_loop **out, rex_error *err)
 {
-    rex_port *port;
+    rex_loop *loop;
     rex_result result;
     APIRET rc;
 
     if (out == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "invalid port output");
+        rex_error_set(err, REX_ERR_INVALID, "invalid loop output");
         return REX_ERR_INVALID;
     }
-    port = (rex_port *)calloc(1U, sizeof(*port));
-    if (port == NULL) {
-        rex_error_set(err, REX_ERR_NOMEM, "port allocation failed");
+    loop = (rex_loop *)calloc(1U, sizeof(*loop));
+    if (loop == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "loop allocation failed");
         return REX_ERR_NOMEM;
     }
-    result = rex_source_queue_init(&port->sources, err);
+    result = rex_source_queue_init(&loop->sources, err);
     if (result != REX_OK) {
-        free(port);
+        free(loop);
         return result;
     }
-    rc = DosCreateMutexSem(NULL, &port->spawn_mutex, 0UL, FALSE);
+    rc = DosCreateEventSem(NULL, &loop->wake, 0UL, FALSE);
     if (rc != NO_ERROR) {
-        rex_source_queue_free(&port->sources);
-        free(port);
+        rex_source_queue_free(&loop->sources);
+        free(loop);
+        snprintf(
+            port_error_text,
+            sizeof(port_error_text),
+            "cannot create OS/2 loop event (error %lu)",
+            (unsigned long)rc
+        );
+        rex_error_set(err, REX_ERR_IO, port_error_text);
+        return REX_ERR_IO;
+    }
+    loop->handles_valid = REX_TRUE;
+    rex_stop_flag = 0;
+    if (signal(SIGTERM, stop_handler) == SIG_ERR)
+        log_os2_failure(__FILE__, __LINE__, "signal(SIGTERM)", (APIRET)errno, 0UL);
+    if (signal(SIGINT, stop_handler) == SIG_ERR)
+        log_os2_failure(__FILE__, __LINE__, "signal(SIGINT)", (APIRET)errno, 0UL);
+    *out = loop;
+    return REX_OK;
+}
+
+void rex_loop_close(rex_loop *loop)
+{
+    if (loop == NULL)
+        return;
+    rex_source_queue_free(&loop->sources);
+    if (loop->handles_valid)
+        close_event(loop->wake);
+    free(loop);
+}
+
+void rex_loop_set_reaper(rex_loop *loop, rex_loop_reaper_fn reaper, void *ctx)
+{
+    if (loop == NULL)
+        return;
+    loop->reaper = reaper;
+    loop->reaper_ctx = ctx;
+}
+
+rex_result rex_spawner_open(rex_spawner **out, rex_error *err)
+{
+    rex_spawner *spawner;
+    APIRET rc;
+
+    if (out == NULL) {
+        rex_error_set(err, REX_ERR_INVALID, "invalid spawner output");
+        return REX_ERR_INVALID;
+    }
+    spawner = (rex_spawner *)calloc(1U, sizeof(*spawner));
+    if (spawner == NULL) {
+        rex_error_set(err, REX_ERR_NOMEM, "spawner allocation failed");
+        return REX_ERR_NOMEM;
+    }
+    rc = DosCreateMutexSem(NULL, &spawner->spawn_mutex, 0UL, FALSE);
+    if (rc != NO_ERROR) {
+        free(spawner);
         snprintf(
             port_error_text,
             sizeof(port_error_text),
@@ -1384,50 +1443,33 @@ rex_result rex_port_open(rex_port **out, rex_error *err)
         rex_error_set(err, REX_ERR_IO, port_error_text);
         return REX_ERR_IO;
     }
-    port->spawn_handle_valid = REX_TRUE;
-    rc = DosCreateEventSem(NULL, &port->wake, 0UL, FALSE);
-    if (rc != NO_ERROR) {
-        close_mutex(port->spawn_mutex);
-        rex_source_queue_free(&port->sources);
-        free(port);
-        snprintf(
-            port_error_text,
-            sizeof(port_error_text),
-            "cannot create OS/2 port event (error %lu)",
-            (unsigned long)rc
-        );
-        rex_error_set(err, REX_ERR_IO, port_error_text);
-        return REX_ERR_IO;
-    }
-    port->handles_valid = REX_TRUE;
-    rex_stop_flag = 0;
-    if (signal(SIGTERM, stop_handler) == SIG_ERR)
-        log_os2_failure(__FILE__, __LINE__, "signal(SIGTERM)", (APIRET)errno, 0UL);
-    if (signal(SIGINT, stop_handler) == SIG_ERR)
-        log_os2_failure(__FILE__, __LINE__, "signal(SIGINT)", (APIRET)errno, 0UL);
-    *out = port;
+    spawner->spawn_handle_valid = REX_TRUE;
+    *out = spawner;
     return REX_OK;
 }
 
-void rex_port_close(rex_port *port)
+void rex_spawner_close(rex_spawner *spawner)
 {
-    if (port == NULL)
+    if (spawner == NULL)
         return;
-    rex_source_queue_free(&port->sources);
-    if (port->handles_valid)
-        close_event(port->wake);
-    if (port->spawn_handle_valid)
-        close_mutex(port->spawn_mutex);
-    free(port);
+    if (spawner->spawn_handle_valid)
+        close_mutex(spawner->spawn_mutex);
+    free(spawner);
 }
 
-const char *rex_port_name(const rex_port *port)
+int rex_spawner_reap(void *ctx)
 {
-    REX_UNUSED(port);
+    /* OS/2 reaps each child in its own waiter thread. */
+    REX_UNUSED(ctx);
+    return 0;
+}
+
+const char *rex_platform_name(void)
+{
     return "os2";
 }
 
-rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
+rex_result rex_platform_self_path(char *path, rex_size capacity, rex_error *err)
 {
     if (path == NULL || capacity == 0U) {
         rex_error_set(err, REX_ERR_INVALID, "invalid self path buffer");
@@ -1438,11 +1480,10 @@ rex_result rex_port_self_path(char *path, rex_size capacity, rex_error *err)
     return REX_OK;
 }
 
-rex_u64 rex_port_now_ms(rex_port *port)
+rex_u64 rex_now_ms(void)
 {
     ULONG ms;
 
-    REX_UNUSED(port);
     ms = 0U;
     {
         APIRET rc = DosQuerySysInfo(QSV_MS_COUNT, QSV_MS_COUNT, &ms, (ULONG)sizeof(ms));
@@ -1452,26 +1493,19 @@ rex_u64 rex_port_now_ms(rex_port *port)
     return (rex_u64)ms;
 }
 
-void rex_port_set_block_pool(rex_port *port, rex_block_pool *pool)
+rex_source_queue *rex_loop_sources(rex_loop *loop)
 {
-    if (port != NULL)
-        port->blocks = pool;
+    return loop != NULL ? &loop->sources : NULL;
 }
 
-rex_source_queue *rex_port_sources(rex_port *port)
+void rex_loop_wake(rex_loop *loop)
 {
-    return port != NULL ? &port->sources : NULL;
+    if (loop != NULL && loop->handles_valid)
+        post_event(loop->wake);
 }
 
-void rex_port_wake(rex_port *port)
+int rex_stop_requested(void)
 {
-    if (port != NULL && port->handles_valid)
-        post_event(port->wake);
-}
-
-int rex_port_stop_requested(const rex_port *port)
-{
-    REX_UNUSED(port);
     return rex_stop_flag != 0;
 }
 
@@ -1654,7 +1688,7 @@ static void reader_main(void *argument)
         APIRET rc;
 
         while (block == NULL && !proc_stopping(proc)) {
-            block = rex_block_acquire(proc->port->blocks);
+            block = rex_block_acquire(proc->blocks);
             if (block == NULL)
                 DosSleep(1U);
         }
@@ -1670,7 +1704,7 @@ static void reader_main(void *argument)
             if (!finish_selected && proc_output_finish(proc))
                 finish_selected = REX_TRUE;
             if (finish_selected && finish_snapshot && finish_remaining == 0U) {
-                rex_block_release(proc->port->blocks, block);
+                rex_block_release(proc->blocks, block);
                 finish_reader_output(proc);
                 break;
             }
@@ -1684,7 +1718,7 @@ static void reader_main(void *argument)
                 &pipe_state
             );
             if (rc != NO_ERROR) {
-                rex_block_release(proc->port->blocks, block);
+                rex_block_release(proc->blocks, block);
                 if (rc == ERROR_BROKEN_PIPE || rc == ERROR_PIPE_NOT_CONNECTED)
                     finish_reader_output(proc);
                 else if (rc == ERROR_INTERRUPT)
@@ -1699,7 +1733,7 @@ static void reader_main(void *argument)
                 break;
             }
             if (avail.cbpipe == 0U) {
-                rex_block_release(proc->port->blocks, block);
+                rex_block_release(proc->blocks, block);
                 if (finish_selected || pipe_state == NP_STATE_DISCONNECTED
                     || pipe_state == NP_STATE_CLOSING) {
                     finish_reader_output(proc);
@@ -1723,7 +1757,7 @@ static void reader_main(void *argument)
             }
             writable = rex_source_writable(proc->source, limit, &limit, 100U);
             if (writable != REX_OK) {
-                rex_block_release(proc->port->blocks, block);
+                rex_block_release(proc->blocks, block);
                 if (writable == REX_ERR_AGAIN) {
                     DosSleep(1U);
                     continue;
@@ -1744,7 +1778,7 @@ static void reader_main(void *argument)
                             : output_all_ascii(block->data, (rex_size)got)))) {
                 rex_bool written = write_output_bytes(proc, block->data, (rex_size)got);
 
-                rex_block_release(proc->port->blocks, block);
+                rex_block_release(proc->blocks, block);
                 if (!written)
                     break;
                 continue;
@@ -1764,7 +1798,7 @@ static void reader_main(void *argument)
                     &fallback,
                     NULL
                 );
-                rex_block_release(proc->port->blocks, block);
+                rex_block_release(proc->blocks, block);
                 if (fallback)
                     log_encoding_fallback(proc);
                 if (encode_result != REX_OK) {
@@ -1780,7 +1814,7 @@ static void reader_main(void *argument)
                 continue;
             }
         }
-        rex_block_release(proc->port->blocks, block);
+        rex_block_release(proc->blocks, block);
         if ((rc == NO_ERROR && got == 0U) || rc == ERROR_NO_DATA || rc == ERROR_INTERRUPT)
             continue;
         if (rc == ERROR_BROKEN_PIPE || rc == ERROR_PIPE_NOT_CONNECTED)
@@ -1835,7 +1869,7 @@ static void writer_main(void *argument)
             rex_buf_free(&batch);
             if (!ok) {
                 if (!proc_stopping(proc) && !proc_stdin_abort(proc))
-                    port_log(proc->port, REX_LOG_ERROR, "stdin write failed");
+                    port_log(REX_LOG_ERROR, "stdin write failed");
                 rex_stdin_close(proc);
                 close_handle(&proc->stdin_write);
                 break;
@@ -2058,8 +2092,14 @@ done:
     return result;
 }
 
-rex_result
-rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **out, rex_error *err)
+rex_result rex_spawn(
+    rex_spawner *spawner,
+    rex_block_pool *blocks,
+    const rex_spawn_req *req,
+    rex_u64 token,
+    rex_proc **out,
+    rex_error *err
+)
 {
     rex_proc *proc;
     PID pid = 0U;
@@ -2075,12 +2115,9 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
     REX_UNUSED(token);
     if (out != NULL)
         *out = NULL;
-    if (port == NULL || req == NULL || req->command == NULL || req->source == NULL || out == NULL) {
+    if (spawner == NULL || blocks == NULL || req == NULL || req->command == NULL
+        || req->source == NULL || out == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid spawn request");
-        return REX_ERR_INVALID;
-    }
-    if (port->blocks == NULL) {
-        rex_error_set(err, REX_ERR_INVALID, "spawn requires the core block pool");
         return REX_ERR_INVALID;
     }
     proc = (rex_proc *)calloc(1U, sizeof(*proc));
@@ -2088,7 +2125,8 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
         rex_error_set(err, REX_ERR_NOMEM, "process allocation failed");
         return REX_ERR_NOMEM;
     }
-    proc->port = port;
+    proc->spawner = spawner;
+    proc->blocks = blocks;
     proc->source = req->source;
     rex_source_retain(proc->source);
     proc->stdin_write = REX_OS2_NO_HANDLE;
@@ -2108,7 +2146,7 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
         free(proc);
         return result;
     }
-    result = spawn_helper(port, &converted, &pid, &stdin_write, &output_read, err);
+    result = spawn_helper(spawner, &converted, &pid, &stdin_write, &output_read, err);
     free(converted_command);
     free(converted_workdir);
     free(converted_shell);
@@ -2118,7 +2156,7 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
         return result;
     }
     proc->pid = pid;
-    port_log_pid(port, REX_LOG_DEBUG, "proc spawned", (unsigned long)pid);
+    port_log_pid(REX_LOG_DEBUG, "proc spawned", (unsigned long)pid);
     proc->stdin_write = stdin_write;
     proc->output_read = output_read;
     rex_buf_init(&proc->stdin_queue);
@@ -2301,21 +2339,18 @@ void rex_proc_kill(rex_proc *proc)
     proc_terminate(proc);
 }
 
-static void port_log(rex_port *port, rex_log_level level, const char *message)
+static void port_log(rex_log_level level, const char *message)
 {
     rex_log_line line;
 
-    REX_UNUSED(port);
     rex_log_begin(&line, level, "port", message);
     rex_log_flush(&line);
 }
 
-static void
-port_log_pid(rex_port *port, rex_log_level level, const char *message, unsigned long pid)
+static void port_log_pid(rex_log_level level, const char *message, unsigned long pid)
 {
     rex_log_line line;
 
-    REX_UNUSED(port);
     rex_log_begin(&line, level, "port", message);
     rex_log_uint(&line, "pid", pid);
     rex_log_flush(&line);
@@ -2323,12 +2358,9 @@ port_log_pid(rex_port *port, rex_log_level level, const char *message, unsigned 
 
 static void proc_release_common(rex_proc *proc, rex_bool terminate)
 {
-    rex_port *port;
-
     if (proc == NULL)
         return;
-    port = proc->port;
-    port_log(port, REX_LOG_DEBUG, "proc release start");
+    port_log(REX_LOG_DEBUG, "proc release start");
     if (terminate)
         proc_cancel(proc);
     else
@@ -2341,14 +2373,14 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
             log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem(proc exit)", rc, 0UL);
     }
     if (!wait_detach(proc->wait)) {
-        port_log(port, REX_LOG_ERROR, "proc release could not detach waiter");
+        port_log(REX_LOG_ERROR, "proc release could not detach waiter");
         return;
     }
     proc->wait = NULL;
     if (!wait_workers(proc)) {
         /* A worker still references this process; leave it allocated rather
            than freeing memory the worker may still touch. */
-        port_log(port, REX_LOG_ERROR, "proc release abandoned");
+        port_log(REX_LOG_ERROR, "proc release abandoned");
         return;
     }
     close_handle(&proc->stdin_write);
@@ -2363,7 +2395,7 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
     }
     rex_source_release(proc->source);
     free(proc);
-    port_log(port, REX_LOG_DEBUG, "proc release done");
+    port_log(REX_LOG_DEBUG, "proc release done");
 }
 
 void rex_proc_release(rex_proc *proc)
@@ -2376,29 +2408,29 @@ void rex_proc_release_retired(rex_proc *proc)
     proc_release_common(proc, REX_FALSE);
 }
 
-int rex_port_poll_event(rex_port *port, rex_event *event)
+int rex_loop_poll_event(rex_loop *loop, rex_event *event)
 {
-    if (port == NULL || event == NULL)
+    if (loop == NULL || event == NULL)
         return 0;
-    return rex_source_queue_poll(&port->sources, &event->source, &event->token);
+    return rex_source_queue_poll(&loop->sources, &event->source, &event->token);
 }
 
-int rex_port_wait_event(rex_port *port, rex_event *event, rex_u32 timeout_ms)
+int rex_loop_wait_event(rex_loop *loop, rex_event *event, rex_u32 timeout_ms)
 {
     APIRET rc;
     ULONG count;
 
-    if (port == NULL || event == NULL)
+    if (loop == NULL || event == NULL)
         return 0;
-    if (rex_port_poll_event(port, event))
+    if (rex_loop_poll_event(loop, event))
         return 1;
     if (timeout_ms == 0U)
         return 0;
-    rc = DosWaitEventSem(port->wake, (ULONG)timeout_ms);
+    rc = DosWaitEventSem(loop->wake, (ULONG)timeout_ms);
     if (rc == ERROR_TIMEOUT)
         return 0;
     if (rc != NO_ERROR)
         return 0;
-    DosResetEventSem(port->wake, &count);
-    return rex_port_poll_event(port, event);
+    DosResetEventSem(loop->wake, &count);
+    return rex_loop_poll_event(loop, event);
 }

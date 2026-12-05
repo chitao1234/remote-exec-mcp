@@ -4,7 +4,7 @@
 #include "rex/rex_mutex.h"
 
 typedef struct rex_source rex_source;
-typedef struct rex_port rex_port;
+typedef struct rex_loop rex_loop;
 typedef struct rex_source_queue rex_source_queue;
 
 typedef enum {
@@ -42,7 +42,7 @@ typedef struct {
     int exit_signal;
 } rex_source_view;
 
-/* The port's sole ready queue. Each source embeds its own reusable node. */
+/* The loop's sole ready queue. Each source embeds its own reusable node. */
 struct rex_source_queue {
     rex_mutex *mutex;
     rex_source *head;
@@ -54,11 +54,11 @@ rex_result rex_source_queue_init(rex_source_queue *queue, rex_error *err);
 void rex_source_queue_free(rex_source_queue *queue);
 /* Poll returns a borrowed source. Poll/handling and final owner release run
    on the event loop; workers retain the native process reference. All source
-   refs must be released before the owning port and its queue are closed. */
+   refs must be released before the owning loop and its queue are closed. */
 int rex_source_queue_poll(rex_source_queue *queue, rex_source **source, rex_u64 *token);
 
 rex_result
-rex_source_open(rex_source **out, rex_port *port, rex_u64 token, rex_size capacity, rex_error *err);
+rex_source_open(rex_source **out, rex_loop *loop, rex_u64 token, rex_size capacity, rex_error *err);
 /* Session and native process each keep one lifetime reference. Releasing a
    native handle cannot invalidate retained output, and failed physical
    cleanup cannot leave a worker borrowing a freed session allocation. */

@@ -6,7 +6,7 @@
 #include "rex/rex_config.h"
 #include "rex/rex_core.h"
 #include "rex/rex_fs.h"
-#include "rex/rex_port.h"
+#include "rex/rex_runtime.h"
 #include "rex/rex_wire.h"
 
 static int failures;
@@ -114,7 +114,7 @@ static void test_stop_reason_names(void)
 
 static void test_sources(void)
 {
-    rex_port *port = NULL;
+    rex_loop *loop = NULL;
     rex_source *source = NULL;
     rex_source *other = NULL;
     rex_source *queued = NULL;
@@ -126,18 +126,18 @@ static void test_sources(void)
     char bytes[16];
     unsigned index;
 
-    if (rex_port_open(&port, &err) != REX_OK) {
+    if (rex_loop_open(&loop, &err) != REX_OK) {
         CHECK(0);
         return;
     }
-    if (rex_source_open(&source, port, 7U, 8U, &err) != REX_OK
-        || rex_source_open(&other, port, 9U, 8U, &err) != REX_OK
-        || rex_source_open(&queued, port, 11U, 8U, &err) != REX_OK) {
+    if (rex_source_open(&source, loop, 7U, 8U, &err) != REX_OK
+        || rex_source_open(&other, loop, 9U, 8U, &err) != REX_OK
+        || rex_source_open(&queued, loop, 11U, 8U, &err) != REX_OK) {
         CHECK(0);
         rex_source_release(source);
         rex_source_release(other);
         rex_source_release(queued);
-        rex_port_close(port);
+        rex_loop_close(loop);
         return;
     }
     /* Output, capture failure and exit can share one notice. The accepted
@@ -146,9 +146,9 @@ static void test_sources(void)
     CHECK(written == 6U);
     rex_source_finish(source, REX_ERR_IO, REX_SOURCE_ERROR_READ, 23UL);
     rex_source_exited(source, 17, 0, REX_OK, 0UL);
-    CHECK(rex_port_wait_event(port, &event, 0U) == 1);
+    CHECK(rex_loop_wait_event(loop, &event, 0U) == 1);
     CHECK(event.source == source && event.token == 7U);
-    CHECK(rex_port_poll_event(port, &event) == 0);
+    CHECK(rex_loop_poll_event(loop, &event) == 0);
     CHECK(rex_source_read(source, 0U, bytes, sizeof(bytes), &view) == 6U);
     CHECK(memcmp(bytes, "prefix", 6U) == 0);
     CHECK(view.next_offset == 6U && view.earliest_offset == 0U);
@@ -185,9 +185,9 @@ static void test_sources(void)
     CHECK(rex_source_read(other, 4U, bytes, sizeof(bytes), &view) == 8U);
     CHECK(memcmp(bytes, "efghijkl", 8U) == 0);
     CHECK(view.earliest_offset == 4U && view.next_offset == 12U);
-    CHECK(rex_port_poll_event(port, &event) == 1);
+    CHECK(rex_loop_poll_event(loop, &event) == 1);
     CHECK(event.source == other && event.token == 9U);
-    CHECK(rex_port_poll_event(port, &event) == 0);
+    CHECK(rex_loop_poll_event(loop, &event) == 0);
 
     /* Repeated updates coalesce per source, and a polled source can queue
        its next update without retaining an old event allocation. */
@@ -202,17 +202,17 @@ static void test_sources(void)
     rex_source_exited(queued, 0, 0, REX_OK, 0UL);
     rex_source_finish(other, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
     rex_source_exited(other, 0, 0, REX_OK, 0UL);
-    CHECK(rex_port_poll_event(port, &event) == 1);
+    CHECK(rex_loop_poll_event(loop, &event) == 1);
     CHECK(event.source == other && event.token == 9U);
-    CHECK(rex_port_poll_event(port, &event) == 1);
+    CHECK(rex_loop_poll_event(loop, &event) == 1);
     CHECK(event.source == queued && event.token == 11U);
-    CHECK(rex_port_poll_event(port, &event) == 0);
+    CHECK(rex_loop_poll_event(loop, &event) == 0);
     (void)rex_source_read(other, 0U, NULL, 0U, &view);
     CHECK(view.capture == REX_CAPTURE_EOF && view.process == REX_PROCESS_EXITED);
     rex_source_release(source);
     rex_source_release(other);
     rex_source_release(queued);
-    rex_port_close(port);
+    rex_loop_close(loop);
 }
 
 static int config_load_fails(const char *contents)

@@ -23,20 +23,28 @@ const char *rex_stop_reason_name(rex_stop_reason reason)
     }
 }
 
-rex_result rex_core_init(rex_core *core, rex_port *port, const rex_config *config, rex_error *err)
+rex_result rex_core_init(
+    rex_core *core,
+    rex_loop *loop,
+    rex_spawner *spawner,
+    const rex_config *config,
+    rex_error *err
+)
 {
     rex_u32 block_count;
     rex_result result;
 
-    if (core == NULL || port == NULL || config == NULL) {
+    if (core == NULL || loop == NULL || spawner == NULL || config == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid core arguments");
         return REX_ERR_INVALID;
     }
     memset(core, 0, sizeof(*core));
-    core->port = port;
+    core->loop = loop;
+    core->spawner = spawner;
     core->config = *config;
     core->stop_requested = REX_FALSE;
     core->stop_reason = REX_STOP_NONE;
+    rex_loop_set_reaper(loop, rex_spawner_reap, spawner);
 
     if (config->max_open_sessions >= 64U)
         block_count = 256U;
@@ -50,8 +58,7 @@ rex_result rex_core_init(rex_core *core, rex_port *port, const rex_config *confi
         memset(core, 0, sizeof(*core));
         return result;
     }
-    rex_port_set_block_pool(port, &core->blocks);
-    core->started_ms = rex_port_now_ms(port);
+    core->started_ms = rex_now_ms();
     return REX_OK;
 }
 
@@ -112,17 +119,17 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     int saw_exit = 0;
     int exit_code = 0;
 
-    if (core == NULL || core->port == NULL) {
+    if (core == NULL || core->loop == NULL || core->spawner == NULL) {
         rex_error_set(err, REX_ERR_INVALID, "invalid self-test core");
         return REX_ERR_INVALID;
     }
-    port_name = rex_port_name(core->port);
+    port_name = rex_platform_name();
     if (strcmp(port_name, "fake") == 0) {
         core->stop_reason = REX_STOP_COMPLETED;
         {
             rex_log_line line;
             rex_log_begin(&line, REX_LOG_INFO, "self_test", "skipped");
-            rex_log_str(&line, "reason", "fake port has no spawn");
+            rex_log_str(&line, "reason", "fake runtime has no spawn");
             rex_log_flush(&line);
         }
         return REX_OK;
@@ -133,10 +140,10 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
     request.shell = shell;
     request.stdin_timeout_ms = 1000U;
     request.spawn_timeout_ms = 10000U;
-    result = rex_source_open(&source, core->port, 1U, sizeof(scratch), err);
+    result = rex_source_open(&source, core->loop, 1U, sizeof(scratch), err);
     if (result == REX_OK) {
         request.source = source;
-        result = rex_spawn(core->port, &request, 1U, &proc, err);
+        result = rex_spawn(core->spawner, &core->blocks, &request, 1U, &proc, err);
     }
     if (result != REX_OK) {
         rex_source_release(source);
@@ -144,7 +151,7 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         return result;
     }
     rex_buf_init(&output);
-    deadline = rex_port_now_ms(core->port) + 10000U;
+    deadline = rex_now_ms() + 10000U;
     for (;;) {
         rex_size copied;
         int got;
@@ -189,12 +196,12 @@ rex_result rex_core_self_test(rex_core *core, rex_error *err)
         exit_code = view.exit_code;
         if (saw_eof && saw_exit)
             break;
-        if (rex_port_now_ms(core->port) >= deadline) {
+        if (rex_now_ms() >= deadline) {
             rex_error_set(err, REX_ERR_TIMEOUT, "self-test timed out");
             result = REX_ERR_TIMEOUT;
             break;
         }
-        got = rex_port_wait_event(core->port, &event, 100U);
+        got = rex_loop_wait_event(core->loop, &event, 100U);
         if (got < 0) {
             rex_error_set(err, REX_ERR_IO, "self-test event wait failed");
             result = REX_ERR_IO;
