@@ -125,6 +125,9 @@ int main(int argc, char **argv)
     CHECK(run_cli_case("daemon-c89.example.ini daemon-c89.example.ini", 2));
     CHECK(run_cli_case("cli-invalid.ini", 1));
     CHECK(run_cli_case("--self-test cli-invalid.ini", 1));
+#if !defined(REX_PLATFORM_OS2)
+    CHECK(run_cli_case("--spawn-helper", 1));
+#endif
     remove("cli-invalid.ini");
     if (failures != 0U) {
         fprintf(stderr, "%u CLI test failure(s)\n", failures);

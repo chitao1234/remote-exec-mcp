@@ -10,6 +10,8 @@
 #include "rex/rex_platform.h"
 #include "rex/rex_runtime.h"
 #include "rex/rex_time_raw.h"
+#include "rex/rex_time_test.h"
+#include "rex/rex_spawn.h"
 #include "rex/rex_wire.h"
 
 #if defined(REX_PLATFORM_POSIX)
@@ -281,6 +283,53 @@ static void test_log_level_and_fields(void)
     rex_log_result(NULL, REX_OK);
     rex_log_errno(NULL, 0);
     rex_log_apiret(NULL, 0UL);
+}
+
+static void test_fake_backend_contract(void)
+{
+    rex_loop *loop = NULL;
+    rex_spawner *spawner = NULL;
+    rex_source *source = NULL;
+    rex_block_pool pool;
+    rex_spawn_req request;
+    rex_proc *proc = (rex_proc *)1;
+    rex_error error;
+    char path[32];
+
+    rex_error_clear(&error);
+    CHECK(strcmp(rex_platform_name(), "fake") == 0);
+    memset(path, 'x', sizeof(path));
+    CHECK(rex_platform_self_path(path, sizeof(path), &error) == REX_ERR_UNSUPPORTED);
+    CHECK(path[0] == 'x');
+    CHECK(rex_spawn_helper(0, NULL) == 1);
+    rex_proc_finish_output(NULL);
+    rex_proc_release_retired(NULL);
+    rex_proc_release(NULL);
+    rex_proc_interrupt(NULL);
+    rex_proc_kill(NULL);
+    rex_stdin_close(NULL);
+    CHECK(rex_stdin_submit(NULL, "x", 1U, &error) == REX_ERR_UNSUPPORTED);
+
+    CHECK(rex_loop_open(&loop, &error) == REX_OK);
+    CHECK(rex_spawner_open(&spawner, &error) == REX_OK);
+    CHECK(rex_block_pool_init(&pool, 16U, 2U, &error) == REX_OK);
+    CHECK(rex_source_open(&source, loop, 1U, 16U, &error) == REX_OK);
+    if (loop != NULL && spawner != NULL && pool.memory != NULL && source != NULL) {
+        memset(&request, 0, sizeof(request));
+        request.source = source;
+        CHECK(rex_spawn(spawner, &pool, &request, 1U, &proc, &error) == REX_ERR_UNSUPPORTED);
+        CHECK(proc == NULL);
+        CHECK(strcmp(error.message, "fake runtime cannot spawn") == 0);
+    }
+    rex_source_release(source);
+    rex_block_pool_free(&pool);
+    rex_spawner_close(spawner);
+    rex_loop_close(loop);
+
+    rex_time_test_set(rex_time_from_ms(100U));
+    CHECK(rex_time_ms(rex_time_now()) == 100U);
+    rex_time_test_advance(rex_duration_ms(7U));
+    CHECK(rex_time_ms(rex_time_now()) == 107U);
 }
 
 static void test_build_version(void)
@@ -1088,6 +1137,7 @@ int main(void)
     test_workdir_error_bounds();
     test_fs_errors();
     test_fs_directory_and_path_helpers();
+    test_fake_backend_contract();
     if (failures != 0) {
         fprintf(stderr, "%d core test failure(s)\n", failures);
         return 1;

@@ -60,9 +60,9 @@
 
 ## P2（死代码 / 可访问性）
 
-- fake port unsupported 行为：`rex_spawn`/stdin/`rex_time_test_*`/`platform_self_path`/
-  `proc_finish_output`。
-- POSIX/fake `rex_spawn_helper` stub、runner `--spawn-helper`。
+- Fake backend 的 spawn/stdin/self-path/time/spawn-helper 与 NULL finish/release stubs 由共享 `core`
+  覆盖；POSIX daemon CLI 的 `--spawn-helper` stub 由 `main` suite 覆盖。Runner 自身的
+  `--spawn-helper` 分发仍需独立验证。
 
 ## 测不了 / 需确认
 
