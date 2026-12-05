@@ -13,5 +13,6 @@ pub use store::{ForwardResultHandoff, PortForwardFilter, PortForwardStore, close
 pub(crate) use supervisor::normalize_spec;
 pub use supervisor::open_forward;
 
-const FORWARD_TASK_STOP_TIMEOUT: Duration = Duration::from_secs(2);
+// One deadline covers relay shutdown, cleanup admission and remote removal.
+const FORWARD_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) use cleanup::{CleanupWork, ForwardCleanupHandle};

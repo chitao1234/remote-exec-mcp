@@ -295,10 +295,10 @@ async fn mcp_cancelled_close_keeps_cleanup_owned_and_closing_visible() {
     tokio::time::timeout(Duration::from_secs(2), barrier.entered())
         .await
         .unwrap();
-    pending
-        .cancel(Some("stop waiting for close".to_string()))
-        .await
-        .unwrap();
+    let release_at = tokio::time::Instant::now() + Duration::from_millis(2500);
+    fixture
+        .cancel_tool_call_and_wait(pending, "stop waiting for close")
+        .await;
     let listed = fixture
         .call_tool(
             "forward_ports",
@@ -317,6 +317,22 @@ async fn mcp_cancelled_close_keeps_cleanup_owned_and_closing_visible() {
         released,
         ReadinessWaitOutcome::Ready,
         "reachable listener must close without waiting for the other side"
+    );
+    tokio::time::sleep_until(release_at).await;
+    let still_closing = fixture
+        .call_tool(
+            "forward_ports",
+            serde_json::json!({"action":"list", "forward_ids":[id]}),
+        )
+        .await;
+    assert_eq!(
+        still_closing.structured_content["forwards"][0]["phase"],
+        "closing"
+    );
+    assert_eq!(
+        stub.registration_count().await,
+        1,
+        "a slow removal must remain owned beyond the old one- and two-second deadlines"
     );
     barrier.release();
     tokio::time::timeout(Duration::from_secs(2), stub.wait_removed(&id))
@@ -338,6 +354,48 @@ async fn mcp_cancelled_close_keeps_cleanup_owned_and_closing_visible() {
     )
     .await;
     assert_eq!(finished, ReadinessWaitOutcome::Ready);
+    fixture.shutdown().await;
+}
+
+#[tokio::test]
+async fn close_waits_for_a_slow_remote_removal_and_returns_its_success() {
+    use std::time::Duration;
+    use support::test_helpers::DEFAULT_TEST_TARGET;
+
+    let fixture = support::spawners::spawn_broker_with_local_and_forward_stub().await;
+    let stub = fixture.forward_stub();
+    let opened = fixture.call_tool("forward_ports", serde_json::json!({
+        "action":"open", "listen_side":"local", "connect_side":DEFAULT_TEST_TARGET,
+        "forwards":[{"listen_endpoint":"127.0.0.1:0", "connect_endpoint":"127.0.0.1:9", "protocol":"tcp"}],
+    })).await;
+    let id = opened.structured_content["forwards"][0]["forward_id"]
+        .as_str()
+        .unwrap();
+    let barrier = stub.pause_next_remove().await;
+    let mut close = Box::pin(fixture.raw_call_tool(
+        "forward_ports",
+        serde_json::json!({"action":"close", "forward_ids":[id]}),
+    ));
+    tokio::select! {
+        entered = tokio::time::timeout(Duration::from_secs(2), barrier.entered()) => entered.expect("remote removal must begin"),
+        result = &mut close => panic!("close returned before remote removal began: {}", result.text_output()),
+    }
+    // The explicit barrier establishes that the request reached the daemon;
+    // hold its acknowledgement beyond both former timeout values.
+    tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(2500)) => {},
+        result = &mut close => panic!("close abandoned a slow removal: {}", result.text_output()),
+    }
+    assert_eq!(stub.registration_count().await, 1);
+    barrier.release();
+    let closed = tokio::time::timeout(Duration::from_secs(3), &mut close)
+        .await
+        .expect("close must return once remote removal is acknowledged");
+    assert!(!closed.is_error, "{}", closed.text_output());
+    assert_eq!(closed.structured_content["forwards"][0]["phase"], "closed");
+    assert!(closed.structured_content["forwards"][0]["cleanup"].is_null());
+    assert_eq!(stub.registration_count().await, 0);
+    drop(close);
     fixture.shutdown().await;
 }
 
@@ -863,7 +921,7 @@ async fn unconfirmed_close_releases_live_quota_and_preserves_the_terminal_result
         .await
         .unwrap();
     let finished = poll_until_ready(
-        Duration::from_secs(4),
+        Duration::from_secs(35),
         Duration::from_millis(10),
         || async {
             let listed = fixture

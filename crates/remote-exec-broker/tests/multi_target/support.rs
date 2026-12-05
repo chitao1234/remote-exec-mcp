@@ -14,7 +14,8 @@ use shared::blocking_child_process::BlockingChildProcess;
 use shared::fixture::mcp_tool_name;
 pub use shared::forward_io;
 use shared::tunnel_drop_proxy::TunnelDropProxy;
-const BROKER_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+// A forward close can consume its full 30-second cleanup budget.
+const BROKER_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const BROKER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 const MULTI_TARGET_READY_TIMEOUT: Duration = Duration::from_secs(20);
 const MULTI_TARGET_READY_POLL: Duration = Duration::from_millis(50);

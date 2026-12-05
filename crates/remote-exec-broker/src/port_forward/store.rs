@@ -13,7 +13,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::side::SideOwner;
-use super::{BrokerPortForwardLimits, FORWARD_TASK_STOP_TIMEOUT, SideHandle};
+use super::{BrokerPortForwardLimits, FORWARD_CLOSE_TIMEOUT, SideHandle};
 
 const FINISHED_RETENTION: Duration = Duration::from_secs(60);
 
@@ -126,7 +126,7 @@ impl RuntimeData {
         ) {
             self.state = RuntimeState::Closing {
                 reason,
-                deadline: tokio::time::Instant::now() + FORWARD_TASK_STOP_TIMEOUT,
+                deadline: tokio::time::Instant::now() + FORWARD_CLOSE_TIMEOUT,
             };
             self.cancel.cancel();
         }
@@ -606,7 +606,13 @@ impl PortForwardStore {
         &self,
         mut completions: Vec<(Arc<Mutex<RuntimeData>>, watch::Receiver<bool>)>,
     ) -> anyhow::Result<Vec<ForwardPortEntry>> {
-        let deadline = tokio::time::Instant::now() + FORWARD_TASK_STOP_TIMEOUT;
+        // Repeated close calls observe the owners' original deadlines. A batch
+        // waits for its last owner without granting any owner a fresh budget.
+        let deadline = completions
+            .iter()
+            .filter_map(|(runtime, _)| runtime_lock(runtime).state_deadline())
+            .max()
+            .unwrap_or_else(tokio::time::Instant::now);
         for (_, completion) in &mut completions {
             tokio::time::timeout_at(deadline, async {
                 while !*completion.borrow_and_update() {

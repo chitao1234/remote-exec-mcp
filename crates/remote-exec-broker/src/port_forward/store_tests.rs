@@ -66,6 +66,76 @@ fn reservation(store: &PortForwardStore, id: &ForwardId) -> OpenForwardReservati
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn close_waits_for_the_owner_beyond_the_old_two_second_budget() {
+    use futures_util::FutureExt;
+    let store = PortForwardStore::default();
+    let id = add(&store, "slow-close", RuntimeState::Opening);
+    let ids = [id.clone()];
+    let mut close = Box::pin(store.close(&ids));
+    assert!(close.as_mut().now_or_never().is_none());
+    assert_eq!(
+        store.close_deadline(&id),
+        tokio::time::Instant::now() + Duration::from_secs(30)
+    );
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(close.as_mut().now_or_never().is_none());
+    store.finished(&id, None);
+    let result = close.await.unwrap();
+    assert_eq!(result[0].phase, ForwardPortPhase::Closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn repeated_close_does_not_restart_the_owner_or_caller_deadline() {
+    use futures_util::FutureExt;
+    let store = PortForwardStore::default();
+    let id = add(&store, "already-closing", RuntimeState::Opening);
+    store.begin_close(&id, FinishReason::RequestedClose);
+    let deadline = store.close_deadline(&id);
+    tokio::time::advance(Duration::from_secs(20)).await;
+    let ids = [id.clone()];
+    let mut close = Box::pin(store.close(&ids));
+    assert!(close.as_mut().now_or_never().is_none());
+    assert_eq!(store.close_deadline(&id), deadline);
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let error = close.await.unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<DomainError>().unwrap().code.as_str(),
+        RpcErrorCode::RequestTimeout.wire_value()
+    );
+    // The owner still owes a result; ending this wait neither invents one nor
+    // cancels cleanup. A later published result remains available to close.
+    assert_eq!(store.list(&all()).await[0].phase, ForwardPortPhase::Closing);
+    store.finished(&id, None);
+    assert_eq!(
+        store.close(&ids).await.unwrap()[0].phase,
+        ForwardPortPhase::Closed
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn batch_close_has_one_total_budget_instead_of_one_per_record() {
+    use futures_util::FutureExt;
+    let store = PortForwardStore::default();
+    let first = add(&store, "first", RuntimeState::Opening);
+    let second = add(&store, "second", RuntimeState::Opening);
+    let ids = [first.clone(), second.clone()];
+    let started = tokio::time::Instant::now();
+    let mut close = Box::pin(store.close(&ids));
+    assert!(close.as_mut().now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(20)).await;
+    store.finished(&first, None);
+    assert!(close.as_mut().now_or_never().is_none());
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(close.await.is_err());
+    let elapsed = tokio::time::Instant::now() - started;
+    assert!(
+        elapsed >= FORWARD_CLOSE_TIMEOUT
+            && elapsed < FORWARD_CLOSE_TIMEOUT + Duration::from_secs(1)
+    );
+    store.finished(&second, None);
+}
+
 #[tokio::test]
 async fn unstarted_reservations_are_hidden_and_drop_without_history() {
     let store = PortForwardStore::default();
@@ -165,7 +235,7 @@ async fn closing_observation_does_not_start_finished_retention_or_expire_live_wo
         "closing",
         RuntimeState::Closing {
             reason: FinishReason::RequestedClose,
-            deadline: tokio::time::Instant::now() + FORWARD_TASK_STOP_TIMEOUT,
+            deadline: tokio::time::Instant::now() + FORWARD_CLOSE_TIMEOUT,
         },
     );
     let closing = store.list(&all()).await;

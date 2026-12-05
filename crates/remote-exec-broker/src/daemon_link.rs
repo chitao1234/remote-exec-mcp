@@ -844,13 +844,14 @@ impl DaemonLink {
     }
 
     /// A cleanup backlog must not pin a link or defer ordinary idle rotation.
-    /// This attempt has its own abort scope and deadline, without normal activity
-    /// counters. Rotation may interrupt it; its target owner then retries.
+    /// Each attempt uses the ordinary control timeout, within the owner's total
+    /// close deadline, without normal activity counters. Rotation may interrupt
+    /// it; its target owner then retries.
     pub(crate) async fn remove_forward_cleanup(
         &self,
         forward_id: &str,
     ) -> Result<(), DaemonClientError> {
-        let (mut stream, mut abort, result) = tokio::time::timeout(Duration::from_secs(1), async {
+        let (mut stream, mut abort, result) = tokio::time::timeout(CONTROL_TIMEOUT, async {
             let mut stream = self
                 .handle
                 .open_stream()

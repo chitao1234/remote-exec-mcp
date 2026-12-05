@@ -429,7 +429,7 @@ mod tests {
             daemon_instance_id: format!("inst_{}", "01".repeat(16)),
             forward_id: ForwardId::new(id),
             record,
-            deadline: tokio::time::Instant::now() + Duration::from_secs(10),
+            deadline: tokio::time::Instant::now() + super::super::FORWARD_CLOSE_TIMEOUT,
         }
     }
 
@@ -460,6 +460,89 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn slow_remove_ack_is_accepted_without_restarting_the_attempt() {
+        use futures_util::FutureExt;
+        let (link, _peer, mut inbound, _gate) = peer_link().await;
+        link.initialize_metadata("test", None, None).unwrap();
+        tokio::time::pause();
+        let cancel = CancellationToken::new();
+        let (handle, worker) = ForwardCleanupHandle::local(&link, cancel.clone());
+        let mut done = handle.submit(work("slow", ForwardRecordPermit::test_permit()));
+        let task = tokio::spawn(worker.run());
+        let mut stream = inbound.recv().await.unwrap();
+        read_frame(&mut stream).await.unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+        assert!(done.borrow().is_none());
+        assert!(stream.abort_handle().closed().now_or_never().is_none());
+        assert!(
+            link.is_idle(),
+            "waiting cleanup must not pin the connection"
+        );
+        acknowledge(&mut stream, "slow").await;
+        completion(&mut done).await.unwrap();
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timed_out_remove_retries_after_ten_seconds_within_the_same_close_budget() {
+        use futures_util::FutureExt;
+        let (link, _peer, mut inbound, _gate) = peer_link().await;
+        link.initialize_metadata("test", None, None).unwrap();
+        tokio::time::pause();
+        let cancel = CancellationToken::new();
+        let (handle, worker) = ForwardCleanupHandle::local(&link, cancel.clone());
+        let mut done = handle.submit(work("retry", ForwardRecordPermit::test_permit()));
+        let task = tokio::spawn(worker.run());
+        let mut first = inbound.recv().await.unwrap();
+        read_frame(&mut first).await.unwrap();
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(first.abort_handle().closed().now_or_never().is_none());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        first.abort_handle().closed().await;
+        assert!(done.borrow().is_none());
+        tokio::time::advance(RETRY_DELAY).await;
+        let mut retry = inbound.recv().await.unwrap();
+        read_frame(&mut retry).await.unwrap();
+        acknowledge(&mut retry, "retry").await;
+        completion(&mut done).await.unwrap();
+        assert!(link.is_idle());
+        cancel.cancel();
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_for_reconnect_leaves_only_the_remaining_close_budget_for_remove() {
+        let (link, _peer, mut inbound, _gate) = peer_link().await;
+        link.initialize_metadata("test", None, None).unwrap();
+        tokio::time::pause();
+        let cancel = CancellationToken::new();
+        let slot = DaemonLinkSlot::default();
+        let (handle, worker) = ForwardCleanupHandle::remote(slot.clone(), cancel.clone());
+        let request = work("reconnected", ForwardRecordPermit::test_permit());
+        let deadline = request.deadline;
+        let mut done = handle.submit(request);
+        let task = tokio::spawn(worker.run());
+        tokio::time::advance(Duration::from_secs(25)).await;
+        slot.install(link.clone());
+        let mut stream = inbound.recv().await.unwrap();
+        read_frame(&mut stream).await.unwrap();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let error = completion(&mut done).await.unwrap_err();
+        assert_eq!(
+            error.code.as_str(),
+            RpcErrorCode::ForwardCleanupUnconfirmed.wire_value()
+        );
+        // Tokio timers round to a clock tick; the remaining five seconds must
+        // still cut this attempt short of its ordinary ten-second timeout.
+        let now = tokio::time::Instant::now();
+        assert!(now >= deadline && now < deadline + Duration::from_secs(1));
+        stream.abort_handle().closed().await;
+        cancel.cancel();
+        task.await.unwrap();
     }
 
     #[tokio::test]
