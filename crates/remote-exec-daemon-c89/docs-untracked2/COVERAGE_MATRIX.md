@@ -304,7 +304,8 @@
 
 ### B6：CLI / retention / 深水区
 
-- main：无参数、`--help`、未知/重复 config、非法 config、self-test 失败、`--spawn-helper`。
+- main：无参数、`--help`、未知/重复 config、非法 config 已加入两端共享 CLI suite；仍需直接覆盖
+  `--spawn-helper` 参数拒绝与真实 self-test 失败 CLI exit。
 - retention/drain/TTL 等值、过期、direct candidate 失败/超时。
 - backoff 边界。
 - transfer exclude glob、import/export 深状态机。

@@ -1,6 +1,7 @@
 # POSIX test list for run-tests: name command
 # Commands run from the directory containing the runner (build/posix/bin).
 self-test  ./remote-exec-daemon-c89 --self-test ./daemon-c89.example.ini
+main       ./test-main-cli
 core       ./test-core
 runtime    ./test-runtime
 transfer   ./test-transfer

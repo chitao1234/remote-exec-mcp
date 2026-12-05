@@ -1,5 +1,6 @@
 # OS/2 test list for run-tests: name command
 self-test remote-exec-daemon-c89.exe --self-test
+main test-main-cli.exe
 core  test-core.exe
 runtime test-runtime.exe
 transfer test-transfer.exe

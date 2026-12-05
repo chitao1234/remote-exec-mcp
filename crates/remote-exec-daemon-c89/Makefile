@@ -173,6 +173,10 @@ POSIX_PORT_TEST_SRCS = \
 	src/core/log.c \
 	src/port/posix/port_posix.c
 
+MAIN_CLI_TEST_SRCS = tests/test_main_cli.c src/core/source.c src/core/time.c \
+	src/core/error.c src/core/buf.c src/core/block.c src/core/log.c src/core/crash.c \
+	$(BACKEND_SRCS)
+
 YAMUX_PEER_SRCS = \
 	tests/yamux_peer.c \
 	src/core/error.c \
@@ -198,6 +202,7 @@ NET_OBJS = $(patsubst %.c,$(OBJ_DIR)/net/%.o,$(NET_TEST_SRCS))
 PEER_OBJS = $(patsubst %.c,$(OBJ_DIR)/peer/%.o,$(PEER_SRCS))
 RUNNER_OBJS = $(patsubst %.c,$(OBJ_DIR)/runner/%.o,$(RUNNER_SRCS))
 POSIX_PORT_OBJS = $(patsubst %.c,$(OBJ_DIR)/posix-port/%.o,$(POSIX_PORT_TEST_SRCS))
+MAIN_CLI_OBJS = $(patsubst %.c,$(OBJ_DIR)/main-cli/%.o,$(MAIN_CLI_TEST_SRCS))
 YAMUX_PEER_OBJS = $(patsubst %.c,$(OBJ_DIR)/yamux-peer/%.o,$(YAMUX_PEER_SRCS))
 SUPERVISOR_OBJS = $(patsubst %.c,$(OBJ_DIR)/supervisor/%.o,$(SUPERVISOR_SRCS))
 SUPERVISOR_PROBE_OBJS = $(patsubst %.c,$(OBJ_DIR)/supervisor-probe/%.o,$(SUPERVISOR_PROBE_SRCS))
@@ -214,6 +219,7 @@ NET_BIN = $(BIN_DIR)/test-net$(EXE)
 PEER_BIN = $(BIN_DIR)/test-peer$(EXE)
 RUNNER_BIN = $(BIN_DIR)/run-tests$(EXE)
 POSIX_PORT_BIN = $(BIN_DIR)/test-posix-port$(EXE)
+MAIN_CLI_BIN = $(BIN_DIR)/test-main-cli$(EXE)
 YAMUX_PEER_BIN = $(BIN_DIR)/test-yamux-peer$(EXE)
 SUPERVISOR_BIN = $(BIN_DIR)/supervisor$(EXE)
 SUPERVISOR_PROBE_BIN = $(BIN_DIR)/supervisor-probe$(EXE)
@@ -222,6 +228,7 @@ SUPERVISOR_HOST_BIN = $(BUILD_DIR)/host/bin/test-supervisor
 
 TEST_BINS = $(CORE_BIN) $(RUNTIME_BIN) $(TRANSFER_BIN) $(WIRE_BIN) \
 	$(YAMUX_BIN) $(NET_BIN) $(PEER_BIN)
+TEST_BINS += $(MAIN_CLI_BIN)
 ifneq ($(TARGET),os2)
 TEST_BINS += $(POSIX_PORT_BIN)
 else
@@ -319,6 +326,12 @@ $(RUNNER_OBJS): $(OBJ_DIR)/runner/%.o: %.c $(SYS_STAMP) $(META)
 	$(COMPILE) $(RUNNER_EXTRA_CFLAGS) $<
 
 $(RUNNER_BIN): $(RUNNER_OBJS) $(SYS_LIBS)
+	$(LINK)
+
+$(MAIN_CLI_OBJS): $(OBJ_DIR)/main-cli/%.o: %.c $(SYS_STAMP) $(META)
+	$(COMPILE) -DREX_PORT_TEST $<
+
+$(MAIN_CLI_BIN): $(MAIN_CLI_OBJS) $(SYS_LIBS)
 	$(LINK)
 
 ifneq ($(TARGET),os2)
@@ -507,7 +520,7 @@ dist-os2-tests:
 		$(DIST_OS2_DIR)/test-os2-fs.exe $(DIST_OS2_DIR)/test-os2-errors.exe
 	@cp $(DAEMON_BIN) $(TEST_BINS) $(RUNNER_BIN) $(DIST_OS2_DIR)/
 	@cp tests/os2/tests.txt $(DIST_OS2_DIR)/tests.txt
-	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=test-peer.exe\nrunner=run-tests.exe\ndoserror_test=test-doserror.exe\ndoserror_probe=doserror-probe.exe\nnet_test=test-net.exe\nencoding_test=test-os2-encoding.exe\nport_test=test-os2-port.exe\ntests=tests.txt\n' > $(DIST_OS2_DIR)/manifest.txt
+	@printf 'bundle=c89-os2-tests\ndaemon=remote-exec-daemon-c89.exe\npeer=test-peer.exe\nrunner=run-tests.exe\ndoserror_test=test-doserror.exe\ndoserror_probe=doserror-probe.exe\nnet_test=test-net.exe\nencoding_test=test-os2-encoding.exe\nport_test=test-os2-port.exe\ncli_test=test-main-cli.exe\ntests=tests.txt\n' > $(DIST_OS2_DIR)/manifest.txt
 
 dist-os2-supervisor:
 	$(MAKE) TARGET=os2 build-supervisor build-supervisor-test
