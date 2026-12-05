@@ -42,6 +42,7 @@ static rex_result
 test_entry_decode(rex_view, rex_wire_EntryStart *, rex_arena *, rex_u16, rex_error *);
 static rex_result
 test_peer_decode(rex_view, rex_wire_ErrorReply *, rex_arena *, rex_u16, rex_error *);
+static void decode_error(rex_transfer *, rex_wire_ErrorReply *, rex_arena *, const char *);
 static rex_result test_close(rex_fs_file *, rex_fs_error *);
 static rex_result test_read(rex_fs_file *, void *, rex_size, rex_size *, rex_fs_error *);
 static rex_result test_write(rex_fs_file *, const void *, rex_size, rex_size *, rex_fs_error *);
@@ -825,6 +826,48 @@ static void test_import_does_not_traverse_inner_symlink(void)
     );
 }
 
+static void test_import_entry_limit(void)
+{
+    char directory[] = "/tmp/c89-import-limit-XXXXXX";
+    char root[256];
+    char first[300];
+    rex_transfer *transfer;
+    rex_wire_RootStart start;
+    rex_wire_EntryStart entry;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+
+    CHECK(mkdtemp(directory) != NULL);
+    snprintf(root, sizeof(root), "%s/source", directory);
+    snprintf(first, sizeof(first), "%s/one", root);
+    transfer = import_destination(
+        directory,
+        0U,
+        REX_WIRE_TRANSFER_OVERWRITE_MERGE,
+        REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY,
+        REX_WIRE_ROOT_KIND_DIRECTORY
+    );
+    CHECK(!rex_transfer_failed(transfer));
+    transfer->limits.max_entries = 1U;
+    memset(&start, 0, sizeof(start));
+    start.name = rt_str(transfer->root_plan[0]);
+    CHECK(rt_import_root_start(transfer, &start) == REX_OK);
+    memset(&entry, 0, sizeof(entry));
+    entry.rel_path = rt_str("one");
+    entry.kind = REX_WIRE_ENTRY_KIND_FILE;
+    CHECK(rt_import_begin_entry(transfer, &entry) == REX_OK);
+    CHECK(rt_import_end_entry(transfer) == REX_OK);
+    memset(&entry, 0, sizeof(entry));
+    entry.rel_path = rt_str("two");
+    entry.kind = REX_WIRE_ENTRY_KIND_FILE;
+    CHECK(rt_import_begin_entry(transfer, &entry) != REX_OK);
+    rex_arena_init(&arena);
+    decode_error(transfer, &error, &arena, "transfer_limit_exceeded");
+    rex_arena_reset(&arena);
+    rex_transfer_free(transfer);
+    CHECK(unlink(first) == 0 && rmdir(root) == 0 && rmdir(directory) == 0);
+}
+
 static void test_resolve_destination_entry(void)
 {
     char directory[] = "/tmp/c89-entry-XXXXXX";
@@ -1254,6 +1297,31 @@ static void test_source_read_failures(void)
         free(transfer.work.export.chunk);
     }
     CHECK(unlink(path) == 0);
+}
+
+static void test_export_entry_limit(void)
+{
+    rex_transfer transfer;
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+
+    memset(&transfer, 0, sizeof(transfer));
+    transfer.side = RT_SIDE_EXPORT;
+    transfer.phase = RT_PHASE_STREAM;
+    transfer.limits.max_entries = 1U;
+    rex_buf_init(&transfer.pending_body);
+    rex_arena_init(&arena);
+    CHECK(
+        rt_export_send_entry(&transfer, 0U, "one", REX_WIRE_ENTRY_KIND_FILE, 0U, 0, 0U, NULL)
+        == REX_OK
+    );
+    CHECK(
+        rt_export_send_entry(&transfer, 0U, "two", REX_WIRE_ENTRY_KIND_FILE, 0U, 0, 0U, NULL)
+        != REX_OK
+    );
+    decode_error(&transfer, &error, &arena, "transfer_limit_exceeded");
+    rex_arena_reset(&arena);
+    rex_buf_free(&transfer.pending_body);
 }
 
 static void test_export_entry_size_change_warns(void)
@@ -1868,6 +1936,8 @@ int main(void)
     test_decode_error_classification();
     test_source_read_failures();
     test_export_entry_size_change_warns();
+    test_export_entry_limit();
+    test_import_entry_limit();
     test_close_failure_backpressure();
     test_short_write_and_cleanup_error();
     test_parent_creation_failure();

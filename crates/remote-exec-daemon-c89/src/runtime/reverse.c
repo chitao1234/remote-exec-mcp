@@ -1303,6 +1303,7 @@ static void link_teardown(link_state *link);
 static void link_invalidate(link_state *link);
 static void link_close(link_state *link);
 static void detach_sessions(daemon_state *daemon, rex_u64 now);
+static void reattach_owned_sessions(daemon_state *daemon, link_state *link);
 
 static void disconnect_link(daemon_state *daemon, link_state *link)
 {
@@ -1370,6 +1371,7 @@ static rex_result flush_control_reply(daemon_state *daemon, link_state *link, re
             daemon->broker.candidate_link = NULL;
         }
         link->state = REVERSE_DONE;
+        reattach_owned_sessions(daemon, link);
         link->next_ping_ms = rex_now_ms() + (rex_u64)daemon->core->config.liveness_interval_ms;
         link->ping_deadline_ms = 0U;
         link->ping_value = 0U;
@@ -3363,6 +3365,25 @@ static void detach_sessions(daemon_state *daemon, rex_u64 now)
         if (!session_retiring(session) && session->detached_since_ms == 0U)
             session->detached_since_ms = now;
         log_session_event(daemon, REX_LOG_DEBUG, "session detached", session);
+    }
+}
+
+/* A broker reconnect re-adopts its live sessions even when they are not
+   resumed immediately, so retention counts from the latest disconnect. */
+static void reattach_owned_sessions(daemon_state *daemon, link_state *link)
+{
+    exec_session *session;
+
+    if (link == NULL || link->broker_id[0] == '\0')
+        return;
+    for (session = daemon->broker.sessions; session != NULL; session = session->next) {
+        if (session_retiring(session) || session->owner_broker_id[0] == '\0'
+            || !session_owned_by_link(link, session))
+            continue;
+        if (session->detached_since_ms == 0U)
+            continue;
+        session->detached_since_ms = 0U;
+        log_session_event(daemon, REX_LOG_DEBUG, "session reattached", session);
     }
 }
 

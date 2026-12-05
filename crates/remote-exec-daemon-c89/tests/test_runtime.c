@@ -1044,6 +1044,7 @@ static void test_activate_reply_backpressure(void)
     runtime_fixture fixture;
     link_state previous;
     exec_session *session;
+    exec_session *foreign;
     rex_wire_Activate activate;
     rex_buf body;
     rex_u32 id;
@@ -1051,6 +1052,7 @@ static void test_activate_reply_backpressure(void)
 
     fixture_open(&fixture);
     id = blocked_stream(&fixture);
+    snprintf(fixture.link.broker_id, sizeof(fixture.link.broker_id), "owner");
     fixture.core.config.connection_mode = REX_CONNECTION_DIRECT;
     link_init(&previous);
     snprintf(previous.connection, sizeof(previous.connection), "previous");
@@ -1067,6 +1069,10 @@ static void test_activate_reply_backpressure(void)
     );
     session = fixture_session(&fixture);
     session->attachment.opened = 1;
+    snprintf(session->owner_broker_id, sizeof(session->owner_broker_id), "owner");
+    foreign = fixture_session(&fixture);
+    snprintf(foreign->owner_broker_id, sizeof(foreign->owner_broker_id), "other");
+    foreign->detached_since_ms = 1234U;
     memset(&activate, 0, sizeof(activate));
     activate.connection_id = str_of("candidate");
     rex_buf_init(&body);
@@ -1096,7 +1102,8 @@ static void test_activate_reply_backpressure(void)
     CHECK(fixture.daemon.broker.active_link == &fixture.link);
     CHECK(fixture.daemon.broker.candidate_link == NULL);
     CHECK(!session->attachment.opened);
-    CHECK(session->detached_since_ms != 0U);
+    CHECK(session->detached_since_ms == 0U);
+    CHECK(foreign->detached_since_ms == 1234U);
     check_response(&fixture, id, REX_MSG_ACTIVATED);
     session->attachment.opened = 1;
     CHECK(flush_control_reply(&fixture.daemon, &fixture.link, NULL) == REX_OK);

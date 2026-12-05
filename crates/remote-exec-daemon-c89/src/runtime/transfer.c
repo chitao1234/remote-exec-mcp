@@ -1339,6 +1339,17 @@ static rex_result rt_export_send_entry(
 {
     rex_wire_EntryStart entry;
 
+    ++transfer->entries;
+    if (transfer->entries > transfer->limits.max_entries) {
+        rt_fail(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer entry count exceeds the limit",
+            0
+        );
+        return REX_ERR_INVALID;
+    }
     memset(&entry, 0, sizeof(entry));
     entry.root_index = root_index;
     entry.rel_path = rt_str(rel);
@@ -1357,7 +1368,6 @@ static rex_result rt_export_send_entry(
     transfer->pending_kind = REX_MSG_ENTRY_START;
     transfer->pending_data = NULL;
     transfer->pending_len = transfer->pending_body.len;
-    ++transfer->entries;
     return REX_OK;
 }
 
@@ -2396,6 +2406,13 @@ static rex_result rt_import_begin_entry(rex_transfer *transfer, const rex_wire_E
             "invalid_input",
             "bad_request",
             "transfer entry already open"
+        );
+    if (transfer->entries >= transfer->limits.max_entries)
+        return rt_destination_failure(
+            transfer,
+            "resource_exhausted",
+            "transfer_limit_exceeded",
+            "transfer entry count exceeds the limit"
         );
     if (entry->rel_path.len > transfer->limits.max_path_bytes)
         return rt_destination_failure(
