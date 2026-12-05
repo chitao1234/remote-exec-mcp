@@ -145,6 +145,7 @@ static rex_result wait_fd(int fd, int writable, rex_u32 timeout_ms, int *ready, 
 #if defined(REX_NET_TEST)
 static int net_test_force_pending;
 static int net_test_force_timeout;
+static int net_test_force_send_eintr;
 
 void rex_net_test_force_pending(int enabled)
 {
@@ -154,6 +155,19 @@ void rex_net_test_force_pending(int enabled)
 void rex_net_test_force_timeout(int enabled)
 {
     net_test_force_timeout = enabled;
+}
+
+void rex_net_test_force_send_eintr(int enabled)
+{
+    net_test_force_send_eintr = enabled;
+}
+
+static int net_test_take_send_eintr(void)
+{
+    if (!net_test_force_send_eintr)
+        return 0;
+    net_test_force_send_eintr = 0;
+    return 1;
 }
 
 int rex_net_test_wait_timeout(rex_u32 timeout_ms)
@@ -472,10 +486,18 @@ rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sen
             rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
             return REX_ERR_INTERRUPTED;
         }
-        written = send(net->fd, (char *)data, (int)len, 0);
+#if defined(REX_NET_TEST)
+        if (net_test_take_send_eintr()) {
+            written = -1;
+            code = SOCEINTR;
+        } else
+#endif
+        {
+            written = send(net->fd, (char *)data, (int)len, 0);
+            code = written < 0 ? sock_errno() : 0;
+        }
         if (written >= 0)
             break;
-        code = sock_errno();
         if (code == SOCEINTR)
             continue;
         if (code == SOCEWOULDBLOCK) {
@@ -505,6 +527,7 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
     while (offset < len) {
         rex_size chunk = len - offset;
         int written;
+        int code;
 
         if (rex_stop_requested()) {
             rex_error_set(err, REX_ERR_INTERRUPTED, "stop requested");
@@ -512,9 +535,17 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
         }
         if (chunk > REX_OS2_SEND_CHUNK)
             chunk = REX_OS2_SEND_CHUNK;
-        written = send(net->fd, (char *)bytes + offset, (int)chunk, 0);
+#if defined(REX_NET_TEST)
+        if (net_test_take_send_eintr()) {
+            written = -1;
+            code = SOCEINTR;
+        } else
+#endif
+        {
+            written = send(net->fd, (char *)bytes + offset, (int)chunk, 0);
+            code = written < 0 ? sock_errno() : 0;
+        }
         if (written < 0) {
-            int code = sock_errno();
             if (code == SOCEINTR)
                 continue;
             net_fail(err, "socket send failed", code);

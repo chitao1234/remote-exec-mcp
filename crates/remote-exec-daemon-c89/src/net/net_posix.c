@@ -132,6 +132,14 @@ void rex_net_test_force_send_eintr(int enabled)
     net_test_force_send_eintr = enabled;
 }
 
+static int net_test_take_send_eintr(void)
+{
+    if (!net_test_force_send_eintr)
+        return 0;
+    net_test_force_send_eintr = 0;
+    return 1;
+}
+
 int rex_net_test_wait_timeout(rex_u32 timeout_ms)
 {
     rex_net *listener = NULL;
@@ -424,7 +432,7 @@ rex_net_send_partial(rex_net *net, const void *data, rex_size len, rex_size *sen
             return REX_ERR_INTERRUPTED;
         }
 #if defined(REX_NET_TEST)
-        if (net_test_force_send_eintr) {
+        if (net_test_take_send_eintr()) {
             errno = EINTR;
             written = -1;
         } else
@@ -471,7 +479,7 @@ rex_result rex_net_send_all(rex_net *net, const void *data, rex_size len, rex_er
             return REX_ERR_INTERRUPTED;
         }
 #if defined(REX_NET_TEST)
-        if (net_test_force_send_eintr) {
+        if (net_test_take_send_eintr()) {
             errno = EINTR;
             written = -1;
         } else

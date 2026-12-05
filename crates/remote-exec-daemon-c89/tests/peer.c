@@ -77,8 +77,8 @@ static rex_result feed_yamux(rex_yamux *connection, const rex_u8 *data, rex_size
 #define PEER_BROKER_FOREIGN "00000000-0000-4000-8000-0000000000b2"
 #define PEER_DAEMON_NAME "remote-exec-daemon-c89"
 #define PEER_CONFIG_NAME "c89-peer.ini"
-#define CONFIG_WORKDIR_NAME "8901"
-#define REQUEST_WORKDIR_NAME "8902"
+#define CONFIG_WORKDIR_NAME "C89A"
+#define REQUEST_WORKDIR_NAME "C89B"
 #define PEER_CONFIG_SHELL_NAME "c89-peer-shell.sh"
 
 #define PEER_REQUEST_TIMEOUT_MS 2000U

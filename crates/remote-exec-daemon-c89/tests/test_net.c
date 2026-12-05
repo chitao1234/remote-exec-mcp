@@ -325,7 +325,10 @@ static void test_stop_before_calls(void)
     rex_net_test_force_pending(0);
 
     reset_stop();
+    rex_error_clear(&err);
     result = rex_net_listen("127.0.0.1", 0U, &listener, &port, &err);
+    if (result != REX_OK)
+        fprintf(stderr, "stop listener creation error: %s\n", err.message);
     check(result == REX_OK, "stop listener create");
     if (result == REX_OK) {
         request_stop();
@@ -344,6 +347,29 @@ static void test_stop_before_calls(void)
     result = rex_net_wait_writable(client, 100U, &err);
     check(result == REX_ERR_INTERRUPTED, "stop before wait_writable");
     reset_stop();
+    rex_net_close(client);
+    rex_net_close(server);
+}
+
+static void test_send_eintr_retry(void)
+{
+    rex_net *client = NULL;
+    rex_net *server = NULL;
+    rex_error err;
+    rex_result result;
+    rex_size sent = 0U;
+
+    if (!make_pair(&client, &server))
+        return;
+    reset_stop();
+    rex_net_test_force_send_eintr(1);
+    result = rex_net_send_partial(client, "x", 1U, &sent, &err);
+    check(result == REX_OK, "send_partial retries EINTR");
+    check(sent == 1U, "send_partial reports progress after EINTR");
+    rex_net_test_force_send_eintr(1);
+    result = rex_net_send_all(client, "x", 1U, &err);
+    check(result == REX_OK, "send_all retries EINTR");
+    rex_net_test_force_send_eintr(0);
     rex_net_close(client);
     rex_net_close(server);
 }
@@ -377,28 +403,6 @@ static long elapsed_ms(const struct timeval *start, const struct timeval *end)
 {
     return (long)(end->tv_sec - start->tv_sec) * 1000L
            + (long)(end->tv_usec - start->tv_usec) / 1000L;
-}
-
-static void test_send_eintr_stop(void)
-{
-    rex_net *client = NULL;
-    rex_net *server = NULL;
-    rex_error err;
-    rex_result result;
-    rex_size sent = 0U;
-
-    if (!make_pair(&client, &server))
-        return;
-    request_stop();
-    rex_net_test_force_send_eintr(1);
-    result = rex_net_send_partial(client, "x", 1U, &sent, &err);
-    check(result == REX_ERR_INTERRUPTED, "send_partial EINTR stop");
-    result = rex_net_send_all(client, "x", 1U, &err);
-    check(result == REX_ERR_INTERRUPTED, "send_all EINTR stop");
-    rex_net_test_force_send_eintr(0);
-    reset_stop();
-    rex_net_close(client);
-    rex_net_close(server);
 }
 
 static void test_eintr_stop(void)
@@ -525,8 +529,8 @@ int main(void)
     test_close_null();
     test_invalid_arguments();
     test_stop_before_calls();
+    test_send_eintr_retry();
 #if defined(REX_PLATFORM_POSIX)
-    test_send_eintr_stop();
     test_eintr_stop();
 #elif defined(REX_PLATFORM_OS2)
     test_os2_blocking_stop();
