@@ -258,6 +258,54 @@ struct rex_proc {
     rex_bool output_finish;
 };
 
+static void proc_lock(rex_proc *proc)
+{
+    int rc = pthread_mutex_lock(&proc->mutex);
+
+    if (rc != 0)
+        log_posix_failure(__FILE__, __LINE__, "pthread_mutex_lock", rc, 0UL);
+}
+
+static void proc_unlock(rex_proc *proc)
+{
+    int rc = pthread_mutex_unlock(&proc->mutex);
+
+    if (rc != 0)
+        log_posix_failure(__FILE__, __LINE__, "pthread_mutex_unlock", rc, 0UL);
+}
+
+static void proc_cond_wait(rex_proc *proc)
+{
+    int rc = pthread_cond_wait(&proc->cond, &proc->mutex);
+
+    if (rc != 0)
+        log_posix_failure(__FILE__, __LINE__, "pthread_cond_wait", rc, 0UL);
+}
+
+static void proc_cond_broadcast(rex_proc *proc)
+{
+    int rc = pthread_cond_broadcast(&proc->cond);
+
+    if (rc != 0)
+        log_posix_failure(__FILE__, __LINE__, "pthread_cond_broadcast", rc, 0UL);
+}
+
+static void proc_cond_signal(rex_proc *proc)
+{
+    int rc = pthread_cond_signal(&proc->cond);
+
+    if (rc != 0)
+        log_posix_failure(__FILE__, __LINE__, "pthread_cond_signal", rc, 0UL);
+}
+
+static void proc_mutex_destroy(rex_proc *proc)
+{
+    int rc = pthread_mutex_destroy(&proc->mutex);
+
+    if (rc != 0)
+        log_posix_failure(__FILE__, __LINE__, "pthread_mutex_destroy", rc, 0UL);
+}
+
 /* LinuxThreads associates a child with the thread that forked it. Reap on
    the port owner thread (the same thread that calls rex_spawn), not in a
    worker waiter thread. */
@@ -322,9 +370,9 @@ static rex_bool proc_is_stopping(rex_proc *proc)
 {
     rex_bool stopping;
 
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     stopping = proc->stopping;
-    pthread_mutex_unlock(&proc->mutex);
+    proc_unlock(proc);
     return stopping;
 }
 
@@ -531,9 +579,9 @@ static rex_bool proc_output_finish(rex_proc *proc)
 {
     rex_bool finish;
 
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     finish = proc->output_finish;
-    pthread_mutex_unlock(&proc->mutex);
+    proc_unlock(proc);
     return finish;
 }
 
@@ -541,18 +589,18 @@ void rex_proc_finish_output(rex_proc *proc)
 {
     if (proc == NULL)
         return;
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     proc->output_finish = REX_TRUE;
-    pthread_mutex_unlock(&proc->mutex);
+    proc_unlock(proc);
 }
 
 static rex_bool proc_stdin_abort(rex_proc *proc)
 {
     rex_bool abort;
 
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     abort = proc->stdin_abort;
-    pthread_mutex_unlock(&proc->mutex);
+    proc_unlock(proc);
     return abort;
 }
 
@@ -754,23 +802,23 @@ static void *writer_main(void *argument)
         rex_bool closed;
 
         rex_buf_init(&batch);
-        pthread_mutex_lock(&proc->mutex);
+        proc_lock(proc);
         while (!proc->stdin_closed && proc->stdin_queue.len == 0)
-            pthread_cond_wait(&proc->cond, &proc->mutex);
+            proc_cond_wait(proc);
         if (proc->stdin_queue.len != 0U) {
             batch = proc->stdin_queue;
             rex_buf_init(&proc->stdin_queue);
         }
         closed = proc->stdin_closed;
-        pthread_mutex_unlock(&proc->mutex);
+        proc_unlock(proc);
 
         if (batch.len != 0U) {
             int ok = write_batch(proc, batch.data, batch.len);
             rex_buf_free(&batch);
             if (!ok) {
-                pthread_mutex_lock(&proc->mutex);
+                proc_lock(proc);
                 proc->stdin_closed = REX_TRUE;
-                pthread_mutex_unlock(&proc->mutex);
+                proc_unlock(proc);
                 closed = REX_TRUE;
             }
         }
@@ -817,12 +865,12 @@ static void proc_terminate(rex_proc *proc)
 
     if (proc == NULL)
         return;
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     proc->stdin_closed = REX_TRUE;
     proc->stdin_abort = REX_TRUE;
     pid = proc->pid;
-    pthread_cond_broadcast(&proc->cond);
-    pthread_mutex_unlock(&proc->mutex);
+    proc_cond_broadcast(proc);
+    proc_unlock(proc);
     kill_group(pid);
 }
 
@@ -830,12 +878,12 @@ static void proc_cancel_io(rex_proc *proc)
 {
     if (proc == NULL)
         return;
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     proc->stopping = REX_TRUE;
     proc->stdin_closed = REX_TRUE;
     proc->stdin_abort = REX_TRUE;
-    pthread_cond_broadcast(&proc->cond);
-    pthread_mutex_unlock(&proc->mutex);
+    proc_cond_broadcast(proc);
+    proc_unlock(proc);
     rex_source_cancel(proc->source);
 }
 
@@ -845,13 +893,13 @@ static void proc_cancel(rex_proc *proc)
 
     if (proc == NULL)
         return;
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     proc->stopping = REX_TRUE;
     proc->stdin_closed = REX_TRUE;
     proc->stdin_abort = REX_TRUE;
     pid = proc->pid;
-    pthread_cond_broadcast(&proc->cond);
-    pthread_mutex_unlock(&proc->mutex);
+    proc_cond_broadcast(proc);
+    proc_unlock(proc);
     kill_group(pid);
     rex_source_cancel(proc->source);
 }
@@ -1156,7 +1204,7 @@ rex_spawn(rex_port *port, const rex_spawn_req *req, rex_u64 token, rex_proc **ou
                 );
             close_fd(&proc->stdin_fd);
             close_fd(&proc->output_fd);
-            pthread_mutex_destroy(&proc->mutex);
+            proc_mutex_destroy(proc);
             snprintf(
                 posix_error_text,
                 sizeof(posix_error_text),
@@ -1217,16 +1265,16 @@ rex_result rex_stdin_submit(rex_proc *proc, const void *data, rex_size len, rex_
         rex_error_set(err, REX_ERR_INVALID, "invalid stdin submit");
         return REX_ERR_INVALID;
     }
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     if (proc->stdin_closed) {
-        pthread_mutex_unlock(&proc->mutex);
+        proc_unlock(proc);
         rex_error_set(err, REX_ERR_CLOSED, "stdin is closed");
         return REX_ERR_CLOSED;
     }
     result = rex_buf_append(&proc->stdin_queue, data, len, err);
     if (result == REX_OK)
-        pthread_cond_signal(&proc->cond);
-    pthread_mutex_unlock(&proc->mutex);
+        proc_cond_signal(proc);
+    proc_unlock(proc);
     return result;
 }
 
@@ -1234,10 +1282,10 @@ void rex_stdin_close(rex_proc *proc)
 {
     if (proc == NULL)
         return;
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     proc->stdin_closed = REX_TRUE;
-    pthread_cond_broadcast(&proc->cond);
-    pthread_mutex_unlock(&proc->mutex);
+    proc_cond_broadcast(proc);
+    proc_unlock(proc);
 }
 
 void rex_proc_interrupt(rex_proc *proc)
@@ -1246,9 +1294,9 @@ void rex_proc_interrupt(rex_proc *proc)
 
     if (proc == NULL)
         return;
-    pthread_mutex_lock(&proc->mutex);
+    proc_lock(proc);
     pid = proc->pid;
-    pthread_mutex_unlock(&proc->mutex);
+    proc_unlock(proc);
     if (pid <= 0)
         return;
     if (kill(-pid, SIGINT) != 0) {
