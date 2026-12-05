@@ -239,6 +239,7 @@ static void test_source_error_paths(void)
     rex_error err;
     rex_size written = 1U;
     rex_size capacity = 1U;
+    rex_u8 output[4];
     static const rex_u8 euro[] = {0xE2U, 0x82U, 0xACU};
 
     rex_error_clear(&err);
@@ -264,6 +265,8 @@ static void test_source_error_paths(void)
     CHECK(rex_source_submit(source, 3U) == REX_ERR_INVALID);
     CHECK(rex_source_read(NULL, 0U, NULL, 0U, &view) == 0U);
     CHECK(rex_source_read(source, 0U, NULL, 1U, &view) == 0U);
+    CHECK(rex_source_read(source, 3U, output, sizeof(euro), &view) == 0U);
+    CHECK(view.next_offset == 2U);
     rex_source_retain(NULL);
 
     CHECK(rex_source_open(&closed, loop, 2U, 4U, &err) == REX_OK);
@@ -272,6 +275,83 @@ static void test_source_error_paths(void)
     CHECK(rex_source_writable(closed, 4U, &capacity, 0U) == REX_ERR_CLOSED);
     rex_source_release(source);
     rex_source_release(closed);
+    rex_loop_close(loop);
+}
+
+static void test_source_write_edges_and_cancel(void)
+{
+    static const rex_u8 two_byte[] = {0xC2U, 0xA2U};
+    static const rex_u8 four_byte[] = {0xF0U, 0x9FU, 0x98U, 0x80U};
+    rex_loop *loop = NULL;
+    rex_source *source = NULL;
+    rex_source *small = NULL;
+    rex_source *cancelled = NULL;
+    rex_source_view view;
+    rex_error err;
+    rex_size written = 1U;
+    rex_size available = 1U;
+    rex_u8 output[4];
+
+    rex_error_clear(&err);
+    CHECK(rex_loop_open(&loop, &err) == REX_OK);
+    if (loop == NULL)
+        return;
+    CHECK(rex_source_open(&source, loop, 1U, sizeof(output), &err) == REX_OK);
+    if (source == NULL) {
+        rex_loop_close(loop);
+        return;
+    }
+
+    CHECK(rex_source_write(NULL, "x", 1U, &written) == REX_ERR_INVALID);
+    CHECK(rex_source_write(source, NULL, 0U, &written) == REX_OK);
+    CHECK(written == 0U);
+    CHECK(rex_source_write(source, NULL, 1U, &written) == REX_ERR_INVALID);
+    CHECK(rex_source_write(source, "x", 0U, &written) == REX_OK);
+    CHECK(written == 0U);
+
+    CHECK(rex_source_write_text(source, two_byte, sizeof(two_byte), &written, 0U) == REX_OK);
+    CHECK(written == sizeof(two_byte));
+    CHECK(
+        rex_source_write_text(source, four_byte, sizeof(four_byte), &written, 0U) == REX_ERR_AGAIN
+    );
+    CHECK(written == 0U);
+    CHECK(rex_source_submit(source, sizeof(two_byte)) == REX_OK);
+    CHECK(rex_source_writable(source, sizeof(output), &available, 0U) == REX_OK);
+    CHECK(available == sizeof(output));
+    CHECK(rex_source_write_text(source, four_byte, sizeof(four_byte), &written, 0U) == REX_OK);
+    CHECK(written == sizeof(four_byte));
+    CHECK(
+        rex_source_read(source, sizeof(two_byte), output, sizeof(output), &view) == sizeof(output)
+    );
+    CHECK(memcmp(output, four_byte, sizeof(output)) == 0);
+    CHECK(
+        view.earliest_offset == sizeof(two_byte)
+        && view.next_offset == sizeof(two_byte) + sizeof(four_byte)
+    );
+    rex_source_release(source);
+
+    CHECK(rex_source_open(&small, loop, 2U, 3U, &err) == REX_OK);
+    if (small != NULL) {
+        CHECK(
+            rex_source_write_text(small, four_byte, sizeof(four_byte), &written, 0U)
+            == REX_ERR_INVALID
+        );
+        CHECK(written == 0U);
+        rex_source_release(small);
+    }
+
+    CHECK(rex_source_open(&cancelled, loop, 3U, 4U, &err) == REX_OK);
+    if (cancelled != NULL) {
+        rex_source_cancel(cancelled);
+        CHECK(rex_source_write(cancelled, "x", 1U, &written) == REX_ERR_CLOSED);
+        CHECK(rex_source_writable(cancelled, 4U, &available, 0U) == REX_ERR_CLOSED);
+        rex_source_finish(cancelled, REX_OK, REX_SOURCE_ERROR_NONE, 0UL);
+        rex_source_exited(cancelled, 0, 0, REX_OK, 0UL);
+        (void)rex_source_read(cancelled, 0U, NULL, 0U, &view);
+        CHECK(view.capture == REX_CAPTURE_CANCELLED);
+        CHECK(view.process == REX_PROCESS_EXITED);
+        rex_source_release(cancelled);
+    }
     rex_loop_close(loop);
 }
 
@@ -786,6 +866,7 @@ int main(void)
     test_time();
     test_sources();
     test_source_error_paths();
+    test_source_write_edges_and_cancel();
     test_config();
     test_workdir_error_bounds();
     test_fs_errors();

@@ -296,6 +296,40 @@ done:
     rex_block_pool_free(&pool);
 }
 
+static void test_source_writable_timeout_and_clamp(void)
+{
+    rex_loop *loop = NULL;
+    rex_source *source = NULL;
+    rex_error error;
+    rex_size written = 0U;
+    rex_size available = 0U;
+    rex_time start;
+
+    rex_error_clear(&error);
+    CHECK(rex_loop_open(&loop, &error) == REX_OK);
+    if (loop == NULL)
+        return;
+    CHECK(rex_source_open(&source, loop, 1U, 4U, &error) == REX_OK);
+    if (source == NULL) {
+        rex_loop_close(loop);
+        return;
+    }
+    CHECK(rex_source_writable(source, 2U, &available, 0U) == REX_OK);
+    CHECK(available == 2U);
+    CHECK(rex_source_write(source, "full", 4U, &written) == REX_OK && written == 4U);
+    start = rex_time_now();
+    CHECK(rex_source_writable(source, 4U, &available, 50U) == REX_ERR_AGAIN);
+    CHECK(available == 0U);
+    CHECK(rex_duration_value(rex_time_since(start, rex_time_now())) < 1000U);
+    written = 1U;
+    start = rex_time_now();
+    CHECK(rex_source_write_text(source, "x", 1U, &written, 50U) == REX_ERR_AGAIN);
+    CHECK(written == 0U);
+    CHECK(rex_duration_value(rex_time_since(start, rex_time_now())) < 1000U);
+    rex_source_release(source);
+    rex_loop_close(loop);
+}
+
 typedef struct {
     rex_loop *loop;
     rex_result result;
@@ -635,6 +669,7 @@ int rex_test_port_shared_run(void)
     failures = 0;
     test_capture_close_and_exit();
     test_detached_stdin_release();
+    test_source_writable_timeout_and_clamp();
     test_loop_owner_guard();
     test_spawn_owner_guard();
     test_source_failure_notice();
