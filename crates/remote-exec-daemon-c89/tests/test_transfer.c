@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <stdlib.h>
 #include "rex/rex_fs.h"
+#include "rex/rex_platform.h"
 
 static int fail_error_encoding;
 static int fail_complete_encoding;
@@ -2002,6 +2003,128 @@ static void test_entry_size_is_an_initial_hint(void)
     CHECK(rmdir(directory) == 0);
 }
 
+static void test_path_component_rules(void)
+{
+    char long_name[257];
+
+    CHECK(rt_component_valid("a", 0));
+    CHECK(rt_component_valid("a.b", 0));
+    CHECK(rt_component_valid("...", 0));
+    CHECK(!rt_component_valid("", 0));
+    CHECK(!rt_component_valid(".", 0));
+    CHECK(!rt_component_valid("..", 0));
+    CHECK(!rt_component_valid("a/b", 0));
+    memset(long_name, 'a', sizeof(long_name) - 1U);
+    long_name[sizeof(long_name) - 1U] = '\0';
+    CHECK(!rt_component_valid(long_name, 0));
+
+#if defined(REX_PLATFORM_OS2)
+    CHECK(!rt_component_valid("a\\b", 0));
+    CHECK(!rt_component_valid("a:b", 0));
+    CHECK(!rt_component_valid("name.", 0));
+    CHECK(!rt_component_valid("name ", 0));
+    CHECK(rt_reserved_name("CON"));
+    CHECK(rt_reserved_name("con.txt"));
+    CHECK(rt_reserved_name("LPT1"));
+    CHECK(!rt_reserved_name("COM0"));
+    CHECK(!rt_reserved_name("LPT10"));
+    CHECK(!rt_reserved_name("plain"));
+#endif
+}
+
+static rex_transfer *open_import_raw(test_io *state, rex_wire_ImportOpen *open)
+{
+    rex_transfer *transfer = NULL;
+    rex_transfer_io io;
+    rex_transfer_limits limits;
+
+    memset(&io, 0, sizeof(io));
+    io.ctx = state;
+    io.send = send_frame;
+    memset(&limits, 0, sizeof(limits));
+    limits.max_path_bytes = 4095U;
+    limits.max_entries = 64U;
+    limits.max_archive_bytes = limits.max_entry_bytes = 1024U * 1024U;
+    limits.max_envelope_bytes = 1024U * 1024U;
+    CHECK(
+        rex_transfer_import_open(&transfer, &io, 1U, 0U, "daemon", "instance", open, &limits, NULL)
+        == REX_OK
+    );
+    CHECK(transfer != NULL);
+    return transfer;
+}
+
+static void test_import_open_rejections(void)
+{
+    test_io io;
+    rex_wire_ImportOpen open;
+    rex_wire_Root roots[2];
+    rex_wire_ErrorReply error;
+    rex_arena arena;
+    rex_transfer *transfer;
+    char bad_utf8[] = {(char)0xC0, (char)0x80};
+
+    memset(&io, 0, sizeof(io));
+    memset(&open, 0, sizeof(open));
+    memset(roots, 0, sizeof(roots));
+    roots[0].name = rt_str("first");
+    roots[0].kind = REX_WIRE_ROOT_KIND_FILE;
+    roots[1].name = rt_str("second");
+    roots[1].kind = REX_WIRE_ROOT_KIND_FILE;
+    open.transfer_id = rt_str("reject-test");
+    open.destination = rt_str("/tmp");
+    open.mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    open.overwrite = REX_WIRE_TRANSFER_OVERWRITE_MERGE;
+    open.create_parent = REX_TRUE;
+    open.roots.items = &roots[0];
+    open.roots.count = 1U;
+    open.source_endpoint_id = rt_str("other/instance");
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+
+    rex_arena_init(&arena);
+
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_ZSTD;
+    transfer = open_import_raw(&io, &open);
+    decode_error(transfer, &error, &arena, "transfer_compression_unsupported");
+    rex_transfer_free(transfer);
+    open.compression = REX_WIRE_TRANSFER_COMPRESSION_NONE;
+
+    open.roots.count = 0U;
+    transfer = open_import_raw(&io, &open);
+    decode_error(transfer, &error, &arena, "transfer_limit_exceeded");
+    rex_transfer_free(transfer);
+    open.roots.count = 1U;
+
+    open.destination = rt_str("relative");
+    transfer = open_import_raw(&io, &open);
+    decode_error(transfer, &error, &arena, "transfer_path_not_absolute");
+    rex_transfer_free(transfer);
+    open.destination = rt_str("/tmp");
+
+    open.destination.data = bad_utf8;
+    open.destination.len = sizeof(bad_utf8);
+    transfer = open_import_raw(&io, &open);
+    decode_error(transfer, &error, &arena, "transfer_destination_unsupported");
+    rex_transfer_free(transfer);
+    open.destination = rt_str("/tmp");
+
+    open.roots.items = roots;
+    open.roots.count = 2U;
+    open.mode = REX_WIRE_TRANSFER_MODE_EXACT;
+    transfer = open_import_raw(&io, &open);
+    decode_error(transfer, &error, &arena, "bad_request");
+    rex_transfer_free(transfer);
+
+    roots[1].name = rt_str("first");
+    open.mode = REX_WIRE_TRANSFER_MODE_INTO_DIRECTORY;
+    open.roots.count = 2U;
+    transfer = open_import_raw(&io, &open);
+    decode_error(transfer, &error, &arena, "transfer_destination_exists");
+    rex_transfer_free(transfer);
+
+    rex_arena_reset(&arena);
+}
+
 int main(void)
 {
     RUN_TEST(test_error_delivery);
@@ -2030,6 +2153,8 @@ int main(void)
     RUN_TEST(test_destination_symlink_policy);
     RUN_TEST(test_resolve_destination_entry);
     RUN_TEST(test_import_does_not_traverse_inner_symlink);
+    RUN_TEST(test_path_component_rules);
+    RUN_TEST(test_import_open_rejections);
     puts("transfer tests passed");
     return 0;
 }

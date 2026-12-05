@@ -1,5 +1,7 @@
 # OS/2 test list for run-tests: name command
+self-test remote-exec-daemon-c89.exe --self-test
 core  c89-test-core.exe
+runtime c89-test-runtime.exe
 wire  c89-test-wire.exe
 yamux c89-test-yamux.exe
 peer  c89-peer.exe

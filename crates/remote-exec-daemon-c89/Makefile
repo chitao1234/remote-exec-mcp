@@ -219,7 +219,15 @@ OS2_NET_TEST_SRCS = tests/test_net.c src/core/error.c src/core/buf.c src/core/lo
 OS2_NET_TEST_OBJS = \
 	$(patsubst %.c,$(OS2_NET_TEST_OBJ_DIR)/%.o,$(OS2_NET_TEST_SRCS))
 OS2_NET_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-net.exe
-OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN) $(OS2_DOSERROR_TEST_BIN) $(OS2_DOSERROR_PROBE_BIN) $(OS2_NET_TEST_BIN)
+OS2_RUNTIME_TEST_OBJ_DIR = $(BUILD_DIR)/os2-runtime-test/obj
+OS2_RUNTIME_TEST_CFLAGS = $(OS2_TEST_CFLAGS)
+OS2_RUNTIME_TEST_SRCS = tests/test_runtime.c $(CORE_SRCS) $(WIRE_SRCS) $(MUX_SRCS) \
+	src/runtime/transfer.c src/port/fake/port_fake.c src/core/mutex_fake.c \
+	src/port/os2/fs_os2.c src/port/os2/encoding_os2.c $(NET_OS2_SRCS)
+OS2_RUNTIME_TEST_OBJS = \
+	$(patsubst %.c,$(OS2_RUNTIME_TEST_OBJ_DIR)/%.o,$(OS2_RUNTIME_TEST_SRCS))
+OS2_RUNTIME_TEST_BIN = $(OS2_TEST_BIN_DIR)/c89-test-runtime.exe
+OS2_TEST_BINS = $(OS2_TEST_CORE_BIN) $(OS2_TEST_WIRE_BIN) $(OS2_TEST_YAMUX_BIN) $(OS2_PEER_BIN) $(OS2_RUNTIME_TEST_BIN) $(OS2_DOSERROR_TEST_BIN) $(OS2_DOSERROR_PROBE_BIN) $(OS2_NET_TEST_BIN)
 
 RUNNER_SRCS = \
 	src/core/source.c \
@@ -385,6 +393,18 @@ $(OS2_TEST_WIRE_BIN): $(OS2_TEST_WIRE_OBJS)
 	@mkdir -p $(dir $@)
 	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
 	@for f in $(OS2_TEST_WIRE_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@printf 'lib os2386\n' >> $@.lnk
+	$(WLINK) @$@.lnk
+
+$(OS2_RUNTIME_TEST_OBJ_DIR)/%.o: %.c $(OS2TK_INCLUDE)/.stamp $(REX_BUILD_METADATA_HEADER)
+	@mkdir -p $(dir $@)
+	$(WCC) $(OS2_RUNTIME_TEST_CFLAGS) $(OS2_DEP_FLAGS) -fo=$@ $<
+
+$(OS2_RUNTIME_TEST_BIN): $(OS2_RUNTIME_TEST_OBJS) $(OS2_NET_LIBS)
+	@mkdir -p $(dir $@)
+	@printf 'system os2v2\nname %s\n' '$@' > $@.lnk
+	@for f in $(OS2_RUNTIME_TEST_OBJS); do printf 'file %s\n' "$$f" >> $@.lnk; done
+	@for f in $(OS2_NET_LIBS); do printf 'lib %s\n' "$$f" >> $@.lnk; done
 	@printf 'lib os2386\n' >> $@.lnk
 	$(WLINK) @$@.lnk
 

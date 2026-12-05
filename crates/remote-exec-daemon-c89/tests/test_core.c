@@ -182,6 +182,18 @@ static void test_time(void)
     CHECK(rex_time_ms(rex_time_extend_u32(0x00000010U, &last, &epoch)) == 0x100000010U);
     CHECK(rex_time_ms(rex_time_extend_u32(0x00000100U, &last, &epoch)) == 0x100000100U);
     CHECK(rex_time_ms(rex_time_extend_u32(0x000000FFU, &last, &epoch)) == 0x100000100U);
+
+    /* A decrease of exactly 0x80000000 is clamped, not wrapped. */
+    last = 0x90000000U;
+    epoch = 0U;
+    CHECK(rex_time_ms(rex_time_extend_u32(0x10000000U, &last, &epoch)) == 0x90000000U);
+    CHECK(last == 0x90000000U);
+    last = 0x90000000U;
+    epoch = 0U;
+    CHECK(
+        rex_time_ms(rex_time_extend_u32(0x0FFFFFFFU, &last, &epoch))
+        == REX_U64_C(0x100000000) + 0x0FFFFFFFU
+    );
 }
 
 static void test_stop_reason_names(void)

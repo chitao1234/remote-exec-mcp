@@ -2916,6 +2916,97 @@ static void test_broker_allowed(void)
     CHECK(broker_allowed(&config, str_of(other)) == 1);
 }
 
+static void test_hello_rejections(void)
+{
+    runtime_fixture fixture;
+    rex_wire_Hello hello;
+    rex_buf body;
+    rex_buf preface;
+    rex_u8 major[2];
+    char long_id[128];
+
+    fixture_open(&fixture);
+    CHECK(rex_yamux_open_stream(fixture.link.mux, &fixture.link.control_id, NULL) == REX_OK);
+    rex_yamux_discard_output(fixture.link.mux);
+    rex_buf_init(&body);
+    rex_buf_init(&preface);
+
+    CHECK(
+        handle_hello(&fixture.daemon, &fixture.link, view_of("short", 5U), NULL) == REX_ERR_INVALID
+    );
+
+    major[0] = (rex_u8)REX_PROTOCOL_MAJOR;
+    major[1] = 0U;
+    CHECK(rex_buf_append(&preface, "BADMAGIC", 8U, NULL) == REX_OK);
+    CHECK(rex_buf_append(&preface, major, sizeof(major), NULL) == REX_OK);
+    CHECK(
+        handle_hello(&fixture.daemon, &fixture.link, view_of(preface.data, preface.len), NULL)
+        == REX_ERR_INVALID
+    );
+    rex_buf_clear(&preface);
+
+    CHECK(rex_buf_append(&preface, REX_PROTOCOL_MAGIC, 8U, NULL) == REX_OK);
+    major[0] = (rex_u8)(REX_PROTOCOL_MAJOR + 1U);
+    CHECK(rex_buf_append(&preface, major, sizeof(major), NULL) == REX_OK);
+    CHECK(
+        handle_hello(&fixture.daemon, &fixture.link, view_of(preface.data, preface.len), NULL)
+        == REX_ERR_INVALID
+    );
+    rex_buf_clear(&preface);
+
+    memset(&hello, 0, sizeof(hello));
+    hello.min_minor = 0U;
+    hello.max_minor = 2U;
+    hello.broker_id = str_of("");
+    CHECK(rex_wire_Hello_write(&body, &hello, 0U, NULL) == REX_OK);
+    CHECK(rex_buf_append(&preface, REX_PROTOCOL_MAGIC, 8U, NULL) == REX_OK);
+    major[0] = (rex_u8)REX_PROTOCOL_MAJOR;
+    major[1] = 0U;
+    CHECK(rex_buf_append(&preface, major, sizeof(major), NULL) == REX_OK);
+    CHECK(rex_buf_append(&preface, body.data, body.len, NULL) == REX_OK);
+    CHECK(
+        handle_hello(&fixture.daemon, &fixture.link, view_of(preface.data, preface.len), NULL)
+        == REX_ERR_INVALID
+    );
+    rex_buf_clear(&preface);
+    rex_buf_clear(&body);
+
+    memset(long_id, 'a', sizeof(long_id) - 1U);
+    long_id[sizeof(long_id) - 1U] = '\0';
+    hello.broker_id = str_of(long_id);
+    CHECK(rex_wire_Hello_write(&body, &hello, 0U, NULL) == REX_OK);
+    CHECK(rex_buf_append(&preface, REX_PROTOCOL_MAGIC, 8U, NULL) == REX_OK);
+    CHECK(rex_buf_append(&preface, major, sizeof(major), NULL) == REX_OK);
+    CHECK(rex_buf_append(&preface, body.data, body.len, NULL) == REX_OK);
+    CHECK(
+        handle_hello(&fixture.daemon, &fixture.link, view_of(preface.data, preface.len), NULL)
+        == REX_ERR_INVALID
+    );
+
+    rex_buf_free(&body);
+    rex_buf_free(&preface);
+    fixture_close(&fixture);
+}
+
+static void test_backoff_and_stop_mapping(void)
+{
+    rex_core core;
+
+    CHECK(next_backoff(REVERSE_RECONNECT_MIN_MS) == REVERSE_RECONNECT_MIN_MS * 2U);
+    CHECK(next_backoff(REVERSE_RECONNECT_MAX_MS / 2U) == REVERSE_RECONNECT_MAX_MS);
+    CHECK(next_backoff(REVERSE_RECONNECT_MAX_MS) == REVERSE_RECONNECT_MAX_MS);
+    CHECK(next_backoff(0U) == 0U);
+
+    memset(&core, 0, sizeof(core));
+    core.stop_reason = REX_STOP_NONE;
+    CHECK(stop_result(&core, REX_ERR_INTERRUPTED));
+    CHECK(core.stop_reason == REX_STOP_SIGNAL);
+    core.stop_reason = REX_STOP_NONE;
+    CHECK(!stop_result(&core, REX_OK));
+    CHECK(!stop_result(&core, REX_ERR_IO));
+    CHECK(core.stop_reason == REX_STOP_NONE);
+}
+
 int main(void)
 {
     test_capture_event_order();
@@ -2956,6 +3047,8 @@ int main(void)
     test_resume_rejects_split_character();
     test_transfer_data_credit_once();
     test_shutdown_releases_source_ownership();
+    test_hello_rejections();
+    test_backoff_and_stop_mapping();
     puts("runtime tests passed");
     return 0;
 }
