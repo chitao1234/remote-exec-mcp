@@ -693,6 +693,316 @@ static void test_file_request_legacy_limits(void)
     rex_buf_free(&body);
 }
 
+static void tlv_put_u64(rex_buf *out, rex_u32 id, rex_u64 value)
+{
+    rex_size payload = rex_uvarint_size(value);
+
+    CHECK(rex_wire_field_header(out, id, payload, NULL) == REX_OK);
+    CHECK(rex_uvarint_write(out, value, NULL) == REX_OK);
+}
+
+static void tlv_put_bytes(rex_buf *out, rex_u32 id, const void *data, rex_size len)
+{
+    CHECK(rex_wire_field_header(out, id, len, NULL) == REX_OK);
+    CHECK(rex_buf_append(out, data, len, NULL) == REX_OK);
+}
+
+static void test_tlv_malformed(void)
+{
+    rex_tlv_reader reader;
+    rex_tlv_field field;
+    rex_error err;
+    static const rex_u8 zero_id[] = {0x00U, 0x00U};
+    static const rex_u8 huge_id[] = {0x80U, 0x80U, 0x80U, 0x80U, 0x10U, 0x00U};
+    static const rex_u8 truncated_id[] = {0x80U};
+    static const rex_u8 truncated_len[] = {0x01U, 0x80U};
+    static const rex_u8 truncated_payload[] = {0x01U, 0x02U, 0xAAU};
+    static const rex_u8 valid[] = {0x01U, 0x01U, 0xAAU};
+
+    rex_error_clear(&err);
+    rex_tlv_reader_init(&reader, view_of(zero_id, sizeof(zero_id)));
+    CHECK(rex_tlv_next(&reader, &field, &err) == REX_TLV_INVALID);
+    rex_tlv_reader_init(&reader, view_of(huge_id, sizeof(huge_id)));
+    CHECK(rex_tlv_next(&reader, &field, &err) == REX_TLV_INVALID);
+    rex_tlv_reader_init(&reader, view_of(truncated_id, sizeof(truncated_id)));
+    CHECK(rex_tlv_next(&reader, &field, &err) == REX_TLV_INVALID);
+    rex_tlv_reader_init(&reader, view_of(truncated_len, sizeof(truncated_len)));
+    CHECK(rex_tlv_next(&reader, &field, &err) == REX_TLV_INVALID);
+    rex_tlv_reader_init(&reader, view_of(truncated_payload, sizeof(truncated_payload)));
+    CHECK(rex_tlv_next(&reader, &field, &err) == REX_TLV_INVALID);
+    rex_tlv_reader_init(&reader, view_of(valid, sizeof(valid)));
+    CHECK(rex_tlv_next(&reader, &field, &err) == REX_TLV_FIELD);
+    CHECK(field.id == 1U && field.len == 1U && field.payload[0] == 0xAAU);
+    CHECK(rex_tlv_next(&reader, &field, &err) == REX_TLV_END);
+}
+
+static void test_uvarint_edges(void)
+{
+    rex_u8 buffer[10];
+    rex_size offset;
+    rex_u64 value;
+    rex_buf out;
+    static const rex_u8 trailing[] = {0x01U, 0x00U};
+
+    rex_error_clear(NULL);
+    CHECK(rex_uvarint_decode(view_of(trailing, sizeof(trailing)), &value, NULL) == REX_ERR_INVALID);
+    CHECK(rex_uvarint_size(0U) == 1U);
+    CHECK(rex_uvarint_size(127U) == 1U);
+    CHECK(rex_uvarint_size(128U) == 2U);
+    CHECK(rex_uvarint_size(0xFFFFFFFFFFFFFFFFULL) == 10U);
+    memset(buffer, 0xFFU, sizeof(buffer));
+    buffer[9] = 0x01U;
+    offset = 0U;
+    CHECK(rex_uvarint_read(buffer, sizeof(buffer), &offset, &value, NULL) == REX_OK);
+    CHECK(value == 0xFFFFFFFFFFFFFFFFULL && offset == sizeof(buffer));
+    offset = 0U;
+    CHECK(rex_uvarint_read(buffer, sizeof(buffer) - 1U, &offset, &value, NULL) == REX_ERR_INVALID);
+    rex_buf_init(&out);
+    CHECK(rex_uvarint_write(&out, 0U, NULL) == REX_OK);
+    CHECK(out.len == rex_uvarint_size(0U));
+    rex_buf_clear(&out);
+    CHECK(rex_uvarint_write(&out, 0xFFFFFFFFFFFFFFFFULL, NULL) == REX_OK);
+    CHECK(out.len == rex_uvarint_size(0xFFFFFFFFFFFFFFFFULL));
+    rex_buf_free(&out);
+}
+
+static void test_wire_scalar_edges(void)
+{
+    rex_arena arena;
+    rex_error err;
+    rex_str str;
+    rex_blob blob;
+    rex_u8 bytes[2];
+    rex_u8 small;
+    rex_u32 wide;
+    rex_bool boolean;
+    double number;
+    rex_buf out;
+    static const rex_u8 invalid_utf8[] = {0xC0U, 0x80U};
+    static const rex_u8 valid_utf8[] = {0xE2U, 0x82U, 0xACU};
+    static const rex_u8 truncated_utf8[] = {0xE2U, 0x82U};
+    static const rex_u8 bool_two[] = {0x02U};
+    static const rex_u8 bool_true[] = {0x01U};
+    static const rex_u8 bool_false[] = {0x00U};
+    static const rex_u8 u8_overflow[] = {0x80U, 0x02U};
+    static const rex_u8 u32_overflow[] = {0x80U, 0x80U, 0x80U, 0x80U, 0x10U};
+
+    rex_arena_init(&arena);
+    rex_error_clear(&err);
+    CHECK(rex_wire_utf8_valid(valid_utf8, sizeof(valid_utf8)));
+    CHECK(!rex_wire_utf8_valid(invalid_utf8, sizeof(invalid_utf8)));
+    CHECK(!rex_wire_utf8_valid(truncated_utf8, sizeof(truncated_utf8)));
+    CHECK(
+        rex_wire_string_decode(view_of(invalid_utf8, sizeof(invalid_utf8)), &str, &arena, &err)
+        == REX_ERR_INVALID
+    );
+    CHECK(rex_wire_string_decode(view_of(NULL, 0U), &str, &arena, &err) == REX_OK);
+    CHECK(str.data == NULL && str.len == 0U);
+    CHECK(rex_wire_blob_decode(view_of(NULL, 0U), &blob, &arena, &err) == REX_OK);
+    CHECK(blob.data == NULL && blob.len == 0U);
+    CHECK(rex_wire_bytes_decode(view_of(NULL, 0U), bytes, 1U, &err) == REX_ERR_INVALID);
+    CHECK(rex_wire_bytes_decode(view_of(bytes, 0U), bytes, 0U, &err) == REX_OK);
+    CHECK(rex_wire_bool_decode(view_of(bool_two, 1U), &boolean, &err) == REX_ERR_INVALID);
+    CHECK(rex_wire_bool_decode(view_of(bool_true, 1U), &boolean, &err) == REX_OK && boolean);
+    CHECK(rex_wire_bool_decode(view_of(bool_false, 1U), &boolean, &err) == REX_OK && !boolean);
+    CHECK(
+        rex_wire_u8_decode(view_of(u8_overflow, sizeof(u8_overflow)), &small, &err)
+        == REX_ERR_INVALID
+    );
+    CHECK(
+        rex_wire_u32_decode(view_of(u32_overflow, sizeof(u32_overflow)), &wide, &err)
+        == REX_ERR_INVALID
+    );
+    rex_buf_init(&out);
+    CHECK(rex_wire_f64_write(&out, 1.5, &err) == REX_OK);
+    CHECK(out.len == 8U);
+    CHECK(rex_wire_f64_decode(view_of(out.data, out.len), &number, &err) == REX_OK);
+    CHECK(number == 1.5);
+    CHECK(rex_wire_f64_decode(view_of(out.data, 7U), &number, &err) == REX_ERR_INVALID);
+    rex_buf_free(&out);
+    CHECK(rex_zigzag_decode(rex_zigzag_encode(0)) == 0);
+    CHECK(rex_zigzag_decode(rex_zigzag_encode(-1)) == -1);
+    CHECK(
+        rex_zigzag_decode(rex_zigzag_encode((rex_i64)0x7FFFFFFFFFFFFFFFLL))
+        == (rex_i64)0x7FFFFFFFFFFFFFFFLL
+    );
+    CHECK(
+        rex_zigzag_decode(rex_zigzag_encode((rex_i64)(-0x7FFFFFFFFFFFFFFFLL - 1)))
+        == (rex_i64)(-0x7FFFFFFFFFFFFFFFLL - 1)
+    );
+    rex_arena_reset(&arena);
+}
+
+static void test_generated_nested_missing_duplicate(void)
+{
+    rex_wire_Hello decoded_hello;
+    rex_wire_ExecOpen decoded_open;
+    rex_buf out;
+    rex_buf nested;
+    rex_arena arena;
+    rex_error err;
+
+    rex_buf_init(&out);
+    rex_buf_init(&nested);
+    rex_arena_init(&arena);
+    rex_error_clear(&err);
+
+    /* Hello: missing required broker_id. */
+    tlv_put_u64(&out, 1U, 0U);
+    tlv_put_u64(&out, 2U, 0U);
+    CHECK(
+        rex_wire_Hello_decode(view_of(out.data, out.len), &decoded_hello, &arena, 0U, &err)
+        == REX_ERR_INVALID
+    );
+    rex_buf_clear(&out);
+
+    /* Hello: duplicate required broker_id. */
+    tlv_put_u64(&out, 1U, 0U);
+    tlv_put_u64(&out, 2U, 0U);
+    tlv_put_bytes(&out, 3U, "a", 1U);
+    tlv_put_bytes(&out, 3U, "b", 1U);
+    CHECK(
+        rex_wire_Hello_decode(view_of(out.data, out.len), &decoded_hello, &arena, 0U, &err)
+        == REX_ERR_INVALID
+    );
+    rex_buf_clear(&out);
+
+    /* ExecOpen nested start: missing required cmd. */
+    tlv_put_u64(&nested, 4U, 0U);
+    tlv_put_bytes(&out, 1U, nested.data, nested.len);
+    CHECK(
+        rex_wire_ExecOpen_decode(view_of(out.data, out.len), &decoded_open, &arena, 0U, &err)
+        == REX_ERR_INVALID
+    );
+    rex_buf_clear(&out);
+    rex_buf_clear(&nested);
+
+    /* ExecOpen nested start: duplicate required cmd. */
+    tlv_put_bytes(&nested, 1U, "echo", 4U);
+    tlv_put_bytes(&nested, 1U, "echo", 4U);
+    tlv_put_u64(&nested, 4U, 0U);
+    tlv_put_bytes(&out, 1U, nested.data, nested.len);
+    CHECK(
+        rex_wire_ExecOpen_decode(view_of(out.data, out.len), &decoded_open, &arena, 0U, &err)
+        == REX_ERR_INVALID
+    );
+    rex_buf_clear(&out);
+    rex_buf_clear(&nested);
+
+    /* ExecOpen nested start: valid. */
+    tlv_put_bytes(&nested, 1U, "echo", 4U);
+    tlv_put_u64(&nested, 4U, 0U);
+    tlv_put_bytes(&out, 1U, nested.data, nested.len);
+    CHECK(
+        rex_wire_ExecOpen_decode(view_of(out.data, out.len), &decoded_open, &arena, 0U, &err)
+        == REX_OK
+    );
+    CHECK(decoded_open.kind == REX_WIRE_EXEC_OPEN_KIND_START);
+    CHECK(decoded_open.value.as_start.cmd.len == 4U);
+    rex_buf_free(&out);
+    rex_buf_free(&nested);
+    rex_arena_reset(&arena);
+}
+
+static void test_generated_unknown_field(void)
+{
+    rex_wire_Hello value;
+    rex_wire_Hello decoded_hello;
+    rex_wire_ExecOpen decoded_open;
+    rex_buf out;
+    rex_buf nested;
+    rex_arena arena;
+    rex_error err;
+
+    memset(&value, 0, sizeof(value));
+    value.min_minor = 0U;
+    value.max_minor = 2U;
+    value.broker_id.data = "b";
+    value.broker_id.len = 1U;
+    rex_buf_init(&out);
+    rex_buf_init(&nested);
+    rex_arena_init(&arena);
+    rex_error_clear(&err);
+    CHECK(rex_wire_Hello_write(&out, &value, 0U, &err) == REX_OK);
+    tlv_put_u64(&out, 99U, 7U);
+    CHECK(
+        rex_wire_Hello_decode(view_of(out.data, out.len), &decoded_hello, &arena, 0U, &err)
+        == REX_OK
+    );
+    rex_buf_clear(&out);
+
+    tlv_put_bytes(&nested, 1U, "echo", 4U);
+    tlv_put_u64(&nested, 4U, 0U);
+    tlv_put_u64(&nested, 99U, 7U);
+    tlv_put_bytes(&out, 1U, nested.data, nested.len);
+    CHECK(
+        rex_wire_ExecOpen_decode(view_of(out.data, out.len), &decoded_open, &arena, 0U, &err)
+        == REX_OK
+    );
+    CHECK(decoded_open.kind == REX_WIRE_EXEC_OPEN_KIND_START);
+    rex_buf_free(&out);
+    rex_buf_free(&nested);
+    rex_arena_reset(&arena);
+}
+
+static void test_envelope_encode_limits(void)
+{
+    rex_buf out;
+    rex_error err;
+    rex_view body;
+
+    rex_buf_init(&out);
+    rex_error_clear(&err);
+    body.data = NULL;
+    body.len = (rex_size)REX_MAX_MESSAGE_BYTES;
+    CHECK(rex_envelope_encode(&out, REX_MSG_HELLO, body, &err) == REX_ERR_INVALID);
+    body.len = REX_SIZE_MAX;
+    CHECK(rex_envelope_encode(&out, REX_MSG_HELLO, body, &err) == REX_ERR_INVALID);
+    body.data = (const rex_u8 *)"x";
+    body.len = 1U;
+    CHECK(rex_envelope_encode(&out, REX_MSG_HELLO, body, &err) == REX_OK);
+    rex_buf_free(&out);
+}
+
+static void test_generated_size_write_agreement(void)
+{
+    rex_wire_Hello hello;
+    rex_wire_ExecOpen open;
+    rex_buf out;
+    rex_error err;
+
+    memset(&hello, 0, sizeof(hello));
+    hello.min_minor = 0U;
+    hello.max_minor = 2U;
+    hello.broker_id.data = "broker";
+    hello.broker_id.len = 6U;
+    rex_buf_init(&out);
+    rex_error_clear(&err);
+    CHECK(rex_wire_Hello_write(&out, &hello, 0U, &err) == REX_OK);
+    CHECK(rex_wire_Hello_size(&hello, 0U) == out.len);
+    rex_buf_clear(&out);
+
+    memset(&open, 0, sizeof(open));
+    open.kind = REX_WIRE_EXEC_OPEN_KIND_START;
+    open.value.as_start.cmd.data = "echo";
+    open.value.as_start.cmd.len = 4U;
+    open.value.as_start.tty = REX_FALSE;
+    CHECK(rex_wire_ExecOpen_write(&out, &open, 0U, &err) == REX_OK);
+    CHECK(rex_wire_ExecOpen_size(&open, 0U) == out.len);
+    rex_buf_free(&out);
+}
+
+static void test_contract_lookup_edges(void)
+{
+    CHECK(strcmp(rex_error_kind_name((rex_error_kind)99), "") == 0);
+    CHECK(rex_error_spec_by_wire("no_such_error") == NULL);
+    CHECK(strcmp(rex_message_kind_name((rex_message_kind)999), "") == 0);
+    CHECK(rex_message_since_minor((rex_message_kind)999) == 0U);
+    CHECK(rex_message_payload_for((rex_message_kind)999) == REX_PAYLOAD_NONE);
+    CHECK(rex_message_encoding_for((rex_message_kind)999) == REX_MESSAGE_ENCODING_TLV);
+    CHECK(rex_message_max_envelope_bytes((rex_message_kind)999) == REX_MAX_MESSAGE_BYTES);
+}
+
 int main(void)
 {
     test_varint();
@@ -707,6 +1017,14 @@ int main(void)
     test_import_minor_one();
     test_transcript_gaps_minor_two();
     test_file_request_legacy_limits();
+    test_tlv_malformed();
+    test_uvarint_edges();
+    test_wire_scalar_edges();
+    test_generated_nested_missing_duplicate();
+    test_generated_unknown_field();
+    test_envelope_encode_limits();
+    test_generated_size_write_agreement();
+    test_contract_lookup_edges();
     if (failures != 0) {
         fprintf(stderr, "%d wire test failure(s)\n", failures);
         return 1;
