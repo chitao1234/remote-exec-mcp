@@ -114,6 +114,8 @@ struct rex_wait {
     PID pid;
     rex_proc *proc;
     rex_u32 refs;
+    HEV done;
+    rex_bool done_valid;
 };
 
 struct rex_proc {
@@ -1859,6 +1861,18 @@ static void writer_main(void *argument)
     _endthread();
 }
 
+static void wait_free(rex_wait *wait)
+{
+    if (wait == NULL)
+        return;
+    if (wait->done_valid) {
+        close_event(wait->done);
+        wait->done_valid = REX_FALSE;
+    }
+    close_mutex(wait->mutex);
+    free(wait);
+}
+
 static rex_wait *wait_create(rex_proc *proc)
 {
     rex_wait *wait = (rex_wait *)calloc(1U, sizeof(*wait));
@@ -1871,6 +1885,13 @@ static rex_wait *wait_create(rex_proc *proc)
         free(wait);
         return NULL;
     }
+    rc = DosCreateEventSem(NULL, &wait->done, 0UL, FALSE);
+    if (rc != NO_ERROR) {
+        close_mutex(wait->mutex);
+        free(wait);
+        return NULL;
+    }
+    wait->done_valid = REX_TRUE;
     wait->pid = proc->pid;
     wait->proc = proc;
     wait->refs = 2U;
@@ -1879,10 +1900,7 @@ static rex_wait *wait_create(rex_proc *proc)
 
 static void wait_destroy(rex_wait *wait)
 {
-    if (wait == NULL)
-        return;
-    close_mutex(wait->mutex);
-    free(wait);
+    wait_free(wait);
 }
 
 static rex_bool wait_detach(rex_wait *wait)
@@ -1905,10 +1923,8 @@ static rex_bool wait_detach(rex_wait *wait)
         free_here = REX_TRUE;
     }
     release_mutex(wait->mutex);
-    if (free_here) {
-        close_mutex(wait->mutex);
-        free(wait);
-    }
+    if (free_here)
+        wait_free(wait);
     return REX_TRUE;
 }
 
@@ -1948,6 +1964,7 @@ static void waiter_main(void *argument)
     } else {
         code = 1;
     }
+    post_event(wait->done);
 
     rc = lock_mutex(wait->mutex);
     if (rc == NO_ERROR) {
@@ -1979,10 +1996,8 @@ static void waiter_main(void *argument)
         log_os2_failure(__FILE__, __LINE__, "DosRequestMutexSem(wait)", rc, 0UL);
     }
 
-    if (free_here) {
-        close_mutex(wait->mutex);
-        free(wait);
-    }
+    if (free_here)
+        wait_free(wait);
 #if defined(REX_PLATFORM_OS2)
     DosUnsetExceptionHandler(&crash_record);
 #endif
@@ -2320,15 +2335,22 @@ static void proc_release_common(rex_proc *proc, rex_bool terminate)
         return;
     port = proc->port;
     port_log(port, REX_LOG_DEBUG, "proc release start");
+    if (terminate)
+        proc_cancel(proc);
+    else
+        proc_cancel_io(proc);
+    /* Wait at least once for the root process before detaching its waiter. */
+    if (proc->wait != NULL && proc->wait->done_valid) {
+        APIRET rc = DosWaitEventSem(proc->wait->done, REX_OS2_WAIT_SLICE);
+
+        if (rc != NO_ERROR && rc != ERROR_TIMEOUT && rc != ERROR_INTERRUPT)
+            log_os2_failure(__FILE__, __LINE__, "DosWaitEventSem(proc exit)", rc, 0UL);
+    }
     if (!wait_detach(proc->wait)) {
         port_log(port, REX_LOG_ERROR, "proc release could not detach waiter");
         return;
     }
     proc->wait = NULL;
-    if (terminate)
-        proc_cancel(proc);
-    else
-        proc_cancel_io(proc);
     if (!wait_workers(proc)) {
         /* A worker still references this process; leave it allocated rather
            than freeing memory the worker may still touch. */

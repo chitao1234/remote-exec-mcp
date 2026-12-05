@@ -70,8 +70,7 @@ typedef enum {
 
 typedef enum {
     EXEC_RETIRE_NONE = 0,
-    EXEC_RETIRE_ABANDONING,
-    EXEC_RETIRE_ABANDONED
+    EXEC_RETIRE_ABANDONING
 } exec_retirement_phase;
 
 typedef enum {
@@ -133,11 +132,6 @@ static int session_has_terminal(const exec_session *session)
 static int session_retiring(const exec_session *session)
 {
     return session->retire.phase == EXEC_RETIRE_ABANDONING;
-}
-
-static int session_orphaned(const exec_session *session)
-{
-    return session->retire.phase == EXEC_RETIRE_ABANDONED;
 }
 
 static void reset_session_attachment(exec_session *session, rex_u32 stream_id)
@@ -490,21 +484,25 @@ remove_session(daemon_state *daemon, exec_session *session, exec_disposition dis
     free(session);
 }
 
+static void begin_bounded_abandon(
+    daemon_state *daemon,
+    exec_session *session,
+    rex_u64 now,
+    const char *reason,
+    rex_log_level level
+);
+
 static void abandon_session(daemon_state *daemon, exec_session *session)
 {
+    rex_u64 now;
+
     /* Losing an attachment must not replace accepted retirement work or its
        deadline; release waiters still depend on that cleanup completing. */
     if (session == NULL || session_retiring(session))
         return;
-    if (session->proc != NULL) {
-        rex_proc_kill(session->proc);
-        rex_proc_release(session->proc);
-        session->proc = NULL;
-    }
-    log_session_event(daemon, REX_LOG_DEBUG, "session abandoned", session);
-    session->retire.phase = EXEC_RETIRE_ABANDONED;
-    session->drain_deadline_ms = 0U;
-    release_output(session);
+    now = rex_port_now_ms(daemon->core->port);
+    reset_session_attachment(session, 0U);
+    begin_bounded_abandon(daemon, session, now, "session abandoned", REX_LOG_DEBUG);
 }
 
 /* A lost output stream detaches only its delivery owner. The source and
@@ -519,19 +517,6 @@ static void detach_session(daemon_state *daemon, exec_session *session)
     log_session_event(daemon, REX_LOG_DEBUG, "session detached", session);
 }
 
-static rex_bool evict_abandoned(daemon_state *daemon)
-{
-    exec_session *session;
-
-    for (session = daemon->broker.sessions; session != NULL; session = session->next) {
-        if (session_orphaned(session)) {
-            remove_session(daemon, session, EXEC_DISPOSE_TERMINATE);
-            return REX_TRUE;
-        }
-    }
-    return REX_FALSE;
-}
-
 static exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex_error *err)
 {
     rex_core *core = daemon->core;
@@ -539,11 +524,9 @@ static exec_session *create_session(daemon_state *daemon, rex_u32 stream_id, rex
     rex_u64 now;
     unsigned long counter;
 
-    while (session_count(&daemon->broker) >= daemon->broker.max_open_sessions) {
-        if (!evict_abandoned(daemon)) {
-            rex_error_set(err, REX_ERR_CLOSED, "exec session limit reached");
-            return NULL;
-        }
+    if (session_count(&daemon->broker) >= daemon->broker.max_open_sessions) {
+        rex_error_set(err, REX_ERR_CLOSED, "exec session limit reached");
+        return NULL;
     }
     session = (exec_session *)calloc(1U, sizeof(*session));
     if (session == NULL) {
@@ -1641,7 +1624,7 @@ static rex_result handle_exec_open(
         rex_u8 first;
 
         session = find_owned_session(&daemon->broker, link, attach->daemon_session_id);
-        if (session == NULL || session_orphaned(session)) {
+        if (session == NULL) {
             rex_arena_reset(&link->arena);
             return finish_stream_error(
                 daemon,
@@ -1935,7 +1918,7 @@ static rex_result handle_exec_release(
     }
     finish_now =
         (session->source_phase == EXEC_SOURCE_TERMINAL
-         || session->source_phase == EXEC_SOURCE_EXITED || session_orphaned(session));
+         || session->source_phase == EXEC_SOURCE_EXITED);
     session->retire.phase = EXEC_RETIRE_ABANDONING;
     session->retire.deadline_ms = 0U;
     session->drain_deadline_ms = 0U;
@@ -1994,7 +1977,7 @@ static rex_result handle_exec_stop(
         );
     }
     stream->role = REVERSE_STREAM_REQUEST;
-    if (session_retiring(session) || session_orphaned(session)) {
+    if (session_retiring(session)) {
         rex_arena_reset(&link->arena);
         return finish_stream_error(
             daemon,
@@ -2043,8 +2026,7 @@ static rex_result handle_exec_write_start(
         );
     }
     session = find_owned_session(&daemon->broker, link, start.daemon_session_id);
-    if (session == NULL || session->proc == NULL || session_retiring(session)
-        || session_orphaned(session)) {
+    if (session == NULL || session->proc == NULL || session_retiring(session)) {
         rex_arena_reset(&link->arena);
         return finish_stream_error(
             daemon,
@@ -2290,8 +2272,7 @@ finish_input_stream(daemon_state *daemon, link_state *link, exec_stream *stream,
     rex_result result;
     exec_session *session = stream->session;
 
-    if (session == NULL || session->proc == NULL || session_retiring(session)
-        || session_orphaned(session)) {
+    if (session == NULL || session->proc == NULL || session_retiring(session)) {
         return finish_stream_error(
             daemon,
             link,
@@ -2705,15 +2686,25 @@ static rex_result expire_retires(daemon_state *daemon, rex_u64 now, rex_error *e
     return REX_OK;
 }
 
-static void begin_bounded_abandon(daemon_state *daemon, exec_session *session, rex_u64 now)
+static void begin_bounded_abandon(
+    daemon_state *daemon,
+    exec_session *session,
+    rex_u64 now,
+    const char *reason,
+    rex_log_level level
+)
 {
+    rex_source_view view = session_source(session);
+
     session->retire.phase = EXEC_RETIRE_ABANDONING;
     session->detached_since_ms = 0U;
     session->retire.deadline_ms = now + (rex_u64)daemon->core->config.abandon_timeout_ms;
+    if (view.process != REX_PROCESS_RUNNING)
+        session->retire.deadline_ms = now;
     session->drain_deadline_ms = 0U;
     release_output(session);
-    log_session_event(daemon, REX_LOG_INFO, "session retention expired", session);
-    if (session->proc != NULL)
+    log_session_event(daemon, level, reason, session);
+    if (session->proc != NULL && view.process == REX_PROCESS_RUNNING)
         rex_proc_kill(session->proc);
 }
 
@@ -2733,7 +2724,7 @@ static void expire_retention(daemon_state *daemon, rex_u64 now)
         if (session->retire.phase == EXEC_RETIRE_NONE
             && (session->source_phase == EXEC_SOURCE_RUNNING
                 || session->source_phase == EXEC_SOURCE_STOPPING)) {
-            begin_bounded_abandon(daemon, session, now);
+            begin_bounded_abandon(daemon, session, now, "session retention expired", REX_LOG_INFO);
         } else {
             log_session_event(daemon, REX_LOG_INFO, "session retention retired", session);
             remove_session(daemon, session, EXEC_DISPOSE_RETIRED);

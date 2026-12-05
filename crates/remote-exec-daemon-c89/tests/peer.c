@@ -6128,6 +6128,30 @@ static void test_abandon_live(peer *self)
     (void)exec_release(self, session_id);
 }
 
+static void test_abandon_live_reuse(peer *self)
+{
+    unsigned iteration;
+
+    /* Exceed max_open_sessions so a retained abandoned session is visible. */
+    for (iteration = 0U; iteration < 9U; ++iteration) {
+        rex_u32 exec_stream = 0U;
+        char session_id[PEER_MAX_ID];
+
+        if (!open_exec(
+                self,
+                self->environment.long_command,
+                &exec_stream,
+                session_id,
+                sizeof(session_id)
+            ))
+            return;
+        if (!send_takeover(self, exec_stream))
+            return;
+        if (!exec_release(self, session_id))
+            return;
+    }
+}
+
 static void test_abandon_terminal(peer *self)
 {
     rex_u32 exec_stream = 0U;
@@ -6903,6 +6927,7 @@ static const peer_case peer_cases[] = {
     {"output drain bound", test_output_drain_bound},
     {"abandon unknown", test_abandon_unknown},
     {"abandon live", test_abandon_live},
+    {"abandon live reuse", test_abandon_live_reuse},
     {"abandon terminal", test_abandon_terminal},
     {"abandon output holder", test_abandon_output_holder},
     {"abandon duplicate", test_abandon_duplicate},

@@ -274,30 +274,34 @@ static void test_abandoned_source_late_events(void)
 {
     runtime_fixture fixture;
     exec_session *session;
+    rex_u64 token;
     unsigned exited;
 
     for (exited = 0U; exited < 2U; ++exited) {
         fixture_open(&fixture);
         session = fixture_session(&fixture);
-        post_output(&fixture, session->token, "saved");
+        token = session->token;
+        post_output(&fixture, token, "saved");
         if (exited)
-            post_event(&fixture, session->token, TEST_PROCESS_EXIT, 0);
+            post_event(&fixture, token, TEST_PROCESS_EXIT, 0);
         abandon_session(&fixture.daemon, session);
-        CHECK(session_orphaned(session));
+        CHECK(session_retiring(session));
+        CHECK(find_session_by_token(&fixture.daemon.broker, token) == session);
         CHECK(session->source_phase == (exited ? EXEC_SOURCE_EXITED : EXEC_SOURCE_RUNNING));
         CHECK(session_source(session).capture == REX_CAPTURE_CANCELLED);
-        post_event(&fixture, session->token, TEST_CAPTURE_EOF, 0);
-        post_event(&fixture, session->token, TEST_CAPTURE_ERROR, 0);
-        post_event(&fixture, session->token, TEST_PROCESS_EXIT, 0);
-        post_output(&fixture, session->token, "discarded");
         CHECK(!session_has_terminal(session));
-        CHECK(session_orphaned(session));
         CHECK(session_source(session).next_offset == 5U);
-        detach_sessions(&fixture.daemon, 100U);
-        expire_retention(
-            &fixture.daemon,
-            100U + (rex_u64)fixture.core.config.broker_disconnect_ttl_seconds * 1000U
-        );
+        if (exited) {
+            CHECK(expire_retires(&fixture.daemon, session->retire.deadline_ms, NULL) == REX_OK);
+        } else {
+            post_event(&fixture, token, TEST_CAPTURE_EOF, 0);
+            post_event(&fixture, token, TEST_CAPTURE_ERROR, 0);
+            post_output(&fixture, token, "discarded");
+            CHECK(!session_has_terminal(session));
+            CHECK(session_retiring(session));
+            CHECK(session_source(session).next_offset == 5U);
+            post_event(&fixture, token, TEST_PROCESS_EXIT, 0);
+        }
         CHECK(fixture.daemon.broker.sessions == NULL);
         fixture_close(&fixture);
     }
@@ -328,7 +332,13 @@ static void test_cleanup_survives_detach(void)
         completed->attachment.terminal_sent = 1;
         retiring = fixture_session(&fixture);
         token = retiring->token;
-        begin_bounded_abandon(&fixture.daemon, retiring, 100U);
+        begin_bounded_abandon(
+            &fixture.daemon,
+            retiring,
+            100U,
+            "test bounded abandon",
+            REX_LOG_DEBUG
+        );
         deadline = retiring->retire.deadline_ms;
         detach_sessions(&fixture.daemon, 101U);
         CHECK(retiring->retire.deadline_ms == deadline);
